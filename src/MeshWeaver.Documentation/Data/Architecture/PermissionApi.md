@@ -156,5 +156,6 @@ This repo's `PermissionSwallowRatchetGuard` holds `src/`, `memex/` and `samples/
 
 ## See also
 
+- [Role Checks](/Doc/Architecture/RoleChecks) — `hub.HoldsRole(path, role)`, the role question answered from the same fold.
 - [AccessControl](/Doc/Architecture/AccessControl) — `AccessAssignment` node shape and recursive scope walk.
 - [AccessContextPropagation](/Doc/Architecture/AccessContextPropagation) — how identity flows across hub boundaries.
