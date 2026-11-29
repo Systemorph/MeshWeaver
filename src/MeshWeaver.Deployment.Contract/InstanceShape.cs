@@ -1,6 +1,7 @@
 // The nested records of the Deployment record — moved with it (see DeploymentContent.cs).
 using System.Collections.Immutable;
 using System.ComponentModel;
+using System.Text.Json.Serialization;
 using System;
 
 namespace MeshWeaver.Deployment;
@@ -874,6 +875,41 @@ public sealed record ModelTiers
     /// <summary>The coding tier (the strongest model).</summary>
     [Description("Coding tier model")]
     public string? Coding { get; init; }
+
+    /// <summary>OBSOLETE forwarder of <see cref="Coding"/>: the <c>heavy</c> alias was removed in 4ba41fe5da (within major 4); kept so in-mesh source compiled against the older surface still builds. Reads <see cref="Coding"/>; an init sets it only when unset; never serialized.</summary>
+    [Obsolete("The 'heavy' alias was removed in 4ba41fe5da; use Coding (the tier node's own name).", error: false)]
+    [JsonIgnore]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public string? Heavy
+    {
+        get => Coding;
+        init => Coding ??= value;
+    }
+
+    /// <summary>OBSOLETE forwarder of <see cref="Reasoning"/>: the <c>standard</c> alias was removed in 4ba41fe5da (within major 4); kept so in-mesh source compiled against the older surface still builds. Reads <see cref="Reasoning"/>; an init sets it only when unset; never serialized.</summary>
+    [Obsolete("The 'standard' alias was removed in 4ba41fe5da; use Reasoning (the tier node's own name).", error: false)]
+    [JsonIgnore]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public string? Standard
+    {
+        get => Reasoning;
+        init => Reasoning ??= value;
+    }
+
+    /// <summary>OBSOLETE forwarder of <see cref="Chat"/>: the <c>light</c> alias was removed in 4ba41fe5da (within major 4); kept so in-mesh source compiled against the older surface still builds. Reads <see cref="Chat"/>; an init sets it only when unset; never serialized.</summary>
+    [Obsolete("The 'light' alias was removed in 4ba41fe5da; use Chat (the tier node's own name).", error: false)]
+    [JsonIgnore]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public string? Light
+    {
+        get => Chat;
+        init => Chat ??= value;
+    }
+
+    /// <summary>OBSOLETE forwarder: the legacy rank aliases no longer exist (removed in 4ba41fe5da), so none is ever in use. Always empty.</summary>
+    /// <returns>An empty list.</returns>
+    [Obsolete("The heavy/standard/light aliases were removed in 4ba41fe5da; there is nothing to sweep, this is always empty.", error: false)]
+    public ImmutableList<string> LegacyAliasesInUse() => ImmutableList<string>.Empty;
 
     /// <summary>
     /// The model this record names for <paramref name="tierId"/> — trimmed, and null when blank or when

@@ -179,6 +179,16 @@ correct. Nobody requests it. **A fresh install gets the new code; every existing
 one forever** — and the repo, CI and the registry all look green. This is
 [MERGED is not delivered](/Doc/Architecture/DeployingPluginChanges) one layer down.
 
+## 🚨 A public symbol in-mesh source calls is retired as `[Obsolete]`, never deleted
+
+Same major serves, so a NodeType compiled live from an installed package must keep compiling on a newer
+platform of the same major. Commit `4ba41fe5da` deleted `ModelTiers.LegacyAliasesInUse()` (and the
+`Heavy`/`Standard`/`Light` aliases, and the `Tiers(heavy, standard, light, utility)` fluent) inside major 4;
+the installed Hosting package's `InstanceAction` still called it and PARKED with `CS1061`. There is no
+public-API compatibility step in core's build or CD (no ApiCompat / package validation; `check-surface-manifest.py`
+walks project references, it does not diff public members), so nothing caught it. Retire such a member as an
+`[Obsolete(..., error: false)]` forwarder and pin it with a test (`ModelTiersObsoleteForwardersTest`).
+
 ## 🚨 The blind spot: `src/` and mixed packages
 
 A **mixed package** declares `content.module` and ships an assembly built from `src/`.
