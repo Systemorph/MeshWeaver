@@ -33,6 +33,13 @@ public record Role
     public bool IsInheritable { get; init; } = true;
 
     /// <summary>
+    /// Where the role's page reads WHAT THE ROLE MAY DO beyond its permissions: node paths whose <c>RoleUsages</c> layout
+    /// area lists, generated from their own definitions, the steps that require this role (e.g. the Process package's
+    /// <c>Process/Roles</c>, listing every process move that asks for it). Declared; the list itself is never hand-written.
+    /// </summary>
+    public string[] UsagesFrom { get; init; } = [];
+
+    /// <summary>
     /// Built-in Administrator role with full permissions.
     /// </summary>
     public static Role Admin => new()
