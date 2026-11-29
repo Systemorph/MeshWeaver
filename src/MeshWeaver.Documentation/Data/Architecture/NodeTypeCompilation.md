@@ -1341,6 +1341,27 @@ all three writers that can fulfil the request, so turning assert into check fixe
 | yes | **no**, same module MAJOR but **more MINOR versions behind than the stale-adoption bound** (Memex#668) | 🚨 **refuse** exactly as a MAJOR bump — `AdoptionRefused`, the notice *"Build too far behind its source …"* names both versions, the distance and the bound |
 | yes | **no**, module **MAJOR** bump | 🚨 **refuse** — no stamp, `AdoptionRefused` |
 | no (legacy), or the owner's own not published yet | — | adopt, **keep the stamp**; `AdoptedUnverified` |
+| no (legacy), bundle module version **older** than the live source's | — | 🚨 proven behind, not unknown: the version rule above applies (`StaleAdopted` within the bound, refused past it or across a MAJOR) |
+
+> 🚨 **A held build is never downgraded** (`PrebuiltAssemblySeeder.HeldBuildOutranks`, asked by
+> `StandingBuildKept` before anything is uploaded). Over a build usable on this process the seeder
+> refuses, and logs at Information naming both versions: (1) a bundle of a strictly LOWER module
+> version than the held build's; (2) a fingerprint-less bundle over a build adopted WITH a
+> fingerprint (`AdoptedVerified` or `StaleAdopted`); (3) over a `StaleAdopted` hold, anything but a
+> bundle whose fingerprint equals the live one at a known module version not lower than the held
+> one. Measured on a client test instance (2026-11-29): an underwriting NodeType held 4.4.0 as
+> `StaleAdopted`, and 23 s later a fingerprint-less 4.3.0 bundle replaced it and was stamped
+> `AdoptedUnverified`, so the instance served pre-4.4.0 code while the record read 4.4.0. Pinned by
+> `AHeldBuildIsNeverDowngradedTest`.
+>
+> Intended trade-off: once a record holds a fingerprinted build, a producer that ships only
+> fingerprint-less (pre-#2813) bundles can no longer replace it. On a `Modules:RequirePrebuilt` mesh
+> the held bytes keep serving, and the `StaleAdopted` hold notice names the bundle it awaits. The way
+> out is a REBAKE: every current bake stamps the fingerprint, so a bake of the live source at the held
+> module version or higher lifts the hold. A framework roll, or bytes missing on the process, also
+> lift the protection, because the held build is then no longer usable here (it is no longer `Baked`).
+> There is no force-adopt, on purpose. Adopting older or unprovable bytes over a held build is the
+> defect this rule closes.
 
 > 🚨 **"The live one establishes nothing" is a THIRD answer, not a flavour of "no"** (#4208).
 > `NodeTypeSourceFingerprint` has no null: an EMPTY compile input folds to
