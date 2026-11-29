@@ -1631,6 +1631,8 @@ public sealed class IoPool : IIoPool, IDisposable
                 // 0 while the source has not been opened. Published by the leaf with a full fence and
                 // read by the drain callback — see below for the hand-off it decides.
                 var subscribedAt = 0L;
+                // 1 once the subscriber began disposing this leg: it is owned, whatever the dispose still has to walk.
+                var disposing = 0;
                 var drainReg = _poolCts.Token.Register(() =>
                 {
                     if (Volatile.Read(ref armed) == 0) return;
@@ -1660,7 +1662,7 @@ public sealed class IoPool : IIoPool, IDisposable
                         // refusal is): its gate wait throws, or it sees the cancel right after the
                         // subscribe returned. The latch decides exactly one of the two.
                         var at = Volatile.Read(ref subscribedAt);
-                        if (at != 0 && Interlocked.Exchange(ref terminated, 1) == 0)
+                        if (at != 0 && Volatile.Read(ref disposing) == 0 && Interlocked.Exchange(ref terminated, 1) == 0)
                             RecordUnownedLeak(source, opener, observer, at);
                     }
                 });
@@ -1782,21 +1784,42 @@ public sealed class IoPool : IIoPool, IDisposable
                 // removed (the consumer left, nothing to terminate); one that IS running finishes on
                 // its own — `inner.Dispose()` is idempotent and the observer's terminal is
                 // exactly-once through the `terminated` latch — and nobody waits for it.
-                return new CompositeDisposable(
-                    setup,
-                    inner,
-                    Disposable.Create(() => drainReg.Unregister()),
-                    // Releases the region ONLY if the setup leaf never claimed it. The leaf's own
-                    // finally does it otherwise — see regionOwner.
-                    Disposable.Create(() =>
+                //
+                // 🚨 EVERY STEP RUNS, WHATEVER AN EARLIER ONE THROWS (#8510, #8430). This used to be an Rx
+                // `CompositeDisposable`, which disposes its members in order with no guard: one member's
+                // `Dispose()` that threw (the source chain below `inner` — a shared connection already
+                // released by its owner raises `ObjectDisposedException` from its teardown) abandoned the
+                // rest, so the drain registration was never unregistered and the region never left. The
+                // subscriber HAD disposed the leg and its owner HAD released it, yet at the silo's stop the
+                // cancel found a registered, armed callback over an open source and reported the leg as an
+                // unowned leak — naming a consumer that did everything right. The unregister is also
+                // published FIRST now (`disposing`): from the moment the subscriber starts to dispose, the
+                // leg has an owner, and a cancel that lands while that dispose is still walking the source
+                // chain on another thread must not read it as unowned.
+                return Disposable.Create(() =>
+                {
+                    Volatile.Write(ref disposing, 1);
+                    try { setup.Dispose(); }
+                    finally
                     {
-                        if (Interlocked.CompareExchange(ref regionOwner, 2, 0) == 0)
+                        try { inner.Dispose(); }
+                        finally
                         {
-                            // The setup leaf never ran, so nothing else will end its wait.
-                            LeaveWaitOnce();
-                            LeaveGateRegion();
+                            try { drainReg.Unregister(); }
+                            finally
+                            {
+                                // Releases the region ONLY if the setup leaf never claimed it. The leaf's own
+                                // finally does it otherwise — see regionOwner.
+                                if (Interlocked.CompareExchange(ref regionOwner, 2, 0) == 0)
+                                {
+                                    // The setup leaf never ran, so nothing else will end its wait.
+                                    LeaveWaitOnce();
+                                    LeaveGateRegion();
+                                }
+                            }
                         }
-                    }));
+                    }
+                });
             }
             catch
             {
