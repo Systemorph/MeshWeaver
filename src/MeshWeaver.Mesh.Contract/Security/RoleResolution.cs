@@ -1,6 +1,3 @@
-using System.Collections.Concurrent;
-using Microsoft.Extensions.Logging;
-
 namespace MeshWeaver.Mesh.Security;
 
 /// <summary>
@@ -36,18 +33,13 @@ namespace MeshWeaver.Mesh.Security;
 /// so <see cref="MeshNode.LastModifiedBy"/> says nothing about who authored a Role definition.</para>
 /// <para>Ties inside a tier fall to the ordinal path order, so the answer never depends on the order
 /// a query returned the nodes in. When more than one node declares the same id, a warning names the
-/// chosen path and every other one, once per distinct set of declarations.</para>
+/// chosen path and every other one, once per distinct set of declarations
+/// (<see cref="RoleAmbiguityLog"/>, one per mesh).</para>
 /// </summary>
 internal static class RoleResolution
 {
     /// <summary>The platform role namespace: <c>Role/{id}</c>. Capped read-only by its own <c>_Policy</c>.</summary>
     public const string PlatformRoleNamespace = "Role";
-
-    // One warning per distinct (role reference, chosen path, declaring paths) per process: the fold
-    // resolves on every emission and is handed a fresh catalogue array each time. Bounded: cleared
-    // when it grows past WarnedCap, so a churning catalogue at worst repeats a warning.
-    private static readonly ConcurrentDictionary<string, byte> Warned = new(StringComparer.Ordinal);
-    private const int WarnedCap = 4096;
 
     /// <summary>
     /// The role <paramref name="roleRef"/> names for a grant made at <paramref name="grantScope"/>,
@@ -60,14 +52,15 @@ internal static class RoleResolution
     /// <param name="grantScope">The scope the grant sits at; null when the caller asks without a grant
     /// (then only the platform tiers count).</param>
     /// <param name="builtIns">The built-in roles by id.</param>
-    /// <param name="logger">Where an ambiguous id is reported.</param>
+    /// <param name="ambiguity">Where an ambiguous id is reported, once per distinct set of
+    /// declarations per mesh; null reports nothing.</param>
     public static Role? Resolve(
         IReadOnlyList<MeshNode> roleNodes,
         Func<MeshNode, Role?> deserialize,
         string roleRef,
         string? grantScope,
         IReadOnlyDictionary<string, Role> builtIns,
-        ILogger? logger)
+        RoleAmbiguityLog? ambiguity)
     {
         if (string.IsNullOrWhiteSpace(roleRef))
             return null;
@@ -101,7 +94,7 @@ internal static class RoleResolution
         }
 
         if (declarers is { Count: > 1 })
-            WarnAmbiguous(roleRef, best?.Path, declarers, logger);
+            ambiguity?.Report(roleRef, best?.Path, declarers);
         return best?.Role;
     }
 
@@ -143,19 +136,4 @@ internal static class RoleResolution
 
     private static int Depth(string ns)
         => ns.Length == 0 ? 0 : ns.Count(c => c == '/') + 1;
-
-    private static void WarnAmbiguous(string roleRef, string? chosen, List<string> declarers, ILogger? logger)
-    {
-        if (logger is null)
-            return;
-        declarers.Sort(StringComparer.Ordinal);
-        var key = roleRef + "\n" + chosen + "\n" + string.Join("\n", declarers);
-        if (Warned.Count > WarnedCap)
-            Warned.Clear();
-        if (!Warned.TryAdd(key, 0))
-            return;
-        logger.LogWarning(
-            "Role id {RoleId} is declared by {Count} Role nodes ({Paths}); resolved to {Chosen}. A role is resolved by the path that declares it, so the others change nothing; reference a role by its path to name one explicitly.",
-            roleRef, declarers.Count, string.Join(", ", declarers), chosen ?? "(none in a position that counts)");
-    }
 }

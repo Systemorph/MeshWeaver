@@ -1511,6 +1511,10 @@ public partial record MeshBuilder
             })
             .AddSingleton(BuildHub)
             .AddSingleton<AccessService>()
+            // The once-per-mesh dedup for an ambiguous role id (RoleResolution): instance state at
+            // the root, never a static set, so two meshes in one process never share it.
+            .AddSingleton(sp => new Security.RoleAmbiguityLog(
+                sp.GetService<Microsoft.Extensions.Logging.ILoggerFactory>()?.CreateLogger("MeshWeaver.Mesh.Security.PermissionEvaluator")))
             // Mesh-ROOT "delete wins" tombstone + subtree-deletion scope. ONE instance,
             // registered at the root deliberately: the delete handler resolves it off a
             // hub ServiceProvider (which falls back to the root) while the

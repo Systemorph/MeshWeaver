@@ -144,8 +144,8 @@ public class RoleResolvedByDeclaringPathTest(ITestOutputHelper output) : Monolit
     private static MeshNode Declared(string ns, string id, Permission p, string? by = "alice")
         => new(id, ns) { NodeType = RoleNodeType.NodeType, LastModifiedBy = by, Content = new Role { Id = id, Permissions = p } };
 
-    private static Role? Resolve(IReadOnlyList<MeshNode> nodes, string roleRef, string? grantScope, ILogger? logger = null)
-        => RoleResolution.Resolve(nodes, n => n.Content as Role, roleRef, grantScope, BuiltIns, logger);
+    private static Role? Resolve(IReadOnlyList<MeshNode> nodes, string roleRef, string? grantScope, RoleAmbiguityLog? ambiguity = null)
+        => RoleResolution.Resolve(nodes, n => n.Content as Role, roleRef, grantScope, BuiltIns, ambiguity);
 
     [Fact]
     public void Pure_AForeignCopyNeverResolves_AndOrderDoesNotMatter()
@@ -198,10 +198,36 @@ public class RoleResolvedByDeclaringPathTest(ITestOutputHelper output) : Monolit
         var id = "Ambiguous" + Guid.NewGuid().ToString("N");
         var platform = Declared("Role", id, Permission.Read, by: null);
         var shadow = Declared("mallory", id, Permission.All, by: "mallory");
-        Resolve([shadow, platform], id, "cedent", logger);
-        Resolve([platform, shadow], id, "cedent", logger);
+        var ambiguity = new RoleAmbiguityLog(logger);
+        Resolve([shadow, platform], id, "cedent", ambiguity);
+        Resolve([platform, shadow], id, "cedent", ambiguity);
         logger.Warnings.Should().HaveCount(1, "once per distinct set of declarations, whatever array carries it");
         logger.Warnings[0].Should().Contain($"Role/{id}").And.Contain($"mallory/{id}");
+    }
+
+    [Fact]
+    public void Pure_TheWarnOnceStateIsPerInstance_NotPerProcess()
+    {
+        // NoStaticState: the dedup lives on the mesh's RoleAmbiguityLog, so a second mesh (a second
+        // instance) reports the same ambiguity again instead of inheriting the first one's memory.
+        var id = "Ambiguous" + Guid.NewGuid().ToString("N");
+        MeshNode[] nodes = [Declared("Role", id, Permission.Read, by: null), Declared("mallory", id, Permission.All, by: "mallory")];
+        var first = new CapturingLogger();
+        var second = new CapturingLogger();
+        Resolve(nodes, id, "cedent", new RoleAmbiguityLog(first));
+        Resolve(nodes, id, "cedent", new RoleAmbiguityLog(second));
+        first.Warnings.Should().HaveCount(1);
+        second.Warnings.Should().HaveCount(1, "each mesh holds its own warn-once state");
+    }
+
+    [Fact]
+    public void Pure_RoleResolution_HoldsNoStaticFields()
+    {
+        typeof(RoleResolution)
+            .GetFields(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)
+            .Where(f => !f.IsLiteral)
+            .Select(f => f.Name)
+            .Should().BeEmpty("static state is forbidden (NoStaticState.md); the warn-once set is the mesh's RoleAmbiguityLog");
     }
 
     private sealed class CapturingLogger : ILogger
