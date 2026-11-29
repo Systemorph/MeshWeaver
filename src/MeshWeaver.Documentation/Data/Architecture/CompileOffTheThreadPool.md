@@ -128,6 +128,22 @@ Three rules keep that retry reachable, each pinned through the real watchers by
   and toolchain. A build whose modules or recorded dependencies drifted is therefore never claimed by
   both at once, at the trigger or at the commit-time re-check.
 
+🚨 **A test of a rebuild waits for THAT rebuild, by its identity.** "Ok on the live framework" is
+also what the record said before the build was made stale, so it is not evidence that anything was
+rebuilt. A write's success is the OWNER's ack, not the echo, and a mirror can still predate a write
+the owner has acknowledged (see the `onLocalState` hand-off in `MeshNodeStreamHandle.UpdateRemote`).
+So a read opened right after the ack can be answered with the record from before the write. The
+stale-rebuild test once settled on exactly that: core PR #8682, run 46308182450, shard 3, failed with
+*"Expected 1 to be less than 0"*. It took 219 ms end to end and logged no expiry, so no emit ran after
+the hold was armed. The test now settles on a build that compiled the EDITED source
+(`CompiledSources`) with a new MVID, and it reads the pre-stamp record FIRST on purpose. With the
+old predicate, that order reproduces the CI failure every time.
+
+The expired emit itself never comes back. Expiry unsubscribes the leg (`CpuLaneBound.Bound`'s `Amb`),
+which cancels the token the emit runs under. A held emit that resumes later hits Roslyn's `Emit`
+with a cancelled token and throws. Nothing is subscribed to its result, so it cannot be adopted and
+cannot overwrite the retry's build.
+
 What a person reads is one catalog sentence per phase, `activity.compile.laneExpired.{prefix|stalled|emit}`,
 with every reading passed as a named argument. The sentence is in the viewer's language and the
 numbers use the viewer's culture. The exception's English `Message` goes to server logs only. The record

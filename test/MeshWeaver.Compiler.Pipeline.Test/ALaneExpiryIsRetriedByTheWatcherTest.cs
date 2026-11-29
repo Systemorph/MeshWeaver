@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reactive.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -68,7 +69,10 @@ public class ALaneExpiryIsRetriedByTheWatcherTest(ITestOutputHelper output) : Mo
     }
 
     private Task<MeshNode> Settled(string typePath, Func<NodeTypeDefinition, bool> predicate, string because) =>
-        Mesh.GetMeshNodeStream(typePath)
+        Settled(Mesh.GetMeshNodeStream(typePath), predicate, because);
+
+    private Task<MeshNode> Settled(IObservable<MeshNode> stream, Func<NodeTypeDefinition, bool> predicate, string because) =>
+        stream
             .Should().Within(TestTimeouts.CrossSilo)
             .Match(n => n?.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions) is { } d && predicate(d),
                 because, cancellationToken: TestContext.Current.CancellationToken);
@@ -114,17 +118,29 @@ public class ALaneExpiryIsRetriedByTheWatcherTest(ITestOutputHelper output) : Mo
         }
     }
 
+    /// <summary>
+    /// The stale rebuild that expires is retried. 🚨 Settled on the REBUILD's identity, never on
+    /// "Ok on the live framework" (core PR #8682, run 46308182450, shard 3: <i>"Expected 1 to be less
+    /// than 0"</i>, 219 ms end to end, no expiry logged — so no emit ran after the hold was armed).
+    /// The record as it stood before the stamp is also Ok on the live framework, and the stamp's
+    /// acknowledgement is the OWNER's ack, not the echo: a read opened right after it can still be
+    /// answered from the replay that holds the pre-stamp record. The old settle check matched that
+    /// record, the test asserted before any rebuild ran, and the hold was never consumed. So the
+    /// settle below reads the pre-stamp record FIRST, on purpose — the worst case of that window,
+    /// every run — and must still wait for the build of the edited source.
+    /// </summary>
     [Fact(Timeout = 300_000)]
     public async Task AStaleRebuildThatExpires_IsRetried_AfterTheOneShotKickoffIsSpent()
     {
         const string TypePath = "type/StaleRebuildExpires";
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
         await CreateType(TypePath, "StaleRebuildExpiresContent",
             "public record StaleRebuildExpiresContent { public string Title { get; init; } = \"\"; }");
         var good = Definition(await Settled(TypePath,
             d => d.CompilationStatus is CompilationStatus.Ok or CompilationStatus.Error, "the first build settles"));
         good.CompilationStatus.Should().Be(CompilationStatus.Ok, $"the source compiles. Error: {good.CompilationError}");
 
-        // A new source, so the rebuild below is a real emit and not a disk-cache hit.
+        // A new source, so the rebuild below compiles something the good build did not.
         await Mesh.ServiceProvider.GetRequiredService<AccessService>()
             .RunAsSystem(() => Mesh.GetMeshNodeStream($"{TypePath}/Source/api").Update(current => current with
             {
@@ -136,6 +152,14 @@ public class ALaneExpiryIsRetriedByTheWatcherTest(ITestOutputHelper output) : Mo
             }))
             .Take(1)
             .Should().Within(TestTimeouts.WriteConvergence).Emit(cancellationToken: TestContext.Current.CancellationToken);
+
+        // The edit is acknowledged by the SOURCE node's owner; the type's record learns of it from its
+        // own sources watcher a moment later. Wait for that, so the version the rebuild must compile
+        // is known — and so the stamp below does not race the watcher's write on the same record.
+        var preStamp = await Settled(TypePath,
+            d => SourceVersion(d.CurrentSourceVersions, TypePath) is { } v && v != SourceVersion(good.CompiledSources, TypePath),
+            "the type's own record names the edited source before the build is made stale");
+        var editedVersion = SourceVersion(Definition(preStamp).CurrentSourceVersions, TypePath);
 
         HoldNextEmitsPastTheBound(1);
         try
@@ -154,12 +178,15 @@ public class ALaneExpiryIsRetriedByTheWatcherTest(ITestOutputHelper output) : Mo
                 .Take(1)
                 .Should().Within(TestTimeouts.WriteConvergence).Emit(cancellationToken: TestContext.Current.CancellationToken);
 
-            var recovered = Definition(await Settled(TypePath,
-                d => d.CompilationStatus == CompilationStatus.Ok
-                     && string.Equals(d.CompiledFrameworkVersion, NodeTypeCompilationHelpers.FrameworkVersion, StringComparison.Ordinal),
+            // 🚨 The pre-stamp record first: it is Ok on the live framework, and it must NOT settle this.
+            var recovered = Definition(await Settled(
+                Observable.Return(preStamp).Concat(Mesh.GetMeshNodeStream(TypePath)),
+                d => IsTheRebuildOf(d, TypePath, editedVersion),
                 "🚨 the expired stale rebuild must be retried once the one-shot kickoff has acted — before the fix "
                 + "it was left to a kickoff that had already unsubscribed (#6195 review)"));
             recovered.LatestAssemblyPath.Should().NotBeNullOrEmpty();
+            recovered.LatestAssemblyMvid.Should().NotBe(good.LatestAssemblyMvid,
+                "the build served is the rebuild of the edited source, not the good build's bytes");
             Volatile.Read(ref expireRemaining).Should().BeLessThan(0,
                 "the held emit expired and a later one compiled — or this test proves nothing");
         }
@@ -168,4 +195,17 @@ public class ALaneExpiryIsRetriedByTheWatcherTest(ITestOutputHelper output) : Mo
             Mesh.ServiceProvider.GetRequiredService<MeshNodeCompilationService>().OnEmitStarting = null;
         }
     }
+
+    /// <summary>
+    /// The settle check: a build Ok on the live framework that COMPILED the edited source. The
+    /// framework half alone is what the record carried before the stamp, so it identifies nothing.
+    /// </summary>
+    private static bool IsTheRebuildOf(NodeTypeDefinition d, string typePath, long? editedVersion) =>
+        d.CompilationStatus == CompilationStatus.Ok
+        && string.Equals(d.CompiledFrameworkVersion, NodeTypeCompilationHelpers.FrameworkVersion, StringComparison.Ordinal)
+        && editedVersion is not null
+        && SourceVersion(d.CompiledSources, typePath) == editedVersion;
+
+    private static long? SourceVersion(IReadOnlyDictionary<string, long>? versions, string typePath) =>
+        versions is not null && versions.TryGetValue($"{typePath}/Source/api", out var v) ? v : null;
 }
