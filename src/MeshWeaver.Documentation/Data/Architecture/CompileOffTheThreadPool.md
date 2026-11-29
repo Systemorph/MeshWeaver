@@ -139,10 +139,12 @@ the hold was armed. The test now settles on a build that compiled the EDITED sou
 (`CompiledSources`) with a new MVID, and it reads the pre-stamp record FIRST on purpose. With the
 old predicate, that order reproduces the CI failure every time.
 
-The expired emit itself never comes back. Expiry unsubscribes the leg (`CpuLaneBound.Bound`'s `Amb`),
-which cancels the token the emit runs under. A held emit that resumes later hits Roslyn's `Emit`
-with a cancelled token and throws. Nothing is subscribed to its result, so it cannot be adopted and
-cannot overwrite the retry's build.
+What becomes of the expired emit is, so far, a reading of the code and not a measurement. Expiry
+unsubscribes the leg (`CpuLaneBound.Bound`'s `Amb`), which cancels the token the emit runs under, and
+`EmitPipeline` passes that token to Roslyn's `Emit`. So a held emit that resumes later should throw
+there, and nothing is subscribed to its result that could adopt it or let it overwrite the retry's
+build. No test has yet released a held emit after the retry settled and watched what follows, so
+treat this paragraph as the expected behaviour until one does.
 
 What a person reads is one catalog sentence per phase, `activity.compile.laneExpired.{prefix|stalled|emit}`,
 with every reading passed as a named argument. The sentence is in the viewer's language and the
