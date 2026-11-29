@@ -2745,6 +2745,37 @@ jobs:
           for m in ${STAGE_MODULES:-}; do
             cp -R "$GITHUB_WORKSPACE/cross-repo-stage/$m" "$REPO_MOUNT/"
           done
+          # ── CROSS-REPOSITORY SHARED SOURCE (`shared=@X/…`, X shipped by ANOTHER repository) ──
+          # The mesh resolves `shared=@Process/Source` against whatever installed `Process`, but the
+          # `compile` below reads ONLY this mount — the upstream seed rides the GATE call, never the
+          # compile (see "The seed rides the GATE call only" below). So a NodeType naming an upstream
+          # package's source compiled a SHORT set and failed CS0246 (MeshWeaver.Reinsurance PR #343,
+          # 2026-11-28: Underwriting/Submission → Plugins' Process/Source, `ProcessRule<>`). Stage
+          # exactly the named subtrees (+ the package's index.json) FROM THE SEED — the publication
+          # this gate installs — into the mount for the compile, and take them out again before the
+          # gate, which installs the package whole from the seed as the upstream it is. Before the
+          # bake key, so a prepared bake and its shards key the same tree. A spec no seed bundle
+          # carries is RED naming it, never a quietly shorter compile.
+          UPSTREAM_STAGED=""
+          US_PY="${RUNNER_TEMP:-/tmp}/upstream-sources.py"
+          "$RUNNER_TEMP/mw-core-file" "${SCRIPTS_REF}" ".github/scripts/upstream-sources.py" > "$US_PY" \
+            || { echo "::error::could not fetch upstream-sources.py at ${SCRIPTS_REF} from Systemorph/MeshWeaver"; exit 1; }
+          US_NEEDED="$(python3 "$US_PY" needed --repo "$REPO_MOUNT")"
+          if [ -n "$US_NEEDED" ]; then
+            printf 'cross-repository sources named by this tree:\n%s\n' "$US_NEEDED"
+            if [ -z "${SEED_DIR:-}" ]; then
+              echo "::error title=Unresolved cross-repository source::a NodeType here names another repository's source (above), but this gate has no upstream seed to take it from — set the lane's upstream-seed to the publication that ships the package (or stage the package with stage-modules)."
+              exit 1
+            fi
+            US_OUT="${RUNNER_TEMP:-/tmp}/upstream-sources"; rm -rf "$US_OUT"
+            python3 "$US_PY" stage --repo "$REPO_MOUNT" --out "$US_OUT" --bundles "$SEED_DIR"
+            for d in "$US_OUT"/*/; do
+              [ -d "$d" ] || continue
+              pkg="$(basename "$d")"
+              cp -R "$d" "$REPO_MOUNT/$pkg"
+              UPSTREAM_STAGED="$UPSTREAM_STAGED $pkg"
+            done
+          fi
           OWN_BAKE="${RUNNER_TEMP:-/tmp}/own-bake"; mkdir -p "$OWN_BAKE"; chmod 777 "$OWN_BAKE"
           if [ "$MODE" = volume ]; then
             P_REPO="$REPO_MOUNT"; P_BAKE="$OWN_BAKE"; P_SEED="$OWN_BAKE"
@@ -2939,6 +2970,12 @@ jobs:
             --app "$P_APP" --shared-frameworks "$P_SHARED" \
             "${ALLOW_ARGS[@]}" "${WARN_ARGS[@]}" "${DYN_ARGS[@]}" ${MODULE_ARGS:-} --output "$P_BAKE" --source-sha "$GITHUB_SHA" "${CACHE_ARGS[@]}"
           fi
+          # The staged upstream source served the compile only: out of the mount (the gate installs
+          # the package whole from the seed) and out of the bake (it is the upstream's, never re-emitted).
+          for pkg in $UPSTREAM_STAGED; do
+            rm -rf "${REPO_MOUNT:?}/$pkg"
+            rm -f "$OWN_BAKE/$pkg.zip"
+          done
           [ -s "$OWN_BAKE/framework-mvid.txt" ] || { echo "::error::compile ran but wrote no bake identity — the bake stage regressed (or the image predates the compile verb; pin ≥ 77bc5f1)"; exit 1; }
           baked="$(tr -d '[:space:]' < "$OWN_BAKE/framework-mvid.txt")"
           [ "$baked" = "$TARGET_IDENTITY" ] || { echo "::error::the run's own bake is keyed to '$baked' but the portal's /app resolves '$TARGET_IDENTITY' — the compile did not run against the platform host (is --app set to the portal's /app?)"; exit 1; }

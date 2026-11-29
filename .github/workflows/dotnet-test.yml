@@ -2706,6 +2706,13 @@ jobs:
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/compile-check.py --self-test
 
+    # The other half of a cross-repository `shared=@X/…` (Reinsurance PR #343): the lanes stage the
+    # upstream package's named subtree FROM ITS SEALED PUBLICATION with this script, and a spec it
+    # cannot stage must be RED naming it — proven here offline, on synthetic bundles and a stub registry.
+    - name: "Cross-repository sources are staged from the seal, and an unresolvable one is RED (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/upstream-sources.py --self-test
+
     # 🚨 A plain `git diff --name-only` C-QUOTES a non-ASCII path (`"…C\303\264te…"`), and a script
     # that reads it verbatim holds a path that names no file — a refused selection
     # (MeshWeaver.Plugins#3566), a module never selected, a `.cs` silently dropped from a scan. Every
