@@ -92,7 +92,12 @@ public sealed class NodeTypeDependencyFloorReader(
                 // infrastructure, exactly as the compile that asks reads its sources.
                 : access.RunAsSystem(() => ReadRoot(root))
                     .Take(1)
-                    .Select(node => Judge(root, node, loaded, hub.JsonSerializerOptions, running)))
+                    .SelectMany(node => Judge(root, node, loaded, hub.JsonSerializerOptions, running) is { } unmet
+                        ? Observable.Return<string?>(unmet)
+                        // 🚨 A CONTENT-ONLY requirement (a package that ships no module, so nothing
+                        // is ever loaded for it) is judged against the version its own package root
+                        // declares on this mesh — see JudgeContentOnly.
+                        : JudgeContentRequirements(access, root, node, loaded)))
             .DefaultIfEmpty(null)
             .Take(1)
             .Timeout(budget, Observable.Throw<string?>(new TimeoutException(
@@ -105,6 +110,150 @@ public sealed class NodeTypeDependencyFloorReader(
                     nodeTypePath, root);
                 return Observable.Return<string?>(null);
             });
+    }
+
+    /// <summary>
+    /// The content-only half of the floor (memex-cloud 2026-11-29): each requirement of the package
+    /// root whose dependency has NO loaded module here is judged against the version the
+    /// dependency's own package root declares on this mesh (<see cref="JudgeContentOnly"/>). Reads
+    /// only those dependency roots, and only when the package declares such a requirement.
+    /// </summary>
+    private IObservable<string?> JudgeContentRequirements(
+        AccessService access, string root, MeshNode? rootNode,
+        IReadOnlyDictionary<string, LoadedPackageModule> loaded)
+    {
+        var contentOnly = RequiresOf(rootNode, hub.JsonSerializerOptions)
+            .Where(r => PackageRequirement.DependencyId(r) is { Length: > 0 } id
+                        && !loaded.Keys.Any(k => string.Equals(k, id, StringComparison.OrdinalIgnoreCase)))
+            .ToImmutableList();
+        if (contentOnly.IsEmpty)
+            return Observable.Return<string?>(null);
+        // One read per distinct dependency, however many requirements name it.
+        var dependencies = contentOnly
+            .Select(PackageRequirement.DependencyId)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToImmutableList();
+        return dependencies.ToObservable()
+            .SelectMany(id => access.RunAsSystem(() => ReadRoot(id))
+                .Take(1)
+                .DefaultIfEmpty(null)
+                .Select(dependencyRoot => (id, dependencyRoot)))
+            .ToList()
+            .Select(read =>
+            {
+                var roots = read.ToImmutableDictionary(p => p.id, p => p.dependencyRoot, StringComparer.OrdinalIgnoreCase);
+                return JudgeContentOnly(root, [.. contentOnly.Select(r =>
+                    (r, roots.GetValueOrDefault(PackageRequirement.DependencyId(r))))], hub.JsonSerializerOptions);
+            });
+    }
+
+    /// <summary>
+    /// 🚨 <b>A requirement on a CONTENT-ONLY package is judged too</b> (memex-cloud 2026-11-29). A
+    /// package such as <c>Process</c> ships node sources and no module, so nothing is ever LOADED for
+    /// it and the loaded-module reading abstained — "absent means not judged". Underwriting 4.6
+    /// declares <c>Process@^4.4.0</c>; its sync source advanced it while the instance served
+    /// Process 4.3 (the 4.4 update held on its platform floor). Its NodeTypes compiled against the
+    /// older Process, failed CS1061/CS0117 on exactly the members 4.4 ships
+    /// (<c>RequiresRole</c>, <c>HeldRoles</c>, <c>MenuOffers</c>) and PARKED — the record said
+    /// "this code does not compile" about code that compiles wherever the requirement is met.
+    ///
+    /// <para><b>The rule.</b> The version the dependency's package root declares on this mesh
+    /// (<c>content.version</c> — written by its import or install, and the version its sources ARE)
+    /// is judged against the range. A two-part series (<c>4.3</c>) stands for any release of it, so
+    /// it is refused only when NO release of that series could satisfy the range. A refusal is the
+    /// same availability non-verdict as an unmet module floor: Unavailable, never Error, never
+    /// parked, and the last good build keeps its coordinates until the dependency lands.</para>
+    ///
+    /// <para>Abstains, as the rest of the floor does: no dependency root here (not installed — the
+    /// install gate's case), a root that declares no version, or a range or version that cannot be
+    /// read. Pure.</para>
+    /// </summary>
+    /// <param name="root">The requiring package's root, for the sentence.</param>
+    /// <param name="requirements">Each content-only requirement with its dependency's root as read
+    /// (null when it could not be read or does not exist).</param>
+    /// <param name="options">The reading hub's serializer options.</param>
+    public static string? JudgeContentOnly(
+        string root, IReadOnlyList<(string Requirement, MeshNode? DependencyRoot)> requirements,
+        JsonSerializerOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(requirements);
+        foreach (var (requirement, dependencyRoot) in requirements)
+        {
+            if (VersionOf(dependencyRoot, options) is not { } version || !IsOrderable(version))
+                continue;
+            bool? satisfied;
+            try
+            {
+                satisfied = SeriesSatisfies(PackageRequirement.RangeOf(requirement), version);
+            }
+            catch (ArgumentException)
+            {
+                satisfied = null;
+            }
+            if (satisfied == false)
+                return $"package '{root}' requires {requirement.Trim()}, but this mesh holds package "
+                       + $"'{PackageRequirement.DependencyId(requirement)}' at {version} (content only — no module), "
+                       + "which does not satisfy it";
+        }
+        return null;
+    }
+
+    /// <summary>Whether <paramref name="version"/> is a numeric <c>MAJOR.MINOR[.PATCH]</c>, optionally
+    /// with a pre-release or build suffix — the only shape this rule orders. Pure.</summary>
+    private static bool IsOrderable(string version)
+    {
+        var core = version;
+        var cut = core.IndexOfAny(['-', '+']);
+        if (cut >= 0)
+            core = core[..cut];
+        var parts = core.Split('.');
+        return parts.Length is 2 or 3 && parts.All(p => p.Length > 0 && p.All(char.IsAsciiDigit));
+    }
+
+    /// <summary>
+    /// Whether <paramref name="version"/> satisfies <paramref name="range"/>, where a bare two-part
+    /// series (<c>4.3</c>) stands for ANY release of it: false only when no release of the series
+    /// could satisfy the range. An open range (<c>^</c>, <c>~</c>, <c>&gt;=</c>, <c>&gt;</c>) is judged
+    /// at the series' highest patch; an exact pin (<c>4.4.2</c>, <c>=4.4.2</c>) is met by the series
+    /// that carries it, judged on MAJOR.MINOR alone. A full version is judged as it is. Pure.
+    /// </summary>
+    private static bool? SeriesSatisfies(string range, string version)
+    {
+        var parts = version.Split('.');
+        if (parts.Length != 2)
+            return PackageRequirement.Satisfies(range, version);
+        var constraint = range.Trim();
+        var open = constraint.Length == 0 || constraint == "*" || constraint[0] is '^' or '~' or '>';
+        if (open)
+            return PackageRequirement.Satisfies(constraint, $"{version}.999999");
+        var pin = (constraint.StartsWith('=') ? constraint[1..] : constraint).Trim();
+        var cut = pin.IndexOfAny(['-', '+']);
+        var pinParts = (cut >= 0 ? pin[..cut] : pin).Split('.');
+        if (pinParts.Length < 2 || !pinParts.All(p => p.Length > 0 && p.All(char.IsAsciiDigit)))
+            return null;
+        return int.Parse(pinParts[0]) == int.Parse(parts[0]) && int.Parse(pinParts[1]) == int.Parse(parts[1]);
+    }
+
+    /// <summary>
+    /// The <c>version</c> a package root's content declares (camel or Pascal case, typed or untyped
+    /// content), or null when it declares none or the value is not a string. Pure.
+    /// </summary>
+    /// <param name="root">The package root node, or null when it could not be read.</param>
+    /// <param name="options">The reading hub's serializer options.</param>
+    public static string? VersionOf(MeshNode? root, JsonSerializerOptions options)
+    {
+        if (root?.Content is not { } content)
+            return null;
+        var element = content is JsonElement json
+            ? json
+            : JsonSerializer.SerializeToElement(content, content.GetType(), options);
+        if (element.ValueKind != JsonValueKind.Object)
+            return null;
+        if (!(element.TryGetProperty("version", out var version)
+              || element.TryGetProperty("Version", out version))
+            || version.ValueKind != JsonValueKind.String)
+            return null;
+        return version.GetString() is { } text && !string.IsNullOrWhiteSpace(text) ? text.Trim() : null;
     }
 
     /// <summary>

@@ -91,6 +91,129 @@ public class ACompileDependencyFloorReadsThePackageRootTest(ITestOutputHelper ou
             "a dependency with no loaded version here is NOT JUDGED — absent is never 'unmet'");
     }
 
+    private static MeshNode DependencyRoot(string id, string? version) =>
+        new(id) { NodeType = "Store/Plugin", Content = JsonSerializer.SerializeToElement(new { version }) };
+
+    /// <summary>
+    /// 🚨 The measured case of 2026-11-29 on memex-cloud: Underwriting 4.6 declares
+    /// <c>Process@^4.4.0</c>, Process ships NO module (nothing is ever loaded for it), and the
+    /// instance held Process at 4.3. The loaded-module reading abstained, the type compiled against
+    /// Process 4.3 and parked on CS1061 <c>RequiresRole</c>. The content-only reading must refuse it,
+    /// naming the requirement and the version the mesh holds; the series 4.4 and 4.5 clear it.
+    /// </summary>
+    [Fact]
+    public void AContentOnlyRequirement_IsJudgedAgainstTheDependencysRootVersion()
+    {
+        var options = Mesh.JsonSerializerOptions;
+        var unmet = NodeTypeDependencyFloorReader.JudgeContentOnly(
+            "Underwriting", [("Process@^4.4.0", DependencyRoot("Process", "4.3"))], options);
+        unmet.Should().NotBeNull("Process 4.3 cannot satisfy ^4.4.0 — the compile must not run");
+        unmet!.Should().Contain("package 'Underwriting'").And.Contain("Process@^4.4.0").And.Contain("4.3");
+
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting", [("Process@^4.4.0", DependencyRoot("Process", "4.4"))], options)
+            .Should().BeNull("the series 4.4 satisfies ^4.4.0");
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting", [("Process@^4.4.2", DependencyRoot("Process", "4.4"))], options)
+            .Should().BeNull("a two-part series stands for its highest patch — 4.4.x may be 4.4.2 or later");
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting", [("Process@^4.4.0", DependencyRoot("Process", "5.0.1"))], options)
+            .Should().NotBeNull("a new MAJOR is outside a caret range");
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting", [("Process@^4.4.0", DependencyRoot("Process", "4.3.9"))], options)
+            .Should().NotBeNull("a full version below the floor is refused");
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting", [("Process@4.4.2", DependencyRoot("Process", "4.4"))], options)
+            .Should().BeNull("an exact pin is met by the series that carries it (review on #8680)");
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting", [("Process@=4.4.2", DependencyRoot("Process", "4.3"))], options)
+            .Should().NotBeNull("an exact pin outside the series is refused");
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting",
+                [("Process@^4.1.0", DependencyRoot("Process", "4.3")), ("Process@^4.4.0", DependencyRoot("Process", "4.3"))],
+                options)
+            .Should().Contain("Process@^4.4.0", "every requirement on the dependency is judged, not only the first");
+    }
+
+    [Fact]
+    public void AContentOnlyRequirement_Abstains_WhereThereIsNothingToJudge()
+    {
+        var options = Mesh.JsonSerializerOptions;
+        NodeTypeDependencyFloorReader.JudgeContentOnly("Underwriting", [("Process@^4.4.0", null)], options)
+            .Should().BeNull("no dependency root here is the install gate's case, not a compile verdict");
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting", [("Process@^4.4.0", DependencyRoot("Process", null))], options)
+            .Should().BeNull("a root that declares no version is not judged");
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting", [("Process", DependencyRoot("Process", "4.3"))], options)
+            .Should().BeNull("a requirement without a range is met by any version");
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting", [("Process@^4.4.0", DependencyRoot("Process", "not-a-version"))], options)
+            .Should().BeNull("a version that cannot be ordered is not judged");
+    }
+
+    /// <summary>
+    /// The read half of the content-only rule, through the real mesh: the dependency's package root
+    /// is read and its version judged, while a module IS loaded for something else (so the reader
+    /// reads the requiring root at all). POSITIVE ARM: a dependency root at a satisfying series
+    /// clears the same reading.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AContentOnlyRequirement_IsReadThroughTheMesh_AndASatisfyingRootClearsIt()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var dependency = $"FloorDep{suffix}";
+        var dependent = $"FloorUse{suffix}";
+        await NodeFactory.CreateNode(new MeshNode(dependency)
+        {
+            NodeType = "Space",
+            Name = "A content-only dependency",
+            State = MeshNodeState.Active,
+            Content = JsonSerializer.SerializeToElement(new { description = "content only", version = "4.3" }),
+        }).Timeout(TestTimeouts.Convergence).Await(ct);
+        await NodeFactory.CreateNode(new MeshNode(dependent)
+        {
+            NodeType = "Space",
+            Name = "A package that requires it",
+            State = MeshNodeState.Active,
+            Content = JsonSerializer.SerializeToElement(new
+            {
+                description = "a package root",
+                requires = new[] { $"{dependency}@^4.4.0" },
+            }),
+        }).Timeout(TestTimeouts.Convergence).Await(ct);
+        loaded.Set("AI", "MeshWeaver.AI", "1.40.2");
+
+        var unmet = await Settled(Reader.Unmet($"{dependent}/Offer"), ct);
+        unmet.Should().NotBeNull("the dependency's root declares 4.3, which cannot satisfy ^4.4.0");
+        unmet!.Should().Contain($"{dependency}@^4.4.0").And.Contain("4.3");
+
+        // POSITIVE ARM: the same shape over a dependency root that declares a satisfying series.
+        var landed = $"FloorLanded{suffix}";
+        var landedUser = $"FloorLandedUse{suffix}";
+        await NodeFactory.CreateNode(new MeshNode(landed)
+        {
+            NodeType = "Space",
+            Name = "A content-only dependency that landed",
+            State = MeshNodeState.Active,
+            Content = JsonSerializer.SerializeToElement(new { description = "content only", version = "4.5" }),
+        }).Timeout(TestTimeouts.Convergence).Await(ct);
+        await NodeFactory.CreateNode(new MeshNode(landedUser)
+        {
+            NodeType = "Space",
+            Name = "A package that requires it",
+            State = MeshNodeState.Active,
+            Content = JsonSerializer.SerializeToElement(new
+            {
+                description = "a package root",
+                requires = new[] { $"{landed}@^4.4.0" },
+            }),
+        }).Timeout(TestTimeouts.Convergence).Await(ct);
+        (await Settled(Reader.Unmet($"{landedUser}/Offer"), ct)).Should().BeNull(
+            "a dependency root at 4.5 satisfies ^4.4.0 — the floor is met and the compile runs");
+    }
+
     /// <summary>
     /// The read half, through the real mesh: a partition root that declares nothing (a Space) is
     /// read and abstains, and a path that names no child of a root is not judged at all.
