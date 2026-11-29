@@ -76,6 +76,8 @@ public class ModelTiersObsoleteForwardersTest
     public void AliasesAreNeverSerialized()
     {
         var json = DeploymentRecordJson.Write(new DeploymentContent { Host = "h", Ai = new AiProviders { Tiers = new ModelTiers { Coding = "m/c" } } });
-        Assert.DoesNotContain("heavy", json, StringComparison.OrdinalIgnoreCase);
+        foreach (var alias in new[] { "heavy", "standard", "light" })
+            Assert.DoesNotContain(alias, json, StringComparison.OrdinalIgnoreCase);
     }
 }
+#pragma warning restore CS0618
