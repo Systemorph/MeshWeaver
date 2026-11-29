@@ -46,7 +46,7 @@ internal static partial class PermissionEvaluator
     /// asks this, so it cannot call a role declared when the fold would not resolve it.
     /// </summary>
     internal static bool ResolvesRole(IReadOnlyList<MeshNode> roleNodes, JsonSerializerOptions options, string roleRef, string? grantScope)
-        => RoleResolution.Resolve(roleNodes, node => DeserializeRole(node, options), roleRef, grantScope, BuiltInRoles, logger: null) is not null;
+        => RoleResolution.Resolve(roleNodes, node => DeserializeRole(node, options), roleRef, grantScope, BuiltInRoles, ambiguity: null) is not null;
 
     private static readonly IReadOnlyDictionary<string, Permission> BuiltInRolePerms =
         BuiltInRoles.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.Permissions, StringComparer.Ordinal);
@@ -200,6 +200,7 @@ internal static partial class PermissionEvaluator
     private sealed record FoldServices(
         IMeshNodeStreamCache Cache,
         ILogger? Logger,
+        RoleAmbiguityLog? RoleAmbiguity,
         JsonSerializerOptions Options,
         IReadOnlyList<MeshNode> StaticNodes,
         IReadOnlyDictionary<string, PartitionAccessPolicy> StaticPolicies,
@@ -220,6 +221,7 @@ internal static partial class PermissionEvaluator
         return new FoldServices(
             hub.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>(),
             hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("MeshWeaver.Mesh.Security.PermissionEvaluator"),
+            hub.ServiceProvider.GetService<RoleAmbiguityLog>(),
             hub.JsonSerializerOptions,
             CollectStaticAccessAssignments(hub),
             CollectStaticPolicies(hub),
@@ -251,7 +253,7 @@ internal static partial class PermissionEvaluator
     private static IObservable<Permission> GetEffectivePermissionsCore(
         IMessageHub hub, string nodePath, string userId, FoldServices services, bool honourLock = true)
     {
-        var (cache, logger, options, staticNodes, staticPolicies, gates, staticGatedNodes,
+        var (cache, logger, _, options, staticNodes, staticPolicies, gates, staticGatedNodes,
             capturedContext, capturedCircuitContext) = services;
 
         // 🛡️ Hub credential (ImpersonateAsHub): ObjectId is the hub's OWN mesh address, never a
@@ -344,7 +346,7 @@ internal static partial class PermissionEvaluator
                     ? Observable.Return(rolePermsValue)
                     : Observable.Return(rolePermsValue).CombineLatest(
                         customRoleIds
-                            .Select(id => GetRole(cache, options, id, roleScopes.GetValueOrDefault(id), services.Logger).Select(r => (Id: id, Role: r)))
+                            .Select(id => GetRole(cache, options, id, roleScopes.GetValueOrDefault(id), services.RoleAmbiguity).Select(r => (Id: id, Role: r)))
                             .Merge()
                             // 🔒 Role.IsInheritable: a role declared isInheritable:false confers its
                             // permissions only where it was assigned, never on a descendant.
@@ -415,7 +417,7 @@ internal static partial class PermissionEvaluator
     private static IObservable<(ImmutableHashSet<string> RoleIds, Permission PermissionCap, Permission PublicGrant, bool Locked, ImmutableHashSet<string> LocalRoleIds, ImmutableDictionary<string, string> RoleScopes)> ObserveRoleFold(
         IMessageHub hub, string nodePath, string userId, FoldServices services, bool honourLock)
     {
-        var (cache, _, options, staticNodes, staticPolicies, gates, staticGatedNodes,
+        var (cache, _, _, options, staticNodes, staticPolicies, gates, staticGatedNodes,
             capturedContext, capturedCircuitContext) = services;
         return Observable.CombineLatest(
                 ObserveEffectiveAssignments(hub, cache, nodePath, staticNodes),
@@ -552,7 +554,7 @@ internal static partial class PermissionEvaluator
                 if (candidates.IsEmpty)
                     return Observable.Return((Locked: false, Held: false));
                 return candidates
-                    .Select(id => GetRole(services.Cache, services.Options, id, state.RoleScopes.GetValueOrDefault(id), services.Logger).Select(role => ConfersAt(role, id, state.LocalRoleIds)))
+                    .Select(id => GetRole(services.Cache, services.Options, id, state.RoleScopes.GetValueOrDefault(id), services.RoleAmbiguity).Select(role => ConfersAt(role, id, state.LocalRoleIds)))
                     .Merge()
                     .Any(confers => confers)
                     .Select(held => (Locked: false, Held: held));
@@ -572,7 +574,7 @@ internal static partial class PermissionEvaluator
         // No grant scope: only Role/{id} and an explicit path resolve, never a same-id node
         // somewhere in the mesh (RoleResolution).
         return GetRole(hub.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>(), hub.JsonSerializerOptions, roleId,
-            grantScope: null, hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("MeshWeaver.Mesh.Security.PermissionEvaluator"));
+            grantScope: null, hub.ServiceProvider.GetService<RoleAmbiguityLog>());
     }
 
     /// <summary>
@@ -585,7 +587,7 @@ internal static partial class PermissionEvaluator
     /// role confers.</para>
     /// </summary>
     private static IObservable<Role?> GetRole(IMeshNodeStreamCache cache, JsonSerializerOptions options, string roleId,
-        string? grantScope, ILogger? logger)
+        string? grantScope, RoleAmbiguityLog? ambiguity)
     {
         if (string.IsNullOrEmpty(roleId))
             return Observable.Return<Role?>(null);
@@ -595,7 +597,7 @@ internal static partial class PermissionEvaluator
         return ObserveAllRoleNodes(cache, options)
             .Take(1)
             .Select(nodes => RoleResolution.Resolve(
-                nodes, node => DeserializeRole(node, options), roleId, grantScope, BuiltInRoles, logger));
+                nodes, node => DeserializeRole(node, options), roleId, grantScope, BuiltInRoles, ambiguity));
     }
 
     public static IObservable<Role> GetRoles(IMessageHub hub)
