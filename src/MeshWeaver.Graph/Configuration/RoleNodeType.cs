@@ -81,32 +81,30 @@ public static class RoleNodeType
         "</svg>";
 
     /// <summary>
-    /// Provides the built-in roles as static MeshNodes
-    /// so they appear in query results regardless of scope.
-    /// </summary>
-    /// <summary>
     /// The deployment record's declared access grants (<see cref="DeclaredAccessGrants"/>) as static
-    /// <c>AccessAssignment</c> nodes, read from the configuration on every call so a reloaded configuration takes effect
-    /// for the next evaluation. Computed, never stored: an entry the record drops is simply no longer produced.
+    /// <c>AccessAssignment</c> nodes. Read ONCE, at the first evaluation: <c>GetStaticNodes</c> runs on every permission
+    /// fold's entry, and the grants apply at boot anyway (a record change reaches a portal by a roll). Computed, never
+    /// stored: an entry the record drops is simply not produced by the next boot. Malformed entries are refused by name,
+    /// once.
     /// </summary>
     private sealed class DeclaredAccessGrantsProvider(IServiceProvider services) : IStaticNodeProvider
     {
-        private readonly ILogger? logger = services.GetService<ILoggerFactory>()?.CreateLogger("MeshWeaver.Mesh.Security.DeclaredAccessGrants");
-        private string reported = "";
-
-        public IEnumerable<MeshNode> GetStaticNodes()
+        private readonly Lazy<MeshNode[]> nodes = new(() =>
         {
             var (grants, problems) = DeclaredAccessGrants.Read(services.GetService<IConfiguration>());
-            // a malformed entry is refused by NAME, once per distinct report (this runs on every fold entry)
-            var report = string.Join("\n", problems);
-            if (report.Length > 0 && !string.Equals(report, reported, StringComparison.Ordinal))
-                foreach (var p in problems)
-                    logger?.LogError("[DeclaredAccessGrants] REFUSED {Problem}", p);
-            reported = report;
-            return grants.Select(DeclaredAccessGrants.ToNode);
-        }
+            var logger = services.GetService<ILoggerFactory>()?.CreateLogger("MeshWeaver.Mesh.Security.DeclaredAccessGrants");
+            foreach (var p in problems)
+                logger?.LogError("[DeclaredAccessGrants] REFUSED {Problem}", p);
+            return grants.Select(DeclaredAccessGrants.ToNode).ToArray();
+        });
+
+        public IEnumerable<MeshNode> GetStaticNodes() => nodes.Value;
     }
 
+    /// <summary>
+    /// Provides the built-in roles as static MeshNodes
+    /// so they appear in query results regardless of scope.
+    /// </summary>
     private class BuiltInRolesProvider : IStaticNodeProvider
     {
         private static readonly MeshNode[] Nodes =

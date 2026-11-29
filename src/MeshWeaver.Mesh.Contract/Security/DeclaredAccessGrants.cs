@@ -39,10 +39,15 @@ public static class DeclaredAccessGrants
     /// <summary>The configuration section (<c>Access__DeclaredGrants</c> in the environment).</summary>
     public const string SectionKey = "Access:DeclaredGrants";
 
+    /// <summary>The built-in roles a record may never declare: they administer, and administration has its own owners.</summary>
+    public static readonly ImmutableHashSet<string> PrivilegedRoles = ImmutableHashSet.Create(StringComparer.OrdinalIgnoreCase, "Admin", "PlatformAdmin");
+
     /// <summary>The <c>governedBy</c> provenance every computed assignment carries: the record entry it came from.</summary>
     public const string ProvenancePrefix = "record:Access:DeclaredGrants:";
 
-    /// <summary>The entries of <paramref name="configuration"/>, and every entry refused with the reason, by index. Pure.</summary>
+    /// <summary>The entries of <paramref name="configuration"/>, and every entry refused with the reason, by index: no role, not
+    /// exactly one subject, a scope that is not '/' or a plain node path ('.', '..', '_' segments refused), Anonymous, an
+    /// administering role (<see cref="PrivilegedRoles"/>) or the Admin partition. Pure.</summary>
     public static (ImmutableList<DeclaredAccessGrant> Grants, ImmutableList<string> Problems) Read(IConfiguration? configuration)
     {
         var grants = ImmutableList<DeclaredAccessGrant>.Empty;
@@ -69,6 +74,9 @@ public static class DeclaredAccessGrants
                 : subjects.Count != 1 ? "must name exactly one subject: a user, a group, or allMembers"
                 : scope is null ? $"scope '{entry["Scope"]}' is not '/' or a node path"
                 : subjects[0] == WellKnownUsers.Anonymous ? "may not grant to anonymous visitors"
+                : PrivilegedRoles.Contains(role) ? $"may not grant '{role}': administration is never declared on a record (Auth:GlobalAdmins and governed activities own it)"
+                : scope == PermissionEvaluator.AdminScope || scope!.StartsWith(PermissionEvaluator.AdminScope + "/", StringComparison.Ordinal)
+                    ? "may not grant on the Admin partition"
                 : null;
             if (why is not null)
                 problems = problems.Add($"Access:DeclaredGrants:{index}: {why}");
@@ -132,7 +140,7 @@ public static class DeclaredAccessGrants
             return "";
         s = s.Trim('/');
         var segments = s.Split('/');
-        return segments.Any(x => x.Length == 0 || x.StartsWith('_') || x.Contains(' ')) ? null : s;
+        return segments.Any(x => x.Length == 0 || x.StartsWith('_') || x.Contains(' ') || x is "." or "..") ? null : s;
     }
 
     private sealed class ListEquality : IEqualityComparer<ImmutableList<string>>
