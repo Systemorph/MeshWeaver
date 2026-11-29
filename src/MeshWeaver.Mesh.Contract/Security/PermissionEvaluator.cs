@@ -39,6 +39,15 @@ internal static partial class PermissionEvaluator
     /// <summary>Whether <paramref name="roleId"/> is a built-in role (Admin, Editor, Viewer, Commenter, PlatformAdmin).</summary>
     internal static bool IsBuiltInRole(string roleId) => BuiltInRoles.ContainsKey(roleId);
 
+    /// <summary>
+    /// Whether <paramref name="roleRef"/>, granted at <paramref name="grantScope"/>, resolves to a role in
+    /// <paramref name="roleNodes"/> by the fold's own rule (<see cref="RoleResolution"/>): built in, named by path,
+    /// declared at <c>Role/{id}</c>, or declared at or above the scope. A diagnostic that reports an undeclared role
+    /// asks this, so it cannot call a role declared when the fold would not resolve it.
+    /// </summary>
+    internal static bool ResolvesRole(IReadOnlyList<MeshNode> roleNodes, JsonSerializerOptions options, string roleRef, string? grantScope)
+        => RoleResolution.Resolve(roleNodes, node => DeserializeRole(node, options), roleRef, grantScope, BuiltInRoles, logger: null) is not null;
+
     private static readonly IReadOnlyDictionary<string, Permission> BuiltInRolePerms =
         BuiltInRoles.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.Permissions, StringComparer.Ordinal);
 
