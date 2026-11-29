@@ -166,6 +166,7 @@ public static class PluginGateRunner
                 // assemblies stamp their compiles) - see SeedPackages for the failure this ends.
                 .Select(snapshot => SeedPackages.Materialize(snapshot, options.Seed, options.Output))
                 .SelectMany(m => LocalNodeRepo.DiscoverPackages(m.Snapshot)
+                    .Select(discovered => InstallableClosure(options, m, discovered))
                     .SelectMany(packages => RunPackages(harness, options, m.Snapshot, packages, m.UpstreamIds)
                         // The bake artifact rides the compile the gate just performed (#1660 WS1):
                         // persisting is part of the run, INSIDE the outer Catch, so a bake fault is
@@ -193,6 +194,30 @@ public static class PluginGateRunner
                     new GateReport([]) { FatalError = $"{ex.GetType().Name}: {ex.Message}" }))
                 .Finally(harness.Dispose);
         });
+
+    /// <summary>
+    /// Drops the seed's upstream packages that none of this repo's packages reaches — see
+    /// <see cref="SeedPackages.NeededUpstream"/>. The repo's own packages are never dropped, and the
+    /// line printed names how many upstreams were left out, so the narrowing is visible in every log.
+    /// </summary>
+    private static IReadOnlyList<PackageManifest> InstallableClosure(
+        GateOptions options, SeedPackages.Materialized m, IReadOnlyList<PackageManifest> discovered)
+    {
+        if (m.UpstreamIds.Count == 0)
+            return discovered;
+        var needed = SeedPackages.NeededUpstream(discovered, m.Snapshot, m.UpstreamIds);
+        var kept = discovered
+            .Where(p => !m.UpstreamIds.Contains(p.Id) || needed.Contains(p.Id))
+            .ToList();
+        var dropped = discovered.Count - kept.Count;
+        var notInstalled = m.UpstreamIds.Except(needed).OrderBy(x => x, StringComparer.Ordinal).ToList();
+        options.Output.WriteLine(
+            $"seed: installing {needed.Count} of {m.UpstreamIds.Count} upstream package(s), the closure "
+            + "this repo's packages reach"
+            + (needed.Count > 0 ? $" — installing: {string.Join(", ", needed.OrderBy(x => x, StringComparer.Ordinal))}." : ".")
+            + (dropped > 0 ? $" Not installed ({dropped}, reached by no edge): {string.Join(", ", notInstalled)}." : ""));
+        return kept;
+    }
 
     /// <summary>
     /// Folds the bake-consumption verdict into the report: prints what was adopted, and turns a

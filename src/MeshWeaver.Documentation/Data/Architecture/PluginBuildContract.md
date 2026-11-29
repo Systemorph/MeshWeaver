@@ -52,6 +52,22 @@ Consuming a bake is checked **before the mesh boots**, and a problem there is a 
 (exit 2), not a red gate — precisely so "I could not consume this" can never be mistaken for
 "I consumed it and all is well".
 
+**The gate installs the upstream CLOSURE, not the whole publication** (2026-11-29).
+`SeedPackages.NeededUpstream` keeps only the upstream packages that the repo's own packages reach
+over `LocalNodeRepo.DependencyMap`. Those are the runtime's three edge kinds: `requires` (ranged or
+not), source/tests queries and nodeType-by-path. Every other bundle is left out, and the log says
+so: `seed: installing N of M upstream package(s) …`.
+
+Before this change every bundle was installed, one after another. MeshWeaver.Reinsurance PR run
+46170599971 installed 51 upstream packages for a 6-package mount, which took 87 s of 122 s. The
+runtime closure of all 16 Reinsurance packages reaches 10 of those 51. That cost grew with every
+package the upstream added.
+
+Upstream packages are never gated here, so no verdict is lost. If an own package depends on an
+upstream package through no edge, it fails at install or render, by name.
+`SeedInstallsOnlyTheClosureTest` holds the property: 200 more upstream packages change nothing the
+repo installs.
+
 ### What the tester reads from the mount
 
 Before it discovers a single package, `mw-plugin-test` sweeps the mounted tree into one snapshot
