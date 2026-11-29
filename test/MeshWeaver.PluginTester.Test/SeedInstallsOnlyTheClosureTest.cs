@@ -1,5 +1,3 @@
-#pragma warning disable CS1591
-
 using System.Collections.Immutable;
 using System.Linq;
 using MeshWeaver.GitSync;

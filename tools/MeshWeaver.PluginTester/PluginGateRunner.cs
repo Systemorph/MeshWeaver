@@ -210,11 +210,12 @@ public static class PluginGateRunner
             .Where(p => !m.UpstreamIds.Contains(p.Id) || needed.Contains(p.Id))
             .ToList();
         var dropped = discovered.Count - kept.Count;
+        var notInstalled = m.UpstreamIds.Except(needed).OrderBy(x => x, StringComparer.Ordinal).ToList();
         options.Output.WriteLine(
-            $"seed: installing {needed.Count} of {m.UpstreamIds.Count} upstream package(s) — the closure "
+            $"seed: installing {needed.Count} of {m.UpstreamIds.Count} upstream package(s), the closure "
             + "this repo's packages reach"
-            + (dropped > 0 ? $"; {dropped} reached by no edge are not installed" : "")
-            + (needed.Count > 0 ? $": {string.Join(", ", needed.OrderBy(x => x, StringComparer.Ordinal))}" : ""));
+            + (needed.Count > 0 ? $" — installing: {string.Join(", ", needed.OrderBy(x => x, StringComparer.Ordinal))}." : ".")
+            + (dropped > 0 ? $" Not installed ({dropped}, reached by no edge): {string.Join(", ", notInstalled)}." : ""));
         return kept;
     }
 
