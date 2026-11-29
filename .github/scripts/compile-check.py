@@ -295,6 +295,11 @@ def write_report(path: Path, verdict: dict, result: dict, *, gate_fail: bool, sc
         # like `main` moves; the sha in the report is what the verdict is about.
         "content": {"repository": os.environ.get("MW_CONTENT_REPOSITORY", ""),
                     "sha": os.environ.get("MW_CONTENT_SHA", "")},
+        # Cross-repo packages staged beside the content (stage-modules) are part of the tree
+        # judged, so the commit they came from is part of the verdict. Absent when none staged.
+        **({"stage": {"repository": os.environ["MW_STAGE_REPOSITORY"],
+                      "sha": os.environ.get("MW_STAGE_SHA", "")}}
+           if os.environ.get("MW_STAGE_REPOSITORY") else {}),
         "gate_fail": bool(gate_fail),
         "scope": "full" if scope is None else list(scope),
         "types": len(result),
@@ -2345,8 +2350,16 @@ def _self_test() -> int:
             got = json.loads(rep.read_text(encoding="utf-8"))
             if got.get("content") != {"repository": "Systemorph/Fixture", "sha": "abc1234"}:
                 failures.append(f"  report: content repository/sha not recorded: {got.get('content')!r}")
+            if "stage" in got:
+                failures.append(f"  report: a stage entry without staging: {got.get('stage')!r}")
+            os.environ["MW_STAGE_REPOSITORY"] = "Systemorph/Stage"; os.environ["MW_STAGE_SHA"] = "def5678"
+            write_report(rep, v, result, gate_fail=True, scope=None, elapsed=1)
+            got = json.loads(rep.read_text(encoding="utf-8"))
+            if got.get("stage") != {"repository": "Systemorph/Stage", "sha": "def5678"}:
+                failures.append(f"  report: stage repository/sha not recorded: {got.get('stage')!r}")
         finally:
             del os.environ["MW_CONTENT_REPOSITORY"]; del os.environ["MW_CONTENT_SHA"]
+            os.environ.pop("MW_STAGE_REPOSITORY", None); os.environ.pop("MW_STAGE_SHA", None)
         green = {"Pkg/Fine": ("ok", [])}
         write_report(rep, evaluate_gate(green, {}, {"Pkg/Fine": frozenset()}), green,
                      gate_fail=False, scope=["Pkg"], elapsed=1)
