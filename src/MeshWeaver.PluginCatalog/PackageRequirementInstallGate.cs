@@ -84,13 +84,19 @@ internal static class PackageRequirementInstallGate
                 if (direct.All(installed.Contains))
                     return proceed();
                 return source.ListPackages(sourceRef).Take(1)
+                    .Select(catalog => (Catalog: (IReadOnlyList<PackageManifest>?)catalog, Failure: (string?)null))
                     .Catch((Exception ex) =>
                     {
                         logger?.LogWarning(ex,
                             "Package update: listing the source to resolve the requirements of {Id} failed.", pkg.Id);
-                        return Observable.Return<IReadOnlyList<PackageManifest>>([]);
+                        return Observable.Return((Catalog: (IReadOnlyList<PackageManifest>?)null, Failure: (string?)ex.Message));
                     })
-                    .SelectMany(catalog => InstallThenProceed(pkg, record, direct, installed, catalog, logger, proceed, seams));
+                    // A listing that FAULTED is not a source that does not offer the package: hold with
+                    // that truthful reason instead of reading an empty catalog.
+                    .SelectMany(listed => listed.Catalog is null
+                        ? Held(pkg, record, logger, seams, direct.First(d => !installed.Contains(d)),
+                            $"listing the package source failed: {listed.Failure}")
+                        : InstallThenProceed(pkg, record, direct, installed, listed.Catalog, logger, proceed, seams));
             });
         });
     }
@@ -139,7 +145,7 @@ internal static class PackageRequirementInstallGate
             }
             catch (InvalidOperationException ex)
             {
-                return Held(pkg, record, logger, seams, direct.First(d => !have.Contains(d)), ex.Message);
+                return Held(pkg, record, logger, seams, direct.FirstOrDefault(d => !have.Contains(d)) ?? direct[0], ex.Message);
             }
 
             logger?.LogWarning(

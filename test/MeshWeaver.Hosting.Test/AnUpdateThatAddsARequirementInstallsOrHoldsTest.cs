@@ -32,6 +32,15 @@ public class AnUpdateThatAddsARequirementInstallsOrHoldsTest
             Observable.Return((IReadOnlyList<PackageFile>)[]);
     }
 
+    private sealed class FaultingSource : IPackageSource
+    {
+        public IObservable<IReadOnlyList<PackageManifest>> ListPackages(string gitRef) =>
+            Observable.Throw<IReadOnlyList<PackageManifest>>(new InvalidOperationException("listing down"));
+
+        public IObservable<IReadOnlyList<PackageFile>> FetchPackageFiles(PackageManifest package, string gitRef) =>
+            Observable.Return((IReadOnlyList<PackageFile>)[]);
+    }
+
     private sealed class Rig(IEnumerable<PackageManifest> installed, Func<PackageManifest, bool>? failInstall = null)
     {
         private readonly Dictionary<string, PackageManifest> records = installed.ToDictionary(p => p.Id);
@@ -122,5 +131,19 @@ public class AnUpdateThatAddsARequirementInstallsOrHoldsTest
         Assert.Equal(2, rig2.Proceeded);
         Assert.Empty(rig2.Installed);
         Assert.Empty(rig2.Holds);
+    }
+
+    [Fact]
+    public async Task AFailedListing_HoldsWithATruthfulReason_NotNotOffered()
+    {
+        var update = Pkg("Underwriting", "u2", "Process@^1.0.0");
+        var rig = new Rig([Pkg("Underwriting", "u1")]);
+
+        await Run(rig, new FaultingSource(), update);
+
+        var hold = Assert.Single(rig.Holds);
+        Assert.Contains("listing", hold.NotInstalledBecause);
+        Assert.DoesNotContain("does not offer", hold.NotInstalledBecause);
+        Assert.Equal(0, rig.Proceeded);
     }
 }
