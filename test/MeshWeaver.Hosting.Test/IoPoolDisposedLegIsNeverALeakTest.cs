@@ -7,6 +7,14 @@ using Xunit;
 
 namespace MeshWeaver.Hosting.Test;
 
+/// <summary>A one-way signal read by spinning (never a parked wait).</summary>
+internal sealed class Flag
+{
+    private int _set;
+    public void Set() => Volatile.Write(ref _set, 1);
+    public bool Wait(TimeSpan budget) => SpinWait.SpinUntil(() => Volatile.Read(ref _set) == 1, budget);
+}
+
 /// <summary>
 /// #8510 / #8430 — at a silo stop a pool named legs as unowned although their owner HAD released them
 /// (a layout area's init render, 17 navigation probes). A leg its subscriber disposed is owned; the pool's
@@ -30,14 +38,14 @@ public class IoPoolDisposedLegIsNeverALeakTest
         return (registry, (IoPool)registry.Get(IoPoolNames.Query));
     }
 
-    private static IObservable<int> OpenSource(Action teardown, ManualResetEventSlim opened)
+    private static IObservable<int> OpenSource(Action teardown, Flag opened)
         => Observable.Create<int>(_ =>
         {
             opened.Set();
             return Disposable.Create(teardown);
         });
 
-    private static void AwaitAttached(IoPool pool, ManualResetEventSlim opened)
+    private static void AwaitAttached(IoPool pool, Flag opened)
     {
         Assert.True(opened.Wait(Timeout10), "precondition: the pooled source was opened");
         Assert.True(SpinWait.SpinUntil(() => pool.CurrentInFlight == 0, Timeout10),
@@ -49,7 +57,7 @@ public class IoPoolDisposedLegIsNeverALeakTest
     {
         var (registry, pool) = NewPool();
         using var _ = registry;
-        var opened = new ManualResetEventSlim();
+        var opened = new Flag();
         var sub = pool.SubscribeThroughPool(OpenSource(
                 () => throw new ObjectDisposedException("shared connection released by its owner"), opened))
             .Subscribe(_ => { }, _ => { });
@@ -68,13 +76,13 @@ public class IoPoolDisposedLegIsNeverALeakTest
     {
         var (registry, pool) = NewPool();
         using var _ = registry;
-        var opened = new ManualResetEventSlim();
-        var walking = new ManualResetEventSlim();
-        var proceed = new ManualResetEventSlim();
+        var opened = new Flag();
+        var walking = new Flag();
+        var proceed = new Flag();
         var sub = pool.SubscribeThroughPool(OpenSource(() =>
             {
                 walking.Set();
-                Assert.True(proceed.Wait(Timeout10), "the test releases the walking dispose");
+                proceed.Wait(Timeout10); // a hang is failed by the Join assertion on the test thread
             }, opened))
             .Subscribe(_ => { }, _ => { });
         AwaitAttached(pool, opened);
@@ -101,7 +109,7 @@ public class IoPoolDisposedLegIsNeverALeakTest
     {
         var (registry, pool) = NewPool();
         using var _ = registry;
-        var opened = new ManualResetEventSlim();
+        var opened = new Flag();
         using var sub = pool.SubscribeThroughPool(OpenSource(() => { }, opened))
             .Subscribe(_ => { }, _ => { });
         AwaitAttached(pool, opened);
@@ -114,14 +122,14 @@ public class IoPoolDisposedLegIsNeverALeakTest
     public void ADisposeWhoseSourceTeardownThrows_StillReleasesTheGateRegion_SoDisposalOfThePoolCompletes()
     {
         var (registry, pool) = NewPool();
-        var opened = new ManualResetEventSlim();
+        var opened = new Flag();
         var sub = pool.SubscribeThroughPool(OpenSource(
                 () => throw new InvalidOperationException("teardown fault"), opened))
             .Subscribe(_ => { }, _ => { });
         AwaitAttached(pool, opened);
         Assert.Throws<InvalidOperationException>(() => sub.Dispose());
 
-        var disposed = new ManualResetEventSlim();
+        var disposed = new Flag();
         registry.Disposed.Subscribe(_ => disposed.Set());
         registry.Dispose();
         Assert.True(disposed.Wait(Timeout10), "the pool's disposal completed — no region was left held by the thrown dispose");

@@ -1799,26 +1799,32 @@ public sealed class IoPool : IIoPool, IDisposable
                 return Disposable.Create(() =>
                 {
                     Volatile.Write(ref disposing, 1);
-                    try { setup.Dispose(); }
-                    finally
+                    // Every step runs; the FIRST fault is rethrown with later ones attached, so the
+                    // root-cause exception is never replaced by a later step's.
+                    List<Exception>? faults = null;
+                    void Step(Action step)
                     {
-                        try { inner.Dispose(); }
-                        finally
-                        {
-                            try { drainReg.Unregister(); }
-                            finally
-                            {
-                                // Releases the region ONLY if the setup leaf never claimed it. The leaf's own
-                                // finally does it otherwise — see regionOwner.
-                                if (Interlocked.CompareExchange(ref regionOwner, 2, 0) == 0)
-                                {
-                                    // The setup leaf never ran, so nothing else will end its wait.
-                                    LeaveWaitOnce();
-                                    LeaveGateRegion();
-                                }
-                            }
-                        }
+                        try { step(); }
+                        catch (Exception ex) { (faults ??= []).Add(ex); }
                     }
+                    Step(setup.Dispose);
+                    Step(inner.Dispose);
+                    Step(() => drainReg.Unregister());
+                    // Releases the region ONLY if the setup leaf never claimed it. The leaf's own
+                    // finally does it otherwise — see regionOwner.
+                    Step(() =>
+                    {
+                        if (Interlocked.CompareExchange(ref regionOwner, 2, 0) == 0)
+                        {
+                            // The setup leaf never ran, so nothing else will end its wait.
+                            LeaveWaitOnce();
+                            LeaveGateRegion();
+                        }
+                    });
+                    if (faults is { Count: 1 })
+                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(faults[0]).Throw();
+                    if (faults is { Count: > 1 })
+                        throw new AggregateException(faults);
                 });
             }
             catch
