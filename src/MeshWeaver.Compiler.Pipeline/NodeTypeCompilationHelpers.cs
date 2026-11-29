@@ -1991,7 +1991,10 @@ internal static class NodeTypeCompilationHelpers
     ///     <see cref="BuildProvenance.AdoptionRefused"/></description></item>
     ///   <item><term>absent (a legacy bundle, or the owner's own not computed yet)</term>
     ///     <description>stamp — provenance is UNKNOWN, not proven stale;
-    ///     <see cref="BuildProvenance.AdoptedUnverified"/></description></item>
+    ///     <see cref="BuildProvenance.AdoptedUnverified"/>. 🚨 Except a legacy bundle whose module
+    ///     version is OLDER than the live source's: that is proven behind, and takes the version
+    ///     rule below (<see cref="BuildProvenance.StaleAdopted"/> within the stale-adoption bound,
+    ///     refused past it)</description></item>
     ///   <item><term>🚨 present and DISAGREEING, but NOT ONE declared source query has matched a
     ///     node on this mesh (#4208)</term><description>DEFER — the record is returned untouched,
     ///     so the one-shot stamp request is left STANDING and the sources watcher's next
@@ -2043,61 +2046,73 @@ internal static class NodeTypeCompilationHelpers
         // The producer's fingerprint is a CONTENT hash of the sources the bytes were built from;
         // CurrentSourceFingerprint is the same shape over the live set. Both are on the node, so
         // this stays pure.
-        if (def.AdoptedSourceFingerprint is not { Length: > 0 } adopted)
-            // LEGACY bundle — no fingerprint, so provenance is UNKNOWN, not proven stale.
+        // 🚨 A LEGACY bundle of a module release OLDER than the live source is not "provenance
+        // unknown": its own version says the source moved past it. Measured on a client test
+        // instance (2026-11-29): a fingerprint-less 4.3.0 bundle replaced a held 4.4.0 build and
+        // this branch stamped it AdoptedUnverified, no stale-adoption bound, no hold, while the
+        // record's current module version read 4.4.0. Such a bundle takes the #3583 version rule
+        // below exactly as a fingerprint mismatch does: StaleAdopted within the bound (honest,
+        // held, a compile dispatched where one may run), refused past it or across a MAJOR.
+        var legacyBehindTheSource = def.AdoptedSourceFingerprint is not { Length: > 0 }
+            && BundleIsAnOlderRelease(def.AdoptedModuleVersion, def.CurrentModuleVersion);
+        if (!legacyBehindTheSource)
+        {
+            if (def.AdoptedSourceFingerprint is not { Length: > 0 } adopted)
+                // LEGACY bundle — no fingerprint, so provenance is UNKNOWN, not proven stale.
+                //
+                // 🚨 It KEEPS the stamp, deliberately. Withholding it would make every legacy-bundle
+                // type IsDirty on arrival, which stops InstallReleaseRequestWatcher's "satisfied by the
+                // existing current build" branch (it requires !IsDirty) from ever absorbing — so every
+                // install would recompile everything, the 43 activations / 13.5 s of boot the prebuilt
+                // lane exists to remove. On a Modules:RequirePrebuilt mesh it is worse than slow: a
+                // local compile is refused by design, so not stamping would PARK every legacy-bundle
+                // type. That is the outage refusing unproven bundles was rejected to avoid, arriving
+                // through a different door. The requirement here is VISIBILITY, not refusal: the stamp
+                // stays and the provenance says it was never earned.
+                return stamped with { BuildProvenance = BuildProvenance.AdoptedUnverified };
+
+            if (def.CurrentSourceFingerprint is not { Length: > 0 } live)
+                // The owner has an adopted fingerprint but has not computed its own yet (the sources
+                // watcher publishes both in one write, so this is the pre-publication window). Not a
+                // mismatch — nothing has been compared. Treat exactly as unknown rather than refusing
+                // on an absence, which is the INCONCLUSIVE lesson from the emit canary (#890): a probe
+                // must not answer its scariest branch on its own inability to run.
+                return stamped with { BuildProvenance = BuildProvenance.AdoptedUnverified };
+
+            if (string.Equals(adopted, live, StringComparison.Ordinal))
+                return stamped with { BuildProvenance = BuildProvenance.AdoptedVerified };
+
+            // ── #4208 — THE FINGERPRINTS DIFFER, BUT THE LIVE ONE ESTABLISHES NOTHING. ─────────────
+            // An EMPTY compile input folds to a perfectly well-formed 16-character value, so the
+            // absence guard above — `is not { Length: > 0 }` — accepts it, and every branch below then
+            // reads "not one of this NodeType's sources is on this mesh" as "the source MOVED past
+            // these bytes". Those are different sentences: the second is a measurement, the first is
+            // the absence of one. Measured on MeshWeaver.Reinsurance#204 (2026-09-13): the bake's
+            // assembly for Reinsurance/AggregateSection was adopted and judged 2 ms later against
+            // e3b0c44298fc1c14 — the empty fold — because the type sorts ahead of the
+            // Reinsurance/Source/* nodes its shared=@… queries read and they had not been written yet.
+            // The refusal dispatched a compile; that compile ran with 3 of 3 declared queries matching
+            // NO nodes and parked the type on CS0246s about code nothing is wrong with.
             //
-            // 🚨 It KEEPS the stamp, deliberately. Withholding it would make every legacy-bundle
-            // type IsDirty on arrival, which stops InstallReleaseRequestWatcher's "satisfied by the
-            // existing current build" branch (it requires !IsDirty) from ever absorbing — so every
-            // install would recompile everything, the 43 activations / 13.5 s of boot the prebuilt
-            // lane exists to remove. On a Modules:RequirePrebuilt mesh it is worse than slow: a
-            // local compile is refused by design, so not stamping would PARK every legacy-bundle
-            // type. That is the outage refusing unproven bundles was rejected to avoid, arriving
-            // through a different door. The requirement here is VISIBILITY, not refusal: the stamp
-            // stays and the provenance says it was never earned.
-            return stamped with { BuildProvenance = BuildProvenance.AdoptedUnverified };
-
-        if (def.CurrentSourceFingerprint is not { Length: > 0 } live)
-            // The owner has an adopted fingerprint but has not computed its own yet (the sources
-            // watcher publishes both in one write, so this is the pre-publication window). Not a
-            // mismatch — nothing has been compared. Treat exactly as unknown rather than refusing
-            // on an absence, which is the INCONCLUSIVE lesson from the emit canary (#890): a probe
-            // must not answer its scariest branch on its own inability to run.
-            return stamped with { BuildProvenance = BuildProvenance.AdoptedUnverified };
-
-        if (string.Equals(adopted, live, StringComparison.Ordinal))
-            return stamped with { BuildProvenance = BuildProvenance.AdoptedVerified };
-
-        // ── #4208 — THE FINGERPRINTS DIFFER, BUT THE LIVE ONE ESTABLISHES NOTHING. ─────────────
-        // An EMPTY compile input folds to a perfectly well-formed 16-character value, so the
-        // absence guard above — `is not { Length: > 0 }` — accepts it, and every branch below then
-        // reads "not one of this NodeType's sources is on this mesh" as "the source MOVED past
-        // these bytes". Those are different sentences: the second is a measurement, the first is
-        // the absence of one. Measured on MeshWeaver.Reinsurance#204 (2026-09-13): the bake's
-        // assembly for Reinsurance/AggregateSection was adopted and judged 2 ms later against
-        // e3b0c44298fc1c14 — the empty fold — because the type sorts ahead of the
-        // Reinsurance/Source/* nodes its shared=@… queries read and they had not been written yet.
-        // The refusal dispatched a compile; that compile ran with 3 of 3 declared queries matching
-        // NO nodes and parked the type on CS0246s about code nothing is wrong with.
-        //
-        // 🚨 It returns `def` — NOT `stamped` — so RequestedSourceStampAt is LEFT STANDING. That is
-        // the whole fix, and it is the same shape as the #3129 leaving-owner decline: the judgement
-        // is DEFERRED, not spent. The request is one-shot, so consuming it here would record a
-        // verdict from an empty set and close the question for good. Leaving it standing makes the
-        // wait REACTIVE with nothing added: the sources watcher re-publishes the full set on every
-        // source arrival (a live synced query, no timer and no poll), and that publication fulfils
-        // the standing request in the same write — at which point the fingerprints agree and the
-        // adoption verifies, exactly as it does for every sibling that activates after its sources.
-        //
-        // Nothing is stranded meanwhile: CompiledSources and CurrentSourceVersions are both empty,
-        // so IsDirty is false and the install's release request is satisfied by the adopted build
-        // instead of compiling it.
-        //
-        // Ordered AFTER the equality check on purpose — a type that genuinely compiles from no
-        // sources carries the empty fold on BOTH sides, and that is an honest match, which is
-        // exactly what CanJudgeAdoption's middle clause says.
-        if (!CanJudgeAdoption(def, snapshot))
-            return def;
+            // 🚨 It returns `def` — NOT `stamped` — so RequestedSourceStampAt is LEFT STANDING. That is
+            // the whole fix, and it is the same shape as the #3129 leaving-owner decline: the judgement
+            // is DEFERRED, not spent. The request is one-shot, so consuming it here would record a
+            // verdict from an empty set and close the question for good. Leaving it standing makes the
+            // wait REACTIVE with nothing added: the sources watcher re-publishes the full set on every
+            // source arrival (a live synced query, no timer and no poll), and that publication fulfils
+            // the standing request in the same write — at which point the fingerprints agree and the
+            // adoption verifies, exactly as it does for every sibling that activates after its sources.
+            //
+            // Nothing is stranded meanwhile: CompiledSources and CurrentSourceVersions are both empty,
+            // so IsDirty is false and the install's release request is satisfied by the adopted build
+            // instead of compiling it.
+            //
+            // Ordered AFTER the equality check on purpose — a type that genuinely compiles from no
+            // sources carries the empty fold on BOTH sides, and that is an honest match, which is
+            // exactly what CanJudgeAdoption's middle clause says.
+            if (!CanJudgeAdoption(def, snapshot))
+                return def;
+        }
 
         // ── #3583 — the fingerprints DIFFER: the source MOVED past these bytes. Whether the bytes
         // may keep serving is NOT the fingerprint's call any more; it is MODULE VERSION
