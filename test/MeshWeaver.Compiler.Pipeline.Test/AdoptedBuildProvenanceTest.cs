@@ -190,7 +190,10 @@ public class AdoptedBuildProvenanceTest
     public void ALegacyBundle_StillAdoptsAndStamps_ButIsNeverRecordedAsVerified()
     {
         var result = NodeTypeCompilationHelpers.ApplyAdoptedSourceStamp(
-            PendingAdoption(producerFingerprint: null, liveFingerprint: "cafebabecafebabe"),
+            // The bundle is the SAME release as the source: a legacy bundle of an OLDER release is
+            // proven behind and takes the version rule instead (AHeldBuildIsNeverDowngradedTest).
+            PendingAdoption(producerFingerprint: null, liveFingerprint: "cafebabecafebabe",
+                adoptedVersion: "2.0.0", currentVersion: "2.0"),
             LiveSources, canCompileLocally: true);
 
         result.BuildProvenance.Should().Be(BuildProvenance.AdoptedUnverified,
@@ -237,7 +240,8 @@ public class AdoptedBuildProvenanceTest
             PendingAdoption("cafebabecafebabe", "cafebabecafebabe"), LiveSources,
             canCompileLocally: true);
         var unverified = NodeTypeCompilationHelpers.ApplyAdoptedSourceStamp(
-            PendingAdoption(null, "cafebabecafebabe"), LiveSources, canCompileLocally: true);
+            PendingAdoption(null, "cafebabecafebabe", adoptedVersion: "2.0.0", currentVersion: "2.0"),
+            LiveSources, canCompileLocally: true);
 
         // Every signal that existed before this change reads the same on both — which is exactly
         // why the stale one was invisible.

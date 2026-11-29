@@ -516,15 +516,73 @@ public static class PrebuiltAssemblySeeder
         string? liveFrameworkMvid = null,
         Func<string, string?>? liveDependencyIdOf = null,
         string? liveToolchainId = null)
+        => JudgeStandingBuild(
+                observed, storeHasBytes, incomingMvid, dependencies, sourceFingerprint, moduleVersion,
+                liveFrameworkMvid, liveDependencyIdOf, liveToolchainId)
+            .Reason;
+
+    /// <summary>What <see cref="StandingBuildKept"/> decided, with WHICH kind of keep it was:
+    /// <see cref="StandingBuildJudgement.Refused"/> is true when the held build OUTRANKS the
+    /// bundle (<see cref="HeldBuildOutranks"/>), which the seeder says at Information; false for
+    /// the no-op re-stamp keeps (#6038), said at Debug. One judgement, so the log level can never
+    /// be re-derived from a reason string.</summary>
+    internal readonly record struct StandingBuildJudgement(string? Reason, bool Refused);
+
+    /// <summary><see cref="StandingBuildKept"/> as a structured judgement.</summary>
+    internal static StandingBuildJudgement JudgeStandingBuild(
+        NodeTypeDefinition observed,
+        bool storeHasBytes,
+        string? incomingMvid,
+        IReadOnlyDictionary<string, string>? dependencies,
+        string? sourceFingerprint,
+        string? moduleVersion,
+        string? liveFrameworkMvid = null,
+        Func<string, string?>? liveDependencyIdOf = null,
+        string? liveToolchainId = null)
     {
         ArgumentNullException.ThrowIfNull(observed);
+        var reason = JudgeStandingBuildReason(
+            observed, storeHasBytes, incomingMvid, dependencies, sourceFingerprint, moduleVersion,
+            liveFrameworkMvid, liveDependencyIdOf, liveToolchainId, out var refused);
+        return new StandingBuildJudgement(reason, refused);
+    }
+
+    private static string? JudgeStandingBuildReason(
+        NodeTypeDefinition observed,
+        bool storeHasBytes,
+        string? incomingMvid,
+        IReadOnlyDictionary<string, string>? dependencies,
+        string? sourceFingerprint,
+        string? moduleVersion,
+        string? liveFrameworkMvid,
+        Func<string, string?>? liveDependencyIdOf,
+        string? liveToolchainId,
+        out bool refused)
+    {
+        refused = false;
 
         if (NodeTypeBakeStatus.Classify(
                 observed, storeHasBytes, liveFrameworkMvid ?? LiveFrameworkMvid,
                 liveDependencyIdOf, liveToolchainId) is not BakeState.Baked)
             return null;
 
-        // #4413 — kept means settled: only an Ok record is. See ComboGateWiring.
+        // 🚨 The held build OUTRANKS the bundle: a downgrade, a legacy bundle over a fingerprinted
+        // build, or a StaleAdopted hold the bundle does not lift. Asked before the #4413 settled
+        // check: it is a verdict about the BYTES, and older bytes never settle a record, whatever
+        // its status says. The same bytes are left to the rules below (a re-stamp of what serves).
+        if (!(incomingMvid is { Length: > 0 }
+              && string.Equals(incomingMvid, observed.LatestAssemblyMvid, StringComparison.Ordinal))
+            && HeldBuildOutranks(observed, sourceFingerprint, moduleVersion) is { } outranked)
+        {
+            refused = true;
+            return outranked;
+        }
+
+        // #4413 — a no-op KEEP (the rules below) means settled: only an Ok record is (see
+        // ComboGateWiring). That holds for the re-stamp keeps only. A REFUSAL above is returned
+        // whatever the status, on purpose: older or unprovable bytes never settle a record, and a
+        // Pending record is left to the compile its own driver dispatched. The one caller
+        // (SeedObserved) treats either as "nothing written", which is all a keep promises.
         if (observed.CompilationStatus is not CompilationStatus.Ok)
             return null;
 
@@ -563,6 +621,84 @@ public static class PrebuiltAssemblySeeder
 
         return null;
     }
+
+    /// <summary>
+    /// 🚨 Why the build a record HOLDS outranks an incoming bundle, whatever the record's status, or
+    /// <c>null</c> when it does not. Pure; <see cref="StandingBuildKept"/> asks it once the held
+    /// build is known to be usable on this process.
+    ///
+    /// <para><b>The defect this closes.</b> Measured on a client test instance (2026-11-29, an
+    /// underwriting NodeType): one record version adopted the 4.4.0 bundle (fingerprinted); the next
+    /// went <see cref="BuildProvenance.StaleAdopted"/> when an installed dependency's sources moved
+    /// the live fingerprint, holding and serving 4.4.0 correctly; 23 s later the record was
+    /// overwritten by an OLDER, fingerprint-less 4.3.0 bundle, which the owner then stamped
+    /// <see cref="BuildProvenance.AdoptedUnverified"/>. The instance served pre-4.4.0 code while the
+    /// record's current module version read 4.4.0. The #6038 rules protected only a build VERIFIED
+    /// against the live source, and a stale-but-serving hold is by definition not one.</para>
+    ///
+    /// <list type="number">
+    /// <item><b>Never downgrade.</b> A bundle of a strictly LOWER module version than the held
+    /// build's is refused. Unknown on either side is not lower.</item>
+    /// <item><b>A legacy bundle never replaces a fingerprinted build.</b> When the held build was
+    /// adopted with a source fingerprint (<see cref="BuildProvenance.AdoptedVerified"/> or
+    /// <see cref="BuildProvenance.StaleAdopted"/>), a bundle carrying none is refused: the owner
+    /// could judge the held bytes and cannot judge these.</item>
+    /// <item><b>A StaleAdopted hold keeps serving until it is LIFTED</b>, by a bundle whose
+    /// fingerprint equals the live one AND whose module version is known and not lower than the
+    /// held build's. Anything else is refused; the hold's own notice already says a bundle for the
+    /// running identity is awaited.</item>
+    /// </list>
+    /// </summary>
+    /// <param name="observed">The owner's current definition (its build usable here).</param>
+    /// <param name="sourceFingerprint">The bundle's source fingerprint, or null (legacy).</param>
+    /// <param name="moduleVersion">The bundle's module version, or null.</param>
+    public static string? HeldBuildOutranks(
+        NodeTypeDefinition observed,
+        string? sourceFingerprint,
+        string? moduleVersion)
+    {
+        ArgumentNullException.ThrowIfNull(observed);
+        var held = HeldModuleVersion(observed);
+
+        if (IsStrictlyNewer(held, moduleVersion))
+            return $"the held build is module {ModuleVersionCompatibility.Display(held)} "
+                + $"({observed.BuildProvenance}) and this bundle is the OLDER module "
+                + $"{ModuleVersionCompatibility.Display(moduleVersion)}; a bundle never downgrades "
+                + "the build a record holds";
+
+        var heldIsFingerprinted = observed.AdoptedSourceFingerprint is { Length: > 0 }
+            && observed.BuildProvenance is BuildProvenance.AdoptedVerified or BuildProvenance.StaleAdopted;
+        if (heldIsFingerprinted && sourceFingerprint is not { Length: > 0 })
+            return $"the held build is module {ModuleVersionCompatibility.Display(held)} adopted with "
+                + $"source fingerprint {observed.AdoptedSourceFingerprint} ({observed.BuildProvenance}) "
+                + $"and this bundle (module {ModuleVersionCompatibility.Display(moduleVersion)}) carries "
+                + "no fingerprint; a legacy bundle never replaces a fingerprinted build";
+
+        if (observed.BuildProvenance is BuildProvenance.StaleAdopted)
+        {
+            var matchesLive = sourceFingerprint is { Length: > 0 }
+                && string.Equals(sourceFingerprint, observed.CurrentSourceFingerprint, StringComparison.Ordinal);
+            var notLower = held is null
+                || (CoreOf(moduleVersion) is { } incoming && CoreOf(held) is { } standing && incoming >= standing);
+            if (!matchesLive || !notLower)
+                return $"the record holds a StaleAdopted build (module {ModuleVersionCompatibility.Display(held)}) "
+                    + $"and this bundle (module {ModuleVersionCompatibility.Display(moduleVersion)}, fingerprint "
+                    + $"{sourceFingerprint ?? "(none)"}) does not lift the hold: that takes a bundle whose "
+                    + $"fingerprint equals the live {observed.CurrentSourceFingerprint ?? "(none)"} at a module "
+                    + "version not lower than the held one";
+        }
+
+        return null;
+    }
+
+    /// <summary>The module version of the build a record HOLDS, for the no-downgrade rule:
+    /// <see cref="ModuleVersionOfBuild"/>, else, for a <see cref="BuildProvenance.StaleAdopted"/>
+    /// record written before the built-version pair, its <see cref="NodeTypeDefinition.AdoptedModuleVersion"/>.
+    /// That fallback is a LOWER bound: a hold relabels either the adopted bytes or a later local
+    /// compile of newer source, so refusing a bundle below it never refuses an upgrade.</summary>
+    internal static string? HeldModuleVersion(NodeTypeDefinition d)
+        => ModuleVersionOfBuild(d)
+           ?? (d.BuildProvenance is BuildProvenance.StaleAdopted ? d.AdoptedModuleVersion : null);
 
     /// <summary>
     /// 🚨 MeshWeaver#6831 — the module version the build a record NAMES was built at, as far as the
@@ -1409,13 +1545,27 @@ public static class PrebuiltAssemblySeeder
         return StandingBytesResolve(hub, store, observed, nodeTypePath, logger)
             .SelectMany(storeHasBytes =>
             {
-                var kept = StandingBuildKept(
+                var judged = JudgeStandingBuild(
                     observed, storeHasBytes, ServedBuildIdentity.OfBytes(assemblyBytes), dependencies,
                     sourceFingerprint, moduleVersion,
                     liveDependencyIdOf: NodeTypeCompilationHelpers.DependencyIdResolverOf(hub),
                     liveToolchainId: NodeTypeCompilationHelpers.ProcessToolchainId);
-                if (kept is null)
+                if (judged.Reason is not { } kept)
                     return Write(SeedOutcome.Adopted);
+                // A REFUSAL (the held build outranks these bytes) is said at Information, naming
+                // both versions. Unlike the no-op re-stamp below, it is the one line that explains
+                // why a bundle that arrived was not adopted.
+                if (judged.Refused)
+                {
+                    logger?.LogInformation(
+                        "Prebuilt assembly for {NodeTypePath} REFUSED: {Reason} (held module {Held}, "
+                        + "bundle module {Incoming}). Nothing uploaded, nothing written; the held "
+                        + "build keeps serving at record version {Version}",
+                        nodeTypePath, kept,
+                        ModuleVersionCompatibility.Display(HeldModuleVersion(observed)),
+                        ModuleVersionCompatibility.Display(moduleVersion), node.Version);
+                    return Observable.Return(SeedOutcome.AlreadyServed);
+                }
                 // Debug, not Information: this is the no-op outcome — nothing uploaded, nothing
                 // written — and it repeats for every adopted type on every bundle pass. Measured
                 // 2026-10-26 over one hour of Loki: 147 lines/h on the build instance and 57 on
