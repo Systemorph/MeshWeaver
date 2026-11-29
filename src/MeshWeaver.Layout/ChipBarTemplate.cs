@@ -47,7 +47,7 @@ public static class ChipBarTemplate
     /// </summary>
     /// <param name="shown">Whether each slot shows, in strip order.</param>
     /// <returns>One style per slot.</returns>
-    public static string[] SlotStyles(params bool[] shown)
+    public static System.Collections.Generic.IReadOnlyList<string> SlotStyles(params bool[] shown)
     {
         var styles = new string[shown.Length];
         var first = true;
@@ -162,8 +162,8 @@ public static class ChipBarTemplate
             var slot = Row(4).WithWidth("auto").WithWrap(false);
             if (f.SlotStyle is not null)
                 slot = slot with { Style = f.SlotStyle };
-            if (!string.IsNullOrEmpty(f.Label))
-                slot = slot.WithView(Controls.Label(f.Label!).WithStyle(ChipBarLayout.FieldLabelStyle), "Label");
+            if (f.Label is { Length: > 0 } label)
+                slot = slot.WithView(Controls.Label(label).WithStyle(ChipBarLayout.FieldLabelStyle), "Label");
             slot = slot.WithView(Text(f.Value, f.Href, f.Tooltip,
                 f.ValueStyle ?? (f.Href is null ? ChipBarLayout.FieldValueStyle : LinkValueStyle)), "Value");
             strip = strip.WithView(slot, $"Field{i}");
@@ -178,11 +178,14 @@ public static class ChipBarTemplate
             .WithHorizontalGap(gap)
             .WithVerticalAlignment(VerticalAlignment.Center);
 
-    // Plain text is a Label; a linked one a transparent navigating badge in the same style.
+    // Plain text is a Label; a linked one a transparent navigating badge in the same style. Both carry the tooltip.
     private static UiControl Text(object text, object? href, object? tooltip, object style)
     {
         if (href is null)
-            return Controls.Label(text) with { Style = style };
+        {
+            var label = Controls.Label(text) with { Style = style };
+            return tooltip is null ? label : label.WithTooltip(tooltip);
+        }
         var link = Controls.Badge(text).WithHref(href).WithBackgroundColor("transparent").WithColor("inherit") with { Style = style };
         return tooltip is null ? link : link.WithTooltip(tooltip);
     }

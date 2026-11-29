@@ -15,13 +15,18 @@ public class ChipBarTemplateTest
 {
     private static string[] Ids(StackControl stack) => [.. stack.Areas.Select(a => a.Id?.ToString() ?? "")];
 
-    // The child controls are the container's protected Views, in the order of its Areas.
-    private static object? View(StackControl stack, string id)
+    // The child controls are the container's protected Views, in the order of its Areas. Read by
+    // reflection because the container exposes no accessor; a rename fails HERE, by name.
+    private static object View(StackControl stack, string id)
     {
-        var views = (System.Collections.Immutable.ImmutableList<object?>)typeof(StackControl)
-            .GetProperty("Views", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
-            .GetValue(stack)!;
-        return views[stack.Areas.FindIndex(a => a.Id?.ToString() == id)];
+        var property = typeof(StackControl).GetProperty("Views", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+            ?? throw new System.InvalidOperationException("StackControl.Views is gone — point this helper at the container's views");
+        var views = property.GetValue(stack) as System.Collections.Immutable.ImmutableList<object?>
+            ?? throw new System.InvalidOperationException("StackControl.Views is not an ImmutableList<object?> any more");
+        var index = stack.Areas.FindIndex(a => a.Id?.ToString() == id);
+        if (index < 0)
+            throw new System.InvalidOperationException($"no area '{id}' in [{string.Join(", ", Ids(stack))}]");
+        return views[index] ?? throw new System.InvalidOperationException($"area '{id}' holds no view");
     }
 
     [Fact]
@@ -59,14 +64,14 @@ public class ChipBarTemplateTest
         var trail = ChipBarTemplate.Trail(new("Cedent", "/C"), new(name, new JsonPointerReference("deal/href"), "the deal"));
         Ids(trail).Should().Equal("Crumb0", "Sep1", "Crumb1");
 
-        var lead = (BadgeControl)View(trail, "Crumb0")!;
-        ((string)lead.Style!).Should().StartWith(ChipBarLayout.CrumbStyle);
-        var title = (BadgeControl)View(trail, "Crumb1")!;
+        var lead = (BadgeControl)View(trail, "Crumb0");
+        lead.Style.Should().BeOfType<string>().Which.Should().StartWith(ChipBarLayout.CrumbStyle);
+        var title = (BadgeControl)View(trail, "Crumb1");
         title.Data.Should().Be(name);
         title.Style.Should().Be(ChipBarTemplate.TitleStyle);
 
-        var unlinked = ChipBarTemplate.Trail(new ChipBarTemplate.Segment("Only"));
-        View(unlinked, "Crumb0").Should().BeOfType<LabelControl>();
+        var unlinked = ChipBarTemplate.Trail(new ChipBarTemplate.Segment("Only", Tooltip: "the whole name"));
+        View(unlinked, "Crumb0").Should().BeOfType<LabelControl>().Which.Tooltip.Should().Be("the whole name");
     }
 
     [Fact]
@@ -79,13 +84,13 @@ public class ChipBarTemplateTest
             new(null, "New business", SlotStyle: ChipBarTemplate.Hidden));
         Ids(strip).Should().Equal("Field0", "Field1", "Field2");
 
-        var broker = (StackControl)View(strip, "Field1")!;
+        var broker = (StackControl)View(strip, "Field1");
         broker.Style.Should().Be(slot);
         Ids(broker).Should().Equal("Label", "Value");
         View(broker, "Value").Should().BeOfType<BadgeControl>();
-        ((BadgeControl)View(broker, "Value")!).Style.Should().Be(ChipBarTemplate.LinkValueStyle);
+        ((BadgeControl)View(broker, "Value")).Style.Should().Be(ChipBarTemplate.LinkValueStyle);
 
-        var alone = (StackControl)View(strip, "Field2")!;
+        var alone = (StackControl)View(strip, "Field2");
         Ids(alone).Should().Equal("Value");
         alone.Style.Should().Be(ChipBarTemplate.Hidden);
     }
