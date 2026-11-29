@@ -866,6 +866,18 @@ public record DeploymentContent
     [Description("Webhook inbox slots: target + the config key holding its HMAC secret")]
     public ImmutableList<WebhookInboxSlot> WebhookInbox { get; init; } = ImmutableList<WebhookInboxSlot>.Empty;
 
+    /// <summary>
+    /// 🔑 DECLARED ACCESS GRANTS: which subject holds which role on which scope of THIS instance, stated on its record
+    /// (Doc/Architecture/DeclaredAccessGrants). Rendered as <c>Access__DeclaredGrants__N__*</c>; the portal turns each
+    /// entry into a COMPUTED <c>AccessAssignment</c> (a static node, never a stored row) whose <c>governedBy</c> names the
+    /// record, so the record is the only source: dropping an entry drops the grant, and nothing a person or a governed
+    /// activity granted is touched. A grant to a role no <c>Role</c> node declares confers nothing and is reported by
+    /// name. Only for instances whose owner decided their access on the record (e.g. a test instance where every
+    /// member is a tester); a customer instance decides access through governed activities instead.
+    /// </summary>
+    [Description("Declared access grants: scope, role and subject (user, group or every member)")]
+    public ImmutableList<AccessGrantDeclaration> AccessGrants { get; init; } = ImmutableList<AccessGrantDeclaration>.Empty;
+
     /// <summary>The Social plugin's LinkedIn app client id (identifier only).</summary>
     [Description("Social LinkedIn client id")]
     public string? SocialLinkedInClientId { get; init; }
@@ -943,4 +955,43 @@ public sealed record WebhookInboxSlot
     /// </summary>
     [Description("Configuration key holding the slot's HMAC secret (blank = unverified)")]
     public string? SecretConfigKey { get; init; }
+}
+
+/// <summary>
+/// One declared access grant on a deployment record (<see cref="DeploymentContent.AccessGrants"/>): the subject
+/// <see cref="To"/> holds <see cref="Role"/> on <see cref="Scope"/>.
+/// </summary>
+public sealed record AccessGrantDeclaration
+{
+    /// <summary>The scope: <c>/</c> (the instance root, the default) or a node path such as a partition.</summary>
+    [Description("Scope: / for the instance root, or a node path")]
+    public string Scope { get; init; } = "/";
+
+    /// <summary>The role id (a built-in role or one a <c>Role</c> node declares).</summary>
+    [Description("Role id")]
+    public string Role { get; init; } = "";
+
+    /// <summary>Who holds it — exactly one of a user, a group, or every member.</summary>
+    [Description("Subject: a user, a group, or every member")]
+    public AccessGrantSubject To { get; init; } = new();
+}
+
+/// <summary>
+/// The subject of a declared grant — EXACTLY ONE of <see cref="User"/>, <see cref="Group"/> or
+/// <see cref="AllMembers"/>. Every member means every signed-in user of the instance (never an anonymous visitor):
+/// the platform's <c>Public</c> subject, which the permission fold ORs into every signed-in viewer's roles.
+/// </summary>
+public sealed record AccessGrantSubject
+{
+    /// <summary>A user id.</summary>
+    [Description("User id")]
+    public string? User { get; init; }
+
+    /// <summary>A group path.</summary>
+    [Description("Group path")]
+    public string? Group { get; init; }
+
+    /// <summary>Every signed-in user of the instance.</summary>
+    [Description("Every signed-in user of the instance")]
+    public bool AllMembers { get; init; }
 }

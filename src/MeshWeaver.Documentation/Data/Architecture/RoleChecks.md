@@ -65,7 +65,8 @@ that needs one ships it, and a grant names it in an `AccessAssignment`:
 ```
 
 Giving a person a role is a grant like any other. It is made through a governed activity or by an admin on that
-scope, never in bulk by a package.
+scope, never in bulk by a package. An instance whose access is decided on its record (a test instance) declares
+the grants there instead: [Declared Access Grants](/Doc/Architecture/DeclaredAccessGrants).
 
 ## Who holds a role — the lookups
 

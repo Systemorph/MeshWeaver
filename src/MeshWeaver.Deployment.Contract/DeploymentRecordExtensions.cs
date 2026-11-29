@@ -882,6 +882,18 @@ public static class DeploymentRecordExtensions
     public static DeploymentContent WithWebhookInbox(this DeploymentContent d, string target, string? secretConfigKey = null) =>
         d with { WebhookInbox = d.WebhookInbox.Add(new WebhookInboxSlot { Target = target, SecretConfigKey = secretConfigKey }) };
 
+    /// <summary>
+    /// A declared access grant (Doc/Architecture/DeclaredAccessGrants): <paramref name="role"/> on <paramref name="scope"/>
+    /// (<c>/</c> = the instance root) for exactly one subject — a <paramref name="user"/>, a <paramref name="group"/> or
+    /// <paramref name="allMembers"/> (every signed-in user of the instance).
+    /// </summary>
+    public static DeploymentContent WithAccessGrant(this DeploymentContent d, string scope, string role,
+        string? user = null, string? group = null, bool allMembers = false) =>
+        d with { AccessGrants = d.AccessGrants.Add(new AccessGrantDeclaration
+        {
+            Scope = scope, Role = role, To = new AccessGrantSubject { User = user, Group = group, AllMembers = allMembers },
+        }) };
+
     /// <summary>The advanced rung: one portal configuration key (<c>Section__Key</c>) beyond the typed surface.</summary>
     public static DeploymentContent WithPortalConfig(this DeploymentContent d, string key, string value) =>
         d with { ExtraPortalConfig = d.ExtraPortalConfig.SetItem(key, value) };

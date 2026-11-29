@@ -1170,6 +1170,10 @@ public static class DeploymentPortalConfig
 
     // ───────────────────────────────── the portal config surface ───────────────────────────────
 
+    /// <summary>The portal config section the record's <see cref="DeploymentContent.AccessGrants"/> render under
+    /// (<c>Access__DeclaredGrants__N__Scope|Role|User|Group|AllMembers</c>).</summary>
+    public const string AccessGrantsKey = "Access__DeclaredGrants";
+
     /// <summary>
     /// Every portal configuration key a record declares, as the portal reads it
     /// (<c>Section__Key</c>) — THE parity contract. The Helm chart renders exactly this map into the
@@ -1372,6 +1376,20 @@ public static class DeploymentPortalConfig
             SetBool("Email__InboundEnabled", email.InboundEnabled);
             Set("Email__WebhookBaseUrl", email.WebhookBaseUrl);
             Set("Email__Inbound__ForwardAddress", email.InboundForwardAddress);
+        }
+
+        // Declared access grants (Doc/Architecture/DeclaredAccessGrants): one indexed block per entry. The portal's
+        // DeclaredAccessGrants reads these exact keys; DeclaredAccessGrantKeysTest pins the two spellings together.
+        for (var i = 0; i < d.AccessGrants.Count; i++)
+        {
+            var g = d.AccessGrants[i];
+            var prefix = $"{AccessGrantsKey}__{i}__";
+            c[prefix + "Scope"] = string.IsNullOrWhiteSpace(g.Scope) ? "/" : g.Scope.Trim();
+            c[prefix + "Role"] = g.Role.Trim();
+            Set(prefix + "User", string.IsNullOrWhiteSpace(g.To.User) ? null : g.To.User.Trim());
+            Set(prefix + "Group", string.IsNullOrWhiteSpace(g.To.Group) ? null : g.To.Group.Trim());
+            if (g.To.AllMembers)
+                c[prefix + "AllMembers"] = "true";
         }
 
         if (d.WebhookInbox.Count > 0)
