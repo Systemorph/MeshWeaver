@@ -76,11 +76,13 @@ by the PATH of the node that declares it, never by the first node in the mesh wh
    It resolves to that node alone.
 3. **A bare id** resolves to the first tier that declares it:
    - `Role/{id}`, the platform role namespace (read-only for every role);
-   - a `Role` node the platform wrote (`lastModifiedBy` is the system identity): a package's declaration, imported or
-     installed by the system. A person who edits it restamps it as themselves, and it leaves this tier;
    - a `Role` node declared at or above the grant's scope, the shallowest first.
 
-   A declaration anywhere else never resolves, and a declaration below the grant's scope does not count either.
+   A declaration anywhere else never resolves, and a declaration below the grant's scope does not count either. A
+   package that declares a role in its own partition and grants it in another one names it by path.
+
+There is no "written by the platform" tier: an import writes every node under the system identity, including from a
+repository the partition's owner controls, so `lastModifiedBy` does not say who authored a role.
 
 Ties inside a tier go to the ordinal path order, so the result never depends on query order. When more than one node
 declares an id, the evaluator logs a warning naming the chosen path and every other one. Pinned by

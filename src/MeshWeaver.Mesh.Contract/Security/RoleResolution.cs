@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.Mesh.Security;
@@ -24,28 +23,31 @@ namespace MeshWeaver.Mesh.Security;
 ///   <item><b>A bare id</b> resolves to the first of these tiers that declares it:
 ///     <list type="bullet">
 ///       <item>the platform role namespace <c>Role/{id}</c> (read-only for every role);</item>
-///       <item>a Role node the PLATFORM wrote (<see cref="MeshNode.LastModifiedBy"/> is
-///         <see cref="WellKnownUsers.System"/>): a package's declaration, imported or installed by
-///         the system. A person who edits such a node restamps it as themselves, so it leaves this
-///         tier;</item>
 ///       <item>a Role node declared AT OR ABOVE the grant's scope (its namespace is the scope or an
 ///         ancestor of it), the SHALLOWEST first: writing there takes authority over the whole
 ///         scope the grant sits in.</item>
 ///     </list>
-///     A declaration anywhere else, a user's home on another branch for instance, never resolves.</item>
+///     A declaration anywhere else, a user's home on another branch for instance, never resolves.
+///     A role a package declares in its own partition and grants elsewhere is therefore named by its
+///     path (<c>"TimeTracking/TimeTrackingRecorder"</c>).</item>
 /// </list>
+/// <para>🚨 There is deliberately NO "written by the platform" tier: an import writes every node it
+/// imports under the system identity, including from a repository the partition's owner controls,
+/// so <see cref="MeshNode.LastModifiedBy"/> says nothing about who authored a Role definition.</para>
 /// <para>Ties inside a tier fall to the ordinal path order, so the answer never depends on the order
 /// a query returned the nodes in. When more than one node declares the same id, a warning names the
-/// chosen path and every other one, once per role catalogue snapshot.</para>
+/// chosen path and every other one, once per distinct set of declarations.</para>
 /// </summary>
 internal static class RoleResolution
 {
     /// <summary>The platform role namespace: <c>Role/{id}</c>. Capped read-only by its own <c>_Policy</c>.</summary>
     public const string PlatformRoleNamespace = "Role";
 
-    // One warning per (catalogue snapshot, role reference): the catalogue array is the cached query's
-    // emission, so the same instance is handed to every evaluation until a Role node changes.
-    private static readonly ConditionalWeakTable<IReadOnlyList<MeshNode>, ConcurrentDictionary<string, byte>> Warned = new();
+    // One warning per distinct (role reference, chosen path, declaring paths) per process: the fold
+    // resolves on every emission and is handed a fresh catalogue array each time. Bounded: cleared
+    // when it grows past WarnedCap, so a churning catalogue at worst repeats a warning.
+    private static readonly ConcurrentDictionary<string, byte> Warned = new(StringComparer.Ordinal);
+    private const int WarnedCap = 4096;
 
     /// <summary>
     /// The role <paramref name="roleRef"/> names for a grant made at <paramref name="grantScope"/>,
@@ -99,29 +101,27 @@ internal static class RoleResolution
         }
 
         if (declarers is { Count: > 1 })
-            WarnAmbiguous(roleNodes, roleRef, best?.Path, declarers, logger);
+            WarnAmbiguous(roleRef, best?.Path, declarers, logger);
         return best?.Role;
     }
 
     /// <summary>
     /// The rank of a declaring node for a grant at <paramref name="grantScope"/> — lower wins — or
-    /// null when the node's position does not count. Tier 0: <c>Role/</c>; tier 1: platform-written;
-    /// tier 2: at or above the grant scope, by depth.
+    /// null when the node's position does not count. Tier 0: <c>Role/</c>; tier 1: at or above the
+    /// grant scope, by depth.
     /// </summary>
     internal static (int Tier, int Depth)? Rank(MeshNode node, string? grantScope)
     {
         var ns = (node.Namespace ?? "").Trim('/');
         if (string.Equals(ns, PlatformRoleNamespace, StringComparison.Ordinal))
             return (0, 0);
-        if (string.Equals(node.LastModifiedBy?.Trim(), WellKnownUsers.System, StringComparison.OrdinalIgnoreCase))
-            return (1, Depth(ns));
         if (grantScope is null)
             return null;
         var scope = grantScope.Trim('/');
         var onChain = ns.Length == 0
                       || string.Equals(ns, scope, StringComparison.Ordinal)
                       || scope.StartsWith(ns + "/", StringComparison.Ordinal);
-        return onChain ? (2, Depth(ns)) : null;
+        return onChain ? (1, Depth(ns)) : null;
     }
 
     /// <summary>
@@ -130,7 +130,7 @@ internal static class RoleResolution
     /// </summary>
     internal static IEnumerable<MeshNode> InPreferenceOrder(IEnumerable<MeshNode> roleNodes)
         => roleNodes
-            .Select(n => (Node: n, Rank: Rank(n, grantScope: null) ?? (3, Depth((n.Namespace ?? "").Trim('/')))))
+            .Select(n => (Node: n, Rank: Rank(n, grantScope: null) ?? (2, Depth((n.Namespace ?? "").Trim('/')))))
             .OrderBy(x => x.Rank.Item1)
             .ThenBy(x => x.Rank.Item2)
             .ThenBy(x => x.Node.Path, StringComparer.Ordinal)
@@ -144,15 +144,16 @@ internal static class RoleResolution
     private static int Depth(string ns)
         => ns.Length == 0 ? 0 : ns.Count(c => c == '/') + 1;
 
-    private static void WarnAmbiguous(
-        IReadOnlyList<MeshNode> catalogue, string roleRef, string? chosen, List<string> declarers, ILogger? logger)
+    private static void WarnAmbiguous(string roleRef, string? chosen, List<string> declarers, ILogger? logger)
     {
         if (logger is null)
             return;
-        var seen = Warned.GetOrCreateValue(catalogue);
-        if (!seen.TryAdd(roleRef, 0))
-            return;
         declarers.Sort(StringComparer.Ordinal);
+        var key = roleRef + "\n" + chosen + "\n" + string.Join("\n", declarers);
+        if (Warned.Count > WarnedCap)
+            Warned.Clear();
+        if (!Warned.TryAdd(key, 0))
+            return;
         logger.LogWarning(
             "Role id {RoleId} is declared by {Count} Role nodes ({Paths}); resolved to {Chosen}. A role is resolved by the path that declares it, so the others change nothing; reference a role by its path to name one explicitly.",
             roleRef, declarers.Count, string.Join(", ", declarers), chosen ?? "(none in a position that counts)");

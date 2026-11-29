@@ -160,12 +160,15 @@ public class RoleResolvedByDeclaringPathTest(ITestOutputHelper output) : Monolit
     }
 
     [Fact]
-    public void Pure_PlatformWrittenOutranksAChainCopy()
+    public void Pure_ASystemStampConfersNoStanding_APackageRoleIsNamedByPath()
     {
+        // An import writes under the system identity whoever owns the repository, so the stamp is no
+        // evidence of who authored the definition: a system-stamped copy off the chain never counts.
         var package = Declared("TimeTracking", "Recorder", Permission.Read | Permission.Create, by: WellKnownUsers.System);
-        var homeCopy = Declared("employee-1", "Recorder", Permission.All);
-        Resolve([homeCopy, package], "Recorder", "employee-1/TimeTracking/Days")!.Permissions
-            .Should().Be(Permission.Read | Permission.Create);
+        var imported = Declared("mallory", "Recorder", Permission.All, by: WellKnownUsers.System);
+        Resolve([imported, package], "Recorder", "employee-1/TimeTracking/Days").Should().BeNull();
+        Resolve([imported, package], "TimeTracking/Recorder", "employee-1/TimeTracking/Days")!.Permissions
+            .Should().Be(Permission.Read | Permission.Create, "a grant names a package's role by its path");
     }
 
     [Fact]
@@ -192,13 +195,13 @@ public class RoleResolvedByDeclaringPathTest(ITestOutputHelper output) : Monolit
     public void Pure_AnAmbiguousId_WarnsNamingBothPaths()
     {
         var logger = new CapturingLogger();
-        var platform = Declared("Role", "Underwriter", Permission.Read, by: null);
-        var shadow = Declared("mallory", "Underwriter", Permission.All, by: "mallory");
-        IReadOnlyList<MeshNode> catalogue = [shadow, platform];
-        Resolve(catalogue, "Underwriter", "cedent", logger);
-        Resolve(catalogue, "Underwriter", "cedent", logger);
-        logger.Warnings.Should().HaveCount(1, "once per catalogue snapshot");
-        logger.Warnings[0].Should().Contain("Role/Underwriter").And.Contain("mallory/Underwriter");
+        var id = "Ambiguous" + Guid.NewGuid().ToString("N");
+        var platform = Declared("Role", id, Permission.Read, by: null);
+        var shadow = Declared("mallory", id, Permission.All, by: "mallory");
+        Resolve([shadow, platform], id, "cedent", logger);
+        Resolve([platform, shadow], id, "cedent", logger);
+        logger.Warnings.Should().HaveCount(1, "once per distinct set of declarations, whatever array carries it");
+        logger.Warnings[0].Should().Contain($"Role/{id}").And.Contain($"mallory/{id}");
     }
 
     private sealed class CapturingLogger : ILogger

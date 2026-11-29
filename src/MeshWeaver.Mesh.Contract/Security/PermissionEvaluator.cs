@@ -557,8 +557,8 @@ internal static partial class PermissionEvaluator
 
         // Resolved ONCE, at call time on a live hub — the fold's own lookups go through the
         // service-taking overload below with the cache they already hold (#2679).
-        // No grant scope: only the platform tiers (Role/{id}, a platform-written declaration) and an
-        // explicit path resolve, never a same-id node somewhere in the mesh (RoleResolution).
+        // No grant scope: only Role/{id} and an explicit path resolve, never a same-id node
+        // somewhere in the mesh (RoleResolution).
         return GetRole(hub.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>(), hub.JsonSerializerOptions, roleId,
             grantScope: null, hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("MeshWeaver.Mesh.Security.PermissionEvaluator"));
     }
