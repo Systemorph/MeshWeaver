@@ -294,20 +294,26 @@ def floor_record_key(e: dict) -> str:
     return f"{PREFIX}{e['module']}/floor-{e['floorKey']}.json"
 
 
-def archive_binding(tar_path: Path) -> str:
-    """The `platform AssemblyVersion` the compiling run's log states ('' when it states none)."""
-    try:
-        with tarfile.open(tar_path) as t:
-            f = t.extractfile(CACHED_LOG)
-            text = f.read().decode("utf-8", errors="replace") if f else ""
-    except (KeyError, tarfile.TarError, OSError):
-        return ""
+def log_binding(text: str) -> str:
+    """The first `platform AssemblyVersion` a build log states ('' when it states none) — ONE parser for
+    the compiling run's archived log and this run's own log."""
     for line in text.splitlines():
         at = line.find(BINDING_LINE)
         if at >= 0:
             word = line[at + len(BINDING_LINE):].split()
             return word[0].rstrip(".,;)") if word else ""
     return ""
+
+
+def archive_binding(tar_path: Path) -> str:
+    """The binding the compiling run's log, archived with the entry, states."""
+    try:
+        with tarfile.open(tar_path) as t:
+            f = t.extractfile(CACHED_LOG)
+            text = f.read().decode("utf-8", errors="replace") if f else ""
+    except (KeyError, tarfile.TarError, OSError):
+        return ""
+    return log_binding(text)
 
 
 def floor_fetch(st, e: dict, trusted: list[str], tmp: Path) -> "tuple[bytes | None, str]":
@@ -436,18 +442,14 @@ def save(entries: list[dict], out: Path, st) -> list[dict]:
     run's own job outputs — never read back from the share."""
     claims: list[dict] = []
     log = out / "workspace-build.log"
-    built_binding = ""
-    if log.is_file():
-        line = next((l for l in log.read_text(encoding="utf-8", errors="replace").splitlines() if BINDING_LINE in l), "")
-        words = line.split(BINDING_LINE, 1)[1].split() if line else []
-        built_binding = words[0].rstrip(".,;)") if words else ""
+    built_binding = log_binding(log.read_text(encoding="utf-8", errors="replace")) if log.is_file() else ""
     for e in entries:
         if e.get("hit") or not e.get("key"):
             continue
         if e.get("floorKey") and e.get("binding") != built_binding:
             say(f"compile cache: {e['module']} — no floor record (the build states platform AssemblyVersion "
                 f"{built_binding or '<unstated>'}, the platform checkout {e.get('binding')})")
-            e = {k: v for k, v in e.items() if k != "floorKey"}
+            e.pop("floorKey", None)          # in place: the plan never names a floor key no record was written for
         m = e["module"]
         if not (out / m / f"{m}.dll").is_file() or not (out / f"{m}.closure.txt").is_file():
             say(f"compile cache: {m} — not kept (the build emitted no complete entry)")

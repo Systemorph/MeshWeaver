@@ -2498,6 +2498,7 @@ jobs:
           STORE_ID: ${{ needs.select.outputs.artifact-store-id }}
           BINDING: ${{ steps.binding.outputs.version }}
           EVENT: ${{ github.event_name }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           set -uo pipefail
           tools="$RUNNER_TEMP/compile-cache-tools"
@@ -2542,7 +2543,9 @@ jobs:
           if [ -n "${BINDING:-}" ] && fsalt=$(python3 "$cc" floor-salt --repo . --accept "$accept" --superseded "$SUPERSEDED" \
                                                 --sdk "$KEYED_SDK" --binding "$BINDING" ${tools_args[@]+"${tools_args[@]}"}); then
             floor_args=(--floor-salt "$fsalt" --binding "$BINDING")
-            case "$EVENT" in pull_request|merge_group) restore_args=(--floor-fallback) ;; esac
+            # Two conditions, each sufficient on its own: the EVENT never publishes, and the caller did not ask
+            # this call to publish. A floor-served archive therefore never reaches a registry hand-over.
+            case "$EVENT" in pull_request|merge_group) [ "$PUBLISH" = "true" ] || restore_args=(--floor-fallback) ;; esac
           else
             echo "compile cache: no floor key this run (binding '${BINDING:-<none>}') — exact keys only"
           fi
