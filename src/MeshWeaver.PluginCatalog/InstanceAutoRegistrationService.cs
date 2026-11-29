@@ -2486,7 +2486,24 @@ public sealed class InstanceAutoRegistrationService(
                     .Where(r => !listing.Packages.Any(p => string.Equals(p.Id, r.PackageId, StringComparison.Ordinal)))
                     .Select(r => PackageManifest.FromRefusal(r, source.Name)))
                 .ToList())
-            : source.Source.ListPackages(source.GitRef);
+            : ListDirect(source.Source, source.GitRef, onListed);
+
+    /// <summary>
+    /// A DIRECT source (the registry instance itself, an instance reading its repository without the
+    /// registry hop) lists its packages AND its own <c>retired-packages.json</c> declaration. Until this
+    /// read existed only the registry-HTTP branch declared retirements, so the instance that serves the
+    /// declaration was the one that never acted on it and parked a retired package's types with an Error on
+    /// every boot (MeshWeaver#8619, #8662, #8529). A declaration that cannot be READ declares nothing — a
+    /// fault is not "none retired", and it is not "keep" either: the packages still list and install.
+    /// </summary>
+    internal static IObservable<IReadOnlyList<PackageManifest>> ListDirect(
+        IPackageSource source, string gitRef, Action<RegistryListing> onListed) =>
+        source.ListPackages(gitRef).SelectMany(packages =>
+            source.ListRetired(gitRef).Take(1)
+                .Do(retired => onListed(new RegistryListing { Packages = packages, Retired = retired }))
+                .Select(_ => packages)
+                .Catch((Exception _) => Observable.Return(packages))
+                .DefaultIfEmpty(packages));
 
     /// <summary>
     /// <paramref name="selected"/> plus everything it transitively REQUIRES that the catalog can

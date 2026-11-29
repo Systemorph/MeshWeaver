@@ -130,6 +130,52 @@ public class RetiredPackageProofTest
         Assert.Empty(NodeRepoPackageSource.ParseRetired("""{"retired":"Marketing"}"""));
     }
 
+    private sealed class DirectSource(string[] listed, RetiredPackage[]? retired, bool retiredFaults = false) : IPackageSource
+    {
+        public IObservable<IReadOnlyList<PackageManifest>> ListPackages(string gitRef) =>
+            Observable.Return<IReadOnlyList<PackageManifest>>([.. listed.Select(Pkg)]);
+
+        public IObservable<IReadOnlyList<PackageFile>> FetchPackageFiles(PackageManifest package, string gitRef) =>
+            Observable.Return<IReadOnlyList<PackageFile>>([]);
+
+        public IObservable<IReadOnlyList<RetiredPackage>> ListRetired(string gitRef) =>
+            retiredFaults
+                ? Observable.Throw<IReadOnlyList<RetiredPackage>>(new InvalidOperationException("declaration unreadable"))
+                : Observable.Return<IReadOnlyList<RetiredPackage>>(retired ?? []);
+    }
+
+    /// <summary>#8662 root: the registry instance reads its OWN repository directly, so only the HTTP branch
+    /// ever declared retirements and the declaration's own server never acted on it.</summary>
+    [Fact]
+    public void ADirectSource_DeclaresItsRetirements()
+    {
+        RegistryListing? seen = null;
+        var source = new DirectSource(["Store"], [new RetiredPackage { Id = "ContainerRegistry", Reason = "gone" }]);
+        var packages = InstanceAutoRegistrationService.ListDirect(source, "main", l => seen = l).Take(1).Wait();
+
+        Assert.Equal(["Store"], packages.Select(p => p.Id));
+        Assert.NotNull(seen);
+        Assert.Equal(["ContainerRegistry"],
+            RetiredPackageConvergence.Proven("Plugins", seen!).Select(p => p.PackageId));
+    }
+
+    /// <summary>Negative controls: no declaration declares nothing, and an unreadable declaration neither
+    /// declares nor withholds the package listing.</summary>
+    [Fact]
+    public void ADirectSource_WithNoOrUnreadableDeclaration_ProvesNothingAndStillLists()
+    {
+        RegistryListing? seen = null;
+        var none = InstanceAutoRegistrationService.ListDirect(new DirectSource(["Store"], null), "main", l => seen = l).Take(1).Wait();
+        Assert.Equal(["Store"], none.Select(p => p.Id));
+        Assert.Empty(RetiredPackageConvergence.Proven("Plugins", seen!));
+
+        seen = null;
+        var faulted = InstanceAutoRegistrationService.ListDirect(
+            new DirectSource(["Store"], null, retiredFaults: true), "main", l => seen = l).Take(1).Wait();
+        Assert.Equal(["Store"], faulted.Select(p => p.Id));
+        Assert.Null(seen);
+    }
+
     [Fact]
     public void TheLedger_DeclaresPerSource_ReplacesIt_AndSpeaksOncePerPartition()
     {

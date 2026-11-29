@@ -34,6 +34,26 @@ explicitly.
 | Registry endpoint | Serves the declarations beside the listing: `{ "packages": […], "retired": [{ "id", "source", "reason", "retiredAt" }] }`. The member is absent when nothing is retired, so the bytes are the old ones. An old consumer ignores it; an old registry never writes it. |
 | `RegistryListing.Retired` | The consumer's reading. |
 
+## Who declares it: HTTP registry sources AND direct sources
+
+A registry-HTTP source hands the listing's `retired` set to the pass. A **direct** source (the registry instance
+itself, which reads its own repository with no HTTP hop, or any instance configured with a repository source) reads
+`IPackageSource.ListRetired` beside `ListPackages` (`InstanceAutoRegistrationService.ListDirect`). Until
+2026-11-29 only the HTTP branch declared anything, so the very instance that serves the declaration parked a
+retired package's types at Error on every boot (MeshWeaver#8662, #8529). A declaration that cannot be read declares
+nothing and never withholds the package listing.
+
+The skip is asked FIRST in the compile watcher's dispatch gate, ahead of the adopt-only (`Modules:RequirePrebuilt`)
+and closed-type-set refusals, which log an Error and write the park registry.
+
+## What stays behind, and who clears it
+
+Convergence removes the install record and leaves the partition's data (a retired package's nodes are the
+owner's data, and the platform never deletes data by itself). The retired types then read
+`CompilationStatus: Error` with *"retired by the registry"*, are never compiled, never parked, and log one
+Information per boot. An owner who wants the leftover partition gone prunes it (delete the partition's root
+node as its owner); nothing is required for the Error lines to stop.
+
 ## What a proven retirement is
 
 `RetiredPackageConvergence.Proven(source, listing)` returns the entries of a SUCCESSFUL listing's `retired`

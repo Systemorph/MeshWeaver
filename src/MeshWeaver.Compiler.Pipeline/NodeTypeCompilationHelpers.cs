@@ -814,6 +814,11 @@ internal static class NodeTypeCompilationHelpers
 
                     void DispatchOrPark()
                     {
+                        // 🚨 #8619 — FIRST, before any gate that parks: a package the REGISTRY proved retired is
+                        // not compiled, adopted or parked (the adopt-only and closed-set refusals below log an Error
+                        // and write the park registry). Its types settle quietly, one Information per partition per boot.
+                        if (SkipRetired())
+                            return;
                         // 🚨 THE ADOPT-ONLY GATE (Modules:RequirePrebuilt, MeshWeaver#2193 §A). On a
                         // mesh that requires prebuilt assemblies, a Pending flip on a type WITHOUT a
                         // usable build — first access, a release request, a self-heal kick, a
@@ -905,8 +910,6 @@ internal static class NodeTypeCompilationHelpers
                             hub.JsonSerializerOptions, logger);
                         // 🚨 #8619 — a package the REGISTRY proved retired is not compiled, adopted or parked
                         // with an Error: its types settle quietly (one Information per partition per boot).
-                        if (pendingDefinition is not null && SkipRetired())
-                            return;
                         var offeredByBundle = Volatile.Read(ref offered) == 1;
                         // 🚨 #6930 / #7015 — owner decision: when the offer discovery was INCOMPLETE, a
                         // type with NO adoption history in a partition with NO sync source is parked —
