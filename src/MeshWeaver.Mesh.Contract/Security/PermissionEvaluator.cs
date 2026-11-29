@@ -23,7 +23,7 @@ namespace MeshWeaver.Mesh.Security;
 /// <see cref="HubPermissionExtensions"/> (<c>hub.CheckPermission</c> /
 /// <c>hub.GetEffectivePermissions</c>).</para>
 /// </summary>
-internal static class PermissionEvaluator
+internal static partial class PermissionEvaluator
 {
     // Built-in role definitions — fast in-memory path for the common case
     // (most prod tenants don't define custom Role MeshNodes).

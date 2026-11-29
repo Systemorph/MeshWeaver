@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Reactive.Concurrency;
 using System.Reactive.Linq;
 using MeshWeaver.Mesh.Security;
@@ -389,6 +390,62 @@ public static class HubPermissionExtensions
             .Select(r => hub.HoldsRole(nodePath, userId, r))
             .CombineLatest(held => held.Any(h => h))
             .DistinctUntilChanged();
+    }
+
+    /// <summary>
+    /// LIVE: who holds roles at <paramref name="scope"/> — every assignment on the scope and its ancestors (one role, or
+    /// all when <paramref name="roleId"/> is null), group grants expanded to their members, denials shown as such, and
+    /// for each subject whether it HOLDS the role there (<see cref="HoldsRole(IMessageHub,string,string,string)"/>).
+    /// Visible only to a viewer with the manage-access right on the scope; anyone else gets
+    /// <see cref="RoleHoldersView.Visible"/> false and no rows. See Doc/Architecture/RoleChecks.
+    /// </summary>
+    public static IObservable<RoleHoldersView> GetRoleHolders(this IMessageHub hub, string scope, string? roleId = null)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        return Observable.Defer(() => PermissionEvaluator.ObserveRoleHolders(hub, scope, ResolveUserId(hub), roleId));
+    }
+
+    /// <summary><see cref="GetRoleHolders(IMessageHub,string,string)"/> for an explicit viewer.</summary>
+    public static IObservable<RoleHoldersView> GetRoleHolders(this IMessageHub hub, string scope, string viewerId, string? roleId)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        return PermissionEvaluator.ObserveRoleHolders(hub, scope, viewerId, roleId);
+    }
+
+    /// <summary>
+    /// LIVE: which roles <paramref name="userId"/> is assigned where, directly or through a group, with whether they
+    /// hold each there. The current viewer sees every row when they ARE the user, otherwise only the rows on scopes they
+    /// may manage access on. See Doc/Architecture/RoleChecks.
+    /// </summary>
+    public static IObservable<ImmutableList<RoleHolding>> GetRolesOf(this IMessageHub hub, string userId)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        return Observable.Defer(() => PermissionEvaluator.ObserveRolesOf(hub, userId, ResolveUserId(hub)));
+    }
+
+    /// <summary>
+    /// LIVE: who is assigned <paramref name="roleId"/> anywhere — users and groups (expanded to their members), denials
+    /// as such, each with whether they hold it where it was assigned — shown only on scopes the current viewer may
+    /// manage access on. See Doc/Architecture/RoleChecks.
+    /// </summary>
+    public static IObservable<ImmutableList<RoleHolding>> GetHoldersOfRole(this IMessageHub hub, string roleId)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        return Observable.Defer(() => PermissionEvaluator.ObserveHoldersOfRole(hub, roleId, ResolveUserId(hub)));
+    }
+
+    /// <summary><see cref="GetHoldersOfRole(IMessageHub,string)"/> for an explicit viewer.</summary>
+    public static IObservable<ImmutableList<RoleHolding>> GetHoldersOfRole(this IMessageHub hub, string roleId, string viewerId)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        return PermissionEvaluator.ObserveHoldersOfRole(hub, roleId, viewerId);
+    }
+
+    /// <summary><see cref="GetRolesOf(IMessageHub,string)"/> for an explicit viewer.</summary>
+    public static IObservable<ImmutableList<RoleHolding>> GetRolesOf(this IMessageHub hub, string userId, string viewerId)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        return PermissionEvaluator.ObserveRolesOf(hub, userId, viewerId);
     }
 
     /// <summary>

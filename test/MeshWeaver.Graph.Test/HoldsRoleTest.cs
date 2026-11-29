@@ -38,6 +38,7 @@ public class HoldsRoleTest(ITestOutputHelper output) : MonolithMeshTestBase(outp
     private const string Nobody = "uw-none";
     private const string Local = "uw-local";          // non-inheritable role granted on the cedent
     private const string Undeclared = "uw-undeclared"; // granted a role id no Role node declares
+    private const string AccessAdmin = "cedent-a-admin"; // manages access on cedent A (Admin there), nothing on B
 
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
         => Bootstrap.Bootstrap(builder)
@@ -81,6 +82,7 @@ public class HoldsRoleTest(ITestOutputHelper output) : MonolithMeshTestBase(outp
             await Create(AssignmentNodeFactory.UserRole(Denied, RoleId, DealA, denied: true), ct);
             await Create(AssignmentNodeFactory.UserRole(Local, LocalRoleId, CedentA), ct);
             await Create(AssignmentNodeFactory.UserRole(Undeclared, "NoSuchRole", CedentA), ct);
+            await Create(AssignmentNodeFactory.UserRole(AccessAdmin, "Admin", CedentA), ct);
 
             await Create(AssignmentNodeFactory.UserRole(GroupId, RoleId, CedentA,
                 accessObject: $"{CedentA}/{GroupId}"), ct);
@@ -203,5 +205,71 @@ public class HoldsRoleTest(ITestOutputHelper output) : MonolithMeshTestBase(outp
         TestUsers.DevLogin(Mesh, new AccessContext { ObjectId = Nobody, Name = "No-role persona" });
         (await Mesh.HoldsRole(DealA, RoleId).Take(1).Timeout(TestTimeouts.CrossSilo).FirstAsync().Await())
             .Should().BeFalse("a persona with no grant holds no role");
+    }
+
+    // ── the lookups: who holds a role, and which roles a user holds where ─────────────────────────────────────
+
+    private Task<RoleHoldersView> HoldersAt(string scope, string viewer, Func<RoleHoldersView, bool> until, CancellationToken ct)
+        => Mesh.GetRoleHolders(scope, viewer, RoleId).Where(until)
+            .Should().Within(TestTimeouts.Convergence).Emit($"the holders of {RoleId} on {scope} as {viewer}", ct);
+
+    [Fact(Timeout = 180_000)]
+    public async Task TheHoldersLookup_ListsTheGranted_ShowsTheDenied_AndOmitsTheRevoked()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await Seed(ct);
+        var view = await HoldersAt(DealA, AccessAdmin, v => v.Visible && v.Rows.Any(r => r.Subject == ViaGroup), ct);
+        foreach (var r in view.Rows) Output.WriteLine($"{r.Subject} {r.Role} on '{r.AssignedOn}' {r.How} denied={r.Denied} holds={r.Holds}");
+
+        view.Rows.Should().Contain(r => r.Subject == Direct && r.How == "Direct" && r.Holds, "granted on the deal itself");
+        view.Rows.Should().Contain(r => r.Subject == Ancestor && r.How == "Inherited" && r.AssignedOn == CedentA && r.Holds,
+            "granted on the cedent, inherited here");
+        view.Rows.Should().Contain(r => r.Subject == ViaGroup && r.Via == $"{CedentA}/{GroupId}" && r.Holds, "a member, through the group");
+        view.Rows.Should().Contain(r => r.Subject == $"{CedentA}/{GroupId}" && r.Via == null, "and the group itself");
+        view.Rows.Should().Contain(r => r.Subject == Denied && r.Denied && r.AssignedOn == DealA, "a denial is shown AS a denial");
+        view.Rows.Where(r => r.Subject == Denied).Should().OnlyContain(r => !r.Holds, "and the denied subject holds nothing here");
+        view.Rows.Should().NotContain(r => r.Subject == OnB, "an Underwriter on cedent B is not a holder on cedent A");
+
+        var grant = (await Mesh.GetRoleHolders(DealA, AccessAdmin, RoleId).Take(1).Timeout(TestTimeouts.CrossSilo).FirstAsync().Await())
+            .Rows.Single(r => r.Subject == Ancestor);
+        await Access.RunAsSystem(() => MeshService.DeleteNode($"{CedentA}/_Access/{Ancestor}_Access"))
+            .Should().Within(TestTimeouts.CrossSilo).Emit("the grant is revoked", ct);
+        grant.Should().NotBeNull();
+        await HoldersAt(DealA, AccessAdmin, v => v.Visible && v.Rows.All(r => r.Subject != Ancestor), ct);
+    }
+
+    [Fact(Timeout = 180_000)]
+    public async Task AViewerWhoMayNotManageAccess_SeesNoMembership()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await Seed(ct);
+        foreach (var viewer in new[] { Nobody, Direct, OnB })
+        {
+            var view = await HoldersAt(DealA, viewer, _ => true, ct);
+            view.Visible.Should().BeFalse($"{viewer} may not manage access on cedent A");
+            view.Rows.Should().BeEmpty($"so {viewer} learns nothing about who holds roles there");
+        }
+        (await HoldersAt(DealB, AccessAdmin, _ => true, ct)).Visible.Should().BeFalse("cedent A's admin manages nothing on B");
+
+        var others = await Mesh.GetRolesOf(Ancestor, Nobody).Take(1).Timeout(TestTimeouts.Convergence).FirstAsync().Await();
+        others.Should().BeEmpty("another user's roles are hidden from a viewer who manages nothing");
+        var everywhere = await Mesh.GetHoldersOfRole(RoleId, AccessAdmin)
+            .Where(rows => rows.Any(r => r.Subject == Ancestor)).Should().Within(TestTimeouts.Convergence).Emit("holders of the role", ct);
+        everywhere.Should().NotContain(r => r.Subject == OnB, "the mesh-wide list shows only the scopes the viewer manages");
+    }
+
+    [Fact(Timeout = 180_000)]
+    public async Task TheRolesOfAUser_ListWhereTheyHoldWhat()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await Seed(ct);
+        var own = await Mesh.GetRolesOf(ViaGroup, ViaGroup).Where(rows => rows.Count > 0)
+            .Should().Within(TestTimeouts.Convergence).Emit("the member's own roles", ct);
+        own.Should().Contain(r => r.Role == RoleId && r.AssignedOn == CedentA && r.Via == $"{CedentA}/{GroupId}" && r.Holds,
+            "a user sees their own roles, including through a group");
+        var denied = await Mesh.GetRolesOf(Denied, Denied).Where(rows => rows.Count >= 2)
+            .Should().Within(TestTimeouts.Convergence).Emit("the denied user's own rows", ct);
+        denied.Should().Contain(r => r.AssignedOn == DealA && r.Denied && !r.Holds, "the deny on the deal, as a deny");
+        denied.Should().Contain(r => r.AssignedOn == CedentA && !r.Denied && r.Holds, "the grant on the cedent, held there");
     }
 }

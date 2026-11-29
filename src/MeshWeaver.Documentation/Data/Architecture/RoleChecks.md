@@ -67,6 +67,37 @@ that needs one ships it, and a grant names it in an `AccessAssignment`:
 Giving a person a role is a grant like any other. It is made through a governed activity or by an admin on that
 scope, never in bulk by a package.
 
+## Who holds a role — the lookups
+
+Three live lookups answer the questions a person asks about roles. All three come from the `AccessAssignment` nodes,
+and each row's **Holds** column is the `HoldsRole` verdict, so a lookup and a role check always agree.
+
+| Lookup | Where it shows | What it lists |
+|---|---|---|
+| `hub.GetRoleHolders(scope, roleId?)` | Every node's **Settings → Roles** tab | Every assignment on the scope and above it: **Direct** (assigned here), **Inherited** (assigned on an ancestor) or **Via group G** (a group's grant listed once for the group and once for each member). |
+| `hub.GetHoldersOfRole(roleId)` | The **Role node's page** | Every scope the role is assigned on, mesh-wide. |
+| `hub.GetRolesOf(userId)` | A **user's `Roles` area** (`/{user}/Roles`) | Every role the user is assigned, directly or through a group, and where. |
+
+A denied assignment appears as a row with **Denied** set, and the subject's **Holds** is false from that scope down.
+
+**Membership is not leaked.** A row is shown only to a viewer who may manage access on its scope. That is the
+**Delete** permission, the same right the Access Control page requires before it grants anything. Anyone else gets
+no rows and no count: `GetRoleHolders` reports `Visible: false`, and the other two lookups leave those scopes out. A
+user always sees their own roles.
+
+🚨 `GetHoldersOfRole` and `GetRolesOf` read every assignment in the mesh, explicitly across partitions. That read
+was measured as a slow fan-out (`nodeType:AccessAssignment path:- scope:Subtree`). It is therefore not a fold read and
+is not listed in `SecurityQueries.AllShapes`: only these two on-demand pages issue it, through one cached subscription
+per process. The permission fold never issues it.
+
+## The Role page: what the role is and what it may do
+
+A `Role` node's page shows the role's name and description, its permissions and whether it is inheritable. It also
+shows **what it may do**, beyond the permissions, from the sources the role declares in `Role.UsagesFrom`: node
+paths whose `RoleUsages` area (reference id = the role id) lists the steps that require it, generated from their
+own definitions. The Process package's `Process/Roles` is such a source and lists every process move that asks for
+the role. Below that, the page shows **who holds it**.
+
 ## Gating a process move on a role
 
 The Process package (`Process/Guide`) declares a move's roles with `.RequiresRole("Underwriter")`, any-of for
@@ -83,4 +114,6 @@ several. The move then:
 `test/MeshWeaver.Graph.Test/HoldsRoleTest.cs` covers these cases: a grant on the node's scope, an inheritable grant
 on an ancestor, a grant on another partition, a deny below a grant, a group grant, a non-inheritable role, an
 undeclared role, the live flip on grant and revoke on one subscription, and the current-viewer overload under
-`TestUsers.DevLogin` personas.
+`TestUsers.DevLogin` personas. The lookups are covered too: they list a granted persona, a group member through
+the group, and a denial as a denial; they stop listing a revoked grant; a viewer who may not manage access (no role,
+an Underwriter, an admin of another cedent) sees no membership; and a user sees their own roles.
