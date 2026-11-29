@@ -128,14 +128,23 @@ public sealed class NodeTypeDependencyFloorReader(
             .ToImmutableList();
         if (contentOnly.IsEmpty)
             return Observable.Return<string?>(null);
-        return contentOnly.ToObservable()
-            .SelectMany(requirement => access.RunAsSystem(() => ReadRoot(PackageRequirement.DependencyId(requirement)))
+        // One read per distinct dependency, however many requirements name it.
+        var dependencies = contentOnly
+            .Select(PackageRequirement.DependencyId)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToImmutableList();
+        return dependencies.ToObservable()
+            .SelectMany(id => access.RunAsSystem(() => ReadRoot(id))
                 .Take(1)
                 .DefaultIfEmpty(null)
-                .Select(dependencyRoot => (requirement, dependencyRoot)))
+                .Select(dependencyRoot => (id, dependencyRoot)))
             .ToList()
-            .Select(pairs => JudgeContentOnly(root, [.. contentOnly.Select(r =>
-                (r, pairs.FirstOrDefault(p => p.requirement == r).dependencyRoot))], hub.JsonSerializerOptions));
+            .Select(read =>
+            {
+                var roots = read.ToImmutableDictionary(p => p.id, p => p.dependencyRoot, StringComparer.OrdinalIgnoreCase);
+                return JudgeContentOnly(root, [.. contentOnly.Select(r =>
+                    (r, roots.GetValueOrDefault(PackageRequirement.DependencyId(r))))], hub.JsonSerializerOptions);
+            });
     }
 
     /// <summary>
@@ -150,7 +159,7 @@ public sealed class NodeTypeDependencyFloorReader(
     ///
     /// <para><b>The rule.</b> The version the dependency's package root declares on this mesh
     /// (<c>content.version</c> — written by its import or install, and the version its sources ARE)
-    /// is judged against the range. A two-part series (<c>4.3</c>) stands for its highest patch, so
+    /// is judged against the range. A two-part series (<c>4.3</c>) stands for any release of it, so
     /// it is refused only when NO release of that series could satisfy the range. A refusal is the
     /// same availability non-verdict as an unmet module floor: Unavailable, never Error, never
     /// parked, and the last good build keeps its coordinates until the dependency lands.</para>
@@ -172,11 +181,10 @@ public sealed class NodeTypeDependencyFloorReader(
         {
             if (VersionOf(dependencyRoot, options) is not { } version || !IsOrderable(version))
                 continue;
-            var judged = SeriesCeiling(version) is { } ceiling ? ceiling : version;
             bool? satisfied;
             try
             {
-                satisfied = PackageRequirement.Satisfies(PackageRequirement.RangeOf(requirement), judged);
+                satisfied = SeriesSatisfies(PackageRequirement.RangeOf(requirement), version);
             }
             catch (ArgumentException)
             {
@@ -202,14 +210,28 @@ public sealed class NodeTypeDependencyFloorReader(
         return parts.Length is 2 or 3 && parts.All(p => p.Length > 0 && p.All(char.IsAsciiDigit));
     }
 
-    /// <summary>The highest release a two-part series stands for (<c>4.3</c> → <c>4.3.999999</c>), or
-    /// null when <paramref name="version"/> is not a bare two-part series. Pure.</summary>
-    private static string? SeriesCeiling(string version)
+    /// <summary>
+    /// Whether <paramref name="version"/> satisfies <paramref name="range"/>, where a bare two-part
+    /// series (<c>4.3</c>) stands for ANY release of it: false only when no release of the series
+    /// could satisfy the range. An open range (<c>^</c>, <c>~</c>, <c>&gt;=</c>, <c>&gt;</c>) is judged
+    /// at the series' highest patch; an exact pin (<c>4.4.2</c>, <c>=4.4.2</c>) is met by the series
+    /// that carries it, judged on MAJOR.MINOR alone. A full version is judged as it is. Pure.
+    /// </summary>
+    private static bool? SeriesSatisfies(string range, string version)
     {
         var parts = version.Split('.');
-        return parts.Length == 2 && int.TryParse(parts[0], out _) && int.TryParse(parts[1], out _)
-            ? $"{version}.999999"
-            : null;
+        if (parts.Length != 2)
+            return PackageRequirement.Satisfies(range, version);
+        var constraint = range.Trim();
+        var open = constraint.Length == 0 || constraint == "*" || constraint[0] is '^' or '~' or '>';
+        if (open)
+            return PackageRequirement.Satisfies(constraint, $"{version}.999999");
+        var pin = (constraint.StartsWith('=') ? constraint[1..] : constraint).Trim();
+        var cut = pin.IndexOfAny(['-', '+']);
+        var pinParts = (cut >= 0 ? pin[..cut] : pin).Split('.');
+        if (pinParts.Length < 2 || !pinParts.All(p => p.Length > 0 && p.All(char.IsAsciiDigit)))
+            return null;
+        return int.Parse(pinParts[0]) == int.Parse(parts[0]) && int.Parse(pinParts[1]) == int.Parse(parts[1]);
     }
 
     /// <summary>

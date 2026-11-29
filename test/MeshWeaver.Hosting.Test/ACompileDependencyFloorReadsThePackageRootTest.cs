@@ -122,6 +122,17 @@ public class ACompileDependencyFloorReadsThePackageRootTest(ITestOutputHelper ou
         NodeTypeDependencyFloorReader.JudgeContentOnly(
                 "Underwriting", [("Process@^4.4.0", DependencyRoot("Process", "4.3.9"))], options)
             .Should().NotBeNull("a full version below the floor is refused");
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting", [("Process@4.4.2", DependencyRoot("Process", "4.4"))], options)
+            .Should().BeNull("an exact pin is met by the series that carries it (review on #8680)");
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting", [("Process@=4.4.2", DependencyRoot("Process", "4.3"))], options)
+            .Should().NotBeNull("an exact pin outside the series is refused");
+        NodeTypeDependencyFloorReader.JudgeContentOnly(
+                "Underwriting",
+                [("Process@^4.1.0", DependencyRoot("Process", "4.3")), ("Process@^4.4.0", DependencyRoot("Process", "4.3"))],
+                options)
+            .Should().Contain("Process@^4.4.0", "every requirement on the dependency is judged, not only the first");
     }
 
     [Fact]

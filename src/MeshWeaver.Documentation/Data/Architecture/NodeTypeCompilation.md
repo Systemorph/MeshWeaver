@@ -723,7 +723,7 @@ instance held Process at 4.3 (the 4.4 update waiting on its platform floor), and
 `Underwriting/Offer` and `Underwriting/Submission` compiled, failed `CS1061 RequiresRole` /
 `CS0117 HeldRoles` / `CS0117 MenuOffers` and PARKED. `NodeTypeDependencyFloorReader` now reads the
 dependency's own package root for each requirement with no loaded module and judges its declared
-`content.version` (a two-part series stands for its highest patch) — an unmet one is the same
+`content.version` (a two-part series stands for any release of it, so an open range is judged at its highest patch and an exact pin on MAJOR.MINOR) — an unmet one is the same
 `Unavailable` floor refusal as an unmet module, never `Error`, never parked. No dependency root, no
 version or an unorderable one abstains. Pinned by
 `ACompileDependencyFloorReadsThePackageRootTest.AContentOnlyRequirement_*`.
