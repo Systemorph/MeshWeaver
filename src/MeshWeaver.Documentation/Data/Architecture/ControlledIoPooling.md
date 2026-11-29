@@ -1092,6 +1092,31 @@ cancel parks in `SelectMany…Final()` for the whole drain budget, and `DrainAll
 `Query=1 [IoPool: the pool token's cancel had not returned …]`. The cycle breaks only when that budget
 expires.
 
+### 🚨 A leg its subscriber DISPOSED is owned — a throwing or still-running dispose never makes it a leak (#8510, #8430)
+
+**The incident.** On a build that already carried every owner above, one silo stop still named a layout
+area's init render (`Defer<EntityStoreAndUpdates>`, 3,314 s old) on `Layout` and 17 navigation probes
+(`DefaultNodeNavigation.FolderProbes`, ~1,070 s old) on `Query` — 2026-11-29, 10:20:50Z, and in the same
+second `ObjectDisposedException: … has released the shared connection this subscription would ride`. The
+chains show the area's owned wrapper in place, i.e. the leg HAD an owner and was released.
+
+**The defect.** `SubscribeThroughPoolCore` returned an Rx `CompositeDisposable(setup, inner, unregister,
+region)`. Rx disposes its members in order with no guard, so one member that throws — the source chain
+below `inner` raising `ObjectDisposedException` from its own teardown — abandoned the rest: the drain
+registration was never unregistered, so the cancel later found an armed callback over an open source and
+reported the leg as unowned, naming a consumer that had done everything right. The same report appeared
+when the owner's dispose was still walking the source chain on another thread as the cancel landed.
+
+**The contract now.** The leg's dispose runs EVERY step (setup, source, unregister, region release) whatever
+an earlier one throws — the exception still reaches the owner — and publishes `disposing` first: a leg whose
+subscriber has begun to dispose is owned, and the cancel does not report it. A leg nobody disposes is still
+named. Pinned by `IoPoolDisposedLegIsNeverALeakTest` (negative control, measured: with the composite
+restored, three of the four cases fail; the fourth, an undisposed leg, passes in both).
+
+**Not established:** which source teardown threw in the 11-29 stop (the owner's exception is logged by the
+disposing hub, not here). If a stop still names a leg after this, read the `ObjectDisposedException` stack
+that follows it.
+
 ### 🚨 `IoPool.Unbounded` is LEDGERLESS — I/O on it does not exist to this drain
 
 The three-phase drain only covers what it can *see*, and `IoPool.Unbounded` is invisible to it **by
