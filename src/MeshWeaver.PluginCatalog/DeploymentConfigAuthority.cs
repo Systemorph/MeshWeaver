@@ -130,6 +130,61 @@ public sealed class DeploymentConfigAuthority
         Volatile.Write(ref requiredBy, closure.WithComparers(StringComparer.Ordinal));
 
     /// <summary>
+    /// 🚨 An UPDATE's new requirements, admitted between boots (<see cref="PackageRequirementInstallGate"/>):
+    /// when an installed package the configuration authorizes (named exactly, or already admitted as a
+    /// requirement of one that is — <see cref="Because"/>) moves to a version whose <c>requires</c>
+    /// adds <paramref name="requirements"/>, those are what the NEXT boot's selection would admit
+    /// anyway — "a requirement (direct or transitive) of a package that is named" — and waiting for
+    /// that boot only parks the dependent meanwhile. Adds them under the same root; replaces nothing
+    /// (the next boot's <see cref="Admit"/> recomputes the closure from the listing and drops what the
+    /// configuration no longer reaches). Admits NOTHING when <paramref name="requiring"/> is not
+    /// authorized by the configuration, and nothing for a requirement listed without a source.
+    /// 🚨 INTERNAL for the same reason as <see cref="Admit"/>; the caller trusts only a registry's
+    /// stamped sources.
+    /// </summary>
+    /// <param name="requiring">The installed package whose new version declares the requirements.</param>
+    /// <param name="requirements">The requirements to admit (already resolved against the listing).</param>
+    /// <returns>The UNDO: removes exactly what this call added — called when the update is held after
+    /// all, so a requirement of a version that never landed is not left admitted until the next boot.</returns>
+    internal Action AdmitRequirementsOf(PackageManifest requiring, IEnumerable<PackageManifest> requirements)
+    {
+        ArgumentNullException.ThrowIfNull(requiring);
+        ArgumentNullException.ThrowIfNull(requirements);
+        var root = RootOf(requiring);
+        if (root is null)
+            return () => { };
+        var keys = requirements
+            .Select(r => r.Source is { Length: > 0 } source && !string.IsNullOrWhiteSpace(source) && !string.IsNullOrWhiteSpace(r.Id)
+                ? RequirementKey(source, r.Id)
+                : null)
+            .OfType<string>()
+            .Distinct(StringComparer.Ordinal)
+            .ToImmutableList();
+        // Only what THIS call adds is undone: a key already admitted (by the boot, or another update)
+        // stays admitted whatever happens to this update.
+        var added = ImmutableList<string>.Empty;
+        ImmutableInterlocked.Update(ref requiredBy, current =>
+        {
+            added = keys.Where(k => !current.ContainsKey(k)).ToImmutableList();
+            return current.SetItems(added.Select(k => KeyValuePair.Create(k, root)));
+        });
+        return () => ImmutableInterlocked.Update(ref requiredBy, current => current.RemoveRange(
+            added.Where(k => current.TryGetValue(k, out var by) && string.Equals(by, root, StringComparison.Ordinal))));
+    }
+
+    /// <summary>The named package that authorizes <paramref name="package"/>: itself when named exactly,
+    /// the package it was admitted as a requirement of, or null.</summary>
+    private string? RootOf(PackageManifest package)
+    {
+        if (NamingEntry(namingEntries, package) is not null)
+            return package.Id;
+        return package.Source is { Length: > 0 } source && !string.IsNullOrWhiteSpace(source)
+               && Volatile.Read(ref requiredBy).TryGetValue(RequirementKey(source, package.Id), out var named)
+            ? named
+            : null;
+    }
+
+    /// <summary>
     /// Why the configuration does NOT authorize <paramref name="package"/>, or null when it does —
     /// see <see cref="Because"/> for what it says when it does.
     /// </summary>
