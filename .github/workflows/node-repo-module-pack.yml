@@ -2444,6 +2444,21 @@ jobs:
           rm -rf "${projdir:?}/obj" "${projdir:?}/bin"
           echo "build extension: $count assemblies from $PROJECT ($(tr -d '\n' < "$root/build-extension.json"))"
           echo "root=$root" >> "$GITHUB_OUTPUT"
+      # The platform LINE's binding version (its AssemblyVersion, stable within a line) keys the compile
+      # cache's FLOOR fallback (workspace-compile-cache.py, "THE FLOOR FALLBACK"). Read from the platform
+      # checkout by MSBuild itself, never parsed by hand. Unreadable ⇒ empty ⇒ no fallback, said.
+      - name: Read the platform line's binding version (compile-cache floor key)
+        id: binding
+        if: inputs.module-libraries-project != '' || inputs.build-extensions-project != ''
+        run: |
+          set -uo pipefail
+          v="$(dotnet msbuild .module-libs-platform/Directory.Build.props -getProperty:AssemblyVersion 2>/dev/null | tr -d '[:space:]')"
+          if [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "platform line binding: $v"
+            echo "version=$v" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=Compile cache floor fallback off::the platform checkout's AssemblyVersion did not evaluate (got '${v:-<nothing>}') — floor-only entries are served by their exact key only"
+          fi
       - name: Keep the platform checkout out of the global compiler's source mount
         if: inputs.module-libraries-project != '' || inputs.build-extensions-project != ''
         run: rm -rf "${GITHUB_WORKSPACE:?}/.module-libs-platform"
@@ -2481,6 +2496,9 @@ jobs:
           KEYED_SDK: ${{ needs.select.outputs.build-extensions-sdk }}
           STORE: ${{ needs.select.outputs.artifact-store }}
           STORE_ID: ${{ needs.select.outputs.artifact-store-id }}
+          BINDING: ${{ steps.binding.outputs.version }}
+          EVENT: ${{ github.event_name }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           set -uo pipefail
           tools="$RUNNER_TEMP/compile-cache-tools"
@@ -2517,12 +2535,27 @@ jobs:
             echo "::warning title=Compile cache off::no toolchain salt for this run (above) — every entry is compiled"; exit 0
           fi
           echo "compile cache salt: $salt"
+          # THE FLOOR KEY (workspace-compile-cache.py, "THE FLOOR FALLBACK"): the same closure under a
+          # platform-free salt plus the line's binding. Every run computes it (the trunk writes the floor
+          # records); only a pull_request / merge_group run — which never publishes — may be SERVED by one,
+          # and only for a floor-only entry (`test: false`: nothing in the diff reaches it).
+          floor_args=(); restore_args=()
+          if [ -n "${BINDING:-}" ] && fsalt=$(python3 "$cc" floor-salt --repo . --accept "$accept" --superseded "$SUPERSEDED" \
+                                                --sdk "$KEYED_SDK" --binding "$BINDING" ${tools_args[@]+"${tools_args[@]}"}); then
+            floor_args=(--floor-salt "$fsalt" --binding "$BINDING")
+            # Two conditions, each sufficient on its own: the EVENT never publishes, and the caller did not ask
+            # this call to publish. A floor-served archive therefore never reaches a registry hand-over.
+            case "$EVENT" in pull_request|merge_group) [ "$PUBLISH" = "true" ] || restore_args=(--floor-fallback) ;; esac
+          else
+            echo "compile cache: no floor key this run (binding '${BINDING:-<none>}') — exact keys only"
+          fi
           plan="$RUNNER_TEMP/ccache-plan.json"
-          if ! python3 "$cc" plan --repo . --modules "@$RUNNER_TEMP/ccache-selection.json" --salt "$salt" --out "$plan"; then
+          if ! python3 "$cc" plan --repo . --modules "@$RUNNER_TEMP/ccache-selection.json" --salt "$salt" --out "$plan" \
+                 ${floor_args[@]+"${floor_args[@]}"}; then
             echo "::warning title=Compile cache off::the plan failed — every entry is compiled"; exit 0
           fi
           if ! python3 "$cc" restore --plan "$plan" --store "$STORE" --store-id "$STORE_ID" --trust "$trust" \
-                 --stage "$RUNNER_TEMP/ccache-stage" --misses "$RUNNER_TEMP/ccache-misses.txt"; then
+                 --stage "$RUNNER_TEMP/ccache-stage" --misses "$RUNNER_TEMP/ccache-misses.txt" ${restore_args[@]+"${restore_args[@]}"}; then
             echo "::warning title=Compile cache off::the restore failed — every entry is compiled"; exit 0
           fi
           hits=$(jq '[.[] | select(.hit)] | length' "$plan")

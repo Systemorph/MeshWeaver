@@ -47,6 +47,32 @@ archive or digest — is a miss. With no key pinned, nothing is served.
 
 MERGE never overwrites a file this run's own build emitted (a sibling compiled now from the same
 sources wins over the cached copy), and appends each served entry's log under a header naming the key.
+
+THE FLOOR FALLBACK — a gate dependency the diff cannot reach is not recompiled per platform build.
+Measured on MeshWeaver.Plugins, 71 pull-request `build-workspace` jobs, 2026-11-22..29: the exact key
+hit 10 times. The salt names the platform BUILD (ref, both digests), and core seals several builds a
+day, so 39 distinct salts appeared in a week. Some refs appeared with up to four image digests. Every
+miss recompiled the gates' always set, and `MeshWeaver.AI` alone is ~378 s of emit. In 26 of the 71
+runs the diff reached NO container entry: everything compiled was a floor-only gate dependency
+(`node-repo-scope.py` marks it `test: false`). The doctrine is that a module built against platform X
+serves on platform Y of the same line, and a portal runs exactly that between releases. So a
+floor-only entry may reuse the newest trunk compile of the SAME repository closure on the SAME
+platform line:
+  * the FLOOR KEY is the entry's closure key under a platform-free salt: accept, superseded, SDK, the
+    shelf/extension projects by their own input closure (without the platform ref), and the line's
+    BINDING version (the platform's `AssemblyVersion`, read from the platform checkout).
+  * a trusted run's `save` writes, beside each compiled archive, a small FLOOR RECORD
+    (`floor-<floor key>.json`) that names the archive, its digest and the binding. The record is a
+    claim the trunk signs like the archive (newest compile wins).
+  * `restore --floor-fallback` (the lane passes it on `pull_request` / `merge_group` only, never on a
+    run that publishes) serves an entry whose exact key missed only when ALL of these hold: the entry
+    is floor-only; the record is trunk-signed and names an archive of the same module whose signed
+    digest matches; and that archive's own compile log states the same `platform AssemblyVersion`.
+    Anything else is a miss, as before.
+  * what it does NOT do: an entry the diff reaches is never served from another platform build, and
+    neither is any entry on a push, schedule or dispatch run. Main compiles every module against each
+    new platform build, and the daily full run tests it. Those runs remain the compatibility check
+    for the newest platform; a pull request checks its own change.
 """
 from __future__ import annotations
 
@@ -62,6 +88,8 @@ import tempfile
 from pathlib import Path
 
 RECIPE = "workspace-compile-cache/v1"
+FLOOR_RECIPE = "workspace-compile-cache/floor/v1"
+BINDING_LINE = "platform AssemblyVersion "          # what the tester prints, and the pack leg reads
 PREFIX = "cache/workspace-compile/"
 CACHED_LOG = ".compiled-by.workspace-build.log"   # the compiling run's log, at the archive root
 # The properties that, in the container build, resolve OUTSIDE the mounted checkout (the image's /app,
@@ -136,13 +164,41 @@ def toolchain_salt(repo: Path, image: str, tester: str, accept: str, superseded:
     return "|".join(parts), ""
 
 
-def plan(repo: Path, modules: list[dict], salt: str) -> list[dict]:
+def valid_binding(binding: str) -> bool:
+    parts = binding.split(".")
+    return len(parts) == 4 and all(p.isdigit() for p in parts)
+
+
+def floor_salt(repo: Path, accept: str, superseded: str, sdk: str, binding: str,
+               tool_projects: list[str]) -> tuple[str | None, str]:
+    """The PLATFORM-FREE salt of the floor key (module docstring, "THE FLOOR FALLBACK"): everything the
+    toolchain salt names except the platform BUILD (ref, image and tester digests), plus the platform
+    LINE's binding version. Returns (salt, '') or (None, why); None turns the fallback off, never the cache."""
+    if not valid_binding(binding):
+        return None, f"binding {binding!r} is not a four-part AssemblyVersion"
+    parts = ["floor", f"accept={accept}", f"superseded={superseded}", f"sdk={sdk}", f"binding={binding}"]
+    for proj in tool_projects:
+        if not proj:
+            continue
+        ck, lines, why = closure_key(repo, proj, f"tool-floor|sdk={sdk}")
+        if ck is None:
+            return None, f"{proj}: {why}"
+        if dirty_paths(repo, lines):
+            return None, f"{proj}: the working tree differs from HEAD under its closure"
+        parts.append(f"tool:{proj}={ck}")
+    return "|".join(parts), ""
+
+
+def plan(repo: Path, modules: list[dict], salt: str, floor: "str | None" = None, binding: str = "") -> list[dict]:
+    """Key every container entry. With `floor` (a floor_salt) and `binding`, also its FLOOR key; an entry
+    the selection marks `test: false` (floor-only — nothing in the diff reaches it) is `floorOnly`."""
     out = []
     for e in modules:
         if e.get("build") != "container":
             continue
         module, project = e["module"], e["project"]
-        entry = {"module": module, "project": project, "key": None, "reason": ""}
+        entry = {"module": module, "project": project, "key": None, "reason": "",
+                 "floorOnly": e.get("test") is False}
         ck, lines, why = closure_key(repo, project, salt)
         if ck is None:
             entry["reason"] = f"no key: {why}"
@@ -152,6 +208,11 @@ def plan(repo: Path, modules: list[dict], salt: str) -> list[dict]:
                 entry["reason"] = f"no key: the working tree differs from HEAD under the closure ({dirty[0]}{f' +{len(dirty) - 1}' if len(dirty) > 1 else ''})"
             else:
                 entry["key"] = hashlib.sha256(f"{RECIPE}\n{module}\n{project}\n{ck}".encode()).hexdigest()
+                if floor and valid_binding(binding):
+                    fk, _, _ = closure_key(repo, project, floor)
+                    if fk is not None:
+                        entry["floorKey"] = hashlib.sha256(f"{FLOOR_RECIPE}\n{module}\n{project}\n{fk}".encode()).hexdigest()
+                        entry["binding"] = binding
         out.append(entry)
     return out
 
@@ -229,8 +290,63 @@ def trusted_fetch(st, key: str, trusted: list[str]) -> "tuple[bytes | None, str]
     return data, ""
 
 
-def restore(entries: list[dict], st, trusted: list[str], stage: Path) -> list[dict]:
-    """Fetch every keyed, TRUNK-SIGNED entry's archive into `stage/<module>/`; mark entry['hit']."""
+def floor_record_key(e: dict) -> str:
+    return f"{PREFIX}{e['module']}/floor-{e['floorKey']}.json"
+
+
+def log_binding(text: str) -> str:
+    """The first `platform AssemblyVersion` a build log states ('' when it states none) — ONE parser for
+    the compiling run's archived log and this run's own log."""
+    for line in text.splitlines():
+        at = line.find(BINDING_LINE)
+        if at >= 0:
+            word = line[at + len(BINDING_LINE):].split()
+            return word[0].rstrip(".,;)") if word else ""
+    return ""
+
+
+def archive_binding(tar_path: Path) -> str:
+    """The binding the compiling run's log, archived with the entry, states."""
+    try:
+        with tarfile.open(tar_path) as t:
+            f = t.extractfile(CACHED_LOG)
+            text = f.read().decode("utf-8", errors="replace") if f else ""
+    except (KeyError, tarfile.TarError, OSError):
+        return ""
+    return log_binding(text)
+
+
+def floor_fetch(st, e: dict, trusted: list[str], tmp: Path) -> "tuple[bytes | None, str]":
+    """The archive the trunk's newest FLOOR RECORD names for this entry, or (None, why). Every link is
+    checked: the record's signature and digest, its recipe/module/binding, the archive's own signature
+    and the digest the record names, and the binding the archive's compile log states."""
+    raw, why = trusted_fetch(st, floor_record_key(e), trusted)
+    if raw is None:
+        return None, f"floor record {why}"
+    try:
+        rec = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, "the floor record is not JSON"
+    m = e["module"]
+    archive = str(rec.get("archive", ""))
+    if (rec.get("recipe") != FLOOR_RECIPE or rec.get("module") != m or rec.get("binding") != e.get("binding")
+            or not archive.startswith(f"{PREFIX}{m}/") or not archive.endswith(".tar") or "/floor-" in archive):
+        return None, "the floor record does not describe this module on this platform line"
+    data, why = trusted_fetch(st, archive, trusted)
+    if data is None:
+        return None, f"the archive the floor record names: {why}"
+    if hashlib.sha256(data).hexdigest() != rec.get("sha256"):
+        return None, "the archive is not the one the floor record names"
+    tmp.write_bytes(data)
+    built = archive_binding(tmp)
+    if built != e.get("binding"):
+        return None, f"the archive was compiled for platform AssemblyVersion {built or '<unstated>'}, not {e.get('binding')}"
+    return data, ""
+
+
+def restore(entries: list[dict], st, trusted: list[str], stage: Path, floor_fallback: bool = False) -> list[dict]:
+    """Fetch every keyed, TRUNK-SIGNED entry's archive into `stage/<module>/`; mark entry['hit'].
+    With `floor_fallback`, a floor-only entry whose exact key missed may be served by its floor record."""
     stage.mkdir(parents=True, exist_ok=True)
     for e in entries:
         e["hit"] = False
@@ -241,12 +357,18 @@ def restore(entries: list[dict], st, trusted: list[str], stage: Path) -> list[di
             e["reason"] = f"miss: no trusted signing key is pinned ({sig.PUBLIC_KEY_FILE})"
             say(f"compile cache: {e['module']} — BUILD ({e['reason']})")
             continue
+        tmp = stage / f".{e['module']}.tar"
         data, why = trusted_fetch(st, archive_key(e), trusted)
+        floor = False
+        if data is None and floor_fallback and e.get("floorOnly") and e.get("floorKey"):
+            data, fwhy = floor_fetch(st, e, trusted, tmp)
+            floor = data is not None
+            why = f"{why}; floor: {fwhy}" if data is None else why
         if data is None:
             e["reason"] = f"miss: {why}"
             say(f"compile cache: {e['module']} — BUILD (key {e['key'][:12]}: {why})")
+            tmp.unlink(missing_ok=True)
             continue
-        tmp = stage / f".{e['module']}.tar"
         tmp.write_bytes(data)
         if not valid_archive(tmp, e["module"]):
             e["reason"] = "miss: the stored archive is not a complete entry"
@@ -260,8 +382,15 @@ def restore(entries: list[dict], st, trusted: list[str], stage: Path) -> list[di
             t.extractall(dest, filter="data")
         tmp.unlink(missing_ok=True)
         e["hit"] = True
-        e["reason"] = f"hit: key {e['key'][:12]} (trunk-signed)"
-        say(f"compile cache: {e['module']} — REUSED (key {e['key'][:12]}, trunk-signed) — not compiled")
+        if floor:
+            e["floorHit"] = True
+            e["reason"] = (f"hit: floor key {e['floorKey'][:12]} (trunk-signed; a floor-only gate dependency, compiled by the "
+                           f"trunk on another platform build of line {e['binding']})")
+            say(f"compile cache: {e['module']} — REUSED (floor key {e['floorKey'][:12]}, trunk-signed, platform line "
+                f"{e['binding']}; nothing in this diff reaches it) — not compiled")
+        else:
+            e["reason"] = f"hit: key {e['key'][:12]} (trunk-signed)"
+            say(f"compile cache: {e['module']} — REUSED (key {e['key'][:12]}, trunk-signed) — not compiled")
     return entries
 
 
@@ -286,7 +415,9 @@ def merge(entries: list[dict], stage: Path, out: Path) -> int:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(p, target)
         with log.open("a", encoding="utf-8") as fh:
-            fh.write(f"\n===== compile cache: {e['module']} REUSED under key {e['key']} — the log of the run that compiled it =====\n")
+            how = (f"floor key {e['floorKey']} (another platform build of line {e.get('binding')})"
+                   if e.get("floorHit") else f"key {e['key']}")
+            fh.write(f"\n===== compile cache: {e['module']} REUSED under {how} — the log of the run that compiled it =====\n")
             if cached_log.is_file():
                 fh.write(cached_log.read_text(encoding="utf-8", errors="replace"))
         served += 1
@@ -311,9 +442,14 @@ def save(entries: list[dict], out: Path, st) -> list[dict]:
     run's own job outputs — never read back from the share."""
     claims: list[dict] = []
     log = out / "workspace-build.log"
+    built_binding = log_binding(log.read_text(encoding="utf-8", errors="replace")) if log.is_file() else ""
     for e in entries:
         if e.get("hit") or not e.get("key"):
             continue
+        if e.get("floorKey") and e.get("binding") != built_binding:
+            say(f"compile cache: {e['module']} — no floor record (the build states platform AssemblyVersion "
+                f"{built_binding or '<unstated>'}, the platform checkout {e.get('binding')})")
+            e.pop("floorKey", None)          # in place: the plan never names a floor key no record was written for
         m = e["module"]
         if not (out / m / f"{m}.dll").is_file() or not (out / f"{m}.closure.txt").is_file():
             say(f"compile cache: {m} — not kept (the build emitted no complete entry)")
@@ -333,6 +469,15 @@ def save(entries: list[dict], out: Path, st) -> list[dict]:
             say(f"compile cache: {m} — kept under key {e['key'][:12]} ({len(data) // 1024} KiB), awaiting the trunk signature")
         else:
             say(f"::warning title=Compile cache not kept::{m} could not be stored under {key} — this run is unaffected")
+            continue
+        # The FLOOR RECORD: the newest trunk compile of this closure on this platform line. A pull request's
+        # floor-only dependency is served from it when its exact key (this platform build) has no entry yet.
+        if e.get("floorKey") and valid_binding(str(e.get("binding", ""))):
+            rec = json.dumps({"recipe": FLOOR_RECIPE, "module": m, "archive": key, "sha256": sha,
+                              "binding": e["binding"]}, sort_keys=True).encode()
+            rkey, rsha = floor_record_key(e), hashlib.sha256(rec).hexdigest()
+            if st.put(rkey, rec) and st.put(f"{rkey}.sha256", (rsha + "\n").encode()):
+                claims.append({"entry": rkey, "sha256": rsha})
     return claims
 
 
@@ -553,6 +698,93 @@ def self_test() -> int:
         d = Path(tmp) / "d"; d.mkdir(); (d / "a.dll").write_bytes(b"1")
         h1 = dir_hash(d); (d / "a.dll").write_bytes(b"2")
         check("dir-hash moves with a published file's bytes", dir_hash(d) != h1 and dir_hash(Path(tmp) / "none") == "absent")
+
+        # ── THE FLOOR FALLBACK: a floor-only gate dependency, another platform BUILD of the same LINE ──
+        fsel = [{"module": "Mod", "project": "src/Mod/Mod.csproj", "build": "container", "test": False}]
+        fs, _ = floor_salt(repo, "", "", "10.0.1", "4.0.0.0", [])
+        check("a floor salt is computed for a four-part binding", fs is not None and "binding=4.0.0.0" in (fs or ""))
+        check("…and refused for anything else (the fallback is off, never keyed on a guess)",
+              floor_salt(repo, "", "", "10.0.1", "4.0", [])[0] is None and floor_salt(repo, "", "", "10.0.1", "", [])[0] is None)
+        pa = plan(repo, fsel, "image=A|platform=p1", fs, "4.0.0.0")
+        pb = plan(repo, fsel, "image=B|platform=p2", fs, "4.0.0.0")
+        check("two platform BUILDS of one line: the exact keys differ, the floor keys agree",
+              pa[0]["key"] != pb[0]["key"] and pa[0].get("floorKey") and pa[0]["floorKey"] == pb[0].get("floorKey"))
+        check("the selection's `test: false` marks an entry floor-only, and only that",
+              pa[0]["floorOnly"] and not plan(repo, sel, "image=A", fs, "4.0.0.0")[0]["floorOnly"])
+        fs5, _ = floor_salt(repo, "", "", "10.0.1", "5.0.0.0", [])
+        check("another platform LINE moves the floor key", plan(repo, fsel, "image=A", fs5, "5.0.0.0")[0]["floorKey"] != pa[0]["floorKey"])
+        check("without a binding no floor key is computed", "floorKey" not in plan(repo, fsel, "image=A", fs, "")[0])
+        write("src/Lib/L.cs", "class L { int floor; }"); g("commit", "-qam", "floor-closure")
+        check("a change in the closure moves the floor key too",
+              plan(repo, fsel, "image=B|platform=p2", fs, "4.0.0.0")[0]["floorKey"] != pa[0]["floorKey"])
+        write("src/Lib/L.cs", "class L { int w; }"); g("commit", "-qam", "floor-closure-back")
+
+        fst = Mem()
+        outf = Path(tmp) / "outf"
+        (outf / "Mod").mkdir(parents=True)
+        (outf / "Mod" / "Mod.dll").write_bytes(b"MOD-ON-PLATFORM-A")
+        (outf / "Mod.closure.txt").write_text("Mod\n")
+        (outf / "workspace-build.log").write_text("build-project — x platform AssemblyVersion 4.0.0.0 against /app\n")
+        fclaims = save([dict(e) for e in pa], outf, fst)
+        check("the trunk keeps the archive AND its floor record, each a claim to sign",
+              len(fclaims) == 2 and sum("/floor-" in c["entry"] for c in fclaims) == 1)
+        check("an UNSIGNED floor record is never served",
+              not restore([dict(e) for e in pb], fst, trusted, Path(tmp) / "f0", floor_fallback=True)[0]["hit"])
+        sign_claims(fclaims, fst, trunk_priv)
+        r = restore([dict(e) for e in pb], fst, trusted, Path(tmp) / "f1", floor_fallback=True)
+        check("a pull request on ANOTHER platform build of the same line is served the trunk compile by floor key",
+              r[0]["hit"] and r[0].get("floorHit") and "floor key" in r[0]["reason"])
+        outm = Path(tmp) / "outm"; outm.mkdir()
+        merge(r, Path(tmp) / "f1", outm)
+        check("…laid out where the pack legs read it, its log under a header naming the floor key",
+              (outm / "Mod" / "Mod.dll").read_bytes() == b"MOD-ON-PLATFORM-A"
+              and "REUSED under floor key" in (outm / "workspace-build.log").read_text())
+        check("…but NOT without --floor-fallback (a push, schedule or dispatch run compiles on its own platform)",
+              not restore([dict(e) for e in pb], fst, trusted, Path(tmp) / "f2")[0]["hit"])
+        check("…and NEVER for an entry the diff reaches (test owed)",
+              not restore([dict(pb[0], floorOnly=False)], fst, trusted, Path(tmp) / "f3", floor_fallback=True)[0]["hit"])
+        check("…and not on another platform line",
+              not restore(plan(repo, fsel, "image=B|platform=p2", fs5, "5.0.0.0"), fst, trusted, Path(tmp) / "f4", floor_fallback=True)[0]["hit"])
+        rk = floor_record_key(pb[0])
+        signed_rec = fst.objs[rk]
+        # 🚨 POISONING: what a pull request can write must never steer the floor.
+        evil_rec = json.dumps({"recipe": FLOOR_RECIPE, "module": "Mod", "archive": archive_key(entries[0]),
+                               "sha256": "0" * 64, "binding": "4.0.0.0"}, sort_keys=True).encode()
+        fst.put(rk, evil_rec); fst.put(f"{rk}.sha256", (hashlib.sha256(evil_rec).hexdigest() + "\n").encode())
+        check("a floor record a pull request REPLACED (unsigned digest) is IGNORED",
+              not restore([dict(e) for e in pb], fst, trusted, Path(tmp) / "f5", floor_fallback=True)[0]["hit"])
+        fst.put(f"{rk}.sig", (sig.sign(sig.claim(RECIPE, rk, hashlib.sha256(evil_rec).hexdigest()), pr_priv) or "").encode())
+        check("…and one signed by a NON-trunk key is IGNORED",
+              not restore([dict(e) for e in pb], fst, trusted, Path(tmp) / "f6", floor_fallback=True)[0]["hit"])
+        other_rec = json.dumps({"recipe": FLOOR_RECIPE, "module": "Mod", "archive": f"{PREFIX}Other/x.tar",
+                                "sha256": "0" * 64, "binding": "4.0.0.0"}, sort_keys=True).encode()
+        osha = hashlib.sha256(other_rec).hexdigest()
+        fst.put(rk, other_rec); fst.put(f"{rk}.sha256", (osha + "\n").encode())
+        sign_claims([{"entry": rk, "sha256": osha}], fst, trunk_priv)
+        check("a trunk-signed floor record naming ANOTHER module's archive is a MISS",
+              not restore([dict(e) for e in pb], fst, trusted, Path(tmp) / "f7", floor_fallback=True)[0]["hit"])
+        # An archive compiled for another binding, behind a record that claims this one.
+        outx = Path(tmp) / "outx"
+        (outx / "Mod").mkdir(parents=True)
+        (outx / "Mod" / "Mod.dll").write_bytes(b"MOD-3.1")
+        (outx / "Mod.closure.txt").write_text("Mod\n")
+        (outx / "workspace-build.log").write_text("x platform AssemblyVersion 3.1.0.0\n")
+        xa = [dict(pa[0], key="1" * 64)]
+        xclaims = save([dict(e) for e in xa], outx, fst)
+        check("the trunk writes NO floor record when its own build states another binding than the checkout",
+              len(xclaims) == 1 and "/floor-" not in xclaims[0]["entry"])
+        sign_claims(xclaims, fst, trunk_priv)
+        lie = json.dumps({"recipe": FLOOR_RECIPE, "module": "Mod", "archive": archive_key(xa[0]),
+                          "sha256": xclaims[0]["sha256"], "binding": "4.0.0.0"}, sort_keys=True).encode()
+        lsha = hashlib.sha256(lie).hexdigest()
+        fst.put(rk, lie); fst.put(f"{rk}.sha256", (lsha + "\n").encode())
+        sign_claims([{"entry": rk, "sha256": lsha}], fst, trunk_priv)
+        check("an archive whose own compile log states ANOTHER binding is a MISS, whatever the record claims",
+              not restore([dict(e) for e in pb], fst, trusted, Path(tmp) / "f8", floor_fallback=True)[0]["hit"])
+        fst.put(rk, signed_rec); fst.put(f"{rk}.sha256", (hashlib.sha256(signed_rec).hexdigest() + "\n").encode())
+        sign_claims([{"entry": rk, "sha256": hashlib.sha256(signed_rec).hexdigest()}], fst, trunk_priv)
+        check("the genuine trunk record restored: served again (the negative cases above were not vacuous)",
+              restore([dict(e) for e in pb], fst, trusted, Path(tmp) / "f9", floor_fallback=True)[0].get("floorHit") is True)
     if failures:
         print(f"✗ workspace-compile-cache self-test: {len(failures)} case(s) failed")
         return 1
@@ -572,8 +804,12 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("plan"); p.add_argument("--repo", default="."); p.add_argument("--modules", required=True)
     p.add_argument("--salt", required=True); p.add_argument("--out", required=True)
+    p.add_argument("--floor-salt", default="", help="the platform-free salt (`floor-salt`); with --binding, every entry also gets its floor key")
+    p.add_argument("--binding", default="", help="the platform line's AssemblyVersion (e.g. 4.0.0.0)")
     p = sub.add_parser("restore"); p.add_argument("--plan", required=True); p.add_argument("--store", required=True)
     p.add_argument("--store-id", default=""); p.add_argument("--stage", required=True); p.add_argument("--misses", required=True)
+    p.add_argument("--floor-fallback", action="store_true",
+                   help="serve a floor-only entry from its trunk-signed floor record when its exact key misses (pull_request / merge_group only)")
     p.add_argument("--trust", default="", help=f"file of pinned trunk public keys (the content repo's {sig.PUBLIC_KEY_FILE})")
     p = sub.add_parser("merge"); p.add_argument("--plan", required=True); p.add_argument("--stage", required=True); p.add_argument("--out", required=True)
     p = sub.add_parser("save"); p.add_argument("--plan", required=True); p.add_argument("--out", required=True)
@@ -584,14 +820,20 @@ def main() -> int:
     p = sub.add_parser("salt"); p.add_argument("--repo", default="."); p.add_argument("--image", required=True)
     p.add_argument("--tester", required=True); p.add_argument("--accept", default=""); p.add_argument("--superseded", default="")
     p.add_argument("--platform", required=True); p.add_argument("--sdk", default=""); p.add_argument("--tool-project", action="append", default=[])
+    p = sub.add_parser("floor-salt"); p.add_argument("--repo", default="."); p.add_argument("--accept", default="")
+    p.add_argument("--superseded", default=""); p.add_argument("--sdk", default=""); p.add_argument("--binding", required=True)
+    p.add_argument("--tool-project", action="append", default=[])
     a = ap.parse_args()
     if a.self_test:
         return self_test()
     if a.cmd == "plan":
-        entries = plan(Path(a.repo), load_json(a.modules), a.salt)
+        entries = plan(Path(a.repo), load_json(a.modules), a.salt, a.floor_salt or None, a.binding)
         Path(a.out).write_text(json.dumps(entries, indent=1))
         keyed = sum(1 for e in entries if e["key"])
-        say(f"compile cache: {keyed} of {len(entries)} container entr(y|ies) keyed")
+        floored = sum(1 for e in entries if e.get("floorKey"))
+        floor_only = sum(1 for e in entries if e.get("floorOnly"))
+        say(f"compile cache: {keyed} of {len(entries)} container entr(y|ies) keyed; {floored} carry a floor key "
+            f"(line {a.binding or '<none>'}), {floor_only} are floor-only gate dependencies")
         for e in entries:
             if not e["key"]:
                 say(f"compile cache: {e['module']} — {e['reason']}")
@@ -599,12 +841,15 @@ def main() -> int:
     if a.cmd == "restore":
         trusted = sig.public_keys(Path(a.trust).read_text()) if a.trust and Path(a.trust).is_file() else []
         say(f"compile cache: {len(trusted)} trusted trunk key(s) pinned" + ("" if trusted else f" — nothing can be served (no {sig.PUBLIC_KEY_FILE})"))
-        entries = restore(json.loads(Path(a.plan).read_text()), Store(a.store, a.store_id), trusted, Path(a.stage))
+        entries = restore(json.loads(Path(a.plan).read_text()), Store(a.store, a.store_id), trusted, Path(a.stage),
+                          floor_fallback=a.floor_fallback)
         Path(a.plan).write_text(json.dumps(entries, indent=1))
         misses = [e["project"] for e in entries if not e.get("hit")]
         Path(a.misses).write_text("".join(f"{m}\n" for m in misses))
         hits = len(entries) - len(misses)
-        say(f"compile cache: {hits} of {len(entries)} container entr(y|ies) REUSED, {len(misses)} to compile")
+        floor_hits = sum(1 for e in entries if e.get("floorHit"))
+        say(f"compile cache: {hits} of {len(entries)} container entr(y|ies) REUSED ({floor_hits} by floor key), "
+            f"{len(misses)} to compile — floor fallback {'ON' if a.floor_fallback else 'off'}")
         return 0
     if a.cmd == "merge":
         n = merge(json.loads(Path(a.plan).read_text()), Path(a.stage), Path(a.out))
@@ -627,6 +872,13 @@ def main() -> int:
         salt, why = toolchain_salt(Path(a.repo), a.image, a.tester, a.accept, a.superseded, a.platform, a.sdk, a.tool_project)
         if salt is None:
             print(f"compile cache: no salt — {why}", file=sys.stderr)
+            return 2
+        print(salt)
+        return 0
+    if a.cmd == "floor-salt":
+        salt, why = floor_salt(Path(a.repo), a.accept, a.superseded, a.sdk, a.binding, a.tool_project)
+        if salt is None:
+            print(f"compile cache: no floor salt — {why}", file=sys.stderr)
             return 2
         print(salt)
         return 0

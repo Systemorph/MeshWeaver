@@ -96,6 +96,23 @@ must be declared in the consuming package's `requires`/`dependsOn`; and a spec t
 is **RED naming the spec**, never a quietly shorter compile. A package merged upstream is visible to
 consumers once the upstream's next publish-bake has sealed it.
 
+**The publish-bake lane does the same** (`node-repo-publish-bake.yml`). Its compile also reads only
+its mount, so after the mount is composed it runs `upstream-sources.py needed` on it. A package that
+the requires closure staged (`stage-repo`/`stage-modules`) is already a top-level folder of the
+mount, so it is not foreign and nothing is read. That is the shape of every caller as of
+2026-11-29: Reinsurance stages `Process` whole and so does not reach this path. Every other named
+subtree is staged from the upstreams' sealed publications for the identity the bake targets
+(`upstream-sources` + `registry-url` + `registry-key`; the first publication in `upstream-sources`
+order that carries the package wins). The copies serve the compile only: they leave the mount, and
+any bundle the compile emitted for them leaves the bake, before the gate runs, so the publication
+carries only the caller's own packages. A foreign spec with no `upstream-sources`/`registry-url`/
+`registry-key` to read it from, or one no publication resolves, is RED naming the spec.
+`test-bake-cross-repo-sources.py` runs the lane's two blocks (extracted from the workflow by their
+`[lane-block …]` markers) against a stub registry with two publications, and includes a
+falsification arm. The gate step in the same lane still mounts no copy of such a package, so a
+package a NodeType requires must still be staged for the gate to install it. The bake can stage
+several stage repositories at once (ReleaseGates → "Several stage repositories").
+
 ---
 
 ## Measured state, 2026-08-27
