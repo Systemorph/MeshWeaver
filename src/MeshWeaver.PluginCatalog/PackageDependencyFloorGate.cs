@@ -224,6 +224,10 @@ public static class PackageDependencyFloorGate
         ArgumentNullException.ThrowIfNull(candidate);
         ArgumentNullException.ThrowIfNull(unmet);
         var version = candidate.ReleasedVersion ?? candidate.Version ?? candidate.ModuleVersion ?? "the served version";
+        if (unmet.NotInstalledBecause is { } notInstalled)
+            return $"held: {version} — {HoldMarker}{unmet.Requirement} is not met: package '{unmet.Dependency}' is not "
+                + $"installed on this instance and could not be installed with the update ({notInstalled}); "
+                + $"updates once '{unmet.Dependency}' is installed";
         if (unmet.Unjudged is { Length: > 0 } why)
             return $"held: {version} — {HoldMarker}{unmet.Requirement} could not be judged: {why}; "
                 + "updates once the module readings answer and every requirement is met";
@@ -387,6 +391,13 @@ public sealed record UnmetPackageDependency(
     /// unmet one does (MeshWeaver#6192): an unread dependency is never read as a met one.
     /// </summary>
     public string? Unjudged { get; init; }
+
+    /// <summary>
+    /// Set when the required package has NO install record here and could not be installed with the
+    /// update — the reason. The update is held and the installed version keeps serving
+    /// (<see cref="PackageRequirementInstallGate"/>).
+    /// </summary>
+    public string? NotInstalledBecause { get; init; }
 
     /// <summary>
     /// True when the verdict came from the LANDED activation entry (what the module-set proposal
