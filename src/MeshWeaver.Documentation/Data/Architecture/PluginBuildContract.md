@@ -48,6 +48,9 @@ a plugin repo should compile in-mesh C#.
 > indistinguishable from a gate that consumed the bake perfectly.
 
 A green gate is therefore not evidence that anything was seeded. Only the seed's own report is.
+Consuming a bake is checked **before the mesh boots**, and a problem there is a *usage error*
+(exit 2), not a red gate — precisely so "I could not consume this" can never be mistaken for
+"I consumed it and all is well".
 
 **The gate installs the upstream CLOSURE, not the whole publication** (2026-11-29).
 `SeedPackages.NeededUpstream` keeps only the upstream packages that the repo's own packages reach
@@ -64,9 +67,6 @@ Upstream packages are never gated here, so no verdict is lost. If an own package
 upstream package through no edge, it fails at install or render, by name.
 `SeedInstallsOnlyTheClosureTest` holds the property: 200 more upstream packages change nothing the
 repo installs.
-Consuming a bake is checked **before the mesh boots**, and a problem there is a *usage error*
-(exit 2), not a red gate — precisely so "I could not consume this" can never be mistaken for
-"I consumed it and all is well".
 
 ### What the tester reads from the mount
 
