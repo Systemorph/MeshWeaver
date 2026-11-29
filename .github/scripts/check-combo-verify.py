@@ -369,6 +369,11 @@ LANDER_REQUIRED = {
     "a private row's summary carries no module id": "Module ids, failures and caveat text are withheld",
     "the 401 guidance names a VALUE to configure, never a description of the row":
         "config Plugins:Registry:BuildPrincipalAudience = $audience_value ",
+    # #4413: the tool's clock starts AFTER a materialisation that took 10.7 min on the largest slot,
+    # so a fixed budget outlived the 45-minute job and the runner cancelled it with no verdict.
+    "the tool's budget is clamped to what is left of the job's clock":
+        '--gate-timeout "$gate_budget"',
+    "the clamp reads the job's remaining seconds": 'left=$(( JOB_SECONDS - SECONDS ))',
     # #3848: the portal image ships no tester, so the gate runs on the COMPOSED host (#3022).
     "the gate host is composed from the candidate portal's /app and its tester CLI":
         'bash .github/scripts/compose-gate-host.sh "$host_root/portal-app" "$host_root/tester-app"',
@@ -1140,6 +1145,14 @@ def self_test(root: Path) -> int:
         print("::error::--self-test: a lander that mints a token and never sends it passed part two.")
         return 1
     print(f"--self-test: the lander that never sends its token failed {unsent_failures} check(s).")
+    # #4413: the lander as it shipped until 2026-11-29 handed the tool the FIXED ceiling.
+    fixed = read_lander(root).replace('--gate-timeout "$gate_budget"', '--gate-timeout "$GATE_TIMEOUT"')
+    fixed_failures = check_lander(fixed, run_it=False)
+    if fixed_failures == 0:
+        print("::error::--self-test: a lander that hands the tool a fixed budget passed part two, "
+              "so the job-clock check proves nothing.")
+        return 1
+    print(f"--self-test: a lander with a fixed tool budget failed {fixed_failures} check(s).")
     source_failures = check_source_split(root)
     if source_failures:
         return source_failures

@@ -466,6 +466,11 @@ jobs:
           # verifier forwards this to the gate container (DockerImageGate.ForwardedEnvironment) and
           # the tester raises only these categories (GateVerbosity.CategoryFilters).
           MW_LOG_CATEGORIES: "bake-seed=Debug,MeshWeaver.Graph.CompileWatcher=Debug"
+          # The job's 45 minutes minus what ran before the lander (checkout, login, the verifier
+          # download: ~1.5 min measured) and what runs after it (post steps, ~1 min), less 90 s of
+          # slack (2700 - 90 - 60 - 90 = 2460): the lander
+          # clamps the tool's budget to what is LEFT of this, so the tool's clock fires first.
+          JOB_SECONDS: "2460"
         run: |
           set -euo pipefail
           : "${INSTANCE_NAME:?the slot step resolved no installation name}"
