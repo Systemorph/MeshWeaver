@@ -125,14 +125,10 @@ public static class DeclaredAccessGrants
         if (grants.IsEmpty)
             return Observable.Return(problems);
         return PermissionEvaluator.ObserveRoleCatalog(hub)
-            .Select(nodes =>
-            {
-                var declared = nodes.Select(n => n.ContentAs<Role>(hub.JsonSerializerOptions))
-                    .OfType<Role>().Select(r => r.Id).ToImmutableHashSet(StringComparer.Ordinal);
-                return problems.AddRange(grants
-                    .Where(g => !PermissionEvaluator.IsBuiltInRole(g.Role) && !declared.Contains(g.Role))
-                    .Select(g => $"Access:DeclaredGrants:{g.Index}: role '{g.Role}' is declared by no Role node, so the grant confers nothing until one is"));
-            })
+            .Select(nodes => problems.AddRange(grants
+                // The fold's own resolution (RoleResolution): a same-id Role node off the grant's scope chain does not count.
+                .Where(g => !PermissionEvaluator.ResolvesRole(nodes, hub.JsonSerializerOptions, g.Role, g.Scope))
+                .Select(g => $"Access:DeclaredGrants:{g.Index}: role '{g.Role}' is declared by no Role node that counts for scope '{g.Scope}' (Role/{{id}}, at or above the scope, or named by path), so the grant confers nothing until one is")))
             .DistinctUntilChanged(ListEquality.Instance);
     }
 

@@ -556,7 +556,9 @@ public class EditorDeletesContentTest(ITestOutputHelper output) : MonolithMeshTe
             new() { Id = CreatorRole, Permissions = Permission.Read | Permission.Create | Permission.Comment | Permission.Api },
         ];
         foreach (var role in roles)
-            await Access.RunAsSystem(() => NodeFactory.CreateNode(new MeshNode(role.Id, TestPartition)
+            // Role/{id}: the grants sit on TestPartition AND StoredRoot, and a bare id resolves from a declaration
+            // at or above the grant's scope or from the platform role namespace only (RoleResolution).
+            await Access.RunAsSystem(() => NodeFactory.CreateNode(new MeshNode(role.Id, "Role")
                 {
                     NodeType = SecurityQueries.RoleNodeType,
                     Name = role.Id,
