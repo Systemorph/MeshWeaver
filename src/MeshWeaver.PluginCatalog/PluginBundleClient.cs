@@ -8,6 +8,7 @@ using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Plugin.Packaging;
 using MeshWeaver.Messaging;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -117,6 +118,13 @@ public sealed class PluginBundleClient
     /// </summary>
     internal long? MaxTransferBytes { get; init; }
 
+    /// <summary>
+    /// Where downloaded bundles are kept beside the registry's <c>ETag</c> for them, so the next
+    /// fetch can be conditional. Defaults to <see cref="BundleBodyCache.DirectoryConfigKey"/>, else a
+    /// directory under the temp path; a test sets its own.
+    /// </summary>
+    internal string? BundleCacheDirectory { get; init; }
+
     /// <summary>Creates the client.</summary>
     /// <param name="hub">Calling hub — supplies the I/O pool, the workspace the seeder writes
     /// through, and the assembly store the bytes land in.</param>
@@ -177,7 +185,14 @@ public sealed class PluginBundleClient
         _bootProgress = hub.ServiceProvider.GetService<BootProgress>();
         _offerings = hub.ServiceProvider.GetService<BundleOfferingMemo>();
         _runningLine = BundleLine.RunningLine(hub.ServiceProvider);
+        _bodyCache = new Lazy<BundleBodyCache>(() => new BundleBodyCache(
+            BundleCacheDirectory
+            ?? hub.ServiceProvider.GetService<IConfiguration>()?[BundleBodyCache.DirectoryConfigKey]
+            ?? Path.Combine(Path.GetTempPath(), "mw-bundle-client"),
+            BundleBodyCache.DefaultMaxBytes));
     }
+
+    private readonly Lazy<BundleBodyCache> _bodyCache;
 
     /// <summary>What the registry advertises: the framework its assemblies were built against, and
     /// the bundles it can serve.</summary>
@@ -1352,8 +1367,31 @@ public sealed class PluginBundleClient
                       // The line too: the registry resolves the version from THIS line's shelf.
                       + LineParameter;
             using var request = Request(token, HttpMethod.Get, url);
+            // 🚨 CONDITIONAL: the registry's archive for this URL is content-addressed and stated with
+            // a strong ETag, so when this instance already holds those bytes it asks only whether
+            // they are still current. A 304 is "keep the local bytes" — no archive is built or sent.
+            var kept = _bodyCache.Value;
+            var heldTag = kept.HeldTag(url);
+            if (heldTag is not null)
+                request.Headers.TryAddWithoutValidation("If-None-Match", heldTag);
             var receipt = await Receive(request, $"Bundle for {pluginId}@{version}", ct)
                 .ConfigureAwait(false);
+
+            if (receipt.Status == System.Net.HttpStatusCode.NotModified && heldTag is not null)
+            {
+                var local = await kept.ReadBody(url, ct).ConfigureAwait(false);
+                if (local is not null)
+                {
+                    _logger?.LogInformation(
+                        "Bundle for {Plugin}@{Version}: 304 from {Registry} in {Elapsed} ms — keeping the {Bytes} local byte(s)",
+                        pluginId, version, _registryUrl, (long)receipt.Elapsed.TotalMilliseconds, local.Length);
+                    return new FetchResult(local, BundleAdoptionKind.Adopted);
+                }
+
+                // The held body vanished between the tag read and now: a transient, the next fetch is unconditional.
+                return new FetchResult(null, BundleAdoptionKind.FetchFailed,
+                    $"HTTP 304 from {_registryUrl} but the local copy could not be read", Transient: true);
+            }
 
             if (receipt.Status == System.Net.HttpStatusCode.NotFound)
             {
@@ -1392,12 +1430,16 @@ public sealed class PluginBundleClient
                 ThroughputKibPerSecond(receipt.Body.Length, receipt.Elapsed));
             _bootProgress?.BundleDownloaded(pluginId, version, receipt.Body.Length, receipt.Elapsed);
 
+            if (!string.IsNullOrEmpty(receipt.ETag))
+                await kept.Keep(url, receipt.ETag, receipt.Body, ct).ConfigureAwait(false);
+
             return new FetchResult(receipt.Body, BundleAdoptionKind.Adopted);
         }));
 
     /// <summary>One registry transfer that ran to the end of its body: the status the registry
     /// answered, the body, and how long the whole transfer took from the request going out.</summary>
-    internal sealed record TransferReceipt(System.Net.HttpStatusCode Status, byte[] Body, TimeSpan Elapsed)
+    internal sealed record TransferReceipt(
+        System.Net.HttpStatusCode Status, byte[] Body, TimeSpan Elapsed, string? ETag = null)
     {
         /// <summary>A 2xx answer.</summary>
         public bool IsSuccess => (int)Status is >= 200 and < 300;
@@ -1462,7 +1504,8 @@ public sealed class PluginBundleClient
                 .ConfigureAwait(false);
 
             return new TransferReceipt(
-                resp.StatusCode, buffer.ToArray(), System.Diagnostics.Stopwatch.GetElapsedTime(startedAt));
+                resp.StatusCode, buffer.ToArray(), System.Diagnostics.Stopwatch.GetElapsedTime(startedAt),
+                resp.Headers.ETag?.ToString());
         }
         catch (Exception ex)
         {
