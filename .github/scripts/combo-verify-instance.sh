@@ -44,6 +44,10 @@
 #   GITHUB_TOKEN    read access to the module repositories
 #   GATE_TIMEOUT    seconds; comfortably under the job's timeout-minutes so the TOOL's budget
 #                   fires first and says what did not complete
+#   JOB_SECONDS     seconds the job may still spend from the moment THIS script starts, tail included.
+#                   The tool's budget is the SMALLER of GATE_TIMEOUT and what is left of this after
+#                   the materialisation (see "the budget follows the job's clock" below), so the
+#                   tool's own clock always fires before the runner cancels the job.
 #   PLATFORM        docker platform to verify, e.g. linux/amd64
 #   WORK_ROOT       materialisation root
 #   COMBO_VERIFIER  the built verifier's entry assembly (mw-combo-verify.dll). The workflow builds it
@@ -506,6 +510,22 @@ note "sealed NodeType bundles: fetched from $sealed_sources of $(printf '%s\n' "
 # 🚨 A private row's verifier output names every module it materialises, so it goes to a file that
 # is never uploaded and only its line count is printed. The verdict below carries the counts.
 # `--assembled`: the root phase 2b materialised, reused rather than fetched a second time.
+# 🚨 THE BUDGET FOLLOWS THE JOB'S CLOCK (#4413). `GATE_TIMEOUT` is a CEILING, not a promise: the
+# tool's clock starts HERE, after the materialisation above, which takes 1 to 11 minutes depending
+# on how many sealed bundles the slot fetches (run 46229153847: 10.7 min on the largest slot). A
+# fixed budget that assumed "about 8 minutes of setup" therefore outlived the job's own cap on the
+# slowest slot: the runner cancelled it at 45 minutes, no verdict was landed, and the whole
+# `Combo verification ran, or said why not` gate went red on a verdict that should have been a
+# landed NotVerifiable naming the phase that ran out. Bash's `SECONDS` counts from this script's start.
+gate_budget=$GATE_TIMEOUT
+if [ -n "${JOB_SECONDS:-}" ]; then
+  left=$(( JOB_SECONDS - SECONDS ))
+  # Best-effort floor: with under 2 minutes left the tool cannot land a useful verdict either way;
+  # 120s lets it fail fast and say why, and the 90s slack in JOB_SECONDS usually still covers it.
+  [ "$left" -lt 120 ] && left=120
+  [ "$left" -lt "$gate_budget" ] && gate_budget=$left
+fi
+note "tool budget ${gate_budget}s (ceiling ${GATE_TIMEOUT}s; ${SECONDS}s of the job's clock already spent materialising)"
 verifier_cmd=(dotnet "$COMBO_VERIFIER" --assembled
   "$combo" "$PORTAL_IMAGE"
   --host "$host_root/host"
@@ -513,7 +533,7 @@ verifier_cmd=(dotnet "$COMBO_VERIFIER" --assembled
   --verdict "$verdict"
   --work-root "$WORK_ROOT/$tag"
   --platform "$PLATFORM"
-  --gate-timeout "$GATE_TIMEOUT"
+  --gate-timeout "$gate_budget"
   "${src_args[@]}"
   ${module_args[@]+"${module_args[@]}"}
   ${sealed_args[@]+"${sealed_args[@]}"})
