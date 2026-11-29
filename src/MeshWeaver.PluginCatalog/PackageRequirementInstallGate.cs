@@ -35,6 +35,20 @@ namespace MeshWeaver.PluginCatalog;
 ///
 /// <para>A hold stamped here clears by itself: the next pass re-enters the funnel, finds the
 /// dependency installable (or installed) and applies the update.</para>
+///
+/// <para>🚨 <b>Under which authority a requirement is installed</b> (<see cref="WhyNotCovered"/>) — the
+/// one that admitted the REQUIRING package, never a wider one. A FREE requirement installs with no
+/// special permission, as a free package does anywhere. A COMMERCIAL one is installed only under a
+/// principal verified PER PACKAGE: the deployment configuration (which covers "a requirement of a
+/// package it names", policy <c>deployment-config-authorizes-named-commercial</c>; an update adds it to
+/// the admitted set between boots through <see cref="DeploymentConfigAuthority.AdmitRequirementsOf"/>,
+/// for a registry's stamped sources only), a governed activity (admits it only when signed for it — a
+/// <c>package.provision-set</c> naming it), or a PERSON present at the action (an Update click; the
+/// entitlement gate still asks whether they are a Global Admin). A person's standing right RECORDED
+/// on the install record (<see cref="PackageManifest.AuthorizedBy"/>) is never carried over to a NEW
+/// commercial package unattended, and neither is "nobody": the update holds and asks for one
+/// <c>package.provision-set</c> — an instance installs a new package only through a decision taken
+/// for that package.</para>
 /// </summary>
 internal static class PackageRequirementInstallGate
 {
@@ -45,7 +59,46 @@ internal static class PackageRequirementInstallGate
     internal sealed record Seams(
         Func<string, IObservable<PackageManifest?>> ReadRecord,
         Func<PackageManifest, IObservable<InstallResult>> Install,
-        Func<PackageManifest, PackageManifest, UnmetPackageDependency, IObservable<Unit>> Hold);
+        Func<PackageManifest, PackageManifest, UnmetPackageDependency, IObservable<Unit>> Hold)
+    {
+        /// <summary>The principal a requirement is installed under — the requiring package's
+        /// authorizer (<see cref="WhyNotCovered"/>). Null = nobody.</summary>
+        public string? Principal { get; init; }
+
+        /// <summary>Admits commercial requirements of the requiring package into the deployment
+        /// configuration's set (<see cref="DeploymentConfigAuthority.AdmitRequirementsOf"/>), when the
+        /// production seams may (a registry source, a deployment-config principal); null = never.</summary>
+        public Action<PackageManifest, IReadOnlyList<PackageManifest>>? AdmitByConfiguration { get; init; }
+    }
+
+    /// <summary>
+    /// Why <paramref name="principal"/> — the authority that admitted the requiring package — does NOT
+    /// cover installing <paramref name="requirement"/> with its update, or null when it may be tried
+    /// (the entitlement gate still verifies it at the install). Free: always tried. Commercial: tried
+    /// under the deployment configuration or a governed activity (both verified per package), or a
+    /// person PRESENT at the action; a person's right recorded on the install record and "nobody" are
+    /// not carried over to a new commercial package unattended. Pure.
+    /// </summary>
+    /// <param name="requirement">The requirement to install.</param>
+    /// <param name="principal">The principal it would be installed under.</param>
+    /// <param name="personPresent">Whether a person is taking this action now (an Update click —
+    /// <see cref="PackageRecordWriteIntent.Person"/>), rather than an unattended lane re-using the
+    /// record's stamped principal.</param>
+    /// <returns>The reason, or null.</returns>
+    internal static string? WhyNotCovered(PackageManifest requirement, string? principal, bool personPresent)
+    {
+        ArgumentNullException.ThrowIfNull(requirement);
+        if (!requirement.IsCommercial()
+            || PackageEntitlement.IsDeploymentConfigPrincipal(principal)
+            || PackageEntitlement.IsGovernedActivityPrincipal(principal)
+            || (personPresent && !string.IsNullOrWhiteSpace(principal)))
+            return null;
+        return $"'{requirement.Id}' is commercial and the package that requires it was authorized by "
+               + (string.IsNullOrWhiteSpace(principal) ? "nobody (an unattended install)" : $"'{principal}'")
+               + " — a standing right is never carried over to a NEW commercial package unattended; provision "
+               + $"it through one governed package.provision-set naming '{requirement.Id}' (or a Global Admin "
+               + "installs it from the catalog)";
+    }
 
     /// <summary>
     /// Runs <paramref name="proceed"/> once every requirement of <paramref name="pkg"/> is installed,
@@ -148,6 +201,17 @@ internal static class PackageRequirementInstallGate
                 return Held(pkg, record, logger, seams, direct.FirstOrDefault(d => !have.Contains(d)) ?? direct[0], ex.Message);
             }
 
+            // 🚨 The authority check, BEFORE anything is installed: a commercial requirement the
+            // requiring package's authority does not cover holds the whole update, rather than
+            // installing the free part of the closure and failing on the rest.
+            var personPresent = string.Equals(pkg.WriteIntent, PackageRecordWriteIntent.Person, StringComparison.Ordinal);
+            foreach (var dep in closure)
+                if (WhyNotCovered(dep, seams.Principal, personPresent) is { } notCovered)
+                    return Held(pkg, record, logger, seams, dep.Id, notCovered);
+            var commercial = closure.Where(d => d.IsCommercial()).ToList();
+            if (commercial.Count > 0 && PackageEntitlement.IsDeploymentConfigPrincipal(seams.Principal))
+                seams.AdmitByConfiguration?.Invoke(pkg, commercial);
+
             logger?.LogWarning(
                 "Package update: {Id} {Version} now requires package(s) this instance has not installed — "
                 + "installing [{Missing}] first, leaves before dependents.",
@@ -195,5 +259,15 @@ internal static class PackageRequirementInstallGate
             .Take(1).DefaultIfEmpty()
             .Select(n => n?.ContentAs<PackageManifest>(hub.JsonSerializerOptions)),
         dep => CatalogLayoutAreas.InstallOrUpdate(hub, source, sourceRef, dep, logger, authorizingUserId),
-        (candidate, record, unmet) => PackageDependencyFloorGate.RecordHold(hub, candidate, record, unmet, logger));
+        (candidate, record, unmet) => PackageDependencyFloorGate.RecordHold(hub, candidate, record, unmet, logger))
+    {
+        Principal = authorizingUserId,
+        // 🚨 Only a REGISTRY stamps a package's source at its own boundary; a manifest read straight off
+        // a repository authors its own, so it never widens the configuration's authority (the boot
+        // install's ProvenanceIsTrusted draws the same line).
+        AdmitByConfiguration = source is RegistryPackageSource
+                               && hub.ServiceProvider.GetService(typeof(DeploymentConfigAuthority)) is DeploymentConfigAuthority authority
+            ? (requiring, requirements) => authority.AdmitRequirementsOf(requiring, requirements)
+            : null,
+    };
 }
