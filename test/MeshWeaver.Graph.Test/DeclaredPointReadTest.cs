@@ -1315,7 +1315,7 @@ public class DeclaredPointReadFeedTest(ITestOutputHelper output) : MonolithMeshT
         })).Should().Emit(cancellationToken: ct))!.Path;
         var page = (await Access.RunAsSystem(() => NodeFactory.CreateNode(new MeshNode("page", HeldPartition) { NodeType = "Markdown", Name = "page" }))
             .Should().Emit(cancellationToken: ct))!.Path;
-        var grant = (await Access.RunAsSystem(() => NodeFactory.CreateNode(AssignmentNodeFactory.UserRole(Lena.ObjectId, "Grow", HeldPartition)))
+        var grant = (await Access.RunAsSystem(() => NodeFactory.CreateNode(AssignmentNodeFactory.UserRole(Lena.ObjectId, "hrroles/Grow", HeldPartition)))
             .Should().Emit(cancellationToken: ct))!.Path;
 
         // Every outcome, in order. Each wait reads only what was emitted AFTER its step (Since), so an
@@ -1444,7 +1444,7 @@ public class DeclaredPointReadFeedTest(ITestOutputHelper output) : MonolithMeshT
             .Should().Emit(cancellationToken: ct);
         var sat = (await Access.RunAsSystem(() => NodeFactory.CreateNode(new MeshNode("sat", "rd") { NodeType = SatType, Name = "sat", MainNode = "rd/doc" }))
             .Should().Emit(cancellationToken: ct))!.Path;
-        await Access.RunAsSystem(() => NodeFactory.CreateNode(AssignmentNodeFactory.UserRole(Hank.ObjectId, "Peek", "rd")))
+        await Access.RunAsSystem(() => NodeFactory.CreateNode(AssignmentNodeFactory.UserRole(Hank.ObjectId, "rp/Peek", "rd")))
             .Should().Emit(cancellationToken: ct);
 
         var open = Open(Mesh, sat, Hank);
@@ -1485,7 +1485,7 @@ public class DeclaredPointReadFeedTest(ITestOutputHelper output) : MonolithMeshT
             Name = "operator",
             Content = new Role { Id = "operator", Permissions = Permission.All },
         })).Should().Emit(cancellationToken: ct))!.Path;
-        await Access.RunAsSystem(() => NodeFactory.CreateNode(AssignmentNodeFactory.UserRole(Ivan.ObjectId, "operator", PermissionEvaluator.AdminScope)))
+        await Access.RunAsSystem(() => NodeFactory.CreateNode(AssignmentNodeFactory.UserRole(Ivan.ObjectId, "Roles/operator", PermissionEvaluator.AdminScope)))
             .Should().Emit(cancellationToken: ct);
         await Mesh.IsGlobalAdmin(Ivan.ObjectId).Should().Within(TimeSpan.FromSeconds(20)).Match(a => a,
             "PRECONDITION: the custom role makes ivan a platform admin", cancellationToken: ct);
@@ -1582,7 +1582,7 @@ public class DeclaredPointReadFeedTest(ITestOutputHelper output) : MonolithMeshT
         await open.Should().Within(TimeSpan.FromSeconds(20)).Match(v => !v, "the page's verdict is withdrawn", cancellationToken: ct);
     }
 
-    /// <summary>A Markdown page in <paramref name="partition"/> that jill reads only through custom role <paramref name="roleId"/> (Read), defined OUTSIDE the partition.</summary>
+    /// <summary>A Markdown page in <paramref name="partition"/> that jill reads only through custom role <paramref name="roleId"/> (Read), defined OUTSIDE the partition and therefore granted by its path (RoleResolution).</summary>
     private async Task<(string page, string role)> NoRulePageReadThroughARole(string partition, string roleId, CancellationToken ct)
     {
         await SeedTopLevel(new MeshNode(partition) { NodeType = "Markdown", Name = partition });
@@ -1595,7 +1595,7 @@ public class DeclaredPointReadFeedTest(ITestOutputHelper output) : MonolithMeshT
         })).Should().Emit(cancellationToken: ct))!.Path;
         var page = (await Access.RunAsSystem(() => NodeFactory.CreateNode(new MeshNode("page", partition) { NodeType = "Markdown", Name = "page" }))
             .Should().Emit(cancellationToken: ct))!.Path;
-        await Access.RunAsSystem(() => NodeFactory.CreateNode(AssignmentNodeFactory.UserRole(Jill.ObjectId, roleId, partition)))
+        await Access.RunAsSystem(() => NodeFactory.CreateNode(AssignmentNodeFactory.UserRole(Jill.ObjectId, $"{partition}roles/{roleId}", partition)))
             .Should().Emit(cancellationToken: ct);
         return (page, role);
     }
