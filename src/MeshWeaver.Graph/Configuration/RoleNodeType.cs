@@ -3,7 +3,9 @@ using MeshWeaver.Layout;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.Graph.Configuration;
 
@@ -26,8 +28,10 @@ public static class RoleNodeType
     public static TBuilder AddRoleType<TBuilder>(this TBuilder builder) where TBuilder : MeshBuilder
     {
         builder.AddMeshNodes(CreateMeshNode());
-        builder.ConfigureServices(services =>
-            services.AddSingleton<IStaticNodeProvider, BuiltInRolesProvider>());
+        builder.ConfigureServices(services => services
+            .AddSingleton<IStaticNodeProvider, BuiltInRolesProvider>()
+            // the deployment record's declared grants, as COMPUTED assignments (Doc/Architecture/DeclaredAccessGrants)
+            .AddSingleton<IStaticNodeProvider, DeclaredAccessGrantsProvider>());
         return builder;
     }
 
@@ -80,6 +84,29 @@ public static class RoleNodeType
     /// Provides the built-in roles as static MeshNodes
     /// so they appear in query results regardless of scope.
     /// </summary>
+    /// <summary>
+    /// The deployment record's declared access grants (<see cref="DeclaredAccessGrants"/>) as static
+    /// <c>AccessAssignment</c> nodes, read from the configuration on every call so a reloaded configuration takes effect
+    /// for the next evaluation. Computed, never stored: an entry the record drops is simply no longer produced.
+    /// </summary>
+    private sealed class DeclaredAccessGrantsProvider(IServiceProvider services) : IStaticNodeProvider
+    {
+        private readonly ILogger? logger = services.GetService<ILoggerFactory>()?.CreateLogger("MeshWeaver.Mesh.Security.DeclaredAccessGrants");
+        private string reported = "";
+
+        public IEnumerable<MeshNode> GetStaticNodes()
+        {
+            var (grants, problems) = DeclaredAccessGrants.Read(services.GetService<IConfiguration>());
+            // a malformed entry is refused by NAME, once per distinct report (this runs on every fold entry)
+            var report = string.Join("\n", problems);
+            if (report.Length > 0 && !string.Equals(report, reported, StringComparison.Ordinal))
+                foreach (var p in problems)
+                    logger?.LogError("[DeclaredAccessGrants] REFUSED {Problem}", p);
+            reported = report;
+            return grants.Select(DeclaredAccessGrants.ToNode);
+        }
+    }
+
     private class BuiltInRolesProvider : IStaticNodeProvider
     {
         private static readonly MeshNode[] Nodes =
