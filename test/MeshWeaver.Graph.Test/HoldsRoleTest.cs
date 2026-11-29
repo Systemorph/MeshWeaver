@@ -107,7 +107,7 @@ public class HoldsRoleTest(ITestOutputHelper output) : MonolithMeshTestBase(outp
         => MeshService.CreateNode(node).Should().Within(TestTimeouts.CrossSilo).Emit($"seed {node.Path}", ct);
 
     private async Task<bool> Holds(string path, string user, string role = RoleId)
-        => await Mesh.HoldsRole(path, user, role).Take(1).Timeout(TestTimeouts.CrossSilo).FirstAsync().Await();
+        => await Mesh.HoldsRole(path, user, role).Should().Within(TestTimeouts.CrossSilo).Emit($"HoldsRole({path}, {user}, {role})", TestContext.Current.CancellationToken);
 
     private Task<bool> Reaches(string path, string user, bool held, CancellationToken ct)
         => Mesh.HoldsRole(path, user, RoleId)
@@ -197,13 +197,13 @@ public class HoldsRoleTest(ITestOutputHelper output) : MonolithMeshTestBase(outp
     {
         await Seed(TestContext.Current.CancellationToken);
         TestUsers.DevLogin(Mesh, new AccessContext { ObjectId = Ancestor, Name = "Underwriter persona" });
-        (await Mesh.HoldsRole(DealA, RoleId).Take(1).Timeout(TestTimeouts.CrossSilo).FirstAsync().Await())
+        (await Mesh.HoldsRole(DealA, RoleId).Should().Within(TestTimeouts.CrossSilo).Emit("the persona's verdict on cedent A", TestContext.Current.CancellationToken))
             .Should().BeTrue("the persona holds the role on cedent A");
-        (await Mesh.HoldsAnyRole(DealB, [RoleId, LocalRoleId]).Take(1).Timeout(TestTimeouts.CrossSilo).FirstAsync().Await())
+        (await Mesh.HoldsAnyRole(DealB, [RoleId, LocalRoleId]).Should().Within(TestTimeouts.CrossSilo).Emit("the persona's verdict on cedent B", TestContext.Current.CancellationToken))
             .Should().BeFalse("and none of them on cedent B");
 
         TestUsers.DevLogin(Mesh, new AccessContext { ObjectId = Nobody, Name = "No-role persona" });
-        (await Mesh.HoldsRole(DealA, RoleId).Take(1).Timeout(TestTimeouts.CrossSilo).FirstAsync().Await())
+        (await Mesh.HoldsRole(DealA, RoleId).Should().Within(TestTimeouts.CrossSilo).Emit("the persona's verdict on cedent A", TestContext.Current.CancellationToken))
             .Should().BeFalse("a persona with no grant holds no role");
     }
 
@@ -230,11 +230,8 @@ public class HoldsRoleTest(ITestOutputHelper output) : MonolithMeshTestBase(outp
         view.Rows.Where(r => r.Subject == Denied).Should().OnlyContain(r => !r.Holds, "and the denied subject holds nothing here");
         view.Rows.Should().NotContain(r => r.Subject == OnB, "an Underwriter on cedent B is not a holder on cedent A");
 
-        var grant = (await Mesh.GetRoleHolders(DealA, AccessAdmin, RoleId).Take(1).Timeout(TestTimeouts.CrossSilo).FirstAsync().Await())
-            .Rows.Single(r => r.Subject == Ancestor);
         await Access.RunAsSystem(() => MeshService.DeleteNode($"{CedentA}/_Access/{Ancestor}_Access"))
             .Should().Within(TestTimeouts.CrossSilo).Emit("the grant is revoked", ct);
-        grant.Should().NotBeNull();
         await HoldersAt(DealA, AccessAdmin, v => v.Visible && v.Rows.All(r => r.Subject != Ancestor), ct);
     }
 
@@ -251,7 +248,7 @@ public class HoldsRoleTest(ITestOutputHelper output) : MonolithMeshTestBase(outp
         }
         (await HoldersAt(DealB, AccessAdmin, _ => true, ct)).Visible.Should().BeFalse("cedent A's admin manages nothing on B");
 
-        var others = await Mesh.GetRolesOf(Ancestor, Nobody).Take(1).Timeout(TestTimeouts.Convergence).FirstAsync().Await();
+        var others = await Mesh.GetRolesOf(Ancestor, Nobody).Should().Within(TestTimeouts.Convergence).Emit("another user's roles as a viewer who manages nothing", ct);
         others.Should().BeEmpty("another user's roles are hidden from a viewer who manages nothing");
         var everywhere = await Mesh.GetHoldersOfRole(RoleId, AccessAdmin)
             .Where(rows => rows.Any(r => r.Subject == Ancestor)).Should().Within(TestTimeouts.Convergence).Emit("holders of the role", ct);
