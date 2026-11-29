@@ -1353,6 +1353,15 @@ all three writers that can fulfil the request, so turning assert into check fixe
 > `StaleAdopted`, and 23 s later a fingerprint-less 4.3.0 bundle replaced it and was stamped
 > `AdoptedUnverified`, so the instance served pre-4.4.0 code while the record read 4.4.0. Pinned by
 > `AHeldBuildIsNeverDowngradedTest`.
+>
+> Intended trade-off: once a record holds a fingerprinted build, a producer that ships only
+> fingerprint-less (pre-#2813) bundles can no longer replace it. On a `Modules:RequirePrebuilt` mesh
+> the held bytes keep serving, and the `StaleAdopted` hold notice names the bundle it awaits. The way
+> out is a REBAKE: every current bake stamps the fingerprint, so a bake of the live source at the held
+> module version or higher lifts the hold. A framework roll, or bytes missing on the process, also
+> lift the protection, because the held build is then no longer usable here (it is no longer `Baked`).
+> There is no force-adopt, on purpose. Adopting older or unprovable bytes over a held build is the
+> defect this rule closes.
 
 > 🚨 **"The live one establishes nothing" is a THIRD answer, not a flavour of "no"** (#4208).
 > `NodeTypeSourceFingerprint` has no null: an EMPTY compile input folds to

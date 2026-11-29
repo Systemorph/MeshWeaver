@@ -103,6 +103,16 @@ public class AHeldBuildIsNeverDowngradedTest
         judged.DeliveryHoldReason.Should().NotBeNullOrEmpty("the record says it is held");
     }
 
+    [Fact]
+    public void ARefusal_IsReportedAsARefusal_AndANoOpKeepIsNot()
+    {
+        PrebuiltAssemblySeeder.JudgeStandingBuild(V459(), true, V430Mvid, null, null, "4.3.0")
+            .Refused.Should().BeTrue("the seeder logs this one at Information");
+        var noOp = PrebuiltAssemblySeeder.JudgeStandingBuild(V446(), true, V440Mvid, null, AdoptedFingerprint, "4.4.0");
+        noOp.Reason.Should().NotBeNull("the premise: the same bytes under the same stamp are kept");
+        noOp.Refused.Should().BeFalse("a re-stamp no-op is not a refusal (Debug)");
+    }
+
     // ── Rule 1: never downgrade ─────────────────────────────────────────────────────────────
 
     [Fact]

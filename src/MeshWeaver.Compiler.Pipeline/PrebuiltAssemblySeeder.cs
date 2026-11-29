@@ -516,8 +516,50 @@ public static class PrebuiltAssemblySeeder
         string? liveFrameworkMvid = null,
         Func<string, string?>? liveDependencyIdOf = null,
         string? liveToolchainId = null)
+        => JudgeStandingBuild(
+                observed, storeHasBytes, incomingMvid, dependencies, sourceFingerprint, moduleVersion,
+                liveFrameworkMvid, liveDependencyIdOf, liveToolchainId)
+            .Reason;
+
+    /// <summary>What <see cref="StandingBuildKept"/> decided, with WHICH kind of keep it was:
+    /// <see cref="StandingBuildJudgement.Refused"/> is true when the held build OUTRANKS the
+    /// bundle (<see cref="HeldBuildOutranks"/>), which the seeder says at Information; false for
+    /// the no-op re-stamp keeps (#6038), said at Debug. One judgement, so the log level can never
+    /// be re-derived from a reason string.</summary>
+    internal readonly record struct StandingBuildJudgement(string? Reason, bool Refused);
+
+    /// <summary><see cref="StandingBuildKept"/> as a structured judgement.</summary>
+    internal static StandingBuildJudgement JudgeStandingBuild(
+        NodeTypeDefinition observed,
+        bool storeHasBytes,
+        string? incomingMvid,
+        IReadOnlyDictionary<string, string>? dependencies,
+        string? sourceFingerprint,
+        string? moduleVersion,
+        string? liveFrameworkMvid = null,
+        Func<string, string?>? liveDependencyIdOf = null,
+        string? liveToolchainId = null)
     {
         ArgumentNullException.ThrowIfNull(observed);
+        var reason = JudgeStandingBuildReason(
+            observed, storeHasBytes, incomingMvid, dependencies, sourceFingerprint, moduleVersion,
+            liveFrameworkMvid, liveDependencyIdOf, liveToolchainId, out var refused);
+        return new StandingBuildJudgement(reason, refused);
+    }
+
+    private static string? JudgeStandingBuildReason(
+        NodeTypeDefinition observed,
+        bool storeHasBytes,
+        string? incomingMvid,
+        IReadOnlyDictionary<string, string>? dependencies,
+        string? sourceFingerprint,
+        string? moduleVersion,
+        string? liveFrameworkMvid,
+        Func<string, string?>? liveDependencyIdOf,
+        string? liveToolchainId,
+        out bool refused)
+    {
+        refused = false;
 
         if (NodeTypeBakeStatus.Classify(
                 observed, storeHasBytes, liveFrameworkMvid ?? LiveFrameworkMvid,
@@ -531,9 +573,16 @@ public static class PrebuiltAssemblySeeder
         if (!(incomingMvid is { Length: > 0 }
               && string.Equals(incomingMvid, observed.LatestAssemblyMvid, StringComparison.Ordinal))
             && HeldBuildOutranks(observed, sourceFingerprint, moduleVersion) is { } outranked)
+        {
+            refused = true;
             return outranked;
+        }
 
-        // #4413 — kept means settled: only an Ok record is. See ComboGateWiring.
+        // #4413 — a no-op KEEP (the rules below) means settled: only an Ok record is (see
+        // ComboGateWiring). That holds for the re-stamp keeps only. A REFUSAL above is returned
+        // whatever the status, on purpose: older or unprovable bytes never settle a record, and a
+        // Pending record is left to the compile its own driver dispatched. The one caller
+        // (SeedObserved) treats either as "nothing written", which is all a keep promises.
         if (observed.CompilationStatus is not CompilationStatus.Ok)
             return null;
 
@@ -1496,17 +1545,17 @@ public static class PrebuiltAssemblySeeder
         return StandingBytesResolve(hub, store, observed, nodeTypePath, logger)
             .SelectMany(storeHasBytes =>
             {
-                var kept = StandingBuildKept(
+                var judged = JudgeStandingBuild(
                     observed, storeHasBytes, ServedBuildIdentity.OfBytes(assemblyBytes), dependencies,
                     sourceFingerprint, moduleVersion,
                     liveDependencyIdOf: NodeTypeCompilationHelpers.DependencyIdResolverOf(hub),
                     liveToolchainId: NodeTypeCompilationHelpers.ProcessToolchainId);
-                if (kept is null)
+                if (judged.Reason is not { } kept)
                     return Write(SeedOutcome.Adopted);
                 // A REFUSAL (the held build outranks these bytes) is said at Information, naming
                 // both versions. Unlike the no-op re-stamp below, it is the one line that explains
                 // why a bundle that arrived was not adopted.
-                if (string.Equals(kept, HeldBuildOutranks(observed, sourceFingerprint, moduleVersion), StringComparison.Ordinal))
+                if (judged.Refused)
                 {
                     logger?.LogInformation(
                         "Prebuilt assembly for {NodeTypePath} REFUSED: {Reason} (held module {Held}, "
