@@ -1511,6 +1511,8 @@ public partial record MeshBuilder
             })
             .AddSingleton(BuildHub)
             .AddSingleton<AccessService>()
+            // Once-per-mesh ambiguous-role warnings (RoleResolution) — an instance, never a static.
+            .AddSingleton<Security.RoleAmbiguityWarnings>()
             // Mesh-ROOT "delete wins" tombstone + subtree-deletion scope. ONE instance,
             // registered at the root deliberately: the delete handler resolves it off a
             // hub ServiceProvider (which falls back to the root) while the
