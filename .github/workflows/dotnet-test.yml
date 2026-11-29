@@ -2713,6 +2713,13 @@ jobs:
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/upstream-sources.py --self-test
 
+    # …and the publish-bake lane's use of it: the lane's two blocks (stage before the compile, remove
+    # after it) EXTRACTED from node-repo-publish-bake.yml and run against a stub registry carrying two
+    # upstream publications — the shell otherwise first executes in a satellite's main publish-bake.
+    - name: "Publish-bake stages cross-repository sources for the compile only, from several upstreams (lane test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/test-bake-cross-repo-sources.py
+
     # 🚨 A plain `git diff --name-only` C-QUOTES a non-ASCII path (`"…C\303\264te…"`), and a script
     # that reads it verbatim holds a path that names no file — a refused selection
     # (MeshWeaver.Plugins#3566), a module never selected, a `.cs` silently dropped from a scan. Every
