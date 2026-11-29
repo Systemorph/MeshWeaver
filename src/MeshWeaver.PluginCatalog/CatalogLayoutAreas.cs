@@ -713,7 +713,10 @@ public static partial class CatalogLayoutAreas
             // records onto unmet floors.
             .SelectMany(_ => HoldIfPlatformBelowFloor(hub, pkg, logger,
                 () => HoldIfADependencyIsBelowItsFloor(hub, pkg, logger,
-                    () => InstallOrUpdateCore(hub, source, sourceRef, pkg, logger, authorizingUserId, proposeModuleSet))))
+                    // 🚨 …and the REQUIREMENT gate: an update that adds a `requires` entry for a package this
+                    // instance has not installed installs it first (leaves first), or is held naming it.
+                    () => InstallRequirementsFirst(hub, source, sourceRef, pkg, logger, authorizingUserId,
+                        () => InstallOrUpdateCore(hub, source, sourceRef, pkg, logger, authorizingUserId, proposeModuleSet)))))
             // 🚨 A PERSON's install clears a retirement on EVERY exit (#7964 review): an up-to-date
             // package skips the record write entirely, so the person's intent would otherwise never
             // reach the record's owner and the uninstall could still delete the record.
@@ -771,6 +774,14 @@ public static partial class CatalogLayoutAreas
                         : PackageDependencyFloorGate.RecordHold(hub, pkg, record, unmet, logger)
                             .Select(_ => new InstallResult(0, 0))));
     }
+
+    private static IObservable<InstallResult> InstallRequirementsFirst(
+        IMessageHub hub, IPackageSource source, string sourceRef, PackageManifest pkg, ILogger? logger,
+        string? authorizingUserId, Func<IObservable<InstallResult>> proceed)
+        => hub.ServiceProvider.GetService<IStorageAdapter>() is { } persistence
+            ? PackageRequirementInstallGate.Ensure(source, sourceRef, pkg, logger, proceed,
+                PackageRequirementInstallGate.For(hub, source, sourceRef, authorizingUserId, logger, persistence))
+            : proceed();
 
     /// <summary>
     /// 🚨 The UPDATE half of policy <c>package-min-mesh-version</c> on the one install orchestrator:
