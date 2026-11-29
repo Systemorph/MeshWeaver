@@ -254,6 +254,30 @@ on:
         required: false
         type: string
         default: ''
+      stage-repo:
+        description: >-
+          Repository to stage cross-repo packages from (e.g. Systemorph/MeshWeaver.Plugins). Same
+          input, same meaning as node-repo-gate.yml's. Empty = no staging.
+        required: false
+        type: string
+        default: ''
+      stage-ref:
+        description: >-
+          Ref of stage-repo to stage from. Empty = its default branch. The commit actually checked
+          out is recorded in the verdict (`stage`), so a failed verdict names the tree it judged.
+        required: false
+        type: string
+        default: ''
+      stage-modules:
+        description: >-
+          Package directories to sparse-checkout from stage-repo and copy next to the caller's own
+          packages (newline-separated for several), so a NodeType that compiles another package's
+          source by a `shared=@<Package>/Source` path finds it. Without them that path resolves to
+          nothing and the type fails CS0246 on every symbol the shared source declares: the
+          sealed seed (upstream-seed) carries module bundles only, never a package's Source/.
+        required: false
+        type: string
+        default: ''
     secrets:
       acr-username:
         description: Registry user able to pull the image.
@@ -272,6 +296,12 @@ on:
           fleet-reader App.
         required: false
       content-app-private-key:
+        description: Private key (PEM) of that App.
+        required: false
+      stage-repo-app-id:
+        description: App id of a GitHub App with Contents read on stage-repo (needed only when stage-modules is set).
+        required: false
+      stage-repo-app-private-key:
         description: Private key (PEM) of that App.
         required: false
 
@@ -360,6 +390,39 @@ jobs:
           ref: ${{ inputs.content-ref || github.sha }}
           token: ${{ steps.content-token.outputs.token || github.token }}
           path: repo
+      # Cross-repo packages whose Source/ this repo's NodeTypes share by path (`shared=@X/Source`).
+      # The resolver reads MW_REPO_ROOT only, so the package must sit beside the caller's own —
+      # the same staging node-repo-gate.yml does for the gate. Never overwrites a caller package.
+      - name: Resolve the stage repo's owner and name
+        id: stage-repo-parts
+        if: ${{ inputs.executor != 'host' && inputs.stage-modules != '' }}
+        env:
+          STAGE_REPO: ${{ inputs.stage-repo }}
+        run: |
+          set -euo pipefail
+          [ -n "$STAGE_REPO" ] || { echo "::error::stage-modules is set but stage-repo is empty"; exit 1; }
+          echo "owner=${STAGE_REPO%%/*}" >> "$GITHUB_OUTPUT"
+          echo "name=${STAGE_REPO##*/}"  >> "$GITHUB_OUTPUT"
+      - name: Mint an installation token for the stage repo
+        id: stage-token
+        if: ${{ inputs.executor != 'host' && inputs.stage-modules != '' }}
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.stage-repo-app-id }}
+          private-key: ${{ secrets.stage-repo-app-private-key }}
+          owner: ${{ steps.stage-repo-parts.outputs.owner }}
+          repositories: ${{ steps.stage-repo-parts.outputs.name }}
+          permission-contents: read
+      - name: Stage cross-repo packages
+        id: stage
+        if: ${{ inputs.executor != 'host' && inputs.stage-modules != '' }}
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.stage-repo }}
+          ref: ${{ inputs.stage-ref }}
+          token: ${{ steps.stage-token.outputs.token }}
+          path: cross-repo-stage
+          sparse-checkout: ${{ inputs.stage-modules }}
       # 🔀 Test the head merged onto the CURRENT base tip (policy suites-test-fresh-merge).
       - name: Merge the head onto the current base tip
         if: inputs.executor != 'host'
@@ -368,6 +431,21 @@ jobs:
           path: repo
           main-sha: ${{ inputs.merge-main-sha }}
           content-ref: ${{ inputs.content-ref || (inputs.content-repository != github.repository && inputs.content-repository || '') }}
+      - name: Copy the staged packages beside the caller's own
+        if: ${{ inputs.executor != 'host' && inputs.stage-modules != '' }}
+        env:
+          STAGE_MODULES: ${{ inputs.stage-modules }}
+          STAGE_REPO: ${{ inputs.stage-repo }}
+          STAGE_SHA: ${{ steps.stage.outputs.commit }}
+        run: |
+          set -euo pipefail
+          echo "staging from $STAGE_REPO at $STAGE_SHA"
+          for m in $STAGE_MODULES; do
+            [ -d "cross-repo-stage/$m" ] || { echo "::error::stage-modules names '$m' but $STAGE_REPO has no such directory"; exit 1; }
+            if [ -e "repo/$m" ]; then echo "::notice::'$m' is already a package of the caller's tree — not overwritten"; continue; fi
+            cp -R "cross-repo-stage/$m" "repo/$m"
+            echo "staged $m from $STAGE_REPO"
+          done
       # 🚨 The CONTENT commit, resolved once and recorded in the verdict. `content-ref` may be a
       # branch (the platform passes each satellite's `main`); the verdict is a fact about ONE tree,
       # so it names the sha — never "main", which has moved by the time anyone reads it.
@@ -654,6 +732,8 @@ jobs:
           JUDGE: ${{ inputs.judge-against-baseline }}
           MW_CONTENT_REPOSITORY: ${{ inputs.content-repository || github.repository }}
           MW_CONTENT_SHA: ${{ steps.content.outputs.sha }}
+          MW_STAGE_REPOSITORY: ${{ inputs.stage-modules != '' && inputs.stage-repo || '' }}
+          MW_STAGE_SHA: ${{ steps.stage.outputs.commit }}
         # --refs points at the assemblies unpacked from the platform image — a FLAT directory;
         # compile-check.py globs it recursively, dedupes by filename, and compiles each
         # NodeType's resolved source-set. The script is the PLATFORM's, fetched above.
