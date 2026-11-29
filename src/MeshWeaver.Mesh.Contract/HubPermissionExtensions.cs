@@ -329,6 +329,69 @@ public static class HubPermissionExtensions
         => Observable.Return(value, Scheduler.Default);
 
     /// <summary>
+    /// 🔑 LIVE: whether the CURRENT viewer (resolved from <see cref="AccessService.Context"/> /
+    /// <see cref="AccessService.CircuitContext"/>) holds the role <paramref name="roleId"/> at
+    /// <paramref name="nodePath"/>. Re-emits whenever a grant, a deny, a membership, a policy or a
+    /// lock changes — a granted role turns it <c>true</c> without a reload, a revoked one
+    /// <c>false</c>. Decided by the SAME role fold the permissions come from (scope chain,
+    /// <see cref="Role.IsInheritable"/>, inheritance breaks, transitive group membership, Denied
+    /// wins), never by a second evaluator; a role id that is neither built-in nor declared as a
+    /// <c>Role</c> node is never held. See Doc/Architecture/RoleChecks.
+    ///
+    /// <para>Never complete it with <c>.Take(1)</c> when it feeds a view; a server-side decision
+    /// takes one answer with <see cref="TakeDecisionOutsideGate{T}"/>.</para>
+    /// </summary>
+    public static IObservable<bool> HoldsRole(this IMessageHub hub, string nodePath, string roleId)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        return Observable.Defer(() => hub.HoldsRole(nodePath, ResolveUserId(hub), roleId));
+    }
+
+    /// <summary>
+    /// LIVE: whether <paramref name="userId"/> holds <paramref name="roleId"/> at
+    /// <paramref name="nodePath"/>. See <see cref="HoldsRole(IMessageHub,string,string)"/>.
+    /// </summary>
+    public static IObservable<bool> HoldsRole(this IMessageHub hub, string nodePath, string userId, string roleId)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        // A hub built WITHOUT AddRowLevelSecurity (a session hub, an execution hub — they copy only
+        // the permission evaluator) falls back to the MESH hub's role evaluator rather than to the
+        // ungated default: a role gate must never read "held" because the asking hub happened to
+        // be a child that inherited nothing (the #3121 shape, for roles).
+        var evaluator = hub.Configuration.Get<HeldRoleDelegate>()
+                        ?? hub.GetMeshHub().Configuration.Get<HeldRoleDelegate>()
+                        ?? MessageHubPermissionExtensions.DefaultHeldRoleEvaluator;
+        return evaluator(hub, nodePath, userId, roleId);
+    }
+
+    /// <summary>
+    /// LIVE: whether the current viewer holds ANY of <paramref name="roleIds"/> at
+    /// <paramref name="nodePath"/> (any-of). An empty list asks for no role and answers <c>true</c>.
+    /// </summary>
+    public static IObservable<bool> HoldsAnyRole(this IMessageHub hub, string nodePath, IReadOnlyCollection<string> roleIds)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        ArgumentNullException.ThrowIfNull(roleIds);
+        return Observable.Defer(() => hub.HoldsAnyRole(nodePath, ResolveUserId(hub), roleIds));
+    }
+
+    /// <summary>
+    /// LIVE: whether <paramref name="userId"/> holds ANY of <paramref name="roleIds"/> at
+    /// <paramref name="nodePath"/> (any-of). An empty list answers <c>true</c>.
+    /// </summary>
+    public static IObservable<bool> HoldsAnyRole(this IMessageHub hub, string nodePath, string userId, IReadOnlyCollection<string> roleIds)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        ArgumentNullException.ThrowIfNull(roleIds);
+        if (roleIds.Count == 0)
+            return Observable.Return(true);
+        return roleIds
+            .Select(r => hub.HoldsRole(nodePath, userId, r))
+            .CombineLatest(held => held.Any(h => h))
+            .DistinctUntilChanged();
+    }
+
+    /// <summary>
     /// Resolve a role definition (built-in or custom) by id.
     /// </summary>
     public static IObservable<Role?> GetRole(this IMessageHub hub, string roleId)

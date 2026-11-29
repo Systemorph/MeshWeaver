@@ -302,54 +302,7 @@ internal static class PermissionEvaluator
         // sound terminal is an ERROR, which the fold already propagates as Undetermined →
         // ErrorType.Unavailable. Pinned by PermissionFoldLegSeedGuardTest; reasoned out in
         // Doc/Architecture/AccessControl → "The convergence contract".
-        var enriched = Observable.CombineLatest(
-                ObserveEffectiveAssignments(hub, cache, nodePath, staticNodes),
-                ObserveScopePolicies(hub, cache, nodePath, staticPolicies),
-                ObserveAllMembershipNodes(cache, options),
-                ObserveGatedNodes(hub, cache, gates, staticGatedNodes),
-                ObserveRepositoryOwnedContent(cache, options, nodePath),
-                ObserveRuleGrants(cache, options, nodePath),
-                // 🔒 The account lock (AccountLock, Admin/_AccountLock): a locked subject holds
-                // NOTHING — applied after every other leg, the public grant included. NOT seeded:
-                // it subtracts, so an optimistic "unlocked" before the register answers would be an
-                // admission window (the monotonicity rule above). Doc/Architecture/AccountLockout.
-                honourLock ? ObserveEffectiveLock(hub, userId, services) : Observable.Return(false),
-                (nodes, policies, memberships, gatedNodes, repositoryOwned, ruleGrants, locked) =>
-                {
-                    // Match grants to the viewer OR any group they belong to (transitively). A group
-                    // grant's subject is the group path, and memberships live UNDER the group node —
-                    // off the target's scope walk, and possibly in another partition — so the group
-                    // set is resolved globally here, then folded into the subjects ComputeScopeRoles
-                    // matches on. Consistent with the Postgres rebuild's global group expansion.
-                    var subjects = ResolveUserGroups(userId, memberships, options).Add(userId);
-                    var (granted, denied) = ComputeScopeRoles(subjects, nodes, staticNodes, options);
-                    // Declared type-scoped grants (GrantRule) join the GRANTED map at the partition
-                    // root's scope — exactly where an AccessAssignment at `{partition}/_Access`
-                    // would sit — so every later step (deny subtraction, _Policy caps and
-                    // inheritance breaks, the repository-owned write cap) treats them as the
-                    // ordinary roles they are.
-                    granted = AddRuleGrants(granted, subjects, ruleGrants);
-                    return (Granted: granted, Denied: denied, RuntimePolicies: policies, GatedNodes: gatedNodes,
-                        RepositoryOwned: repositoryOwned, Locked: locked);
-                })
-            .Select(snap =>
-            {
-                var state = ComputeRoleState(snap.Granted, nodePath, userId, capturedContext, capturedCircuitContext, staticPolicies, snap.Denied, snap.RuntimePolicies);
-                // 🚨 Content of a SYSTEM-OWNED partition (a one-way `_GitSync`) is written by its
-                // importer alone — System, which short-circuits above this fold — so no ROLE may
-                // confer Create/Update/Delete on it, whatever grants exist (#5140). A cap rather
-                // than a validator so that every seam that asks this fold — the RLS node
-                // validator, the [RequiresPermission] delivery gate on a patch, the delete
-                // pre-flight, the menus — gets the same answer. See RepositoryOwnedWriteCap.
-                var cap = snap.RepositoryOwned
-                    ? state.PermissionCap & ~RepositoryOwnedWriteCap
-                    : state.PermissionCap;
-                // The gate contributes to the PUBLIC grant — ORed in after (roles ∩ cap), exactly
-                // like PartitionAccessPolicy.PublicRead — so a declared public surface needs no
-                // role and no AccessAssignment row of any kind. It only ever ADDS Read.
-                return (state.RoleIds, PermissionCap: cap,
-                    state.PublicGrant | GateGrant(gates, snap.GatedNodes, nodePath), snap.Locked, state.LocalRoleIds);
-            });
+        var enriched = ObserveRoleFold(hub, nodePath, userId, services, honourLock);
 
         return enriched
             .SelectMany(state =>
@@ -383,8 +336,7 @@ internal static class PermissionEvaluator
                             .Merge()
                             // 🔒 Role.IsInheritable: a role declared isInheritable:false confers its
                             // permissions only where it was assigned, never on a descendant.
-                            .Where(x => x.Role is not null
-                                        && (x.Role.IsInheritable || localRoleIds.Contains(x.Id)))
+                            .Where(x => ConfersAt(x.Role, x.Id, localRoleIds))
                             .Aggregate(Permission.None, (acc, x) => acc | x.Role!.Permissions),
                         (builtIn, custom) => builtIn | custom);
 
@@ -435,6 +387,149 @@ internal static class PermissionEvaluator
                     return p;
                 });
             })
+            .DistinctUntilChanged();
+    }
+
+    /// <summary>
+    /// 🔑 THE ROLE FOLD — the one place the roles a subject holds at <paramref name="nodePath"/> are
+    /// derived. Both <see cref="GetEffectivePermissionsCore"/> (which turns the roles into
+    /// permissions, caps them and ORs the public grant in) and <see cref="HoldsRoleCore"/> (which
+    /// answers "does the viewer hold role R here?") consume THIS observable, so the two can never
+    /// drift: the scope chain, the per-scope deny subtraction, <c>_Policy</c> inheritance breaks,
+    /// transitive group membership, declared <c>GrantRule</c>s, the self-partition Admin and the
+    /// account lock are all decided here, once. See the leg-seeding notes in
+    /// <see cref="GetEffectivePermissionsCore"/> — none of these legs may be seeded.
+    /// </summary>
+    private static IObservable<(ImmutableHashSet<string> RoleIds, Permission PermissionCap, Permission PublicGrant, bool Locked, ImmutableHashSet<string> LocalRoleIds)> ObserveRoleFold(
+        IMessageHub hub, string nodePath, string userId, FoldServices services, bool honourLock)
+    {
+        var (cache, _, options, staticNodes, staticPolicies, gates, staticGatedNodes,
+            capturedContext, capturedCircuitContext) = services;
+        return Observable.CombineLatest(
+                ObserveEffectiveAssignments(hub, cache, nodePath, staticNodes),
+                ObserveScopePolicies(hub, cache, nodePath, staticPolicies),
+                ObserveAllMembershipNodes(cache, options),
+                ObserveGatedNodes(hub, cache, gates, staticGatedNodes),
+                ObserveRepositoryOwnedContent(cache, options, nodePath),
+                ObserveRuleGrants(cache, options, nodePath),
+                // 🔒 The account lock (AccountLock, Admin/_AccountLock): a locked subject holds
+                // NOTHING — applied after every other leg, the public grant included. NOT seeded:
+                // it subtracts, so an optimistic "unlocked" before the register answers would be an
+                // admission window (the monotonicity rule above). Doc/Architecture/AccountLockout.
+                honourLock ? ObserveEffectiveLock(hub, userId, services) : Observable.Return(false),
+                (nodes, policies, memberships, gatedNodes, repositoryOwned, ruleGrants, locked) =>
+                {
+                    // Match grants to the viewer OR any group they belong to (transitively). A group
+                    // grant's subject is the group path, and memberships live UNDER the group node —
+                    // off the target's scope walk, and possibly in another partition — so the group
+                    // set is resolved globally here, then folded into the subjects ComputeScopeRoles
+                    // matches on. Consistent with the Postgres rebuild's global group expansion.
+                    var subjects = ResolveUserGroups(userId, memberships, options).Add(userId);
+                    var (granted, denied) = ComputeScopeRoles(subjects, nodes, staticNodes, options);
+                    // Declared type-scoped grants (GrantRule) join the GRANTED map at the partition
+                    // root's scope — exactly where an AccessAssignment at `{partition}/_Access`
+                    // would sit — so every later step (deny subtraction, _Policy caps and
+                    // inheritance breaks, the repository-owned write cap) treats them as the
+                    // ordinary roles they are.
+                    granted = AddRuleGrants(granted, subjects, ruleGrants);
+                    return (Granted: granted, Denied: denied, RuntimePolicies: policies, GatedNodes: gatedNodes,
+                        RepositoryOwned: repositoryOwned, Locked: locked);
+                })
+            .Select(snap =>
+            {
+                var state = ComputeRoleState(snap.Granted, nodePath, userId, capturedContext, capturedCircuitContext, staticPolicies, snap.Denied, snap.RuntimePolicies);
+                // 🚨 Content of a SYSTEM-OWNED partition (a one-way `_GitSync`) is written by its
+                // importer alone — System, which short-circuits above this fold — so no ROLE may
+                // confer Create/Update/Delete on it, whatever grants exist (#5140). A cap rather
+                // than a validator so that every seam that asks this fold — the RLS node
+                // validator, the [RequiresPermission] delivery gate on a patch, the delete
+                // pre-flight, the menus — gets the same answer. See RepositoryOwnedWriteCap.
+                var cap = snap.RepositoryOwned
+                    ? state.PermissionCap & ~RepositoryOwnedWriteCap
+                    : state.PermissionCap;
+                // The gate contributes to the PUBLIC grant — ORed in after (roles ∩ cap), exactly
+                // like PartitionAccessPolicy.PublicRead — so a declared public surface needs no
+                // role and no AccessAssignment row of any kind. It only ever ADDS Read.
+                return (state.RoleIds, PermissionCap: cap,
+                    state.PublicGrant | GateGrant(gates, snap.GatedNodes, nodePath), snap.Locked, state.LocalRoleIds);
+            });
+    }
+
+    /// <summary>
+    /// Whether a role the fold put in the subject's role set at a path actually CONFERS there:
+    /// the role must be declared (built-in or a <c>Role</c> node — an undeclared id confers
+    /// nothing), and a role declared <c>isInheritable: false</c> confers only where it was assigned
+    /// (<paramref name="localRoleIds"/>), never on a descendant. Shared by the permission fold and
+    /// <see cref="HoldsRoleCore"/> so the two read the flag identically.
+    /// </summary>
+    private static bool ConfersAt(Role? role, string roleId, ImmutableHashSet<string> localRoleIds)
+        => role is not null && (role.IsInheritable || localRoleIds.Contains(roleId));
+
+    /// <summary>
+    /// Live: whether <paramref name="userId"/> holds <paramref name="roleId"/> at
+    /// <paramref name="nodePath"/>, decided by <see cref="ObserveRoleFold"/> — the SAME fold the
+    /// permissions come from. Holding a role is a statement about ROLES, not permissions: a
+    /// <c>_Policy</c> cap that clamps permissions does not take a role away, while an inheritance
+    /// break, a deny at or below the grant and an account lock do (they remove it from the fold's
+    /// role set). For a signed-in subject a role granted to <see cref="WellKnownUsers.Public"/>
+    /// counts too, exactly as the permission fold ORs the Public leg in.
+    /// </summary>
+    public static IObservable<bool> HoldsRole(IMessageHub hub, string nodePath, string userId, string roleId)
+    {
+        if (string.IsNullOrEmpty(roleId))
+            return Observable.Return(false);
+        nodePath = ToMeshPath(nodePath);
+        if (string.IsNullOrEmpty(userId))
+            userId = WellKnownUsers.Anonymous;
+
+        // System is the infrastructure identity with every permission; it holds every role too, so a
+        // server-side step running as System is never refused by a role it cannot be granted. A
+        // viewer-facing check never runs as System (authorize as the caller, execute as System).
+        if (userId == WellKnownUsers.System)
+            return Observable.Return(true);
+        // The cache hydrator and a hub credential are not people and hold no role.
+        if (userId == MeshNodeCacheIdentityAddress)
+            return Observable.Return(false);
+
+        var ambientAccess = hub.ServiceProvider.GetService<AccessService>();
+        if (AnonymousAccess.Refuses(hub.ServiceProvider, userId,
+                ambientAccess?.Context ?? ambientAccess?.CircuitContext))
+            return Observable.Return(false);
+
+        var services = ResolveFoldServices(hub);
+        var hubCredential = services.CapturedContext ?? services.CapturedCircuitContext;
+        if (hubCredential?.IsHub == true
+            && string.Equals(userId, hubCredential.ObjectId, StringComparison.Ordinal))
+            return Observable.Return(false);
+
+        return HoldsRoleCore(hub, nodePath, userId, roleId, services)
+            .Catch<bool, Exception>(ex => hub.IsTerminatedByScopeTeardown(ex)
+                ? Observable.Throw<bool>(new HubDisposingException(
+                    hub.Address, $"the role fold for '{roleId}' on '{nodePath}'", ex))
+                : Observable.Throw<bool>(ex));
+    }
+
+    private static IObservable<bool> HoldsRoleCore(
+        IMessageHub hub, string nodePath, string userId, string roleId, FoldServices services)
+    {
+        var own = ObserveRoleFold(hub, nodePath, userId, services, honourLock: true)
+            .Select(state =>
+            {
+                if (state.Locked || !state.RoleIds.Contains(roleId))
+                    return Observable.Return(false);
+                return GetRole(services.Cache, services.Options, roleId)
+                    .Select(role => ConfersAt(role, roleId, state.LocalRoleIds))
+                    .DefaultIfEmpty(false);
+            })
+            .Switch();
+
+        // The fold ORs a signed-in subject's own roles with the Public leg's; a role granted to
+        // Public is held by every signed-in viewer for the same reason.
+        if (userId == WellKnownUsers.Anonymous || userId == WellKnownUsers.Public)
+            return own.DistinctUntilChanged();
+        return own
+            .CombineLatest(HoldsRoleCore(hub, nodePath, WellKnownUsers.Public, roleId, services),
+                (mine, pub) => mine || pub)
             .DistinctUntilChanged();
     }
 
