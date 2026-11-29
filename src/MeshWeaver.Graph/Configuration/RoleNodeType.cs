@@ -10,7 +10,9 @@ namespace MeshWeaver.Graph.Configuration;
 /// <summary>
 /// Provides configuration for Role nodes in the graph.
 /// Role nodes define named permission sets (e.g., Admin, Editor, Viewer).
-/// Instances can be created anywhere in the node hierarchy.
+/// Instances can be created anywhere in the node hierarchy, but a grant resolves a custom role only
+/// from a declaration that counts for it (<c>RoleResolution</c>: <c>Role/{id}</c>, a platform-written
+/// declaration, or one at or above the grant's scope), so a same-id copy elsewhere changes nothing.
 /// </summary>
 public static class RoleNodeType
 {

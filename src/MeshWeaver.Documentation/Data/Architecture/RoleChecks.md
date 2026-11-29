@@ -37,6 +37,7 @@ same observable, so a role check and a permission check cannot disagree about wh
 | A grant to `Public` | Held by every signed-in viewer, as the permission fold ORs the Public leg in. |
 | An account lock | Nothing is held. |
 | A role id no `Role` node declares | Never held. An undeclared custom role confers nothing, in both folds. |
+| A same-id `Role` node somewhere else | No effect. A role is resolved by the path that declares it (below), never by the first same-id node in the mesh. |
 
 `System` holds every role, as it holds every permission. The cache hydrator and a hub credential hold none. On an
 instance with `Access:DenyAnonymous`, a logged-out viewer holds none.
@@ -63,6 +64,27 @@ that needs one ships it, and a grant names it in an `AccessAssignment`:
   "content": { "$type": "AccessAssignment", "accessObject": "anna",
                "roles": [ { "role": "Underwriter" } ] } }
 ```
+
+### Which declaration a grant gets
+
+A `Role` node can be created wherever its author may create nodes, a user's own home included, so a role is resolved
+by the PATH of the node that declares it, never by the first node in the mesh whose id matches
+(`RoleResolution`, MeshWeaver.Mesh.Contract). For the role reference a grant carries:
+
+1. **A built-in id** (`Admin`, `Editor`, `Viewer`, `Commenter`, `PlatformAdmin`) is the built-in role. No node redefines it.
+2. **A reference containing `/`** is the declaring node's path, for example `"role": "TimeTracking/TimeTrackingRecorder"`.
+   It resolves to that node alone.
+3. **A bare id** resolves to the first tier that declares it:
+   - `Role/{id}`, the platform role namespace (read-only for every role);
+   - a `Role` node the platform wrote (`lastModifiedBy` is the system identity): a package's declaration, imported or
+     installed by the system. A person who edits it restamps it as themselves, and it leaves this tier;
+   - a `Role` node declared at or above the grant's scope, the shallowest first.
+
+   A declaration anywhere else never resolves, and a declaration below the grant's scope does not count either.
+
+Ties inside a tier go to the ordinal path order, so the result never depends on query order. When more than one node
+declares an id, the evaluator logs a warning naming the chosen path and every other one. Pinned by
+`test/MeshWeaver.Graph.Test/RoleResolvedByDeclaringPathTest.cs`.
 
 Giving a person a role is a grant like any other. It is made through a governed activity or by an admin on that
 scope, never in bulk by a package.

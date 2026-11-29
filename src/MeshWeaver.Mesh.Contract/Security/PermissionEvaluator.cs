@@ -307,7 +307,7 @@ internal static partial class PermissionEvaluator
         return enriched
             .SelectMany(state =>
             {
-                var (roleIds, permissionCap, publicGrant, locked, localRoleIds) = state;
+                var (roleIds, permissionCap, publicGrant, locked, localRoleIds, roleScopes) = state;
 
                 // 🔒 A locked account holds no effective permission anywhere — its own home partition
                 // and every public surface included. Nothing else needs evaluating.
@@ -332,7 +332,7 @@ internal static partial class PermissionEvaluator
                     ? Observable.Return(rolePermsValue)
                     : Observable.Return(rolePermsValue).CombineLatest(
                         customRoleIds
-                            .Select(id => GetRole(cache, options, id).Select(r => (Id: id, Role: r)))
+                            .Select(id => GetRole(cache, options, id, roleScopes.GetValueOrDefault(id), services.Logger).Select(r => (Id: id, Role: r)))
                             .Merge()
                             // 🔒 Role.IsInheritable: a role declared isInheritable:false confers its
                             // permissions only where it was assigned, never on a descendant.
@@ -400,7 +400,7 @@ internal static partial class PermissionEvaluator
     /// account lock are all decided here, once. See the leg-seeding notes in
     /// <see cref="GetEffectivePermissionsCore"/> — none of these legs may be seeded.
     /// </summary>
-    private static IObservable<(ImmutableHashSet<string> RoleIds, Permission PermissionCap, Permission PublicGrant, bool Locked, ImmutableHashSet<string> LocalRoleIds)> ObserveRoleFold(
+    private static IObservable<(ImmutableHashSet<string> RoleIds, Permission PermissionCap, Permission PublicGrant, bool Locked, ImmutableHashSet<string> LocalRoleIds, ImmutableDictionary<string, string> RoleScopes)> ObserveRoleFold(
         IMessageHub hub, string nodePath, string userId, FoldServices services, bool honourLock)
     {
         var (cache, _, options, staticNodes, staticPolicies, gates, staticGatedNodes,
@@ -451,7 +451,7 @@ internal static partial class PermissionEvaluator
                 // like PartitionAccessPolicy.PublicRead — so a declared public surface needs no
                 // role and no AccessAssignment row of any kind. It only ever ADDS Read.
                 return (state.RoleIds, PermissionCap: cap,
-                    state.PublicGrant | GateGrant(gates, snap.GatedNodes, nodePath), snap.Locked, state.LocalRoleIds);
+                    state.PublicGrant | GateGrant(gates, snap.GatedNodes, nodePath), snap.Locked, state.LocalRoleIds, state.RoleScopes);
             });
     }
 
@@ -540,7 +540,7 @@ internal static partial class PermissionEvaluator
                 if (candidates.IsEmpty)
                     return Observable.Return((Locked: false, Held: false));
                 return candidates
-                    .Select(id => GetRole(services.Cache, services.Options, id).Select(role => ConfersAt(role, id, state.LocalRoleIds)))
+                    .Select(id => GetRole(services.Cache, services.Options, id, state.RoleScopes.GetValueOrDefault(id), services.Logger).Select(role => ConfersAt(role, id, state.LocalRoleIds)))
                     .Merge()
                     .Any(confers => confers)
                     .Select(held => (Locked: false, Held: held));
@@ -557,15 +557,23 @@ internal static partial class PermissionEvaluator
 
         // Resolved ONCE, at call time on a live hub — the fold's own lookups go through the
         // service-taking overload below with the cache they already hold (#2679).
-        return GetRole(hub.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>(), hub.JsonSerializerOptions, roleId);
+        // No grant scope: only the platform tiers (Role/{id}, a platform-written declaration) and an
+        // explicit path resolve, never a same-id node somewhere in the mesh (RoleResolution).
+        return GetRole(hub.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>(), hub.JsonSerializerOptions, roleId,
+            grantScope: null, hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("MeshWeaver.Mesh.Security.PermissionEvaluator"));
     }
 
     /// <summary>
     /// <see cref="GetRole(IMessageHub,string)"/> over an already-resolved cache — the overload the
     /// subscribed fold uses, so a custom-role lookup on a later emission never resolves from a scope
     /// that may since have been disposed.
+    /// <para>🔒 Resolved by the PATH of the declaring node for a grant at <paramref name="grantScope"/>
+    /// (<see cref="RoleResolution"/>), never by the first same-id node the global query returns: a
+    /// Role node with the same id in any partition its author can write must not decide what the
+    /// role confers.</para>
     /// </summary>
-    private static IObservable<Role?> GetRole(IMeshNodeStreamCache cache, JsonSerializerOptions options, string roleId)
+    private static IObservable<Role?> GetRole(IMeshNodeStreamCache cache, JsonSerializerOptions options, string roleId,
+        string? grantScope, ILogger? logger)
     {
         if (string.IsNullOrEmpty(roleId))
             return Observable.Return<Role?>(null);
@@ -574,16 +582,8 @@ internal static partial class PermissionEvaluator
 
         return ObserveAllRoleNodes(cache, options)
             .Take(1)
-            .Select(nodes =>
-            {
-                foreach (var node in nodes)
-                {
-                    var r = DeserializeRole(node, options);
-                    if (r != null && string.Equals(r.Id, roleId, StringComparison.Ordinal))
-                        return r;
-                }
-                return (Role?)null;
-            });
+            .Select(nodes => RoleResolution.Resolve(
+                nodes, node => DeserializeRole(node, options), roleId, grantScope, BuiltInRoles, logger));
     }
 
     public static IObservable<Role> GetRoles(IMessageHub hub)
@@ -599,7 +599,8 @@ internal static partial class PermissionEvaluator
                     seen = seen.Add(br.Id);
                     result = result.Add(br);
                 }
-                foreach (var node in nodes)
+                // The same declaration a scope-less resolution prefers, whatever order the query returned.
+                foreach (var node in RoleResolution.InPreferenceOrder(nodes))
                 {
                     var r = DeserializeRole(node, hub.JsonSerializerOptions);
                     if (r == null || seen.Contains(r.Id))
@@ -1009,7 +1010,7 @@ internal static partial class PermissionEvaluator
 
     #region Scope hierarchy / role-state composition
 
-    private static (ImmutableHashSet<string> RoleIds, Permission PermissionCap, Permission PublicGrant, ImmutableHashSet<string> LocalRoleIds) ComputeRoleState(
+    private static (ImmutableHashSet<string> RoleIds, Permission PermissionCap, Permission PublicGrant, ImmutableHashSet<string> LocalRoleIds, ImmutableDictionary<string, string> RoleScopes) ComputeRoleState(
         ImmutableDictionary<string, ImmutableHashSet<string>> scopeToRoles,
         string nodePath,
         string userId,
@@ -1035,6 +1036,10 @@ internal static partial class PermissionEvaluator
         // this set — a grant made on an ANCESTOR reaches a descendant through roleIds alone, and the
         // role's flag (which is only known once the role node is read) decides whether it may.
         var localRoleIds = ImmutableHashSet<string>.Empty;
+        // 🔒 The DEEPEST scope each surviving role was granted at on the chain: the scope its
+        // definition is resolved for (RoleResolution: a role declared at or above the grant's
+        // scope counts, a same-id node anywhere else never does).
+        var roleScopes = ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.Ordinal);
         foreach (var scope in GetScopeHierarchy(nodePath))
         {
             localRoleIds = scopeToRoles.TryGetValue(scope, out var grantedHere)
@@ -1053,11 +1058,16 @@ internal static partial class PermissionEvaluator
             if (policy is not null && policy.BreaksInheritance)
             {
                 roleIds = ImmutableHashSet<string>.Empty;
+                roleScopes = roleScopes.Clear();
                 permissionCap = (Permission)~0;   // reset to "no cap" (all bits) — see above
             }
 
             if (scopeToRoles.TryGetValue(scope, out var roles))
+            {
                 roleIds = roleIds.Union(roles);
+                foreach (var r in roles)
+                    roleScopes = roleScopes.SetItem(r, scope);
+            }
             if (policy is not null)
             {
                 var scopeCap = policy.GetPermissionCap();
@@ -1072,7 +1082,10 @@ internal static partial class PermissionEvaluator
 
             if (scopeToDeniedRoles is not null
                 && scopeToDeniedRoles.TryGetValue(scope, out var deniedRoles))
+            {
                 roleIds = roleIds.Except(deniedRoles);
+                roleScopes = roleScopes.RemoveRange(deniedRoles);
+            }
 
             if (isSelfScopeOwner
                 && string.Equals(scope, userId, StringComparison.OrdinalIgnoreCase))
@@ -1103,7 +1116,7 @@ internal static partial class PermissionEvaluator
         // NOWHERE in this file; a future "just check the claims" is a regression, not a shortcut.
         // Pinned by PaywallRealGateShapeTests (DbRoleClaim_DoesNotGrantNodeRead and siblings) and
         // by ApiTokenCapabilityFreshnessTest.
-        return (roleIds, permissionCap, publicGrant, localRoleIds);
+        return (roleIds, permissionCap, publicGrant, localRoleIds, roleScopes);
     }
 
     /// <summary>
