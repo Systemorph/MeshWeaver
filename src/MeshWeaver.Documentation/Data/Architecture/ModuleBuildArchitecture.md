@@ -686,6 +686,47 @@ reused dependent bundle beside a rebuilt dependency would put one assembly into 
 two builds (MeshWeaver#3732). ABI keying narrows what is COMPILED AND TESTED for validation; what
 is PACKED for publication still follows the tree-hash key.
 
+### A pull request's cost follows what it TOUCHES — the floor fallback (2026-11-29)
+
+> *"see that plugins build time does not exponentially grow when we keep adding more modules. should
+> stay constant unless i expand its dependency."* — maintainer, 2026-11-29
+
+**The rule:** a pull request's compile follows the affected closure, never the platform build
+it happens to resolve. "Unchanged ⇒ no compile" must hold across platform BUILDS of one line.
+A module built against platform X serves on platform Y of the same line, so a gate dependency the
+diff cannot reach needs no recompile on a new build.
+
+**What broke it.** The workspace compile cache (`workspace-compile-cache.py`) salted every key with
+the platform build: its ref and both image digests. Core seals several builds a day. Measured on
+MeshWeaver.Plugins across 71 pull-request `build-workspace` jobs (2026-11-22..29):
+
+- 39 distinct salts, and some refs appeared with up to four image digests;
+- 10 exact hits;
+- `MeshWeaver.AI` compiled in 57 of the 71 jobs, at ~378 s of emit each;
+- in 26 of the 71 jobs the diff reached no container entry at all, and the whole ~6.5 min compile
+  was the gates' always set.
+
+Publication reuse (`node-repo-publication-base.py`) has the same exact-toolchain rule, and found no
+green main run on the PR's set in any run read.
+
+**The fallback** (`workspace-compile-cache.py`, "THE FLOOR FALLBACK"):
+
+- Each entry also gets a floor key: its closure under a platform-free salt plus the line's binding
+  `AssemblyVersion`.
+- The trunk writes a signed floor record beside each compile it keeps.
+- On `pull_request` / `merge_group` only, an entry marked `test: false` (floor-only: nothing in the
+  diff reaches it) whose exact key misses is served the newest trunk compile of the same closure on
+  the same line.
+
+The record's signature, the archive's signature and digest, and the binding the archive's own log
+states are all checked. An entry the diff reaches, and any entry on a run that publishes, is
+compiled against its own platform build as before. Main's pushes and the daily full run remain the
+compatibility check for each new platform build.
+
+**What it does not change:** a reached entry still compiles its in-repo ProjectReference closure from
+source. A PR touching a module that references `MeshWeaver.AI` therefore still compiles AI as a
+sibling, because the Roslyn workspace has no binary reuse of in-repo dependencies.
+
 ### What a satellite passes
 
 ```yaml
