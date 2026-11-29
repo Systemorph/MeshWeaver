@@ -131,4 +131,33 @@ public class ARetiredPackageIsSkippedQuietlyTest(ITestOutputHelper output) : Mon
         parked.CompilationError.Should().Contain("no install record").And.Contain("MeshWeaver#7336");
         Parks.IsParked(leftover).Should().BeTrue("an undeclared leftover is still an honest park");
     }
+
+    /// <summary>The adopt-only gate (<c>Modules:RequirePrebuilt</c>, every registry-served instance) sits
+    /// AHEAD of the untracked-module gate and used to log an Error and park a retired package's type before
+    /// the retired declaration was ever asked (#8662). The declaration is now asked first.</summary>
+    [Fact]
+    public async Task ARetiredPackagesType_OnARequirePrebuiltMesh_IsSkippedNotParked()
+    {
+        const string retired = "oldprebuilt/Widget";
+        const string undeclared = "undeclared/Widget";
+        Mesh.ServiceProvider.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>()[
+            PrebuiltAssemblySeeder.RequirePrebuiltConfigKey] = "true";
+        await CreateVersionedRoot("oldprebuilt");
+        await CreateVersionedRoot("undeclared");
+        await CreateType(retired);
+        await CreateType(undeclared);
+
+        Mesh.ServiceProvider.GetRequiredService<IRetiredPackages>()
+            .Declare("Plugins", [new RetiredPackageDeclaration("Plugins", "oldprebuilt", "retired from the repository")]);
+
+        await RequestForcedRelease(retired);
+        var quiet = await Settled(retired);
+        quiet.CompilationError.Should().Contain("retired by the registry");
+        Parks.IsParked(retired).Should().BeFalse("the adopt-only refusal must not park a retired package");
+
+        // CONTROL: an undeclared partition is still refused by the adopt-only gate and parked.
+        await RequestForcedRelease(undeclared);
+        await Settled(undeclared);
+        Parks.IsParked(undeclared).Should().BeTrue("only a DECLARED retirement is skipped");
+    }
 }
