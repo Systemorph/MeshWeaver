@@ -347,7 +347,110 @@ def resolve_spec(spec: str, nd: Path, root: Path):
     return None
 
 
-def resolve_sources(json_path: Path, node: dict, root: Path) -> frozenset:
+# ── cross-repository shared source (`shared=@X/…` where X ships from ANOTHER repository) ───────────
+#
+# 🚨 The mesh resolves `shared=@Process/Source` against the WHOLE mesh — whatever installed
+# `Process`, from whichever repository. This gate resolved `@X/…` only as `<root>/X/…`, so a NodeType
+# whose declared source lives in an upstream package (MeshWeaver.Reinsurance's Underwriting/Submission
+# → MeshWeaver.Plugins' Process/Source, 2026-11-28) compiled a SHORT set here and failed CS0246 on
+# `ProcessRule<>` while the mesh compiles it fine. An upstream source ROOT closes that: a tree whose
+# top-level folders are packages (a sibling MeshWeaver.Plugins checkout locally; in CI the upstream
+# packages unpacked from the SEALED publication the lane already composes its modules from —
+# `upstream-sources.py fetch`, so the source is the one an instance installs alongside those modules).
+#
+# Three rules keep it honest:
+#   * the repo's own tree wins — an upstream root is consulted only for a package X that is NOT a
+#     top-level folder here, so nothing in-tree is ever shadowed;
+#   * X must be DECLARED by the consuming package (`requires` / `dependsOn` in its index.json) —
+#     the install that would put X beside it is what makes the runtime resolution real;
+#   * a foreign `@X/…` that resolves nowhere is RED naming the spec — never a quietly shorter set.
+UPSTREAM_SOURCES_ENV = "MW_UPSTREAM_SOURCES"
+_UPSTREAM_ROOTS_OVERRIDE = None     # set by --upstream-sources (and by the self-test)
+
+
+def upstream_source_roots() -> list:
+    """The upstream source roots, in precedence order: `--upstream-sources`, else
+    MW_UPSTREAM_SOURCES (os.pathsep-separated; SET-but-empty means "none", which is what CI passes
+    when nothing was fetched), else the sibling MeshWeaver.Plugins checkouts that exist (local)."""
+    if _UPSTREAM_ROOTS_OVERRIDE is not None:
+        candidates = list(_UPSTREAM_ROOTS_OVERRIDE)
+    elif UPSTREAM_SOURCES_ENV in os.environ:
+        candidates = [p for p in os.environ[UPSTREAM_SOURCES_ENV].split(os.pathsep) if p.strip()]
+    else:
+        candidates = sibling_plugins_checkouts()
+    own = Path(ROOT).resolve()
+    out = []
+    for c in candidates:
+        p = Path(c).expanduser()
+        if p.is_dir() and p.resolve() != own and p.resolve() not in out:
+            out.append(p.resolve())
+    return out
+
+
+def foreign_package(spec: str, root: Path) -> "str | None":
+    """The package X of an `@X/…` / `alias=@X/…` spec when X is NOT a top-level folder of
+    `root` — i.e. the source must come from another repository. None for every other form."""
+    spec = spec.strip()
+    m = re.match(r"^([A-Za-z][A-Za-z0-9]*)=(.*)$", spec)
+    if m and m.group(2).startswith("@"):
+        spec = m.group(2)
+    if not spec.startswith("@"):
+        return None
+    rel = spec[1:].strip()
+    pkg = rel.split("/", 1)[0]
+    if not pkg or (root / pkg).is_dir():
+        return None
+    return pkg
+
+
+def declared_dependencies(root: Path, package: str) -> set:
+    """The package ids `<root>/<package>/index.json` declares in `requires` and `dependsOn` (a
+    requirement's version suffix, if any, is not part of the id)."""
+    try:
+        content = (json.loads((root / package / "index.json").read_text(encoding="utf-8"))
+                   .get("content") or {})
+    except (OSError, ValueError, AttributeError):
+        return set()
+    ids = set()
+    for key in ("requires", "dependsOn"):
+        for entry in content.get(key) or []:
+            if isinstance(entry, str) and (m := re.match(r"\s*([A-Za-z0-9_.\-]+)", entry)):
+                ids.add(m.group(1))
+    return ids
+
+
+def resolve_upstream(spec: str, roots) -> "Path | None":
+    """`@X/rest` against each upstream root, with the same single-file shorthand as the in-tree
+    branch of resolve_spec. None when no root carries it."""
+    spec = spec.strip()
+    m = re.match(r"^([A-Za-z][A-Za-z0-9]*)=(.*)$", spec)
+    if m:
+        spec = m.group(2)
+    rel = spec[1:].strip()
+    for up in roots:
+        target = Path(up) / rel
+        if target.is_dir():
+            return target
+        if target.with_suffix(".cs").is_file():
+            return target.with_suffix(".cs")
+    return None
+
+
+def apply_unresolved_foreign(result: dict, unresolved_foreign: dict) -> list:
+    """Every NodeType with an unresolved cross-repository spec FAILS, the spec leading its errors
+    (so the verdict line names the path, not the CS0246 it causes) — whatever its compile said.
+    Returns the (node, line) pairs to print."""
+    printed = []
+    for name, misses in sorted(unresolved_foreign.items()):
+        lead = [f"unresolved cross-repository source `{spec}`: {why}" for spec, why in misses]
+        result[name] = ("fail", lead + list(result.get(name, ("", []))[1]))
+        printed += [(name, line) for line in lead]
+    return printed
+
+
+def resolve_sources(json_path: Path, node: dict, root: Path, unresolved: "list | None" = None) -> frozenset:
+    """The `.cs` files one NodeType compiles. `unresolved`, when given, receives
+    `(spec, reason)` for every cross-repository `@X/…` spec that resolved nowhere."""
     nd = node_dir(json_path)
     repo = json_path.relative_to(root).parts[0]
     content = node.get("content") or {}
@@ -363,6 +466,28 @@ def resolve_sources(json_path: Path, node: dict, root: Path) -> frozenset:
     else:
         for spec in sources:
             if not isinstance(spec, str):
+                continue
+            pkg = foreign_package(spec, root)
+            if pkg is not None:
+                # Another repository's package — see "cross-repository shared source" above.
+                roots = upstream_source_roots()
+                if pkg not in declared_dependencies(root, repo):
+                    reason = (f"`{pkg}` is not a package of this tree and `{repo}/index.json` does not "
+                              f"declare it in `requires`/`dependsOn` — declare it, so the install puts "
+                              f"`{pkg}` beside `{repo}` and the mesh can resolve this source")
+                elif (d := resolve_upstream(spec, roots)) is not None:
+                    dirs.append(d)
+                    continue
+                elif not roots:
+                    reason = (f"`{pkg}` ships from another repository and no upstream source root is "
+                              f"available — CI unpacks it from the upstream seal (MW_UPSTREAM_SOURCES, "
+                              f"node-repo-compile-check.yml); locally check out MeshWeaver.Plugins beside "
+                              f"this repo, or pass --upstream-sources <dir>")
+                else:
+                    reason = (f"no upstream source root carries `{spec.split('@', 1)[1].strip()}` "
+                              f"(searched: {', '.join(str(r) for r in roots)})")
+                if unresolved is not None:
+                    unresolved.append((spec.strip(), reason))
                 continue
             d = resolve_spec(spec, nd, root)
             if d is not None:
@@ -1017,7 +1142,15 @@ def node_path_of(path) -> str:
         # concatenation ORDER, the one thing this function exists to pin.
         return p.resolve().relative_to(Path(ROOT).resolve()).with_suffix("").as_posix()
     except ValueError:
-        return p.with_suffix("").as_posix()
+        pass
+    # A cross-repository source: its mesh path is its path under the UPSTREAM root it came from
+    # (`Process/Source/ProcessModel`), so it sorts into the unit where the mesh puts it.
+    for up in upstream_source_roots():
+        try:
+            return p.resolve().relative_to(up).with_suffix("").as_posix()
+        except ValueError:
+            continue
+    return p.with_suffix("").as_posix()
 
 
 def combined_lines(pieces):
@@ -2358,6 +2491,7 @@ def _self_test() -> int:
     _self_test_parallel(failures)
     _self_test_no_temp_leak(failures)
     _self_test_verdict_cache(failures)
+    _self_test_upstream_sources(failures)
 
     if failures:
         print("✗ compile-check self-test FAILED:")
@@ -2381,6 +2515,10 @@ def _self_test() -> int:
           "and the global is restored (#4596)")
     print(f"✓ module-refs guard: detects a short reference set, collects exactly "
           f"{len(MODULE_REFS_NOT_IN_IMAGE)} registry-served assemblies, absolutized")
+    print("✓ cross-repository sources: a declared `shared=@X/…` whose X ships from another repository "
+          "resolves from the upstream root (single-file shorthand too) and sorts by ITS node path; the "
+          "own tree always wins; an undeclared X, a missing root and a root without the path are each "
+          "an unresolved spec NAMING the path — and main() turns one into a RED verdict")
     print("✓ --modules scope: a subset selects only its packages, an unknown id and an empty list "
           "are refused, the ratchet judges the unit's allow entries only")
     print("✓ --report: the JSON verdict carries gate_fail in both colours, every new break with its "
@@ -2390,6 +2528,106 @@ def _self_test() -> int:
           f"{EXIT_REFUSED_NOTHING_JUDGED} — each with one `REFUSED` line and no GREEN line; a "
           "NodeType-less --modules unit says NOTHING TO COMPILE; GREEN only over a judged count > 0")
     return 0
+
+
+def _self_test_upstream_sources(failures: list) -> None:
+    """A `shared=@X/…` naming a package of ANOTHER repository (MeshWeaver.Reinsurance's
+    Underwriting/Submission → MeshWeaver.Plugins' Process/Source, 2026-11-28) resolves from the
+    upstream source root — and never silently resolves to nothing."""
+    import tempfile
+    global ROOT, _UPSTREAM_ROOTS_OVERRIDE
+    saved_root, saved_override = ROOT, _UPSTREAM_ROOTS_OVERRIDE
+    saved_env = os.environ.pop(UPSTREAM_SOURCES_ENV, None)
+
+    def check(label, ok):
+        if not ok:
+            failures.append(f"  upstream sources: {label}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        repo, up = base / "repo", base / "plugins"
+        (repo / "Uw" / "Sub" / "Source").mkdir(parents=True)
+        (repo / "Uw" / "index.json").write_text(json.dumps(
+            {"id": "Uw", "content": {"$type": "PluginContent", "requires": ["Store", "Proc"]}}), encoding="utf-8")
+        (repo / "Uw" / "Sub" / "Source" / "Own.cs").write_text("public record Own();\n", encoding="utf-8")
+        (repo / "Uw" / "Shared" / "Source").mkdir(parents=True)
+        (repo / "Uw" / "Shared" / "Source" / "Mine.cs").write_text("public record Mine();\n", encoding="utf-8")
+        (up / "Proc" / "Source").mkdir(parents=True)
+        (up / "Proc" / "Source" / "ProcessModel.cs").write_text("public record Rule();\n", encoding="utf-8")
+        (up / "Proc" / "Lib").mkdir(parents=True)
+        (up / "Proc" / "Lib" / "One.cs").write_text("public record One();\n", encoding="utf-8")
+        # The upstream root ALSO carries an `Uw` — it must never shadow the own tree's.
+        (up / "Uw" / "Shared" / "Source").mkdir(parents=True)
+        (up / "Uw" / "Shared" / "Source" / "Theirs.cs").write_text("public record Theirs();\n", encoding="utf-8")
+        type_json = repo / "Uw" / "Sub.json"
+
+        def node(*specs):
+            return {"nodeType": "NodeType", "content": {"$type": "NodeTypeDefinition",
+                                                       "sources": ["namespace:Source scope:subtree", *specs]}}
+
+        def names(files):
+            return sorted(Path(f).name for f in files)
+
+        ROOT = repo
+        try:
+            _UPSTREAM_ROOTS_OVERRIDE = [str(up)]
+            misses = []
+            got = resolve_sources(type_json, node("shared=@Proc/Source", "@Proc/Lib/One",
+                                                  "shared=@Uw/Shared/Source"), repo, misses)
+            check(f"the declared upstream source and the single-file shorthand resolve, got {names(got)}",
+                  names(got) == ["Mine.cs", "One.cs", "Own.cs", "ProcessModel.cs"])
+            check(f"a resolved spec is not reported unresolved, got {misses}", misses == [])
+            check("the own tree wins over an upstream root carrying the same package",
+                  "Theirs.cs" not in names(got))
+            check(f"an upstream file sorts by ITS node path, got {node_path_of(up / 'Proc' / 'Source' / 'ProcessModel.cs')!r}",
+                  node_path_of(up / "Proc" / "Source" / "ProcessModel.cs") == "Proc/Source/ProcessModel")
+
+            misses = []
+            resolve_sources(type_json, node("shared=@Proc/Missing/Source"), repo, misses)
+            check(f"a path the upstream root does not carry is unresolved NAMING it, got {misses}",
+                  len(misses) == 1 and misses[0][0] == "shared=@Proc/Missing/Source"
+                  and "Proc/Missing/Source" in misses[0][1])
+
+            misses = []
+            got = resolve_sources(type_json, node("shared=@Other/Source"), repo, misses)
+            check(f"an UNDECLARED foreign package is unresolved and says to declare it, got {misses}",
+                  len(misses) == 1 and "does not declare" in misses[0][1] and names(got) == ["Own.cs"])
+
+            _UPSTREAM_ROOTS_OVERRIDE = []
+            misses = []
+            got = resolve_sources(type_json, node("shared=@Proc/Source"), repo, misses)
+            check(f"with NO upstream root the spec is unresolved, never silently dropped, got {misses}",
+                  len(misses) == 1 and "no upstream source root" in misses[0][1]
+                  and names(got) == ["Own.cs"])
+
+            # MW_UPSTREAM_SOURCES is read when no flag is given; set-but-empty means none.
+            _UPSTREAM_ROOTS_OVERRIDE = None
+            os.environ[UPSTREAM_SOURCES_ENV] = str(up)
+            check("MW_UPSTREAM_SOURCES supplies the root", upstream_source_roots() == [up])
+            os.environ[UPSTREAM_SOURCES_ENV] = ""
+            check("an EMPTY MW_UPSTREAM_SOURCES means no root (no sibling fallback in CI)",
+                  upstream_source_roots() == [])
+            os.environ.pop(UPSTREAM_SOURCES_ENV, None)
+
+            # In-tree forms are untouched: no foreign package, no upstream lookup.
+            check("an in-tree `@Uw/…` is not foreign", foreign_package("shared=@Uw/Shared/Source", repo) is None)
+            check("a `namespace:` spec is not foreign", foreign_package("namespace:Proc/Source scope:subtree", repo) is None)
+            check("`@Proc/…` is foreign", foreign_package("@Proc/Source", repo) == "Proc")
+        finally:
+            ROOT, _UPSTREAM_ROOTS_OVERRIDE = saved_root, saved_override
+            os.environ.pop(UPSTREAM_SOURCES_ENV, None)
+            if saved_env is not None:
+                os.environ[UPSTREAM_SOURCES_ENV] = saved_env
+
+    # …and an unresolved spec FAILS the type even when its shorter set compiled clean, leading with
+    # the spec — and the gate then counts it as a NEW break.
+    result = {"Uw/Sub": ("ok", []), "Uw/Other": ("ok", [])}
+    apply_unresolved_foreign(result, {"Uw/Sub": [("shared=@Proc/Source", "no upstream source root")]})
+    check(f"an unresolved spec turns a clean compile RED and leads with the spec, got {result['Uw/Sub']}",
+          result["Uw/Sub"][0] == "fail" and "shared=@Proc/Source" in result["Uw/Sub"][1][0])
+    check("a type without unresolved specs keeps its verdict", result["Uw/Other"] == ("ok", []))
+    verdict = evaluate_gate(result, {}, {"Uw/Sub": frozenset(), "Uw/Other": frozenset()})
+    check(f"the gate reports it as a NEW break, got {verdict['new_breaks']}", verdict["new_breaks"] == ["Uw/Sub"])
 
 
 def _self_test_no_temp_leak(failures: list) -> None:
@@ -2946,6 +3184,10 @@ def main() -> int:
                          "is what ConcatenatedUnitParityTest compares the C# generator against.")
     ap.add_argument("--gen-allow", action="store_true",
                     help="regenerate scripts/compile-check.allow from the current failures")
+    ap.add_argument("--upstream-sources", metavar="DIR", action="append",
+                    help="a tree whose top-level folders are UPSTREAM packages (another repository's) "
+                         "that a cross-repository `shared=@X/…` source resolves from; repeatable. "
+                         f"Overrides ${UPSTREAM_SOURCES_ENV} and the sibling MeshWeaver.Plugins checkout.")
     ap.add_argument("--modules", metavar="A,B,C",
                     help="compile ONLY the NodeTypes of these packages (top-level folders) — the "
                          "atomic unit the caller selected; the allow-file ratchet is judged over "
@@ -2955,6 +3197,10 @@ def main() -> int:
                          "that has to RELAY the result reads, e.g. core's per-satellite compat lane. "
                          "Never changes the exit code.")
     args = ap.parse_args()
+
+    global _UPSTREAM_ROOTS_OVERRIDE
+    if args.upstream_sources:
+        _UPSTREAM_ROOTS_OVERRIDE = list(args.upstream_sources)
 
     global WARNINGS_AS_ERRORS
     WARNINGS_AS_ERRORS = args.warnings_as_errors
@@ -3104,8 +3350,17 @@ def main() -> int:
     sets = {}                       # (frozenset, lambda|None) -> list of node-path str
     node_set = {}                   # node-path str -> frozenset
     empty_declared = {}             # node-path str -> reason (declares/expects sources but got 0 .cs)
+    unresolved_foreign = {}         # node-path str -> [(spec, reason)] — cross-repo @X/… found nowhere
+    if any(foreign_package(s, ROOT) for _, n in types
+           for s in ((n.get("content") or {}).get("sources") or []) if isinstance(s, str)):
+        roots = upstream_source_roots()
+        print("upstream sources: this tree declares cross-repository `@X/…` sources; resolving them from "
+              + (", ".join(str(r) for r in roots) if roots else "NO upstream root (each such spec is RED)"))
     for json_path, node in types:
-        s = resolve_sources(json_path, node, ROOT)
+        misses = []
+        s = resolve_sources(json_path, node, ROOT, misses)
+        if misses:
+            unresolved_foreign[node_dir(json_path).relative_to(ROOT).as_posix()] = misses
         nd = node_dir(json_path)
         name = nd.relative_to(ROOT).as_posix()
         repo = json_path.relative_to(ROOT).parts[0]
@@ -3214,6 +3469,12 @@ def main() -> int:
     for name, reason in sorted(empty_declared.items()):
         result[name] = ("fail", [f"no resolvable source: {reason}"])
         print(f"  [--] {'FAIL':12} {name}    no resolvable source: {reason}")
+    # …and a cross-repository `@X/…` that resolved nowhere is RED NAMING THE SPEC, whatever the
+    # compile of the shorter set said: a set that compiled without a source the mesh would add is
+    # not the set the mesh compiles, and a CS0246 that names a type rather than the path sends the
+    # author looking in the wrong file.
+    for name, line in apply_unresolved_foreign(result, unresolved_foreign):
+        print(f"  [--] {'FAIL':12} {name}    {line}")
 
     allow_all = read_allow()
     allow = scope_allow(allow_all, selected)

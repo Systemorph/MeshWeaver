@@ -72,6 +72,30 @@ clean CI checkout holds no nested trees, and GitSync's GitHub fetch never sees o
 submodule is a gitlink), so skipping them keeps a local run equal to what CI and a mesh read.
 `LocalNodeRepoSweepSkipsNestedTreesTest` pins the rule.
 
+### Source shared from another repository (`shared=@X/…`)
+
+A NodeType may declare source from a package that **another repository** ships —
+`Underwriting/Submission` (MeshWeaver.Reinsurance) declares `shared=@Process/Source`, and `Process`
+lives in MeshWeaver.Plugins. The mesh resolves that query against whatever installed `Process`, so
+the type compiles on a portal. Neither CI compile saw it (measured 2026-11-28, Reinsurance PR #343,
+CS0246 `ProcessRule<>` in both):
+
+- **`compile-check.py`** resolved `@X/…` only as `<repo>/X/…`, the repo's own tree.
+- **The gate's `compile` verb reads only the gated mount.** The upstream seed rides the *gate*
+  call (`--seed`), never the compile, and `stage-modules` — where a caller listed `Process` — is an
+  input of `node-repo-publish-bake.yml`; the gate lane of a repo with `upstream-seed` stages nothing.
+
+Both lanes now **stage the named subtree from the upstream's SEALED PUBLICATION** — the same
+publication whose module bytes they compose, so no new credential and never a second, newer copy of
+the upstream (`.github/scripts/upstream-sources.py`; a bundle carries its package's node files under
+`meshweaver/content/`). The gate copies `X/index.json` plus the named subtree into the mount for the
+compile only, then removes it (and any bundle the compile emitted for it) before the gate installs
+`X` whole from the seed. `compile-check.py` resolves it through `MW_UPSTREAM_SOURCES`, or locally
+through a sibling MeshWeaver.Plugins checkout. Three rules hold: the repo's own tree always wins; `X`
+must be declared in the consuming package's `requires`/`dependsOn`; and a spec that resolves nowhere
+is **RED naming the spec**, never a quietly shorter compile. A package merged upstream is visible to
+consumers once the upstream's next publish-bake has sealed it.
+
 ---
 
 ## Measured state, 2026-08-27
