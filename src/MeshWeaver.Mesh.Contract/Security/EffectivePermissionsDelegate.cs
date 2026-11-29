@@ -23,16 +23,16 @@ public delegate IObservable<Permission> EffectivePermissionsDelegate(
     IMessageHub hub, string nodePath, string userId);
 
 /// <summary>
-/// Delegate that answers, live, whether <paramref name="userId"/> holds the role
-/// <paramref name="roleId"/> at <paramref name="nodePath"/>. Configured alongside
+/// Delegate that answers, live, whether <paramref name="userId"/> holds ANY of the roles
+/// <paramref name="roleIds"/> at <paramref name="nodePath"/> (one fold for the set). Configured alongside
 /// <see cref="EffectivePermissionsDelegate"/> by
 /// <see cref="MessageHubPermissionExtensions.AddRowLevelSecurity"/> — the RLS implementation is
-/// <see cref="PermissionEvaluator.HoldsRole"/>, which reads the SAME role fold the permissions come
+/// <see cref="PermissionEvaluator.HoldsAnyRole"/>, which reads the SAME role fold the permissions come
 /// from. Without RLS the default answers <c>true</c> (no gating), symmetric with
 /// <see cref="MessageHubPermissionExtensions.DefaultEvaluator"/>.
 /// </summary>
 public delegate IObservable<bool> HeldRoleDelegate(
-    IMessageHub hub, string nodePath, string userId, string roleId);
+    IMessageHub hub, string nodePath, string userId, IReadOnlyCollection<string> roleIds);
 
 /// <summary>
 /// <see cref="MessageHubConfiguration"/> extension for injecting an
@@ -51,7 +51,7 @@ public static class MessageHubPermissionExtensions
     /// </summary>
     public static MessageHubConfiguration AddRowLevelSecurity(this MessageHubConfiguration config)
         => config.WithPermissionEvaluator(PermissionEvaluator.GetEffectivePermissions)
-            .WithHeldRoleEvaluator(PermissionEvaluator.HoldsRole);
+            .WithHeldRoleEvaluator(PermissionEvaluator.HoldsAnyRole);
 
     /// <summary>
     /// Inject a custom <see cref="HeldRoleDelegate"/> (tests / non-standard evaluators).

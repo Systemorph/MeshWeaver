@@ -355,6 +355,35 @@ public static class HubPermissionExtensions
     public static IObservable<bool> HoldsRole(this IMessageHub hub, string nodePath, string userId, string roleId)
     {
         ArgumentNullException.ThrowIfNull(hub);
+        ArgumentException.ThrowIfNullOrEmpty(roleId);
+        return hub.HoldsAnyRole(nodePath, userId, [roleId]);
+    }
+
+    /// <summary>
+    /// LIVE: whether the current viewer holds ANY of <paramref name="roleIds"/> at <paramref name="nodePath"/> (any-of),
+    /// from ONE role fold for the whole set. 🚨 An empty list is REFUSED (<see cref="ArgumentException"/>): a role gate
+    /// built from an empty list is a caller defect, and answering it either way would hide that — "no role asked" is
+    /// the caller's own branch, never this method's.
+    /// </summary>
+    public static IObservable<bool> HoldsAnyRole(this IMessageHub hub, string nodePath, IReadOnlyCollection<string> roleIds)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        ArgumentNullException.ThrowIfNull(roleIds);
+        if (roleIds.Count == 0)
+            throw new ArgumentException("HoldsAnyRole needs at least one role id; a move that asks no role must not ask.", nameof(roleIds));
+        return Observable.Defer(() => hub.HoldsAnyRole(nodePath, ResolveUserId(hub), roleIds));
+    }
+
+    /// <summary>
+    /// LIVE: whether <paramref name="userId"/> holds ANY of <paramref name="roleIds"/> at <paramref name="nodePath"/>
+    /// (any-of), from one role fold. An empty list is refused, as above.
+    /// </summary>
+    public static IObservable<bool> HoldsAnyRole(this IMessageHub hub, string nodePath, string userId, IReadOnlyCollection<string> roleIds)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        ArgumentNullException.ThrowIfNull(roleIds);
+        if (roleIds.Count == 0)
+            throw new ArgumentException("HoldsAnyRole needs at least one role id; a move that asks no role must not ask.", nameof(roleIds));
         // A hub built WITHOUT AddRowLevelSecurity (a session hub, an execution hub — they copy only
         // the permission evaluator) falls back to the MESH hub's role evaluator rather than to the
         // ungated default: a role gate must never read "held" because the asking hub happened to
@@ -362,34 +391,7 @@ public static class HubPermissionExtensions
         var evaluator = hub.Configuration.Get<HeldRoleDelegate>()
                         ?? hub.GetMeshHub().Configuration.Get<HeldRoleDelegate>()
                         ?? MessageHubPermissionExtensions.DefaultHeldRoleEvaluator;
-        return evaluator(hub, nodePath, userId, roleId);
-    }
-
-    /// <summary>
-    /// LIVE: whether the current viewer holds ANY of <paramref name="roleIds"/> at
-    /// <paramref name="nodePath"/> (any-of). An empty list asks for no role and answers <c>true</c>.
-    /// </summary>
-    public static IObservable<bool> HoldsAnyRole(this IMessageHub hub, string nodePath, IReadOnlyCollection<string> roleIds)
-    {
-        ArgumentNullException.ThrowIfNull(hub);
-        ArgumentNullException.ThrowIfNull(roleIds);
-        return Observable.Defer(() => hub.HoldsAnyRole(nodePath, ResolveUserId(hub), roleIds));
-    }
-
-    /// <summary>
-    /// LIVE: whether <paramref name="userId"/> holds ANY of <paramref name="roleIds"/> at
-    /// <paramref name="nodePath"/> (any-of). An empty list answers <c>true</c>.
-    /// </summary>
-    public static IObservable<bool> HoldsAnyRole(this IMessageHub hub, string nodePath, string userId, IReadOnlyCollection<string> roleIds)
-    {
-        ArgumentNullException.ThrowIfNull(hub);
-        ArgumentNullException.ThrowIfNull(roleIds);
-        if (roleIds.Count == 0)
-            return Observable.Return(true);
-        return roleIds
-            .Select(r => hub.HoldsRole(nodePath, userId, r))
-            .CombineLatest(held => held.Any(h => h))
-            .DistinctUntilChanged();
+        return evaluator(hub, nodePath, userId, roleIds);
     }
 
     /// <summary>

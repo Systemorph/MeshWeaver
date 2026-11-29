@@ -269,4 +269,34 @@ public class HoldsRoleTest(ITestOutputHelper output) : MonolithMeshTestBase(outp
         denied.Should().Contain(r => r.AssignedOn == DealA && r.Denied && !r.Holds, "the deny on the deal, as a deny");
         denied.Should().Contain(r => r.AssignedOn == CedentA && !r.Denied && r.Holds, "the grant on the cedent, held there");
     }
+
+    [Fact(Timeout = 180_000)]
+    public async Task ARoleGrantedToPublic_IsHeldBySignedInViewers_ButNeverByALockedAccount()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await Seed(ct);
+        const string locked = "uw-locked";
+        using (Access.ImpersonateAsSystem())
+            await Create(AssignmentNodeFactory.UserRole("public-uw", RoleId, CedentB, accessObject: WellKnownUsers.Public), ct);
+        await Mesh.HoldsRole(DealB, Nobody, RoleId).Where(h => h)
+            .Should().Within(TestTimeouts.Convergence).Emit("a role granted to Public is held by a signed-in viewer", ct);
+        await Mesh.HoldsRole(DealB, locked, RoleId).Where(h => h)
+            .Should().Within(TestTimeouts.Convergence).Emit("the control: the account holds it before it is locked", ct);
+
+        using (Access.ImpersonateAsSystem())
+            await Create(new MeshNode(locked, AccountLock.Namespace)
+            {
+                NodeType = AccountLock.NodeTypeName, Name = locked,
+                Content = new AccountLock { UserId = locked, LockedAt = DateTimeOffset.UtcNow, LockedBy = "test" },
+            }, ct);
+        await Mesh.HoldsRole(DealB, locked, RoleId).Where(h => !h)
+            .Should().Within(TestTimeouts.Convergence).Emit("a locked account holds nothing — not even what Public holds", ct);
+    }
+
+    [Fact]
+    public void AnEmptyRoleList_IsRefused_NeverAnsweredEitherWay()
+    {
+        Action act = () => Mesh.HoldsAnyRole(DealA, Nobody, Array.Empty<string>());
+        act.Should().Throw<ArgumentException>("a role gate built from an empty list is a caller defect");
+    }
 }

@@ -393,7 +393,7 @@ internal static partial class PermissionEvaluator
     /// <summary>
     /// 🔑 THE ROLE FOLD — the one place the roles a subject holds at <paramref name="nodePath"/> are
     /// derived. Both <see cref="GetEffectivePermissionsCore"/> (which turns the roles into
-    /// permissions, caps them and ORs the public grant in) and <see cref="HoldsRoleCore"/> (which
+    /// permissions, caps them and ORs the public grant in) and <see cref="HoldsAnyRole"/> (which
     /// answers "does the viewer hold role R here?") consume THIS observable, so the two can never
     /// drift: the scope chain, the per-scope deny subtraction, <c>_Policy</c> inheritance breaks,
     /// transitive group membership, declared <c>GrantRule</c>s, the self-partition Admin and the
@@ -460,7 +460,7 @@ internal static partial class PermissionEvaluator
     /// the role must be declared (built-in or a <c>Role</c> node — an undeclared id confers
     /// nothing), and a role declared <c>isInheritable: false</c> confers only where it was assigned
     /// (<paramref name="localRoleIds"/>), never on a descendant. Shared by the permission fold and
-    /// <see cref="HoldsRoleCore"/> so the two read the flag identically.
+    /// <see cref="HoldsAnyRole"/> so the two read the flag identically.
     /// </summary>
     private static bool ConfersAt(Role? role, string roleId, ImmutableHashSet<string> localRoleIds)
         => role is not null && (role.IsInheritable || localRoleIds.Contains(roleId));
@@ -475,8 +475,17 @@ internal static partial class PermissionEvaluator
     /// counts too, exactly as the permission fold ORs the Public leg in.
     /// </summary>
     public static IObservable<bool> HoldsRole(IMessageHub hub, string nodePath, string userId, string roleId)
+        => string.IsNullOrEmpty(roleId) ? Observable.Return(false) : HoldsAnyRole(hub, nodePath, userId, [roleId]);
+
+    /// <summary>
+    /// Live: whether <paramref name="userId"/> holds ANY of <paramref name="roleIds"/> at <paramref name="nodePath"/> — ONE
+    /// <see cref="ObserveRoleFold"/> (plus the Public leg) for the whole set, never one per role. An empty set asks for
+    /// nothing and is refused by the caller-facing extension; here it answers false (fail closed).
+    /// </summary>
+    public static IObservable<bool> HoldsAnyRole(IMessageHub hub, string nodePath, string userId, IReadOnlyCollection<string> roleIds)
     {
-        if (string.IsNullOrEmpty(roleId))
+        var roles = roleIds.Where(r => !string.IsNullOrEmpty(r)).ToImmutableHashSet(StringComparer.Ordinal);
+        if (roles.IsEmpty)
             return Observable.Return(false);
         nodePath = ToMeshPath(nodePath);
         if (string.IsNullOrEmpty(userId))
@@ -502,36 +511,42 @@ internal static partial class PermissionEvaluator
             && string.Equals(userId, hubCredential.ObjectId, StringComparison.Ordinal))
             return Observable.Return(false);
 
-        return HoldsRoleCore(hub, nodePath, userId, roleId, services)
+        var own = HeldBySubject(hub, nodePath, userId, roles, services);
+        // The fold ORs a signed-in subject's own roles with the Public leg's, and a role granted to Public is held by
+        // every signed-in viewer for the same reason. 🔒 The LOCK is the subject's own and is applied AFTER the OR, as the
+        // permission fold applies it after the public grant: a locked account holds nothing, Public's roles included.
+        var answer = userId == WellKnownUsers.Anonymous || userId == WellKnownUsers.Public
+            ? own.Select(x => !x.Locked && x.Held)
+            : own.CombineLatest(HeldBySubject(hub, nodePath, WellKnownUsers.Public, roles, services),
+                (mine, pub) => !mine.Locked && (mine.Held || (!pub.Locked && pub.Held)));
+        return answer
+            .DistinctUntilChanged()
             .Catch<bool, Exception>(ex => hub.IsTerminatedByScopeTeardown(ex)
                 ? Observable.Throw<bool>(new HubDisposingException(
-                    hub.Address, $"the role fold for '{roleId}' on '{nodePath}'", ex))
+                    hub.Address, $"the role fold for '{string.Join(",", roles)}' on '{nodePath}'", ex))
                 : Observable.Throw<bool>(ex));
     }
 
-    private static IObservable<bool> HoldsRoleCore(
-        IMessageHub hub, string nodePath, string userId, string roleId, FoldServices services)
-    {
-        var own = ObserveRoleFold(hub, nodePath, userId, services, honourLock: true)
+    /// <summary>One subject's leg: whether its account is locked, and whether it holds any of the roles (declared and,
+    /// for a non-inheritable role, assigned on the path's own scope).</summary>
+    private static IObservable<(bool Locked, bool Held)> HeldBySubject(
+        IMessageHub hub, string nodePath, string subject, ImmutableHashSet<string> roles, FoldServices services)
+        => ObserveRoleFold(hub, nodePath, subject, services, honourLock: true)
             .Select(state =>
             {
-                if (state.Locked || !state.RoleIds.Contains(roleId))
-                    return Observable.Return(false);
-                return GetRole(services.Cache, services.Options, roleId)
-                    .Select(role => ConfersAt(role, roleId, state.LocalRoleIds))
-                    .DefaultIfEmpty(false);
+                if (state.Locked)
+                    return Observable.Return((Locked: true, Held: false));
+                var candidates = roles.Intersect(state.RoleIds);
+                if (candidates.IsEmpty)
+                    return Observable.Return((Locked: false, Held: false));
+                return candidates
+                    .Select(id => GetRole(services.Cache, services.Options, id).Select(role => ConfersAt(role, id, state.LocalRoleIds)))
+                    .Merge()
+                    .Any(confers => confers)
+                    .Select(held => (Locked: false, Held: held));
             })
-            .Switch();
-
-        // The fold ORs a signed-in subject's own roles with the Public leg's; a role granted to
-        // Public is held by every signed-in viewer for the same reason.
-        if (userId == WellKnownUsers.Anonymous || userId == WellKnownUsers.Public)
-            return own.DistinctUntilChanged();
-        return own
-            .CombineLatest(HoldsRoleCore(hub, nodePath, WellKnownUsers.Public, roleId, services),
-                (mine, pub) => mine || pub)
+            .Switch()
             .DistinctUntilChanged();
-    }
 
     public static IObservable<Role?> GetRole(IMessageHub hub, string roleId)
     {
