@@ -67,8 +67,9 @@ internal static class PackageRequirementInstallGate
 
         /// <summary>Admits commercial requirements of the requiring package into the deployment
         /// configuration's set (<see cref="DeploymentConfigAuthority.AdmitRequirementsOf"/>), when the
-        /// production seams may (a registry source, a deployment-config principal); null = never.</summary>
-        public Action<PackageManifest, IReadOnlyList<PackageManifest>>? AdmitByConfiguration { get; init; }
+        /// production seams may (a registry source, a deployment-config principal), and returns the undo
+        /// the gate runs if the update is held after all; null = never.</summary>
+        public Func<PackageManifest, IReadOnlyList<PackageManifest>, Action>? AdmitByConfiguration { get; init; }
     }
 
     /// <summary>
@@ -94,7 +95,9 @@ internal static class PackageRequirementInstallGate
             || (personPresent && !string.IsNullOrWhiteSpace(principal)))
             return null;
         return $"'{requirement.Id}' is commercial and the package that requires it was authorized by "
-               + (string.IsNullOrWhiteSpace(principal) ? "nobody (an unattended install)" : $"'{principal}'")
+               + (!string.IsNullOrWhiteSpace(principal) ? $"'{principal}'"
+                   : personPresent ? "no principal (the action carries no authorizing user)"
+                   : "nobody (an unattended install)")
                + " — a standing right is never carried over to a NEW commercial package unattended; provision "
                + $"it through one governed package.provision-set naming '{requirement.Id}' (or a Global Admin "
                + "installs it from the catalog)";
@@ -209,8 +212,12 @@ internal static class PackageRequirementInstallGate
                 if (WhyNotCovered(dep, seams.Principal, personPresent) is { } notCovered)
                     return Held(pkg, record, logger, seams, dep.Id, notCovered);
             var commercial = closure.Where(d => d.IsCommercial()).ToList();
-            if (commercial.Count > 0 && PackageEntitlement.IsDeploymentConfigPrincipal(seams.Principal))
-                seams.AdmitByConfiguration?.Invoke(pkg, commercial);
+            // The admission is UNDONE if the update holds after it (a later requirement failed): a
+            // requirement of a version that never landed must not stay authorized until the next boot,
+            // where another package's update could install it without a decision taken for it.
+            var undoAdmission = commercial.Count > 0 && PackageEntitlement.IsDeploymentConfigPrincipal(seams.Principal)
+                ? seams.AdmitByConfiguration?.Invoke(pkg, commercial)
+                : null;
 
             logger?.LogWarning(
                 "Package update: {Id} {Version} now requires package(s) this instance has not installed — "
@@ -225,8 +232,12 @@ internal static class PackageRequirementInstallGate
                     .Catch((Exception ex) => Observable.Throw<InstallResult>(new DependencyInstallFailed(dep.Id, ex))))
                 .ToObservable().Concat().ToList()
                 .SelectMany(_ => proceed())
-                .Catch((DependencyInstallFailed ex) => Held(pkg, record, logger, seams,
-                    ex.Dependency, $"installing it failed: {ex.InnerException?.Message}"));
+                .Catch((DependencyInstallFailed ex) =>
+                {
+                    undoAdmission?.Invoke();
+                    return Held(pkg, record, logger, seams,
+                        ex.Dependency, $"installing it failed: {ex.InnerException?.Message}");
+                });
         });
     }
 

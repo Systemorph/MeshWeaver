@@ -5,6 +5,7 @@ using System.Reactive;
 using System.Reactive.Linq;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
+using MeshWeaver.Mesh.Services;
 using MeshWeaver.PluginCatalog;
 using Xunit;
 
@@ -211,7 +212,11 @@ public class AnUpdateThatAddsARequirementInstallsOrHoldsTest
         await Run(rig, new Source(update, process), update, s => s with
         {
             Principal = principal,
-            AdmitByConfiguration = (requiring, reqs) => admitted.AddRange(reqs.Select(r => $"{requiring.Id}->{r.Id}")),
+            AdmitByConfiguration = (requiring, reqs) =>
+            {
+                admitted.AddRange(reqs.Select(r => $"{requiring.Id}->{r.Id}"));
+                return () => admitted.Clear();
+            },
         });
 
         Assert.Equal(["Process"], rig.Installed);
@@ -230,13 +235,78 @@ public class AnUpdateThatAddsARequirementInstallsOrHoldsTest
         var process = new PackageManifest { Id = "Process", Source = "Plugins", Price = 10m };
         Assert.Null(authority.Because(process));
 
-        Assert.Empty(authority.AdmitRequirementsOf(new PackageManifest { Id = "Other", Source = "Reinsurance" }, [process]));
+        authority.AdmitRequirementsOf(new PackageManifest { Id = "Other", Source = "Reinsurance" }, [process]);
         Assert.Null(authority.Because(process));
 
-        Assert.Equal(["Process"],
-            authority.AdmitRequirementsOf(new PackageManifest { Id = "Underwriting", Source = "Reinsurance" }, [process]));
+        var undo = authority.AdmitRequirementsOf(new PackageManifest { Id = "Underwriting", Source = "Reinsurance" }, [process]);
         Assert.Contains("required by 'Underwriting'", authority.Because(process));
         Assert.Null(authority.WhyNot(authority.Principal, process));
         Assert.Null(authority.Because(process with { Source = "Elsewhere" }));
+
+        // The undo removes exactly what that admission added…
+        undo();
+        Assert.Null(authority.Because(process));
+
+        // …and never a key that was admitted before it.
+        var underwriting = new PackageManifest { Id = "Underwriting", Source = "Reinsurance" };
+        authority.AdmitRequirementsOf(underwriting, [process]);
+        var second = authority.AdmitRequirementsOf(underwriting, [process, process with { Id = "Rules" }]);
+        second();
+        Assert.Contains("required by 'Underwriting'", authority.Because(process));
+        Assert.Null(authority.Because(process with { Id = "Rules" }));
+    }
+
+    /// <summary>
+    /// 🚨 An admission is UNDONE when the update holds after it (review on #8669): a requirement of a
+    /// version that never landed must not stay authorized by the configuration until the next boot.
+    /// </summary>
+    [Fact]
+    public async Task AnAdmissionIsUndone_WhenALaterRequirementFailsAndTheUpdateHolds()
+    {
+        var process = Pkg("Process", "p1", "Leaf@^1.0.0") with { Price = 100m };
+        var leaf = Pkg("Leaf", "l1");
+        var update = Pkg("Underwriting", "u2", "Process@^1.0.0") with { WriteIntent = PackageRecordWriteIntent.Restamp };
+        // Leaf (installed first) succeeds; Process fails — the update holds.
+        var rig = new Rig([Pkg("Underwriting", "u1")], dep => dep.Id == "Process");
+        var admitted = 0;
+        var undone = 0;
+
+        await Run(rig, new Source(update, process, leaf), update, s => s with
+        {
+            Principal = "deployment-config:memex-cloud",
+            AdmitByConfiguration = (_, _) => { admitted++; return () => undone++; },
+        });
+
+        Assert.Equal(0, rig.Proceeded);
+        Assert.Equal("Process", Assert.Single(rig.Holds).Dependency);
+        Assert.Equal(1, admitted);
+        Assert.Equal(1, undone);
+    }
+
+    /// <summary>
+    /// The governed-activity principal is verified PER PACKAGE (review question on #8669): the gate
+    /// installs a requirement through the funnel with the activity as principal, and the entitlement
+    /// gate admits it only when the activity was signed for THAT package
+    /// (<see cref="PackageEntitlement.WhyNotAuthorizingActivity"/>) — an activity signed for the
+    /// requiring package alone refuses the new requirement; a set naming it admits it.
+    /// </summary>
+    [Fact]
+    public void AGovernedActivitySignedOnlyForTheDependent_DoesNotAuthorizeItsNewRequirement()
+    {
+        const string path = "Governance/Activities/a";
+        var process = new PackageManifest { Id = "Process", Source = "Plugins", Price = 100m };
+        GovernedActivityFacts Facts(string standard, string input, string value) =>
+            new(path, "Governance/Standards/" + standard, "Done",
+                System.Collections.Immutable.ImmutableDictionary<string, string>.Empty.Add(input, value))
+            {
+                NodeType = PackageEntitlement.GovernedActivityNodeType,
+                ConsumedSignatures = 1,
+            };
+
+        Assert.NotNull(PackageEntitlement.WhyNotAuthorizingActivity(
+            Facts(PackageEntitlement.PackageProvisionStandard, PackageEntitlement.PackageInput, "Underwriting"), path, process));
+        Assert.Null(PackageEntitlement.WhyNotAuthorizingActivity(
+            Facts(PackageEntitlement.PackageProvisionSetStandard, PackageEntitlement.PackageSetInput, "Process, Underwriting"),
+            path, process));
     }
 }

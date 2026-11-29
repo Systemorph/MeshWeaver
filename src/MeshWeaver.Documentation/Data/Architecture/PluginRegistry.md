@@ -844,7 +844,9 @@ lands and parks its NodeTypes.
 | **commercial**, the unattended update of a record authorized by a person long ago, or by nobody | never: a standing right is not carried over to a NEW commercial package unattended | held — one `package.provision-set` naming it, or a Global Admin's Install click |
 
 The authority is checked for the whole closure **before** anything is installed, so a held update
-does not leave the free half of its closure behind. Also held, each naming the requirement and the
+does not leave the free half of its closure behind. A deployment-configuration admission made for an update that is held
+afterwards (a later requirement failed to install) is **undone** — only the keys that admission added —
+so a requirement of a version that never landed is not left authorized until the next boot. Also held, each naming the requirement and the
 reason: a requirement the source does not offer (not granted, or refused for the plan tier), a source
 listing that failed, a requirement cycle, and an install of a requirement that failed. Not covered: a
 fresh install (its callers order the closure), a re-landing of the recorded content, a sync-owned

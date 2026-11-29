@@ -144,25 +144,44 @@ public sealed class DeploymentConfigAuthority
     /// </summary>
     /// <param name="requiring">The installed package whose new version declares the requirements.</param>
     /// <param name="requirements">The requirements to admit (already resolved against the listing).</param>
-    /// <returns>The ids admitted.</returns>
-    internal ImmutableList<string> AdmitRequirementsOf(PackageManifest requiring, IEnumerable<PackageManifest> requirements)
+    /// <returns>The UNDO: removes exactly what this call added — called when the update is held after
+    /// all, so a requirement of a version that never landed is not left admitted until the next boot.</returns>
+    internal Action AdmitRequirementsOf(PackageManifest requiring, IEnumerable<PackageManifest> requirements)
     {
         ArgumentNullException.ThrowIfNull(requiring);
         ArgumentNullException.ThrowIfNull(requirements);
-        string? root = NamingEntry(namingEntries, requiring) is not null
-            ? requiring.Id
-            : !string.IsNullOrWhiteSpace(requiring.Source)
-              && Volatile.Read(ref requiredBy).TryGetValue(RequirementKey(requiring.Source!, requiring.Id), out var named)
-                ? named
-                : null;
+        var root = RootOf(requiring);
         if (root is null)
-            return ImmutableList<string>.Empty;
-        var admitted = requirements
-            .Where(r => !string.IsNullOrWhiteSpace(r.Source) && !string.IsNullOrWhiteSpace(r.Id))
+            return () => { };
+        var keys = requirements
+            .Select(r => r.Source is { Length: > 0 } source && !string.IsNullOrWhiteSpace(source) && !string.IsNullOrWhiteSpace(r.Id)
+                ? RequirementKey(source, r.Id)
+                : null)
+            .OfType<string>()
+            .Distinct(StringComparer.Ordinal)
             .ToImmutableList();
-        ImmutableInterlocked.Update(ref requiredBy, current => current.SetItems(
-            admitted.Select(r => KeyValuePair.Create(RequirementKey(r.Source!, r.Id), root))));
-        return admitted.Select(r => r.Id).ToImmutableList();
+        // Only what THIS call adds is undone: a key already admitted (by the boot, or another update)
+        // stays admitted whatever happens to this update.
+        var added = ImmutableList<string>.Empty;
+        ImmutableInterlocked.Update(ref requiredBy, current =>
+        {
+            added = keys.Where(k => !current.ContainsKey(k)).ToImmutableList();
+            return current.SetItems(added.Select(k => KeyValuePair.Create(k, root)));
+        });
+        return () => ImmutableInterlocked.Update(ref requiredBy, current => current.RemoveRange(
+            added.Where(k => current.TryGetValue(k, out var by) && string.Equals(by, root, StringComparison.Ordinal))));
+    }
+
+    /// <summary>The named package that authorizes <paramref name="package"/>: itself when named exactly,
+    /// the package it was admitted as a requirement of, or null.</summary>
+    private string? RootOf(PackageManifest package)
+    {
+        if (NamingEntry(namingEntries, package) is not null)
+            return package.Id;
+        return package.Source is { Length: > 0 } source && !string.IsNullOrWhiteSpace(source)
+               && Volatile.Read(ref requiredBy).TryGetValue(RequirementKey(source, package.Id), out var named)
+            ? named
+            : null;
     }
 
     /// <summary>
