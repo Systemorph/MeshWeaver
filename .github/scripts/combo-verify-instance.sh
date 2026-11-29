@@ -520,6 +520,8 @@ note "sealed NodeType bundles: fetched from $sealed_sources of $(printf '%s\n' "
 gate_budget=$GATE_TIMEOUT
 if [ -n "${JOB_SECONDS:-}" ]; then
   left=$(( JOB_SECONDS - SECONDS ))
+  # Best-effort floor: with under 2 minutes left the tool cannot land a useful verdict either way;
+  # 120s lets it fail fast and say why, and the 90s slack in JOB_SECONDS usually still covers it.
   [ "$left" -lt 120 ] && left=120
   [ "$left" -lt "$gate_budget" ] && gate_budget=$left
 fi
