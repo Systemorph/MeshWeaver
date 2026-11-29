@@ -20,19 +20,18 @@ public class ModelTiersObsoleteForwardersTest
     [InlineData(nameof(ModelTiers.Light), nameof(ModelTiers.Chat))]
     public void AliasPropertyIsAnObsoleteWarningOnlyStringForwarder(string alias, string target)
     {
-        var p = typeof(ModelTiers).GetProperty(alias);
-        Assert.NotNull(p);
-        Assert.Equal(typeof(string), p!.PropertyType);
+        var p = Assert.IsAssignableFrom<PropertyInfo>(typeof(ModelTiers).GetProperty(alias));
+        Assert.Equal(typeof(string), p.PropertyType);
         Assert.NotNull(p.GetMethod);
         Assert.NotNull(p.SetMethod); // init
-        var obsolete = p.GetCustomAttribute<ObsoleteAttribute>();
-        Assert.NotNull(obsolete);
-        Assert.False(obsolete!.IsError, "a forwarder is a warning, never error:true");
+        var obsolete = Assert.IsType<ObsoleteAttribute>(p.GetCustomAttribute<ObsoleteAttribute>());
+        Assert.False(obsolete.IsError, "a forwarder is a warning, never error:true");
         Assert.NotNull(p.GetCustomAttribute<JsonIgnoreAttribute>());
 
         var tiers = new ModelTiers();
-        typeof(ModelTiers).GetProperty(alias)!.SetValue(tiers, "m/x"); // init-only, set reflectively
-        Assert.Equal("m/x", typeof(ModelTiers).GetProperty(target)!.GetValue(tiers));
+        p.SetValue(tiers, "m/x"); // init-only, set reflectively
+        var t = Assert.IsAssignableFrom<PropertyInfo>(typeof(ModelTiers).GetProperty(target));
+        Assert.Equal("m/x", t.GetValue(tiers));
         Assert.Equal("m/x", p.GetValue(tiers));
     }
 
@@ -50,26 +49,25 @@ public class ModelTiersObsoleteForwardersTest
     [Fact]
     public void LegacyAliasesInUseIsAlwaysEmpty()
     {
-        var m = typeof(ModelTiers).GetMethod(nameof(ModelTiers.LegacyAliasesInUse), Type.EmptyTypes);
-        Assert.NotNull(m);
-        Assert.Equal(typeof(ImmutableList<string>), m!.ReturnType);
-        Assert.False(m.GetCustomAttribute<ObsoleteAttribute>()!.IsError);
+        var m = Assert.IsAssignableFrom<MethodInfo>(typeof(ModelTiers).GetMethod(nameof(ModelTiers.LegacyAliasesInUse), Type.EmptyTypes));
+        Assert.Equal(typeof(ImmutableList<string>), m.ReturnType);
+        Assert.False(Assert.IsType<ObsoleteAttribute>(m.GetCustomAttribute<ObsoleteAttribute>()).IsError);
         Assert.Empty(new ModelTiers { Coding = "m/c", Heavy = "m/h" }.LegacyAliasesInUse());
     }
 
     [Fact]
     public void LegacyTiersFluentForwardsToTierModels()
     {
-        var m = typeof(DeploymentRecordExtensions).GetMethod("Tiers");
-        Assert.NotNull(m);
-        Assert.Equal(typeof(AiProviders), m!.ReturnType);
-        Assert.False(m.GetCustomAttribute<ObsoleteAttribute>()!.IsError);
+        var m = Assert.IsAssignableFrom<MethodInfo>(typeof(DeploymentRecordExtensions).GetMethod("Tiers"));
+        Assert.Equal(typeof(AiProviders), m.ReturnType);
+        Assert.False(Assert.IsType<ObsoleteAttribute>(m.GetCustomAttribute<ObsoleteAttribute>()).IsError);
 
         var a = new AiProviders().Tiers(heavy: "m/h", standard: "m/s", light: "m/l", utility: "m/u");
-        Assert.Equal("m/h", a.Tiers!.Coding);
-        Assert.Equal("m/s", a.Tiers.Reasoning);
-        Assert.Equal("m/l", a.Tiers.Chat);
-        Assert.Equal("m/u", a.Tiers.Utility);
+        var tiers = Assert.IsType<ModelTiers>(a.Tiers);
+        Assert.Equal("m/h", tiers.Coding);
+        Assert.Equal("m/s", tiers.Reasoning);
+        Assert.Equal("m/l", tiers.Chat);
+        Assert.Equal("m/u", tiers.Utility);
     }
 
     [Fact]
