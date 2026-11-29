@@ -138,6 +138,45 @@ view renders.
 
 ---
 
+# In a template
+
+`Controls.ChipBar`, `Controls.Breadcrumb` and `Controls.FieldStrip` work out everything when the
+control is built: a blank value is skipped, and a tone becomes a style. A layout area that is
+emitted once and bound to data afterwards ([Data Binding](../DataBinding) → "Templates first, data
+later") doesn't have its values yet. For such an area, `ChipBarTemplate` gives the same look, and
+every text, link, tooltip and style it takes may be a data-binding pointer:
+
+```csharp
+Controls.Stack
+    .WithView(ChipBarTemplate.Trail(
+        new("Cedent", "/Acme"),
+        new(new JsonPointerReference("view/name"), new JsonPointerReference("view/href"))), "Trail")
+    .WithView(ChipBarTemplate.Bar(
+        ChipBarTemplate.Chip("Received", "/Acme/S1", new JsonPointerReference("view/receivedStyle")),
+        ChipBarTemplate.Chip("Quoted", "/Acme/S1/Offer", new JsonPointerReference("view/quotedStyle"))), "Steps")
+    .WithView(ChipBarTemplate.Strip(
+        new("Broker", new JsonPointerReference("view/broker"), new JsonPointerReference("view/brokerHref"),
+            SlotStyle: new JsonPointerReference("view/brokerSlot")),
+        new("Follow-up", new JsonPointerReference("view/followUp"),
+            SlotStyle: new JsonPointerReference("view/followUpSlot"),
+            ValueStyle: new JsonPointerReference("view/followUpStyle"))), "Fields");
+```
+
+The projection that feeds the template decides at data time what the data form decides at build
+time, and publishes it as a style:
+
+- **a chip's look**: `ChipStyle.For(tone, emphasis).Css`;
+- **whether a strip field shows, and whether it carries the separator**:
+  `ChipBarTemplate.SlotStyles(shown…)`, one style per field. A hidden field never leaves a dangling
+  separator.
+- **a field value's emphasis**: `ChipBarTemplate.ValueStyle(tone)`, for example an overdue date in
+  `ChipTone.Warning`.
+
+In a trail, the lead segment draws as a crumb, small and uppercase. Every later segment is the
+title of the thing, in body weight.
+
+---
+
 # Text and links
 
 Every text (a chip's label, a tooltip, a crumb, a field) travels as a control's data, which the
