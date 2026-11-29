@@ -812,6 +812,49 @@ the skip is never silent:
 The registry side of `POST /api/plugins/files` reads only the package's folder (a narrow git fetch),
 never the whole repository — see [Registry Listing Cache](../RegistryListingCache).
 
+### An update that adds a requirement installs it first, or holds and names it (2026-11-29)
+
+A package's `requires` closure used to be installed on a **first** selection only — the boot install
+and an Install click both close over it, leaves first — while an **update** judged a requirement only
+against a dependency already loaded (an absent one was "not judged") and was applied. Measured on
+memex.meshweaver.cloud on 2026-11-29: MeshWeaver.Reinsurance #343 made `Underwriting` require a new
+package, `Process`; the installed Underwriting took 4.2.0 unattended, Process was never installed,
+`Underwriting/Submission` compiled without `shared=@Process/Source` and parked (CS0246
+`ProcessRule<>` / `ProcessInput`), and #343 had to be reverted (#344).
+
+Now (`PackageRequirementInstallGate`, on the one install funnel `CatalogLayoutAreas.InstallOrUpdate`,
+after the platform and dependency floors, MeshWeaver#8597): when an install record exists at a
+different content hash, every package the candidate requires must have an install record. The missing
+ones are resolved against the source's listing — transitively, leaves first — and installed through the
+same funnel (so the entitlement, parameter and platform-floor gates run for each) **before** the
+candidate. If any cannot be installed the update is **held**: nothing of the candidate is fetched or
+written, the installed version keeps serving, and the record's `heldUpdate` names the requirement and
+why. The next pass that finds it installable (or installed) applies the update. Never an update that
+lands and parks its NodeTypes.
+
+**Under which authority** (`PackageRequirementInstallGate.WhyNotCovered`) — the one that admitted the
+*requiring* package, never a wider one:
+
+| The requirement | Installed first when | Otherwise |
+|---|---|---|
+| **free** | always — as a free package installs and auto-updates anywhere, and as the boot install pulls a selected package's requirement in | — |
+| **commercial**, the requiring record `authorizedBy: deployment-config:{instance}` | the listing comes from a **registry** (sources stamped at its boundary): the requirement is admitted as "a requirement of a package the configuration names" (`DeploymentConfigAuthority.AdmitRequirementsOf`) — what the next boot's selection would admit anyway — and the entitlement gate verifies it | held, naming the gate's refusal |
+| **commercial**, `authorizedBy: Governance/Activities/{id}` | that activity verifies for the requirement too (a `package.provision-set` whose signed list names it) | held — file one `package.provision-set` naming it |
+| **commercial**, a **person** clicking Update now | the entitlement gate finds them a Global Admin (as for the click's own closure) | held, naming the refusal |
+| **commercial**, the unattended update of a record authorized by a person long ago, or by nobody | never: a standing right is not carried over to a NEW commercial package unattended | held — one `package.provision-set` naming it, or a Global Admin's Install click |
+
+The authority is checked for the whole closure **before** anything is installed, so a held update
+does not leave the free half of its closure behind. A deployment-configuration admission made for an update that is held
+afterwards (a later requirement failed to install) is **undone** — only the keys that admission added —
+so a requirement of a version that never landed is not left authorized until the next boot. Also held, each naming the requirement and the
+reason: a requirement the source does not offer (not granted, or refused for the plan tier), a source
+listing that failed, a requirement cycle, and an install of a requirement that failed. Not covered: a
+fresh install (its callers order the closure), a re-landing of the recorded content, a sync-owned
+partition (its sync source decides), and the **module** lane, whose dependency decline still judges
+only the loaded and landed readings. A commercial requirement of a FREE package named in
+`InstallByDefault` (whose record carries no principal) holds until the next boot's selection installs
+it. Pinned by `AnUpdateThatAddsARequirementInstallsOrHoldsTest` (MeshWeaver.Hosting.Test).
+
 ## Bundle bytes from the registry
 
 A package's compiled bundle — the `<package>.zip` a bake produces, with its NodeType assemblies
@@ -923,7 +966,7 @@ records. So the unattended default install carries an explicitly named principal
 | check | refused when |
 |---|---|
 | the instance | the principal names another instance than this one's `PluginCatalog:InstanceId` |
-| the naming | the package is not named **exactly** (`Source/Package`) in the CURRENT `InstallByDefault` — a whole-source `Source/*` names nothing — and is not a requirement (direct or transitive) of a package that is, as this boot's selection computed it |
+| the naming | the package is not named **exactly** (`Source/Package`) in the CURRENT `InstallByDefault` — a whole-source `Source/*` names nothing — and is not a requirement (direct or transitive) of a package that is, as this boot's selection computed it, or as an unattended update of such a package added it between boots ([an update that adds a requirement](#an-update-that-adds-a-requirement-installs-it-first-or-holds-and-names-it-2026-11-29)) |
 | the source | the candidate manifest names **no source** — a package id alone never authorizes, because another source may list the same id. A registry stamps the source on what it serves; an update listed straight off a watched repository does not, and is applied by a person's Update click |
 
 The principal is verified, never trusted by its string: the gate re-reads the current configuration,
