@@ -261,6 +261,13 @@ on:
         required: false
         type: string
         default: ''
+      stage-ref:
+        description: >-
+          Ref of stage-repo to stage from. Empty = its default branch. The commit actually checked
+          out is recorded in the verdict (`stage`), so a failed verdict names the tree it judged.
+        required: false
+        type: string
+        default: ''
       stage-modules:
         description: >-
           Package directories to sparse-checkout from stage-repo and copy next to the caller's own
@@ -407,10 +414,12 @@ jobs:
           repositories: ${{ steps.stage-repo-parts.outputs.name }}
           permission-contents: read
       - name: Stage cross-repo packages
+        id: stage
         if: ${{ inputs.executor != 'host' && inputs.stage-modules != '' }}
         uses: actions/checkout@v7
         with:
           repository: ${{ inputs.stage-repo }}
+          ref: ${{ inputs.stage-ref }}
           token: ${{ steps.stage-token.outputs.token }}
           path: cross-repo-stage
           sparse-checkout: ${{ inputs.stage-modules }}
@@ -426,13 +435,16 @@ jobs:
         if: ${{ inputs.executor != 'host' && inputs.stage-modules != '' }}
         env:
           STAGE_MODULES: ${{ inputs.stage-modules }}
+          STAGE_REPO: ${{ inputs.stage-repo }}
+          STAGE_SHA: ${{ steps.stage.outputs.commit }}
         run: |
           set -euo pipefail
+          echo "staging from $STAGE_REPO at $STAGE_SHA"
           for m in $STAGE_MODULES; do
-            [ -d "cross-repo-stage/$m" ] || { echo "::error::stage-modules names '$m' but ${{ inputs.stage-repo }} has no such directory"; exit 1; }
+            [ -d "cross-repo-stage/$m" ] || { echo "::error::stage-modules names '$m' but $STAGE_REPO has no such directory"; exit 1; }
             if [ -e "repo/$m" ]; then echo "::notice::'$m' is already a package of the caller's tree — not overwritten"; continue; fi
             cp -R "cross-repo-stage/$m" "repo/$m"
-            echo "staged $m from ${{ inputs.stage-repo }}"
+            echo "staged $m from $STAGE_REPO"
           done
       # 🚨 The CONTENT commit, resolved once and recorded in the verdict. `content-ref` may be a
       # branch (the platform passes each satellite's `main`); the verdict is a fact about ONE tree,
@@ -674,6 +686,8 @@ jobs:
           JUDGE: ${{ inputs.judge-against-baseline }}
           MW_CONTENT_REPOSITORY: ${{ inputs.content-repository || github.repository }}
           MW_CONTENT_SHA: ${{ steps.content.outputs.sha }}
+          MW_STAGE_REPOSITORY: ${{ inputs.stage-modules != '' && inputs.stage-repo || '' }}
+          MW_STAGE_SHA: ${{ steps.stage.outputs.commit }}
         # --refs points at the assemblies unpacked from the platform image — a FLAT directory;
         # compile-check.py globs it recursively, dedupes by filename, and compiles each
         # NodeType's resolved source-set. The script is the PLATFORM's, fetched above.
