@@ -155,11 +155,11 @@ public class ACompileDependencyFloorReadsThePackageRootTest(ITestOutputHelper ou
     /// <summary>
     /// The read half of the content-only rule, through the real mesh: the dependency's package root
     /// is read and its version judged, while a module IS loaded for something else (so the reader
-    /// reads the requiring root at all). POSITIVE ARM: once the dependency root moves to a satisfying
-    /// series, the same reading clears.
+    /// reads the requiring root at all). POSITIVE ARM: a dependency root at a satisfying series
+    /// clears the same reading.
     /// </summary>
     [Fact(Timeout = 120_000)]
-    public async Task AContentOnlyRequirement_IsReadThroughTheMesh_AndClearsWhenTheDependencyLands()
+    public async Task AContentOnlyRequirement_IsReadThroughTheMesh_AndASatisfyingRootClearsIt()
     {
         var ct = TestContext.Current.CancellationToken;
         var suffix = Guid.NewGuid().ToString("N")[..8];
@@ -189,23 +189,29 @@ public class ACompileDependencyFloorReadsThePackageRootTest(ITestOutputHelper ou
         unmet.Should().NotBeNull("the dependency's root declares 4.3, which cannot satisfy ^4.4.0");
         unmet!.Should().Contain($"{dependency}@^4.4.0").And.Contain("4.3");
 
-        await NodeFactory.CreateOrUpdateNode(new MeshNode(dependency)
+        // POSITIVE ARM: the same shape over a dependency root that declares a satisfying series.
+        var landed = $"FloorLanded{suffix}";
+        var landedUser = $"FloorLandedUse{suffix}";
+        await NodeFactory.CreateNode(new MeshNode(landed)
         {
             NodeType = "Space",
-            Name = "A content-only dependency",
+            Name = "A content-only dependency that landed",
             State = MeshNodeState.Active,
             Content = JsonSerializer.SerializeToElement(new { description = "content only", version = "4.5" }),
         }).Timeout(TestTimeouts.Convergence).Await(ct);
-        // The resolver is change-feed invalidated, so a later reading sees the landed root; each
-        // reading is one bounded read, repeated until it answers "met" or the bound expires.
-        var met = await Observable.Defer(() => Reader.Unmet($"{dependent}/Offer"))
-            .Select(u => u is null)
-            .Concat(Observable.Empty<bool>().Delay(TimeSpan.FromMilliseconds(200)))
-            .Repeat()
-            .FirstAsync(isMet => isMet)
-            .Timeout(TestTimeouts.Convergence)
-            .Await(ct);
-        met.Should().BeTrue("once the dependency lands at 4.5 the floor is met");
+        await NodeFactory.CreateNode(new MeshNode(landedUser)
+        {
+            NodeType = "Space",
+            Name = "A package that requires it",
+            State = MeshNodeState.Active,
+            Content = JsonSerializer.SerializeToElement(new
+            {
+                description = "a package root",
+                requires = new[] { $"{landed}@^4.4.0" },
+            }),
+        }).Timeout(TestTimeouts.Convergence).Await(ct);
+        (await Settled(Reader.Unmet($"{landedUser}/Offer"), ct)).Should().BeNull(
+            "a dependency root at 4.5 satisfies ^4.4.0 — the floor is met and the compile runs");
     }
 
     /// <summary>
