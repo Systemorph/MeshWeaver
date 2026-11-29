@@ -95,6 +95,10 @@ name: Node repo publish-bake (reusable)
 #       stage-repo: Systemorph/MeshWeaver.Plugins
 #       stage-modules: Store                         # what this repo USES; their `requires`
 #                                                    # closure is staged with them, never listed
+#       # SEVERAL stage repos (one owner): whitespace/newline-separated, each optionally
+#       # `owner/name=segment`; the requires closure spans them (PartnerRe.Memex's Esl):
+#       #   upstream-sources: plugins reinsurance
+#       #   stage-repo: Systemorph/MeshWeaver.Plugins Systemorph/MeshWeaver.Reinsurance
 #     secrets:
 #       acr-username: ${{ secrets.ACR_USERNAME }}
 #       acr-password: ${{ secrets.ACR_PASSWORD }}
@@ -295,6 +299,13 @@ on:
         description: >-
           Repository to stage cross-repo modules from (e.g. Systemorph/MeshWeaver.Plugins),
           so the caller's packages' `requires` resolve. Empty = no staging.
+          SEVERAL stage repos are whitespace/newline-separated, each optionally `owner/name=segment`
+          (its bake source; derived from the name otherwise, MeshWeaver.Reinsurance → `reinsurance`).
+          All must share ONE owner (one App installation token reads them all) and every segment
+          must be in upstream-sources. The requires closure then spans them: a package is staged
+          from the repo whose sealed listing names it, else from the FIRST declared repo carrying it
+          (stage-sealed-upstream.sh). E.g. PartnerRe.Memex's Esl:
+          `Systemorph/MeshWeaver.Plugins Systemorph/MeshWeaver.Reinsurance`.
           🚧 Transitional. The directive is that a repo builds only what it OWNS and consumes its
           upstreams as pre-built released artifacts; `upstream-sources` above is the half of that
           which exists today (the availability gate). Staging cannot be dropped until a published
@@ -309,7 +320,8 @@ on:
           is checked out at the commit that source's SEALED publication baked ITS bytes from (the
           per-package listing, else the publication commit), so it must be one of
           upstream-sources. Empty = derived from stage-repo's name
-          (Systemorph/MeshWeaver.Plugins → `plugins`).
+          (Systemorph/MeshWeaver.Plugins → `plugins`). ONE stage repo only — with several, give
+          each its segment as `owner/name=segment` in stage-repo (RED otherwise).
         required: false
         type: string
         default: ''
@@ -1485,10 +1497,26 @@ jobs:
         if: inputs.stage-modules != ''
         env:
           STAGE_REPO: ${{ inputs.stage-repo }}
+        # Several stage repos (whitespace/newline-separated, each optionally `owner/name=segment`)
+        # share ONE installation token, so they must share one owner; `name` is the comma-joined
+        # list create-github-app-token scopes the token to. One repo gives exactly the old outputs.
         run: |
           set -euo pipefail
-          echo "owner=${STAGE_REPO%%/*}" >> "$GITHUB_OUTPUT"
-          echo "name=${STAGE_REPO##*/}"  >> "$GITHUB_OUTPUT"
+          read -r -a items <<< "$(printf '%s' "$STAGE_REPO" | tr '\n' ' ')"
+          [ "${#items[@]}" -gt 0 ] || { echo "::error::stage-modules is set but stage-repo names no repository to stage them from."; exit 1; }
+          owner=""; names=""
+          for it in "${items[@]}"; do
+            r="${it%%=*}"
+            case "$r" in ?*/?*) ;; *) echo "::error::stage-repo entry '$it' is not owner/name[=segment]."; exit 1 ;; esac
+            o="${r%%/*}"
+            if [ -n "$owner" ] && [ "$o" != "$owner" ]; then
+              echo "::error::stage-repo names repositories of two owners ('$owner', '$o') — one App installation token reads them, so every stage repo must share one owner."
+              exit 1
+            fi
+            owner="$o"; names="${names:+$names,}${r##*/}"
+          done
+          echo "owner=$owner" >> "$GITHUB_OUTPUT"
+          echo "name=$names"  >> "$GITHUB_OUTPUT"
       - name: Mint an installation token for the stage repo
         id: stage-token
         if: inputs.stage-modules != ''
@@ -1522,19 +1550,41 @@ jobs:
           STAGE_TOKEN: ${{ steps.stage-token.outputs.token }}
         run: |
           set -euo pipefail
-          src="$STAGE_SOURCE"
-          if [ -z "$src" ]; then
-            # The fleet's naming: Systemorph/MeshWeaver.Plugins publishes as `plugins`.
-            src="${STAGE_REPO##*/}"; src="${src#MeshWeaver.}"
-            src=$(printf '%s' "$src" | tr '[:upper:]' '[:lower:]')
+          # stage-repo may name SEVERAL repositories (whitespace/newline-separated, each optionally
+          # `owner/name=segment`): a consumer whose packages require packages of more than one
+          # repository (PartnerRe.Memex's Esl: MeshWeaver.Reinsurance AND MeshWeaver.Plugins).
+          read -r -a stage_items <<< "$(printf '%s' "$STAGE_REPO" | tr '\n' ' ')"
+          if [ "${#stage_items[@]}" -gt 1 ] && [ -n "$STAGE_SOURCE" ]; then
+            echo "::error::stage-source ('$STAGE_SOURCE') names ONE bake source, but stage-repo names ${#stage_items[@]} repositories — write each as owner/name=segment in stage-repo instead."
+            exit 1
           fi
           # upstream-sources is whitespace-separated and may be a YAML block (one per line), so
           # newlines are separators exactly like spaces — the availability gate reads it that way.
-          declared=""
           read -r -a upstream_list <<< "$(printf '%s' "$UPSTREAMS" | tr '\n' ' ')"
-          for u in "${upstream_list[@]}"; do [ "$u" = "$src" ] && declared=1; done
-          [ -n "$declared" ] || { echo "::error::stage-repo '$STAGE_REPO' stages SOURCE from upstream '$src', which is not in upstream-sources ('${UPSTREAMS}'). Its source can only be staged at the commits of a sealed publication this run was cleared against — declare it in upstream-sources, or set stage-source to the bake-source segment ${STAGE_REPO} publishes under."; exit 1; }
-          echo "source=$src" >> "$GITHUB_OUTPUT"
+          UPSTREAM_ARGS=(); srcs=""; first_repo=""; first_src=""
+          for it in "${stage_items[@]}"; do
+            r="${it%%=*}"; src=""
+            case "$it" in *=*) src="${it#*=}" ;; esac
+            [ -n "$src" ] || src="$STAGE_SOURCE"
+            if [ -z "$src" ]; then
+              # The fleet's naming: Systemorph/MeshWeaver.Plugins publishes as `plugins`.
+              src="${r##*/}"; src="${src#MeshWeaver.}"
+              src=$(printf '%s' "$src" | tr '[:upper:]' '[:lower:]')
+            fi
+            declared=""
+            for u in "${upstream_list[@]}"; do [ "$u" = "$src" ] && declared=1; done
+            [ -n "$declared" ] || { echo "::error::stage-repo '$r' stages SOURCE from upstream '$src', which is not in upstream-sources ('${UPSTREAMS}'). Its source can only be staged at the commits of a sealed publication this run was cleared against — declare it in upstream-sources, or set stage-source to the bake-source segment ${r} publishes under."; exit 1; }
+            UPSTREAM_ARGS+=(--upstream "$r=$src")
+            srcs="${srcs:+$srcs }$src"
+            [ -n "$first_repo" ] || { first_repo="$r"; first_src="$src"; }
+          done
+          # ONE stage repo keeps the single-upstream form (--repo/--source), so a caller whose
+          # scripts ref predates --upstream stages exactly as it always did.
+          if [ "${#stage_items[@]}" -eq 1 ]; then
+            UPSTREAM_ARGS=(--repo "$first_repo" --source "$first_src")
+          fi
+          echo "source=$first_src" >> "$GITHUB_OUTPUT"
+          echo "sources=$srcs" >> "$GITHUB_OUTPUT"
           # 🚨 stage-modules names what the caller USES; the script stages the transitive `requires`
           # CLOSURE of it (each dependency at its own sealed commit) and writes the staged set to
           # --resolved-out. EVERY later consumer reads `steps.stage.outputs.modules`, never the
@@ -1548,7 +1598,7 @@ jobs:
           RESOLVED="$RUNNER_TEMP/staged-modules.txt"
           PROVIDED="$RUNNER_TEMP/caller-provided-modules.txt"
           rm -f "$RESOLVED" "$PROVIDED"
-          mw-platform-gate/.github/scripts/stage-sealed-upstream.sh --repo "$STAGE_REPO" --source "$src" \
+          mw-platform-gate/.github/scripts/stage-sealed-upstream.sh "${UPSTREAM_ARGS[@]}" \
             --modules "$STAGE_MODULES" --provenance "$RUNNER_TEMP/upstream-provenance" \
             --dest "$GITHUB_WORKSPACE/cross-repo-stage" \
             --caller "$GITHUB_WORKSPACE" --resolved-out "$RESOLVED" --provided-out "$PROVIDED"
@@ -1559,7 +1609,7 @@ jobs:
           echo "modules=$resolved" >> "$GITHUB_OUTPUT"
           echo "provided=$provided" >> "$GITHUB_OUTPUT"
           {
-            echo "### Staged from ${STAGE_REPO} (requires closure)"
+            echo "### Staged from $(printf '%s' "$STAGE_REPO" | tr '\n' ' ' | sed 's/ *$//') (requires closure)"
             echo "named by the caller: \`$(printf '%s' "$STAGE_MODULES" | tr '\n' ' ' | sed 's/ *$//')\` — staged: \`$resolved\` — this repo's own packages reached through them: \`${provided:-none}\`"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Set up Node for the pre-bake hook
@@ -1949,24 +1999,28 @@ jobs:
         if: inputs.stage-modules != ''
         env:
           BAKE_PUBLISH_TARGETS: ${{ inputs.bake-publish-targets }}
-          SRC: ${{ steps.stage.outputs.source }}
+          # Every stage repo's publication (several when stage-repo names several).
+          SRCS: ${{ steps.stage.outputs.sources || steps.stage.outputs.source }}
           IDENTITY: ${{ steps.identity.outputs.identity }}
         run: |
           set -euo pipefail
           BEFORE="$RUNNER_TEMP/upstream-provenance"
           AFTER="$RUNNER_TEMP/upstream-provenance-after"
           rm -rf "$AFTER"
+          read -r -a src_list <<< "$SRCS"
           SOURCE_PROVENANCE_DIR="$AFTER" mw-platform-gate/.github/scripts/check-release-availability.sh \
-            --identity "$IDENTITY" --identity-origin "the re-check after module composition" "$SRC"
-          for f in commit generation listing sealed-packages.json; do
-            if [ -e "$BEFORE/$SRC.$f" ] || [ -e "$AFTER/$SRC.$f" ]; then
-              cmp -s "$BEFORE/$SRC.$f" "$AFTER/$SRC.$f" || {
-                echo "::error::the sealed '$SRC' publication MOVED while this run staged its source and composed its module bytes ($f: '$(head -c 200 "$BEFORE/$SRC.$f")' → '$(head -c 200 "$AFTER/$SRC.$f")'). The bake would pair one publication's definitions with another's bytes. Not a fault of this repo: re-run, and both reads land on the publication that now applies."
-                exit 1
-              }
-            fi
+            --identity "$IDENTITY" --identity-origin "the re-check after module composition" "${src_list[@]}"
+          for SRC in "${src_list[@]}"; do
+            for f in commit generation listing sealed-packages.json; do
+              if [ -e "$BEFORE/$SRC.$f" ] || [ -e "$AFTER/$SRC.$f" ]; then
+                cmp -s "$BEFORE/$SRC.$f" "$AFTER/$SRC.$f" || {
+                  echo "::error::the sealed '$SRC' publication MOVED while this run staged its source and composed its module bytes ($f: '$(head -c 200 "$BEFORE/$SRC.$f")' → '$(head -c 200 "$AFTER/$SRC.$f")'). The bake would pair one publication's definitions with another's bytes. Not a fault of this repo: re-run, and both reads land on the publication that now applies."
+                  exit 1
+                }
+              fi
+            done
+            echo "the sealed '$SRC' publication is unchanged across staging and module composition (commit $(cat "$AFTER/$SRC.commit"), generation $(cat "$AFTER/$SRC.generation"))"
           done
-          echo "the sealed '$SRC' publication is unchanged across staging and module composition (commit $(cat "$AFTER/$SRC.commit"), generation $(cat "$AFTER/$SRC.generation"))"
       - name: Bake (compiler --output), then gate a mesh against it (--seed)
         # scope=none means the decision above VERIFIED that this exact content is already sealed
         # for this framework identity at every target — a positive finding, logged with both
@@ -1979,6 +2033,7 @@ jobs:
           # This repo's own packages the closure reaches through a staged one (narrowed mount only;
           # they are this repo's, so they are never excluded from its publication).
           STAGE_PROVIDED: ${{ steps.stage.outputs.provided }}
+          STAGE_REPO_NAMES: ${{ inputs.stage-repo }}
           ALLOW_FILE: ${{ inputs.allow-file }}
           WARNING_BASELINE_FILE: ${{ inputs.warning-baseline-file }}
           DYNAMIC_BASELINE_FILE: ${{ inputs.dynamic-baseline-file }}
@@ -1987,6 +2042,12 @@ jobs:
           HOST_DIR: ${{ steps.host.outputs.dir }}
           PLATFORM_REF: ${{ steps.platform.outputs.ref }}
           TARGET_IDENTITY: ${{ steps.identity.outputs.identity }}
+          # Cross-repository shared source (`shared=@X/…`) a staged module does not already carry
+          # is read from the upstreams' SEALED publications on the registry — see below.
+          SEAL_UPSTREAMS: ${{ inputs.upstream-sources }}
+          REGISTRY_URL: ${{ inputs.registry-url }}
+          REGISTRY_KEY: ${{ secrets.registry-key }}
+          CONTENT_SHA: ${{ steps.content.outputs.sha }}
         run: |
           set -euo pipefail
           # A caller that names staged modules and a resolved set that came back empty would mount
@@ -2057,6 +2118,56 @@ jobs:
           else
             echo "full bake: every module in the checkout"
           fi
+          # ── CROSS-REPOSITORY SHARED SOURCE (`shared=@X/…`, X shipped by ANOTHER repository) ──
+          # The mesh resolves `shared=@BusinessRules/RuleBook/Source` against whatever installed
+          # `BusinessRules`, but the compile below reads ONLY this mount. A package the requires
+          # closure staged above is already a top-level folder here and needs nothing; any OTHER
+          # package a NodeType names source from is staged now — exactly the named subtrees (+ the
+          # package's index.json) — from the upstreams' SEALED publications for the identity this
+          # bake targets (upstream-sources.py, MeshWeaver#8660: the same script the gate and
+          # compile-check use), for the compile only. It leaves the mount, and any bundle the
+          # compile emitted for it leaves the bake, before the gate: it is the upstream's, never
+          # this repository's to publish. A spec that resolves nowhere is RED naming it, never a
+          # quietly shorter compile that fails CS0246 naming a TYPE.
+          # test-bake-cross-repo-sources.py EXECUTES the two marked blocks (extracted, not copied).
+          # [lane-block cross-repo-sources-stage begin]
+          UPSTREAM_STAGED=""
+          US_PY="mw-platform-gate/.github/scripts/upstream-sources.py"
+          if [ ! -f "$US_PY" ]; then
+            # Version skew only: the lane's scripts ref predates #8660. The compile below runs as it
+            # always did, and a foreign spec nothing staged still fails it (CS0246), never passes.
+            echo "::warning::$US_PY is not at this lane's scripts ref — cross-repository shared source (shared=@X/…) is not staged from the upstream publications in this run; a spec naming a package that is not staged fails the compile. Move scripts-ref to a core commit containing MeshWeaver#8660."
+          else
+            US_NEEDED="$(python3 "$US_PY" needed --repo "$REPO_MOUNT")"
+            if [ -z "$US_NEEDED" ]; then
+              echo "cross-repository sources: every package a NodeType here names source from is in the mount — nothing to stage from a publication"
+            else
+              printf 'cross-repository sources named by this mount and staged by nothing above:\n%s\n' "$US_NEEDED"
+              US_SPECS="$(printf '%s\n' "$US_NEEDED" | cut -f2 | tr '\n' ' ')"
+              if [ -z "${SEAL_UPSTREAMS//[[:space:]]/}" ] || [ -z "${REGISTRY_URL:-}" ]; then
+                echo "::error title=Unresolved cross-repository source::${US_SPECS}— a NodeType here names another repository's source, and this lane has no upstream-sources + registry-url to take it from. Declare the upstream that ships the package in upstream-sources and pass registry-url (+ registry-key), or stage the package (stage-repo / stage-modules)."
+                exit 1
+              fi
+              [ -n "${REGISTRY_KEY:-}" ] || { echo "::error title=Unresolved cross-repository source::${US_SPECS}— the source is read from the upstreams' sealed publications on $REGISTRY_URL, and the registry-key secret is empty. Pass registry-key (the caller's MW_REGISTRY_KEY)."; exit 1; }
+              US_OUT="${RUNNER_TEMP:-/tmp}/upstream-sources"; rm -rf "$US_OUT"
+              rc=0
+              python3 "$US_PY" stage --repo "$REPO_MOUNT" --out "$US_OUT" --registry-url "$REGISTRY_URL" \
+                --identity "$TARGET_IDENTITY" --upstreams "$(printf '%s' "$SEAL_UPSTREAMS" | tr '\n' ' ')" || rc=$?
+              case "$rc" in
+                0) ;;
+                1) echo "::error::cross-repository sources unresolved (each named above) — refusing to bake a set that would compile without them."; exit 1 ;;
+                *) echo "::error::upstream-sources.py exited $rc — the upstream publications could not be read; refusing to bake a set that would silently lack the upstream source."; exit 1 ;;
+              esac
+              for d in "$US_OUT"/*/; do
+                [ -d "$d" ] || continue
+                pkg="$(basename "$d")"
+                cp -R "$d" "$REPO_MOUNT/$pkg"
+                UPSTREAM_STAGED="$UPSTREAM_STAGED $pkg"
+              done
+              echo "cross-repository sources staged for the compile only:$UPSTREAM_STAGED"
+            fi
+          fi
+          # [lane-block cross-repo-sources-stage end]
           BAKE="${RUNNER_TEMP:-/tmp}/bake"
           mkdir -p "$BAKE"
           # The image's tester runs as a non-root user; the bind-mounted bake dir must be
@@ -2116,7 +2227,18 @@ jobs:
             --entrypoint dotnet "$PLATFORM_REF" /host/mw-plugin-test.dll compile /repo \
             --app /app --shared-frameworks /usr/share/dotnet/shared \
             "${ALLOW_ARGS[@]}" "${WARN_ARGS[@]}" "${DYN_ARGS[@]}" ${EXT_MODULE_ARGS:-} \
-            --output /bake --source-sha "${{ steps.content.outputs.sha }}"
+            --output /bake --source-sha "$CONTENT_SHA"
+          # The staged upstream source served the compile only: out of the mount (the gate below
+          # sees exactly what it saw before) and out of the bake (the upstream's, never re-emitted).
+          # [lane-block cross-repo-sources-remove begin]
+          for pkg in $UPSTREAM_STAGED; do
+            rm -rf "${REPO_MOUNT:?}/$pkg"
+            if [ -f "$BAKE/$pkg.zip" ]; then
+              rm -f "$BAKE/$pkg.zip"
+              echo "excluded from publication: $pkg.zip (upstream source staged for the compile only)"
+            fi
+          done
+          # [lane-block cross-repo-sources-remove end]
 
           # ══ 2. THE GATE — a mesh RUNNING AS THE PORTAL, CONSUMING the bake above ════════════
           # Strictly stronger than the fused form as a gate: fused, the mesh rendered and ran
@@ -2191,7 +2313,7 @@ jobs:
             name=$(basename "$m")
             if [ -f "$BAKE/$name.zip" ]; then
               rm "$BAKE/$name.zip"
-              echo "excluded from publication: $name.zip (owned by ${{ inputs.stage-repo }} — staged here only to resolve the packages' requires)"
+              echo "excluded from publication: $name.zip (owned by its stage repo, one of: $(printf '%s' "$STAGE_REPO_NAMES" | tr '\n' ' ' | sed 's/ *$//') — staged here only to resolve the packages' requires)"
             fi
           done
           echo "BAKE_DIR=$BAKE" >> "$GITHUB_ENV"
