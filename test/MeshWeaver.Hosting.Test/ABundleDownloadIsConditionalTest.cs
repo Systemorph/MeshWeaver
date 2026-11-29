@@ -103,6 +103,38 @@ public class ABundleDownloadIsConditionalTest(ITestOutputHelper output) : Monoli
         registry.Served200.Should().Be(2);
     }
 
+    [Fact(Timeout = 120_000)]
+    public async Task ACancelledKeep_LosesOnlyTheSaving_AndLeavesNoTempFile()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var cache = new BundleBodyCache(cacheDirectory, BundleBodyCache.DefaultMaxBytes);
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+
+        await cache.Keep("https://registry.test/x", "\"t\"", [1, 2, 3], cancelled.Token);
+
+        cache.HeldTag("https://registry.test/x").Should().BeNull();
+        (Directory.Exists(cacheDirectory) ? Directory.GetFiles(cacheDirectory, "*.tmp") : [])
+            .Should().BeEmpty();
+        await cache.Keep("https://registry.test/x", "\"t\"", [1, 2, 3], ct);
+        cache.HeldTag("https://registry.test/x").Should().Be("\"t\"");
+    }
+
+    [Fact(Timeout = 120_000)]
+    public async Task AStaleTempFile_IsSweptByThePrune()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        Directory.CreateDirectory(cacheDirectory);
+        var orphan = Path.Combine(cacheDirectory, "dead.tmp");
+        await File.WriteAllTextAsync(orphan, "x", ct);
+        File.SetLastWriteTimeUtc(orphan, DateTime.UtcNow.AddHours(-3));
+
+        await new BundleBodyCache(cacheDirectory, BundleBodyCache.DefaultMaxBytes)
+            .Keep("https://registry.test/y", "\"t\"", [1], ct);
+
+        File.Exists(orphan).Should().BeFalse();
+    }
+
     /// <inheritdoc />
     public override async ValueTask DisposeAsync()
     {

@@ -63,23 +63,38 @@ internal sealed class BundleBodyCache(string directory, long maxBytes)
     /// <summary>Keeps <paramref name="body"/> under <paramref name="etag"/>; a fault only loses the saving.</summary>
     public async Task Keep(string url, string etag, byte[] body, CancellationToken ct)
     {
+        string? temp = null;
         try
         {
             Directory.CreateDirectory(directory);
-            var temp = Path.Combine(directory, $"{Key(url)}.{Guid.NewGuid():N}.tmp");
+            temp = Path.Combine(directory, $"{Key(url)}.{Guid.NewGuid():N}.tmp");
             await File.WriteAllBytesAsync(temp, body, ct).ConfigureAwait(false);
             File.Delete(TagPath(url));
             File.Move(temp, BodyPath(url), overwrite: true);
+            temp = null;
             await File.WriteAllTextAsync(TagPath(url), etag, ct).ConfigureAwait(false);
-            Prune();
+            // Off the download's thread: it enumerates and deletes synchronously.
+            await Task.Run(Prune, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        // The archive was already fetched: a cache fault, or the caller cancelling during the
+        // write, loses the saving and nothing else. The orphaned tag of a half-kept entry is
+        // harmless (a tag without a matching body is never presented) and is swept by Prune.
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
         {
+            if (temp is not null)
+                try { File.Delete(temp); } catch (IOException) { }
         }
     }
 
     private void Prune()
     {
+        var stale = DateTime.UtcNow.AddHours(-1);
+        foreach (var abandoned in new DirectoryInfo(directory).EnumerateFiles("*.tmp"))
+        {
+            if (abandoned.LastWriteTimeUtc >= stale) continue;
+            try { abandoned.Delete(); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+
         var bodies = new DirectoryInfo(directory).EnumerateFiles("*.nupkg")
             .OrderByDescending(f => f.LastWriteTimeUtc).ToList();
         var total = 0L;
