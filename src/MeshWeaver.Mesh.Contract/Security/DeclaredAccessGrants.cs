@@ -74,6 +74,9 @@ public static class DeclaredAccessGrants
                 : subjects.Count != 1 ? "must name exactly one subject: a user, a group, or allMembers"
                 : scope is null ? $"scope '{entry["Scope"]}' is not '/' or a node path"
                 : subjects[0] == WellKnownUsers.Anonymous ? "may not grant to anonymous visitors"
+                : (!all && subjects[0] == WellKnownUsers.Public) ? "names Public as a user or group — every member is declared with allMembers"
+                : subjects[0] == WellKnownUsers.System || ServiceIdentity.IsServiceObjectId(subjects[0])
+                    ? $"may not grant to the system or a service identity ('{subjects[0]}') — a record declares roles for people and groups"
                 : PrivilegedRoles.Contains(role) ? $"may not grant '{role}': administration is never declared on a record (Auth:GlobalAdmins and governed activities own it)"
                 : scope == PermissionEvaluator.AdminScope || scope!.StartsWith(PermissionEvaluator.AdminScope + "/", StringComparison.Ordinal)
                     ? "may not grant on the Admin partition"

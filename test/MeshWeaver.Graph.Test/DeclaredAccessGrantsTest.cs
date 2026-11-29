@@ -137,8 +137,10 @@ public class DeclaredAccessGrantsTest(ITestOutputHelper output) : DeclaredAccess
             ("5", "/", "PlatformAdmin", null, null, true),
             ("6", "/", "admin", "a", null, false),
             ("7", "Admin", RoleId, "a", null, false),
-            ("8", "a/../b", RoleId, "a", null, false)));
-        problems.Should().HaveCount(8);
+            ("8", "a/../b", RoleId, "a", null, false),
+            ("9", "/", RoleId, WellKnownUsers.Public, null, false),
+            ("10", "/", RoleId, WellKnownUsers.System, null, false)));
+        problems.Should().HaveCount(10);
         problems[0].Should().Contain("Access:DeclaredGrants:0: names no role");
         problems[1].Should().Contain("exactly one subject");
         problems[2].Should().Contain("not '/' or a node path");
@@ -147,6 +149,8 @@ public class DeclaredAccessGrantsTest(ITestOutputHelper output) : DeclaredAccess
         problems[5].Should().Contain("may not grant 'admin'");
         problems[6].Should().Contain("Admin partition");
         problems[7].Should().Contain("not '/' or a node path");
+        problems[8].Should().Contain("every member is declared with allMembers");
+        problems[9].Should().Contain("the system or a service identity");
         var grant = grants.Should().ContainSingle().Subject;
         grant.Should().Be(new DeclaredAccessGrant(4, "Esl", RoleId, "EslTeam/EslTeam"));
         var node = DeclaredAccessGrants.ToNode(grant);
