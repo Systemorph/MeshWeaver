@@ -713,6 +713,21 @@ of the instance's own platform line. The NACK is unchanged (`CompilationFailed`,
 refusal). Pinned by `BelowPackageFloorPageTest` and
 `ABelowFloorReplicaRequestsNoSharedRecompileTest.AnUnavailableRecord_*`.
 
+### A requirement on a content-only package is judged too
+
+A `requires` range is judged against the module the replica LOADED for that dependency — and a
+package that ships node sources and **no module** (`Process`) never has one, so until 2026-11-29 such
+a requirement was "not judged" and the type compiled against whatever the mesh held. Measured on
+memex-cloud: Underwriting 4.6 declares `Process@^4.4.0`, its sync source advanced it while the
+instance held Process at 4.3 (the 4.4 update waiting on its platform floor), and
+`Underwriting/Offer` and `Underwriting/Submission` compiled, failed `CS1061 RequiresRole` /
+`CS0117 HeldRoles` / `CS0117 MenuOffers` and PARKED. `NodeTypeDependencyFloorReader` now reads the
+dependency's own package root for each requirement with no loaded module and judges its declared
+`content.version` (a two-part series stands for any release of it, so an open range is judged at its highest patch and an exact pin on MAJOR.MINOR) — an unmet one is the same
+`Unavailable` floor refusal as an unmet module, never `Error`, never parked. No dependency root, no
+version or an unorderable one abstains. Pinned by
+`ACompileDependencyFloorReadsThePackageRootTest.AContentOnlyRequirement_*`.
+
 ## A fault card must not outlive its cause — the overlay RE-EVALUATES
 
 The overlay is a **degraded binding with a lifetime**, never a verdict. Enrichment binds a
