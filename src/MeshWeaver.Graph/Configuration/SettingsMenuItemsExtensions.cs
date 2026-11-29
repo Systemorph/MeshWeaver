@@ -470,7 +470,17 @@ public static class SettingsMenuItemsExtensions
                 Order: 220,
                 Keywords: ["effective access", "check access", "permissions", "test", "user", "check",
                     "evaluate", "who can", "audit"])
-            { LabelKey = "settings.effectiveAccess", GroupKey = "settings.groupSecurity" })
+            { LabelKey = "settings.effectiveAccess", GroupKey = "settings.groupSecurity" },
+
+            new SettingsMenuItemDefinition(
+                Id: SettingsLayoutArea.RolesTab,
+                Label: "Roles",
+                ContentBuilder: RoleAreas.ScopeRolesTab,
+                Group: "Security",
+                Icon: FluentIcons.People(),
+                Order: 215,
+                Keywords: ["roles", "who holds", "role holders", "underwriter", "members", "assignments"])
+            { LabelKey = "settings.roles", GroupKey = "settings.groupSecurity" })
             .AddSettingsMenuItems(new SettingsMenuItemProvider(VersionsTab))
             // The Space's own management — never offered on the nodes below it.
             .RestrictSettingsTabsToPartitionRoot(SettingsLayoutArea.NodeTypesTab, SettingsLayoutArea.GroupsTab);

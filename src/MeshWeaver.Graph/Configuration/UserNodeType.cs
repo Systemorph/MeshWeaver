@@ -136,7 +136,9 @@ public static class UserNodeType
                 .WithDefaultArea(UserActivityLayoutAreas.ActivityArea)
                 .WithView(MeshNodeLayoutAreas.SettingsArea, OwnSettings)
                 // The Inbox app — what needs you, what is running, what just finished.
-                .WithView(InboxLayoutArea.AreaName, InboxLayoutArea.Render))
+                .WithView(InboxLayoutArea.AreaName, InboxLayoutArea.Render)
+                // which roles this user holds where (Doc/Architecture/RoleChecks) — rows only on scopes the viewer may manage
+                .WithView(RoleAreas.UserRolesArea, RoleAreas.UserRoles))
     };
 
     /// <summary>

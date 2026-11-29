@@ -32,6 +32,7 @@ public static class SettingsLayoutArea
     internal const string GroupsTab = "Groups";
     internal const string EffectiveAccessTab = "EffectiveAccess";
     internal const string VersionsTab = "Versions";
+    internal const string RolesTab = "Roles";
 
     /// <summary>
     /// Renders the unified Settings page with Splitter layout.
