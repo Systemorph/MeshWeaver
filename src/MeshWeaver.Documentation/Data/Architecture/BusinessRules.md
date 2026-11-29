@@ -350,6 +350,50 @@ MeshWeaver.Layout.Controls.Markdown(
 
 ---
 
+## One business rule, wherever it is executed
+
+A business rule is **one thing**, whatever runs it (maintainer, 2026-11-29: *"it must be one thing … the only
+difference is where they are executed … all of them are tagged in terms of where they occur"*). The same rule may
+be:
+- a process's own guard, evaluated by the process's code on the node;
+- a **gate** a related node evaluates and publishes;
+- a **rule-book** rule, evaluated by the rule set's scope engine;
+- a **role** the viewer must hold.
+
+| Field | Meaning |
+|---|---|
+| id | `UW-PRICED`, `SIG-COMPLETE`, `P20` |
+| text | What must hold |
+| **tags** | A **set**: the **steps** where the rule occurs, plus facets |
+| threshold | What makes it fire |
+| escalation | Who must sign when it fires |
+| executed by / at | Only an attribute: process, role, gate or rule book, and the node type whose code runs it |
+| source | The code node that declares it |
+| tests | The tests that cover it |
+
+**Tags are where a rule occurs.** A bare tag is a **step**, a process move id (`offer`, `bind`); `step:bind` is the
+same. A facet is `dimension:value`: `topic:`, `line:`, `signer:`, `doc:`. A move takes every rule tagged with its id,
+so a rule is **placed** when one of its step tags is a move of some declared process. A rule no step checks is a gap,
+flagged by the catalogue.
+
+**One catalogue, one rule page, one tag page.** The Processes app (MeshWeaver.Plugins `Process`, `/Process/Books`)
+builds the catalogue from three origins, compiling none of the node types it describes:
+- the processes' published descriptors;
+- the gates their related nodes publish;
+- the rule books' published index (BusinessRules `RuleBook`, `ruleIndex` in the book's `Rules` area).
+
+Its pages:
+- `/Process/Books/Tags` lists every tag by dimension, with the unplaced rules.
+- `/Process/Books/Tags/{tag}` lists every rule carrying a tag.
+- `/Process/Books/Rule/{id}` is the rule's one page: where it occurs, its tags, threshold, escalation, and each
+  occurrence with how it is executed. A rule book's definition is embedded there, and every other address of the
+  rule (a process book's, a node's, a rule book's) redirects to it.
+
+How each origin declares a rule:
+- **Rule-book rules:** `.Tagged(…)`, `.RefersTo(…)` for the escalation, `.Criterion(…)` for the threshold.
+- **Process rules:** `.Requires(…)` on a move (its id is the step), plus `.Tagged(…)`.
+- **Gates:** the `tags`, `escalation` and `threshold` fields of a published `ProcessGate`.
+
 ## Further Reading
 
 For the full production implementation — Monte Carlo simulation, time series, proportional/non-proportional covers, and aggregate layers:
