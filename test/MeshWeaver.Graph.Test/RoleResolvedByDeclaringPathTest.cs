@@ -144,8 +144,9 @@ public class RoleResolvedByDeclaringPathTest(ITestOutputHelper output) : Monolit
     private static MeshNode Declared(string ns, string id, Permission p, string? by = "alice")
         => new(id, ns) { NodeType = RoleNodeType.NodeType, LastModifiedBy = by, Content = new Role { Id = id, Permissions = p } };
 
-    private static Role? Resolve(IReadOnlyList<MeshNode> nodes, string roleRef, string? grantScope, ILogger? logger = null)
-        => RoleResolution.Resolve(nodes, n => n.Content as Role, roleRef, grantScope, BuiltIns, logger);
+    private static Role? Resolve(IReadOnlyList<MeshNode> nodes, string roleRef, string? grantScope,
+        ILogger? logger = null, RoleAmbiguityWarnings? warnings = null)
+        => RoleResolution.Resolve(nodes, n => n.Content as Role, roleRef, grantScope, BuiltIns, logger, warnings);
 
     [Fact]
     public void Pure_AForeignCopyNeverResolves_AndOrderDoesNotMatter()
@@ -198,10 +199,16 @@ public class RoleResolvedByDeclaringPathTest(ITestOutputHelper output) : Monolit
         var id = "Ambiguous" + Guid.NewGuid().ToString("N");
         var platform = Declared("Role", id, Permission.Read, by: null);
         var shadow = Declared("mallory", id, Permission.All, by: "mallory");
-        Resolve([shadow, platform], id, "cedent", logger);
-        Resolve([platform, shadow], id, "cedent", logger);
+        var warnings = new RoleAmbiguityWarnings();
+        Resolve([shadow, platform], id, "cedent", logger, warnings);
+        Resolve([platform, shadow], id, "cedent", logger, warnings);
         logger.Warnings.Should().HaveCount(1, "once per distinct set of declarations, whatever array carries it");
         logger.Warnings[0].Should().Contain($"Role/{id}").And.Contain($"mallory/{id}");
+
+        // The record belongs to ONE mesh (a mesh-root singleton, never a static): another mesh's
+        // record has not given this warning, so it gives it.
+        Resolve([shadow, platform], id, "cedent", logger, new RoleAmbiguityWarnings());
+        logger.Warnings.Should().HaveCount(2, "two meshes in one process do not silence each other");
     }
 
     private sealed class CapturingLogger : ILogger

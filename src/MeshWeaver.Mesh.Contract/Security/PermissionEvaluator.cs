@@ -206,7 +206,11 @@ internal static partial class PermissionEvaluator
         IReadOnlyList<NodeTypeGate> Gates,
         ImmutableDictionary<string, string> StaticGatedNodes,
         AccessContext? CapturedContext,
-        AccessContext? CapturedCircuitContext);
+        AccessContext? CapturedCircuitContext)
+    {
+        /// <summary>The mesh's once-per-declaration-set record of ambiguous-role warnings.</summary>
+        public RoleAmbiguityWarnings? RoleWarnings { get; init; }
+    }
 
     private static FoldServices ResolveFoldServices(IMessageHub hub)
     {
@@ -239,7 +243,10 @@ internal static partial class PermissionEvaluator
             // context — it is the same viewer's check, and its API-token gate is
             // subsumed by the outer one (own | pub is gated on the combined value).
             accessService?.Context,
-            accessService?.CircuitContext);
+            accessService?.CircuitContext)
+        {
+            RoleWarnings = hub.ServiceProvider.GetService<RoleAmbiguityWarnings>(),
+        };
     }
 
     /// <summary>
@@ -344,7 +351,7 @@ internal static partial class PermissionEvaluator
                     ? Observable.Return(rolePermsValue)
                     : Observable.Return(rolePermsValue).CombineLatest(
                         customRoleIds
-                            .Select(id => GetRole(cache, options, id, roleScopes.GetValueOrDefault(id), services.Logger).Select(r => (Id: id, Role: r)))
+                            .Select(id => GetRole(cache, options, id, roleScopes.GetValueOrDefault(id), services.Logger, services.RoleWarnings).Select(r => (Id: id, Role: r)))
                             .Merge()
                             // 🔒 Role.IsInheritable: a role declared isInheritable:false confers its
                             // permissions only where it was assigned, never on a descendant.
@@ -552,7 +559,7 @@ internal static partial class PermissionEvaluator
                 if (candidates.IsEmpty)
                     return Observable.Return((Locked: false, Held: false));
                 return candidates
-                    .Select(id => GetRole(services.Cache, services.Options, id, state.RoleScopes.GetValueOrDefault(id), services.Logger).Select(role => ConfersAt(role, id, state.LocalRoleIds)))
+                    .Select(id => GetRole(services.Cache, services.Options, id, state.RoleScopes.GetValueOrDefault(id), services.Logger, services.RoleWarnings).Select(role => ConfersAt(role, id, state.LocalRoleIds)))
                     .Merge()
                     .Any(confers => confers)
                     .Select(held => (Locked: false, Held: held));
@@ -572,7 +579,8 @@ internal static partial class PermissionEvaluator
         // No grant scope: only Role/{id} and an explicit path resolve, never a same-id node
         // somewhere in the mesh (RoleResolution).
         return GetRole(hub.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>(), hub.JsonSerializerOptions, roleId,
-            grantScope: null, hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("MeshWeaver.Mesh.Security.PermissionEvaluator"));
+            grantScope: null, hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("MeshWeaver.Mesh.Security.PermissionEvaluator"),
+            hub.ServiceProvider.GetService<RoleAmbiguityWarnings>());
     }
 
     /// <summary>
@@ -585,7 +593,7 @@ internal static partial class PermissionEvaluator
     /// role confers.</para>
     /// </summary>
     private static IObservable<Role?> GetRole(IMeshNodeStreamCache cache, JsonSerializerOptions options, string roleId,
-        string? grantScope, ILogger? logger)
+        string? grantScope, ILogger? logger, RoleAmbiguityWarnings? warnings)
     {
         if (string.IsNullOrEmpty(roleId))
             return Observable.Return<Role?>(null);
@@ -595,7 +603,7 @@ internal static partial class PermissionEvaluator
         return ObserveAllRoleNodes(cache, options)
             .Take(1)
             .Select(nodes => RoleResolution.Resolve(
-                nodes, node => DeserializeRole(node, options), roleId, grantScope, BuiltInRoles, logger));
+                nodes, node => DeserializeRole(node, options), roleId, grantScope, BuiltInRoles, logger, warnings));
     }
 
     public static IObservable<Role> GetRoles(IMessageHub hub)

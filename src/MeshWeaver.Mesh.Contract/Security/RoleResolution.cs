@@ -43,11 +43,6 @@ internal static class RoleResolution
     /// <summary>The platform role namespace: <c>Role/{id}</c>. Capped read-only by its own <c>_Policy</c>.</summary>
     public const string PlatformRoleNamespace = "Role";
 
-    // One warning per distinct (role reference, chosen path, declaring paths) per process: the fold
-    // resolves on every emission and is handed a fresh catalogue array each time. Bounded: cleared
-    // when it grows past WarnedCap, so a churning catalogue at worst repeats a warning.
-    private static readonly ConcurrentDictionary<string, byte> Warned = new(StringComparer.Ordinal);
-    private const int WarnedCap = 4096;
 
     /// <summary>
     /// The role <paramref name="roleRef"/> names for a grant made at <paramref name="grantScope"/>,
@@ -61,13 +56,16 @@ internal static class RoleResolution
     /// (then only the platform tiers count).</param>
     /// <param name="builtIns">The built-in roles by id.</param>
     /// <param name="logger">Where an ambiguous id is reported.</param>
+    /// <param name="warnings">The mesh's record of warnings already given (<see cref="RoleAmbiguityWarnings"/>),
+    /// so the fold — which resolves on every emission — warns once per declaration set; null warns every time.</param>
     public static Role? Resolve(
         IReadOnlyList<MeshNode> roleNodes,
         Func<MeshNode, Role?> deserialize,
         string roleRef,
         string? grantScope,
         IReadOnlyDictionary<string, Role> builtIns,
-        ILogger? logger)
+        ILogger? logger,
+        RoleAmbiguityWarnings? warnings = null)
     {
         if (string.IsNullOrWhiteSpace(roleRef))
             return null;
@@ -101,7 +99,7 @@ internal static class RoleResolution
         }
 
         if (declarers is { Count: > 1 })
-            WarnAmbiguous(roleRef, best?.Path, declarers, logger);
+            WarnAmbiguous(roleRef, best?.Path, declarers, logger, warnings);
         return best?.Role;
     }
 
@@ -144,18 +142,38 @@ internal static class RoleResolution
     private static int Depth(string ns)
         => ns.Length == 0 ? 0 : ns.Count(c => c == '/') + 1;
 
-    private static void WarnAmbiguous(string roleRef, string? chosen, List<string> declarers, ILogger? logger)
+    private static void WarnAmbiguous(
+        string roleRef, string? chosen, List<string> declarers, ILogger? logger, RoleAmbiguityWarnings? warnings)
     {
         if (logger is null)
             return;
         declarers.Sort(StringComparer.Ordinal);
         var key = roleRef + "\n" + chosen + "\n" + string.Join("\n", declarers);
-        if (Warned.Count > WarnedCap)
-            Warned.Clear();
-        if (!Warned.TryAdd(key, 0))
+        if (warnings is not null && !warnings.FirstTime(key))
             return;
         logger.LogWarning(
             "Role id {RoleId} is declared by {Count} Role nodes ({Paths}); resolved to {Chosen}. A role is resolved by the path that declares it, so the others change nothing; reference a role by its path to name one explicitly.",
             roleRef, declarers.Count, string.Join(", ", declarers), chosen ?? "(none in a position that counts)");
+    }
+}
+
+/// <summary>
+/// One ambiguous-role warning per distinct (role reference, chosen path, declaring paths) per MESH:
+/// the permission fold resolves on every emission and is handed a fresh catalogue array each time.
+/// A mesh-root singleton (registered by <c>MeshBuilder</c>), never a static — two meshes in one
+/// process must not silence each other's warnings (NoStaticState). Bounded: cleared when it grows
+/// past <see cref="Cap"/>, so a churning catalogue at worst repeats a warning.
+/// </summary>
+internal sealed class RoleAmbiguityWarnings
+{
+    private const int Cap = 4096;
+    private readonly ConcurrentDictionary<string, byte> given = new(StringComparer.Ordinal);
+
+    /// <summary>True the first time <paramref name="key"/> is seen (the warning is to be given).</summary>
+    public bool FirstTime(string key)
+    {
+        if (given.Count > Cap)
+            given.Clear();
+        return given.TryAdd(key, 0);
     }
 }
