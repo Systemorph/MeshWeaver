@@ -3,7 +3,9 @@ using MeshWeaver.Layout;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.Graph.Configuration;
 
@@ -26,8 +28,10 @@ public static class RoleNodeType
     public static TBuilder AddRoleType<TBuilder>(this TBuilder builder) where TBuilder : MeshBuilder
     {
         builder.AddMeshNodes(CreateMeshNode());
-        builder.ConfigureServices(services =>
-            services.AddSingleton<IStaticNodeProvider, BuiltInRolesProvider>());
+        builder.ConfigureServices(services => services
+            .AddSingleton<IStaticNodeProvider, BuiltInRolesProvider>()
+            // the deployment record's declared grants, as COMPUTED assignments (Doc/Architecture/DeclaredAccessGrants)
+            .AddSingleton<IStaticNodeProvider, DeclaredAccessGrantsProvider>());
         return builder;
     }
 
@@ -75,6 +79,27 @@ public static class RoleNodeType
         "<rect width=\"20\" height=\"20\" rx=\"4\" fill=\"#F59E0B\"/>" +
         "<path d=\"M5 6.5A1.5 1.5 0 0 1 6.5 5h7A1.5 1.5 0 0 1 15 6.5v5A1.5 1.5 0 0 1 13.5 13H9.4l-2.8 2.3A.5.5 0 0 1 5.8 15v-2A1.5 1.5 0 0 1 4.5 11.5v-5H5Zm2.5 1.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm2.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm2.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z\" fill=\"white\"/>" +
         "</svg>";
+
+    /// <summary>
+    /// The deployment record's declared access grants (<see cref="DeclaredAccessGrants"/>) as static
+    /// <c>AccessAssignment</c> nodes. Read ONCE, at the first evaluation: <c>GetStaticNodes</c> runs on every permission
+    /// fold's entry, and the grants apply at boot anyway (a record change reaches a portal by a roll). Computed, never
+    /// stored: an entry the record drops is simply not produced by the next boot. Malformed entries are refused by name,
+    /// once.
+    /// </summary>
+    private sealed class DeclaredAccessGrantsProvider(IServiceProvider services) : IStaticNodeProvider
+    {
+        private readonly Lazy<MeshNode[]> nodes = new(() =>
+        {
+            var (grants, problems) = DeclaredAccessGrants.Read(services.GetService<IConfiguration>());
+            var logger = services.GetService<ILoggerFactory>()?.CreateLogger("MeshWeaver.Mesh.Security.DeclaredAccessGrants");
+            foreach (var p in problems)
+                logger?.LogError("[DeclaredAccessGrants] REFUSED {Problem}", p);
+            return grants.Select(DeclaredAccessGrants.ToNode).ToArray();
+        });
+
+        public IEnumerable<MeshNode> GetStaticNodes() => nodes.Value;
+    }
 
     /// <summary>
     /// Provides the built-in roles as static MeshNodes

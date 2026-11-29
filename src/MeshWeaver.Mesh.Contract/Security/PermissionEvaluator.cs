@@ -36,6 +36,9 @@ internal static partial class PermissionEvaluator
         { "PlatformAdmin", Role.PlatformAdmin }
     };
 
+    /// <summary>Whether <paramref name="roleId"/> is a built-in role (Admin, Editor, Viewer, Commenter, PlatformAdmin).</summary>
+    internal static bool IsBuiltInRole(string roleId) => BuiltInRoles.ContainsKey(roleId);
+
     private static readonly IReadOnlyDictionary<string, Permission> BuiltInRolePerms =
         BuiltInRoles.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.Permissions, StringComparer.Ordinal);
 

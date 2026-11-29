@@ -261,6 +261,7 @@ resolves this column against `DeploymentRecordExtensions` alone — it asserts n
 | `WithIdlePolicy(suspendAfterDays, teardownAfterDays)` | `IdleSuspendDays`, `IdleTeardownDays` | — (the idle reaper) | — |
 | `WithGracePeriod(days)` | `GracePeriodDays` | — | — |
 | `WithWebhookInbox(target, secretConfigKey)` | `WebhookInbox[].Target`, `WebhookInbox[].SecretConfigKey` | `config.memex_portal.WebhookInbox__Targets__N` | `WebhookInbox__Targets__0`, `WebhookInbox__Targets__0__SecretConfigKey` |
+| `WithAccessGrant(scope, role, user, group, allMembers)` | `AccessGrants[].Scope`, `AccessGrants[].Role`, `AccessGrants[].To.User`, `AccessGrants[].To.Group`, `AccessGrants[].To.AllMembers` | `config.memex_portal.Access__DeclaredGrants__N__*` (computed `AccessAssignment`s, [DeclaredAccessGrants](/Doc/Architecture/DeclaredAccessGrants)) | `Access__DeclaredGrants__0__Scope`, `Access__DeclaredGrants__0__Role`, `Access__DeclaredGrants__0__AllMembers`, `Access__DeclaredGrants__1__Group`, `Access__DeclaredGrants__2__User` |
 | `WithFeature(name, enabled, packages)` | `Features` | `features.<name>` (the chart renders `Features__Flags__<name>__Enabled` / `__Packages__N`; Memex#376) | — |
 | `WithPortalConfig(key, value)` | `ExtraPortalConfig` | `config.memex_portal.<key>` — the advanced rung, any key the typed surface does not carry | `Embedding__*` (for instance) |
 
@@ -374,8 +375,15 @@ in-mesh `[Translation]` texts, preserved here until the catalog follow-up above)
 | `DeploymentContent` | `RequiredModulesAuthoritative` | The required-module list is the complete set (the image's own list does not apply) | Die Liste der erforderlichen Module ist der vollständige Satz (die Liste des Images gilt nicht) |
 | `DeploymentContent` | `WebhookInboxTargets` | Webhook inbox targets, by slot (legacy — prefer the typed slots) | Webhook-Eingangsziele, nach Slot (veraltet — die typisierten Slots bevorzugen) |
 | `DeploymentContent` | `WebhookInbox` | Webhook inbox slots: target + the config key holding its HMAC secret | Webhook-Eingangs-Slots: Ziel + Konfigurationsschlüssel des HMAC-Geheimnisses |
+| `DeploymentContent` | `AccessGrants` | Declared access grants: scope, role and subject (user, group or every member) | Deklarierte Zugriffsrechte: Bereich, Rolle und Subjekt (Benutzer, Gruppe oder jedes Mitglied) |
 | `DeploymentContent` | `SocialLinkedInClientId` | Social LinkedIn client id | LinkedIn-Client-ID des Social-Plugins |
 | `DeploymentContent` | `ExtraPortalConfig` | Extra portal configuration (Section__Key = value) | Zusätzliche Portal-Konfiguration (Section__Key = Wert) |
+| `AccessGrantDeclaration` | `Scope` | Scope: / for the instance root, or a node path | Bereich: / für die Wurzel der Instanz oder ein Knotenpfad |
+| `AccessGrantDeclaration` | `Role` | Role id | Rollen-ID |
+| `AccessGrantDeclaration` | `To` | Subject: a user, a group, or every member | Subjekt: ein Benutzer, eine Gruppe oder jedes Mitglied |
+| `AccessGrantSubject` | `User` | User id | Benutzer-ID |
+| `AccessGrantSubject` | `Group` | Group path | Gruppenpfad |
+| `AccessGrantSubject` | `AllMembers` | Every signed-in user of the instance | Jeder angemeldete Benutzer der Instanz |
 | `WebhookInboxSlot` | `Target` | Target path the slot routes deliveries to | Zielpfad, an den der Slot Zustellungen weiterleitet |
 | `WebhookInboxSlot` | `SecretConfigKey` | Configuration key holding the slot's HMAC secret (blank = unverified) | Konfigurationsschlüssel des HMAC-Geheimnisses (leer = unverifiziert) |
 | `RegistrySpec` | `Host` | Registry host (e.g. cr.meshweaver.cloud) | Registry-Host (z. B. cr.meshweaver.cloud) |
