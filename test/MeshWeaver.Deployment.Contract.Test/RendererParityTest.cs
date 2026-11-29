@@ -199,6 +199,9 @@ public class RendererParityTest
             .WithIdlePolicy(30, 90)
             .WithGracePeriod(14)
             .WithWebhookInbox("GitHub", "GitHub__WebhookSecret")
+            .WithAccessGrant("/", "Underwriter", allMembers: true)
+            .WithAccessGrant("Esl", "AvpEsl", group: "EslTeam/EslTeam")
+            .WithAccessGrant("/", "Underwriter", user: "rbuergi")
             .WithPortalConfig("Embedding__Endpoint", "https://openrouter.ai/api/v1");
 
     /// <summary>`Top`, `Top.Nested`, `List[].Element` — resolved against the record's CLR shape.</summary>
