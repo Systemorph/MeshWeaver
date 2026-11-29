@@ -2,7 +2,17 @@
 # stage-sealed-upstream.sh --repo <owner/name> --source <segment> --modules "<dir> <dir>…"
 #                          --provenance <dir> --dest <dir> [--caller <dir>] [--resolved-out <file>]
 #                          [--provided-out <file>]
+# stage-sealed-upstream.sh --upstream <owner/name>=<segment> [--upstream …] --modules … (the rest as above)
 # stage-sealed-upstream.sh --self-test
+#
+# 🚨 SEVERAL STAGE REPOS (`--upstream`, repeatable; `--repo`/`--source` is the one-upstream form).
+# A consumer may require packages from more than one repository — PartnerRe.Memex's Esl requires
+# Underwriting (MeshWeaver.Reinsurance), whose own `requires` reach Process (MeshWeaver.Plugins). The
+# closure below therefore spans every upstream: each module is staged from the upstream whose
+# sealed per-package LISTING names it (its bytes are sealed there — the first listing that names it
+# owns it), else from the FIRST declared upstream whose publication commit carries its directory.
+# A module no upstream carries is RED, naming every repo and commit tried. With one upstream this is
+# exactly the single-repo rule, message for message.
 #
 # Stage an UPSTREAM's module SOURCE (its node definitions, its package floors) at exactly the
 # commits its SEALED publication's bytes were baked from — the publication the availability gate
@@ -162,12 +172,48 @@ probe_once() {
   wait "$pid"
 }
 
+# candidates_of <module> <file> — append `<module><TAB><i> <commit>[;<i> <commit>…]` to <file>: the
+# upstreams that may carry <module>, in the order they are tried, each at the commit its sealed
+# publication names for it. A package an upstream's per-package LISTING names is owned by that
+# upstream alone (its bytes are sealed there), so the FIRST listing that names it is its only
+# candidate. Otherwise (bundle-less, or a publication without a listing) every upstream is a
+# candidate at its publication commit, in the declared order; the first whose commit carries the
+# directory stages it. With ONE upstream both rules reduce to the single-repo rule above.
+# Reads stage()'s arrays; called in the current shell so a `die` ends the run.
+candidates_of() {
+  local m="$1" out="$2" i n="${#up_repo[@]}" listed c line=""
+  for ((i = 0; i < n; i++)); do
+    [ "${up_lstate[i]}" = "present" ] || continue
+    listed=$(jq -r --arg m "$m" '[.packages[] | select((.package | ascii_downcase) == ($m | ascii_downcase))] | length' "${up_listing[i]}")
+    if [ "$listed" != "0" ]; then
+      c=$(jq -r --arg m "$m" '[.packages[] | select((.package | ascii_downcase) == ($m | ascii_downcase))][0].sourceCommit // ""' "${up_listing[i]}")
+      [[ "$c" =~ ^[0-9a-f]{40}$ ]] || die "the sealed '${up_source[i]}' publication lists '$m' but records no source commit for it ('${c:-<none>}') — its bytes cannot be paired with a source."
+      printf '%s\t%s %s L\n' "$m" "$i" "$c" >> "$out"
+      return 0
+    fi
+  done
+  for ((i = 0; i < n; i++)); do
+    line="${line:+$line;}$i ${up_pub[i]} P"
+  done
+  printf '%s\t%s\n' "$m" "$line" >> "$out"
+}
+
 stage() {
   local repo="" source="" modules="" prov="" dest="" caller="" resolved_out="" provided_out=""
+  # One entry per upstream, in the order the caller declared them (the order unlisted packages are
+  # looked for in). `--repo`/`--source` is the single-upstream form every caller used before
+  # several stage repos existed; `--upstream <owner/name>=<source>` may be repeated.
+  local up_repo=() up_source=() up_url=() up_pub=() up_lstate=() up_listing=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --repo)         repo="$2"; shift 2 ;;
       --source)       source="$2"; shift 2 ;;
+      --upstream)
+        case "$2" in
+          ?*=?*) up_repo+=("${2%%=*}"); up_source+=("${2#*=}") ;;
+          *) die "stage-sealed-upstream.sh: --upstream takes <owner/name>=<bake-source>, got '$2'" ;;
+        esac
+        shift 2 ;;
       --modules)      modules="$2"; shift 2 ;;
       --provenance)   prov="$2"; shift 2 ;;
       --dest)         dest="$2"; shift 2 ;;
@@ -177,22 +223,40 @@ stage() {
       *) die "stage-sealed-upstream.sh: unknown argument '$1'" ;;
     esac
   done
-  for required in repo source modules prov dest; do
+  if [ -n "$repo" ] || [ -n "$source" ] || [ "${#up_repo[@]}" -eq 0 ]; then
+    for required in repo source; do
+      [ -n "${!required}" ] || die "stage-sealed-upstream.sh: --${required} is required"
+    done
+    up_repo=("$repo" "${up_repo[@]}"); up_source=("$source" "${up_source[@]}")
+  fi
+  for required in modules prov dest; do
     [ -n "${!required}" ] || die "stage-sealed-upstream.sh: --${required} is required"
   done
-  local commit_file="$prov/$source.commit" listing_state_file="$prov/$source.listing"
-  [ -r "$commit_file" ] || die "no provenance for upstream '$source' at $commit_file — the availability gate did not record the sealed publication this run was cleared against, so which commit to stage is unknown."
-  [ -r "$listing_state_file" ] || die "no listing state for upstream '$source' at $listing_state_file — the availability gate did not record whether the publication carries a per-package listing."
-  local pub_commit listing_state listing="$prov/$source.sealed-packages.json"
-  pub_commit=$(tr -d '[:space:]' < "$commit_file")
-  listing_state=$(tr -d '[:space:]' < "$listing_state_file")
-  [[ "$pub_commit" =~ ^[0-9a-f]{40}$ ]] || die "the sealed '$source' publication names no source commit ('${pub_commit:-<none>}' in $commit_file) — refusing to stage ${repo}'s default branch instead: its definitions and package floors need not match the sealed bytes this bake composes."
-  case "$listing_state" in
-    present) jq -e '.packages | type == "array"' "$listing" > /dev/null \
-               || die "the sealed '$source' publication's per-package listing ($listing) is not a listing — which commit each carried package came from is unknown." ;;
-    absent) echo "::notice::the sealed '$source' publication predates per-package listings — every module is staged at its publication commit $pub_commit." ;;
-    *) die "the sealed '$source' publication's per-package listing could not be read (state '$listing_state') — a carried package may be older than the publication commit, so staging it there could pair newer definitions with older bytes." ;;
-  esac
+  local n="${#up_repo[@]}" i j
+  for ((i = 0; i < n; i++)); do
+    for ((j = 0; j < i; j++)); do
+      [ "${up_source[j]}" != "${up_source[i]}" ] || die "stage-sealed-upstream.sh: upstream source '${up_source[i]}' is named twice (${up_repo[j]}, ${up_repo[i]}) — one publication is one repository's."
+      [ "${up_repo[j]}" != "${up_repo[i]}" ] || die "stage-sealed-upstream.sh: stage repo '${up_repo[i]}' is named twice (as '${up_source[j]}' and '${up_source[i]}') — a repository publishes under one bake source."
+    done
+  done
+
+  local commit_file listing_state_file pub_commit listing_state listing
+  for ((i = 0; i < n; i++)); do
+    repo="${up_repo[i]}"; source="${up_source[i]}"
+    commit_file="$prov/$source.commit"; listing_state_file="$prov/$source.listing"; listing="$prov/$source.sealed-packages.json"
+    [ -r "$commit_file" ] || die "no provenance for upstream '$source' at $commit_file — the availability gate did not record the sealed publication this run was cleared against, so which commit to stage is unknown."
+    [ -r "$listing_state_file" ] || die "no listing state for upstream '$source' at $listing_state_file — the availability gate did not record whether the publication carries a per-package listing."
+    pub_commit=$(tr -d '[:space:]' < "$commit_file")
+    listing_state=$(tr -d '[:space:]' < "$listing_state_file")
+    [[ "$pub_commit" =~ ^[0-9a-f]{40}$ ]] || die "the sealed '$source' publication names no source commit ('${pub_commit:-<none>}' in $commit_file) — refusing to stage ${repo}'s default branch instead: its definitions and package floors need not match the sealed bytes this bake composes."
+    case "$listing_state" in
+      present) jq -e '.packages | type == "array"' "$listing" > /dev/null \
+                 || die "the sealed '$source' publication's per-package listing ($listing) is not a listing — which commit each carried package came from is unknown." ;;
+      absent) echo "::notice::the sealed '$source' publication predates per-package listings — every module is staged at its publication commit $pub_commit." ;;
+      *) die "the sealed '$source' publication's per-package listing could not be read (state '$listing_state') — a carried package may be older than the publication commit, so staging it there could pair newer definitions with older bytes." ;;
+    esac
+    up_pub+=("$pub_commit"); up_lstate+=("$listing_state"); up_listing+=("$listing")
+  done
 
   local m c
   read -r -a module_list <<< "$(printf '%s' "$modules" | tr '\n' ' ')"
@@ -203,9 +267,14 @@ stage() {
   if [ -n "${STAGE_TOKEN:-}" ]; then
     auth=(-c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$STAGE_TOKEN" | base64 | tr -d '\n')")
   fi
-  local url="$repo"
-  case "$repo" in */*) [ -d "$repo" ] || url="https://github.com/$repo" ;; esac
-  await_reach
+  local url
+  for ((i = 0; i < n; i++)); do
+    repo="${up_repo[i]}"
+    url="$repo"
+    case "$repo" in */*) [ -d "$repo" ] || url="https://github.com/$repo" ;; esac
+    up_url+=("$url")
+    await_reach
+  done
 
 
   # Round 1 stages what the caller named; every later round stages the dependencies the previous
@@ -222,55 +291,81 @@ stage() {
   # shellcheck disable=SC2086
   named_count=$(set -- $pending; echo $#)
 
-  local round=0 plan="$dest.plan"
+  local round=0 plan="$dest.plan" cands="$dest.cands" tried="$dest.tried"
   while [ -n "${pending// /}" ]; do
     round=$((round + 1))
-    # module → commit, one line each
-    : > "$plan"
-    for m in $pending; do
-      c="$pub_commit"
-      if [ "$listing_state" = "present" ]; then
-        local listed
-        listed=$(jq -r --arg m "$m" '[.packages[] | select((.package | ascii_downcase) == ($m | ascii_downcase))] | length' "$listing")
-        if [ "$listed" != "0" ]; then
-          c=$(jq -r --arg m "$m" '[.packages[] | select((.package | ascii_downcase) == ($m | ascii_downcase))][0].sourceCommit // ""' "$listing")
-          [[ "$c" =~ ^[0-9a-f]{40}$ ]] || die "the sealed '$source' publication lists '$m' but records no source commit for it ('${c:-<none>}') — its bytes cannot be paired with a source."
-        else
-          echo "::notice::'$m' has no entry in the sealed '$source' listing (a bundle-less package) — staged at the publication commit $pub_commit."
-        fi
-      fi
-      printf '%s %s\n' "$c" "$m" >> "$plan"
-    done
+    : > "$cands"; : > "$tried"
+    for m in $pending; do candidates_of "$m" "$cands"; done
 
-    local commits
-    commits=$(cut -d' ' -f1 "$plan" | sort -u)
-    for c in $commits; do
-      local work="$dest.git-$c" mods
-      mods=$(awk -v c="$c" '$1 == c { print $2 }' "$plan" | tr '\n' ' ')
-      rm -rf "$work"
-      git init -q "$work"
-      git -C "$work" remote add origin "$url"
-      git -C "$work" "${auth[@]}" fetch -q --no-tags --depth 1 --filter=blob:none origin "$c" \
-        || die "could not fetch $repo@$c (the commit the sealed '$source' publication names for: $mods) — is the stage-repo App installed on it, and is the commit still reachable?"
-      # shellcheck disable=SC2086
-      git -C "$work" sparse-checkout set --cone $mods
-      git -C "$work" "${auth[@]}" -c advice.detachedHead=false checkout -q FETCH_HEAD \
-        || die "could not check out $repo@$c for: $mods"
-      for m in $mods; do
-        local why
-        why=$(awk -F'\t' -v m="$m" '$1 == m { print $2; exit }' "$why_file")
-        if [ ! -d "$work/$m" ]; then
-          if [ "$why" = "named by the caller" ]; then
-            die "$repo@$c has no '$m' directory — the commit the sealed '$source' publication names for it does not carry that module."
-          fi
-          die "'$m' is in the requires closure of the staged packages ($why), but $repo@$c — the commit the sealed '$source' publication names for it — carries no '$m' directory, and this repository does not carry it either. The bake would install a package whose dependency is absent (\"NodeType(s) not registered\"). Fix the requires entry upstream, or bring '$m' into a source this lane stages."
-        fi
-        rm -rf "${dest:?}/$m"
-        cp -R "$work/$m" "$dest/$m"
-        staged="$staged $m"
-        echo "staged $repo/$m at $c — the commit the sealed '$source' publication's bytes for it came from ($why)"
+    # Each pass fetches every unresolved module at its FIRST remaining candidate; a module that
+    # candidate's commit does not carry moves on to the next upstream, and one with no candidate
+    # left is RED. One upstream = one pass, exactly the single-repo staging.
+    local unresolved="$pending"
+    while [ -n "${unresolved// /}" ]; do
+      # plan: <upstream index> <commit> <kind> <module>
+      : > "$plan"
+      for m in $unresolved; do
+        local line first
+        line=$(awk -F'\t' -v m="$m" '$1 == m { print $2; exit }' "$cands")
+        first="${line%%;*}"
+        printf '%s %s\n' "$first" "$m" >> "$plan"
       done
-      rm -rf "$work"
+      local groups next_unresolved="" gi gc
+      groups=$(cut -d' ' -f1,2 "$plan" | sort -u)
+      while read -r gi gc <&3; do
+        [ -n "$gi" ] || continue
+        repo="${up_repo[gi]}"; source="${up_source[gi]}"; url="${up_url[gi]}"; c="$gc"
+        local work="$dest.git-$gi-$c" mods
+        mods=$(awk -v i="$gi" -v c="$c" '$1 == i && $2 == c { print $4 }' "$plan" | tr '\n' ' ')
+        rm -rf "$work"
+        git init -q "$work"
+        git -C "$work" remote add origin "$url"
+        git -C "$work" "${auth[@]}" fetch -q --no-tags --depth 1 --filter=blob:none origin "$c" < /dev/null \
+          || die "could not fetch $repo@$c (the commit the sealed '$source' publication names for: $mods) — is the stage-repo App installed on it, and is the commit still reachable?"
+        # shellcheck disable=SC2086
+        git -C "$work" sparse-checkout set --cone $mods < /dev/null
+        git -C "$work" "${auth[@]}" -c advice.detachedHead=false checkout -q FETCH_HEAD < /dev/null \
+          || die "could not check out $repo@$c for: $mods"
+        for m in $mods; do
+          local why kind rest
+          why=$(awk -F'\t' -v m="$m" '$1 == m { print $2; exit }' "$why_file")
+          line=$(awk -F'\t' -v m="$m" '$1 == m { print $2; exit }' "$cands")
+          kind=$(printf '%s' "${line%%;*}" | cut -d' ' -f3)
+          if [ ! -d "$work/$m" ]; then
+            printf '%s\t%s@%s (the sealed %s publication)\n' "$m" "$repo" "$c" "'$source'" >> "$tried"
+            case "$line" in
+              *";"*)
+                rest="${line#*;}"
+                awk -F'\t' -v m="$m" -v r="$rest" 'BEGIN { OFS = "\t" } $1 == m { $2 = r } { print }' "$cands" > "$cands.new"
+                mv "$cands.new" "$cands"
+                next_unresolved="$next_unresolved $m"
+                continue ;;
+            esac
+            local tried_count tried_list
+            tried_count=$(awk -F'\t' -v m="$m" '$1 == m' "$tried" | wc -l | tr -d ' ')
+            if [ "$tried_count" -gt 1 ]; then
+              tried_list=$(awk -F'\t' -v m="$m" '$1 == m { print $2 }' "$tried" | paste -sd ',' - | sed 's/,/, /g')
+              if [ "$why" = "named by the caller" ]; then
+                die "no stage repo carries '$m' at the commit its sealed publication names — tried $tried_list."
+              fi
+              die "'$m' is in the requires closure of the staged packages ($why), but no stage repo carries a '$m' directory at the commit its sealed publication names (tried $tried_list), and this repository does not carry it either. The bake would install a package whose dependency is absent (\"NodeType(s) not registered\"). Fix the requires entry upstream, or bring '$m' into a source this lane stages."
+            fi
+            if [ "$why" = "named by the caller" ]; then
+              die "$repo@$c has no '$m' directory — the commit the sealed '$source' publication names for it does not carry that module."
+            fi
+            die "'$m' is in the requires closure of the staged packages ($why), but $repo@$c — the commit the sealed '$source' publication names for it — carries no '$m' directory, and this repository does not carry it either. The bake would install a package whose dependency is absent (\"NodeType(s) not registered\"). Fix the requires entry upstream, or bring '$m' into a source this lane stages."
+          fi
+          if [ "$kind" = "P" ] && [ "${up_lstate[gi]}" = "present" ]; then
+            echo "::notice::'$m' has no entry in the sealed '$source' listing (a bundle-less package) — staged at the publication commit $c."
+          fi
+          rm -rf "${dest:?}/$m"
+          cp -R "$work/$m" "$dest/$m"
+          staged="$staged $m"
+          echo "staged $repo/$m at $c — the commit the sealed '$source' publication's bytes for it came from ($why)"
+        done
+        rm -rf "$work"
+      done 3<<< "$groups"
+      unresolved="$next_unresolved"
     done
 
     # The next round: every dependency of this round's packages not already staged or provided.
@@ -304,7 +399,7 @@ stage() {
     done
     pending="$next"
   done
-  rm -f "$plan" "$why_file" "$dest.req-err"
+  rm -f "$plan" "$why_file" "$dest.req-err" "$cands" "$tried"
 
   local total
   # shellcheck disable=SC2086
@@ -531,6 +626,81 @@ FAKE_GIT
   check "a stalled probe is killed at the budget and is RED" \
     "$([ $rc != 0 ] && [ $((s1 - s0)) -le 6 ] && grep -q 'did not answer within the 2 s budget' "$t/c19/log" && [ ! -d "$t/c19/out/Store" ]; echo $?)" \
     "rc=$rc; took $((s1 - s0)) s; $(cat "$t/c19/log")"
+
+  # ── several stage repos (MeshWeaver: PartnerRe.Memex's Esl requires Reinsurance AND Plugins packages) ──
+  # `plat` is a Plugins-shaped upstream (Store, Proc, Crm), `reins` a Reinsurance-shaped one whose
+  # Uw requires Proc and Store from `plat`, and which ALSO carries a Crm directory of its own.
+  local plat="$t/plat" reins="$t/reins"
+  for r in "$plat" "$reins"; do
+    git init -q "$r"
+    git -C "$r" config user.email t@t; git -C "$r" config user.name t
+    git -C "$r" config uploadpack.allowFilter true
+    git -C "$r" config uploadpack.allowAnySHA1InWant true
+  done
+  mkdir -p "$plat/Store" "$plat/Proc" "$plat/Crm"
+  echo '{"id":"Store","content":{}}' > "$plat/Store/index.json"
+  echo '{"id":"Proc","content":{"requires":["Store"]}}' > "$plat/Proc/index.json"
+  echo '{"id":"Crm","content":{"requires":["Store"]}}' > "$plat/Crm/index.json"
+  echo plat > "$plat/Store/floor"; echo plat > "$plat/Proc/floor"; echo plat > "$plat/Crm/floor"
+  git -C "$plat" add -A; git -C "$plat" commit -qm PL
+  local PL; PL=$(git -C "$plat" rev-parse HEAD)
+  mkdir -p "$reins/Uw" "$reins/Crm"
+  echo '{"id":"Uw","content":{"requires":["Store","Proc@^1.0.0"]}}' > "$reins/Uw/index.json"
+  echo '{"id":"Crm","content":{}}' > "$reins/Crm/index.json"
+  echo reins > "$reins/Uw/floor"; echo reins > "$reins/Crm/floor"
+  git -C "$reins" add -A; git -C "$reins" commit -qm RE
+  local RE; RE=$(git -C "$reins" rev-parse HEAD)
+  provs() { # <dir> <source> <pubcommit> <listing-state> [listing-json]
+    mkdir -p "$1"; echo "$3" > "$1/$2.commit"; echo "$4" > "$1/$2.listing"
+    rm -f "$1/$2.sealed-packages.json"
+    [ -z "${5:-}" ] || printf '%s' "$5" > "$1/$2.sealed-packages.json"
+  }
+  # runm <dir> <modules> [extra args…] — both upstreams, `plat` declared first
+  runm() {
+    local d="$1" mods="$2"; shift 2
+    ( set -euo pipefail; stage --upstream "$plat=plugins" --upstream "$reins=reinsurance" --modules "$mods" \
+        --provenance "$d" --dest "$d/out" --resolved-out "$d/resolved" "$@" ) > "$d/log" 2>&1
+  }
+  # 20. Naming Uw (reinsurance) stages Uw from `reins` and the Proc + Store its requires reach from
+  #     `plat` — the closure crosses repositories, each package at its own publication's commit.
+  provs "$t/c20" plugins "$PL" absent; provs "$t/c20" reinsurance "$RE" absent
+  runm "$t/c20" Uw; rc=$?
+  check "several stage repos: a package from one, its requires closure from the other" \
+    "$([ $rc = 0 ] && [ "$(tr '\n' ' ' < "$t/c20/resolved" | tr ' ' '\n' | sort | tr '\n' ' ')" = "Proc Store Uw " ] && [ "$(cat "$t/c20/out/Uw/floor")" = reins ] \
+       && [ "$(cat "$t/c20/out/Proc/floor")" = plat ] && [ "$(cat "$t/c20/out/Store/floor")" = plat ] \
+       && grep -q "staged $reins/Uw at $RE — the commit the sealed 'reinsurance'" "$t/c20/log" \
+       && grep -q "staged $plat/Proc at $PL — the commit the sealed 'plugins'" "$t/c20/log"; echo $?)" \
+    "rc=$rc; resolved='$(cat "$t/c20/resolved" 2>/dev/null)'; $(cat "$t/c20/log")"
+  # 21. A package two repos carry, neither LISTED: the first declared stage repo wins.
+  provs "$t/c21" plugins "$PL" absent; provs "$t/c21" reinsurance "$RE" absent
+  runm "$t/c21" Crm; rc=$?
+  check "an unlisted package two stage repos carry is staged from the FIRST declared" \
+    "$([ $rc = 0 ] && [ "$(cat "$t/c21/out/Crm/floor")" = plat ]; echo $?)" "rc=$rc; $(cat "$t/c21/log")"
+  # 22. …but a package a LATER repo's sealed listing names is owned by that repo: its bytes are sealed there.
+  provs "$t/c22" plugins "$PL" present '{"packages":[{"package":"Store","sourceCommit":"'"$PL"'"}]}'
+  provs "$t/c22" reinsurance "$RE" present '{"packages":[{"package":"Crm","sourceCommit":"'"$RE"'"}]}'
+  runm "$t/c22" Crm; rc=$?
+  check "a package a later stage repo's listing names is staged from THAT repo" \
+    "$([ $rc = 0 ] && [ "$(cat "$t/c22/out/Crm/floor")" = reins ] && [ "$(resolved "$t/c22")" = "Crm" ]; echo $?)" \
+    "rc=$rc; resolved='$(cat "$t/c22/resolved" 2>/dev/null)'; $(cat "$t/c22/log")"
+  # 23. A module no stage repo carries is RED, naming every repo and commit tried.
+  provs "$t/c23" plugins "$PL" absent; provs "$t/c23" reinsurance "$RE" absent
+  runm "$t/c23" "Uw Video"; rc=$?
+  check "a module no stage repo carries is RED, naming each repo tried" \
+    "$([ $rc != 0 ] && grep -q "no stage repo carries 'Video' at the commit its sealed publication names — tried $plat@$PL (the sealed 'plugins' publication), $reins@$RE (the sealed 'reinsurance' publication)" "$t/c23/log"; echo $?)" \
+    "rc=$rc; $(cat "$t/c23/log")"
+  # 24. The second upstream's provenance missing is RED, naming that upstream.
+  rm -rf "$t/c24"; provs "$t/c24" plugins "$PL" absent
+  runm "$t/c24" Uw; rc=$?
+  check "a stage repo whose publication left no provenance is RED, naming its source" \
+    "$([ $rc != 0 ] && grep -q "no provenance for upstream 'reinsurance'" "$t/c24/log"; echo $?)" "rc=$rc; $(cat "$t/c24/log")"
+  # 25. A malformed --upstream, and one source named twice, are refused before anything is fetched.
+  mkdir -p "$t/c25"
+  ( set -euo pipefail; stage --upstream "$plat" --modules Uw --provenance "$t/c25" --dest "$t/c25/out" ) > "$t/c25/log" 2>&1; rc=$?
+  ( set -euo pipefail; stage --upstream "$plat=plugins" --upstream "$reins=plugins" --modules Uw --provenance "$t/c25" --dest "$t/c25/out" ) > "$t/c25/log2" 2>&1; local rc2=$?
+  check "a malformed --upstream and a source named twice are refused" \
+    "$([ $rc != 0 ] && grep -q 'takes <owner/name>=<bake-source>' "$t/c25/log" && [ $rc2 != 0 ] && grep -q "upstream source 'plugins' is named twice" "$t/c25/log2"; echo $?)" \
+    "rc=$rc rc2=$rc2; $(cat "$t/c25/log" "$t/c25/log2")"
 
   [ "$fails" = 0 ] || { echo "stage-sealed-upstream.sh --self-test: $fails failure(s)"; return 1; }
   echo "stage-sealed-upstream.sh --self-test: all cases passed"

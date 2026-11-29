@@ -498,6 +498,50 @@ SocialMedia's publish bake still staged `AI Store`. Its main went red with
 `Install of 'AI' failed: NodeType(s) not registered: Training/Tour` (MeshWeaver.SocialMedia#246).
 The gate lanes stayed green because they seed the whole sealed upstream, not a list.
 
+#### Several stage repositories — the closure spans them
+
+A consumer may require packages that more than one repository ships. PartnerRe.Memex's `Esl` requires
+`Reinsurance`, `Claims`, `Underwriting` and `LossModelling` (MeshWeaver.Reinsurance) and `Crm`, `AI`
+and `BusinessRules` (MeshWeaver.Plugins), and Reinsurance's `Underwriting` in turn requires Plugins'
+`Process`. So `stage-repo` takes several repositories, whitespace- or newline-separated, each
+optionally written `owner/name=segment` (the segment is derived from the name otherwise:
+`MeshWeaver.Reinsurance` → `reinsurance`):
+
+```yaml
+      upstream-sources: plugins reinsurance
+      stage-repo: |
+        Systemorph/MeshWeaver.Plugins
+        Systemorph/MeshWeaver.Reinsurance
+      stage-modules: |
+        Reinsurance
+        Claims
+        Underwriting
+        LossModelling
+        Crm
+        AI
+        BusinessRules
+```
+
+The rules:
+
+- every segment must be one of `upstream-sources`, as for one stage repo, and `stage-source` is
+  refused beside several repositories (it names one segment);
+- all stage repositories share **one owner**: one App installation token, minted for all of them,
+  reads them all;
+- the requires closure is ONE closure over all of them. A package is staged from the upstream whose
+  sealed per-package listing names it (its bytes are sealed there, so the first listing that names
+  it owns it). A package no listing names — bundle-less, or a publication that predates listings —
+  is staged from the FIRST declared repository whose publication commit carries its directory. A
+  package no repository carries is RED, naming every repository and commit tried;
+- the "publication did not move" re-check covers every stage repository's publication.
+
+With one stage repository the lane calls `stage-sealed-upstream.sh` exactly as before
+(`--repo`/`--source`), and the script's one-upstream path is the same rule, message for message.
+`stage-sealed-upstream.sh --self-test` covers the two-repository cases: a package from one
+repository with its closure from the other, an unlisted package two repositories carry (the first
+declared wins), a package a later repository's listing names (that repository wins), a package no
+repository carries, and a missing provenance for the second repository.
+
 #### A fresh stage token can answer "Repository not found"
 
 The lane mints an installation token scoped to the stage repository and fetches with it less than a
