@@ -37,34 +37,43 @@ public static class RoleAreas
     /// and WHO HOLDS IT (shown only on scopes the viewer may manage access on).
     /// </summary>
     public static IObservable<UiControl?> RolePage(LayoutAreaHost host, RenderingContext _)
-        => host.Workspace.GetMeshNodeStream()
-            .Select(node => node?.ContentAs<Role>(host.Hub.JsonSerializerOptions))
-            .DistinctUntilChanged()
-            .Select(role => role is null
-                ? (UiControl?)Controls.Markdown(host.Localize("roles.noRole"))
-                : RoleTemplate(host, role));
-
-    private static UiControl RoleTemplate(LayoutAreaHost host, Role role)
     {
-        var rowsId = $"{RowsId}_{role.Id}";
-        host.RegisterForDisposal(host.Hub.GetHoldersOfRole(role.Id, ViewerOf(host))
+        // Template first, data later (policy: no data baked into controls): the page's texts and grid rows are DATA,
+        // fed from the node and the holders lookup; the controls only point at them.
+        var headId = $"{RowsId}_rolehead";
+        var rowsId = $"{RowsId}_roleholders";
+        var noRole = host.Localize("roles.noRole");
+        var mayDo = host.Localize("roles.mayDo");
+        var noUsages = host.Localize("roles.noUsages");
+        var inheritable = host.Localize("roles.inheritable");
+        var permissions = host.Localize("roles.permissions", "{0}", "{1}");
+        var notInheritable = host.Localize("roles.notInheritable");
+        var viewer = ViewerOf(host);
+        var roles = RoleAreaFeeds.RoleOfNode(host);
+        host.RegisterForDisposal(roles.Subscribe(
+            role => host.UpdateData(headId, role is null ? noRole : RoleText(role, permissions, mayDo, noUsages, inheritable, notInheritable)),
+            _ => host.UpdateData(headId, noRole)));
+        host.RegisterForDisposal(roles
+            .Select(role => role is null ? Observable.Return(ImmutableList<RoleHolding>.Empty) : host.Hub.GetHoldersOfRole(role.Id, viewer))
+            .Switch()
             .Subscribe(rows => host.UpdateData(rowsId, rows.ToArray()),
-                ex => host.UpdateData(rowsId, Array.Empty<RoleHolding>())));
-
-        var head = $"# {role.DisplayName ?? role.Id}\n\n{role.Description}\n\n"
-                   + host.Localize("roles.permissions", role.Permissions.ToString(),
-                       role.IsInheritable ? host.Localize("roles.inheritable") : host.Localize("roles.notInheritable"));
-        var stack = Controls.Stack.WithWidth("100%")
-            .WithView(Controls.Markdown(head), "Head")
-            .WithView(Controls.Markdown("## " + host.Localize("roles.mayDo")), "MayDoHead");
-        stack = role.UsagesFrom.Length == 0
-            ? stack.WithView(Controls.Markdown(host.Localize("roles.noUsages")), "NoUsages")
-            : role.UsagesFrom.Aggregate(stack, (s, source) =>
-                s.WithView(Controls.LayoutArea(new Address(source), new LayoutAreaReference(UsagesArea) { Id = role.Id })
-                    .WithShowProgress(false), $"Usages_{source.Replace('/', '_')}"));
-        return stack
+                _ => host.UpdateData(rowsId, Array.Empty<RoleHolding>())));
+        return Observable.Return<UiControl?>(Controls.Stack.WithWidth("100%")
+            .WithView(Controls.Markdown(new JsonPointerReference(LayoutAreaReference.GetDataPointer(headId))), "Head")
             .WithView(Controls.Markdown("## " + host.Localize("roles.whoHolds") + "\n\n" + host.Localize("roles.whoHoldsHint")), "WhoHead")
-            .WithView(HoldingsGrid(host, rowsId, withRole: false), "Holders");
+            .WithView(HoldingsGrid(host, rowsId, withRole: false), "Holders"));
+    }
+
+    /// <summary>The role page's text: name, description, permissions, and what it may do — each declared usage source's
+    /// <see cref="UsagesArea"/> embedded with the role id. Pure: every text arrives localized.</summary>
+    private static string RoleText(Role role, string permissions, string mayDo, string noUsages, string inheritable, string notInheritable)
+    {
+        var text = $"# {role.DisplayName ?? role.Id}\n\n{role.Description}\n\n"
+                   + string.Format(System.Globalization.CultureInfo.InvariantCulture, permissions, role.Permissions, role.IsInheritable ? inheritable : notInheritable)
+                   + $"\n\n## {mayDo}\n\n";
+        return role.UsagesFrom.Length == 0
+            ? text + noUsages
+            : text + string.Join("\n\n", role.UsagesFrom.Select(source => $"@@(\"/{source.TrimStart('/')}/area/{UsagesArea}/{role.Id}\")"));
     }
 
     /// <summary>The settings tab of any node: who holds roles on this scope (assigned here or above, via groups too).</summary>
