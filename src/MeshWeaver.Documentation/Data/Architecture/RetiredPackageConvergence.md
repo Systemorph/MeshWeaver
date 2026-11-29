@@ -40,8 +40,13 @@ A registry-HTTP source hands the listing's `retired` set to the pass. A **direct
 itself, which reads its own repository with no HTTP hop, or any instance configured with a repository source) reads
 `IPackageSource.ListRetired` beside `ListPackages` (`InstanceAutoRegistrationService.ListDirect`). Until
 2026-11-29 only the HTTP branch declared anything, so the very instance that serves the declaration parked a
-retired package's types at Error on every boot (MeshWeaver#8662, #8529). A declaration that cannot be read declares
-nothing and never withholds the package listing.
+retired package's types at Error on every boot (MeshWeaver#8662, #8529). A declaration that cannot be read — a
+faulted read, or one that completes with no answer at all — declares nothing and never withholds the package
+listing; a returned empty list is "none retired" and is recorded. Only the READ is forgiven: a fault while
+recording a readable declaration surfaces, as it does on the HTTP branch.
+
+The skip runs for every type of a declared partition, including one whose definition did not deserialize: a
+retired package is never compiled, so there is no definition-less compile path left to keep.
 
 The skip is asked FIRST in the compile watcher's dispatch gate, ahead of the adopt-only (`Modules:RequirePrebuilt`)
 and closed-type-set refusals, which log an Error and write the park registry.

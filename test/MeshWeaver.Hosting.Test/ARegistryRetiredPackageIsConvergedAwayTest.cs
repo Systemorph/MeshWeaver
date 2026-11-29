@@ -130,7 +130,7 @@ public class RetiredPackageProofTest
         Assert.Empty(NodeRepoPackageSource.ParseRetired("""{"retired":"Marketing"}"""));
     }
 
-    private sealed class DirectSource(string[] listed, RetiredPackage[]? retired, bool retiredFaults = false) : IPackageSource
+    private sealed class DirectSource(string[] listed, RetiredPackage[]? retired, bool retiredFaults = false, bool retiredEmpty = false) : IPackageSource
     {
         public IObservable<IReadOnlyList<PackageManifest>> ListPackages(string gitRef) =>
             Observable.Return<IReadOnlyList<PackageManifest>>([.. listed.Select(Pkg)]);
@@ -141,7 +141,20 @@ public class RetiredPackageProofTest
         public IObservable<IReadOnlyList<RetiredPackage>> ListRetired(string gitRef) =>
             retiredFaults
                 ? Observable.Throw<IReadOnlyList<RetiredPackage>>(new InvalidOperationException("declaration unreadable"))
-                : Observable.Return<IReadOnlyList<RetiredPackage>>(retired ?? []);
+                : retiredEmpty
+                    ? Observable.Empty<IReadOnlyList<RetiredPackage>>()
+                    : Observable.Return<IReadOnlyList<RetiredPackage>>(retired ?? []);
+    }
+
+    /// <summary>Every <see cref="DirectSource"/> stream is <c>Observable.Return</c>/<c>Throw</c>/<c>Empty</c> on the
+    /// immediate scheduler, so a plain subscribe has its answer (or its error) before it returns — no blocking wait.</summary>
+    private static (IReadOnlyList<PackageManifest>? Packages, Exception? Error) Collect(
+        IObservable<IReadOnlyList<PackageManifest>> listing)
+    {
+        IReadOnlyList<PackageManifest>? packages = null;
+        Exception? error = null;
+        using var _ = listing.Subscribe(p => packages = p, e => error = e);
+        return (packages, error);
     }
 
     /// <summary>#8662 root: the registry instance reads its OWN repository directly, so only the HTTP branch
@@ -151,9 +164,10 @@ public class RetiredPackageProofTest
     {
         RegistryListing? seen = null;
         var source = new DirectSource(["Store"], [new RetiredPackage { Id = "ContainerRegistry", Reason = "gone" }]);
-        var packages = InstanceAutoRegistrationService.ListDirect(source, "main", l => seen = l).Take(1).Wait();
+        var (packages, error) = Collect(InstanceAutoRegistrationService.ListDirect(source, "main", l => seen = l));
 
-        Assert.Equal(["Store"], packages.Select(p => p.Id));
+        Assert.Null(error);
+        Assert.Equal(["Store"], packages!.Select(p => p.Id));
         Assert.NotNull(seen);
         Assert.Equal(["ContainerRegistry"],
             RetiredPackageConvergence.Proven("Plugins", seen!).Select(p => p.PackageId));
@@ -165,15 +179,36 @@ public class RetiredPackageProofTest
     public void ADirectSource_WithNoOrUnreadableDeclaration_ProvesNothingAndStillLists()
     {
         RegistryListing? seen = null;
-        var none = InstanceAutoRegistrationService.ListDirect(new DirectSource(["Store"], null), "main", l => seen = l).Take(1).Wait();
-        Assert.Equal(["Store"], none.Select(p => p.Id));
+        var (none, _) = Collect(InstanceAutoRegistrationService.ListDirect(new DirectSource(["Store"], null), "main", l => seen = l));
+        Assert.Equal(["Store"], none!.Select(p => p.Id));
+        Assert.NotNull(seen);
         Assert.Empty(RetiredPackageConvergence.Proven("Plugins", seen!));
 
         seen = null;
-        var faulted = InstanceAutoRegistrationService.ListDirect(
-            new DirectSource(["Store"], null, retiredFaults: true), "main", l => seen = l).Take(1).Wait();
-        Assert.Equal(["Store"], faulted.Select(p => p.Id));
+        var (faulted, _) = Collect(InstanceAutoRegistrationService.ListDirect(
+            new DirectSource(["Store"], null, retiredFaults: true), "main", l => seen = l));
+        Assert.Equal(["Store"], faulted!.Select(p => p.Id));
         Assert.Null(seen);
+
+        // A declaration that completes with ZERO elements is unreadable too — not "none retired".
+        seen = null;
+        var (empty, _) = Collect(InstanceAutoRegistrationService.ListDirect(
+            new DirectSource(["Store"], null, retiredEmpty: true), "main", l => seen = l));
+        Assert.Equal(["Store"], empty!.Select(p => p.Id));
+        Assert.Null(seen);
+    }
+
+    /// <summary>Only the declaration READ is forgiven: a fault while RECORDING a readable declaration is not
+    /// conflated with an unreadable one — it surfaces, exactly as on the registry-HTTP branch.</summary>
+    [Fact]
+    public void ADirectSource_RecordingFault_IsNotSwallowed()
+    {
+        var source = new DirectSource(["Store"], [new RetiredPackage { Id = "ContainerRegistry", Reason = "gone" }]);
+        var (packages, error) = Collect(InstanceAutoRegistrationService.ListDirect(
+            source, "main", _ => throw new InvalidOperationException("ledger write failed")));
+
+        Assert.Null(packages);
+        Assert.IsType<InvalidOperationException>(error);
     }
 
     [Fact]

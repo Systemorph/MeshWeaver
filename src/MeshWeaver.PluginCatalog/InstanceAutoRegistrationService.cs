@@ -2500,10 +2500,19 @@ public sealed class InstanceAutoRegistrationService(
         IPackageSource source, string gitRef, Action<RegistryListing> onListed) =>
         source.ListPackages(gitRef).SelectMany(packages =>
             source.ListRetired(gitRef).Take(1)
-                .Do(retired => onListed(new RegistryListing { Packages = packages, Retired = retired }))
-                .Select(_ => packages)
-                .Catch((Exception _) => Observable.Return(packages))
-                .DefaultIfEmpty(packages));
+                .Select(retired => (IReadOnlyList<RetiredPackage>?)retired)
+                // Only the READ is forgiven: a faulted declaration and one that completes with ZERO
+                // elements are both "unreadable" (null) and declare nothing. A returned empty list is
+                // "none retired" and IS recorded. A fault while RECORDING (onListed) is not caught here —
+                // it propagates exactly as it does on the registry-HTTP branch.
+                .Catch((Exception _) => Observable.Return<IReadOnlyList<RetiredPackage>?>(null))
+                .DefaultIfEmpty(null)
+                .Do(retired =>
+                {
+                    if (retired is not null)
+                        onListed(new RegistryListing { Packages = packages, Retired = retired });
+                })
+                .Select(_ => packages));
 
     /// <summary>
     /// <paramref name="selected"/> plus everything it transitively REQUIRES that the catalog can
