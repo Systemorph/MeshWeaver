@@ -1,4 +1,5 @@
 ﻿using MeshWeaver.Data;
+using MeshWeaver.Layout;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
@@ -42,6 +43,10 @@ public static class RoleNodeType
             .AddMeshDataSource(source => source
                 .WithContentType<Role>())
             .AddDefaultLayoutAreas()
+            // the role's own page: what it is, what it may do, who holds it (Doc/Architecture/RoleChecks)
+            .AddLayout(layout => layout
+                .WithDefaultArea(RoleAreas.RolePageArea)
+                .WithNodePage(RoleAreas.RolePageArea, RoleAreas.RolePage))
     };
 
     // Inline SVGs for the four built-in roles — rendered directly by MeshNodeImageHelper.IsInlineSvg.

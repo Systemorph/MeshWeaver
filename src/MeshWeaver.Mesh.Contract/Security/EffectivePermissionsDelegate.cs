@@ -23,6 +23,18 @@ public delegate IObservable<Permission> EffectivePermissionsDelegate(
     IMessageHub hub, string nodePath, string userId);
 
 /// <summary>
+/// Delegate that answers, live, whether <paramref name="userId"/> holds ANY of the roles
+/// <paramref name="roleIds"/> at <paramref name="nodePath"/> (one fold for the set). Configured alongside
+/// <see cref="EffectivePermissionsDelegate"/> by
+/// <see cref="MessageHubPermissionExtensions.AddRowLevelSecurity"/> — the RLS implementation is
+/// <see cref="PermissionEvaluator.HoldsAnyRole"/>, which reads the SAME role fold the permissions come
+/// from. Without RLS the default answers <c>true</c> (no gating), symmetric with
+/// <see cref="MessageHubPermissionExtensions.DefaultEvaluator"/>.
+/// </summary>
+public delegate IObservable<bool> HeldRoleDelegate(
+    IMessageHub hub, string nodePath, string userId, IReadOnlyCollection<string> roleIds);
+
+/// <summary>
 /// <see cref="MessageHubConfiguration"/> extension for injecting an
 /// <see cref="EffectivePermissionsDelegate"/>. Same shape as
 /// <c>config.WithType&lt;T&gt;()</c> / <c>config.WithRequestTimeout(...)</c>
@@ -38,7 +50,23 @@ public static class MessageHubPermissionExtensions
     /// returns <see cref="Permission.All"/>.
     /// </summary>
     public static MessageHubConfiguration AddRowLevelSecurity(this MessageHubConfiguration config)
-        => config.WithPermissionEvaluator(PermissionEvaluator.GetEffectivePermissions);
+        => config.WithPermissionEvaluator(PermissionEvaluator.GetEffectivePermissions)
+            .WithHeldRoleEvaluator(PermissionEvaluator.HoldsAnyRole);
+
+    /// <summary>
+    /// Inject a custom <see cref="HeldRoleDelegate"/> (tests / non-standard evaluators).
+    /// </summary>
+    public static MessageHubConfiguration WithHeldRoleEvaluator(
+        this MessageHubConfiguration config,
+        HeldRoleDelegate evaluator)
+    {
+        ArgumentNullException.ThrowIfNull(evaluator);
+        return config.Set(evaluator);
+    }
+
+    /// <summary>Default held-role evaluator: no RLS, every role held everywhere.</summary>
+    public static readonly HeldRoleDelegate DefaultHeldRoleEvaluator =
+        (_, _, _, _) => Observable.Return(true);
 
     /// <summary>
     /// Lower-level overload: inject a custom <see cref="EffectivePermissionsDelegate"/>
