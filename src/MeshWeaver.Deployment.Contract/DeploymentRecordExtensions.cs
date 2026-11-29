@@ -810,6 +810,15 @@ public static class DeploymentRecordExtensions
         };
     }
 
+    /// <summary>
+    /// OBSOLETE forwarder, removed in 4ba41fe5da and restored so in-mesh source compiled against the older
+    /// surface still builds within major 4: <paramref name="heavy"/> is <c>coding</c>, <paramref name="standard"/>
+    /// is <c>reasoning</c>, <paramref name="light"/> is <c>chat</c>. Use <see cref="TierModels"/>.
+    /// </summary>
+    [Obsolete("Tiers(heavy, standard, light, utility) was removed in 4ba41fe5da; use TierModels(chat, reasoning, coding, utility, review).", error: false)]
+    public static AiProviders Tiers(this AiProviders a, string? heavy = null, string? standard = null, string? light = null, string? utility = null) =>
+        a.TierModels(chat: light, reasoning: standard, coding: heavy, utility: utility);
+
     private static ModelProvider Provider(ModelProvider? current, IEnumerable<string> models, string? endpoint, int? order, bool? enabled)
     {
         var p = current ?? new ModelProvider();
