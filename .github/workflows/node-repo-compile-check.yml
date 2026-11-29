@@ -582,6 +582,52 @@ jobs:
           # state this input exists to leave.
           [ "$added" -gt 0 ] || { echo "::error::external modules were requested but none were added — the artifact pattern matched nothing and no registry bundle was fetched."; exit 1; }
           echo "reference set topped up from $added module bundle(s): $(find refs -name 'MeshWeaver.*.dll' | wc -l) assemblies"
+      # 🚨 CROSS-REPOSITORY SHARED SOURCE. A NodeType may declare `shared=@X/Source` where X ships
+      # from ANOTHER repository (MeshWeaver.Reinsurance's Underwriting/Submission → MeshWeaver.Plugins'
+      # Process/Source); the mesh resolves it against whatever installed X. compile-check.py resolved
+      # `@X/…` only inside this tree, so the type compiled a short set and failed CS0246 on
+      # `ProcessRule<>` (Reinsurance PR #343, 2026-11-28). The named subtrees are staged here from the
+      # SAME sealed publication the modules above come from (upstream-seed + registry — no new
+      # credential, and never a second, newer copy of the upstream), and compile-check.py resolves
+      # them through MW_UPSTREAM_SOURCES. A spec that cannot be staged is left unresolved, and
+      # compile-check.py fails the type RED naming it; an unreadable publication is RED here.
+      - name: "Cross-repository sources: stage the upstream source a NodeType names"
+        if: inputs.executor != 'host'
+        env:
+          REGISTRY_URL: ${{ inputs.registry-url }}
+          REGISTRY_KEY: ${{ secrets.registry-key }}
+          SEAL_UPSTREAMS: ${{ inputs.upstream-seed }}
+          IDENTITY: ${{ steps.image.outputs.identity }}
+          PLATFORM_REF: ${{ inputs.platform-ref }}
+        run: |
+          set -euo pipefail
+          SCRIPT="$RUNNER_TEMP/upstream-sources.py"
+          [ -n "${PLATFORM_REF:-}" ] || { echo "::error::platform-ref is empty — upstream-sources.py has no ref to be fetched at"; exit 1; }
+          "$RUNNER_TEMP/mw-core-file" "${PLATFORM_REF}" ".github/scripts/upstream-sources.py" > "$SCRIPT" \
+            || { echo "::error::could not fetch upstream-sources.py at ${PLATFORM_REF} from Systemorph/MeshWeaver"; exit 1; }
+          OUT="$RUNNER_TEMP/upstream-sources"
+          # Set (possibly EMPTY) either way: an empty value tells compile-check.py "no upstream root",
+          # never "look for a sibling checkout" — that fallback is for a developer's machine.
+          echo "MW_UPSTREAM_SOURCES=" >> "$GITHUB_ENV"
+          needed="$(python3 "$SCRIPT" needed --repo repo)"
+          if [ -z "$needed" ]; then
+            echo "no NodeType names another repository's source — nothing to stage"
+            exit 0
+          fi
+          printf 'cross-repository sources named by this tree:\n%s\n' "$needed"
+          if [ -z "${SEAL_UPSTREAMS:-}" ] || [ -z "${REGISTRY_URL:-}" ]; then
+            echo "::warning title=Cross-repository source not staged::this lane has no upstream-seed + registry-url to take the upstream source from, so each spec above is RED in the compile below. Pass upstream-seed (the publication that ships the package) and registry-url."
+            exit 0
+          fi
+          rc=0
+          python3 "$SCRIPT" stage --repo repo --out "$OUT" --registry-url "$REGISTRY_URL" \
+            --identity "$IDENTITY" --upstreams "$SEAL_UPSTREAMS" || rc=$?
+          case "$rc" in
+            0) ;;
+            1) echo "::warning::some cross-repository sources could not be staged (named above) — compile-check.py fails each type that names one" ;;
+            *) echo "::error::upstream-sources.py exited $rc — the publication could not be read; refusing to compile a set that would silently lack the upstream source"; exit 1 ;;
+          esac
+          echo "MW_UPSTREAM_SOURCES=$OUT" >> "$GITHUB_ENV"
       # 🚨 ONE implementation, every repo ("centralize scripts as best as possible"): the check
       # runs the PLATFORM's compile-check.py at the pinned ref — the caller keeps only its
       # allow-file (policy). Fetched exactly like compose-sealed-modules.sh above: asserted RED
