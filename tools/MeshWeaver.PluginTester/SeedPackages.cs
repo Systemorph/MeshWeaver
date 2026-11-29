@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Text;
 using MeshWeaver.GitSync;
 using MeshWeaver.Plugin.Packaging;
+using MeshWeaver.PluginCatalog;
 
 namespace MeshWeaver.PluginTester;
 
@@ -102,6 +103,48 @@ public static class SeedPackages
                 .ToImmutableList(),
         };
         return new Materialized(merged, ids);
+    }
+
+    /// <summary>
+    /// The UPSTREAM packages this gate must install: those reachable from the repo's OWN packages
+    /// over <see cref="LocalNodeRepo.DependencyMap"/> — the runtime's one reader of the three edge
+    /// kinds (<c>requires</c>, source/tests queries, nodeType-by-path). Pure.
+    ///
+    /// <para>🚨 <b>Why not every bundle of the seed.</b> An upstream publication carries every package
+    /// its repo publishes, and each one was installed — sequentially — although nothing here
+    /// depends on most of them. Measured 2026-11-29 on MeshWeaver.Reinsurance PR run 46170599971: a
+    /// shard whose own mount was 6 packages installed <b>51</b> upstream packages (AppleMusic,
+    /// Games, ThreeBody, TvHome, …) for 87 s of its 122 s mesh time, while the runtime closure of all
+    /// 16 Reinsurance packages reaches 10 of those 51. That cost grew with every package the
+    /// UPSTREAM added — a satellite's gate time followed another repo's size, not its own change.</para>
+    ///
+    /// <para>Nothing loses a verdict: an upstream package is installed, never gated, here (see
+    /// <see cref="PluginGateRunner"/>). A package of this repo that needs an upstream it reaches by
+    /// no edge fails its install or render LOUDLY ("NodeType(s) not registered") — an undeclared
+    /// dependency named, never a silent pass.</para>
+    /// </summary>
+    /// <param name="packages">Every discovered package of the merged snapshot.</param>
+    /// <param name="snapshot">The merged snapshot they were discovered in.</param>
+    /// <param name="upstreamIds">The ids <see cref="Materialize"/> added from the seed.</param>
+    public static ImmutableHashSet<string> NeededUpstream(
+        IReadOnlyList<PackageManifest> packages, RepoSnapshot snapshot,
+        ImmutableHashSet<string> upstreamIds)
+    {
+        if (upstreamIds.Count == 0)
+            return upstreamIds;
+        var edges = LocalNodeRepo.DependencyMap(packages, snapshot);
+        var reached = new HashSet<string>(StringComparer.Ordinal);
+        var frontier = new Stack<string>(
+            packages.Select(p => p.Id).Where(id => !upstreamIds.Contains(id)));
+        while (frontier.Count > 0)
+        {
+            if (!edges.TryGetValue(frontier.Pop(), out var direct))
+                continue;
+            foreach (var dependency in direct)
+                if (reached.Add(dependency))
+                    frontier.Push(dependency);
+        }
+        return upstreamIds.Where(reached.Contains).ToImmutableHashSet(StringComparer.Ordinal);
     }
 
     // The SAME strict UTF-8 classification LocalNodeRepo applies to the repo's own files — which
