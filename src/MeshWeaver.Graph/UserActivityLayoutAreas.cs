@@ -301,8 +301,18 @@ public static class UserActivityLayoutAreas
         // ContentAs (not `as User`): the owner-node stream alternates typed↔JsonElement↔null frames.
         var body = ownerNode.ContentAs<User>(options)?.Body;
         var markdown = string.IsNullOrWhiteSpace(body) ? UserWelcomeMarkdown(ownerName, locale) : body!;
-        return Controls.Markdown(markdown) with { NodePath = nodePath };
+        // HomeClass marks the page as THE home so the GUI can lay it out as one centred column (the
+        // node page's own stack aligns its children to the start, which left the home flush left on a
+        // wide window). A class, not a style: the layout belongs to the GUI (core carries no GUI technology).
+        return Controls.Markdown(markdown).WithClass(HomeClass) with { NodePath = nodePath };
     }
+
+    /// <summary>
+    /// The CSS class the owner home page carries — default template and authored <see cref="User.Body"/>
+    /// alike. The GUI centres a <c>.markdown-body</c> with this class in one column of bounded width
+    /// (Doc/Architecture/AppsHome, "Layout"). Renaming it breaks that rule in every client.
+    /// </summary>
+    public const string HomeClass = "mw-home";
 
     /// <summary>
     /// The default home page shown until the owner authors their own <see cref="User.Body"/> — and
