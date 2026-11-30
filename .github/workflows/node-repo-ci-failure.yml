@@ -3,7 +3,7 @@ name: Node repo ci-failure ledger (reusable)
 # ♻️ REUSABLE (workflow_call) — a red `main` gets ONE issue and ONE signed event; a green one closes it.
 #
 # Maintainer, 2026-09-12: "put the ci-failure on all repos, in main; triaging is done by
-# systemorph-com (the control instance control.systemorph.com); communicate via MCP — open a thread
+# systemorph-com (the control instance); communicate via MCP — open a thread
 # with a triage agent; pool such connections by portal."
 #
 # Every satellite (MeshWeaver.Plugins, .SocialMedia, .Reinsurance, .Education, .Manufacturing)
@@ -31,8 +31,9 @@ name: Node repo ci-failure ledger (reusable)
 # Self-tested.
 #
 # 🚨 NOTHING IS SIGNED FOR AN ARBITRARY URL. Before the ledger writes and before curl runs, the
-# script validates `control-webhook-url` (`--check-url`, self-tested): https, host equal to
-# `control-webhook-host` (default control.systemorph.com), path under /api/hooks/. A red naming the
+# script validates `control-webhook-url` (`--check-url`, self-tested): https, host AND base path equal
+# to `control-webhook-host` (default hooks.meshweaver.cloud/control — the incoming gate's proxy target
+# for the control instance, which has no public route of its own), path under <base>/api/hooks/. A red naming the
 # offending URL otherwise — an HMAC over the event sent to whatever a variable happened to hold is
 # a credential handed to that host.
 #
@@ -151,12 +152,12 @@ name: Node repo ci-failure ledger (reusable)
 #       control-webhook-secret: ${{ secrets.CONTROL_WEBHOOK_SECRET }}
 #
 # The effective `CONTROL_WEBHOOK_URL` (repo override or org variable) and `CONTROL_WEBHOOK_SECRET`
-# (org secret) must point at https://control.systemorph.com/api/hooks/Hosting/PlatformBuilds —
+# (org secret) must point at https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds —
 # the same inbox the build fact and the publication records go to. `failed-jobs` may be left out: the
 # lane lists the run's failed jobs itself (that is what `actions: read` is for). Pass it only when the
 # caller has a better list than "every job that concluded failure". `control-webhook-host` defaults
-# to control.systemorph.com and is the host `control-webhook-url` MUST resolve to; override it only for
-# a control instance that is not control.systemorph.com.
+# to hooks.meshweaver.cloud/control and is the host + base path `control-webhook-url` MUST sit under;
+# override it only for a control instance reached through another base.
 #
 # 🚨 A satellite's `gates-executed` job (the one that counts how many gate jobs actually ran) must NOT
 # count these two: they are conditional on `main` and skipped on every pull request, so counting them
@@ -237,16 +238,18 @@ on:
         type: string
         default: sev:H
       control-webhook-url:
-        description: The control portal's triage inbox — pass vars.CONTROL_WEBHOOK_URL (https://control.systemorph.com/api/hooks/Hosting/PlatformBuilds).
+        description: The control portal's triage inbox — pass vars.CONTROL_WEBHOOK_URL (https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds).
         required: true
         type: string
       control-webhook-host:
         description: >-
-          The host `control-webhook-url` must point at. The lane refuses to sign an event for any
-          other host, any non-https scheme, or any path outside /api/hooks/.
+          The host `control-webhook-url` must point at, with the base path it must sit under
+          (`host/base`: the incoming gate's proxy target for the control instance). The lane refuses
+          to sign an event for any other host or base, any non-https scheme, or any path outside
+          <base>/api/hooks/.
         required: false
         type: string
-        default: control.systemorph.com
+        default: hooks.meshweaver.cloud/control
       scripts-ref:
         description: >-
           The Systemorph/MeshWeaver ref this lane's ledger script is fetched at. Pin it beside the
@@ -308,9 +311,9 @@ jobs:
           set -euo pipefail
           missing=()
           [ -n "${GH_TOKEN:-}" ]               || missing+=("secrets.github-token           the caller's secrets.GITHUB_TOKEN — forward it as \`secrets: github-token:\` = secrets.GITHUB_TOKEN with \`permissions: {contents: read, issues: write, actions: read}\` on the caller job")
-          [ -n "${CONTROL_WEBHOOK_URL:-}" ]    || missing+=("inputs.control-webhook-url      pass vars.CONTROL_WEBHOOK_URL — repo override or org variable, https://control.systemorph.com/api/hooks/Hosting/PlatformBuilds (Settings → Secrets and variables → Actions → Variables)")
+          [ -n "${CONTROL_WEBHOOK_URL:-}" ]    || missing+=("inputs.control-webhook-url      pass vars.CONTROL_WEBHOOK_URL — repo override or org variable, https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds (Settings → Secrets and variables → Actions → Variables)")
           [ -n "${CONTROL_WEBHOOK_SECRET:-}" ] || missing+=("secrets.control-webhook-secret  pass secrets.CONTROL_WEBHOOK_SECRET — org secret, scoped to the fleet repos, byte-identical to the control instance's Hosting:PlatformWebhookSecret (Settings → Secrets and variables → Actions → Secrets, at the ORG; it has NO Dependabot-store copy, and this lane is never reachable from a pull request)")
-          [ -n "${CONTROL_WEBHOOK_HOST:-}" ]   || missing+=("inputs.control-webhook-host     the host control-webhook-url must point at (default control.systemorph.com) — an empty host would let any URL through")
+          [ -n "${CONTROL_WEBHOOK_HOST:-}" ]   || missing+=("inputs.control-webhook-host     the host + base path control-webhook-url must sit under (default hooks.meshweaver.cloud/control) — an empty host would let any URL through")
           [ -n "${RUN_ID:-}" ]                 || missing+=("inputs.run                      github.run_id")
           [ -n "${RUN_URL:-}" ]                || missing+=("inputs.run-url                  github.server_url/github.repository/actions/runs/github.run_id")
           [ -n "${SHA:-}" ]                    || missing+=("inputs.sha                      github.sha")

@@ -323,9 +323,8 @@ def fetch(a: argparse.Namespace) -> int:
         bf = _load("build_follow", "build-follow.py")
         rf = _load("build_artifacts_fetch", "build-artifacts-fetch.py")
         hsr = _load("host_shard_results", "host-shard-results.py")
-        p = urllib.parse.urlparse(a.api_url)
         http = bf.Http()
-        audience = a.audience or f"{p.scheme}://{p.netloc}"
+        audience = a.audience or bf.default_audience(a.api_url)
 
         def mint() -> str:
             try:

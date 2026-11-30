@@ -265,12 +265,16 @@ def safe_url(raw: str) -> str:
 
 
 def api_url_of(i: Inputs) -> str:
-    """The build API base: the explicit override, else the inbox's origin + /api/builds. '' = none."""
+    """The build API base: the explicit override, else the inbox's BASE + /api/builds. '' = none.
+    The base is everything before `/api/hooks/` — the origin, or the origin plus a path when the
+    instance is reached through the incoming gate's proxy target (`https://hooks.meshweaver.cloud/control`:
+    the control instance has no public route of its own), so a base path is kept, never dropped."""
     raw = (i.build_api or "").strip().rstrip("/")
     if not raw and i.queue_url:
         try:
             p = urllib.parse.urlparse(i.queue_url.strip())
-            raw = f"{p.scheme}://{p.netloc}/api/builds" if p.scheme and p.netloc else ""
+            base, sep, _ = p.path.partition("/api/hooks/")
+            raw = f"{p.scheme}://{p.netloc}{base}/api/builds" if p.scheme and p.netloc and sep else ""
         except ValueError:
             raw = ""
     return safe_url(raw) if raw else ""
@@ -1072,6 +1076,11 @@ def self_test() -> int:
     # 4. the override wins over the derived base
     d = decide(with_(build_api="https://ops.example.com/api/builds/"), host_q, ok_post)
     check("api/the explicit base wins, trailing slash dropped", d.api_url == "https://ops.example.com/api/builds", d)
+    gated = with_(build_api="", queue_url="https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds")
+    check("api/an inbox behind the gate's proxy target keeps its base path",
+          api_url_of(gated) == "https://hooks.meshweaver.cloud/control/api/builds", api_url_of(gated))
+    check("api/an inbox URL that is not under /api/hooks/ derives no API",
+          api_url_of(with_(build_api="", queue_url="https://ops.example.com/x")) == "")
     # 5. malformed inputs are refused, never guessed
     for bad in (with_(sha="abc"), with_(channel="Latest Channel")):  # malformed, not merely non-latest
         try:

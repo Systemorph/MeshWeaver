@@ -111,14 +111,16 @@ on:
         required: true
         type: string
       control-webhook-url:
-        description: The control portal's signed inbox — pass vars.CONTROL_WEBHOOK_URL (https://control.systemorph.com/api/hooks/Hosting/PlatformBuilds).
+        description: The control portal's signed inbox — pass vars.CONTROL_WEBHOOK_URL (https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds).
         required: true
         type: string
       control-webhook-host:
-        description: The host control-webhook-url must point at; nothing is signed for any other.
+        description: >-
+          The host control-webhook-url must point at, with the base path it must sit under (`host/base`:
+          the incoming gate's proxy target for the control instance); nothing is signed for any other.
         required: false
         type: string
-        default: control.systemorph.com
+        default: hooks.meshweaver.cloud/control
       scripts-ref:
         description: The Systemorph/MeshWeaver ref the scripts are fetched at; pin it beside the `uses:` sha.
         required: false
@@ -173,7 +175,7 @@ jobs:
           [ -n "${MESH_URL:-}" ]               || missing+=("inputs.mesh-url             pass vars.MW_TRIAGE_URL (https://<control instance>)")
           [ -n "${NAMESPACE:-}" ]              || missing+=("inputs.triage-namespace     pass vars.MW_TRIAGE_NAMESPACE (the service user's <user>/Feedback)")
           [ -n "${WEBHOOK_URL:-}" ]            || missing+=("inputs.control-webhook-url  pass vars.CONTROL_WEBHOOK_URL (the control inbox, …/api/hooks/Hosting/PlatformBuilds)")
-          [ -n "${WEBHOOK_HOST:-}" ]           || missing+=("inputs.control-webhook-host the host the inbox URL must name (default control.systemorph.com)")
+          [ -n "${WEBHOOK_HOST:-}" ]           || missing+=("inputs.control-webhook-host the host + base path the inbox URL must sit under (default hooks.meshweaver.cloud/control)")
           [ -n "${MW_TRIAGE_TOKEN:-}" ]        || missing+=("secrets.triage-token        pass secrets.MW_TRIAGE_TOKEN (the service user's mesh API token on the control instance)")
           [ -n "${CONTROL_WEBHOOK_SECRET:-}" ] || missing+=("secrets.control-webhook-secret pass secrets.CONTROL_WEBHOOK_SECRET (org secret)")
           [ -n "${SCRIPTS_REF:-}" ]            || missing+=("inputs.scripts-ref          the Systemorph/MeshWeaver ref the scripts are fetched at (default main)")
