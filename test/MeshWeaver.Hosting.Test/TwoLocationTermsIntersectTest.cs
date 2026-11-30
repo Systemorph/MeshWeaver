@@ -62,6 +62,33 @@ public class TwoLocationTermsIntersectTest
         parsed.Scope.Should().Be(QueryScope.Exact);
     }
 
+    /// <summary>
+    /// MeshWeaver#8699: the viewer had typed <c>path:</c> and not yet its value. The empty exact node
+    /// was the narrowest term, became the anchor, and the query named no partition — Postgres fanned
+    /// it out over every schema and logged <c>UnanchoredQueryException</c>. The concrete term walks;
+    /// the empty one stays a filter, so the answer is the honest (empty) intersection.
+    /// </summary>
+    [Theory]
+    [InlineData("namespace:Doc/GUI nodeType:Markdown path:", "Doc/GUI", QueryScope.Children)]
+    [InlineData("path: namespace:Doc/GUI nodeType:Markdown", "Doc/GUI", QueryScope.Children)]
+    [InlineData("namespace:Doc/GUI scope:descendants nodeType:Markdown path:", "Doc/GUI", QueryScope.Descendants)]
+    [InlineData("path:Doc/GUI/LayoutGrid namespace:", "Doc/GUI/LayoutGrid", QueryScope.Exact)]
+    public void AHalfTypedLocationNeverBecomesTheAnchor(string query, string path, QueryScope scope)
+    {
+        var parsed = Parse(query);
+
+        parsed.Path.Should().Be(path, $"'{query}': the concrete location is the walk");
+        parsed.Scope.Should().Be(scope);
+        parsed.IsSufficientlySpecified().Should().BeTrue("a query with a concrete location is anchored — never a fan-out");
+    }
+
+    [Fact]
+    public void AnEmptyLocationAloneStaysUnanchored()
+    {
+        Parse("nodeType:Markdown path:").IsSufficientlySpecified().Should().BeFalse(
+            "nothing names a partition, and the fan-out guard must still see that");
+    }
+
     [Fact]
     public void ATypedNamespaceNarrowsTheHiddenOne_NeverReplacesIt()
     {
@@ -112,6 +139,8 @@ public class TwoLocationTermsIntersectTest
     [InlineData("namespace:Doc/GUI nodeType:Agent path:Doc/GUI/LayoutGrid", new string[0])]
     [InlineData("basePath:Doc/* path:Doc/GUI/LayoutGrid", new[] { "LayoutGrid" })]
     [InlineData("basePath:Elsewhere/* path:Doc/GUI/LayoutGrid", new string[0])]
+    // A half-typed `path:` (#8699) is anchored by the hidden namespace and still constrains: nothing.
+    [InlineData("namespace:Doc/GUI nodeType:Markdown path:", new string[0])]
     public async Task TheProviderAnswersTheIntersection(string query, string[] expected)
     {
         var provider = await Provider(TestContext.Current.CancellationToken);
