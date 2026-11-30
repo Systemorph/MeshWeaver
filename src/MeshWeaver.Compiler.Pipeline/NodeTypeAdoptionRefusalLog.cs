@@ -48,6 +48,25 @@ namespace MeshWeaver.Graph.Configuration;
 public sealed class NodeTypeAdoptionRefusalLog(IServiceProvider services)
 {
     private readonly ConcurrentDictionary<(string Site, string NodeTypePath, string RecordIdentity, bool CanCompileLocally), byte> reported = new();
+    private readonly ConcurrentDictionary<(string NodeTypePath, string HeldMvid, string IncomingMvid), byte> heldRefusals = new();
+
+    /// <summary>
+    /// 🚨 Whether a held-build REFUSAL (<c>PrebuiltAssemblySeeder.HeldBuildOutranks</c>) is a NEW fact
+    /// on this process and must be said at Information — fb-692a83c7. The refusal itself is right;
+    /// repeating it was not: every bundle pass, boot sweep and compile-watcher wake re-offers the SAME
+    /// bytes to the SAME held build, and the build instance wrote 908 identical lines in 24 h for ten
+    /// NodeTypes (one of them every 2-5 minutes). The key is the NodeType, the bytes the record holds
+    /// (<c>LatestAssemblyMvid</c>) and the bytes offered: new bytes on either side are a new fact and
+    /// are reported again; the same pair is reported once and goes to Debug after that. The record's
+    /// VERSION is deliberately not in the key — a hold re-stamps it without changing either set of
+    /// bytes, which is the series that flooded.
+    /// </summary>
+    /// <param name="nodeTypePath">The NodeType whose held build refused the bundle.</param>
+    /// <param name="heldMvid">The MVID of the bytes the record holds, or null.</param>
+    /// <param name="incomingMvid">The MVID of the bundle's bytes, or null.</param>
+    /// <returns><see langword="true"/> the first time this (type, held bytes, offered bytes) is seen.</returns>
+    public bool FirstHeldBuildRefusal(string nodeTypePath, string? heldMvid, string? incomingMvid)
+        => heldRefusals.TryAdd((nodeTypePath, heldMvid ?? string.Empty, incomingMvid ?? string.Empty), 0);
 
     /// <summary>
     /// Whether a refusal on this mesh is healed here by a local compile — the inverse of

@@ -394,6 +394,36 @@ public sealed class PluginBundleClient
         _closedTypeSet ? AdoptNothingOnAClosedTypeSet(pluginId) : AdoptFromRegistry(pluginId);
 
     /// <summary>
+    /// 🚨 Adopts <paramref name="pluginId"/>'s bundle from the registry's SEALED download
+    /// (<see cref="SealedBundleUrl"/>) — the route a NodeType held for a bundle needs, because the
+    /// ordinary route cannot lift its hold on the registry's own lane.
+    ///
+    /// <para><b>Why the ordinary route is not enough</b> (fb-692a83c7, measured 2026-11-30 on the
+    /// build instance). A consumer that shares the registry's framework identity is served the
+    /// registry's OWN build of each NodeType, which carries no source fingerprint and the module
+    /// version the REGISTRY built it at. A <c>StaleAdopted</c> hold lifts only on a bundle whose
+    /// fingerprint equals the consumer's live source (<c>PrebuiltAssemblySeeder.HeldBuildOutranks</c>),
+    /// so every <c>Hosting/*</c> type there was refused on every pass — 908 refusals in 24 h of a
+    /// fingerprint-less 4.5.59/4.5.61 bundle — while the bake sealed for that identity sat on the
+    /// registry's share. The sealed download serves exactly that bake, fingerprints included.</para>
+    ///
+    /// <para>Emits the number of assemblies adopted, or <c>null</c> when the registry served no sealed
+    /// bundle (a 404: nothing sealed lists the package, or a registry that predates the route), so the
+    /// caller can fall back to <see cref="Adopt"/>. A served bundle is judged by the same per-assembly
+    /// gates as every adoption; a fingerprint that still disagrees is refused by name and the hold
+    /// stands. Cold.</para>
+    /// </summary>
+    /// <param name="pluginId">The package.</param>
+    /// <param name="version">The version the index advertises for it.</param>
+    public IObservable<int?> AdoptSealed(string pluginId, string version) =>
+        _closedTypeSet
+            ? Observable.Return<int?>(null)
+            : DownloadOverHttpAt(pluginId, version, SealedBundleUrl(pluginId, version), sealedDownload: true)
+                .SelectMany(result => result.Bytes is null
+                    ? Observable.Return<int?>(null)
+                    : SeedAll(pluginId, result.Bytes).Select(adopted => (int?)adopted));
+
+    /// <summary>
     /// 🚨 <b>A closed type set has nothing to adopt, and that is not a miss.</b> The seeder already
     /// refuses every NodeType on such a process (<c>PrebuiltAssemblySeeder.SeedDetailed</c> answers
     /// <c>NotSeeded</c>), and the activation path compiles none in its place — the type set is the
@@ -1357,14 +1387,20 @@ public sealed class PluginBundleClient
     /// without an archive that also has to seed.
     /// </summary>
     internal IObservable<FetchResult> DownloadOverHttp(string pluginId, string version) =>
+        // 🚨 The consumer asks IN ITS OWN LANE (#1751): the registry resolves each NodeType's
+        // assembly through that type's Release node for exactly this (identity, architecture)
+        // pair, so a deployment whose lane is not the registry's own can still be served the
+        // moment a bake for its lane is recorded. Omitting them would make the registry answer
+        // for ITS lane and silently hand back bytes this instance must then decline.
+        DownloadOverHttpAt(pluginId, version, BundleUrl(pluginId, version), sealedDownload: false);
+
+    /// <summary>
+    /// One HTTP bundle transfer from <paramref name="url"/> — the ordinary route or the sealed
+    /// download (<see cref="SealedBundleUrl"/>), which differ only in the URL and in what a 404 means.
+    /// </summary>
+    private IObservable<FetchResult> DownloadOverHttpAt(string pluginId, string version, string url, bool sealedDownload) =>
         _credential.SelectMany(token => _httpPool.Invoke(async ct =>
         {
-            // 🚨 The consumer asks IN ITS OWN LANE (#1751): the registry resolves each NodeType's
-            // assembly through that type's Release node for exactly this (identity, architecture)
-            // pair, so a deployment whose lane is not the registry's own can still be served the
-            // moment a bake for its lane is recorded. Omitting them would make the registry answer
-            // for ITS lane and silently hand back bytes this instance must then decline.
-            var url = BundleUrl(pluginId, version);
             using var request = Request(token, HttpMethod.Get, url);
             // 🚨 CONDITIONAL: the registry's archive for this URL is content-addressed and stated with
             // a strong ETag, so when this instance already holds those bytes it asks only whether
@@ -1390,6 +1426,19 @@ public sealed class PluginBundleClient
                 // The held body vanished between the tag read and now: a transient, the next fetch is unconditional.
                 return new FetchResult(null, BundleAdoptionKind.FetchFailed,
                     $"HTTP 304 from {_registryUrl} but the local copy could not be read", Transient: true);
+            }
+
+            if (receipt.Status == System.Net.HttpStatusCode.NotFound && sealedDownload)
+            {
+                // Not a miss of the package: the registry seals nothing for this identity that lists
+                // it, or predates the sealed download altogether. The caller takes the ordinary route.
+                _logger?.LogInformation(
+                    "Sealed bundle for {Plugin}@{Version}: {Registry} serves none for {Identity}/{Architecture} "
+                    + "(HTTP 404 — nothing sealed lists the package, or the registry predates the sealed download)",
+                    pluginId, version, _registryUrl, PrebuiltAssemblySeeder.LiveFrameworkMvid, ReleaseArchitecture.Live);
+                return new FetchResult(null, BundleAdoptionKind.NotServed,
+                    $"{_registryUrl} seals nothing for {PrebuiltAssemblySeeder.LiveFrameworkMvid}/"
+                    + $"{ReleaseArchitecture.Live} that lists {pluginId}");
             }
 
             if (receipt.Status == System.Net.HttpStatusCode.NotFound)
@@ -1440,8 +1489,23 @@ public sealed class PluginBundleClient
     /// architecture, line) — the one spelling the download and the body cache share, so a tag held
     /// for it is the tag of exactly these bytes.
     /// </summary>
-    private string BundleUrl(string pluginId, string version) =>
-        $"{_registryUrl}{RoutePrefix}/{Uri.EscapeDataString(pluginId)}"
+    private string BundleUrl(string pluginId, string version) => BundleUrl(pluginId, version, segment: null);
+
+    /// <summary>
+    /// The registry's SEALED download for one version (<c>{prefix}/sealed/{plugin}/{version}</c>, the
+    /// registry's <c>PluginBundleEndpoints.SealedDownloadSegment</c>), asked in this instance's lane:
+    /// only the bytes a publication sealed for this framework identity, with the source fingerprints
+    /// their producer wrote — never the registry's own build. See <see cref="AdoptSealed"/>.
+    /// </summary>
+    internal string SealedBundleUrl(string pluginId, string version) => BundleUrl(pluginId, version, SealedSegment);
+
+    /// <summary>The path segment of the registry's sealed download route.</summary>
+    internal const string SealedSegment = "sealed";
+
+    private string BundleUrl(string pluginId, string version, string? segment) =>
+        $"{_registryUrl}{RoutePrefix}"
+        + (segment is null ? "" : "/" + segment)
+        + $"/{Uri.EscapeDataString(pluginId)}"
         + $"/{Uri.EscapeDataString(version)}"
         + $"?identity={Uri.EscapeDataString(PrebuiltAssemblySeeder.LiveFrameworkMvid)}"
         + $"&arch={Uri.EscapeDataString(ReleaseArchitecture.Live)}"
