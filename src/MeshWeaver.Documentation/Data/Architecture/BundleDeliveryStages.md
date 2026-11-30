@@ -209,6 +209,24 @@ Five properties keep the lane honest:
 Pinned by `HeldNodeTypeBundleRetryTest` and
 `RegistryUpdateReconcilerTest.ABroadcastForAModulelessPackage_RetriesItsHeldNodeTypes`.
 
+**A held type asks for the SEALED bake first** (2026-11-30). On the registry's own framework
+identity, the ordinary bundle route serves the registry's OWN build of each NodeType: no source
+fingerprint, labelled with the module version the registry built it at. A `StaleAdopted` hold lifts
+only on a bundle whose fingerprint equals the live source (`PrebuiltAssemblySeeder.HeldBuildOutranks`),
+so that route can never lift it. Measured on the build instance, which shares the registry's
+identity: ten `Hosting/*` types were offered fingerprint-less 4.5.59 / 4.5.61 builds and refused
+them 908 times in 24 h, while the bake sealed for that identity was on the registry's share. The lane
+therefore adopts through `PluginBundleClient.AdoptSealed`, the registry's sealed download
+(`GET /api/plugins/bundles/sealed/{plugin}/{version}`, served by MeshWeaver.Plugins'
+`PluginBundleEndpoints`), and takes the ordinary route only when that answers 404 — nothing sealed
+lists the package, or the registry predates the route. A sealed bake whose fingerprint still
+disagrees is refused by name and the hold stands. Pinned by `AHeldTypeAsksForTheSealedBundleTest`.
+
+**The refusal is said once.** The same bytes re-offered to the same hold are not a new fact: the
+seeder's `REFUSED` line is written at Information once per (NodeType, held MVID, offered MVID) on a
+process (`NodeTypeAdoptionRefusalLog.FirstHeldBuildRefusal`) and at Debug after that. New bytes on
+either side are reported again. Pinned by `AHeldBuildRefusalIsSaidOnceTest`.
+
 ## Stage ② — what the guard sees, and what it does not
 
 > **2026-09-13 — defect 1 fixed at the lane.** The `ext-modules` step of `node-repo-publish-bake.yml`

@@ -388,6 +388,23 @@ public sealed class HeldNodeTypeBundleRetry
                     (map, probe) => probe.Tag is { } tag ? map.SetItem(probe.Plugin, tag) : map);
         });
 
+    /// <summary>
+    /// 🚨 A held type's bundle comes from the registry's SEALED download first
+    /// (<see cref="PluginBundleClient.AdoptSealed"/>, fb-692a83c7): on the registry's own lane the
+    /// ordinary route serves the registry's own fingerprint-less build, which can never lift a
+    /// <c>StaleAdopted</c> hold. Only when the registry serves nothing sealed for the package — or
+    /// predates the route — is the ordinary route taken, exactly as before.
+    /// </summary>
+    internal static IObservable<int> AdoptHeld(PluginBundleClient bundles, Retry retry)
+        => retry.Bundle is { Version.Length: > 0 } bundle
+            ? bundles.AdoptSealed(retry.Package, bundle.Version)
+                .Take(1)
+                .DefaultIfEmpty(null)
+                .SelectMany(sealedAdopted => sealedAdopted is { } adopted
+                    ? Observable.Return(adopted)
+                    : bundles.Adopt(retry.Package))
+            : bundles.Adopt(retry.Package);
+
     private IObservable<int> AdoptOne(
         IMessageHub hub, PluginBundleClient bundles, string registryUrl, string registryName, Retry retry,
         ILogger? logger)
@@ -404,7 +421,7 @@ public sealed class HeldNodeTypeBundleRetry
             // Infrastructure adoption: the reconcile pass carries no caller identity, and the seed's
             // NodeType record stamps (the write that lifts a hold) must be authorized — System, as
             // every other adoption the reconciler and the install lane run.
-            return hub.ServiceProvider.GetService<AccessService>().RunAsSystem(() => bundles.Adopt(retry.Package))
+            return hub.ServiceProvider.GetService<AccessService>().RunAsSystem(() => AdoptHeld(bundles, retry))
                 .Take(1)
                 .DefaultIfEmpty(0)
                 .Timeout(AdoptBudget)
