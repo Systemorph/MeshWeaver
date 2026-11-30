@@ -298,6 +298,10 @@ public sealed class NodeRepoPackageSource : IPackageSource
                         // gate keys on the manifest, so a field the listing drops is a gate that
                         // never fires.
                         Parameters = peeked.Parameters,
+                        // The package ids this one REPLACES (a rename or a merge) — the declaration
+                        // PackageSupersession retires them by. Same dead-metadata rationale: unread,
+                        // a rename's declaration would retire nothing anywhere.
+                        Supersedes = peeked.Supersedes ?? [],
                     });
                 }
                 return (IReadOnlyList<PackageManifest>)manifests
@@ -410,7 +414,8 @@ public sealed class NodeRepoPackageSource : IPackageSource
         ImmutableList<string> ProtectedSegments,
         string? License, string? ContactEmail, string? Module, string? MinMeshVersion,
         ImmutableList<PackageParameter> Parameters, string? Tier,
-        string? MaxMeshVersion = null, string? CapReason = null, string? CapTracking = null);
+        string? MaxMeshVersion = null, string? CapReason = null, string? CapTracking = null,
+        ImmutableList<string>? Supersedes = null);
 
     // Reads the node's type/name/description — plus the storefront card fields (category/icon on
     // the node, price/currency/poster inside the content) — straight from the JSON: no MeshNode
@@ -443,6 +448,7 @@ public sealed class NodeRepoPackageSource : IPackageSource
             string? minMeshVersion = null;
             string? maxMeshVersion = null, capReason = null, capTracking = null;
             var parameters = ImmutableList<PackageParameter>.Empty;
+            var supersedes = ImmutableList<string>.Empty;
             string? tier = null;
             if (r.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Object)
             {
@@ -532,6 +538,16 @@ public sealed class NodeRepoPackageSource : IPackageSource
                 // repo formats. A malformed entry is dropped rather than taking the whole listing
                 // down — but a DROPPED required parameter would silently disarm the install gate,
                 // so the drop is logged.
+                // The package ids this package REPLACES ("supersedes": ["OldName"]) — a rename or a
+                // merge (Doc/Architecture/PackageSupersession). Only non-blank strings; the rest of
+                // the id rule is applied where it is acted on (PackageSupersession.Decide).
+                if (content.TryGetProperty("supersedes", out var sup) && sup.ValueKind == JsonValueKind.Array)
+                    supersedes = [.. sup.EnumerateArray()
+                        .Where(e => e.ValueKind == JsonValueKind.String)
+                        .Select(e => e.GetString() ?? "")
+                        .Where(id => !string.IsNullOrWhiteSpace(id))
+                        .Select(id => id.Trim())
+                        .Distinct(StringComparer.Ordinal)];
                 if (content.TryGetProperty("parameters", out var pars)
                     && pars.ValueKind == JsonValueKind.Array)
                     parameters = pars.EnumerateArray()
@@ -548,7 +564,7 @@ public sealed class NodeRepoPackageSource : IPackageSource
                 r.TryGetProperty("icon", out var ic) ? ic.GetString() : null,
                 price, currency, poster, preInstalled, defaultApp, requires, publicSegments, protectedSegments,
                 license, contactEmail, module, minMeshVersion, parameters, tier,
-                maxMeshVersion, capReason, capTracking);
+                maxMeshVersion, capReason, capTracking, supersedes);
         }
         catch (JsonException ex)
         {

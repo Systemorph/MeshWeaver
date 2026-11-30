@@ -149,6 +149,22 @@ public record PackageUninstallRequest
     /// <summary>The flag retire's install identity, shared by every attempt at retiring the same
     /// install (each attempt is its own request). Null for a person's request.</summary>
     public string? RetireKey { get; init; }
+
+    /// <summary>
+    /// The installed package whose OWN manifest declares that it supersedes <see cref="Package"/>
+    /// (a rename or a merge — <c>Doc/Architecture/PackageSupersession</c>), or null. Written only by
+    /// the platform's supersession pass, as System, from the declaration on that package's install
+    /// record. Such a request:
+    /// <list type="bullet">
+    /// <item>also retires a package with NO install record, when its partition root is a package
+    /// root (the orphan a consolidation leaves behind) — the module step is skipped, nothing names it;</item>
+    /// <item>RUNS the user-data census and refuses by name, touching nothing, when the partition holds
+    /// a node a person created — and when another installed package still requires the package;</item>
+    /// <item>needs no person's confirmation for phase 2: the released declaration IS the confirmation,
+    /// so it proceeds straight to the governed whole-partition teardown and ends <c>Done</c>.</item>
+    /// </list>
+    /// </summary>
+    public string? SupersededBy { get; init; }
 }
 
 /// <summary>One partition an uninstall would tear down — measured before anything is destroyed.</summary>
