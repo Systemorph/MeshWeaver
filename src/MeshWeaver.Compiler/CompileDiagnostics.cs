@@ -175,27 +175,72 @@ public static class CompileDiagnostics
     internal static bool IsRetired(string? pendingRetirement) => pendingRetirement is { Length: > 0 };
 
     /// <summary>
-    /// 🚨 THE single report of a compile failure (issue #5219) — the level AND the text, decided
-    /// together so the funnel cannot log a failure at a level its own classifier disagrees with.
+    /// Who owns the SOURCE of a NodeType whose compile failed — the answer the failure report states
+    /// and the structured fields carry (owner decision 2026-11-30, after Systemorph/MeshWeaver#8662,
+    /// #8658 and #8529 were auto-filed on the core repository).
+    /// </summary>
+    /// <param name="Kind"><see cref="PackageOwner"/> when the partition root carries a module
+    /// version (a <c>Store/Plugin</c> package synced from its repository), otherwise
+    /// <see cref="SpaceOwner"/> (mesh-authored source in a user's or client's own space).</param>
+    /// <param name="Package">The owning package id — the partition root's id — for a package; null
+    /// for a space, so no structured field ever names a space as if it were a package.</param>
+    /// <param name="ModuleVersion">The package's module version as the type's record holds it.</param>
+    internal readonly record struct CompileFailureOwner(string Kind, string? Package, string? ModuleVersion);
+
+    /// <summary><see cref="CompileFailureOwner.Kind"/> of a versioned package's type.</summary>
+    internal const string PackageOwner = "package";
+
+    /// <summary><see cref="CompileFailureOwner.Kind"/> of a type authored in a space's own content.</summary>
+    internal const string SpaceOwner = "space";
+
+    /// <summary>
+    /// The owner of <paramref name="nodePath"/>'s source. A package is recognised by
+    /// <c>NodeTypeDefinition.CurrentModuleVersion</c> — the partition root's <c>content.version</c>,
+    /// which only a versioned package root carries and which is null "for a mesh-authored type" —
+    /// and its id is the partition root, the first path segment (a package IS its partition).
+    /// </summary>
+    /// <param name="nodePath">The NodeType whose compile failed.</param>
+    /// <param name="currentModuleVersion">The type's <c>CurrentModuleVersion</c>.</param>
+    /// <returns>The owner.</returns>
+    internal static CompileFailureOwner OwnerOf(string nodePath, string? currentModuleVersion)
+    {
+        var root = nodePath.Split('/', 2, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        return currentModuleVersion is { Length: > 0 } && root is { Length: > 0 }
+            ? new CompileFailureOwner(PackageOwner, root, currentModuleVersion)
+            : new CompileFailureOwner(SpaceOwner, null, null);
+    }
+
+    /// <summary>
+    /// 🚨 THE single report of a compile failure — the level AND the text, decided together.
     ///
-    /// <para><b>The defect.</b> The funnel logged every failure at <c>Error</c>. For a NodeType its
-    /// repository has RETIRED — held, with its sources, only because instances still name it
-    /// (<c>NodeTypeDefinition.PendingRetirement</c>) — a failing compile is the retirement's
-    /// expected consequence: the bake gate classifies it <c>Retired</c>, "not a regression", and it
-    /// holds no roll. But the Error line was written BEFORE that classification and regardless of
-    /// it, so the red-log watcher ticketed it on every recompile: <c>Crm/Client</c> on
-    /// memex.systemorph.com logged it on every pod boot for more than two weeks after
-    /// <c>/health</c> already read "1 retired by their repository — Crm/Client".</para>
+    /// <para><b>The rule (owner decision 2026-11-30).</b> A compile failure is reported at
+    /// <c>Warning</c>, whatever the type. A failed compile means ONE NodeType's <c>Source/</c> did not
+    /// compile and that type parks; the compiler itself is not faulty, and the failure belongs to
+    /// whoever owns that source — the package's repository for a package type, the space owner for
+    /// mesh-authored source — never to the platform. At <c>Error</c> the red-log watcher filed every
+    /// such failure as a public issue on the CORE repository (#8662, #8658, #8529), including ones
+    /// whose source was a client's own space. The durable, per-type signal is the type's own
+    /// <c>CompilationStatus</c> / <c>CompilationError</c> record, and a package's repository already
+    /// refuses a NodeType that does not compile at its PR gate.</para>
     ///
-    /// <para><b>The rule.</b> A retired type's failure is reported at <c>Warning</c>, naming the
-    /// retirement — still visible, and still in the compile's ActivityLog in full, but no longer
-    /// incident-grade. Every other failure stays at <c>Error</c>: an un-stamped type that fails is
-    /// a defect in its own content and must keep surfacing.</para>
+    /// <para>No compiled NodeType the funnel sees is platform-shipped code — the platform's own types
+    /// are compiled into the image — so there is no case left that is incident-grade for core.</para>
+    ///
+    /// <para><b>Structured fields.</b> The line is logged inside a scope carrying
+    /// <c>NodeTypePath</c>, <c>CompileFailureOwner</c> (<see cref="PackageOwner"/> /
+    /// <see cref="SpaceOwner"/>) and, for a package, <c>OwningPackage</c> and
+    /// <c>OwningModuleVersion</c>; the text states the owner on its second line, so a reader of the
+    /// console line (and the watcher's parser) sees it too.</para>
+    ///
+    /// <para>A RETIRED type (#5219) still says so on its own line — the retirement's expected
+    /// consequence, not a regression.</para>
     /// </summary>
     /// <param name="logger">The compile service's logger.</param>
     /// <param name="exception">The compile failure, attached so the full diagnostics print.</param>
     /// <param name="nodePath">The node whose compile failed.</param>
     /// <param name="pendingRetirement">The owning NodeType's <c>PendingRetirement</c> stamp.</param>
+    /// <param name="currentModuleVersion">The NodeType's <c>CurrentModuleVersion</c> — non-null only
+    /// for a versioned package's type (see <see cref="OwnerOf"/>).</param>
     /// <param name="executedQueries">Every source query the compile ran.</param>
     /// <param name="matchedCodePaths">Every Code node those queries matched.</param>
     /// <returns>The level the failure was reported at.</returns>
@@ -204,18 +249,38 @@ public static class CompileDiagnostics
         Exception exception,
         string nodePath,
         string? pendingRetirement,
+        string? currentModuleVersion,
         IReadOnlyList<string> executedQueries,
         IReadOnlyList<string> matchedCodePaths)
     {
-        var level = IsRetired(pendingRetirement)
-            ? Microsoft.Extensions.Logging.LogLevel.Warning
-            : Microsoft.Extensions.Logging.LogLevel.Error;
-        Microsoft.Extensions.Logging.LoggerExtensions.Log(
-            logger, level, exception, "{CompileFailure}",
-            FormatCompileFailureReport(
-                nodePath, exception.Message, executedQueries, matchedCodePaths, pendingRetirement));
+        const Microsoft.Extensions.Logging.LogLevel level = Microsoft.Extensions.Logging.LogLevel.Warning;
+        var owner = OwnerOf(nodePath, currentModuleVersion);
+        var fields = new Dictionary<string, object?>
+        {
+            ["NodeTypePath"] = nodePath,
+            ["CompileFailureOwner"] = owner.Kind,
+        };
+        if (owner.Package is { } package)
+        {
+            fields["OwningPackage"] = package;
+            fields["OwningModuleVersion"] = owner.ModuleVersion;
+        }
+        using (logger.BeginScope<IReadOnlyDictionary<string, object?>>(fields))
+            Microsoft.Extensions.Logging.LoggerExtensions.Log(
+                logger, level, exception, "{CompileFailure}",
+                FormatCompileFailureReport(
+                    nodePath, exception.Message, executedQueries, matchedCodePaths, pendingRetirement,
+                    owner));
         return level;
     }
+
+    /// <summary>The owner line of a failure report — see <see cref="FormatCompileFailureReport"/>.</summary>
+    internal static string OwnerLine(CompileFailureOwner owner) =>
+        owner.Package is { } package
+            ? $"Owner: package '{package}' (module {owner.ModuleVersion}) — the package's repository owns "
+              + "this source; not a platform defect."
+            : "Owner: the space that authored this source (its partition root carries no module "
+              + "version) — the space owner's to fix; not a platform defect.";
 
     /// <summary>
     /// 🚨 THE failure report the compile pipeline's single reporting funnel LOGS — and the order of
@@ -251,12 +316,14 @@ public static class CompileDiagnostics
     /// <param name="matchedCodePaths">Every Code node those queries matched.</param>
     /// <param name="pendingRetirement">The owning NodeType's <c>PendingRetirement</c> stamp, if
     /// any — a retired type's report says so on its second line (#5219).</param>
+    /// <param name="owner">Who owns the source, when the caller knows — stated on its own line.</param>
     internal static string FormatCompileFailureReport(
         string nodePath,
         string? compileError,
         IReadOnlyList<string> executedQueries,
         IReadOnlyList<string> matchedCodePaths,
-        string? pendingRetirement = null)
+        string? pendingRetirement = null,
+        CompileFailureOwner? owner = null)
     {
         var sb = new System.Text.StringBuilder();
 
@@ -269,6 +336,10 @@ public static class CompileDiagnostics
             sb.Append("Retired by its repository and held only for its remaining instances (")
                 .Append(pendingRetirement)
                 .AppendLine("). Expected until those instances are retyped or deleted; not a regression.");
+        // 1c. WHO owns the source (owner decision 2026-11-30) — one short line, so the diagnostics
+        //     below still start inside any capture budget.
+        if (owner is { } o)
+            sb.AppendLine(OwnerLine(o));
 
         // 2. WHY — the compiler's own verdict, FIRST, because it is the only part that says what to
         //    change. Bounded by line count, never by a character cut that could slice a CS id in half.

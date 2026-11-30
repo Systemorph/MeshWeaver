@@ -1278,11 +1278,13 @@ internal class MeshNodeCompilationService(
                         // the exception line (which is what the incident fingerprint keys on, so
                         // this reordering cannot fork existing incidents).
                         //
-                        // 🚨 …and the LEVEL is decided by the same retirement predicate the bake
-                        // gate classifies on (#5219): a type its repository retired fails its
-                        // compile by design and is reported at Warning, never ticketed as Error.
+                        // 🚨 …and the LEVEL is Warning (owner decision 2026-11-30): a failed
+                        // compile is the source OWNER's — the package's repository or the space
+                        // that authored it — never core's, and the type's CompilationStatus is the
+                        // durable signal. The report names the owner (CurrentModuleVersion marks a
+                        // package) and says so for a retired type (#5219).
                         CompileDiagnostics.ReportCompileFailure(
-                            logger, ex, node.Path, ntDef?.PendingRetirement,
+                            logger, ex, node.Path, ntDef?.PendingRetirement, ntDef?.CurrentModuleVersion,
                             executedQueries, matchedCodePaths);
                         // The ActivityLog is NOT size-capped, so it keeps the complete diagnostics
                         // AND the complete matched-node list — this is where the bounded sample
