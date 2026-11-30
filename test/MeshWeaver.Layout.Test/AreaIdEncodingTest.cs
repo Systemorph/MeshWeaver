@@ -117,9 +117,41 @@ public class AreaIdEncodingTest
     {
         var pointer = LayoutAreaReference.GetDataPointer(dataId);
         Assert.Equal(pointer, (string)WorkspaceReference.Decode(pointer));
-        // …while the same text as a URL id segment is decoded (only Encode's own escapes).
-        Assert.Equal("a%7Eb", (string)WorkspaceReference.Decode("a%7Eb"));
+        // …while the same text as a URL id segment is decoded.
+        Assert.Equal("a~b", (string)WorkspaceReference.Decode("a%7Eb"));
     }
+
+    /// <summary>
+    /// 🚨 A link re-encoded on its way (a Markdown renderer writes <c>~</c> as <c>%7E</c>, a browser a space as
+    /// <c>%20</c>) still arrives as the id it was built from: every valid escape is decoded, UTF-8 included.
+    /// RED before 2026-11-30, when only Encode's own escapes were: a process book linked as
+    /// <c>Underwriting~Submission</c> arrived as <c>Underwriting%7ESubmission</c> and answered "No process on
+    /// Underwriting%7ESubmission" on a client instance.
+    /// </summary>
+    [Theory]
+    [InlineData("Underwriting%7ESubmission", "Underwriting~Submission")]
+    [InlineData("Underwriting%7eSubmission%3Amove-offer", "Underwriting~Submission:move-offer")]
+    [InlineData("with%20space%2Fand%20%C3%BCmlaut", "with space/and ümlaut")]
+    [InlineData("100%25%7E", "100%~")]
+    public void Decode_ReadsALinkReEncodedOnItsWay(string arrived, string id)
+        => Assert.Equal(id, (string)WorkspaceReference.Decode(arrived));
+
+    /// <summary>Every id Encode writes, re-encoded the way a renderer or browser may, still round-trips.</summary>
+    [Theory]
+    [InlineData("Underwriting~Submission")]
+    [InlineData("with space/and ümlaut")]
+    [InlineData("100%/literal%9Z-and%2F-percent")]
+    public void Encode_RoundTrips_ThroughAReEncodingRenderer(string id)
+    {
+        var encoded = (string)WorkspaceReference.Encode(id);
+        var reEncoded = encoded.Replace("~", "%7E").Replace(" ", "%20").Replace("ü", "%C3%BC");
+        Assert.Equal(id, (string)WorkspaceReference.Decode(reEncoded));
+    }
+
+    /// <summary>A run of escapes that is not UTF-8 is not text: it is left as written, never replaced by U+FFFD.</summary>
+    [Fact]
+    public void Decode_LeavesAnInvalidUtf8RunAsWritten()
+        => Assert.Equal("a%FF%FEb/c", (string)WorkspaceReference.Decode("a%FF%FEb%2Fc"));
 
     /// <summary>An escaped percent is decoded exactly once.</summary>
     [Fact]
