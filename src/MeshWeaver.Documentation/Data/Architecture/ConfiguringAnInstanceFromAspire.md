@@ -208,6 +208,9 @@ resolves this column against `DeploymentRecordExtensions` alone — it asserts n
 | `ClearPreInstall()` | `PreInstall` | `pluginCatalog.installByDefault` | — |
 | `DefaultGrants(patterns)` | `DefaultGrants` | `pluginCatalog.defaultGrants` (a registry's registration seed) | `PluginCatalog__DefaultGrants__*` (Aspire only) |
 | `WithRegistryUrl(url)` | `RegistryUrl` | `pluginCatalog.registryUrl` (the single registry consumed; a registry may name itself) | `PluginCatalog__RegistryUrl` (Aspire only) |
+| `WithRegistryUrlAliases(aliases)` | `RegistryUrlAliases` | — (the portal ConfigMap's pass-through, beside a stated `RegistryUrl` only; the module-published wake-up matches the single registry under any of these names) | `PluginCatalog__RegistryUrlAliases__*` |
+| `WithHomeUrlAliases(aliases)` | `HomeUrlAliases` | — (the portal ConfigMap's pass-through, for a plugin registry only; carried on every module-published wake-up it broadcasts) | `PluginCatalog__HomeUrlAliases__*` |
+| `WithPluginRepoAliases(name, aliases)` | `PluginRepos[].Aliases` | — (the portal ConfigMap's pass-through, keyed by the consumer's index in the chart's `pluginCatalog.registries`) | `PluginCatalog__Registries__*` |
 | `AsPluginRegistry(isRegistry)` | `IsPluginRegistry` | `registry` (with `WithRegistry`) | — |
 | `WithRegistryInstanceId(instanceId)` | `RegistryInstanceId` | `pluginCatalog.instanceId` when stated (the chart then renders `PluginCatalog__InstanceId`, and `PluginCatalog__HomeUrl` from the host) | — |
 | `WithKind(kind)` | `Kind` | — (blank is an AKS instance; `mac-host` is a Mac Studio host) | — |

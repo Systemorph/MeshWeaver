@@ -37,6 +37,15 @@ public sealed class PluginCatalogOptions
     public string RegistryToken { get; set; } = "";
 
     /// <summary>
+    /// The OTHER public base URLs of the legacy single registry (<see cref="RegistryUrl"/>) —
+    /// <c>PluginCatalog:RegistryUrlAliases:0</c>, … — folded into the single entry
+    /// <see cref="EffectiveRegistries"/> builds from it, exactly as
+    /// <see cref="PluginRegistryReference.Aliases"/> is on a named entry. Only the module-published
+    /// wake-up reads it (see <see cref="PluginRegistryReference.Aliases"/>). Empty → none.
+    /// </summary>
+    public List<string> RegistryUrlAliases { get; set; } = [];
+
+    /// <summary>
     /// The registries this installation consumes, in display order
     /// (<c>PluginCatalog:Registries:0:{Name,Url,Ref}</c>, …). Empty → falls back to the legacy
     /// <see cref="RegistryUrl"/>/<see cref="RegistryRef"/> pair.
@@ -223,6 +232,18 @@ public sealed class PluginCatalogOptions
     public string HomeUrl { get; set; } = "";
 
     /// <summary>
+    /// REGISTRY side: this registry's OTHER public base URLs besides <see cref="HomeUrl"/>
+    /// (<c>PluginCatalog:HomeUrlAliases:0</c>, … — e.g. a second public name a separate package
+    /// service answers on). A registry carries them on every <see cref="ModulePublished"/> it
+    /// broadcasts (<see cref="ModulePublished.Aliases"/>, through
+    /// <see cref="ModulePublished.AliasesFor"/>), so a consumer that configured the registry under
+    /// ANY of its names recognises the wake-up. Additive: a consumer that predates the field
+    /// ignores it and matches <see cref="ModulePublished.Registry"/> alone, as before. Empty → the
+    /// notice carries no aliases and its wire body is unchanged.
+    /// </summary>
+    public List<string> HomeUrlAliases { get; set; } = [];
+
+    /// <summary>
     /// 🚨 The SAFETY NET of the module lane (#3650): the longest this installation may go without
     /// reconciling its installed packages against each configured registry's feed. Zero or
     /// negative disables it.
@@ -255,7 +276,11 @@ public sealed class PluginCatalogOptions
             ? configured
             : string.IsNullOrWhiteSpace(RegistryUrl)
                 ? []
-                : [new PluginRegistryReference { Url = RegistryUrl, Ref = RegistryRef, Token = RegistryToken }];
+                : [new PluginRegistryReference
+                {
+                    Url = RegistryUrl, Ref = RegistryRef, Token = RegistryToken,
+                    Aliases = [.. RegistryUrlAliases ?? []],
+                }];
 }
 
 /// <summary>One registry a consumer reads its plugin catalog from (an entry of
@@ -275,4 +300,16 @@ public sealed class PluginRegistryReference
     /// <summary>The instance token issued for THIS registry when the installation registered with it
     /// (see <see cref="PluginCatalogOptions.RegistryToken"/> and <see cref="PluginRegistryTokens"/>).</summary>
     public string Token { get; set; } = "";
+
+    /// <summary>
+    /// The registry's OTHER public base URLs (<c>PluginCatalog:Registries:N:Aliases:0</c>, …) —
+    /// one registry reachable under two names (e.g. <c>https://memex.meshweaver.cloud</c> and a
+    /// second public name a separate package service answers on). Read by ONE thing only: whether a
+    /// module-published wake-up names this registry (<c>RegistryUpdateReconciler.MatchRegistry</c>),
+    /// which matches the announced host against <see cref="Url"/> OR any alias — so a consumer that
+    /// configured one name is not deaf to a registry announcing itself by the other. Every read
+    /// (feed, index, bundle, token exchange) still goes to <see cref="Url"/>. A value that names no
+    /// http(s) host is ignored. Empty → <see cref="Url"/> alone, as before.
+    /// </summary>
+    public List<string> Aliases { get; set; } = [];
 }

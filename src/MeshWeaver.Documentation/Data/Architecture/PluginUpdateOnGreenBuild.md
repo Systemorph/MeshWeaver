@@ -204,7 +204,8 @@ into the first emission of the next boot's watch: at-least-once, and the decisio
 idempotent.
 
 The consumer reads nothing off the record but *which registry* (matched by host against its
-configured registries — an unknown registry's delivery is dropped) and *which package*. The drain
+configured registries — an unknown registry's delivery is dropped; see *One registry, several
+names* below) and *which package*. The drain
 then reads the package's **own install record** (is it installed here, which module does it
 declare), the registry's **own authenticated bundle index**, and runs the same `ModuleUpdateDecision`
 the boot runs against the same activation record. A stale, duplicated or forged delivery therefore
@@ -217,6 +218,40 @@ silent drop (#3312).
 The fan-out is **reporter-class**: it runs detached from the publisher's response (a CI job must not
 wait on a slow consumer), a 404 (target not allowlisted) or an unreachable instance is one logged
 line per consumer, and nothing about it can fail the publish. Which is exactly why the floor exists.
+
+#### One registry, several names
+
+A registry can answer under more than one public name — its original host and a second name a
+separate package service serves, both valid for good. The broadcast names it by ONE of them
+(`registry`: its `PluginCatalog:HomeUrl`, or the host the publish arrived on when that is unset),
+and until 2026-11-30 the consumer compared that host with its configured registry URL alone. A
+consumer that configured the *other* name therefore dropped every wake-up as "a registry this
+installation does not consume" and waited for the safety net. Both sides may now declare the other
+names, and the drain (`RegistryUpdateReconciler.MatchRegistry`) matches when ANY configured name and
+ANY announced name share a host — the same host rule as before (`SelfUpdateOptions.HostOf`:
+case-insensitive, a scheme-default port is not part of the host, a trailing slash is ignored), so a
+value that names no http(s) host — a blank, a `mailto:`, a URL with userinfo — matches nothing:
+
+| side | key | meaning |
+|---|---|---|
+| consumer | `PluginCatalog:Registries:N:Aliases:M` | the other base URLs of registry `N` (record: `pluginRepos[].aliases`) |
+| consumer | `PluginCatalog:RegistryUrlAliases:M` | the other base URLs of the legacy single `PluginCatalog:RegistryUrl` (record: `registryUrlAliases`) |
+| registry | `PluginCatalog:HomeUrlAliases:M` | the registry's own other base URLs, carried on every broadcast as `aliases` (record: `homeUrlAliases`, rendered only for a plugin registry) |
+
+Either half alone closes the gap; declaring both is harmless. The consumer half is core's and
+complete; the registry half needs the registry host's broadcaster to stamp the notice
+(`Aliases = ModulePublished.AliasesFor(registry, options.HomeUrlAliases)` — trimmed, its own host
+and repeats dropped, null when nothing is left), so until that host ships it the consumer-side
+aliases are the route. Aliases decide nothing else: every
+read — feed, index, bundle, token exchange — still goes to the configured `Url`. The `aliases` field
+is **additive**: a registry with none sends the body it always sent (the field is omitted), and a
+consumer that predates it ignores it and matches `registry` alone. It changes nothing about the
+trust model either — the notice is still an unsigned wake-up, a forged alias costs exactly what a
+forged `registry` always could (one authenticated index read against the consumer's OWN configured
+URL), and the reconcile, not the notice, decides. Under Helm the alias keys reach the pod through the
+portal ConfigMap's pass-through (the chart's `pluginCatalog` values do not carry them); a mount's
+aliases are keyed by its index among the usable consumer mounts, the same index the chart's
+`registries` list is built in.
 
 #### The safety net is the floor, not the driver
 
@@ -593,6 +628,7 @@ URL the registry should deliver to:
 | `PluginCatalog:HomeUrl` | the installation's public base URL — sent at registration and stored on its instance record |
 | `WebhookInbox:Targets:N:SecretConfigKey` | *optional* — the key holding a shared secret; then set the same value on the registry as `Plugins:Registry:BroadcastSecret` |
 | `PluginCatalog:ReconcileSafetyNetInterval` | *optional* — default `00:30:00`; `00:00:00` disables the safety net (broadcast and boot only) |
+| `PluginCatalog:Registries:N:Aliases:M` / `PluginCatalog:RegistryUrlAliases:M` | *optional* — the registry's other public base URLs, when it answers under more than one name (see *One registry, several names*) |
 
 Nothing is configured on the registry for the fan-out itself: its subscriber set is the instances
 registered with it. An installation that configures none of this is reached by the safety net alone.
@@ -622,6 +658,7 @@ registered with it. An installation that configures none of this is reached by t
 | The same "Update available" reminder keeps reappearing, or the bell re-lights on one you dismissed | Before #3213 this was the norm — a new row per reconcile, forever. The reminder is now told once per candidate version: the install record carries `NotifiedModuleVersion`, and the notification's id is derived from *(record, kind, candidate)*. Seeing it again means the candidate genuinely moved (`ModuleVersion` differs from the one on the record's marker) — read the record and compare the two, rather than assuming a duplicate. |
 | The boot log says the feed of a registry could not be read after N attempts and was **recorded as PENDING**, and admins got a bell notification pointing at `Plugins/_RegistryReconcileLedger` | The registry stayed unavailable for longer than the boot's retry budget (#2888). Nothing is lost: the ledger entry for that registry reads `Pending: true`, and the reconcile runs on the next successful feed read — the safety net's, a catalog open, an install — once the registry is back; then check the entry reads `LastReconciledVia: feed-read`. If the registry answers a *definite* refusal (401/403) instead, the entry is pending too, but no read will drain it until the key or grant is fixed — the `LastFault` names which. |
 | A module was published and the registry's log says `{Package}: 0/N consumer(s) told — … (404: …)` for this installation | The installation has not allowlisted the inbox target (`WebhookInbox:Targets:N = Plugins/_RegistryReconcileLedger`), or its instance record carries no `HomeUrl`, or the ledger node does not exist yet (no boot pass has run against a configured registry). The safety net reconciles it within `PluginCatalog:ReconcileSafetyNetInterval` regardless; the ledger's `LastReconciledVia` then reads `safety-net` instead of `broadcast`. |
+| The consumer's log says `a module-published broadcast for {Package} arrived from {Registry} … which names no configured registry url or alias … — dropped`, and the ledger only ever reads `LastReconciledVia: safety-net` | The registry announced itself under a name this consumer did not configure — typically its other public name. Declare it on either side: `PluginCatalog:Registries:N:Aliases:M` (or `PluginCatalog:RegistryUrlAliases:M`) on the consumer, or `PluginCatalog:HomeUrlAliases:M` on the registry. The log line names every name the notice announced. |
 | The registry's log says a consumer answered **401** to the broadcast | The consumer's target declares a `SecretConfigKey` and the registry's `Plugins:Registry:BroadcastSecret` does not match (or is unset). The consumer stores nothing — that is the fail-closed contract of #3312 — and is reached by its safety net meanwhile. |
 | A module landed (`RESTART REQUIRED` in the log) and the self-update check reads `RestartUnavailable` | The install cannot roll its own workloads: it does not self-patch, or its updater predates `IDeploymentUpdater.RestartAsync` (the `MeshWeaver.SelfUpdate.Aks` module needs updating). Restart the portal workloads by hand (`kubectl rollout restart deployment/<portal>`) to load the landed generation. |
 | The ledger reads `LastReconciledVia: broadcast` but `Pending: true` | Both are true: a broadcast reconciled one package on the module lane, while the boot's full pass against that registry is still owed and drains on the next successful feed read. |

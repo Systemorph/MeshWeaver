@@ -586,8 +586,7 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
         var published = ModulePublished.TryParse(delivery?.Body);
         var registry = published is null
             ? null
-            : RegistryTokenResolver.WithLegacyTokens(options, options.EffectiveRegistries)
-                .FirstOrDefault(r => SameRegistry(r.Url, published.Registry));
+            : MatchRegistry(RegistryTokenResolver.WithLegacyTokens(options, options.EffectiveRegistries), published);
 
         IObservable<Unit> reconcile;
         if (published is null)
@@ -600,9 +599,12 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
         else if (registry is null)
         {
             logger.LogInformation(
-                "[RegistryUpdate] a module-published broadcast for {Package} arrived from {Registry}, "
-                + "which this installation does not consume — dropped.",
-                published.Package, published.Registry);
+                "[RegistryUpdate] a module-published broadcast for {Package} arrived from {Registry} "
+                + "(also announced as: {Aliases}), which names no configured registry url or alias "
+                + "(PluginCatalog:Registries:N:Url / PluginCatalog:Registries:N:Aliases:M, or "
+                + "PluginCatalog:RegistryUrl / PluginCatalog:RegistryUrlAliases:M) — dropped.",
+                published.Package, published.Registry,
+                published.Aliases is { Count: > 0 } aliases ? string.Join(", ", aliases) : "none");
             reconcile = Observable.Return(Unit.Default);
         }
         else
@@ -1169,6 +1171,27 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
         SelfUpdateOptions.HostOf(configured) is { } a
         && SelfUpdateOptions.HostOf(announced) is { } b
         && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The configured registry a module-published wake-up names, or null to drop it. ONE registry
+    /// may answer under several public names, so both sides may say more than one: the consumer's
+    /// entry its <see cref="PluginRegistryReference.Url"/> plus its
+    /// <see cref="PluginRegistryReference.Aliases"/>, the notice its
+    /// <see cref="ModulePublished.Registry"/> plus its <see cref="ModulePublished.Aliases"/>. It
+    /// matches when ANY configured name and ANY announced name are <see cref="SameRegistry"/> — the
+    /// same host rule as before, applied pairwise, so a value that names no http(s) host matches
+    /// nothing. First configured entry wins, in configured order. Before aliases a consumer that
+    /// configured one name of a registry dropped every wake-up the registry announced under the
+    /// other and waited for the safety net. Pure.
+    /// </summary>
+    internal static PluginRegistryReference? MatchRegistry(
+        IEnumerable<PluginRegistryReference> configured, ModulePublished published)
+    {
+        var announced = published.AnnouncedNames().ToArray();
+        return configured.FirstOrDefault(r =>
+            new[] { r.Url }.Concat(r.Aliases ?? [])
+                .Any(name => announced.Any(a => SameRegistry(name, a))));
+    }
 
     private static string EffectiveRef(string? gitRef) => string.IsNullOrWhiteSpace(gitRef) ? "HEAD" : gitRef;
 
