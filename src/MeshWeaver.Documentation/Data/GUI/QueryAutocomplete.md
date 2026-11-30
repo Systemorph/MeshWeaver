@@ -41,9 +41,26 @@ already had keeps working beside them.
 | `lastModified:^` | — | the same four timestamp comparisons; `createdDate:` too |
 | `quarterly rev^` | `namespace:acme` | nodes named `quarterly rev…`, then the semantic hits of `namespace:acme quarterly rev` |
 
-Accepting a node suggestion inserts `path:<its path>`, which narrows the result list to exactly that
-node. A value with a space or query syntax in it is inserted as a quoted literal (`"Hosting Plus"`),
-never as two terms.
+What accepting a suggestion **does** depends on what it names:
+
+| Suggestion | Accepting it (click, or Enter on the highlighted row) |
+|---|---|
+| A **node** found for a free-text word (a name or a semantic match) | **opens that node's page** — the same href as its result row. The box keeps the text as typed; it is not rewritten to `path:…`. |
+| **Search “…”** — always offered while the box holds text | searches the text **as typed**, combined with the control's hidden query — exactly what the Search button and Enter do. |
+| Any grammar item (a qualifier, a value, a content property) | inserts it, as before. |
+
+**Search “…”** leads the list while the word under the caret is free text, so Enter on an open list
+searches what you typed; while the caret is in a qualifier (`nodeType:Ma^`) it trails the list, so
+Enter still completes `Markdown`. Arrow keys move through the list as usual and Escape closes it
+without accepting anything; with the list closed, Enter (or the Search button) searches the text.
+
+A **picker** (a box that hands the chosen node to its owner, `OnNodeSelected`) and a surface whose
+clicks post a message (`ClickMessageAddress`) answer with a node, not a page: there a node suggestion
+still inserts `path:<its path>`, which narrows the list to exactly that node, and the viewer picks the
+row; there **Search “…”** is still offered, always as the LAST entry, so Enter keeps accepting the
+first node. A `path:` written into the box is AND-ed with the hidden query's location — see
+[Two locations in one query](/Doc/DataMesh/QuerySyntax#two-locations-in-one-query). A value with a
+space or query syntax in it is inserted as a quoted literal (`"Hosting Plus"`), never as two terms.
 
 ### Contains, never only a prefix
 
