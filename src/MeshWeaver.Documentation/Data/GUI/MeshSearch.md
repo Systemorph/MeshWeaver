@@ -398,4 +398,22 @@ Controls.SearchBox
 The search box completes the query language as you type — qualifiers, values, content properties from
 the NodeType's schema, node names and semantic matches: see [Query Autocomplete](/Doc/GUI/QueryAutocomplete).
 
+### Picking a suggestion
+
+- **A node suggestion opens the node.** Type `Layout` in the box above and pick *Layout Grid*: the
+  browser goes to `/Doc/GUI/LayoutGrid`, the page itself — the box is not rewritten to `path:…`.
+- **"Search “…”" looks for the term itself.** It is always in the list while the box holds text, and
+  it searches the text as typed, combined with the hidden query (here
+  `namespace:Doc/GUI scope:descendants nodeType:Markdown`). It is the first entry while you type a
+  word, so Enter on an open list searches; inside a qualifier it is the last, so Enter still completes
+  the qualifier.
+- **Enter or the Search button** with no suggestion picked searches the typed text the same way.
+- A typed `path:` or `namespace:` **narrows** the hidden query, it never replaces it: with the hidden
+  `namespace:Doc/GUI nodeType:Markdown`, typing `path:Doc/GUI/LayoutGrid` and pressing Enter finds
+  that one page, and `path:Doc/Architecture/Overview` finds nothing, because that page is not in
+  `Doc/GUI` ([Two locations in one query](/Doc/DataMesh/QuerySyntax#two-locations-in-one-query)).
+
+A picker (`OnNodeSelected`) and a click-message surface keep inserting `path:` for a node suggestion,
+because they answer with the node, not its page.
+
 Back to the [GUI overview](/Doc/GUI).
