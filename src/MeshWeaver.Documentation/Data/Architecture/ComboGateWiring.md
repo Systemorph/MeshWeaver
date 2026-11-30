@@ -184,6 +184,20 @@ time. Neither changes a verdict.
   (for example job 132432200108) were **gate runs that exceeded the budget**: the candidate itself
   did not complete inside the gate. No precondition read up front predicts that, so those slots
   still pay the gate. Only fixing what hangs makes them cheaper.
+- **A type the mesh will not load is answered at once (#8504).** From 2026-11-29 the slots for
+  two instances recorded `NotVerifiable` on every run. Each gate run was killed on one package
+  whose `requires` floor the instance's own package set did not meet: `TimeTracking` requires
+  `Crm@^4.2.0` beside `Crm 4.0.0`, and `AgenticBusiness` requires `AI@^1.0.0` beside `AI 4.2`.
+  The gate's mesh refused each type's load (`DependencyFloorUnmetException`, #6195), but the
+  type's record still read `Ok` from the bake. The gate then rendered the type and ran its Tests
+  area on a probe instance that could never bind, waiting up to 2 + 10 minutes per type, so one
+  such package outlasted the run. The third `NotVerifiable` in a row for a release line logged
+  `[ComboGate] ALARM` in `ReleaseGateEndpoints`. The gate now asks the mesh's floor rule
+  (`INodeTypeDependencyFloor`) before the compile wait (`PluginGateRunner.UnmetDependencyFloor`).
+  When the floor is unmet, the type's compile check is **Failed**, its detail names the
+  requirement, and render and Tests are skipped. The run goes on to the next type, and the
+  verdict becomes a `Red` that names the package and its unmet requirement. A floor rule that
+  abstains, stays silent past the compile budget or faults leaves the type judged as before.
 - **Built once per run.** Each of the seven slots used to run `dotnet build` on
   `tools/MeshWeaver.ComboVerifier` (1.5–2.8 min each). The `build-verifier` job now publishes it
   once, the slots download the `combo-verifier` artifact and run `dotnet $COMBO_VERIFIER`, and the
