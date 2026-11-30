@@ -279,7 +279,9 @@ def file_items(mesh: Mesh, repo: str, namespace: str, items: dict[str, tuple[str
 
 BUILD_CAPS_EVENT = "build-caps"
 WEBHOOK_SECRET_ENV = "CONTROL_WEBHOOK_SECRET"
-DEFAULT_WEBHOOK_HOST = "control.systemorph.com"
+# host + base path: the control instance has no public route (owner, 2026-11-30), so its inbox is reached
+# through the incoming gate's proxy target (MeshWeaver.Deploy deploy/incoming-gate/README.md, Proxy targets).
+DEFAULT_WEBHOOK_HOST = "hooks.meshweaver.cloud/control"
 
 
 def cap_rows(resolver, capped: list, deployed: list) -> list[dict]:
@@ -304,16 +306,22 @@ def caps_event(repo: str, sha: str, rows: list[dict]) -> str:
 
 
 def validate_webhook_url(url: str, expected_host: str) -> str:
-    """https, the expected host, a path under /api/hooks/ (plain http only on loopback). Nothing is
+    """https, the expected host, a path under <base>/api/hooks/ (plain http only on loopback, where no
+    base applies). `expected_host` is `host` or `host/base` (the gate's proxy target). Nothing is
     signed for any other URL: an HMAC sent anywhere else is a credential handed to that host."""
     parsed = urllib.parse.urlsplit((url or "").strip())
     loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    host, _, base = (expected_host or "").strip().partition("/")
+    base = ("/" + base).rstrip("/") if base else ""
+    if base and not re.fullmatch(r"(/(?!\.\.?(/|$))[A-Za-z0-9._~-]+)+", base):
+        raise Red(f"--control-webhook-host {expected_host!r} names a base path that is not plain segments")
     if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
         raise Red(f"--control-webhook-url {url!r} is not https — the signature would travel in clear")
-    if not loopback and (parsed.hostname or "") != expected_host:
+    if not loopback and (not host or (parsed.hostname or "") != host.lower() or parsed.port is not None):
         raise Red(f"--control-webhook-url {url!r} is not on {expected_host} — nothing is signed for another host")
-    if not parsed.path.startswith("/api/hooks/") or parsed.username or parsed.password:
-        raise Red(f"--control-webhook-url {url!r} is not an inbox path (/api/hooks/…) or carries credentials")
+    prefix = ("" if loopback else base) + "/api/hooks/"
+    if not parsed.path.startswith(prefix) or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise Red(f"--control-webhook-url {url!r} is not an inbox path ({prefix}…) or carries credentials")
     return url.strip()
 
 
@@ -864,8 +872,27 @@ def self_test() -> int:
             check("an inbox that did not check the signature is RED", "WITHOUT checking" in red, red)
         with _FakeControl() as fake:
             red = go(fake, root, webhook_url="https://elsewhere.example.com/api/hooks/Hosting/PlatformBuilds")
-            check("nothing is signed for another host", "not on control.systemorph.com" in red
+            check("nothing is signed for another host", f"not on {DEFAULT_WEBHOOK_HOST}" in red
                   and fake.events == [], red)
+            # the gate's proxy target pins host AND base path
+            def refused(u: str, h: str = DEFAULT_WEBHOOK_HOST) -> bool:
+                try:
+                    validate_webhook_url(u, h)
+                    return False
+                except Red:
+                    return True
+            gate_inbox = "https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds"
+            check("the gate-proxied inbox is accepted", not refused(gate_inbox))
+            check("the gate host without its base path, another base, a look-alike base, a port, a query or the "
+                  "retired public host is refused",
+                  refused("https://hooks.meshweaver.cloud/api/hooks/Hosting/PlatformBuilds")
+                  and refused("https://hooks.meshweaver.cloud/other/api/hooks/Hosting/PlatformBuilds")
+                  and refused("https://hooks.meshweaver.cloud/controlx/api/hooks/Hosting/PlatformBuilds")
+                  and refused("https://hooks.meshweaver.cloud:8443/control/api/hooks/Hosting/PlatformBuilds")
+                  and refused(gate_inbox + "?x=1")
+                  and refused("https://control.systemorph.com/api/hooks/Hosting/PlatformBuilds"))
+            check("a mangled expected base refuses everything",
+                  refused(gate_inbox, "hooks.meshweaver.cloud/../control") and refused(gate_inbox, "hooks.meshweaver.cloud//control"))
             red = go(fake, root, token="")
             check("a missing mesh token is RED naming it", TOKEN_ENV in red, red)
             red = go(fake, root, webhook_secret="")

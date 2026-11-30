@@ -28,8 +28,10 @@ appended to, reopened, commented on or closed — it is logged and left alone, a
 filed beside it if one is needed.
 
 The control-portal URL is validated BEFORE anything is signed (`--check-url`): https, the expected
-host (`control-webhook-host`, default control.systemorph.com), a path under /api/hooks/. A signed
-HMAC must never travel to whatever non-empty string a caller put in a variable.
+host AND base path (`control-webhook-host`, default hooks.meshweaver.cloud/control — the incoming
+gate's proxy target for the control instance, which has no public route of its own), then a path
+under <base>/api/hooks/. A signed HMAC must never travel to whatever non-empty string a caller put in
+a variable.
 
 THE FIVE RULES, each covered by --self-test
 --------------------------------------------
@@ -61,7 +63,7 @@ that the run exits 3 with "NO VERDICT — GitHub API rate-limited until <reset>"
 
     python3 ci-failure-ledger.py                 # in Actions: everything from the environment
     python3 ci-failure-ledger.py --self-test     # prove every rule, against a fake GitHub
-    python3 ci-failure-ledger.py --check-url URL --expected-host HOST   # the inbox URL, or red
+    python3 ci-failure-ledger.py --check-url URL --expected-host HOST[/BASE]   # the inbox URL, or red
 """
 from __future__ import annotations
 
@@ -122,6 +124,10 @@ def needs_taxonomy(labels: tuple[str, ...]) -> bool:
     return not any(l.lower() in TYPE_LABELS or l.lower().startswith("sev:") for l in labels)
 BOT_LOGIN, BOT_TYPE = "github-actions[bot]", "Bot"   # the only author whose issues this ledger owns
 INBOX_PATH_PREFIX = "/api/hooks/"
+# The control instance has no public route (owner, 2026-11-30): the public repositories reach its inbox
+# through the incoming gate's proxy target (MeshWeaver.Deploy deploy/incoming-gate/README.md, Proxy
+# targets), so the expected "host" is a host AND a base path.
+DEFAULT_CONTROL_HOST = "hooks.meshweaver.cloud/control"
 ENTRY_HEAD = "### "              # every ledger entry starts with this at column 0
 FAILED_CONCLUSIONS = ("failure", "timed_out")
 # 🚨 A failed job with ZERO steps never STARTED. Measured 2026-09-11 (Memex#275): an org Actions
@@ -350,12 +356,26 @@ def owns(issue: Issue, label: str, title: str) -> bool:
             and issue.author == BOT_LOGIN and issue.author_type == BOT_TYPE)
 
 
+def split_expected(expected: str) -> tuple[str, str]:
+    """`host` or `host/base/path` → (lower-case host, base path without a trailing slash, '' for none).
+    A base path that is not plain segments (empty, `.`, `..`, an escape, a query) yields ('', '') so
+    every URL is refused rather than matched against a mangled prefix. Pure."""
+    host, _, base = (expected or "").strip().partition("/")
+    base = ("/" + base).rstrip("/") if base else ""
+    if base and not re.fullmatch(r"(/(?!\.\.?(/|$))[A-Za-z0-9._~-]+)+", base):
+        return "", ""
+    return host.lower(), base
+
+
 def validate_control_url(url: str, expected_host: str) -> str | None:
     """None when `url` is the control portal's inbox; otherwise the sentence that names what is wrong.
 
-    Nothing is signed until this says None: an HMAC over the event, sent to an arbitrary URL, is a
-    credential handed to whoever owns that host.
+    `expected_host` is `host` or `host/base` (the gate's proxy target `hooks.meshweaver.cloud/control`):
+    the URL must name that host, and its path must be <base>/api/hooks/<target>. Nothing is signed until
+    this says None: an HMAC over the event, sent to an arbitrary URL, is a credential handed to whoever
+    owns that host.
     """
+    host, base = split_expected(expected_host)
     try:
         u = urllib.parse.urlsplit(url or "")
     except ValueError as e:                                     # noqa: BLE001 - reported, not raised
@@ -364,14 +384,14 @@ def validate_control_url(url: str, expected_host: str) -> str | None:
         return f"control-webhook-url {url!r} is not https — the signature would travel in clear"
     if u.username or u.password:
         return f"control-webhook-url {url!r} carries userinfo — refused"
-    if (u.hostname or "").lower() != (expected_host or "").lower() or not expected_host:
+    if not host or (u.hostname or "").lower() != host:
         return (f"control-webhook-url {url!r} points at host {u.hostname!r}, not the control portal "
                 f"{expected_host!r} (inputs.control-webhook-host) — refusing to sign an event for it")
     if u.port not in (None, 443):
         return f"control-webhook-url {url!r} uses port {u.port} — the control portal serves 443 only"
-    if not u.path.startswith(INBOX_PATH_PREFIX):
-        return (f"control-webhook-url {url!r} path {u.path!r} is not under {INBOX_PATH_PREFIX} — the webhook "
-                f"inbox lives at /api/hooks/<target> (e.g. /api/hooks/Hosting/PlatformBuilds)")
+    if not u.path.startswith(base + INBOX_PATH_PREFIX) or u.query or u.fragment:
+        return (f"control-webhook-url {url!r} path {u.path!r} is not under {base + INBOX_PATH_PREFIX} — the webhook "
+                f"inbox lives at {base}/api/hooks/<target> (e.g. {base}/api/hooks/Hosting/PlatformBuilds)")
     return None
 
 
@@ -486,7 +506,7 @@ def new_body(repo: str, reopen_window_days: int, title: str = DEFAULT_TITLE) -> 
         f"of the close REOPENS this issue rather than filing a second one, so one outage is one story.",
         "",
         "Each entry is also POSTed, signed, to the control portal's triage inbox "
-        "(`Hosting/PlatformBuilds` on control.systemorph.com), whose triage agent opens a thread on it. "
+        "(`Hosting/PlatformBuilds` on the control instance), whose triage agent opens a thread on it. "
         "Read the newest entry first — the failed jobs link straight to their logs.",
         "",
         LEDGER_MARK,
@@ -1114,7 +1134,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--event-out", default=env("LEDGER_EVENT_OUT"), help="file the exact event body is written to")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--check-url", help="validate this control-webhook-url and exit; nothing else runs")
-    ap.add_argument("--expected-host", default=env("LEDGER_CONTROL_HOST") or "control.systemorph.com")
+    ap.add_argument("--expected-host", default=env("LEDGER_CONTROL_HOST") or DEFAULT_CONTROL_HOST,
+                    help="the host the inbox URL must name, optionally with the base path it must sit under "
+                         f"(`host/base`; default {DEFAULT_CONTROL_HOST})")
     ap.add_argument("--list-failed-jobs", metavar="RUN_ID",
                     help="print (and write to GITHUB_OUTPUT as `failed-jobs`) the run's failed jobs WITH their "
                          "error-annotation cause signatures, for a caller to pass as the lane's `failed-jobs` "
@@ -1483,6 +1505,22 @@ def self_test() -> int:
         p = validate_control_url(bad, host)
         check(f"refused: {why}", p is not None and (bad in p or bad == ""), p or "")
     check("an empty expected host refuses everything", validate_control_url(good, "") is not None)
+    # the gate's proxy target: a host AND a base path, both pinned
+    gate = DEFAULT_CONTROL_HOST
+    good_gate = "https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds"
+    check("the gate-proxied inbox URL is accepted", validate_control_url(good_gate, gate) is None)
+    check("the default expected host is the gate's control proxy target", gate == "hooks.meshweaver.cloud/control")
+    for bad, why in [("https://hooks.meshweaver.cloud/api/hooks/Hosting/PlatformBuilds", "gate host without the base path"),
+                     ("https://hooks.meshweaver.cloud/controlx/api/hooks/Hosting/PlatformBuilds", "look-alike base path"),
+                     ("https://hooks.meshweaver.cloud/other/api/hooks/Hosting/PlatformBuilds", "another proxy target"),
+                     ("https://hooks.meshweaver.cloud/control/hooks/Hosting/PlatformBuilds", "outside <base>/api/hooks/"),
+                     ("https://control.systemorph.com/api/hooks/Hosting/PlatformBuilds", "the retired public host"),
+                     ("http://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds", "http"),
+                     ("https://hooks.meshweaver.cloud/control/api/hooks/x?y=1", "query")]:
+        p = validate_control_url(bad, gate)
+        check(f"gate: refused: {why}", p is not None and bad in p, p or "")
+    for mangled in ("hooks.meshweaver.cloud/../x", "hooks.meshweaver.cloud//control", "hooks.meshweaver.cloud/c%2Fx"):
+        check(f"a mangled expected base refuses everything ({mangled})", validate_control_url(good_gate, mangled) is not None)
 
     # 9. the ledger is bounded
     b = new_body("o/r", 7)

@@ -445,6 +445,30 @@ def follow(*, api_url: str, repo: str, sha: str, stage: str, channel: str, timeo
                   + ("" if state == "failed" else " (only `succeeded` is a pass)"))
 
 
+# 🚨 THE OIDC AUDIENCE IS AN IDENTIFIER, NOT A NETWORK ADDRESS. The receiver checks the token's `aud`
+# against the audience IT declares; where the request travels is irrelevant to it. Since the control
+# instance lost its public route (owner, 2026-11-30: "no more public access at all"), the public
+# repositories reach its build API through the incoming gate's proxy target
+# (MeshWeaver.Deploy deploy/incoming-gate, "Proxy targets") — so the API's ORIGIN is the gate's, while
+# the audience the token is requested for stays the control instance's own, unchanged. A base listed
+# here keeps the audience it fronts; every other API keeps the origin-derived default. Pinned against
+# `.github/control-instance.json` by the self-test.
+PROXY_AUDIENCES = {
+    "https://hooks.meshweaver.cloud/control": "https://control.systemorph.com",
+}
+
+
+def default_audience(api_url: str) -> str:
+    """The OIDC audience to request for `api_url` when the caller names none: the audience of the gate
+    proxy base the API sits under (PROXY_AUDIENCES), else the API's origin. Pure."""
+    url = (api_url or "").strip()
+    for base, audience in PROXY_AUDIENCES.items():
+        if url == base or url.startswith(base + "/"):
+            return audience
+    p = urllib.parse.urlparse(url)
+    return f"{p.scheme}://{p.netloc}"
+
+
 def resolve_args(a: argparse.Namespace, env: dict) -> argparse.Namespace:
     a.repo = (a.repo or env.get("GITHUB_REPOSITORY", "").split("/", 1)[-1]).strip()
     a.sha = (a.sha or env.get("GITHUB_SHA", "")).strip().lower()
@@ -470,8 +494,7 @@ def resolve_args(a: argparse.Namespace, env: dict) -> argparse.Namespace:
         raise Failure(f"--timeout-minutes {a.timeout_minutes:g} must be in (0, {MAX_TIMEOUT_MINUTES}] — the "
                       f"job is hard-cut at 45 minutes and the follower must reach its own verdict first")
     if not a.audience:
-        p = urllib.parse.urlparse(a.api_url)
-        a.audience = f"{p.scheme}://{p.netloc}"
+        a.audience = default_audience(a.api_url)
     return a
 
 
@@ -877,6 +900,21 @@ def self_test() -> int:
             setattr(ns, k, v)
         return ns
     check("args/audience derived", resolve_args(args(), {}).audience == "https://control.example.com")
+    # The gate proxy keeps the control instance's audience: an identifier, not where the request goes.
+    check("audience: a gate-proxied API keeps the audience of the instance it fronts",
+          default_audience("https://hooks.meshweaver.cloud/control/api/builds") == "https://control.systemorph.com")
+    check("audience: the gate base itself maps; a look-alike prefix does not",
+          default_audience("https://hooks.meshweaver.cloud/control") == "https://control.systemorph.com"
+          and default_audience("https://hooks.meshweaver.cloud/controlx/api/builds") == "https://hooks.meshweaver.cloud"
+          and default_audience("https://hooks.meshweaver.cloud.evil.example/control/api/builds")
+          == "https://hooks.meshweaver.cloud.evil.example")
+    check("audience: an unproxied API keeps its origin", default_audience("https://ops.example.com/api/builds")
+          == "https://ops.example.com")
+    shipped = Path(__file__).resolve().parents[1] / "control-instance.json"
+    if shipped.is_file():
+        declared = str(json.loads(shipped.read_text()).get("url", "")).rstrip("/")
+        check("audience: the declared control base (.github/control-instance.json) is a known gate proxy base",
+              declared in PROXY_AUDIENCES, declared)
     check("args/build/ prefix normalised", resolve_args(args(stage="build/modules"), {}).stage == "modules")
     check("args/a stable stage check normalised", resolve_args(args(stage="build-stable/gate", channel="stable"), {}).stage == "gate")
     # The aggregate and the stage checks are DISJOINT: a follower waiting on the aggregate never
