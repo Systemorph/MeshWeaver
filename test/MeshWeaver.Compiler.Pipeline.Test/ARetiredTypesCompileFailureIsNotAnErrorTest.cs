@@ -24,9 +24,9 @@ namespace MeshWeaver.Compiler.Pipeline.Test;
 /// <c>Crm/Client</c> failed this way on every pod boot (2,206 occurrences by 2026-10-08) while
 /// that instance's own <c>/health</c> read "1 retired by their repository — Crm/Client".</para>
 ///
-/// <para>These tests pin one rule: the funnel's level and the bake gate's verdict use the same
-/// predicate. The negative control is a type with no stamp, whose failure must stay
-/// <c>Error</c>.</para>
+/// <para>Since the owner decision of 2026-11-30 EVERY compile failure is reported at <c>Warning</c>
+/// (see <c>ACompileFailureIsTheSourceOwnersTest</c>); these tests keep pinning that a retired type's
+/// line still says it is retired, and that the bake gate still tells the two apart.</para>
 /// </summary>
 public class ARetiredTypesCompileFailureIsNotAnErrorTest
 {
@@ -59,7 +59,7 @@ public class ARetiredTypesCompileFailureIsNotAnErrorTest
         var logger = new RecordingLogger();
 
         CompileDiagnostics.ReportCompileFailure(
-            logger, CrmClientFailure(), "Crm/Client", Stamp, Queries, Matched);
+            logger, CrmClientFailure(), "Crm/Client", Stamp, currentModuleVersion: null, Queries, Matched);
 
         var line = logger.Records.Should().ContainSingle().Subject;
         line.Level.Should().Be(LogLevel.Warning,
@@ -72,37 +72,39 @@ public class ARetiredTypesCompileFailureIsNotAnErrorTest
     }
 
     [Fact]
-    public void NegativeControl_AnUnstampedTypesFailure_StaysAnError()
+    public void AnUnstampedTypesFailure_IsAlsoAWarning_ButNotCalledRetired()
     {
         var logger = new RecordingLogger();
 
         CompileDiagnostics.ReportCompileFailure(
-            logger, CrmClientFailure(), "Crm/Client", pendingRetirement: null, Queries, Matched);
+            logger, CrmClientFailure(), "Crm/Client", pendingRetirement: null, currentModuleVersion: "4.1.0",
+            Queries, Matched);
 
         var line = logger.Records.Should().ContainSingle().Subject;
-        line.Level.Should().Be(LogLevel.Error,
-            "a type its repository still carries that fails to compile is a content defect and must "
-            + "keep reaching the incident pipeline; only a RETIRED type's failure is expected");
-        line.Message.Should().NotContain("Retired by its repository");
+        line.Level.Should().Be(LogLevel.Warning,
+            "since the owner decision of 2026-11-30 every compile failure is the source owner's, not "
+            + "core's: at Error the red-log watcher filed them on the core repository (#8662, #8658, #8529)");
+        line.Message.Should().NotContain("Retired by its repository",
+            "only a stamped type is called retired; an unstamped failure is a defect in its own source");
     }
 
     [Theory]
-    [InlineData(Stamp, PreWarmStatus.Retired, LogLevel.Warning)]
-    [InlineData(null, PreWarmStatus.CompileError, LogLevel.Error)]
-    [InlineData("", PreWarmStatus.CompileError, LogLevel.Error)]
-    public void TheFunnelsLevel_AgreesWithTheBakeGatesVerdict(
-        string? stamp, PreWarmStatus expectedVerdict, LogLevel expectedLevel)
+    [InlineData(Stamp, PreWarmStatus.Retired)]
+    [InlineData(null, PreWarmStatus.CompileError)]
+    [InlineData("", PreWarmStatus.CompileError)]
+    public void TheBakeGatesVerdictStillTellsRetiredApart_WhileTheLevelIsWarningForBoth(
+        string? stamp, PreWarmStatus expectedVerdict)
     {
         var definition = Definition(stamp);
 
         DynamicTypePreWarmer.ClassifyCompileFailure(definition, "Crm/Client")
-            .Should().Be(expectedVerdict, "the bake gate's classification is the reference");
+            .Should().Be(expectedVerdict, "the bake gate's classification is unchanged");
         CompileDiagnostics.ReportCompileFailure(
                 new RecordingLogger(), CrmClientFailure(), "Crm/Client",
-                definition.PendingRetirement, Queries, Matched)
-            .Should().Be(expectedLevel,
-                "the funnel and the bake gate must answer 'is this a regression?' the same way. "
-                + "A funnel that disagrees is how an expected failure kept an incident open for weeks");
+                definition.PendingRetirement, currentModuleVersion: null, Queries, Matched)
+            .Should().Be(LogLevel.Warning,
+                "the verdict lives on the type's record and in the bake gate; the log line is never "
+                + "incident-grade for the platform");
     }
 
     /// <summary>

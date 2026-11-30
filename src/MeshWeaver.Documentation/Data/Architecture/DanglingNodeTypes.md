@@ -246,6 +246,34 @@ does not complete a retirement: the held instances still have to be retyped or d
 sync then prunes the type. Pinned by `ARetiredTypesCompileFailureIsNotAnErrorTest`, including a source
 guard that fails if the funnel ever logs the report directly again.
 
+### Every compile failure is its source owner's — Warning, with the owner named (2026-11-30)
+
+Retirement was not the only expected failure the watcher ticketed. A failed NodeType compile means
+one type's `Source/` did not compile and that type parks; the compiler is not faulty. Logged at
+`Error` under `MeshNodeCompilationService`, every such failure reached the red-log watcher, matched no
+route, and fell back to a public issue on the **core** repository titled *CompilationException in
+EmitPipeline.EmitCore* (#8662, #8658, #8529), one of them for source authored in a client's own
+space.
+
+The owner decided that the failure belongs to whoever owns the source, so the funnel now reports
+**every** compile failure at **Warning**. Retired types are reported at Warning too, and still carry
+their retirement line. No platform-shipped code passes through this funnel, because the platform's
+own types are compiled into the image. The line states its owner on its own line, and it is logged
+inside a scope that carries the structured fields:
+
+| Field | Value |
+|---|---|
+| `NodeTypePath` | the type whose compile failed |
+| `CompileFailureOwner` | `package` when the type's `CurrentModuleVersion` is set (the partition root is a versioned `Store/Plugin`), otherwise `space` |
+| `OwningPackage`, `OwningModuleVersion` | for a package only: the partition root's id and its module version. A space is never named as a package |
+
+The durable signal is still the type's own `CompilationStatus` / `CompilationError`, and the package's
+repository refuses a non-compiling NodeType at its PR gate. The log watcher in MeshWeaver.Plugins also
+classifies any compile failure it still receives at `Error` (from an image that predates this change,
+for example). A package type's failure is routed to the repository the deployment declares for that
+package. Any other failure stays private on its incident node and is never filed as a public issue.
+Pinned by `ACompileFailureIsTheSourceOwnersTest`.
+
 ## Hole C — occupancy is not registration
 
 The predicate above asked `IStorageAdapter.Exists`. That answers *"is a node there"*, and the two
