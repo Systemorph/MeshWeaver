@@ -792,16 +792,25 @@ sources (*Who writes the lock*). That covers what a run has OBSERVED. It cannot 
 needs a platform no run has built on yet. Such a change has to ASK for it, and the run has to wait for
 that platform.
 
-1. **Request in the same pull request.** A change that uses core surface the platform its tree
-   declares does not carry raises the floor that ships it. That is the package's `minMeshVersion`,
-   or the repository's tree floor (MeshWeaver.Plugins `scripts/platform-floor.json`) for a `src/`
-   host project, set to the first sealed core build that carries the surface. A `Requires-platform:`
-   line in the pull request body also requests it, for that pull request only. A floor raised by hand
-   is never lowered by the stamp.
-2. **The red names the request.** A pull request red on a missing type or member (`CS0117`,
-   `CS1061`, `CS0246`, `CS0234`, `CS0103`, `CS1501`, `CS1739`) is checked against core's history. If
-   core added that name after the commit the run built on, the run says which build first carries
-   it and which floor to raise. Otherwise it is the diff's own error.
+1. **The request is WRITTEN by the tool, in the same pull request** (owner, 2026-11-30: *"when new
+   apis are used, it sets floor automatically"*). A change that uses core surface the platform its
+   tree declares does not carry needs the floor that ships it raised: the package's `minMeshVersion`,
+   or the repository's tree floor (MeshWeaver.Plugins `scripts/platform-floor.json`) for a `src/` host
+   project, set to the first sealed core build that carries the surface. Nobody types it. A pull
+   request red on a missing type or member (`CS0117`, `CS1061`, `CS0246`, `CS0234`, `CS0103`,
+   `CS1501`, `CS1739`) is checked against core's history; if core added that name after the commit the
+   run built on, the job places it on the first sealed build carrying it and WRITES that floor onto the
+   pull request's branch (MeshWeaver.Plugins `scripts/missing-core-surface.py`, job `Missing core
+   surface → declare the floor`). Otherwise it is the diff's own error. The job writes nothing, and
+   says why, when no sealed build carries the commit yet or the branch is a fork; a
+   `Requires-platform:` line in the pull request body still requests it for that pull request only. A
+   floor is only ever raised, by the tool or the stamp.
+2. **A dependency floor is derived the same way.** A `requires` entry's floor (`Crm@^4.3.0`) is set by
+   the tool too: when a dependency's MAJOR.MINOR moved and the dependent's code changed after it, the
+   dependent requires at least that minor; when a change adds a public member to a package and uses it
+   from a dependent, the package's minor is bumped as well. MeshWeaver.Plugins derives it with
+   `scripts/check-requires-floor-moves.py` and its `Derive dependency floors` workflow writes the lines
+   onto the pull request (`Hosting/PackageFloors.md` → *Requires floors are derived*).
 3. **Wait until it is deployed.** A pull request builds on the set its build server RUNS. A
    requirement above that set builds nothing: the run reads `WAITING FOR PLATFORM` with a pending
    `Waiting for platform` status, and is re-run once a build server carrying the requirement is
