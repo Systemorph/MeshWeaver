@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using MeshWeaver.Graph.Configuration;
+using MeshWeaver.Hosting.SelfUpdate;
 
 namespace MeshWeaver.PluginCatalog;
 
@@ -65,9 +66,23 @@ public sealed record ModulePublished
     public string Event { get; init; } = EventName;
 
     /// <summary>The registry's own base URL, as its consumers configured it — what the consumer
-    /// matches against <see cref="PluginRegistryReference.Url"/> to pick which of its registries
-    /// to reconcile against. Unknown registries are dropped.</summary>
+    /// matches, by host, against <see cref="PluginRegistryReference.Url"/> and
+    /// <see cref="PluginRegistryReference.Aliases"/> (together with <see cref="Aliases"/>) to pick
+    /// which of its registries to reconcile against. Unknown registries are dropped.</summary>
     public string Registry { get; init; } = "";
+
+    /// <summary>
+    /// The registry's OTHER public base URLs besides <see cref="Registry"/> — one registry served
+    /// under two names (its <c>PluginCatalog:HomeUrlAliases:N</c>). A consumer matches the notice
+    /// if ANY of its names (<see cref="AnnouncedNames"/>) names a configured registry, by host. 🚨
+    /// ADDITIVE: absent (null) is omitted from the wire, so a registry that declares none sends the
+    /// body it always sent, and a consumer that predates the field ignores it and matches
+    /// <see cref="Registry"/> alone. Like every field here it is a wake-up hint, never trusted: the
+    /// reconcile that follows reads the CONSUMER's configured registry URL, authenticated, and
+    /// nothing off this record — so a forged alias costs exactly what a forged
+    /// <see cref="Registry"/> always could, one index read.
+    /// </summary>
+    public IReadOnlyList<string>? Aliases { get; init; }
 
     /// <summary>The package id whose module was published.</summary>
     public string Package { get; init; } = "";
@@ -84,6 +99,36 @@ public sealed record ModulePublished
 
     /// <summary>When the registry accepted the publish.</summary>
     public DateTimeOffset PublishedAt { get; init; }
+
+    /// <summary>Every name this notice announces its registry by: <see cref="Registry"/>, then
+    /// <see cref="Aliases"/>, blanks skipped. A method, not a property, so it never reaches the
+    /// wire. Pure.</summary>
+    public IEnumerable<string> AnnouncedNames() =>
+        new[] { Registry }.Concat(Aliases ?? []).Where(n => !string.IsNullOrWhiteSpace(n));
+
+    /// <summary>
+    /// REGISTRY side: the <see cref="Aliases"/> a broadcast announcing itself as
+    /// <paramref name="registry"/> carries, from the registry's configured
+    /// <c>PluginCatalog:HomeUrlAliases</c> — trimmed, without a trailing slash, keeping only values
+    /// that name an http(s) host (<see cref="SelfUpdateOptions.HostOf"/>, the platform's ONE
+    /// registry-host rule), dropping the one whose host IS <paramref name="registry"/>'s and every
+    /// repeat of a host already kept. Null when nothing is left, so the wire body of a registry
+    /// with no aliases is byte-identical to before. Pure.
+    /// </summary>
+    /// <param name="registry">The <see cref="Registry"/> the broadcast announces.</param>
+    /// <param name="configured">The registry's configured alias base URLs.</param>
+    /// <returns>The aliases to carry, or null for none.</returns>
+    public static IReadOnlyList<string>? AliasesFor(string? registry, IEnumerable<string>? configured)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (SelfUpdateOptions.HostOf(registry) is { } own)
+            seen.Add(own);
+        var kept = (configured ?? [])
+            .Select(a => (a ?? "").Trim().TrimEnd('/'))
+            .Where(a => SelfUpdateOptions.HostOf(a) is { } host && seen.Add(host))
+            .ToList();
+        return kept.Count == 0 ? null : kept;
+    }
 
     /// <summary>The wire body of one broadcast.</summary>
     public string Serialize() => JsonSerializer.Serialize(this, Json);

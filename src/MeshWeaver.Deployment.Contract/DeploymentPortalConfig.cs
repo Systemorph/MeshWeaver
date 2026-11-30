@@ -786,6 +786,7 @@ public static class DeploymentPortalConfig
             entries.Add($"{CatalogSection}:Registries:{i}:Name={consumers[i].NormalizedName}");
             entries.Add($"{CatalogSection}:Registries:{i}:Url={consumers[i].NormalizedUrl}");
         }
+        entries.AddRange(RegistryAliasEntries(consumers));
         var sources = usable.Where(m => m.IsRegistrySource).ToArray();
         for (var i = 0; i < sources.Length; i++)
         {
@@ -964,9 +965,62 @@ public static class DeploymentPortalConfig
     /// (<see cref="NormalizedRegistryUrl"/>). Empty for none — nothing renders, so the portal's
     /// default (no single registry) stands. Pure.
     /// </summary>
-    public static ImmutableList<string> RegistryUrlEntries(string? url) =>
-        NormalizedRegistryUrl(url) is { } u
-            ? ImmutableList.Create($"{CatalogSection}:RegistryUrl={u}")
+    public static ImmutableList<string> RegistryUrlEntries(string? url) => RegistryUrlEntries(url, null);
+
+    /// <summary>
+    /// The flat <c>PluginCatalog:RegistryUrl=url</c> entry plus one
+    /// <c>PluginCatalog:RegistryUrlAliases:N=alias</c> per declared alias of that registry
+    /// (<see cref="PluginRepoMount.NormalizeAliases"/>). Aliases render only beside a stated URL — an
+    /// alias of no registry names nothing. Empty for no URL. Pure.
+    /// </summary>
+    /// <param name="url">The declared single-registry URL.</param>
+    /// <param name="aliases">That registry's other public URLs.</param>
+    /// <returns>Flat <c>Key=Value</c> entries.</returns>
+    public static ImmutableList<string> RegistryUrlEntries(string? url, IEnumerable<string>? aliases)
+    {
+        if (NormalizedRegistryUrl(url) is not { } u)
+            return ImmutableList<string>.Empty;
+        return ImmutableList.Create($"{CatalogSection}:RegistryUrl={u}")
+            .AddRange(PluginRepoMount.NormalizeAliases(aliases, u)
+                .Select((a, i) => $"{CatalogSection}:RegistryUrlAliases:{i}={a}"));
+    }
+
+    /// <summary>
+    /// The <c>PluginCatalog:Registries:N:Aliases:M=alias</c> entries of the consumer mounts, N being
+    /// the mount's index among the USABLE consumer mounts (<see cref="Validate"/>) — the same index
+    /// <see cref="ConfigurationEntries"/> gives its <c>Name</c>/<c>Url</c> and the chart's registries
+    /// list is built in. Empty when no consumer declares any, so a record without aliases renders
+    /// exactly what it rendered before. Pure.
+    /// </summary>
+    /// <param name="mounts">The deployment's plugin mounts.</param>
+    /// <returns>Flat <c>Key=Value</c> entries.</returns>
+    public static ImmutableList<string> RegistryAliasEntries(IEnumerable<PluginRepoMount>? mounts)
+    {
+        var (usable, _) = Validate(mounts);
+        var consumers = usable.Where(m => !m.IsRegistrySource).ToArray();
+        var entries = ImmutableList.CreateBuilder<string>();
+        for (var i = 0; i < consumers.Length; i++)
+        {
+            var aliases = consumers[i].NormalizedAliases;
+            for (var j = 0; j < aliases.Count; j++)
+                entries.Add($"{CatalogSection}:Registries:{i}:Aliases:{j}={aliases[j]}");
+        }
+        return entries.ToImmutable();
+    }
+
+    /// <summary>
+    /// The <c>PluginCatalog:HomeUrlAliases:N=alias</c> entries a RECORD renders — the plugin
+    /// registry's other public URLs (<see cref="DeploymentContent.HomeUrlAliases"/>), carried on its
+    /// module-published wake-ups — and NONE for a record that is not a plugin registry, whose list
+    /// would be inert configuration. Pure.
+    /// </summary>
+    /// <param name="record">The deployment record.</param>
+    /// <returns>Flat <c>Key=Value</c> entries.</returns>
+    public static ImmutableList<string> HomeUrlAliasEntries(DeploymentContent? record) =>
+        record is { IsPluginRegistry: true }
+            ? PluginRepoMount.NormalizeAliases(record.HomeUrlAliases, null)
+                .Select((a, i) => $"{CatalogSection}:HomeUrlAliases:{i}={a}")
+                .ToImmutableList()
             : ImmutableList<string>.Empty;
 
     /// <summary>
@@ -984,8 +1038,10 @@ public static class DeploymentPortalConfig
         // record, so the boot file carries it exactly as the Helm values and the Aspire keys do.
         entries = entries.AddRange(RegistrySeedEntries(record));
 
-        // The single-registry URL (Memex#116) — likewise declared on the record, never only an overlay.
-        entries = entries.AddRange(RegistryUrlEntries(record.RegistryUrl));
+        // The single-registry URL (Memex#116) — likewise declared on the record, never only an overlay —
+        // with that registry's other public names, and a registry's own other names.
+        entries = entries.AddRange(RegistryUrlEntries(record.RegistryUrl, record.RegistryUrlAliases));
+        entries = entries.AddRange(HomeUrlAliasEntries(record));
 
         // 🚨 ModuleSlots, NOT ModuleEntries: the same slots PortalConfig emits. This route used to
         // render the contiguous list alone and drop every explicit RequiredModuleSlots entry, so
@@ -1310,7 +1366,24 @@ public static class DeploymentPortalConfig
         if (options.IncludeBootEntries)
             foreach (var entry in ConfigurationEntries(d.PluginRepos, d.PreInstall)
                          .AddRange(RegistrySeedEntries(d))
-                         .AddRange(RegistryUrlEntries(d.RegistryUrl)))
+                         .AddRange(RegistryUrlEntries(d.RegistryUrl, d.RegistryUrlAliases))
+                         .AddRange(HomeUrlAliasEntries(d)))
+            {
+                var eq = entry.IndexOf('=');
+                Set(entry[..eq].Replace(":", "__"), entry[(eq + 1)..]);
+            }
+
+        // A registry's other public names (the module-published wake-up's alias matching). The chart's
+        // pluginCatalog values know nothing of them, so under Helm they reach the pod through this
+        // map's pass-through, as the line refs do; the consumer mounts' aliases are keyed by the SAME
+        // usable-consumer index the chart's registries list is built in (Validate), and the
+        // configuration binder merges them onto that entry's Name/Url. Under Aspire the boot entries
+        // above carry the identical keys. A record that declares none renders nothing here.
+        if (!options.IncludeBootEntries)
+            foreach (var entry in RegistryAliasEntries(d.PluginRepos)
+                         .AddRange(RegistryUrlEntries(d.RegistryUrl, d.RegistryUrlAliases)
+                             .Where(e => e.StartsWith(CatalogSection + ":RegistryUrlAliases:", StringComparison.Ordinal)))
+                         .AddRange(HomeUrlAliasEntries(d)))
             {
                 var eq = entry.IndexOf('=');
                 Set(entry[..eq].Replace(":", "__"), entry[(eq + 1)..]);
