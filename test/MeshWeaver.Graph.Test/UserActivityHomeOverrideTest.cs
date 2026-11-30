@@ -36,6 +36,19 @@ public class UserActivityHomeOverrideTest
     }
 
     [Fact]
+    public void OwnerHome_CarriesTheHomeClass_WithAndWithoutAnAuthoredBody()
+    {
+        // The GUI centres the home by this class (Doc/Architecture/AppsHome, "Layout"); an authored
+        // Body is still the home and must keep it.
+        var template = UserActivityLayoutAreas.BuildOwnerHome(NodePath, "Jane Roe", UserNode(new User()), Options);
+        var authored = UserActivityLayoutAreas.BuildOwnerHome(NodePath, "Jane Roe", UserNode(new User { Body = "# Mine" }), Options);
+
+        template.Class.Should().Be(UserActivityLayoutAreas.HomeClass);
+        authored.Class.Should().Be(UserActivityLayoutAreas.HomeClass);
+        UserActivityLayoutAreas.HomeClass.Should().Be("mw-home", "the GUI stylesheets select on this literal");
+    }
+
+    [Fact]
     public void OwnerHome_WelcomeTemplate_IsTheMessageBoxThenTheGuideThenTheLauncher_AndNothingElse()
     {
         // Policy home-is-apps-and-chat: a welcome heading, the message box, the apps — nothing else;
