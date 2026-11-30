@@ -3341,8 +3341,10 @@ jobs:
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 -I scripts/test-preflight-pr.py
 
-    # issue-text-names.yml runs only on a schedule, so a pull request that breaks the scanner (a Pass
-    # read as green, a NotChecked swallowed) would go red a day later on nobody's change. Proving it
+    # The issue-text scan runs only on a schedule — and not here: Systemorph/Memex issue-text-names.yml
+    # fetches this script from main and scans this repository's text from the in-cluster runner (the
+    # CRM-owning instance's /mcp is internal-only since Memex#1191). A pull request that breaks the
+    # scanner (a Pass read as green, a NotChecked swallowed) would go red a day later on nobody's change. Proving it
     # here puts that red on the pull request that caused it (MeshWeaver.Plugins#2845). No network.
     - name: "An unchecked issue-text scan goes red — only Filed is green (self-test)"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}

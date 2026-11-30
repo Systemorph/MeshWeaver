@@ -204,7 +204,7 @@ number of failed calls.
 | the promotion gate left the fleet unarmed (`main-cd.yml` → `.github/scripts/fleet-unarmed-alert.py`) | `fleet-unarmed` | `bug` `sev:H` |
 | control image lane failed (`main-cd.yml`) | `control-image` | `bug` `sev:M` |
 | control behind the newest build (`control-always-latest.yml`) | `control-lag` | `bug` `sev:M` |
-| the issue-text name scan could not check (`issue-text-names.yml`) | `issue-text-names-sentinel` | `bug` `sev:M` |
+| the issue-text name scan of this repository could not check (Systemorph/Memex `issue-text-names.yml`; the issue lives in Memex) | `issue-text-names-sentinel` | `bug` `sev:M` |
 | core main breaks a satellite's pin (`node-repo-platform-canary.yml`) | the caller's | `bug` `sev:M` |
 | the issue-taxonomy check did not pass (`issue-taxonomy.yml`) | `issue-taxonomy-sentinel` | `bug` `sev:M` |
 
