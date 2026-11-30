@@ -18,6 +18,25 @@ unit-tested (`HomeTabsTest`); the reactive shell is `CatalogAreaView`. The regio
 default (`area/HomeCards`, `area/Threads`, `area/HomeSections`) stay registered, so an authored home
 `Body` that embeds them keeps working.
 
+## Layout — one centred column (2026-11-30)
+
+Owner report, 2026-11-30, on a window about 2000 px wide: the home was flush left with the right
+half of the window empty. The node page's stack aligns its children to the start, so the home's
+markdown shrank to its content and sat against the left edge.
+
+The rule: the home is ONE column, `width: min(100%, 1200px)` inside the page gutter, centred with
+`margin-inline: auto`. A flat percentage was rejected: 80 % makes the message box absurdly wide on a
+very wide screen and wastes the width of a phone. The page gutter (16 px on a phone, growing with
+the width class) stays as it is. The Apps grid fills the column with auto-fill tiles, so a wider
+column shows more of them.
+
+**How the GUI finds the home.** `UserActivityLayoutAreas.BuildOwnerHome` tags the markdown control
+with the class `UserActivityLayoutAreas.HomeClass` (`mw-home`), for the default template and for an
+authored `Body` alike (`UserActivityHomeOverrideTest`). Core carries the class and no style; the
+stylesheet that selects `.markdown-body.mw-home` lives with the GUI (MeshWeaver.Plugins,
+`src/MeshWeaver.Blazor/wwwroot/standard-page-layout.css`). Every other markdown page keeps the
+full-width rule.
+
 ## The home is centred on the apps (2026-11-21)
 
 Owner, 2026-11-21: *"let's also design a proper spaces app for the home screen rather than the add-on
