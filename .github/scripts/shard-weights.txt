@@ -5,35 +5,35 @@
 #         `<seconds> <project>#<k>/<parts>` for one measured part of a split project.
 # A unit's weight is the MAX of its newest three exit=0 observations. Change a project's parts
 # count by hand (the SPLIT RULE in shard-assign.sh), then refresh once the new parts have run.
-# measured-at: 2026-11-23T10:41:36Z
-# source-runs (main): 45140755061 45135627069 45129815961 45124269158 45120260577 45109899979 45087056640 45077532804 45075761434 45075661001 45072057111 45069956448 45066773262 45066721034 45049439906 45047588065 45043601365 45035193859 45025689296 45023756814 45023745643 45022348335 45020221739 44889235754 44882864380
-778 MeshWeaver.Graph.Test 4
-190 MeshWeaver.Graph.Test#1/4
-155 MeshWeaver.Graph.Test#2/4
-222 MeshWeaver.Graph.Test#3/4
-211 MeshWeaver.Graph.Test#4/4
-684 MeshWeaver.Hosting.Test 4
-103 MeshWeaver.Hosting.Test#1/4
-159 MeshWeaver.Hosting.Test#2/4
-181 MeshWeaver.Hosting.Test#3/4
-241 MeshWeaver.Hosting.Test#4/4
-256 MeshWeaver.Compiler.Pipeline.Test 3
-87 MeshWeaver.Compiler.Pipeline.Test#1/3
-74 MeshWeaver.Compiler.Pipeline.Test#2/3
-95 MeshWeaver.Compiler.Pipeline.Test#3/3
-246 MeshWeaver.Messaging.Hub.Test 3
-44 MeshWeaver.Messaging.Hub.Test#1/3
-118 MeshWeaver.Messaging.Hub.Test#2/3
-84 MeshWeaver.Messaging.Hub.Test#3/3
-158 MeshWeaver.FaultInjection.Test
-96 MeshWeaver.Data.Test
-87 MeshWeaver.Hosting.Orleans.Test
-81 MeshWeaver.PluginTester.Test
-80 MeshWeaver.Layout.Test
-77 MeshWeaver.Documentation.Test
-37 MeshWeaver.Updates.Test
-12 MeshWeaver.Testing.InMesh.Test
-8 MeshWeaver.ContentCollections.Test
+# measured-at: 2026-11-30T07:42:58Z
+# source-runs (main): 46372083880 46355222180 46313370256 46308569121 46308182450 46307411526 46306319319 46306306127 46294542053 46286871984 46286748625 46285323353 46284619819 46281924345 46281780531 46279812409 46279110566 46270942340 46269923359 46255811789 46255384477 46254911330 46254154165 46249028062 46247617162 46246932674 46246763725
+820 MeshWeaver.Graph.Test 4
+236 MeshWeaver.Graph.Test#1/4
+190 MeshWeaver.Graph.Test#2/4
+230 MeshWeaver.Graph.Test#3/4
+164 MeshWeaver.Graph.Test#4/4
+730 MeshWeaver.Hosting.Test 4
+167 MeshWeaver.Hosting.Test#1/4
+126 MeshWeaver.Hosting.Test#2/4
+288 MeshWeaver.Hosting.Test#3/4
+149 MeshWeaver.Hosting.Test#4/4
+318 MeshWeaver.Compiler.Pipeline.Test 3
+111 MeshWeaver.Compiler.Pipeline.Test#1/3
+98 MeshWeaver.Compiler.Pipeline.Test#2/3
+109 MeshWeaver.Compiler.Pipeline.Test#3/3
+245 MeshWeaver.Messaging.Hub.Test 3
+59 MeshWeaver.Messaging.Hub.Test#1/3
+107 MeshWeaver.Messaging.Hub.Test#2/3
+79 MeshWeaver.Messaging.Hub.Test#3/3
+157 MeshWeaver.FaultInjection.Test
+113 MeshWeaver.Hosting.Orleans.Test
+95 MeshWeaver.Data.Test
+95 MeshWeaver.PluginTester.Test
+79 MeshWeaver.Layout.Test
+78 MeshWeaver.Documentation.Test
+45 MeshWeaver.Updates.Test
+13 MeshWeaver.Testing.InMesh.Test
+7 MeshWeaver.ContentCollections.Test
 2 MeshWeaver.ContentCollections.Indexing.Test
 2 MeshWeaver.Markdown.Collaboration.Test
 1 MeshWeaver.Deployment.Contract.Test
