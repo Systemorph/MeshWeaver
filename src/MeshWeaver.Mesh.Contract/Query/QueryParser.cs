@@ -49,7 +49,7 @@ public partial class QueryParser
             return ParsedQuery.Empty with { Paths = listPaths, Path = listPaths[0] };
 
         var tokens = Tokenize(query);
-        var (filterTokens, textSearch, path, scope, orderBy, limit, source, select, context, isMain, paths, isContent, crossPartition, storedContent) = ExtractReservedQualifiers(tokens);
+        var (filterTokens, textSearch, path, scope, orderBy, limit, source, select, context, isMain, paths, isContent, crossPartition, storedContent, locationFilter) = ExtractReservedQualifiers(tokens);
 
         // Parse the filter expression from remaining tokens
         QueryNode? filter = null;
@@ -58,6 +58,11 @@ public partial class QueryParser
             var position = 0;
             filter = ParseOr(filterTokens, ref position);
         }
+
+        // The location terms that did not become the anchor (IntersectLocations) constrain the WHOLE
+        // query — AND-ed over the parsed expression, so a top-level OR in the text cannot escape them.
+        if (locationFilter is not null)
+            filter = filter is null ? locationFilter : new QueryAnd([filter, locationFilter]);
 
         // `is:content` IS a context — the one every browsing surface means. Defaulting it here is
         // what keeps the existing exclusion machinery (per-node ExcludeFromContext, and per-type
@@ -716,7 +721,7 @@ public partial class QueryParser
     /// Extracts reserved qualifiers (path, namespace, scope, sort, limit, source) from tokens.
     /// Returns remaining filter tokens and extracted values.
     /// </summary>
-    private (List<Token> FilterTokens, string? TextSearch, string? Path, QueryScope Scope, OrderByClause? OrderBy, int? Limit, QuerySource Source, IReadOnlyList<string>? Select, string? Context, bool? IsMain, IReadOnlyList<string>? Paths, bool? IsContent, bool CrossPartition, bool StoredContent)
+    private (List<Token> FilterTokens, string? TextSearch, string? Path, QueryScope Scope, OrderByClause? OrderBy, int? Limit, QuerySource Source, IReadOnlyList<string>? Select, string? Context, bool? IsMain, IReadOnlyList<string>? Paths, bool? IsContent, bool CrossPartition, bool StoredContent, QueryNode? LocationFilter)
         ExtractReservedQualifiers(List<Token> tokens)
     {
         var filterTokens = new List<Token>();
@@ -748,6 +753,13 @@ public partial class QueryParser
         // A positive `basePath:X` anchored the query: with no explicit scope it walks the
         // DESCENDANTS of X, the same as the tools' basePath argument (#6828).
         var basePathAnchored = false;
+        // Every POSITIVE single location term in the order written (`path:X`, `namespace:X`,
+        // `basePath:X`), each with the `scope:` written after it. One term is the ordinary query and
+        // is resolved exactly as before; two or more are INTERSECTED (IntersectLocations) — they used
+        // to share the one `path` slot, last one wins, and a hidden `namespace:Doc/GUI` plus a typed
+        // `path:Doc/GUI/LayoutGrid` walked the CHILDREN of the page and answered nothing.
+        var locationTerms = new List<LocationTerm>();
+        QueryScope? scopeBeforeAnyLocation = null;
 
         foreach (var original in tokens)
         {
@@ -822,6 +834,7 @@ public partial class QueryParser
                     else
                     {
                         path = value;
+                        locationTerms.Add(new LocationTerm(value, LocationKind.Path, null));
                     }
                     continue;
                 }
@@ -841,6 +854,7 @@ public partial class QueryParser
                         {
                             path = value;
                             namespaceUsed = true;
+                            locationTerms.Add(new LocationTerm(value, NamespaceKind(original), null));
                         }
                         else
                             filterTokens.Add(new Token(TokenType.Comparison, string.Empty,
@@ -914,6 +928,7 @@ public partial class QueryParser
                     {
                         path = value;
                         namespaceUsed = true;
+                        locationTerms.Add(new LocationTerm(value, NamespaceKind(original), null));
                     }
                     continue;
                 }
@@ -937,6 +952,12 @@ public partial class QueryParser
                         "populated" => QueryScope.NextLevel,                   // reads as "next populated level"
                         _ => QueryScope.Exact
                     };
+                    // A scope belongs to the location written before it; one written before any
+                    // location belongs to the first.
+                    if (locationTerms.Count > 0)
+                        locationTerms[^1] = locationTerms[^1] with { Scope = scope };
+                    else
+                        scopeBeforeAnyLocation = scope;
                     continue;
                 }
 
@@ -1034,13 +1055,33 @@ public partial class QueryParser
             filterTokens.Add(token);
         }
 
+        // Two or more locations: intersect them. The ordinary single-location query never enters here.
+        QueryNode? locationFilter = null;
+        var intersected = false;
+        if (namespaceAlternation is null && locationTerms.Count > 1)
+        {
+            if (scopeBeforeAnyLocation is { } leading && locationTerms[0].Scope is null)
+                locationTerms[0] = locationTerms[0] with { Scope = leading };
+            if (IntersectLocations(locationTerms) is { } intersection)
+            {
+                path = intersection.Anchor.Value;
+                scope = intersection.AnchorScope;
+                locationFilter = intersection.Filter;
+                intersected = true;
+            }
+        }
+
         // When namespace: is used without explicit scope, default to Children (exact namespace)
         // This makes namespace:X behave like "search items directly in folder X" (not recursive)
         // Use scope:descendants explicitly for recursive search
         // `basePath:X` means the whole subtree under X, as the tools' basePath argument does — for a
         // wildcard too, which sets no concrete anchor (namespaceUsed stays false) but is widened to
         // the subtree below once the scope is known.
-        if (basePathAnchored && !explicitScope)
+        if (intersected)
+        {
+            // IntersectLocations already gave the anchor its own scope.
+        }
+        else if (basePathAnchored && !explicitScope)
         {
             scope = QueryScope.Descendants;
         }
@@ -1055,7 +1096,7 @@ public partial class QueryParser
         // would leak the self node into the results (the user node showed up in its own
         // `source:activity namespace:{user} scope:subtree` activity feed), so for namespace-derived
         // paths subtree degrades to descendants. `path:X scope:subtree` keeps self, as before.
-        if (namespaceUsed && scope == QueryScope.Subtree)
+        if (!intersected && namespaceUsed && scope == QueryScope.Subtree)
         {
             scope = QueryScope.Descendants;
         }
@@ -1092,7 +1133,115 @@ public partial class QueryParser
         }
 
         var textSearch = textSearchParts.Count > 0 ? string.Join(" ", textSearchParts) : null;
-        return (filterTokens, textSearch, path, scope, orderBy, limit, source, select, context, isMain, paths, isContent, crossPartition, storedContent);
+        return (filterTokens, textSearch, path, scope, orderBy, limit, source, select, context, isMain, paths, isContent, crossPartition, storedContent, locationFilter);
+    }
+
+    /// <summary>What a positive single location term names: a node (<c>path:</c>), a namespace, or the subtree of <c>basePath:</c>.</summary>
+    private enum LocationKind { Path, Namespace, BasePath }
+
+    /// <summary>One positive single location term, with the <c>scope:</c> written after it (null: its kind's default).</summary>
+    private sealed record LocationTerm(string Value, LocationKind Kind, QueryScope? Scope)
+    {
+        /// <summary>
+        /// The scope this term walks on its own — the same defaults a query with only this term gets:
+        /// <c>path:</c> is the node itself, <c>namespace:</c> its children, <c>basePath:</c> its
+        /// descendants, and a namespace's subtree never includes the node at the namespace path.
+        /// </summary>
+        public QueryScope EffectiveScope => (Kind, Scope) switch
+        {
+            (LocationKind.Path, null) => QueryScope.Exact,
+            (LocationKind.Namespace, null) => QueryScope.Children,
+            (_, null) => QueryScope.Descendants, // basePath: the subtree under it
+            (LocationKind.Namespace or LocationKind.BasePath, QueryScope.Subtree) => QueryScope.Descendants,
+            (_, { } explicitScope) => explicitScope,
+        };
+    }
+
+    private static LocationKind NamespaceKind(Token original) =>
+        original.Condition is { } condition && condition.Selector.Equals(BasePathQualifier, StringComparison.OrdinalIgnoreCase)
+            ? LocationKind.BasePath
+            : LocationKind.Namespace;
+
+    /// <summary>The anchor two or more location terms resolve to, and the filter the others become.</summary>
+    private sealed record LocationIntersection(LocationTerm Anchor, QueryScope AnchorScope, QueryNode? Filter);
+
+    /// <summary>
+    /// 🚨 Two location terms in one query are BOTH constraints — the rows each one names, intersected.
+    /// They used to share the single <see cref="ParsedQuery.Path"/> slot, the last one written won and
+    /// the scope defaults of the other applied to it: a control's hidden <c>namespace:Doc/GUI</c> with
+    /// the typed <c>path:Doc/GUI/LayoutGrid</c> walked the CHILDREN of the page and answered "No items
+    /// found" for a page that is there; a typed <c>namespace:Elsewhere</c> REPLACED the hidden scope.
+    ///
+    /// <para>One term stays the walk — the narrowest one that can be walked (an exact node first, then
+    /// a level, then a subtree, the deepest path on a tie) — and every other term becomes the filter
+    /// that says the same thing: the node <c>path = X</c>, the level <c>namespace = X</c>, the subtree
+    /// <c>namespace = X OR namespace LIKE X/*</c> (plus <c>path = X</c> for a path's own subtree). The
+    /// ancestor-shaped scopes have no filter form; one of them is the walk, and two of them leave the
+    /// query as it was (null), last one written winning.</para>
+    /// </summary>
+    private static LocationIntersection? IntersectLocations(IReadOnlyList<LocationTerm> terms)
+    {
+        var unfilterable = terms.Where(t => LocationFilter(t, t.EffectiveScope) is null && !IsUnconstrained(t)).ToList();
+        if (unfilterable.Count > 1)
+            return null;
+        var anchor = unfilterable.Count == 1
+            ? unfilterable[0]
+            : terms
+                .Select((term, index) => (term, index))
+                .OrderBy(x => WalkWidth(x.term.EffectiveScope))
+                .ThenByDescending(x => x.term.Value.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries).Length)
+                .ThenByDescending(x => x.index)
+                .First().term;
+        var filters = terms
+            .Where(t => !ReferenceEquals(t, anchor))
+            .Select(t => LocationFilter(t, t.EffectiveScope))
+            .OfType<QueryNode>()
+            .ToList();
+        var filter = filters.Count switch
+        {
+            0 => null,
+            1 => filters[0],
+            _ => new QueryAnd(filters),
+        };
+        return new LocationIntersection(anchor, anchor.EffectiveScope, filter);
+    }
+
+    /// <summary>How many rows a walk can reach, coarsely: the narrower walk is the better anchor.</summary>
+    private static int WalkWidth(QueryScope scope) => scope switch
+    {
+        QueryScope.Exact => 0,
+        QueryScope.Children => 1,
+        _ => 2,
+    };
+
+    /// <summary>A subtree of the root constrains nothing.</summary>
+    private static bool IsUnconstrained(LocationTerm term) =>
+        term.Value.Trim('/').Length == 0 && term.EffectiveScope is QueryScope.Descendants or QueryScope.Subtree;
+
+    /// <summary>
+    /// The filter that admits exactly the rows <paramref name="term"/> walks with <paramref name="scope"/>,
+    /// or null when that walk has no filter form (the ancestor-shaped scopes) or constrains nothing.
+    /// </summary>
+    private static QueryNode? LocationFilter(LocationTerm term, QueryScope scope)
+    {
+        var value = term.Value.Trim('/');
+        QueryNode Compare(string selector, QueryOperator op, string v) =>
+            new QueryComparison(new QueryCondition(selector, op, [v]));
+        // Self-or-below, in the AST's own `*` vocabulary (issue #1235), as WidenWildcardNamespacesToSubtree writes it.
+        QueryNode Below() => new QueryOr([
+            Compare("namespace", QueryOperator.Equal, value),
+            Compare("namespace", QueryOperator.Like, $"{value}/{QueryWildcard.Wildcard}"),
+        ]);
+        return scope switch
+        {
+            QueryScope.Exact => Compare("path", QueryOperator.Equal, value),
+            QueryScope.Children => Compare("namespace", QueryOperator.Equal, value),
+            QueryScope.Descendants when value.Length == 0 => null,
+            QueryScope.Descendants => Below(),
+            QueryScope.Subtree when value.Length == 0 => null,
+            QueryScope.Subtree => new QueryOr([Compare("path", QueryOperator.Equal, value), Below()]),
+            _ => null,
+        };
     }
 
     /// <summary>

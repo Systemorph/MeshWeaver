@@ -337,6 +337,33 @@ path:foo/bar/baz scope:ancestorsandself sort:length(path)-desc limit:1
 
 `scope:ancestorsandself` expands the candidate set to self and ancestors; `sort:length(path)-desc limit:1` collapses it to the deepest match. Both clauses are required. Callers that want the full ancestor chain (breadcrumbs, parent navigation) simply omit `limit:1`.
 
+#### Two locations in one query
+
+A query may name more than one location — a control's hidden `namespace:Doc/GUI` and a typed
+`path:Doc/GUI/LayoutGrid`, or a hidden `namespace:Doc scope:descendants` and a typed
+`namespace:Doc/GUI`. **Every location is a constraint, and the query answers their intersection**,
+whatever order they are written in:
+
+```
+namespace:Doc/GUI nodeType:Markdown path:Doc/GUI/LayoutGrid     # the LayoutGrid page (it sits in Doc/GUI)
+namespace:Doc scope:descendants namespace:Doc/GUI               # the children of Doc/GUI (they are under Doc)
+namespace:Doc/GUI path:Doc/Architecture/Overview                # nothing — the page is not in Doc/GUI
+namespace:Doc/GUI namespace:Doc/Architecture                    # nothing — no node is a child of both
+```
+
+A `scope:` belongs to the location written **before** it (one written before any location belongs to
+the first), and each location keeps its own default otherwise — `path:` the node itself, `namespace:`
+its children, `basePath:` its descendants. The narrowest location is walked (an exact node, then a
+level, then a subtree; the deepest path on a tie) and every other one becomes the filter that says the
+same thing, AND-ed over the whole query so an `OR` in the text cannot escape it. The ancestor-shaped
+scopes (`ancestors`, `ancestorsAndSelf`, `hierarchy`, `nextLevel`) have no filter form: such a
+location is the one walked, and a query with two of them keeps the last one written.
+
+Before this rule both terms wrote one slot and the last one won, with the other term's scope default
+applied to it: the hidden `namespace:Doc/GUI` plus the typed `path:Doc/GUI/LayoutGrid` walked the
+*children of the page* and answered "No items found" for a page that is there, and a typed
+`namespace:` silently replaced a control's hidden one. A single location parses exactly as before.
+
 ### `basePath`, and the `@` reference prefix
 
 `basePath:X` is the query-text spelling of the search tools' `basePath` argument: everything
