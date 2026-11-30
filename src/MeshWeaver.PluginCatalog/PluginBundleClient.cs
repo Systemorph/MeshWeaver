@@ -1206,7 +1206,11 @@ public sealed class PluginBundleClient
     /// <param name="Transient">The miss may clear on its own — a 503, 429, timeout or reset
     /// (<see cref="TransientRegistryFailure"/>) — so a reload that met it is <c>Faulted</c> and
     /// retried, never a final <c>Failed</c> (MeshWeaver#6172).</param>
-    internal sealed record FetchResult(byte[]? Bytes, BundleAdoptionKind Kind, string? Reason = null, bool Transient = false);
+    /// <param name="ETag">The registry's strong tag for <paramref name="Bytes"/> on the HTTP route —
+    /// the tag a 304 confirmed, or the one a 200 stated; null for an OCI artifact (its digest is its
+    /// identity) and for a registry that states none.</param>
+    internal sealed record FetchResult(
+        byte[]? Bytes, BundleAdoptionKind Kind, string? Reason = null, bool Transient = false, string? ETag = null);
 
     /// <summary>
     /// The bytes of <paramref name="bundle"/>: from the fleet's OCI registry by digest when the
@@ -1360,12 +1364,7 @@ public sealed class PluginBundleClient
             // pair, so a deployment whose lane is not the registry's own can still be served the
             // moment a bake for its lane is recorded. Omitting them would make the registry answer
             // for ITS lane and silently hand back bytes this instance must then decline.
-            var url = $"{_registryUrl}{RoutePrefix}/{Uri.EscapeDataString(pluginId)}"
-                      + $"/{Uri.EscapeDataString(version)}"
-                      + $"?identity={Uri.EscapeDataString(PrebuiltAssemblySeeder.LiveFrameworkMvid)}"
-                      + $"&arch={Uri.EscapeDataString(ReleaseArchitecture.Live)}"
-                      // The line too: the registry resolves the version from THIS line's shelf.
-                      + LineParameter;
+            var url = BundleUrl(pluginId, version);
             using var request = Request(token, HttpMethod.Get, url);
             // 🚨 CONDITIONAL: the registry's archive for this URL is content-addressed and stated with
             // a strong ETag, so when this instance already holds those bytes it asks only whether
@@ -1385,7 +1384,7 @@ public sealed class PluginBundleClient
                     _logger?.LogInformation(
                         "Bundle for {Plugin}@{Version}: 304 from {Registry} in {Elapsed} ms — keeping the {Bytes} local byte(s)",
                         pluginId, version, _registryUrl, (long)receipt.Elapsed.TotalMilliseconds, local.Length);
-                    return new FetchResult(local, BundleAdoptionKind.Adopted);
+                    return new FetchResult(local, BundleAdoptionKind.Adopted, ETag: heldTag);
                 }
 
                 // The held body vanished between the tag read and now: a transient, the next fetch is unconditional.
@@ -1433,8 +1432,41 @@ public sealed class PluginBundleClient
             if (!string.IsNullOrEmpty(receipt.ETag))
                 await kept.Keep(url, receipt.ETag, receipt.Body, ct).ConfigureAwait(false);
 
-            return new FetchResult(receipt.Body, BundleAdoptionKind.Adopted);
+            return new FetchResult(receipt.Body, BundleAdoptionKind.Adopted, ETag: receipt.ETag);
         }));
+
+    /// <summary>
+    /// The HTTP bundle route's URL for one version, asked IN THIS INSTANCE'S LANE (identity,
+    /// architecture, line) — the one spelling the download and the body cache share, so a tag held
+    /// for it is the tag of exactly these bytes.
+    /// </summary>
+    private string BundleUrl(string pluginId, string version) =>
+        $"{_registryUrl}{RoutePrefix}/{Uri.EscapeDataString(pluginId)}"
+        + $"/{Uri.EscapeDataString(version)}"
+        + $"?identity={Uri.EscapeDataString(PrebuiltAssemblySeeder.LiveFrameworkMvid)}"
+        + $"&arch={Uri.EscapeDataString(ReleaseArchitecture.Live)}"
+        // The line too: the registry resolves the version from THIS line's shelf.
+        + LineParameter;
+
+    /// <summary>
+    /// The registry's strong <c>ETag</c> for the bytes this process holds for one version on the HTTP
+    /// route, or null when it holds none (or the registry stated no tag). The route's archive is
+    /// content-addressed, so a rebake under an UNCHANGED version and URL is a new tag — the one
+    /// identity of the bytes a consumer can read without an OCI artifact.
+    /// </summary>
+    internal string? HeldBytesTag(string pluginId, string version) =>
+        _bodyCache.Value.HeldTag(BundleUrl(pluginId, version));
+
+    /// <summary>
+    /// Asks the registry which bytes it serves for one version NOW, conditionally: with the tag this
+    /// process holds, an unchanged archive is a 304 and nothing is sent; a changed one is downloaded
+    /// once and kept, so the adoption that follows is answered from the cache. Emits the registry's
+    /// tag, or null when the transfer did not complete or the registry stated none — a null is "not
+    /// known", never "unchanged".
+    /// </summary>
+    internal IObservable<string?> CurrentBytesTag(string pluginId, string version) =>
+        DownloadOverHttp(pluginId, version)
+            .Select(result => result.Bytes is null || string.IsNullOrEmpty(result.ETag) ? null : result.ETag);
 
     /// <summary>One registry transfer that ran to the end of its body: the status the registry
     /// answered, the body, and how long the whole transfer took from the request going out.</summary>
