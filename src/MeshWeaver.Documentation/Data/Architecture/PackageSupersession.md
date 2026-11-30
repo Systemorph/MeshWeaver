@@ -104,6 +104,9 @@ package requires is refused; without the declaration nothing happens.
 
 - **Moving content first.** The declaration has no old-path → new-path mapping; content to keep is moved by its
   owner before the release. The engine refuses rather than drops.
+- **An orphan's source.** With no install record the "own source only" rule cannot be checked for an orphan: its
+  guards are the `Store/Plugin` root, the census (every node created by the installer's System identity) and the
+  dependents check — so the most a wrong declaration can drop is an un-recorded, installer-seeded package partition.
 - **A module of an orphan.** With no install record nothing names the old module, so a landed generation of it
   (if one exists) is not disabled by this path; it is left for the module GC.
 - **A Postgres run.** The tests run on the monolith's in-memory store (the teardown's row sweep); the Postgres

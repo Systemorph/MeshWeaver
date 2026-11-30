@@ -296,7 +296,9 @@ public static class PackageUninstallExecutor
                                     Partitions = [preview],
                                     // A flag retire offers no confirmation: nothing may drop an
                                     // unmeasured partition.
-                                    ConfirmationRequired = retiredByFlag is null ? partition : null,
+                                    // Only a request that AWAITS a person offers a confirmation: a flag
+                                    // retire never drops, a superseded package drops on its declaration.
+                                    ConfirmationRequired = retiredByFlag is null && supersededBy is null ? partition : null,
                                     // 🚨 A superseded package's drop needs no person: the superseding
                                     // package's released declaration IS the confirmation, and the census
                                     // above has already refused a partition holding user data.
@@ -304,7 +306,7 @@ public static class PackageUninstallExecutor
                                     // 🚨 The preview is what a confirmation answers (#6124 review): a
                                     // confirmation recorded BEFORE it existed is discarded here, and the
                                     // instant is stamped so phase 2 can re-check the order.
-                                    AwaitingConfirmationAt = DateTimeOffset.UtcNow,
+                                    AwaitingConfirmationAt = supersededBy is null ? DateTimeOffset.UtcNow : null,
                                     Confirmation = null,
                                     ConfirmedBy = null,
                                     ConfirmedAt = null,
@@ -375,9 +377,10 @@ public static class PackageUninstallExecutor
                                 {
                                     ModuleOutcome = "no install record: no module binding is known here, none was retired",
                                     Partitions = [preview],
-                                    ConfirmationRequired = partition,
+                                    // Never awaits a person: no confirmation is offered or recorded.
+                                    ConfirmationRequired = null,
                                     Status = PackageUninstallStatus.TearingDown,
-                                    AwaitingConfirmationAt = DateTimeOffset.UtcNow,
+                                    AwaitingConfirmationAt = null,
                                     Confirmation = null,
                                     ConfirmedBy = null,
                                     ConfirmedAt = null,
