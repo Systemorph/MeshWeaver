@@ -359,6 +359,8 @@ public sealed class HeldNodeTypeBundleRetry
             var probes = (index.Bundles ?? [])
                 .Where(b => b is not null && !string.IsNullOrWhiteSpace(b.Plugin) && packages.Contains(b.Plugin))
                 .GroupBy(b => b.Plugin, StringComparer.OrdinalIgnoreCase)
+                // The SAME pick Plan makes (its ToDictionary(g => g.First())): the bundle probed is
+                // the bundle judged, so a tag never describes bytes Plan does not decide about.
                 .Select(g => g.First())
                 .Where(b => NeedsBytesProbe(
                     b, attempts.TryGetValue(Key(registryUrl, b.Plugin), out var a) ? a : null, now, ReattemptAfter))
@@ -418,8 +420,8 @@ public sealed class HeldNodeTypeBundleRetry
                 })
                 .Catch((Exception ex) =>
                 {
-                    // Unreadable bytes WERE judged (IsTransferFault), so their tag is recorded too —
-                    // a transfer fault is not recorded at all, whatever the tag.
+                    // Unreadable bytes WERE judged (not a transfer fault — IsTransferFault), so their
+                    // tag is recorded too; a transfer fault is not recorded at all, whatever the tag.
                     Settle(key, retry, ledger, registryUrl, before, ex, registryName, logger, BytesTagOf(bundles, retry));
                     logger?.LogWarning(ex,
                         "[RegistryUpdate] {Name}: adopting {Package}'s bundle {Bundle} for its held NodeType(s) "
