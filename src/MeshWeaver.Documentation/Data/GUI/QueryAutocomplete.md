@@ -57,7 +57,8 @@ without accepting anything; with the list closed, Enter (or the Search button) s
 A **picker** (a box that hands the chosen node to its owner, `OnNodeSelected`) and a surface whose
 clicks post a message (`ClickMessageAddress`) answer with a node, not a page: there a node suggestion
 still inserts `path:<its path>`, which narrows the list to exactly that node, and the viewer picks the
-row. A `path:` written into the box is AND-ed with the hidden query's location — see
+row; there **Search “…”** is still offered, always as the LAST entry, so Enter keeps accepting the
+first node. A `path:` written into the box is AND-ed with the hidden query's location — see
 [Two locations in one query](/Doc/DataMesh/QuerySyntax#two-locations-in-one-query). A value with a
 space or query syntax in it is inserted as a quoted literal (`"Hosting Plus"`), never as two terms.
 
