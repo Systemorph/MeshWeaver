@@ -539,6 +539,12 @@ jobs:
       # verified fleet. So the count is read until it reaches the preflight's roster size, bounded
       # (8 reads, 15 s apart); a listing that stays short is STILL red — the denominator is never
       # lowered, only the read is given time to settle.
+      # 🚨 …AND IT LAGS A CONCLUSION (run 46378566242, 2026-11-30). All seven verify jobs succeeded —
+      # slot 3 completed at 09:09:48Z, and `needs:` started this job two seconds later — yet the read
+      # at 09:09:52Z listed slot 3 with no conclusion yet: 7 listed, 6 success, and the verdict went
+      # red over a fully verified fleet, reopening #4413. `needs:` already guarantees every verify job
+      # is FINISHED, so a listed job without a conclusion is the listing lagging, never a running
+      # job: the read is repeated until no listed job is conclusion-less, within the same bound.
       - name: Count the per-instance jobs this run created
         id: jobs
         env:
@@ -554,9 +560,10 @@ jobs:
               >verify-jobs.txt
             started=$(awk 'END { print NR + 0 }' verify-jobs.txt)
             passed=$(awk '$0 == "success" { n++ } END { print n + 0 }' verify-jobs.txt)
-            if [ "$started" -ge "$expect" ]; then break; fi
+            pending=$(awk '$0 == "none" { n++ } END { print n + 0 }' verify-jobs.txt)
+            if [ "$started" -ge "$expect" ] && [ "$pending" -eq 0 ]; then break; fi
             if [ "$attempt" -lt 8 ]; then
-              echo "read $attempt: $started of $expect verify job(s) listed; reading again in 15 s"
+              echo "read $attempt: $started of $expect verify job(s) listed, $pending without a conclusion yet; reading again in 15 s"
               sleep 15
             fi
           done
