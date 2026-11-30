@@ -478,7 +478,7 @@ jobs:
           : "${SOURCES:?the slot step resolved no registry sources}"
           : "${INSTANCE_PRIVATE:?the slot step did not say whether this row is a private one}"
           # 🚨 No credential is passed: the lander mints this run's own OIDC token per call
-          # (the workflow holds `id-token: write`), audience = BASE_URL.
+          # (the workflow holds `id-token: write`), audience = AUDIENCE (the slot step writes it; BASE_URL is where the call goes).
           bash .github/scripts/combo-verify-instance.sh
 
       # 🚨 NAMED BY SLOT, files included (#3848): an artifact's name and the file names inside it

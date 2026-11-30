@@ -673,6 +673,18 @@ GitHub App, whose two secrets this preflight already asserted; the preflight now
 tree and mints that App's token (`combo-verify.yml:148-160`), which is the one structural change the
 move required — the job previously had neither.
 
+**Where a runner CALLS an installation is a separate, declared fact from what it IS.** The overlay's
+`ingress.host` stays the installation's identity — its roster key and its OIDC audience. An
+installation whose host has no public route any more (control and the company instance since
+2026-11-30, owner: *"no more public access at all"*) is reached through the incoming gate's proxy
+target instead: `lock-pinned-digests.py` → `GATE_PROXY_BASES` maps each such host, exactly and never
+by a name pattern, to `https://hooks.meshweaver.cloud/<target>`, and both AXIS 3's `/api/version`
+probe and this roster read it. The row then carries `callUrl`; the slot writes `BASE_URL` (the gate
+base, where the three calls go) and `AUDIENCE` (`https://<host>`, what the token is minted for). The
+gate forwards the Bearer token unchanged and admits only the routes its target lists
+(MeshWeaver.Deploy `deploy/incoming-gate/README.md` → *Proxy targets*), so the receiver still checks
+the audience it declares, not the address the request came through.
+
 `.github/acr-retention/instances.json` is the only thing that removes an installation from the
 roster, and only by declaring it `retired` or `not-installed` **with a reason**. 🚨 **The overlays
 are the denominator and that file only explains an absence**: an installation it does not mention is
