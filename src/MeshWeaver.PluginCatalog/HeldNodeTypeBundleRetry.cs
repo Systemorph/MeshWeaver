@@ -45,10 +45,21 @@ namespace MeshWeaver.PluginCatalog;
 /// the new bytes, and the hold lifts. No timer or poll is added, and nothing is compiled.</para>
 ///
 /// <para><b>Bounded.</b> A package is downloaded again only when the index names a different
-/// bundle for it (by its digest-addressed artifact, else by version and URL), or when
-/// <see cref="ReattemptAfter"/> has passed since the last attempt. That covers a registry that
-/// re-shelves new bytes under an unchanged reference. A pass with nothing held costs one
-/// in-memory read.</para>
+/// bundle for it (by its digest-addressed artifact, else by version and URL), when the registry's
+/// BYTES behind an unchanged reference changed (below), or when <see cref="ReattemptAfter"/> has
+/// passed since the last attempt. A pass with nothing held costs one in-memory read.</para>
+///
+/// <para>🚨 <b>A rebake under the SAME version is a new bundle too</b> (measured on an enterprise
+/// client's test instance, 2026-11-30). A registry that pushes no OCI artifact — every one, while no
+/// host implements <see cref="IPublicationArtifacts"/> — advertises a bundle by version and URL only,
+/// and a rebake of the same package version moves neither. The source of an Underwriting 4.8.0
+/// landed at 03:15Z, the bundle then served (baked from the previous commit) was declined, and the
+/// matching bake of 4.8.0 was registered at 03:30Z under the same version and URL: the key read as
+/// "already tried", so the hold stood for <see cref="ReattemptAfter"/>. The HTTP route's archive
+/// is content-addressed and stated with a strong <c>ETag</c>, so the attempt records that tag, and a
+/// pass with an unchanged reference asks the route CONDITIONALLY which bytes it serves now
+/// (<see cref="PluginBundleClient.CurrentBytesTag"/>): unchanged bytes are a 304 with nothing sent
+/// and nothing re-judged; changed bytes are downloaded once, kept, and adopted.</para>
 /// </summary>
 public sealed class HeldNodeTypeBundleRetry
 {
@@ -69,14 +80,28 @@ public sealed class HeldNodeTypeBundleRetry
     /// <summary>One adoption this process made for one package from one registry.</summary>
     /// <param name="BundleKey">The advertised bundle it tried (<see cref="BundleKeyOf"/>).</param>
     /// <param name="At">When.</param>
-    public sealed record Attempt(string BundleKey, DateTimeOffset At);
+    public sealed record Attempt(string BundleKey, DateTimeOffset At)
+    {
+        /// <summary>
+        /// The registry's strong <c>ETag</c> for the bytes that attempt judged, when they came over the
+        /// HTTP route and the registry stated one — what tells a rebake under an unchanged
+        /// <see cref="BundleKey"/> from the bytes already tried. Null for an OCI artifact (its digest
+        /// is the key) and for a registry that states no tag: then only the key and
+        /// <see cref="ReattemptAfter"/> decide, as before.
+        /// </summary>
+        public string? BytesTag { get; init; }
+    }
 
     /// <summary>One package this pass adopts again, and why.</summary>
     /// <param name="Package">The package id.</param>
     /// <param name="BundleKey">The advertised bundle.</param>
     /// <param name="HeldTypes">The held NodeType paths of that package.</param>
     /// <param name="Because">Why now.</param>
-    public sealed record Retry(string Package, string BundleKey, ImmutableArray<string> HeldTypes, string Because);
+    public sealed record Retry(string Package, string BundleKey, ImmutableArray<string> HeldTypes, string Because)
+    {
+        /// <summary>The advertised bundle itself — what the attempt's bytes tag is read for.</summary>
+        public PluginBundleClient.BundleRef? Bundle { get; init; }
+    }
 
     /// <summary>
     /// The advertised bundle as one comparable key: the digest-addressed artifact when the registry
@@ -106,10 +131,33 @@ public sealed class HeldNodeTypeBundleRetry
         Func<string, Attempt?> lastAttempt,
         DateTimeOffset now,
         TimeSpan reattemptAfter)
+        => Plan(heldTypePaths, advertised, lastAttempt, now, reattemptAfter, _ => null);
+
+    /// <summary>
+    /// The decision with the registry's CURRENT bytes tag per package
+    /// (<paramref name="currentBytesTag"/>, from <see cref="PluginBundleClient.CurrentBytesTag"/>):
+    /// besides the rules above, a package is retried when its reference is unchanged but the bytes
+    /// behind it are not — the attempt's <see cref="Attempt.BytesTag"/> and the registry's current tag
+    /// differ. A null on either side is "not known" and decides nothing. Pure.
+    /// </summary>
+    /// <param name="heldTypePaths">NodeType paths in a delivery hold.</param>
+    /// <param name="advertised">The index's bundles.</param>
+    /// <param name="lastAttempt">What this process last tried per package, from THIS registry.</param>
+    /// <param name="now">The clock.</param>
+    /// <param name="reattemptAfter">How long an unchanged bundle counts as already tried.</param>
+    /// <param name="currentBytesTag">The registry's tag for the package's advertised bytes now, or null.</param>
+    public static ImmutableArray<Retry> Plan(
+        IEnumerable<string> heldTypePaths,
+        IEnumerable<PluginBundleClient.BundleRef> advertised,
+        Func<string, Attempt?> lastAttempt,
+        DateTimeOffset now,
+        TimeSpan reattemptAfter,
+        Func<string, string?> currentBytesTag)
     {
         ArgumentNullException.ThrowIfNull(heldTypePaths);
         ArgumentNullException.ThrowIfNull(advertised);
         ArgumentNullException.ThrowIfNull(lastAttempt);
+        ArgumentNullException.ThrowIfNull(currentBytesTag);
 
         var byPackage = heldTypePaths
             .Where(p => !string.IsNullOrWhiteSpace(p))
@@ -140,15 +188,38 @@ public sealed class HeldNodeTypeBundleRetry
                 null => "no bundle was tried for it in this process yet",
                 _ when !string.Equals(last.BundleKey, key, StringComparison.Ordinal) =>
                     $"the registry now advertises {key}, not {last.BundleKey} as tried at {last.At:u}",
+                _ when last.BytesTag is { } tried && currentBytesTag(package) is { } current
+                       && !string.Equals(tried, current, StringComparison.Ordinal) =>
+                    $"the registry serves new bytes under the unchanged reference {key} (tag {current}, "
+                    + $"not {tried} as tried at {last.At:u}) — a rebake of the same version",
                 _ when now - last.At >= reattemptAfter =>
                     $"the bundle tried at {last.At:u} is unchanged, but {reattemptAfter.TotalHours:0.#} h have passed",
                 _ => null,
             };
             if (because is not null)
-                plan.Add(new Retry(package, key, held, because));
+                plan.Add(new Retry(package, key, held, because) { Bundle = bundle });
         }
         return plan.ToImmutable();
     }
+
+    /// <summary>
+    /// Whether this pass must ask the registry which bytes it serves for <paramref name="bundle"/>
+    /// before it can decide: the reference is unchanged since an attempt that recorded a bytes tag,
+    /// within <paramref name="reattemptAfter"/>, and the bundle names no OCI artifact (whose digest
+    /// would already have moved). Every other case is decided by <see cref="Plan(IEnumerable{string},
+    /// IEnumerable{PluginBundleClient.BundleRef}, Func{string, Attempt}, DateTimeOffset, TimeSpan)"/>
+    /// without a request. Pure.
+    /// </summary>
+    /// <param name="bundle">The index entry.</param>
+    /// <param name="last">What this process last tried for that package, or null.</param>
+    /// <param name="now">The clock.</param>
+    /// <param name="reattemptAfter">How long an unchanged bundle counts as already tried.</param>
+    public static bool NeedsBytesProbe(
+        PluginBundleClient.BundleRef bundle, Attempt? last, DateTimeOffset now, TimeSpan reattemptAfter)
+        => bundle.Artifact is not { Length: > 0 }
+           && last is { BytesTag: { Length: > 0 } }
+           && string.Equals(last.BundleKey, BundleKeyOf(bundle), StringComparison.Ordinal)
+           && now - last.At < reattemptAfter;
 
     /// <summary>The held NodeType paths the live census names, or empty when no census was taken
     /// on this replica (a host without the pre-warm's standing catalog subscription).</summary>
@@ -235,12 +306,16 @@ public sealed class HeldNodeTypeBundleRetry
             // cached — and then suppress B for ReattemptAfter.
             return bundles.PassIndex()
                 .Take(1)
-                .SelectMany(index =>
+                .SelectMany(index => ProbeBytes(bundles, registryUrl, registryName, held, index, logger)
+                    .Select(current => (index, current)))
+                .SelectMany(x =>
                 {
+                    var (index, current) = x;
                     var plan = Plan(
                         held, index.Bundles ?? [],
                         package => attempts.TryGetValue(Key(registryUrl, package), out var a) ? a : null,
-                        DateTimeOffset.UtcNow, ReattemptAfter);
+                        DateTimeOffset.UtcNow, ReattemptAfter,
+                        package => current.TryGetValue(package, out var tag) ? tag : null);
                     if (plan.IsEmpty)
                     {
                         logger?.LogDebug(
@@ -262,6 +337,53 @@ public sealed class HeldNodeTypeBundleRetry
                         + "held for a bundle — the next pass asks again.", registryName, held.Length);
                     return Observable.Return(0);
                 });
+        });
+
+    /// <summary>
+    /// The registry's current bytes tag for each held package whose decision needs one
+    /// (<see cref="NeedsBytesProbe"/>), asked one package at a time, each bounded by
+    /// <see cref="AdoptBudget"/>. A probe that fails or states no tag is simply absent from the map —
+    /// "not known", so the package is decided as before. Never faults; emits once.
+    /// </summary>
+    private IObservable<ImmutableDictionary<string, string>> ProbeBytes(
+        PluginBundleClient bundles, string registryUrl, string registryName, ImmutableArray<string> held,
+        PluginBundleClient.BundleIndex index, ILogger? logger)
+        => Observable.Defer(() =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var packages = held
+                .Select(p => RegistryShippedBuildSource.PackageOf(p))
+                .OfType<string>()
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
+            var probes = (index.Bundles ?? [])
+                .Where(b => b is not null && !string.IsNullOrWhiteSpace(b.Plugin) && packages.Contains(b.Plugin))
+                .GroupBy(b => b.Plugin, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.First())
+                .Where(b => NeedsBytesProbe(
+                    b, attempts.TryGetValue(Key(registryUrl, b.Plugin), out var a) ? a : null, now, ReattemptAfter))
+                .ToImmutableArray();
+            if (probes.IsEmpty)
+                return Observable.Return(ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.OrdinalIgnoreCase));
+            return probes
+                .Select(bundle => bundles.CurrentBytesTag(bundle.Plugin, bundle.Version)
+                    .Take(1)
+                    .Timeout(AdoptBudget)
+                    .Select(tag => (bundle.Plugin, Tag: tag))
+                    .DefaultIfEmpty((bundle.Plugin, Tag: null))
+                    .Catch((Exception ex) =>
+                    {
+                        logger?.LogInformation(
+                            "[RegistryUpdate] {Name}: asking which bytes {Package}@{Version} serves now failed "
+                            + "({Cause}) — decided by its reference alone on this pass.",
+                            registryName, bundle.Plugin, bundle.Version, ex.Message);
+                        return Observable.Return((bundle.Plugin, Tag: (string?)null));
+                    }))
+                .ToObservable()
+                .Concat()
+                .Aggregate(
+                    ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.OrdinalIgnoreCase),
+                    (map, probe) => probe.Tag is { } tag ? map.SetItem(probe.Plugin, tag) : map);
         });
 
     private IObservable<int> AdoptOne(
@@ -286,7 +408,8 @@ public sealed class HeldNodeTypeBundleRetry
                 .Timeout(AdoptBudget)
                 .Do(adopted =>
                 {
-                    Settle(key, retry, ledger, registryUrl, before, fault: null, registryName, logger);
+                    Settle(key, retry, ledger, registryUrl, before, fault: null, registryName, logger,
+                        BytesTagOf(bundles, retry));
                     logger?.LogInformation(
                         "[RegistryUpdate] {Name}: {Package}: adopted {Adopted} assembly(ies) from {Bundle} for the "
                         + "held NodeType(s). A type whose bytes still disagree with its source stays held, and "
@@ -295,7 +418,9 @@ public sealed class HeldNodeTypeBundleRetry
                 })
                 .Catch((Exception ex) =>
                 {
-                    Settle(key, retry, ledger, registryUrl, before, ex, registryName, logger);
+                    // Unreadable bytes WERE judged (IsTransferFault), so their tag is recorded too —
+                    // a transfer fault is not recorded at all, whatever the tag.
+                    Settle(key, retry, ledger, registryUrl, before, ex, registryName, logger, BytesTagOf(bundles, retry));
                     logger?.LogWarning(ex,
                         "[RegistryUpdate] {Name}: adopting {Package}'s bundle {Bundle} for its held NodeType(s) "
                         + "failed — the holds stand; a later pass asks again. Cause: {Cause}",
@@ -314,7 +439,7 @@ public sealed class HeldNodeTypeBundleRetry
     /// </summary>
     private void Settle(
         string key, Retry retry, BundleAdoptionLedger? ledger, string registryUrl, BundleAdoptionOutcome? before,
-        Exception? fault, string registryName, ILogger? logger)
+        Exception? fault, string registryName, ILogger? logger, string? bytesTag)
     {
         var after = LastOutcome(ledger, registryUrl, retry.Package);
         // FetchFailed: the transfer did not complete. NotServed: the index advertised the bundle but
@@ -332,8 +457,15 @@ public sealed class HeldNodeTypeBundleRetry
                 fetchFailed ? after!.Reason ?? "fetch failed" : fault!.GetType().Name);
             return;
         }
-        attempts[key] = new Attempt(retry.BundleKey, DateTimeOffset.UtcNow);
+        attempts[key] = new Attempt(retry.BundleKey, DateTimeOffset.UtcNow) { BytesTag = bytesTag };
     }
+
+    /// <summary>The tag of the bytes the adoption just judged, when they came over the HTTP route
+    /// (no OCI artifact) and the registry stated one; null otherwise.</summary>
+    private static string? BytesTagOf(PluginBundleClient bundles, Retry retry)
+        => retry.Bundle is { } bundle && bundle.Artifact is not { Length: > 0 }
+            ? bundles.HeldBytesTag(bundle.Plugin, bundle.Version)
+            : null;
 
     /// <summary>A fault of the TRANSFER rather than of the bytes — the bundle was never judged.</summary>
     internal static bool IsTransferFault(Exception? fault) => fault switch
