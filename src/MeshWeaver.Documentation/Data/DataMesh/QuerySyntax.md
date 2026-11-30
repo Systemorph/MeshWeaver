@@ -361,6 +361,12 @@ same thing, AND-ed over the whole query so an `OR` in the text cannot escape it.
 scopes (`ancestors`, `ancestorsAndSelf`, `hierarchy`, `nextLevel`) have no filter form: such a
 location is the one walked, and a query with two of them keeps the last one written.
 
+An **empty** location — the `path:` a viewer has typed before its value — is never the one walked
+while a concrete location is there (MeshWeaver#8699). `namespace:Doc/GUI nodeType:Markdown path:`
+walks `Doc/GUI` and keeps `path = ''` as its filter, so it answers nothing from one partition instead
+of naming no partition and fanning out over all of them. An empty location on its own still names no
+partition and is refused like any other unanchored query.
+
 Before this rule both terms wrote one slot and the last one won, with the other term's scope default
 applied to it: the hidden `namespace:Doc/GUI` plus the typed `path:Doc/GUI/LayoutGrid` walked the
 *children of the page* and answered "No items found" for a page that is there, and a typed

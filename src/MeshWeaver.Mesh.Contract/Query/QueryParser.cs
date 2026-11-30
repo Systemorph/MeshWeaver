@@ -1198,6 +1198,14 @@ public partial class QueryParser
     /// <c>namespace = X OR namespace LIKE X/*</c> (plus <c>path = X</c> for a path's own subtree). The
     /// ancestor-shaped scopes have no filter form; one of them is the walk, and two of them leave the
     /// query as it was (null), last one written winning.</para>
+    ///
+    /// <para>🚨 <b>An EMPTY location never becomes the walk while a concrete one is there</b>
+    /// (MeshWeaver#8699). A viewer typing into a search box sends <c>path:</c> before the value: with
+    /// the hidden <c>namespace:Doc/GUI nodeType:Markdown</c> the empty exact node was the "narrowest"
+    /// term, so it became the anchor, the query named no partition, and the Postgres executor fanned it
+    /// out over every schema (<c>UnanchoredQueryException</c>). The concrete term is the walk; the
+    /// empty one stays a constraint (<c>path = ''</c>), so the answer is still the honest
+    /// intersection — nothing — served from one partition.</para>
     /// </summary>
     private static LocationIntersection? IntersectLocations(IReadOnlyList<LocationTerm> terms)
     {
@@ -1208,7 +1216,8 @@ public partial class QueryParser
             ? unfilterable[0]
             : terms
                 .Select((term, index) => (term, index))
-                .OrderBy(x => WalkWidth(x.term.EffectiveScope))
+                .OrderBy(x => IsEmpty(x.term) ? 1 : 0)
+                .ThenBy(x => WalkWidth(x.term.EffectiveScope))
                 .ThenByDescending(x => x.term.Value.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries).Length)
                 .ThenByDescending(x => x.index)
                 .First().term;
@@ -1233,6 +1242,9 @@ public partial class QueryParser
         QueryScope.Children => 1,
         _ => 2,
     };
+
+    /// <summary>A location with no value — a half-typed <c>path:</c> — names no partition to walk.</summary>
+    private static bool IsEmpty(LocationTerm term) => term.Value.Trim('/').Length == 0;
 
     /// <summary>A subtree of the root constrains nothing.</summary>
     private static bool IsUnconstrained(LocationTerm term) =>
