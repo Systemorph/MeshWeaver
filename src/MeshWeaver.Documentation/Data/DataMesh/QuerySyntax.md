@@ -352,8 +352,10 @@ namespace:Doc/GUI namespace:Doc/Architecture                    # nothing — no
 ```
 
 A `scope:` belongs to the location written **before** it (one written before any location belongs to
-the first), and each location keeps its own default otherwise — `path:` the node itself, `namespace:`
-its children, `basePath:` its descendants. The narrowest location is walked (an exact node, then a
+the first, unless that location states its own — the later `scope:` wins), and each location keeps its
+own default otherwise — `path:` the node itself, `namespace:` its children, `basePath:` its
+descendants. A **wildcard** `basePath:acme/*` names no single path to walk: beside another location
+it is always the filter for its own subtree (pattern and everything below it), never the anchor. The narrowest location is walked (an exact node, then a
 level, then a subtree; the deepest path on a tie) and every other one becomes the filter that says the
 same thing, AND-ed over the whole query so an `OR` in the text cannot escape it. The ancestor-shaped
 scopes (`ancestors`, `ancestorsAndSelf`, `hierarchy`, `nextLevel`) have no filter form: such a

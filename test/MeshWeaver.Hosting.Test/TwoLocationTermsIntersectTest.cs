@@ -52,6 +52,8 @@ public class TwoLocationTermsIntersectTest
     [InlineData("namespace:Doc/GUI nodeType:Markdown path:Doc/GUI/LayoutGrid")]
     [InlineData("namespace:Doc scope:descendants nodeType:Markdown path:Doc/GUI/LayoutGrid")]
     [InlineData("basePath:Doc nodeType:Markdown path:@Doc/GUI/LayoutGrid")]
+    // A WILDCARD basePath is a filter with its own subtree scope — it never hands "descendants" to the path.
+    [InlineData("basePath:Doc/* nodeType:Markdown path:Doc/GUI/LayoutGrid")]
     public void TheOrderOfTheTermsDoesNotDecideTheAnchor(string query)
     {
         var parsed = Parse(query);
@@ -108,6 +110,8 @@ public class TwoLocationTermsIntersectTest
     [InlineData("namespace:Doc/GUI namespace:Doc/Architecture", new string[0])]
     // …and the hidden nodeType still filters the picked node.
     [InlineData("namespace:Doc/GUI nodeType:Agent path:Doc/GUI/LayoutGrid", new string[0])]
+    [InlineData("basePath:Doc/* path:Doc/GUI/LayoutGrid", new[] { "LayoutGrid" })]
+    [InlineData("basePath:Elsewhere/* path:Doc/GUI/LayoutGrid", new string[0])]
     public async Task TheProviderAnswersTheIntersection(string query, string[] expected)
     {
         var provider = await Provider(TestContext.Current.CancellationToken);

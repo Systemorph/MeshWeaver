@@ -753,6 +753,9 @@ public partial class QueryParser
         // A positive `basePath:X` anchored the query: with no explicit scope it walks the
         // DESCENDANTS of X, the same as the tools' basePath argument (#6828).
         var basePathAnchored = false;
+        // A positive WILDCARD `basePath:acme/*/Contacts`, and where its LIKE filter landed.
+        var basePathWildcard = false;
+        List<int>? basePathWildcardIndices = null;
         // Every POSITIVE single location term in the order written (`path:X`, `namespace:X`,
         // `basePath:X`), each with the `scope:` written after it. One term is the ordinary query and
         // is resolved exactly as before; two or more are INTERSECTED (IntersectLocations) — they used
@@ -780,7 +783,14 @@ public partial class QueryParser
                 && basePathCondition.Selector.Equals(BasePathQualifier, StringComparison.OrdinalIgnoreCase)
                 && (basePathCondition.Operator is QueryOperator.Equal or QueryOperator.Like
                     || (basePathCondition.Operator is QueryOperator.In && basePathCondition.Values.Length == 1)))
-                basePathAnchored = true;
+            {
+                // A wildcard is a FILTER with its own subtree scope, never the anchor (review of #8700):
+                // beside another location it must not hand its descendants default to that location.
+                if (basePathCondition.Operator is QueryOperator.Like)
+                    basePathWildcard = true;
+                else
+                    basePathAnchored = true;
+            }
 
             if (token.Type == TokenType.Comparison && token.Condition != null)
             {
@@ -920,7 +930,10 @@ public partial class QueryParser
                         // when they bind the parameter, so the rewrite bought nothing, while every
                         // in-memory evaluator (which speaks `*`) silently matched NOTHING against
                         // the `%` form. See QueryWildcard for the full vocabulary contract.
-                        (namespaceWildcardIndices ??= []).Add(filterTokens.Count);
+                        if (NamespaceKind(original) == LocationKind.BasePath)
+                            (basePathWildcardIndices ??= []).Add(filterTokens.Count);
+                        else
+                            (namespaceWildcardIndices ??= []).Add(filterTokens.Count);
                         filterTokens.Add(new Token(TokenType.Comparison, string.Empty,
                             new QueryCondition("namespace", QueryOperator.Like, [value])));
                     }
@@ -1081,7 +1094,7 @@ public partial class QueryParser
         {
             // IntersectLocations already gave the anchor its own scope.
         }
-        else if (basePathAnchored && !explicitScope)
+        else if ((basePathAnchored || (basePathWildcard && locationTerms.Count == 0)) && !explicitScope)
         {
             scope = QueryScope.Descendants;
         }
@@ -1102,10 +1115,17 @@ public partial class QueryParser
         }
 
         // A WILDCARD namespace carries its own scope, because it never produced a Path to walk.
-        if (namespaceWildcardIndices is not null
-            && scope is QueryScope.Subtree or QueryScope.Descendants)
+        // A wildcard basePath beside another location is always its own subtree; alone it follows the
+        // query's scope, as before.
+        var widen = new List<int>();
+        if (namespaceWildcardIndices is not null && scope is QueryScope.Subtree or QueryScope.Descendants)
+            widen.AddRange(namespaceWildcardIndices);
+        if (basePathWildcardIndices is not null
+            && (locationTerms.Count > 0 || scope is QueryScope.Subtree or QueryScope.Descendants))
+            widen.AddRange(basePathWildcardIndices);
+        if (widen.Count > 0)
         {
-            WidenWildcardNamespacesToSubtree(filterTokens, namespaceWildcardIndices);
+            WidenWildcardNamespacesToSubtree(filterTokens, widen);
         }
 
         // Resolve a deferred `namespace:A|B|C` alternation into a `namespace IN (...)` membership
