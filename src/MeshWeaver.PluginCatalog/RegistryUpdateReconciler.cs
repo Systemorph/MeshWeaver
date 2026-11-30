@@ -601,7 +601,8 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             logger.LogInformation(
                 "[RegistryUpdate] a module-published broadcast for {Package} arrived from {Registry} "
                 + "(also announced as: {Aliases}), which names no configured registry url or alias "
-                + "(PluginCatalog:Registries:N:Url / :Aliases:N) — dropped.",
+                + "(PluginCatalog:Registries:N:Url / PluginCatalog:Registries:N:Aliases:M, or "
+                + "PluginCatalog:RegistryUrl / PluginCatalog:RegistryUrlAliases:M) — dropped.",
                 published.Package, published.Registry,
                 published.Aliases is { Count: > 0 } aliases ? string.Join(", ", aliases) : "none");
             reconcile = Observable.Return(Unit.Default);
