@@ -268,6 +268,12 @@ def derive(scans, roster) -> tuple[list[dict[str, str]], list[tuple[str, str, st
             continue
         hosts[host_key] = (instance.label, instance.host)
         row = {"name": instance.id, "baseUrl": f"https://{instance.host}"}
+        # 🚨 `baseUrl` stays the installation's IDENTITY (its roster key and its OIDC audience). Where a
+        # hosted runner must CALL it is a separate, declared fact: a host without a public route is
+        # reached through the incoming gate's proxy target (`lock.GATE_PROXY_BASES`, shared with AXIS 3).
+        call_url = lock.reach_base(instance.host)
+        if call_url != row["baseUrl"]:
+            row["callUrl"] = call_url
         image = images.get((instance.gh_repo, instance.id))
         if image:
             row["imageRepository"] = image
@@ -691,13 +697,18 @@ def resolve_slot(rows: list[dict[str, str]], sources: str, slot: str,
               "source(s)); roster digest matches the preflight's. Its job prints the verdict and "
               "counts only and uploads no artifact.")
     else:
-        print(f"slot {index} of {len(rows)}: {row['name']}: {row['baseUrl']} "
+        via = f" via {row['callUrl']}" if row.get("callUrl") else ""
+        print(f"slot {index} of {len(rows)}: {row['name']}: {row['baseUrl']}{via} "
               f"({len(sources.split())} registry source(s)); roster digest matches the preflight's.")
     env_file = os.environ.get("GITHUB_ENV")
     if env_file:
         with open(env_file, "a", encoding="utf-8") as handle:
             handle.write(f"INSTANCE_NAME={row['name']}\n")
-            handle.write(f"BASE_URL={row['baseUrl']}\n")
+            # BASE_URL is where the lander CALLS; AUDIENCE is the instance's identity, which the
+            # token is minted for — the gate forwards the Bearer token and the receiver checks the
+            # audience it declares, not the address the request came through.
+            handle.write(f"BASE_URL={row.get('callUrl') or row['baseUrl']}\n")
+            handle.write(f"AUDIENCE={row['baseUrl']}\n")
             handle.write(f"SOURCES={sources}\n")
             handle.write(f"INSTANCE_PRIVATE={'true' if private else 'false'}\n")
             # The image the installation's record declares (#4413) — empty when it declares none;
@@ -729,7 +740,8 @@ def report(rows, excluded, blockers, repos: list[str], sources: str,
         if row["name"] in private_names:
             print(f"derived   slot {index}: a private roster row (name and host withheld)")
         else:
-            print(f"derived   {row['name']}: {row['baseUrl']}")
+            via = f" via {row['callUrl']}" if row.get("callUrl") else ""
+            print(f"derived   {row['name']}: {row['baseUrl']}{via}")
     for source in sources.split():
         print(f"source    {shown_source(source, redact)}")
     payload = json.dumps(rows, separators=(",", ":"))
@@ -820,8 +832,11 @@ def self_test() -> int:
         lock.extract_overlay_instances = saved
 
     rows, excluded, blockers = derive(TWO_LIVE, {})
+    # The company instance has no public route: its row keeps its identity (`baseUrl`, the audience)
+    # and is CALLED through the incoming gate (`callUrl`, lock.GATE_PROXY_BASES); memex-cloud is not.
     check(blockers == [] and rows == [
-        {"name": "memex", "baseUrl": "https://memex.systemorph.com"},
+        {"name": "memex", "baseUrl": "https://memex.systemorph.com",
+         "callUrl": "https://hooks.meshweaver.cloud/memex"},
         {"name": "memex-cloud", "baseUrl": "https://memex.meshweaver.cloud"},
     ] and excluded == [], "two live overlays derive two instances, sorted, with no blocker")
 
@@ -948,7 +963,8 @@ def self_test() -> int:
         _scan("Systemorph/Umbrella.Memex", [
             ("memex", "globex.example.com", "deployments/aks/memex/values.memex.yaml")]),
     ], {})
-    check(rows == [{"name": "memex", "baseUrl": "https://memex.systemorph.com"}]
+    check(rows == [{"name": "memex", "baseUrl": "https://memex.systemorph.com",
+                    "callUrl": "https://hooks.meshweaver.cloud/memex"}]
           and any("both named `memex`" in b and "Systemorph/Umbrella.Memex" in b
                   and "Systemorph/Memex" in b for b in blockers),
           "one NAME declared by two repositories is a RED naming both, though upstream allows it")
@@ -1077,8 +1093,19 @@ def self_test() -> int:
     code, env_text = slot_run("1", "2", digest)
     check(code == 0 and f"INSTANCE_NAME={rows[1]['name']}\n" in env_text
           and f"BASE_URL={rows[1]['baseUrl']}\n" in env_text
+          and f"AUDIENCE={rows[1]['baseUrl']}\n" in env_text
           and f"SOURCES={derived_sources}\n" in env_text,
           "a slot resolves to ITS row of the re-derived roster, with the source map")
+    # A row CALLED through the gate: BASE_URL is the gate's proxy base, the AUDIENCE stays its identity.
+    gated = [r for r in rows if r.get("callUrl")]
+    if gated:
+        gi = rows.index(gated[0])
+        code, env_text = slot_run(str(gi), "2", digest)
+        check(code == 0 and f"BASE_URL={gated[0]['callUrl']}\n" in env_text
+              and f"AUDIENCE={gated[0]['baseUrl']}\n" in env_text,
+              "a gated row calls its gate proxy base and mints its token for its own identity")
+    else:
+        check(False, "the slot fixture carries a row called through the gate")
     code, env_text = slot_run("0", "2", digest)
     check(code == 0 and f"INSTANCE_NAME={rows[0]['name']}\n" in env_text
           and "INSTANCE_PRIVATE=false\n" in env_text,

@@ -2004,6 +2004,28 @@ ROSTER_STATES = {"live", "not-installed", "retired"}
 INSTANCE_PROBE_TIMEOUT = 25
 VERSION_ROUTE = "/api/version"
 
+# 🚨 WHERE A HOSTED RUNNER REACHES AN INSTALLATION WHOSE HOST HAS NO PUBLIC ROUTE (owner, 2026-11-30:
+# "no more public access at all"). An overlay's `ingress.host` is the installation's IDENTITY — what its
+# OIDC audience (`Plugins:Registry:BuildPrincipalAudience`) and every roster key are built from — and it
+# stays that. For the hosts listed here the runner cannot reach it any more: the instance answers only on
+# its private network, and the incoming gate's proxy target (MeshWeaver.Deploy deploy/incoming-gate
+# README → Proxy targets) is the one public door, admitting only the routes it lists. DECLARED, exact
+# host → base, never a pattern on a private-name suffix: an installation not listed is reached at
+# https://<host> exactly as before. A base WITH a path: every join keeps it. The control entry is
+# pinned against `.github/control-instance.json` by the self-tests. Shared by AXIS 3's `/api/version`
+# probe here and by `derive-combo-instances.py` (combo verification), so the two cannot disagree.
+GATE_PROXY_BASES = {
+    "control.systemorph.com": "https://hooks.meshweaver.cloud/control",
+    "memex.systemorph.com": "https://hooks.meshweaver.cloud/memex",
+}
+
+
+def reach_base(host: str) -> str:
+    """The base URL a hosted runner calls the installation at `host` on — its gate proxy base when
+    GATE_PROXY_BASES declares one (canonical host: case-folded, trailing dot dropped), else
+    `https://<host>` as written. Pure."""
+    return GATE_PROXY_BASES.get((host or "").rstrip(".").lower(), f"https://{host}")
+
 
 REGISTRY_DISPOSITIONS = {"fleet-unlockable", "third-party"}
 
@@ -2354,7 +2376,7 @@ def probe_running_commit(host: str) -> tuple[str | None, str | None, str]:
     Unauthenticated by design (`MapVersionEndpoint` … `.AllowAnonymous()`), and deliberately the
     instance's own answer rather than the cluster's or the record's: the overlay is what an
     instance SHOULD run and this is what it DOES. A non-answer is an error, never a zero."""
-    url = f"https://{host}{VERSION_ROUTE}"
+    url = f"{reach_base(host)}{VERSION_ROUTE}"
     request = urllib.request.Request(url, headers={"User-Agent": "lock-pinned-digests"})
     try:
         with urllib.request.urlopen(request, timeout=INSTANCE_PROBE_TIMEOUT) as response:
@@ -6494,6 +6516,20 @@ def self_test() -> int:
     def check(condition: bool, message: str) -> None:
         if not condition:
             failures.append(message)
+
+    # ── ARM 0: a private-host installation is reached through the gate, every other one as written ──
+    check(reach_base("memex.systemorph.com") == "https://hooks.meshweaver.cloud/memex"
+          and reach_base("Control.Systemorph.COM.") == "https://hooks.meshweaver.cloud/control",
+          "a host GATE_PROXY_BASES declares (canonical: case-folded, trailing dot dropped) is reached at its gate base")
+    check(reach_base("memex.meshweaver.cloud") == "https://memex.meshweaver.cloud"
+          and reach_base("systemorph.net.meshweaver.cloud") == "https://systemorph.net.meshweaver.cloud",
+          "a host GATE_PROXY_BASES does not declare is reached at https://<host> — no suffix pattern")
+    shipped = Path(__file__).resolve().parent.parent / "control-instance.json"
+    if shipped.is_file():
+        declared = str(json.loads(shipped.read_text()).get("url", "")).rstrip("/")
+        check(declared in GATE_PROXY_BASES.values()
+              and all(b.startswith("https://") and not b.endswith("/") for b in GATE_PROXY_BASES.values()),
+              f"the declared control base ({declared}) is a GATE_PROXY_BASES base, and every base is https without a trailing slash")
 
     # ── ARM 1: a pin present ⇒ a lock is REQUESTED, on both axes ────────────────────────────────
     axis1 = [_scan1("Systemorph/Fixture", FIXTURE_WORKFLOW)]
