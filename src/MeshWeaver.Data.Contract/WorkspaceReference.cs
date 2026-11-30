@@ -72,8 +72,12 @@ public abstract record WorkspaceReference
     /// Decodes an area or id segment written by <see cref="Encode"/>. In the part before any
     /// <c>?</c> it reverses exactly the escapes <see cref="Encode"/> writes — <c>%2F</c> → <c>/</c>,
     /// <c>%2E</c> → <c>.</c>, <c>%25</c> → <c>%</c> (hex case-insensitive) — plus the legacy
-    /// <c>%9Z</c> / <c>%9Y</c>. It works in ONE left-to-right pass, so an escaped <c>%</c> is never decoded
-    /// twice, and every other <c>%XX</c> is left as written. The query part keeps its escapes for the
+    /// <c>%9Z</c> / <c>%9Y</c>, AND every other valid percent-escape (UTF-8, so <c>%C3%BC</c> is <c>ü</c>):
+    /// a link that passed through a Markdown renderer or a browser arrives re-encoded — measured on a client
+    /// instance 2026-11-30, <c>Underwriting~Submission</c> arrived as <c>Underwriting%7ESubmission</c> and the
+    /// area answered for the literal text. Lossless on Encode's output, which writes every literal <c>%</c>
+    /// as <c>%25</c>. A run of escapes that is not valid UTF-8 is left as written. It works in ONE
+    /// left-to-right pass, so an escaped <c>%</c> is never decoded twice. The query part keeps its escapes for the
     /// reference's own parameter parsing; only the legacy escapes are restored there.
     /// </summary>
     /// <param name="id">The segment.</param>
@@ -91,11 +95,25 @@ public abstract record WorkspaceReference
             : decoded + id[query..].Replace("%9Z", "/").Replace("%9Y", ".");
     }
 
+    private static readonly System.Text.UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     private static string DecodeOwnEscapes(string path)
     {
         if (path.IndexOf('%') < 0)
             return path;
         var sb = new System.Text.StringBuilder(path.Length);
+        // a run of escapes that are not Encode's own (`%7E`, `%20`, `%C3%BC`): its bytes, and the text it was written as
+        var bytes = new List<byte>();
+        var raw = new System.Text.StringBuilder();
+        void Flush()
+        {
+            if (bytes.Count == 0)
+                return;
+            try { sb.Append(StrictUtf8.GetString(bytes.ToArray())); }
+            catch (System.Text.DecoderFallbackException) { sb.Append(raw); }
+            bytes.Clear();
+            raw.Clear();
+        }
         for (var i = 0; i < path.Length; i++)
         {
             if (path[i] == '%' && i + 2 < path.Length)
@@ -110,13 +128,23 @@ public abstract record WorkspaceReference
                 };
                 if (ch != '\0')
                 {
+                    Flush();
                     sb.Append(ch);
                     i += 2;
                     continue;
                 }
+                if (Uri.IsHexDigit(code[0]) && Uri.IsHexDigit(code[1]))
+                {
+                    bytes.Add(Convert.ToByte(code, 16));
+                    raw.Append(path, i, 3);
+                    i += 2;
+                    continue;
+                }
             }
+            Flush();
             sb.Append(path[i]);
         }
+        Flush();
         return sb.ToString();
     }
 
