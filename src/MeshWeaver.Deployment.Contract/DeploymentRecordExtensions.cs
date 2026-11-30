@@ -274,6 +274,28 @@ public static class DeploymentRecordExtensions
     /// <summary>The single-registry catalog URL this instance consumes (<c>PluginCatalog:RegistryUrl</c>); a registry may name itself.</summary>
     public static DeploymentContent WithRegistryUrl(this DeploymentContent d, string? url) => d with { RegistryUrl = url };
 
+    /// <summary>The other public URLs of the single registry <see cref="DeploymentContent.RegistryUrl"/> names (<c>PluginCatalog:RegistryUrlAliases</c>).</summary>
+    public static DeploymentContent WithRegistryUrlAliases(this DeploymentContent d, params string[] aliases) =>
+        d with { RegistryUrlAliases = d.RegistryUrlAliases.AddRange(aliases) };
+
+    /// <summary>A plugin registry's other public URLs (<c>PluginCatalog:HomeUrlAliases</c>), carried on its module-published wake-ups.</summary>
+    public static DeploymentContent WithHomeUrlAliases(this DeploymentContent d, params string[] aliases) =>
+        d with { HomeUrlAliases = d.HomeUrlAliases.AddRange(aliases) };
+
+    /// <summary>
+    /// The other public URLs of the consumer mount named <paramref name="name"/>
+    /// (<c>PluginCatalog:Registries:N:Aliases</c>); every mount with that name (case-insensitive) gets them.
+    /// </summary>
+    public static DeploymentContent WithPluginRepoAliases(this DeploymentContent d, string name, params string[] aliases) =>
+        d with
+        {
+            PluginRepos = d.PluginRepos
+                .Select(m => string.Equals(m.NormalizedName, (name ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
+                    ? m with { Aliases = m.Aliases.AddRange(aliases) }
+                    : m)
+                .ToImmutableList(),
+        };
+
     /// <summary>This deployment IS the plugin registry (serves repos, consumes none).</summary>
     public static DeploymentContent AsPluginRegistry(this DeploymentContent d, bool isRegistry = true) => d with { IsPluginRegistry = isRegistry };
 

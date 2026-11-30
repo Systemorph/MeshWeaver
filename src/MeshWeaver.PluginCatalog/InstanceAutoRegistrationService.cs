@@ -314,7 +314,7 @@ public sealed class RegistryTokenResolver(IMessageHub hub, ILogger<RegistryToken
             .Select(r => LegacyTokenFallback(options, r) is { } legacy
                 ? new PluginRegistryReference
                 {
-                    Name = r.Name, Url = r.Url, Ref = r.Ref, Token = legacy,
+                    Name = r.Name, Url = r.Url, Ref = r.Ref, Token = legacy, Aliases = r.Aliases,
                 }
                 : r)
             .ToList();

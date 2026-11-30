@@ -31,6 +31,18 @@ public record PluginRepoMount
     /// </summary>
     public string Url { get; init; } = "";
 
+    /// <summary>
+    /// A CONSUMER mount's other public base URLs of the same registry — one registry answering under
+    /// two names (e.g. <c>https://memex.meshweaver.cloud</c> and a second public name a separate
+    /// package service answers on). Rendered as <c>PluginCatalog:Registries:N:Aliases:M</c>
+    /// (<see cref="NormalizedAliases"/>); the portal reads them for ONE decision only — whether a
+    /// module-published wake-up the registry announced under another of its names is this
+    /// registry's — and still reads everything from <see cref="Url"/>. Empty (the default) renders
+    /// nothing, so a record without aliases renders byte for byte what it rendered before. Refused
+    /// on a registry source (<see cref="Problem"/>), which is read at one git URL.
+    /// </summary>
+    public ImmutableList<string> Aliases { get; init; } = ImmutableList<string>.Empty;
+
     /// <summary>Git ref, for a registry source. Blank → <c>main</c>. Ignored by a consumer mount.</summary>
     public string? Ref { get; init; }
 
@@ -83,6 +95,33 @@ public record PluginRepoMount
 
     /// <summary>Trimmed URL with any trailing slash removed, or "". Pure.</summary>
     public string NormalizedUrl => (Url ?? "").Trim().TrimEnd('/');
+
+    /// <summary>
+    /// <see cref="Aliases"/> in the form every renderer uses (<see cref="NormalizeAliases"/>), with
+    /// any alias equal to <see cref="NormalizedUrl"/> dropped. Pure.
+    /// </summary>
+    public ImmutableList<string> NormalizedAliases => NormalizeAliases(Aliases, NormalizedUrl);
+
+    /// <summary>
+    /// The ONE normalisation of a list of alias base URLs: each trimmed and without a trailing
+    /// slash, blanks dropped, a value equal (case-insensitively) to <paramref name="primary"/> or to
+    /// one already kept dropped, declared order kept. Deliberately NOT a host parse — the portal
+    /// reads each alias through its registry-host rule and ignores one that names no http(s) host,
+    /// so the renderer never has to second-guess it. Pure.
+    /// </summary>
+    /// <param name="aliases">The declared aliases.</param>
+    /// <param name="primary">The primary base URL, already normalised; null when there is none.</param>
+    /// <returns>The aliases to render.</returns>
+    public static ImmutableList<string> NormalizeAliases(System.Collections.Generic.IEnumerable<string>? aliases, string? primary)
+    {
+        var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(primary))
+            seen.Add(primary.Trim().TrimEnd('/'));
+        return (aliases ?? Enumerable.Empty<string>())
+            .Select(a => (a ?? "").Trim().TrimEnd('/'))
+            .Where(a => a.Length > 0 && seen.Add(a))
+            .ToImmutableList();
+    }
 
     /// <summary>Git ref, defaulted to <c>main</c> the way the catalog defaults it. Pure.</summary>
     public string EffectiveRef => string.IsNullOrWhiteSpace(Ref) ? "main" : Ref!.Trim();
@@ -209,6 +248,9 @@ public record PluginRepoMount
         : IsRegistrySource && NormalizedSecretName is not null && KeySegment.Length == 0
             ? $"plugin mount '{NormalizedName}' names secretName but its name has no letter or digit "
               + "to key the token by"
+        : IsRegistrySource && NormalizedAliases.Count > 0
+            ? $"plugin mount '{NormalizedName}' names aliases but is a registry source — a git source is read "
+              + "at its one url; aliases name the other public urls of a registry a consumer reads"
         : LineRefsProblem();
 
     /// <summary>Why <see cref="LineRefs"/> cannot be used, or null. Pure.</summary>

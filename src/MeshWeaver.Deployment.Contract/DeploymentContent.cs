@@ -315,12 +315,35 @@ public record DeploymentContent
     ///
     /// <para>Rendered on every route from this one declaration (Memex#116): the Helm values'
     /// <c>pluginCatalog.registryUrl</c>, and <see cref="DeploymentPortalConfig.BootConfigurationEntries"/>
-    /// plus the Aspire route's portal keys through <see cref="DeploymentPortalConfig.RegistryUrlEntries"/>.
+    /// plus the Aspire route's portal keys through <see cref="DeploymentPortalConfig.RegistryUrlEntries(string?)"/>.
     /// Blank renders nothing. Before it existed the URL lived only in a hand-edited overlay, and a
     /// re-render from the record silently dropped it.</para>
     /// </summary>
     [Description("Single-registry catalog URL this instance consumes (PluginCatalog:RegistryUrl); a registry may name itself")]
     public string? RegistryUrl { get; init; }
+
+    /// <summary>
+    /// The other public base URLs of the single registry <see cref="RegistryUrl"/> names — one
+    /// registry answering under two names. Rendered as <c>PluginCatalog:RegistryUrlAliases:N</c>
+    /// (<see cref="DeploymentPortalConfig.RegistryUrlEntries(string?, System.Collections.Generic.IEnumerable{string}?)"/>),
+    /// on every route, and only beside a stated <see cref="RegistryUrl"/>; the portal reads them only
+    /// to recognise a module-published wake-up the registry announced under another of its names.
+    /// A named consumer mount declares its own (<see cref="PluginRepoMount.Aliases"/>). Empty renders
+    /// nothing.
+    /// </summary>
+    [Description("Other public URLs of the single registry RegistryUrl names (PluginCatalog:RegistryUrlAliases); only the module-published wake-up reads them")]
+    public ImmutableList<string> RegistryUrlAliases { get; init; } = ImmutableList<string>.Empty;
+
+    /// <summary>
+    /// A plugin REGISTRY's other public base URLs besides its own home URL — a second public name a
+    /// separate package service answers on. Rendered as <c>PluginCatalog:HomeUrlAliases:N</c>
+    /// (<see cref="DeploymentPortalConfig.HomeUrlAliasEntries"/>), on every route, and ONLY for a
+    /// record with <see cref="IsPluginRegistry"/> (a consumer broadcasts nothing). The registry
+    /// carries them on every module-published wake-up it sends, so a consumer that configured it
+    /// under any of its names recognises the notice. Empty renders nothing.
+    /// </summary>
+    [Description("A plugin registry's other public URLs (PluginCatalog:HomeUrlAliases), carried on its module-published wake-ups")]
+    public ImmutableList<string> HomeUrlAliases { get; init; } = ImmutableList<string>.Empty;
 
     /// <summary>
     /// Key Vault secret NAME holding the MAIN database connection string. Blank → the convention
