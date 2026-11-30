@@ -1,5 +1,3 @@
-#pragma warning disable CS1591
-
 using System;
 using System.Reactive.Linq;
 using System.Threading.Tasks;
@@ -34,10 +32,13 @@ public class GateAnswersABelowFloorTypeAtOnceTest
         "package 'TimeTracking' requires Crm@^4.2.0, but this mesh holds package 'Crm' at 4.0.0 "
         + "(content only — no module), which does not satisfy it";
 
+    /// <summary>A floor rule that answers what the test gives it and counts the calls.</summary>
     private sealed class Floor(Func<string, IObservable<string?>> unmet) : INodeTypeDependencyFloor
     {
+        /// <summary>How many times the gate asked.</summary>
         public int Calls { get; private set; }
 
+        /// <inheritdoc />
         public IObservable<string?> Unmet(string nodeTypePath)
         {
             Calls++;
@@ -48,6 +49,7 @@ public class GateAnswersABelowFloorTypeAtOnceTest
     private static Task<string?> Ask(INodeTypeDependencyFloor? floor, TimeSpan budget) =>
         PluginGateRunner.UnmetDependencyFloor(floor, TypePath, budget).FirstAsync().Await();
 
+    /// <summary>An unmet floor comes back verbatim, from one call.</summary>
     [Fact]
     public async Task An_unmet_floor_is_returned_verbatim()
     {
@@ -57,6 +59,7 @@ public class GateAnswersABelowFloorTypeAtOnceTest
         Assert.Equal(1, floor.Calls);
     }
 
+    /// <summary>A met floor and an absent rule both abstain.</summary>
     [Fact]
     public async Task A_met_floor_and_an_absent_rule_both_abstain()
     {
@@ -82,6 +85,7 @@ public class GateAnswersABelowFloorTypeAtOnceTest
             TimeSpan.FromSeconds(5)));
     }
 
+    /// <summary>The result for a below-floor type: Failed, the requirement named, render and Tests skipped.</summary>
     [Fact]
     public void A_below_floor_type_fails_its_compile_check_naming_the_requirement()
     {
