@@ -143,6 +143,10 @@ public static class PackageUninstallExecutor
         !string.IsNullOrWhiteSpace(createdBy)
         && !string.Equals(createdBy, WellKnownUsers.System, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>The root node type a superseded package's partition must carry for its orphan (no
+    /// install record) to be retired — a package root, never a user's space.</summary>
+    public const string SupersededRootNodeType = "Store/Plugin";
+
     /// <summary>The module outcome's words for a landed generation that was disabled.</summary>
     private const string LandedGenerationDisabled = "landed generation disabled";
 
@@ -189,8 +193,17 @@ public static class PackageUninstallExecutor
                 {
                     var record = installed.FirstOrDefault(m => string.Equals(m.Id, request.Package, StringComparison.OrdinalIgnoreCase));
                     if (record is null)
+                        return request.SupersededBy is { } supersededBy
+                            // 🚨 A superseded package may have NO install record (the orphan a
+                            // consolidation leaves: partition, package root and types, no record —
+                            // Doc/Architecture/PackageSupersession). The declaration retires it all the same.
+                            ? RetireOrphan(request, installed, supersededBy)
+                            : Finish(PackageUninstallStatus.Failed,
+                                $"'{request.Package}' is not an installed package here — no {PackageInstaller.InstalledPartition}/{request.Package} install record; nothing was touched");
+                    if (request.SupersededBy is not null && RequiredBy(installed, record.Id) is { Count: > 0 } dependents)
                         return Finish(PackageUninstallStatus.Failed,
-                            $"'{request.Package}' is not an installed package here — no {PackageInstaller.InstalledPartition}/{request.Package} install record; nothing was touched");
+                            $"refused: '{record.Id}' is still required by the installed package(s) {string.Join(", ", dependents)} — "
+                            + $"superseding it would leave them failing at use; nothing was touched");
                     var partition = PackageInstaller.TargetPartitionOf(record.Id, record);
                     var sharers = installed
                         .Where(m => !string.Equals(m.Id, record.Id, StringComparison.OrdinalIgnoreCase)
@@ -254,7 +267,7 @@ public static class PackageUninstallExecutor
                                 .SelectMany(x => x.displaced is { } displaced
                                     ? Finish(PackageUninstallStatus.Failed,
                                         $"stopped: {displaced}; the install record is kept (module: {x.moduleOutcome})")
-                                    : RemoveAndPreview(request.RetiredByFlag, record, partition, preview, x.moduleOutcome, x.Disabled, x.closed)))
+                                    : RemoveAndPreview(request, record, partition, preview, x.moduleOutcome, x.Disabled, x.closed)))
                 .Catch((Exception ex) => WithdrawPending()
                     .SelectMany(_ => InstallRecordGate.EndRetirement(hub, record.Id, RequestPath, logger))
                     .Select(_ => "released")
@@ -269,8 +282,11 @@ public static class PackageUninstallExecutor
                 .Catch((Exception endFault) => Observable.Return($"NOT released ({endFault.Message})"))
                 .SelectMany(released => Finish(PackageUninstallStatus.Failed, $"{message}; the retirement was {released}"));
 
-        private IObservable<Unit> RemoveAndPreview(string? retiredByFlag, PackageManifest record, string partition, PackageUninstallPartition preview, string moduleOutcome, bool moduleDisabled, int closed) =>
-            PackageInstaller.RemoveInstalledRecord(hub, record.Id, logger).Take(1)
+        private IObservable<Unit> RemoveAndPreview(PackageUninstallRequest request, PackageManifest record, string partition, PackageUninstallPartition preview, string moduleOutcome, bool moduleDisabled, int closed)
+        {
+            var retiredByFlag = request.RetiredByFlag;
+            var supersededBy = request.SupersededBy;
+            return PackageInstaller.RemoveInstalledRecord(hub, record.Id, logger).Take(1)
                                 .Select(removed => (moduleOutcome, Disabled: moduleDisabled, closed, removed))
                             .SelectMany(x => Write(r => r with
                                 {
@@ -281,7 +297,10 @@ public static class PackageUninstallExecutor
                                     // A flag retire offers no confirmation: nothing may drop an
                                     // unmeasured partition.
                                     ConfirmationRequired = retiredByFlag is null ? partition : null,
-                                    Status = PackageUninstallStatus.AwaitingConfirmation,
+                                    // 🚨 A superseded package's drop needs no person: the superseding
+                                    // package's released declaration IS the confirmation, and the census
+                                    // above has already refused a partition holding user data.
+                                    Status = supersededBy is null ? PackageUninstallStatus.AwaitingConfirmation : PackageUninstallStatus.TearingDown,
                                     // 🚨 The preview is what a confirmation answers (#6124 review): a
                                     // confirmation recorded BEFORE it existed is discarded here, and the
                                     // instant is stamped so phase 2 can re-check the order.
@@ -297,8 +316,83 @@ public static class PackageUninstallExecutor
                                 Line(retiredByFlag is { } flag
                                     ? $"UNINSTALLED, data RETAINED. Partition '{partition}' {FlagRetireNotMeasured} (retired by the flag '{flag}'); "
                                       + "no confirmation can drop it"
-                                    : $"UNINSTALLED, data RETAINED. Phase 2 drops partition '{partition}' ({Describe(preview)}) — "
-                                      + $"send the confirmation '{partition}' to run it")));
+                                    : supersededBy is { } by
+                                        ? SupersededLine(by, partition, preview)
+                                        : $"UNINSTALLED, data RETAINED. Phase 2 drops partition '{partition}' ({Describe(preview)}) — "
+                                          + $"send the confirmation '{partition}' to run it")));
+        }
+
+        /// <summary>The line a superseded package's phase 1 ends on, before its teardown starts.</summary>
+        private static string SupersededLine(string supersededBy, string partition, PackageUninstallPartition preview) =>
+            $"UNINSTALLED. SUPERSEDED by '{supersededBy}' (its released manifest declares supersedes) — no user data "
+            + $"was found, so partition '{partition}' ({Describe(preview)}) is dropped now; the declaration is the confirmation";
+
+        /// <summary>The installed packages other than <paramref name="id"/> that require it. Pure.</summary>
+        private static ImmutableList<string> RequiredBy(IReadOnlyList<PackageManifest> installed, string id) =>
+            [.. installed
+                .Where(m => !string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase))
+                .Where(m => (m.Requires ?? []).Any(r => string.Equals(PackageDependencyGraph.DependencyId(r), id, StringComparison.OrdinalIgnoreCase)))
+                .Select(m => m.Id)
+                .OrderBy(m => m, StringComparer.Ordinal)];
+
+        /// <summary>
+        /// 🚨 Retires a SUPERSEDED package that has no install record (<c>Doc/Architecture/PackageSupersession</c>):
+        /// the partition a consolidation left behind with its package root and types. Refused by name,
+        /// touching nothing, when an installed package targets the partition, another installed package
+        /// requires the package, the platform never tears the partition down, its root is not a package
+        /// root (<c>Store/Plugin</c>), or the census finds user data. No install record names a module,
+        /// so no module is retired. Otherwise the hubs are closed and the request goes straight to the
+        /// governed teardown. Nothing there at all ⇒ <c>Done</c>, nothing touched (idempotent).
+        /// </summary>
+        private IObservable<Unit> RetireOrphan(PackageUninstallRequest request, IReadOnlyList<PackageManifest> installed, string supersededBy)
+        {
+            var partition = request.Package;
+            var claimants = installed
+                .Where(m => string.Equals(PackageInstaller.TargetPartitionOf(m.Id, m), partition, StringComparison.OrdinalIgnoreCase))
+                .Select(m => m.Id)
+                .ToList();
+            if (claimants.Count > 0)
+                return Finish(PackageUninstallStatus.Failed,
+                    $"refused: partition '{partition}' is the target of the installed package(s) {string.Join(", ", claimants)}; nothing was touched");
+            if (RequiredBy(installed, partition) is { Count: > 0 } dependents)
+                return Finish(PackageUninstallStatus.Failed,
+                    $"refused: '{partition}' is still required by the installed package(s) {string.Join(", ", dependents)}; nothing was touched");
+            if (PartitionTeardown.Refusal(hub, partition, requireSystem: false) is { } never)
+                return Finish(PackageUninstallStatus.Failed, $"refused: {never}; nothing was touched");
+            var storage = hub.ServiceProvider.GetService<IStorageAdapter>();
+            if (storage is null)
+                return Finish(PackageUninstallStatus.Failed, "refused: this host has no storage adapter, so the partition cannot be read; nothing was touched");
+            return storage.Read(partition, hub.JsonSerializerOptions).Take(1).DefaultIfEmpty(null)
+                .SelectMany(root => root is null
+                    ? Settle($"nothing to retire: '{partition}' has neither an install record nor a partition root here — superseded by '{supersededBy}'")
+                    : !string.Equals(root.NodeType, SupersededRootNodeType, StringComparison.Ordinal)
+                        ? Finish(PackageUninstallStatus.Failed,
+                            $"refused: the root of '{partition}' is a '{root.NodeType}', not a package root ({SupersededRootNodeType}) — "
+                            + "a superseded id never retires a partition that is not a package's; nothing was touched")
+                        : Measure(partition).SelectMany(measured => measured is not { Preview: { } preview }
+                            ? Finish(PackageUninstallStatus.Failed, $"refused: {measured.Refusal ?? "the partition could not be measured"}; nothing was touched")
+                            : CloseHubs(partition).SelectMany(closed => Write(r => r with
+                                {
+                                    ModuleOutcome = "no install record: no module binding is known here, none was retired",
+                                    Partitions = [preview],
+                                    ConfirmationRequired = partition,
+                                    Status = PackageUninstallStatus.TearingDown,
+                                    AwaitingConfirmationAt = DateTimeOffset.UtcNow,
+                                    Confirmation = null,
+                                    ConfirmedBy = null,
+                                    ConfirmedAt = null,
+                                },
+                                Line($"no install record {PackageInstaller.InstalledPartition}/{partition}: the orphan partition is retired by the declaration"),
+                                Line($"closed {closed} hub(s) under '{partition}'"),
+                                Line(SupersededLine(supersededBy, partition, preview))))));
+        }
+
+        /// <summary>Ends the request <c>Done</c> without touching anything — a superseded package that is no longer here.</summary>
+        private IObservable<Unit> Settle(string line)
+        {
+            Interlocked.Exchange(ref finished, 1);
+            return Write(r => r with { Status = PackageUninstallStatus.Done, CompletedAt = DateTimeOffset.UtcNow }, Line(line));
+        }
 
         /// <summary>A flag retire's preview: the partition named, nothing counted, and why.</summary>
         private static PackageUninstallPartition NotMeasured(string partition) => new()
@@ -685,7 +779,9 @@ public static class PackageUninstallExecutor
                 : request.Partitions.ToObservable()
                 .Select(p => CloseHubs(p.Partition)
                     .SelectMany(_ => Access.RunAsSystem(() => hub.TearDownPartition(p.Partition,
-                        $"package uninstall {ModuleReloadExecutor.PathOf(hub)} of '{request.Package}', confirmed by {request.ConfirmedBy}")))
+                        request.SupersededBy is { } by
+                            ? $"package uninstall {ModuleReloadExecutor.PathOf(hub)} of '{request.Package}', superseded by '{by}' (its declared supersedes)"
+                            : $"package uninstall {ModuleReloadExecutor.PathOf(hub)} of '{request.Package}', confirmed by {request.ConfirmedBy}")))
                     .Select(outcome => p with
                     {
                         TornDown = true,

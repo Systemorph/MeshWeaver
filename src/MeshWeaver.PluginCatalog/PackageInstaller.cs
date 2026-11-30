@@ -164,7 +164,11 @@ public static class PackageInstaller
             .SelectMany(_ => LicenseAcceptanceGate.Require(hub, manifest, authorizingUserId, logger))
             .SelectMany(_ => PackagePlatformFloorGate.RequireForInstall(hub, manifest, logger))
             .SelectMany(_ => HoldRootDuringInstall(hub, manifest, InstallCore(
-                hub, manifest, files, installedFromRef, logger, batchSize, authorizingUserId)));
+                hub, manifest, files, installedFromRef, logger, batchSize, authorizingUserId)))
+            // 🚨 After the install, OUTSIDE its root lease: a package declaring `supersedes` retires
+            // what it replaces through the one uninstall request (Doc/Architecture/PackageSupersession).
+            // Writes the requests only, never waits for them and never faults the install.
+            .SelectMany(result => PackageSupersession.RetireFor(hub, manifest, logger).Select(_ => result));
     }
 
     /// <summary>
@@ -4577,7 +4581,9 @@ public static class PackageInstaller
             // (#3510) — an incremental update is no less able to lose its writes to a recycle.
             .SelectMany(_ => HoldRootDuringInstall(hub, manifest, InstallNodeRepoDeltaCore(
                 hub, manifest, newManifest, changedFiles, removedNodePaths, installedFromRef,
-                effectiveLogger, authorizingUserId)));
+                effectiveLogger, authorizingUserId)))
+            // An update is an install too: a declaration the new version added acts now (PackageSupersession).
+            .SelectMany(result => PackageSupersession.RetireFor(hub, manifest, effectiveLogger).Select(_ => result));
     }
 
     private static IObservable<InstallResult> InstallNodeRepoDeltaCore(
