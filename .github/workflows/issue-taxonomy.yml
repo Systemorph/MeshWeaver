@@ -26,8 +26,8 @@ permissions:
 
 # A scheduled lane has no pull request to turn red, so its state lives in ONE standing issue that
 # `report` opens or updates when a run did not pass — violations found, or a run that could not
-# check — and closes when a run passes again: the sentinel pattern of issue-text-names.yml and
-# chart-drift.yml (.github/scripts/sentinel-issue.py). The run log names the violations.
+# check — and closes when a run passes again: the sentinel pattern of chart-drift.yml
+# (and of Systemorph/Memex issue-text-names.yml, which scans this repository's issue text) (.github/scripts/sentinel-issue.py). The run log names the violations.
 concurrency:
   group: issue-taxonomy
   cancel-in-progress: false

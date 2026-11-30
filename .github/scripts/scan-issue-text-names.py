@@ -27,6 +27,15 @@ Each line names its item by REST reference: `issues/<n>`, `issues/comments/<id>`
 `pulls/comments/<id>` or `pulls/<n>/reviews/<id>`. The instance proves that every line is in the item
 it names, and that `runId` is a live run of this repository, before it reads the CRM.
 
+RUN FROM ANOTHER REPOSITORY (`runRepo`). Core's own scan does not run in core: the CRM-owning
+instance's `/mcp` is reachable only from inside its network since Memex#1191, and core is public
+while the organisation's in-cluster runner group admits no public repository. So
+`Systemorph/Memex` (`.github/workflows/issue-text-names.yml` there) runs this script with
+`--repo Systemorph/MeshWeaver`. When the run's own repository (`GITHUB_REPOSITORY`) is not `--repo`,
+each request names it as `runRepo`, and the instance proves `runId` against THAT repository instead
+(issue text only; Governance 4.3, MeshWeaver.Plugins `Governance/ClientNameGate`). When they are the
+same, `runRepo` is not sent, so an older instance still answers the ordinary case.
+
 FAIL CLOSED. No URL or token, an unreachable or refusing endpoint, a timeout, a `NotChecked`
 answer, or a VERDICT where `Filed` was due (an instance whose Governance package predates #2845) all
 FAIL the run (exit 1). The script prints counts only, never a line's text.
@@ -415,21 +424,25 @@ def refusal_reason(text: str) -> str:
             "if it is an access refusal, " + GRANT_REMEDY)
 
 
-def request_content(repo: str, run_id: int, part: list[dict], sha: str | None = None) -> dict:
-    """The request's content: issue text by default; with ``sha``, lines of that commit. Pure."""
+def request_content(repo: str, run_id: int, part: list[dict], sha: str | None = None, run_repo: str | None = None) -> dict:
+    """The request's content: issue text by default; with ``sha``, lines of that commit. ``run_repo``
+    (issue text only) names the repository the run belongs to, sent only when it is not ``repo``. Pure."""
     if sha is None:
-        return {"$type": CONTENT_TYPE, "repo": repo, "source": SOURCE, "runId": run_id, "lines": part}
+        content = {"$type": CONTENT_TYPE, "repo": repo, "source": SOURCE, "runId": run_id, "lines": part}
+        if run_repo and run_repo.lower() != repo.lower():
+            content["runRepo"] = run_repo
+        return content
     return {"$type": CONTENT_TYPE, "repo": repo, "source": SOURCE_COMMIT, "sha": sha, "runId": run_id, "lines": part}
 
 
 def submit_and_wait(mesh: Mesh, repo: str, run_id: int, attempt: str, parts: list[list[dict]],
-                    sha: str | None = None) -> list[dict]:
+                    sha: str | None = None, run_repo: str | None = None) -> list[dict]:
     ids = []
     what, prefix = ("issue text", "issue-text") if sha is None else ("committed files", "commit")
     for i, part in enumerate(parts):
         nid = node_id(repo, run_id, attempt, i, prefix)
         node = {"id": nid, "namespace": NAMESPACE, "name": f"{repo} {what} ({i + 1}/{len(parts)})",
-                "nodeType": NODE_TYPE, "content": request_content(repo, run_id, part, sha)}
+                "nodeType": NODE_TYPE, "content": request_content(repo, run_id, part, sha, run_repo)}
         text = mesh.call("create", {"node": json.dumps(node)}).strip()
         if not text.startswith("Created"):
             raise NotChecked("the check request was not created — " + refusal_reason(text))
@@ -473,7 +486,12 @@ def run(repo: str, since_hours: float) -> int:
         if not lines:
             print("  nothing was published in the window — nothing to check")
             return 0
-        answers = submit_and_wait(Mesh(url, token), repo, int(run_id), os.environ.get("GITHUB_RUN_ATTEMPT", "1"), chunks(lines))
+        # The run's own repository: core's scan runs from Memex (see "RUN FROM ANOTHER REPOSITORY").
+        run_repo = os.environ.get("GITHUB_REPOSITORY", "") or repo
+        if run_repo.lower() != repo.lower():
+            print(f"  the run belongs to {run_repo}; the instance proves it there (runRepo)")
+        answers = submit_and_wait(Mesh(url, token), repo, int(run_id), os.environ.get("GITHUB_RUN_ATTEMPT", "1"), chunks(lines),
+                                  run_repo=run_repo)
     except NotChecked as exc:
         print(f"::error::issue-text name scan NOT CHECKED — {exc}")
         return 1
@@ -701,6 +719,20 @@ def self_test() -> int:
               empty == [] and [p for p, _ in union] == ["docs/a.md", "docs/sub/b.md"])
         check("commit files: a pathspec emptied by the excludes counts as selecting nothing",
               committed_files_each(repo_dir, ["mesh/Deployments"], ["mesh/Deployments"])[1] == ["mesh/Deployments"])
+
+    issue_part = lines_of("issues/1", "a", "b")
+    check("issue-text request: no runRepo when the run is the scanned repository's own (any case)",
+          "runRepo" not in request_content("o/r", 45, issue_part)
+          and "runRepo" not in request_content("o/r", 45, issue_part, run_repo="O/R"))
+    check("🚨 issue-text request: a run of ANOTHER repository is named as runRepo (core's scan runs from Memex)",
+          request_content("o/r", 45, issue_part, run_repo="o/private").get("runRepo") == "o/private")
+    check("NEGATIVE CONTROL: a commit request never carries runRepo, whatever the caller passes",
+          "runRepo" not in request_content("o/r", 45, issue_part, sha="a" * 40, run_repo="o/private"))
+    created.clear()
+    mode.update(answer="Filed")
+    submit_and_wait(mesh, "o/r", 45, "1", chunks(issue_part), run_repo="o/private")
+    check("issue-text: the node submitted carries the runRepo it was given",
+          created and created[-1].get("runRepo") == "o/private")
 
     sha = "a" * 40
     parts = chunks(file_lines("docs/a.md", "one\n"))
