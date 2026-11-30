@@ -1557,13 +1557,23 @@ public static class PrebuiltAssemblySeeder
                 // why a bundle that arrived was not adopted.
                 if (judged.Refused)
                 {
-                    logger?.LogInformation(
+                    // 🚨 fb-692a83c7 — said ONCE per (type, held bytes, offered bytes) on this process,
+                    // then at Debug: the same bundle re-offered to the same hold is not a new fact, and
+                    // 908 identical lines a day buried the one that said a hold could not lift.
+                    var incomingMvid = ServedBuildIdentity.OfBytes(assemblyBytes);
+                    var first = hub.ServiceProvider.GetService<NodeTypeAdoptionRefusalLog>()
+                        ?.FirstHeldBuildRefusal(nodeTypePath, observed.LatestAssemblyMvid, incomingMvid) ?? true;
+                    logger?.Log(
+                        first ? LogLevel.Information : LogLevel.Debug,
                         "Prebuilt assembly for {NodeTypePath} REFUSED: {Reason} (held module {Held}, "
                         + "bundle module {Incoming}). Nothing uploaded, nothing written; the held "
-                        + "build keeps serving at record version {Version}",
+                        + "build keeps serving at record version {Version}{Repeat}",
                         nodeTypePath, kept,
                         ModuleVersionCompatibility.Display(HeldModuleVersion(observed)),
-                        ModuleVersionCompatibility.Display(moduleVersion), node.Version);
+                        ModuleVersionCompatibility.Display(moduleVersion), node.Version,
+                        first
+                            ? ". Said once for these bytes on this process; a repeat offer of them is logged at Debug"
+                            : " (repeat offer of the same bytes — reported once already)");
                     return Observable.Return(SeedOutcome.AlreadyServed);
                 }
                 // Debug, not Information: this is the no-op outcome — nothing uploaded, nothing
