@@ -21,7 +21,7 @@ Every workflow under `.github/workflows/` whose `on:` carries `schedule` has ONE
     AND one with `outcome: success`, under the SAME label (a failure-only reporter never clears a
     stale alert, and a stale alert is how the next real one gets skimmed past); or
   * a STANDING SENTINEL job — a job whose step runs `sentinel-issue.py find` (issue-taxonomy.yml,
-    issue-text-names.yml), which opens, updates and closes one labelled issue itself;
+    shard-weights.yml), which opens, updates and closes one labelled issue itself;
 
 and in both shapes the reporter job (the failure half, for the pair) must
 
