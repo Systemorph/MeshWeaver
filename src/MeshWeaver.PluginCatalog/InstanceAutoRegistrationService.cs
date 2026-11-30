@@ -1271,6 +1271,10 @@ public sealed class InstanceAutoRegistrationService(
                 // of the one uninstall request. Never faults, never withholds the install summary.
                 .SelectMany(summary => RetiredPackageConvergence
                     .Retire(hub, [.. Volatile.Read(ref provenRetirements).Values.SelectMany(v => v)], logger)
+                    // 🚨 A package that DECLARES it supersedes others (a rename or a merge) retires
+                    // them — module, hubs, install record and partition — through the same one
+                    // uninstall request (Doc/Architecture/PackageSupersession). Never faults.
+                    .SelectMany(_ => PackageSupersession.Retire(hub, logger))
                     .Select(_ => summary))));
     }
 

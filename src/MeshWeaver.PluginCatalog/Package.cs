@@ -210,6 +210,18 @@ public record PackageManifest
     public ImmutableList<string> Requires { get; init; } = [];
 
     /// <summary>
+    /// 🚨 The package ids THIS package replaces — a rename or a merge (the package root's
+    /// <c>supersedes</c> array, <c>Doc/Architecture/PackageSupersession</c>). The package's own
+    /// declaration, shipped by pull request and released with it, is the governed instruction to
+    /// retire each one on every instance that installs this package: module retired, hubs closed,
+    /// install record removed when there is one, the partition torn down — through the ONE
+    /// package-uninstall request (<see cref="PackageSupersession"/>), and refused by name when the
+    /// old partition holds user data or another installed package still requires it. Empty (the
+    /// default) retires nothing; an id that is ABSENT here is never a removal.
+    /// </summary>
+    public ImmutableList<string> Supersedes { get; init; } = [];
+
+    /// <summary>
     /// The parameters this package needs its ENVIRONMENT to supply — a connection string, another
     /// service's endpoint, a provisioned value (the package root's <c>parameters</c> array).
     ///
