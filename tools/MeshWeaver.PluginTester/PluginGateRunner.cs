@@ -614,6 +614,73 @@ public static class PluginGateRunner
         GateMesh harness, GateOptions options, NodeTypeUnderTest type)
     {
         var result = new NodeTypeResult(type.Path, type.Package);
+        // 🚨 A type whose package floor this mesh does not meet can NEVER bind (#8504): the mesh
+        // refuses its load (DependencyFloorUnmetException → Unavailable), yet its record can
+        // still read Ok from the bake, so the render and Tests probes below used to wait out
+        // their full budgets — 2 + 10 min per type, a package of twelve such types outlasting
+        // the whole combo run — and the run was killed with NO verdict at all. Ask the mesh's
+        // own floor rule first and answer at once, naming the requirement.
+        return UnmetDependencyFloor(
+                type.Compiles ? harness.Mesh.ServiceProvider.GetService<INodeTypeDependencyFloor>() : null,
+                type.Path, options.CompileTimeout)
+            .SelectMany(unmet => unmet is not null
+                ? Observable.Return(BelowDependencyFloor(result, type.DeclaresTestsArea, unmet))
+                : AwaitAndRender(harness, options, type, result))
+            .Do(r => options.Output.WriteLine(
+                $"   {(r.Success ? "ok " : "RED")} {r.Path} " +
+                $"[compile:{r.Compile} render:{r.Render} tests:{r.Tests}]"));
+    }
+
+    /// <summary>
+    /// The mesh's own dependency-floor verdict for <paramref name="typePath"/>
+    /// (<see cref="INodeTypeDependencyFloor"/>, the rule that refuses the type's load): the unmet
+    /// sentence, or <c>null</c> when the floor is met, nothing could be judged, no rule is
+    /// registered, or the rule did not answer within <paramref name="budget"/>. Abstaining keeps
+    /// the gate exactly as it was before this check existed.
+    /// </summary>
+    /// <param name="floor">The mesh's floor rule; null when none is registered or the type does
+    /// not compile.</param>
+    /// <param name="typePath">The NodeType under test.</param>
+    /// <param name="budget">How long the rule may take before the gate abstains.</param>
+    /// <param name="scheduler">The timeout's scheduler; the default scheduler when null.</param>
+    internal static IObservable<string?> UnmetDependencyFloor(
+        INodeTypeDependencyFloor? floor, string typePath, TimeSpan budget,
+        System.Reactive.Concurrency.IScheduler? scheduler = null)
+        => floor is null
+            ? Observable.Return<string?>(null)
+            : Observable.Defer(() => floor.Unmet(typePath))
+                .Take(1)
+                .DefaultIfEmpty(null)
+                .Timeout(budget, scheduler ?? System.Reactive.Concurrency.Scheduler.Default)
+                .Catch((Exception _) => Observable.Return<string?>(null));
+
+    /// <summary>
+    /// The result for a type whose package floor the mesh does not meet: a FAILED compile check
+    /// naming the unmet requirement, and render/Tests skipped. Failed, not Inconclusive — the
+    /// verdict is determined: this combination of packages cannot run the type, and waiting does
+    /// not change that. The remedy is the package's <c>requires</c> or the dependency installed
+    /// beside it, never the type's source.
+    /// </summary>
+    /// <param name="result">The result so far for this type.</param>
+    /// <param name="declaresTestsArea">Whether the type declares a Tests area.</param>
+    /// <param name="unmet">The sentence the floor rule returned.</param>
+    internal static NodeTypeResult BelowDependencyFloor(
+        NodeTypeResult result, bool declaresTestsArea, string unmet)
+        => result with
+        {
+            Compile = CheckOutcome.Failed,
+            CompileDetail =
+                $"NOT LOADABLE in this package set: {unmet}. The mesh refuses to load this type "
+                + "(dependency floor, MeshWeaver#6195), so no instance of it can bind and its render "
+                + "and Tests were not attempted. Fix the package's `requires` or install the "
+                + "dependency version it names; the type's source was not judged. MeshWeaver#8504.",
+            Render = CheckOutcome.Skipped,
+            Tests = declaresTestsArea ? CheckOutcome.Skipped : result.Tests,
+        };
+
+    private static IObservable<NodeTypeResult> AwaitAndRender(
+        GateMesh harness, GateOptions options, NodeTypeUnderTest type, NodeTypeResult result)
+    {
         return AwaitCompile(harness, options, type, result)
             // 🚨 .Fails(), never `== Failed`: a type whose compile produced NO verdict
             // (Inconclusive/Unrecorded) has no settled build either, so rendering it would add a
@@ -627,10 +694,7 @@ public static class PluginGateRunner
                     Render = CheckOutcome.Skipped,
                     Tests = type.DeclaresTestsArea ? CheckOutcome.Skipped : afterCompile.Tests,
                 })
-                : RenderGate(harness, options, type, afterCompile))
-            .Do(r => options.Output.WriteLine(
-                $"   {(r.Success ? "ok " : "RED")} {r.Path} " +
-                $"[compile:{r.Compile} render:{r.Render} tests:{r.Tests}]"));
+                : RenderGate(harness, options, type, afterCompile));
     }
 
     private static IObservable<NodeTypeResult> AwaitCompile(
