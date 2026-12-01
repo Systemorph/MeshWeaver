@@ -586,7 +586,6 @@ jobs:
       contents: read
       issues: write
       actions: read
-      id-token: write   # the lane's call to the incoming gate carries the job's GitHub OIDC token (gate-oidc.py)
     uses: Systemorph/MeshWeaver/.github/workflows/node-repo-ci-failure.yml@main
     with:
       outcome: failure
@@ -611,7 +610,6 @@ jobs:
       contents: read
       issues: write
       actions: read
-      id-token: write   # the lane's call to the incoming gate carries the job's GitHub OIDC token (gate-oidc.py)
     uses: Systemorph/MeshWeaver/.github/workflows/node-repo-ci-failure.yml@main
     with:
       outcome: success
