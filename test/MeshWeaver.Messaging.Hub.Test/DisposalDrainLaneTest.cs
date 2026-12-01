@@ -276,6 +276,26 @@ public class DisposalDrainLaneTest : HubTestBase
         sink.Warnings.Should().ContainSingle().Which.Should().Contain("sync/second");
     }
 
+    /// <summary>
+    /// The finished-drain counter the stall detector reads to tell a lane that is MOVING from one that
+    /// is stalled (#8709): one per tracked drain that ends, never twice for the same drain.
+    /// </summary>
+    [Fact]
+    public void FinishedDrains_AreCountedOncePerDrain()
+    {
+        using var lane = new DisposalDrainLane();
+        lane.DrainsCompleted.Should().Be(0);
+        var a = lane.TrackDrain("sync/a", () => null);
+        var b = lane.TrackDrain("sync/b", () => null);
+        lane.DrainsCompleted.Should().Be(0, "a running drain has not finished");
+        a.Dispose();
+        a.Dispose();
+        lane.DrainsCompleted.Should().Be(1, "a second Dispose of the same drain counts nothing");
+        b.Dispose();
+        lane.DrainsCompleted.Should().Be(2);
+        lane.DescribeState().Should().Contain("drainsCompleted=2");
+    }
+
     [Fact]
     public void ALaneWithFreeThreads_DoesNotWarn()
     {
