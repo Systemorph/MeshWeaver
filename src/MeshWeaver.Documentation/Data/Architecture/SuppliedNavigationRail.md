@@ -217,6 +217,11 @@ across pages and reloads. A shell that does not know the class leaves the splitt
 chevron in charge. (The Blazor portal's half lives in MeshWeaver.Plugins: `NavRailStateService`,
 `NavRailPanePresentation`, `SidePaneHeader`, and the toggle in `PortalLayoutBase`.)
 
+The NodeType page's side menu (Overview · Configuration · Data model · Sources · Tests,
+`NodeTypeLayoutAreas.Shell`) is a left sidebar too and carries the same marker, so it collapses from
+the button at the top of its header and comes back from the top bar — it used to keep the splitter
+bar's thin chevron, which readers could hardly hit (pinned by `NodeTypeMenuIsTheShellsSidebarTest`).
+
 **Every left sidebar reads top-down the same way** (policy
 [`sidebar-reads-header-search-index`](/Doc/Architecture/PolicyNotProse)), as a code host's file pane does:
 

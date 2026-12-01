@@ -512,10 +512,10 @@ public static class NodeTypeLayoutAreas
             $"path:{hubPath} nodeType:Agent scope:descendants");
 
         // `shell-splitter` (standard-page-layout.css) gives both panes a definite-height
-        // flex context: the menu and the content scroll independently, the splitter bar
-        // is draggable (Min/Max bound) and carries the collapse/expand chevrons for the
-        // menu pane. Height fills the parent .layout-area-container instead of a
-        // viewport-minus-magic-number guess.
+        // flex context: the menu and the content scroll independently, and the splitter bar
+        // is draggable (Min/Max bound). Collapse is the shell's, through the rail marker below.
+        // Height fills the parent .layout-area-container instead of a viewport-minus-magic-number
+        // guess.
         return Controls.Splitter
             .WithClass("shell-splitter")
             .WithSkin(s => s.WithOrientation(Orientation.Horizontal).WithWidth("100%").WithHeight("100%"))
@@ -529,7 +529,14 @@ public static class NodeTypeLayoutAreas
                             return RenderLoading("Loading...");
                         return BuildSideMenu(hubAddress, node, sourceGroups, testGroups, nodeTypes, agents, host.Hub.JsonSerializerOptions);
                     }),
-                skin => skin.WithSize("280px").WithMin("200px").WithMax("480px").WithCollapsible(true)
+                // The menu pane is a left sidebar like a document's index, so it carries the same
+                // marker (MarkdownOverviewLayoutArea.NavigationPaneClass): a portal shell that knows
+                // it puts the collapse button in the menu's header row, at the top, and brings the
+                // collapsed menu back from the top bar — instead of the splitter bar's thin chevron,
+                // which readers could hardly hit. A shell that does not know the class keeps the
+                // chevron (Collapsible), so the menu can still be folded there.
+                (NamedAreaControl pane) => pane.WithClass(MarkdownOverviewLayoutArea.NavigationPaneClass)
+                    .AddSkin(new SplitterPaneSkin().WithSize("280px").WithMin("200px").WithMax("480px").WithCollapsible(true))
             )
             .WithView(
                 // The splitter pane wants a non-nullable control stream; a null
