@@ -45,7 +45,11 @@ while i < len(args):
     if a == "-o": out = args[i + 1]; i += 2; continue
     if a == "-w": fmt = args[i + 1]; i += 2; continue
     if a == "-H":
-        k, v = args[i + 1].split(":", 1); headers[k.strip().lower()] = v.strip(); i += 2; continue
+        # `-H @file` reads header lines from a file (the gate token's 0600 file; empty without id-token: write)
+        lines = open(args[i + 1][1:]).read().splitlines() if args[i + 1].startswith("@") else [args[i + 1]]
+        for line in filter(None, lines):
+            k, v = line.split(":", 1); headers[k.strip().lower()] = v.strip()
+        i += 2; continue
     if a == "--data": data = args[i + 1]; i += 2; continue
     if a in ("-X", "--connect-timeout", "--max-time"): i += 2; continue
     if a.startswith("-"): i += 1; continue

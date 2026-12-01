@@ -681,6 +681,7 @@ jobs:
     if: ${{ !cancelled() && needs.precheck.outputs.skip != 'true' && needs.stage-gate.result == 'success' }}
     permissions:
       contents: read
+      id-token: write   # the lane's call to the incoming gate carries the job's GitHub OIDC token (gate-oidc.py)
     uses: ./.github/workflows/node-repo-build-executor.yml
     # No `main-sha`: precheck's main is the green-tree PROBE's and may be hours old by the time a held
     # run is released (see precheck's output). Empty, the host resolves the tip once as the suites
@@ -2867,6 +2868,10 @@ jobs:
     - name: "A follow window with no verdict fails in the step the operations instance re-runs on (contract)"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/build-follow.py --check-workflow .github/workflows/build-follow.yml
+
+    - name: "The incoming gate's token is minted only for the gate, only when the job may, and never in an argv (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/gate-oidc.py --self-test
 
     - name: "Who runs the heavy legs: host only when declared, said and queued; actions — said — on every failure (self-test)"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
@@ -5595,6 +5600,7 @@ jobs:
       contents: read
       issues: write
       actions: read
+      id-token: write   # the lane's call to the incoming gate carries the job's GitHub OIDC token (gate-oidc.py)
     uses: ./.github/workflows/node-repo-ci-failure.yml
     with:
       outcome: failure
@@ -5617,6 +5623,7 @@ jobs:
       contents: read
       issues: write
       actions: read
+      id-token: write   # the lane's call to the incoming gate carries the job's GitHub OIDC token (gate-oidc.py)
     uses: ./.github/workflows/node-repo-ci-failure.yml
     with:
       outcome: success

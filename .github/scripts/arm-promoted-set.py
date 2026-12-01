@@ -700,10 +700,24 @@ def _first_rule(control: dict) -> str:
     return f"{who} first (the first instance of line `{control.get('line') or '?'}`, policy line-first-instance)"
 
 
-def _fetch_public(url: str) -> tuple[int, str]:
-    """GET a PUBLIC endpoint of the control instance — no credential is ever sent to it."""
+def _gate_headers(url: str) -> dict:
+    """The job's GitHub OIDC token for the incoming gate (gate-oidc.py, beside this script), or {} — never a
+    credential for the RECEIVER: the gate reads X-Gate-Authorization and never forwards it."""
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}),
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("gate_oidc", Path(__file__).with_name("gate-oidc.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.gate_headers(url)[0]
+    except Exception:  # noqa: BLE001 — best effort; the gate decides
+        return {}
+
+
+def _fetch_public(url: str) -> tuple[int, str]:
+    """GET a PUBLIC endpoint of the control instance — no credential of the receiver's is ever sent to it (only
+    the gate's own X-Gate-Authorization when the URL is behind the incoming gate)."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json", **_gate_headers(url)}),
                                     timeout=60) as r:
             return r.status, r.read().decode(errors="replace")
     except urllib.error.HTTPError as e:

@@ -418,6 +418,7 @@ jobs:
       contents: read
       issues: write
       actions: read
+      id-token: write   # the lane's call to the incoming gate carries the job's GitHub OIDC token (gate-oidc.py)
     uses: ./.github/workflows/node-repo-ci-failure.yml
     with:
       outcome: failure
@@ -443,6 +444,7 @@ jobs:
       contents: read
       issues: write
       actions: read
+      id-token: write   # the lane's call to the incoming gate carries the job's GitHub OIDC token (gate-oidc.py)
     uses: ./.github/workflows/node-repo-ci-failure.yml
     with:
       outcome: success
