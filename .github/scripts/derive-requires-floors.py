@@ -89,8 +89,9 @@ from dataclasses import dataclass, field
 def _module_project_dir(root, name, required=False):
     """The project directory of module (assembly) `name`: `<any depth under src/>/<name>/<name>.csproj`.
     When the repository carries MeshWeaver.Plugins' resolver (`scripts/project-closure.py` defining
-    `module_project_dir`) THAT is used, so this copy and the repository's own graph can never disagree; otherwise the same rule is
-    applied here (exactly one match; two is a hard error; none is None unless `required`)."""
+    `module_project_dir`) THAT is used, so this copy and the repository's own graph can never
+    disagree; otherwise the same rule is applied here (exactly one match; two is a hard error; none
+    is None unless `required`)."""
     resolver = pathlib.Path(root) / "scripts" / "project-closure.py"
     if resolver.is_file():
         import importlib.util as _iu
