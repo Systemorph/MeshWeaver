@@ -189,7 +189,7 @@ RETRY_DELAYS_S = (5, 20, 60)
 
 
 # …and so is a transport failure before any answer: the refresh of 2026-12-01 died on `dial tcp …: i/o timeout`.
-TRANSIENT = re.compile(r"HTTP 5\d\d|i/o timeout|connection reset|TLS handshake timeout|unexpected EOF")
+TRANSIENT = re.compile(r"HTTP 5\d\d|i/o timeout|connection reset|connection refused|TLS handshake timeout|unexpected EOF")
 
 
 def transient(stderr: str) -> bool:
@@ -213,7 +213,9 @@ def gh(path: str, run=subprocess.run, sleep=time.sleep) -> str:
             sleep(RETRY_DELAYS_S[attempt])
             continue
         break
-    raise SystemExit(f"shard-weights: gh api {path} failed (exit {p.returncode}): {p.stderr.strip()[-300:]}")
+    # Say whether the retries were spent, so the log tells "GitHub was down for 85+ s" from "the token was refused".
+    retried = f" after {attempt} retr{'y' if attempt == 1 else 'ies'}" if attempt else ""
+    raise SystemExit(f"shard-weights: gh api {path} failed{retried} (exit {p.returncode}): {p.stderr.strip()[-300:]}")
 
 
 def on_line(run: dict, line: str, base_of_branch=lambda branch: None) -> bool:
@@ -481,16 +483,18 @@ def self_test() -> int:
         gh("x", run, lambda _: None)
         expect(False, "a 5xx that never clears fails")
     except SystemExit as e:
-        expect("HTTP 502" in str(e) and len(calls) == len(RETRY_DELAYS_S) + 1,
+        expect("HTTP 502" in str(e) and f"after {len(RETRY_DELAYS_S)} retries" in str(e) and len(calls) == len(RETRY_DELAYS_S) + 1,
                "a 5xx that never clears fails after the bounded retries, naming the error")
     run, calls = scripted(Answer(1, 'Get "https://api.github.com/x": dial tcp 1.2.3.4:443: i/o timeout'), Answer(0, out="{}"))
     expect(gh("x", run, lambda _: None) == "{}" and len(calls) == 2, "a transport i/o timeout is retried")
+    run, calls = scripted(Answer(1, 'Get "https://api.github.com/x": dial tcp 1.2.3.4:443: connect: connection refused'), Answer(0, out="{}"))
+    expect(gh("x", run, lambda _: None) == "{}" and len(calls) == 2, "a refused connection is retried")
     run, calls = scripted(Answer(1, "gh: Not Found (HTTP 404)"), Answer(0, out="{}"))
     try:
         gh("x", run, lambda _: None)
         expect(False, "a 404 is not retried")
     except SystemExit as e:
-        expect("HTTP 404" in str(e) and len(calls) == 1, "a 404 is an answer: not retried, fails at once")
+        expect("HTTP 404" in str(e) and "after" not in str(e) and len(calls) == 1, "a 404 is an answer: not retried, fails at once")
 
     print("self-test: " + ("PASS" if fails == 0 else f"{fails} FAILED"))
     return 0 if fails == 0 else 1
