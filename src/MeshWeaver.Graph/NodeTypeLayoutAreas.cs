@@ -513,8 +513,9 @@ public static class NodeTypeLayoutAreas
 
         // `shell-splitter` (standard-page-layout.css) gives both panes a definite-height
         // flex context: the menu and the content scroll independently, and the splitter bar
-        // is draggable (Min/Max bound). Collapse is the shell's, through the rail marker below. Height fills the parent .layout-area-container instead of a
-        // viewport-minus-magic-number guess.
+        // is draggable (Min/Max bound). Collapse is the shell's, through the rail marker below.
+        // Height fills the parent .layout-area-container instead of a viewport-minus-magic-number
+        // guess.
         return Controls.Splitter
             .WithClass("shell-splitter")
             .WithSkin(s => s.WithOrientation(Orientation.Horizontal).WithWidth("100%").WithHeight("100%"))
