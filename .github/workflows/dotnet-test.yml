@@ -3028,6 +3028,14 @@ jobs:
     # runner. It resolves through the private-visibility org variables MW_RUNNER / MW_RUNNER_DOCKER
     # (the caller's `vars`), falling back to `ubuntu-latest` only where they are invisible: here. The
     # self-test takes --root so every real runner expression is mutated back to a literal and must fire.
+    # 🗄️ An ARCHIVED repository is discontinued: no package source, sync config, deployment record or
+    # InstallByDefault entry may name one (owner, 2026-12-01, after the company instance still compared
+    # every webhook against the archived Crm satellite twelve days after Crm moved into Plugins). The
+    # check reads GitHub's `archived` flag at check time and runs in the repositories that HOLD such
+    # configuration (Memex build, which reads core scripts at main3); core proves here that it can fail.
+    - name: "No configuration names an archived or renamed repository — the gate can fail (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/check-archived-repo-refs.py --self-test
     - name: "Reusable workflows pick runners through the caller's runner variables — the gate can fail (self-test)"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/check-reusable-workflow-runners.py --self-test --root .
