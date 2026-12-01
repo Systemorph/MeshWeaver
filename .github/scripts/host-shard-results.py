@@ -249,9 +249,8 @@ def main(argv: list[str]) -> int:
         shard = int(a.shard)
         bf = _load("build_follow", "build-follow.py")
         fetch = _load("build_artifacts_fetch", "build-artifacts-fetch.py")
-        p = urllib.parse.urlparse(a.api_url)
         http = bf.Http()
-        audience = a.audience or f"{p.scheme}://{p.netloc}"
+        audience = a.audience or bf.default_audience(a.api_url)
 
         def mint() -> str:
             try:

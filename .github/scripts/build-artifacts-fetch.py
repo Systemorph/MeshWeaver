@@ -198,8 +198,7 @@ def main(argv: list[str]) -> int:
             raise Red(f"--api-url {a.api_url!r} is not https — refusing to send an OIDC token there")
         if not repo or "/" in repo or not SHA.match(sha) or not a.store or not a.out:
             raise Red("--repo (bare), --sha (40 hex), --store and --out are required")
-        p = urllib.parse.urlparse(a.api_url)
-        audience = a.audience or f"{p.scheme}://{p.netloc}"
+        audience = a.audience or bf.default_audience(a.api_url)
         http = bf.Http()
         try:
             token = bf.oidc_token(http, audience, env)
