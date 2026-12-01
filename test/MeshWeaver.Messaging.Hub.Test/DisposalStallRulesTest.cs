@@ -39,4 +39,37 @@ public class DisposalStallRulesTest
         => DisposalStallRules.InFlightDrainIsProgress(
                 drainsInFlight: 1, currentTurn: null, drainsStartedNow: 9, drainsStartedAtLastLook: -1)
             .Should().BeFalse("a pump the detector could not read must not be waved through");
+
+    // #8709 — a drain the disposal lane accepted and has not started, while the lane keeps finishing
+    // other hubs' drains, is a FIFO wait behind a mass teardown, not a deadlock.
+
+    [Fact]
+    public void ADrainAwaitingALaneThatFinishedDrains_IsQueued()
+        => DisposalStallRules.QueuedBehindAMovingLane(
+                drainsInFlight: 0, drainsAwaitingScheduler: 1, laneDrainsCompletedNow: 900, laneDrainsCompletedAtLastLook: 12)
+            .Should().BeTrue("the lane finished 888 drains in the budget; this hub's is next in its FIFO queue");
+
+    [Fact]
+    public void ADrainAwaitingALaneThatFinishedNothing_IsNotQueued_AndStillFires()
+        => DisposalStallRules.QueuedBehindAMovingLane(
+                drainsInFlight: 0, drainsAwaitingScheduler: 1, laneDrainsCompletedNow: 12, laneDrainsCompletedAtLastLook: 12)
+            .Should().BeFalse("negative control: a lane that finished nothing in the window is stalled");
+
+    [Fact]
+    public void NothingAwaitingTheLane_IsNotQueued()
+        => DisposalStallRules.QueuedBehindAMovingLane(
+                drainsInFlight: 0, drainsAwaitingScheduler: 0, laneDrainsCompletedNow: 900, laneDrainsCompletedAtLastLook: 12)
+            .Should().BeFalse("a latched pump with nothing outstanding is the pump's own defect, never a queue wait");
+
+    [Fact]
+    public void ADrainOfThisHubInFlight_IsNotQueued()
+        => DisposalStallRules.QueuedBehindAMovingLane(
+                drainsInFlight: 1, drainsAwaitingScheduler: 1, laneDrainsCompletedNow: 900, laneDrainsCompletedAtLastLook: 12)
+            .Should().BeFalse("a drain body of THIS hub is running and blocked before the dequeue — its own verdict");
+
+    [Fact]
+    public void ALaneThatDoesNotCount_IsNotQueued()
+        => DisposalStallRules.QueuedBehindAMovingLane(
+                drainsInFlight: 0, drainsAwaitingScheduler: 1, laneDrainsCompletedNow: -1, laneDrainsCompletedAtLastLook: -1)
+            .Should().BeFalse("without a measurement the wait must not be waved through");
 }
