@@ -2394,16 +2394,36 @@ def check_repository_roster(axis2: list[OverlayScan], declared: dict[str, str],
     return problems
 
 
+_GATE: dict = {}   # gate-oidc.py loaded once, and the header per audience it minted (this process only)
+
+
 def _gate_headers(url: str) -> dict:
-    """The job's GitHub OIDC token for the incoming gate (gate-oidc.py, beside this script), or {} — the gate's OWN
-    header, which it never forwards; nothing of the instance's. Best effort: the gate decides."""
+    """The job's GitHub OIDC token for the incoming gate, or {}. `gate-oidc.py` (beside this script) mints only for a
+    URL under one of the gate's proxy bases (`hooks.meshweaver.cloud/<target>`), and its `gate_headers` returns
+    `(headers, why)`. The header is the gate's OWN, `X-Gate-Authorization`, which the gate reads and never
+    forwards (MeshWeaver.Deploy deploy/incoming-gate/app/gate.py STRIP_REQUEST, Deploy#491). Loaded and minted
+    ONCE per audience for the run; a failure is said once, never silent."""
     try:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("gate_oidc", Path(__file__).with_name("gate-oidc.py"))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod.gate_headers(url)[0]
-    except Exception:  # noqa: BLE001
+        mod = _GATE.get("mod")
+        if mod is None:
+            spec = importlib.util.spec_from_file_location("gate_oidc", Path(__file__).with_name("gate-oidc.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _GATE["mod"] = mod
+        audience = mod.audience_for(url)
+        if audience is None:
+            return {}
+        cached = _GATE.get(audience)
+        if cached is None or time.monotonic() - cached[0] > 120:   # a GitHub OIDC token lives ~5 min
+            headers, why = mod.gate_headers(url)
+            if why and cached is None:
+                print(f"::warning::no gate token for {audience}: {why} — the /api/version probe goes bare")
+            cached = _GATE[audience] = (time.monotonic(), headers)
+        return dict(cached[1])
+    except Exception as exc:  # noqa: BLE001 — best effort, but said
+        if "failed" not in _GATE:
+            _GATE["failed"] = True
+            print(f"::warning::the incoming gate's token could not be prepared ({type(exc).__name__}: {exc}) — the /api/version probe goes bare")
         return {}
 
 
