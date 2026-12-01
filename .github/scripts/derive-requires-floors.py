@@ -88,16 +88,21 @@ from dataclasses import dataclass, field
 
 def _module_project_dir(root, name, required=False):
     """The project directory of module (assembly) `name`: `<any depth under src/>/<name>/<name>.csproj`.
-    When the repository carries MeshWeaver.Plugins' resolver (`scripts/project-closure.py`) THAT is
-    used, so this copy and the repository's own graph can never disagree; otherwise the same rule is
-    applied here (exactly one match; two is a hard error; none is None unless `required`)."""
+    When the repository carries MeshWeaver.Plugins' resolver (`scripts/project-closure.py` defining
+    `module_project_dir`) THAT is used, so this copy and the repository's own graph can never
+    disagree; otherwise the same rule is applied here (exactly one match; two is a hard error; none
+    is None unless `required`)."""
     resolver = pathlib.Path(root) / "scripts" / "project-closure.py"
     if resolver.is_file():
         import importlib.util as _iu
         spec = _iu.spec_from_file_location("project_closure_resolver", resolver)
         module = _iu.module_from_spec(spec)
         spec.loader.exec_module(module)
-        return module.module_project_dir(pathlib.Path(root), name, required=required)
+        # 🚨 Only a resolver that HAS `module_project_dir` is THE resolver: a satellite carries an older
+        # `project-closure.py` without it (MeshWeaver.SocialMedia, measured on its first lane run:
+        # AttributeError), and then the same rule is applied here.
+        if hasattr(module, "module_project_dir"):
+            return module.module_project_dir(pathlib.Path(root), name, required=required)
     listed = subprocess.run(["git", "ls-files", "-z", "--", "src/"], cwd=root, capture_output=True, text=True)
     candidates = sorted({str(pathlib.PurePosixPath(f).parent) for f in listed.stdout.split("\0")
                          if f.endswith(f"/{name}/{name}.csproj")})
@@ -936,6 +941,13 @@ def self_test():
     finally:
         _module_project_dir = real
     git_cases()
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / "scripts").mkdir()
+        (pathlib.Path(d) / "scripts" / "project-closure.py").write_text("def other():\n    return 1\n")
+        subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+        assert _module_project_dir(d, "MeshWeaver.Social") is None, \
+            "a project-closure.py without module_project_dir falls back to the built-in rule, never crashes"
     # THE SECOND RULE, modelled on Plugins#4815 / #5550: AI gains a public init setter, OpenAI sets it.
     ai_diff = ("+++ b/src/MeshWeaver.AI/BuiltInLanguageModelProvider.cs\n"
                "+    public bool ModelIdsScopedToSource { get; init; }\n"
