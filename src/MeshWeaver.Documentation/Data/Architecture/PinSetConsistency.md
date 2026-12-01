@@ -44,6 +44,7 @@ Measured 2026-09-06 while staging the coordinated platform-pin move for the 3.0.
 | MeshWeaver.Reinsurance | `scripts/check-platform-pins.py` | 12 |
 | **MeshWeaver.SocialMedia** | **none** | 4 |
 | **MeshWeaver.Manufacturing** | **none** | 3 |
+| **the CRM satellite (archived)** | **none** | 4 |
 
 🚨 **Zero matches in the bottom three is not a gate that skips — it is a gate that does not exist,
 so there is nothing to notice.** The fleet's usual failure mode is a *skipped* gate wearing a
@@ -250,6 +251,7 @@ a placeholder substituted for the tester pin, is why the exercise matters:
 ```
 MeshWeaver.Manufacturing   placeholder tester pin   RED  ✅
 MeshWeaver.SocialMedia     placeholder tester pin   GREEN ❌
+CRM satellite (archived)   placeholder tester pin   GREEN ❌
 ```
 
 Manufacturing writes its tester pin as an `env:` key; SocialMedia and Crm write theirs into a
