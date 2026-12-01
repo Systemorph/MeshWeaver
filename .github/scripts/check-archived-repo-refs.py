@@ -61,7 +61,7 @@ NAME = r"[A-Za-z0-9_.-]+"
 def ref_pattern(org: str) -> re.Pattern[str]:
     """`github.com/<org>/<repo>` (group 1) or a bare `<org>/<repo>` token (group 2)."""
     return re.compile(
-        r"github\.com[/:]" + re.escape(org) + r"/(" + NAME + r")"
+        r"(?<![A-Za-z0-9.-])github\.com[/:]" + re.escape(org) + r"/(" + NAME + r")"
         + r"|(?<![A-Za-z0-9_./-])" + re.escape(org) + r"/(" + NAME + r")",
         re.IGNORECASE)
 
@@ -104,18 +104,22 @@ def strip_yaml_comment(line: str) -> str:
     return line
 
 
-def json_strings(value, key: str | None = None):
+def json_strings(value, key: str | None = None, repo_context: bool = False):
+    """(string, holds-a-repository) for every configuration string. The repository context is
+    INHERITED: `{"pluginRepos": [{"name": "Org/Repo"}]}` is as much a repository list as
+    `{"pluginRepos": ["Org/Repo"]}`, though the innermost key says nothing."""
     if isinstance(value, str) and isinstance(key, str) and key.lower() in PROSE_KEYS:
         return  # a prose STRING (a node's markdown `content`, a record's `notes`) — an object under
         # the same key is still configuration: a MeshNode carries its whole config under `content`
+    here = repo_context or (isinstance(key, str) and REPO_KEY.search(key) is not None)
     if isinstance(value, str):
-        yield value, key
+        yield value, here
     elif isinstance(value, dict):
         for k, v in value.items():
-            yield from json_strings(v, k)
+            yield from json_strings(v, k, here)
     elif isinstance(value, list):
         for v in value:
-            yield from json_strings(v, key)
+            yield from json_strings(v, key, here)
 
 
 def scan_file(path: Path, rel: str, pattern: re.Pattern[str]) -> list[tuple[str, int, str]]:
@@ -133,31 +137,36 @@ def scan_file(path: Path, rel: str, pattern: re.Pattern[str]) -> list[tuple[str,
             data = None
         if data is not None:
             lines = text.splitlines()
-            for s, key in json_strings(data):
-                bare = isinstance(key, str) and REPO_KEY.search(key) is not None
+            for s, bare in json_strings(data):
                 for repo in refs_in_text(s, pattern, bare):
                     line = next((i + 1 for i, l in enumerate(lines) if s[:60].replace('"', '\\"') in l
                                  or s[:60] in l), 0)
                     hits.append((rel, line, repo))
             return hits
-    # YAML: the key a line's value belongs to is the line's own `key:` or, for a list item or a
-    # continuation, the nearest less-indented `key:` above it.
-    keys: list[tuple[int, str]] = []
+    # YAML: the key that HOLDS a line's value is the line's own `key:` or, for a list item or a
+    # continuation, the nearest less-indented `key:` above it — and, as in JSON, a repository-shaped
+    # ANCESTOR makes the whole subtree a repository context (`repos:` → `- name: Org/Repo`). A value
+    # held by a prose key is prose, exactly as in JSON: its URLs are history, not configuration.
+    stack: list[tuple[int, str]] = []
     for i, line in enumerate(text.splitlines(), 1):
-        body = strip_yaml_comment(line) if not rel.endswith(".json") else line
+        body = strip_yaml_comment(line)
         if not body.strip():
             continue
         indent = len(body) - len(body.lstrip())
-        while keys and keys[-1][0] >= indent and not body.lstrip().startswith("- "):
-            keys.pop()
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
         m = re.match(r"\s*(?:-\s+)?([A-Za-z0-9_.-]+)\s*:(\s|$)", body)
         own = m.group(1) if m else None
-        context = own or next((k for ind, k in reversed(keys) if ind < indent or body.lstrip().startswith("- ")), "")
-        bare = REPO_KEY.search(context or "") is not None
+        holder = own or (stack[-1][1] if stack else "")
+        if holder.lower() in PROSE_KEYS:
+            if own:
+                stack.append((indent, own))
+            continue
+        bare = any(REPO_KEY.search(k) for k in [*(k for _, k in stack), own or ""])
         for repo in refs_in_text(body, pattern, bare):
             hits.append((rel, i, repo))
         if own:
-            keys.append((indent, own))
+            stack.append((indent, own))
     return hits
 
 
@@ -227,6 +236,7 @@ def self_test() -> int:
     expect(refs_in_text("uses: Acme/Live/.github/workflows/x.yml@main", pattern) == ["Live"], "a lane ref is a reference")
     expect(refs_in_text("Other/Old.Repo and https://example.com/x/Acme/Old.Repo", pattern) == [], "another owner, or a foreign URL path, is not")
     expect(refs_in_text("Acme/Old.Repo", pattern, bare=False) == [], "a bare token outside a repository key is a mesh path, not a reference")
+    expect(refs_in_text("https://mygithub.com/Acme/Old.Repo", pattern) == [], "a host that merely ends in github.com is not GitHub")
     expect(strip_yaml_comment('  url: "a#b"  # Acme/Old.Repo') == '  url: "a#b"  ', "a YAML comment is prose; a quoted # is not a comment")
 
     meta = {
@@ -246,7 +256,7 @@ def self_test() -> int:
         files = {
             "mesh/Deployments/a.json": json.dumps({"pluginRepos": [{"url": "https://github.com/Acme/Live"}],
                                                    "notes": "moved from Acme/Old.Repo on 11-19"}, indent=2),
-            "deploy/values.yaml": "registries:\n  # was Acme/Old.Repo\n  Plugins:\n    repoPath: https://github.com/Acme/Live\n",
+            "deploy/values.yaml": "registries:\n  # was Acme/Old.Repo\n  Plugins:\n    repoPath: https://github.com/Acme/Live\n    notes: moved from https://github.com/Acme/Old.Repo\n    description: >\n      once https://github.com/Acme/Old.Repo\n",
             "docs/History.md": "Acme/Old.Repo was archived",
             "samples/Acme/Marketing/Post.json": json.dumps({"id": "Post", "namespace": "Acme/OldName"}),
         }
@@ -255,13 +265,15 @@ def self_test() -> int:
             (root / rel).write_text(body)
         subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
         failures, notices = check(root, "Acme", [], fake)
-        expect(failures == [] and notices == [], "live references, prose notes, YAML comments and Markdown pass")
+        expect(failures == [] and notices == [], "live references, prose notes (JSON and YAML, block scalars too), YAML comments and Markdown pass")
 
         cases = [
             ("mesh/Deployments/a.json", json.dumps({"pluginRepos": [{"url": "https://github.com/Acme/Old.Repo"}]}), "ARCHIVED", "an archived repository in a deployment record's source list"),
             ("deploy/values.yaml", "installByDefault:\n  sources: Acme/Live,Acme/Old.Repo\n", "ARCHIVED", "an archived repository in a YAML list value"),
             ("deploy/values.yaml", "pluginRepos:\n  - Acme/Live\n  - Acme/Old.Repo\n", "ARCHIVED", "a bare repository in a YAML list under a repository key"),
             ("mesh/Deployments/b.json", json.dumps({"repos": ["Acme/Live", "Acme/Old.Repo"]}), "ARCHIVED", "a bare repository in a JSON list under a repository key"),
+            ("mesh/Deployments/c.json", json.dumps({"pluginRepos": [{"name": "Acme/Old.Repo"}]}), "ARCHIVED", "a bare repository in an object under a repository key (JSON)"),
+            ("deploy/values.yaml", "repos:\n  - name: Acme/Live\n  - name: Acme/Old.Repo\n", "ARCHIVED", "a bare repository in an object under a repository key (YAML)"),
             ("Crm/_GitSync.json", json.dumps({"nodeType": "GitHubSyncConfig", "content": {"$type": "GitHubSyncConfig", "repositoryUrl": "https://github.com/Acme/Old.Repo"}}), "ARCHIVED", "an archived repository in a sync config"),
             ("deploy/values.yaml", "url: https://github.com/Acme/OldName\n", "RENAMED", "a renamed repository"),
             ("deploy/values.yaml", "url: https://github.com/Acme/Flaky\n", "could not be checked", "an API error is a failure, never a pass"),
