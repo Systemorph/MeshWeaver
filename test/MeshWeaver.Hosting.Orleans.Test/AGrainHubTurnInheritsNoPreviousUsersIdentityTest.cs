@@ -37,7 +37,8 @@ public class AGrainHubTurnInheritsNoPreviousUsersIdentityTest(ITestOutputHelper 
     public async Task A_grain_hub_turn_does_not_inherit_the_circuit_identity_that_started_its_drain()
     {
         var ct = TestContext.Current.CancellationToken;
-        var clean = ExecutionContext.Capture()!;
+        var clean = ExecutionContext.Capture()
+                    ?? throw new InvalidOperationException("the test thread must not run with ExecutionContext flow suppressed");
         var client = GetClient($"ambient-{Guid.NewGuid():N}"[..30], "TestUser");
 
         var created = await client.Observe(
@@ -46,20 +47,21 @@ public class AGrainHubTurnInheritsNoPreviousUsersIdentityTest(ITestOutputHelper 
                 o => o.WithTarget(new Address("TestUser")))
             .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
         created.Message.Success.Should().BeTrue(created.Message.Error ?? "");
-        var path = created.Message.Node!.Path!;
+        var path = created.Message.Node?.Path
+                   ?? throw new InvalidOperationException("a successful create names the created node's path");
 
         // Activate the node's grain-hosted hub on the silo.
         var access = SiloMesh.ServiceProvider.GetRequiredService<AccessService>();
         await access.RunAsSystem(() => SiloMesh.GetWorkspace().GetMeshNodeStream(path).Where(n => n is not null).Take(1))
             .Should().Within(TestTimeouts.Convergence).Emit($"{path} activates", ct);
-        var hub = SiloMesh.GetHostedHub(new Address(path), HostedHubCreation.Never);
-        hub.Should().NotBeNull("the read activated the node's hub");
+        var hub = SiloMesh.GetHostedHub(new Address(path), HostedHubCreation.Never)
+                  ?? throw new InvalidOperationException($"the read must activate the hub of {path}");
 
         var seen = new ReplaySubject<string>(1);
         await Task.Run(() =>
         {
             access.SetCircuitContext(Carol);
-            hub!.InvokeAsync(() =>
+            hub.InvokeAsync(() =>
             {
                 // Enqueued from a clean flow while carol's turn still runs: it lands behind it on
                 // the drain carol's flow started.

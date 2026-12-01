@@ -336,8 +336,11 @@ public static class CodeNodeType
                     .Subscribe(
                         tuple =>
                         {
-                            // Every post below (SubmitCodeRequest, the stamp, the response) runs as
-                            // the delivery's caller, whatever identity the emitting thread carries.
+                            // Every post in this callback (SubmitCodeRequest, the stamp, the
+                            // ExecuteScriptResponse) runs as the delivery's caller, whatever identity
+                            // the emitting thread carries. The kernel's LATER answer is covered too:
+                            // hub.Observe captures Context when called (inside this scope) and
+                            // restores it on every emission, so FailActivity runs as the caller.
                             using var asCaller = AsCaller(accessService, caller);
                             var (_, activityPath) = tuple;
                             // Node created. Fire SubmitCodeRequest at the Activity

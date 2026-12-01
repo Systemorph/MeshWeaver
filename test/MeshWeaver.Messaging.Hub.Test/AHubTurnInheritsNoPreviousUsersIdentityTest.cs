@@ -57,7 +57,8 @@ public class AHubTurnInheritsNoPreviousUsersIdentityTest(ITestOutputHelper outpu
     private readonly ExecutionContext cleanFlow = CaptureClean();
 
     private static ExecutionContext CaptureClean()
-        => ExecutionContext.Capture()!;
+        => ExecutionContext.Capture()
+           ?? throw new InvalidOperationException("the test thread must not run with ExecutionContext flow suppressed");
 
     protected override MessageHubConfiguration ConfigureHost(MessageHubConfiguration configuration)
         => configuration
