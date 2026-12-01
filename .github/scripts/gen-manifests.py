@@ -1043,15 +1043,23 @@ def _files_at(root: Path, plugin: Path, rev: str, files: dict[str, str]) -> dict
             continue
         if path not in out and not any(path.startswith(prefix) for prefix in prefixes):
             continue
+        # ABSENT is decided by `ls-tree` answering an empty listing — never by a failed read: a bad
+        # rev, a corrupt object or a timeout must not pass for "added by the working tree", which
+        # would hash a wrong trunk tree and re-open the very collision this exists to prevent.
+        listed = git(root, ["ls-tree", "-z", "--name-only", rev, "--", path], preserve_output=True)
+        if listed is None:
+            return None
+        if not listed.strip("\0"):
+            out.pop(path, None)               # absent at `rev`: added by the working tree
+            continue
         try:
             blob = subprocess.run(["git", "cat-file", "blob", f"{rev}:{path}"], cwd=root,
-                                  capture_output=True, timeout=30)
+                                  capture_output=True, timeout=30)   # bytes: git() decodes text
         except (OSError, subprocess.SubprocessError):
             return None
-        if blob.returncode == 0:
-            out[path] = hashlib.sha256(blob.stdout).hexdigest()
-        else:
-            out.pop(path, None)               # absent at `rev`: added by the working tree
+        if blob.returncode != 0:
+            return None                       # listed at `rev` but unreadable: no evidence
+        out[path] = hashlib.sha256(blob.stdout).hexdigest()
     return out
 
 
