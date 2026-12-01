@@ -396,7 +396,8 @@ public sealed class AppDirectory
 
     /// <summary>
     /// What the instance says is installed — live, shared process-wide and read as System: the
-    /// install records, the sync sources and the uninstall requests (<see cref="InstallEvidence"/>).
+    /// install records, the sync sources and the uninstall requests (<see cref="InstallEvidence"/>),
+    /// each ONE process-wide query whatever the viewer — never a per-node read.
     /// </summary>
     public IObservable<InstallEvidence> Installed()
     {
@@ -407,26 +408,16 @@ public sealed class AppDirectory
             .Select(nodes => RecordIds(nodes, options));
         var synced = cache.GetQuery(SyncSourcesQueryId, options, SyncSourcesQuery)
             .Select(nodes => PartitionsOf(nodes));
-        // CQRS: the listing names WHICH requests exist; each one's status is read from its own node
-        // stream, because a listing's content can trail the write that moved the request on (the
-        // same split PackageUninstallExecutor.UninstalledHere makes). A request seen in the listing
-        // exists, so its stream answers; a fault reads as "no evidence from that request".
+        // 🚨 ONE query, read as System, and the status straight off it (the public instance,
+        // 2026-12-01): this used to open cache.GetStream per request node, which (1) ran as the
+        // SIGNED-IN VIEWER — the cache's per-user gate refused every request under Admin/ with
+        // UnauthorizedAccessException (~3,750 "unreadable" lines a day), so a retired package's tile
+        // came back — and (2) held one stream, and so one hub activation, per historical attempt
+        // (~200), re-delivered to every one at each silo stop. The process-wide query is the System
+        // read the install records and sync sources already use; it is live, so a status change
+        // re-emits. A listing that trails a status change only delays a tile's leaving by that lag.
         var uninstalled = cache.GetQuery(UninstallRequestsQueryId, options, UninstallRequestsQuery)
-            .Select(nodes => nodes.Select(n => n.Path).Where(p => !string.IsNullOrEmpty(p))
-                .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(p => p, StringComparer.Ordinal).ToImmutableList())
-            .DistinctUntilChanged(PathListComparer.Instance)
-            .Select(paths => paths.Count == 0
-                ? Observable.Return(ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase))
-                : Observable.CombineLatest(paths.Select(path => cache.GetStream(path, options)
-                        .Select(node => (MeshNode?)node)
-                        .Catch<MeshNode?, Exception>(exception =>
-                        {
-                            logger?.LogWarning(exception,
-                                "[AppDirectory] uninstall request {Path} unreadable; it counts as no uninstall evidence", path);
-                            return Observable.Return<MeshNode?>(null);
-                        })))
-                    .Select(requests => UninstalledPackages(requests.OfType<MeshNode>(), options)))
-            .Switch();
+            .Select(nodes => UninstalledPackages(nodes, options));
         return records.CombineLatest(synced, uninstalled, (r, s, u) => new InstallEvidence(r, s, u))
             .DistinctUntilChanged();
     }
@@ -896,14 +887,6 @@ public sealed class AppDirectory
         public bool Equals(ImmutableList<DeclaredApp>? x, ImmutableList<DeclaredApp>? y) =>
             ReferenceEquals(x, y) || (x is not null && y is not null && x.SequenceEqual(y));
         public int GetHashCode(ImmutableList<DeclaredApp> obj) => obj.Count;
-    }
-
-    private sealed class PathListComparer : IEqualityComparer<ImmutableList<string>>
-    {
-        public static readonly PathListComparer Instance = new();
-        public bool Equals(ImmutableList<string>? x, ImmutableList<string>? y) =>
-            ReferenceEquals(x, y) || (x is not null && y is not null && x.SequenceEqual(y, StringComparer.Ordinal));
-        public int GetHashCode(ImmutableList<string> obj) => obj.Count;
     }
 
     private sealed class EntryListComparer : IEqualityComparer<ImmutableList<AppDirectoryEntry>>

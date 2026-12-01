@@ -1002,6 +1002,10 @@ public class AppDirectoryTest(ITestOutputHelper output) : MonolithMeshTestBase(o
             MeshNode.FromPath("DirRefused/_GitSync") with { NodeType = "GitHubSyncConfig", State = MeshNodeState.Active },
             UninstallRequest("DirRefused", PackageUninstallStatus.Failed),
             AssignmentNodeFactory.UserRole(Granted, "Viewer", "DirRefused"),
+            // Provisioned by a git import, its uninstall still in phase 1: installed until it moves on.
+            AppRootNode("DirMoving", app: true),
+            MeshNode.FromPath("DirMoving/_GitSync") with { NodeType = "GitHubSyncConfig", State = MeshNodeState.Active },
+            UninstallRequest("DirMoving", PackageUninstallStatus.Uninstalling),
             // A person with a display name: their Settings tile carries it.
             new MeshNode(Named) { NodeType = "User", Name = "Max Muster", State = MeshNodeState.Active },
             AppRootNode("DirNotAnApp", app: false),
@@ -1065,6 +1069,69 @@ public class AppDirectoryTest(ITestOutputHelper output) : MonolithMeshTestBase(o
         var list = await Directory.Compute(Granted).FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
         list.Select(e => e.Id).Should().NotContain(["DirUninstalled", "DirHosted", "DirRetired"]);
         list.Select(e => e.Id).Should().Contain(["DirApp", "DirRefused"]);
+    }
+
+    /// <summary>
+    /// the public instance, 2026-12-01: the install evidence is read as SYSTEM whoever
+    /// subscribes, and with ONE query — no stream, and so no hub activation, per uninstall request.
+    /// A signed-in viewer with no grant under <c>Admin/</c> (the ungranted one) still sees the
+    /// git-provisioned package its request uninstalled as uninstalled. Negative control (measured
+    /// against the per-node read this replaced): a live read entry was held per request, and this
+    /// test is red on it. (On the public instance the same per-node read ran as the signed-in viewer and was
+    /// refused with <c>UnauthorizedAccessException</c>; in this harness the viewer's context does not
+    /// reach the late per-node subscribe, so that half did not reproduce here — the query read is
+    /// System by construction, whatever context reaches it.)
+    /// </summary>
+    [Fact(Timeout = 60000)]
+    public async Task ASignedInViewer_ReadsTheUninstallRequestsAsSystem_WithOneQueryAndNoPerNodeRead()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var access = Mesh.ServiceProvider.GetRequiredService<AccessService>();
+        var viewer = new AccessContext { ObjectId = Ungranted, Name = Ungranted };
+
+        var installed = await access.RunAs(viewer, () => Directory.Installed())
+            .Where(e => e.Synced.Contains("DirRetired") && e.Synced.Contains("DirRefused") && e.Records.Contains("DirApp"))
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
+
+        installed.Uninstalled.Should().Contain("DirRetired", "the viewer's pass reads the request under Admin/ as System");
+        installed.IsInstalled("DirRetired").Should().BeFalse();
+        installed.IsInstalled("DirRefused").Should().BeTrue("a refused uninstall removed nothing");
+
+        var cache = (MeshWeaver.Hosting.MeshNodeStreamCache)Mesh.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
+        foreach (var path in new[] { "DirRetired", "DirRefused" }.Select(p => $"{PackageUninstallRequest.Namespace}/20261013-{p}"))
+            cache.IsReadStreamLive(path).Should().BeFalse($"no read entry (and no hub) is held for the request {path}");
+    }
+
+    /// <summary>
+    /// The status is read off the live query, so a request that moves past phase 1 AFTER the
+    /// directory is subscribed re-emits the evidence — the query is not a snapshot of the status the
+    /// request was created with.
+    /// </summary>
+    [Fact(Timeout = 60000)]
+    public async Task ARequestMovingPastPhaseOne_ReEmitsTheEvidence_FromTheQuery()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var access = Mesh.ServiceProvider.GetRequiredService<AccessService>();
+        var viewer = new AccessContext { ObjectId = Ungranted, Name = Ungranted };
+        var evidence = new ReplaySubject<InstallEvidence>(1);
+        using var subscription = access.RunAs(viewer, () => Directory.Installed()).Subscribe(evidence);
+
+        var before = await evidence.Where(e => e.Synced.Contains("DirMoving"))
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
+        before.IsInstalled("DirMoving").Should().BeTrue("phase 1 has not completed yet");
+
+        var path = $"{PackageUninstallRequest.Namespace}/20261013-DirMoving";
+        await access.RunAsSystem(() => Mesh.GetWorkspace().GetMeshNodeStream(path)
+                .Update(n => n with
+                {
+                    Content = new PackageUninstallRequest { Package = "DirMoving", Status = PackageUninstallStatus.AwaitingConfirmation },
+                })
+                .Take(1))
+            .Timeout(TestTimeouts.Convergence).Await(ct);
+
+        var after = await evidence.Where(e => e.Uninstalled.Contains("DirMoving"))
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
+        after.IsInstalled("DirMoving").Should().BeFalse("phase 1 completed: the tile goes");
     }
 
     [Fact(Timeout = 60000)]
