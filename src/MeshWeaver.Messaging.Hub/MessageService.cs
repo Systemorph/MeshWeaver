@@ -1849,6 +1849,19 @@ public class MessageService : IMessageService
             : turnScheduler.GetType().Name + (ReferenceEquals(turnScheduler, TaskScheduler.Default)
                 ? "(pool, no disposal lane resolved)" : "");
 
+    /// <summary>
+    /// Drains the disposal lane this pump drains on has finished, ever; <c>-1</c> before
+    /// <see cref="BeginDisposal"/> moved it onto a lane, or when the lane does not count (#8709).
+    /// </summary>
+    internal long LaneDrainsCompleted
+    {
+        get
+        {
+            try { return disposalDrain?.DrainsCompleted ?? -1; }
+            catch { return -1; }
+        }
+    }
+
     private string DescribeLaneState()
     {
         try { return disposalDrain?.DescribeState() ?? "no lane state"; }

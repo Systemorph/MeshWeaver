@@ -37,6 +37,15 @@ public interface IDisposalDrainScheduler
     /// </summary>
     string DescribeState() => "lane state not reported";
 
+    /// <summary>
+    /// Drains the lane has FINISHED since it was built, or <c>-1</c> when the lane does not count them.
+    /// The stall detector compares two readings of it (#8709): a hub whose drain the lane accepted
+    /// and has not started yet, while the lane went on finishing other hubs' drains, is QUEUED behind
+    /// a mass teardown on a FIFO lane — a wait, not a deadlock. A lane that finished nothing in the
+    /// whole budget is still reported as the stall it is.
+    /// </summary>
+    long DrainsCompleted => -1;
+
     private sealed class NoDrain : IDisposable
     {
         public static readonly NoDrain Instance = new();
