@@ -55,7 +55,6 @@ actively misleading on a Dependabot run.
 | MeshWeaver.Plugins | 12 | 4 | `ACR_PUSH_PASSWORD`, `ACR_PUSH_USERNAME`, `AZURE_CLIENT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `MESHWEAVER_REPO_TOKEN`, `PLATFORM_WEBHOOK_SECRET`, `REGISTRY_PUBLISH_TOKEN` |
 | MeshWeaver.Reinsurance | 10 | 4 | `AZURE_CLIENT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `MESHWEAVER_REPO_TOKEN`, `MW_REGISTRY_KEY`, `PLATFORM_WEBHOOK_SECRET` |
 | MeshWeaver.SocialMedia | 11 | 4 | the six above **+** `REGISTRY_PUBLISH_TOKEN` |
-| MeshWeaver.Crm | 9 | 4 | `AZURE_CLIENT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `MW_REGISTRY_KEY`, `PLATFORM_WEBHOOK_SECRET` |
 | MeshWeaver.Manufacturing | 9 | 5 | `ACR_PASSWORD`, `ACR_USERNAME`, `MW_REGISTRY_INSTANCE_KEY`, `PLATFORM_WEBHOOK_SECRET` |
 | MeshWeaver.Education | 9 | 2 | `AZURE_CLIENT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `MESHWEAVER_APP_ID`, `MESHWEAVER_APP_PRIVATE_KEY`, `MW_REGISTRY_KEY`, `PLATFORM_WEBHOOK_SECRET` |
 | Memex | 8 | **0** | all 8 |
@@ -92,14 +91,13 @@ caller passes into a shared `workflow_call` lane. Measured that way on 2026-09-0
 | MeshWeaver.Manufacturing | `ACR_USERNAME`, `ACR_PASSWORD`, `MW_REGISTRY_INSTANCE_KEY` | **measured red** — run 33357319017, `Required CI inputs` names all three |
 | MeshWeaver.SocialMedia | `REGISTRY_PUBLISH_TOKEN`, `MW_REGISTRY_KEY` | `REGISTRY_PUBLISH_TOKEN` **measured red** (run 33354469022); `MW_REGISTRY_KEY` reaches `compile-check` and `test-repos` and no preflight asked for it |
 | MeshWeaver.Reinsurance | `MW_REGISTRY_KEY` | **measured red** at `compile-check` (above). Its `AZURE_*` triple was mirrored on 2026-09-06 |
-| MeshWeaver.Crm | `MW_REGISTRY_KEY` | **latent, not a control** — same `compile-check` / `test-repos` path as Reinsurance, same absent key. Its preflight does not assert it, which is why it looked clean |
 | MeshWeaver.Education | `MW_REGISTRY_KEY` | **latent** — the `e2e-*` jobs consume it whenever `changes.outputs.mesh` is true; its preflight asserts only the registry user/password |
 | MeshWeaver.Plugins | `REGISTRY_PUBLISH_TOKEN` | **latent** — passed into `modules-floor`/`modules-rest`, whose publish step is `if: inputs.publish` (false on a PR), so it is unused today and its emptiness is not yet fatal |
 | MeshWeaver | `MESHWEAVER_APP_PRIVATE_KEY` | **latent** — `auto-arm` and `merge-queue-steward` both run on a Dependabot PR and both assert the App credential. `dotnet-test.yml`'s two credentialed gates are actor-exempted instead (below) |
 | Memex | `MESHWEAVER_APP_PRIVATE_KEY` | **latent** — its `auto-arm` calls core's shared lane with the same pair |
 
 **There are no controls.** Under the correct denominator every repository in the fleet has or had a
-gap; Crm and Education only looked clean because their preflights were the *least* complete, which
+gap; Education only looked clean because their preflights were the *least* complete, which
 is the failure mode inverting the signal.
 
 ### Two structural facts that shape any fix
@@ -150,7 +148,7 @@ That is the test. An actor exemption is legitimate **only** where the same gate 
 
 **Measured 2026-09-06: core meets it and nothing else does.** `Systemorph/MeshWeaver` ruleset
 2128472 carries a `merge_queue` rule. Every other repo in the fleet — Plugins, Reinsurance,
-SocialMedia, Crm, Manufacturing, Education, Memex — has only `deletion`, `non_fast_forward`,
+SocialMedia, Manufacturing, Education, Memex — has only `deletion`, `non_fast_forward`,
 `copilot_code_review` and (some) `pull_request` / `required_status_checks`; no `merge_queue` rule in
 any ruleset and no merge-queue block in classic branch protection. Several satellites *do* carry a
 `merge_group:` trigger in `ci.yml`, which is the trap: **the trigger exists, the event never fires.**
@@ -162,7 +160,7 @@ contexts are the gate jobs themselves (`compile-check / …`, `test-repos / …`
 — see [Reading CI Signals](/Doc/Architecture/ReadingCiSignals). The Dependabot PR would go from
 "red, honestly" to "green, having proven nothing".
 
-**4 · A Dependabot PR is the case where the gate matters most.** Manufacturing and Crm watch exactly
+**4 · A Dependabot PR is the case where the gate matters most.** Manufacturing watches exactly
 one ecosystem, `github-actions`. The diff *is* the CI's own plumbing — `actions/download-artifact`
 7 → 8 in Manufacturing#40. A gate exempted from the PR that changes the gate's own machinery is the
 worst possible place to spend the exemption.
@@ -303,9 +301,9 @@ them needs nobody who holds a secret. Fourteen were mirrored this way on 2026-09
 
 | name | value established from | mirrored into |
 |---|---|---|
-| `AZURE_CLIENT_ID` | the `github-actions-bake` user-assigned identity — the only principal in the tenant with a federated credential for these repos (`repo:Systemorph/<repo>:ref:refs/heads/main`, in both the classic and the immutable subject format), holding exactly *Storage File Data Privileged Contributor* on the bake storage account | Reinsurance, SocialMedia, Crm, Education |
-| `AZURE_TENANT_ID` | that identity's tenant (`az account show`) | the same four |
-| `AZURE_SUBSCRIPTION_ID` | the subscription of the storage account each repo's own `vars.BAKE_PUBLISH_TARGETS` names | the same four |
+| `AZURE_CLIENT_ID` | the `github-actions-bake` user-assigned identity — the only principal in the tenant with a federated credential for these repos (`repo:Systemorph/<repo>:ref:refs/heads/main`, in both the classic and the immutable subject format), holding exactly *Storage File Data Privileged Contributor* on the bake storage account | Reinsurance, SocialMedia, Education |
+| `AZURE_TENANT_ID` | that identity's tenant (`az account show`) | the same three |
+| `AZURE_SUBSCRIPTION_ID` | the subscription of the storage account each repo's own `vars.BAKE_PUBLISH_TARGETS` names | the same three |
 | `MESHWEAVER_APP_ID` | `gh api /apps/meshweaver-cloud` — a public App id, and the App `auto-arm.yml` names by slug | MeshWeaver, Memex, Education |
 
 **Giving a Dependabot run the OIDC client id grants it nothing.** Federation is keyed on the token's
@@ -381,7 +379,6 @@ Every repository measured `0 missing` afterwards with
 | MeshWeaver.Plugins | `REGISTRY_PUBLISH_TOKEN` | 2 | keyvault, hash-verified vs the running registry |
 | MeshWeaver.SocialMedia | `REGISTRY_PUBLISH_TOKEN`, `MW_REGISTRY_KEY` | 2, 3 | keyvault; new instance `dependabot-socialmedia` |
 | MeshWeaver.Reinsurance | `MW_REGISTRY_KEY` | 3 | new instance `dependabot-reinsurance` |
-| MeshWeaver.Crm | `MW_REGISTRY_KEY` | 3 | new instance `dependabot-crm` |
 | MeshWeaver.Education | `MESHWEAVER_APP_ID`, `MESHWEAVER_APP_PRIVATE_KEY`, `MW_REGISTRY_KEY` | 1, 2, 3 | public id; keyvault; new instance `dependabot-education` |
 | MeshWeaver.Manufacturing | `ACR_USERNAME`, `ACR_PASSWORD`, `MW_REGISTRY_INSTANCE_KEY` | 3 | new ACR token `manufacturing-dependabot-pull` on the existing `manufacturing-ci-pull-scope-map`; new instance `dependabot-manufacturing` |
 | Memex | `MESHWEAVER_APP_PRIVATE_KEY` | 2 | keyvault, JWT-verified |

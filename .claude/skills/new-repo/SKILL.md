@@ -19,17 +19,18 @@ as it stood in late August; every item here was measured while standing up a pri
 2026-09-20, and each names the section it corrects. Where a sentence below contradicts one of these,
 this one is the current fleet and that one is history.
 
-- **The lanes are called `@main` now, not by SHA.** Every adopted caller (Crm, SocialMedia,
+- **The lanes are called `@main` now, not by SHA.** Every adopted caller (FundReporting, SocialMedia,
   Reinsurance) reads `uses: Systemorph/MeshWeaver/.github/workflows/node-repo-*.yml@main` with
   `platform-ref: main` / `scripts-ref: main`, and the platform IMAGE is resolved at run time by
   `preflight` (`resolve-platform.py`, the newest SEALED set) — `Nothing pins the platform` REFUSES a
   pin coming back. §5's "pin every `uses:` to a 40-char SHA" describes the pre-2026-09-12 shape.
-  **Copy `MeshWeaver.Crm@main`'s `ci.yml`** (the newest content-only caller; SocialMedia's carries a
-  `src/` module lane you do not want).
+  **Copy `MeshWeaver.FundReporting@main`'s `ci.yml`** (a live content-only caller — no `src/` and no module
+  lane;
+  SocialMedia's carries a `src/` module lane you do not want).
 - **Core's fleet roster must name the repo, or `validate` is red on the first PR.** `node-repo-validate`
   asserts a row for the calling repo in core's `.github/lane-caller-grants.yml` (`This repo's callers
   still match the platform's fleet roster` → *"is not in Systemorph/MeshWeaver's
-  .github/lane-caller-grants.yml"*). Add the row — Crm's ten callers, same grants — in a core PR
+  .github/lane-caller-grants.yml"*). Add the row — FundReporting's callers, same grants — in a core PR
   BEFORE the first push (core #4975 is the shape). 🔒 Core is PUBLIC and the roster names the repo,
   so **a client's repo gets a neutral name** (what it does, never whose it is); the client is named
   only inside the repo.
@@ -628,7 +629,7 @@ is what turns another repo's green lane red. Full text:
 Dependabot: `secrets` provisioned for Actions are **not** visible to Dependabot-triggered runs —
 provision the pair under *Secrets → Dependabot* too, or a dependabot PR fails preflight.
 
-## 10a. Provisioning, end to end — measured 2026-08-28 standing up MeshWeaver.Crm
+## 10a. Provisioning, end to end — measured 2026-08-28 standing up a content repository
 
 Everything in §10 is a NAME; this is where each VALUE comes from, in the order that worked, with
 the three traps that cost a retry. Nothing here needs a second person — Systemorph issues every
@@ -678,10 +679,10 @@ manifest, then push the module. Two commits on a brand-new `main` is the cost; b
 goes on AFTER the first real run has produced the three contexts to require.
 
 🚨 **`Store/Provision.subdirectory` is the PARENT folder, not the package folder.** `SystemInstall.
-EffectiveSubdirectory` appends the package id, so a request with `"subdirectory": "Crm"` for package
-`Crm` syncs `Crm/Crm` and the import refuses an empty snapshot ("No files found under subdirectory
-'Crm/Crm'"). For a repo whose package folder sits at the root, **omit `subdirectory`** (it derives
-`Crm`). Measured on the control instance, 2026-08-28; a retry is `patch` `subdirectory: null` +
+EffectiveSubdirectory` appends the package id, so a request with `"subdirectory": "Pkg"` for package
+`Pkg` syncs `Pkg/Pkg` and the import refuses an empty snapshot ("No files found under subdirectory
+'Pkg/Pkg'"). For a repo whose package folder sits at the root, **omit `subdirectory`** (it derives
+`Pkg`). Measured on the control instance, 2026-08-28; a retry is `patch` `subdirectory: null` +
 `requestedAction: "Provision"` — the phases reconcile the `_GitSync` they wrote.
 
 ## 11. Make the content reachable — register the repo as a catalog source
@@ -709,11 +710,11 @@ build, and a Dependabot PR would fight the reconciler. See [`/new-deployment`](.
 
 ## 12. Webhooks — one per LIVE portal, or the fleet never sees the repo
 
-**Measured 2026-09-07 (MeshWeaver#3582, #3583).** `MeshWeaver.Crm` was created on 08-28 with
+**Measured 2026-09-07 (MeshWeaver#3582, #3583).** A content repository was created on 08-28 with
 everything above and **no webhooks**. Nothing checked. Its partition on the control instance last
 synced on 08-30; ten days later the repo was 54 commits ahead, the portal still held files the repo
-had retired, every prebuilt Crm bundle was refused by the source-fingerprint gate (#2813), and
-opening any Crm page compiled ten-day-old sources on first use — reported as *"why is bake not
+had retired, every prebuilt bundle of its package was refused by the source-fingerprint gate (#2813), and
+opening any of its pages compiled ten-day-old sources on first use — reported as *"why is bake not
 working"*. Every other node repo had two hooks; nobody had noticed the one that had none.
 
 A portal learns about a repo through exactly one channel: a GitHub webhook on the REPO, pointed at
@@ -755,7 +756,7 @@ PY
 
 **Prove it, do not assume it:** the ping delivery must read `status=OK code=200` from the portal.
 A hook that exists and delivers non-2xx is the same as no hook — a wrong secret answers 401 and
-the repo is exactly as invisible as Crm was. Then, after the first green `main` run, read the
+the repo is exactly as invisible as that one was. Then, after the first green `main` run, read the
 partition's `_GitSync.lastSyncCommitSha` on each portal: it must equal that run's `head_sha`.
 
 **The denominator is "every live portal", and it moves.** A new portal (a client deployment, a
@@ -767,7 +768,7 @@ gh api "orgs/Systemorph/repos?per_page=100" --jq '.[] | select(.archived==false)
   | while read -r r; do printf '%-28s %s\n' "$r" "$(gh api "repos/Systemorph/$r/hooks" \
       --jq '[.[] | "\(.config.url | sub("https://";"") | sub("/webhooks/github";""))"] | join(" ")')"; done
 # every node repo (one a portal's GitHubSyncConfig names — `search partitions:all nodeType:GitHubSyncConfig
-# repositoryUrl:*<Name>*` on each portal) must list BOTH hosts. 2026-09-07: Crm listed none.
+# repositoryUrl:*<Name>*` on each portal) must list BOTH hosts. 2026-09-07: one listed none.
 ```
 
 **And the portal side is not implied by the hook.** The webhook only wakes a sync source that
@@ -805,7 +806,7 @@ Files and settings:
 - [ ] `.github/dependabot.yml` copied.
 - [ ] At least one package: `index.json` (`Store/Plugin` + `PluginContent` + `entryPoint`) and a
       `manifest.lock` generated by `python3 scripts/gen-manifests.py`.
-- [ ] `ci.yml` copied from **MeshWeaver.Crm** (see "READ FIRST"; SocialMedia carries a `src/` module
+- [ ] `ci.yml` copied from **MeshWeaver.FundReporting** (see "READ FIRST"; SocialMedia carries a `src/` module
       lane you do not want); lanes called `@main`, the platform resolved at run time — **not** pinned;
       triggers include `merge_group` **and** `schedule`; `cancel-in-progress` off for main pushes.
 - [ ] **Webhooks (§12): one per live portal, that portal's vault secret, ping delivery `code=200`**
