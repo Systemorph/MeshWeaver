@@ -133,7 +133,14 @@ sentinel.
 Two properties make "bake everything" cheap rather than wasteful:
 
 - the sealed-skip keys on **content × framework**, so a repository whose content has not changed is
-  skipped, not rebuilt;
+  skipped, not rebuilt. *Content* is the own commit **and the sealed upstream publications the bake
+  composed** (`upstream-publications.txt`, one `<source>=<commit>@<generation>` per line, carried as
+  `upstreams` in the registry config): a downstream's types compile its upstream's source
+  (`shared=@Process/Source`), so the same commit against a moved upstream is a different
+  publication. Keyed on the commit alone, MeshWeaver.Reinsurance `25e0d4323c` was re-baked five
+  times against newer Plugins publications (2026-11-30/12-01) and each was skipped as already
+  published, so instances on the newer upstream DECLINED its bundles. A late run against an OLDER
+  upstream generation of the same commit is `superseded`, never sealed backwards;
 - **dependencies are simply present.** Today a repo's lane stages other repos' modules *"only so the
   requires resolve"* and must then carefully not publish them. With every checkout on one worker,
   that dance disappears.
