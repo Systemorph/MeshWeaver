@@ -2642,7 +2642,8 @@ jobs:
             for f in "$PROV"/*.generation; do
               [ -e "$f" ] || continue
               src=$(basename "$f" .generation)
-              commit=$(tr -d '[:space:]' < "$PROV/$src.commit" 2>/dev/null || true)
+              commit=""
+              [ ! -f "$PROV/$src.commit" ] || commit=$(tr -d '[:space:]' < "$PROV/$src.commit")
               gen=$(tr -d '[:space:]' < "$f")
               BAKE_UPSTREAM_PUBLICATIONS="$BAKE_UPSTREAM_PUBLICATIONS$src=${commit:-unknown}@${gen}
           "

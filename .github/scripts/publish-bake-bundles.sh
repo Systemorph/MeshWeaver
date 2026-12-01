@@ -1830,11 +1830,26 @@ publish_to_target() { # <target> — called in a SUBSHELL by the loop below: `ex
     # 🚨 Fail CLOSED towards publishing: an unreadable marker is "", never "equal".
     published_upstreams=""
     if [ "$HAS_UPSTREAMS" = "true" ]; then
-      published_upstreams=$(az storage file download --account-name "$ACCOUNT" --share-name "$SHARE" \
-        --path "$LIVE/$UPSTREAM_MARKER" --dest "$SENTINEL_LOCAL_DIR/remote-$UPSTREAM_MARKER" \
-        --auth-mode login --backup-intent --only-show-errors > /dev/null 2>&1 \
-        && sed 's/[[:space:]]*$//; /^$/d' "$SENTINEL_LOCAL_DIR/remote-$UPSTREAM_MARKER" | LC_ALL=C sort -u || echo "")
-      rm -f "$SENTINEL_LOCAL_DIR/remote-$UPSTREAM_MARKER"
+      # EXISTENCE FIRST, as for the architecture marker: absent is "" (sealed before the marker),
+      # an unanswerable or unreadable marker REFUSES this target rather than guessing either way.
+      up_exists=$(az storage file exists --account-name "$ACCOUNT" --share-name "$SHARE" \
+        --path "$LIVE/$UPSTREAM_MARKER" --auth-mode login --backup-intent --query exists -o tsv \
+        --only-show-errors) || up_exists="unknown"
+      case "$up_exists" in
+        false) ;;
+        true)
+          if ! az storage file download --account-name "$ACCOUNT" --share-name "$SHARE" \
+              --path "$LIVE/$UPSTREAM_MARKER" --dest "$SENTINEL_LOCAL_DIR/remote-$UPSTREAM_MARKER" \
+              --auth-mode login --backup-intent --only-show-errors > /dev/null; then
+            echo "::error::$LIVE/$UPSTREAM_MARKER EXISTS under $ACCOUNT/$SHARE but could not be read. Refusing: an unreadable upstream key cannot be compared."
+            exit 1
+          fi
+          published_upstreams=$(sed 's/[[:space:]]*$//; /^$/d' "$SENTINEL_LOCAL_DIR/remote-$UPSTREAM_MARKER" | LC_ALL=C sort -u)
+          rm -f "$SENTINEL_LOCAL_DIR/remote-$UPSTREAM_MARKER" ;;
+        *)
+          echo "::error::could not determine whether $ACCOUNT/$SHARE holds $LIVE/$UPSTREAM_MARKER (az answered '$up_exists'). Refusing rather than assuming it is absent or equal."
+          exit 1 ;;
+      esac
     fi
     if [ -n "${SOURCE_SHA:-}" ] && [ "$published_sha" = "$SOURCE_SHA" ] \
         && [ "$published_upstreams" = "$UPSTREAM_KEY" ]; then
