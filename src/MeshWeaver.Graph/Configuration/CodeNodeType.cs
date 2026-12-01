@@ -162,6 +162,15 @@ public static class CodeNodeType
             });
 
     /// <summary>
+    /// Runs the enclosed block as <paramref name="caller"/> — the identity the dispatch captured
+    /// from its delivery. With no caller the ambient is CLEARED, never kept: a continuation of a
+    /// shared emission must not borrow whichever identity the emitting thread carries (it then
+    /// fails closed instead).
+    /// </summary>
+    private static IDisposable AsCaller(MeshWeaver.Messaging.AccessService? access, AccessContext? caller)
+        => access?.SwitchAccessContext(caller) ?? System.Reactive.Disposables.Disposable.Empty;
+
+    /// <summary>
     /// Runs the Code node's own script. Reads the local workspace for the node's
     /// <see cref="CodeConfiguration"/>, validates <c>IsExecutable</c>, dispatches
     /// <see cref="SubmitCodeRequest"/> to the <see cref="ResolveKernelAddress">language kernel</see>,
@@ -273,9 +282,17 @@ public static class CodeNodeType
                 // browsing them). Resolution composes into the create-activity
                 // chain — the per-partition lookup is async (workspace query)
                 // so we keep it observable end-to-end.
+                // 🚨 THE CALLER IS THE DELIVERY'S, captured ONCE here — never the ambient identity
+                // of a later continuation. The chain below continues on emissions of SHARED
+                // observables (the partition lookup is one replayed query per namespace), whose
+                // thread may be running another caller's request; every write and post of this run
+                // is issued explicitly as this caller. A hub principal is not a caller.
                 var accessService = hub.ServiceProvider.GetService<MeshWeaver.Messaging.AccessService>();
-                var viewerHome = accessService?.Context?.ObjectId
-                                 ?? accessService?.CircuitContext?.ObjectId;
+                var caller = request.AccessContext is { } delivered
+                             && !MeshWeaver.Messaging.AccessService.LooksLikeHubPrincipal(delivered.ObjectId)
+                    ? delivered
+                    : null;
+                var viewerHome = caller?.ObjectId;
                 var partitionRoot = hub.Address.Segments.Length > 0 ? hub.Address.Segments[0] : hub.Address.Path;
 
                 var partitionRegistry = hub.ServiceProvider.GetService<PartitionRegistry>();
@@ -312,12 +329,16 @@ public static class CodeNodeType
                                 Status = ActivityStatus.Running
                             }
                         };
-                        return meshService.CreateNode(activityNode)
-                            .Select(created => (created, activityPath));
+                        using (AsCaller(accessService, caller))
+                            return meshService.CreateNode(activityNode)
+                                .Select(created => (created, activityPath));
                     })
                     .Subscribe(
                         tuple =>
                         {
+                            // Every post below (SubmitCodeRequest, the stamp, the response) runs as
+                            // the delivery's caller, whatever identity the emitting thread carries.
+                            using var asCaller = AsCaller(accessService, caller);
                             var (_, activityPath) = tuple;
                             // Node created. Fire SubmitCodeRequest at the Activity
                             // hub (which now hosts the kernel handlers). Forward

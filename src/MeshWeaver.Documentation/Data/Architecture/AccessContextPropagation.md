@@ -748,6 +748,30 @@ The late re-type matters on its own. A NodeType compile registers its content ty
 
 Opening an area under the wrong ambient identity is a different case, and it is safe. On a portal circuit the `SubscribeRequest` carries the circuit user, because `PortalApplication.DefaultPortalConfig`'s outermost post step stamps it. The owner renders for the identity on the subscribe, not for the identity on the thread that opened the area. The guard's instrument check removes that step and shows that the render then runs as the platform, so the step is load-bearing.
 
+## A turn inherits nothing
+
+A hub turn runs under exactly one identity: its delivery's. It never runs under the ambient values of the flow that happened to **start the hub's drain**.
+
+`Context` and `CircuitContext` are `AsyncLocal`s, so they travel with the `ExecutionContext`. Every `Task` captures the context of the thread that creates it. The turn pump is started from the thread that posts to an idle hub, or from the thread that completes an async turn. Without a guard, every turn that drain then trampolines through would see the starter's values, including a Blazor circuit's identity, whoever sent the message. The post pipeline falls back to `Context ?? CircuitContext`, so a turn whose delivery carries no user would post as that circuit's user.
+
+`MessageService.ScheduleDrainOne` therefore starts the pump under `ExecutionContext.SuppressFlow()`. On a multi-user server a turn sees:
+
+- `Context`: the delivery's user. It is null for identity-free traffic and hub principals.
+- `CircuitContext`: null. A single-identity host (MAUI, the test host) still answers its standing host identity.
+
+A post with no resolved identity is then refused, or posts as System on a System hub. It never borrows a stranger's identity. A circuit's OWN flow, such as a Blazor event handler posting directly, still resolves its circuit user: the post pipeline runs synchronously inside `Post`, on the caller's flow.
+
+Pinned by `AHubTurnInheritsNoPreviousUsersIdentityTest` (Messaging.Hub.Test) and `AGrainHubTurnInheritsNoPreviousUsersIdentityTest` (Orleans.Test). The Orleans test covers a grain-hosted hub reached through hosted-hub routing on a co-hosted silo.
+
+## Shared emissions arrive as the reader
+
+A cached, replayed observable that several callers share answers all of them from ONE emission on ONE thread, for example `PartitionRegistry.GetPartition` (one `Replay(1).RefCount()` query per namespace). A continuation that writes or posts on that emission would act as whichever identity the emitting thread carries. Two rules apply:
+
+1. **The shared source hands each caller its own view.** That view restores the caller's identity around every emission, with `CarryAccessContext(..., restoreNullCapture: true)`, so a caller with no identity continues with none.
+2. **A handler that writes or posts from a continuation takes its identity from the DELIVERY**, captured once at entry, and issues those operations explicitly under it. `CodeNodeType.HandleExecuteScript` creates its Activity and posts its `SubmitCodeRequest` as the request's caller, never as the ambient identity after the partition lookup.
+
+Pinned by `ASharedPartitionLookupAnswersEachCallerAsItselfTest` (Graph.Test).
+
 ## `IMeshNodeStreamCache.GetStream` is access-checked
 
 Beyond ensuring writes preserve user identity, reads through the process-wide `IMeshNodeStreamCache` are also gated by the caller's effective Read permission on the path.
