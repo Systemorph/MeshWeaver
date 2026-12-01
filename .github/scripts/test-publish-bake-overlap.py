@@ -1045,8 +1045,8 @@ def run_cases(script: Path, work: Path, expect_defect: bool) -> None:
         return subprocess.run([sys.executable, str(order_py), ours, theirs],
                               capture_output=True, text=True, check=True).stdout.strip()
 
-    two_old = "crm=c1@Systemorph-MeshWeaver.Crm-100-1\nplugins=p1@Systemorph-MeshWeaver.Plugins-200-1"
-    two_new = "crm=c1@Systemorph-MeshWeaver.Crm-100-1;plugins=p2@Systemorph-MeshWeaver.Plugins-300-1"
+    two_old = "sat=c1@Systemorph-Example.Satellite-100-1\nplugins=p1@Systemorph-MeshWeaver.Plugins-200-1"
+    two_new = "sat=c1@Systemorph-Example.Satellite-100-1;plugins=p2@Systemorph-MeshWeaver.Plugins-300-1"
     for ours, theirs, want, why in (
         (up_old, up_new, "behind", "an older generation of the one upstream"),
         (up_new, up_old, "ahead", "a newer generation of the one upstream"),
