@@ -88,6 +88,12 @@ Ties inside a tier go to the ordinal path order, so the result never depends on 
 declares an id, the evaluator logs a warning naming the chosen path and every other one. Pinned by
 `test/MeshWeaver.Graph.Test/RoleResolvedByDeclaringPathTest.cs`.
 
+A role named by path is held only for a check that names the same path: `hub.HoldsRole` compares the move's reference
+with the grant's verbatim, so a move that asks for the bare id is not held under a by-path grant, and a bare-id grant
+on a cedent does not resolve to a declaration in a package partition. Pinned by
+`test/MeshWeaver.Graph.Test/ARoleGrantedByPathTest.cs`, which also shows that a by-path role declaring the Editor set
+gives Update on the nodes under the cedent.
+
 Giving a person a role is a grant like any other. It is made through a governed activity or by an admin on that
 scope, never in bulk by a package. An instance whose access is decided on its record (a test instance) declares
 the grants there instead: [Declared Access Grants](/Doc/Architecture/DeclaredAccessGrants).
