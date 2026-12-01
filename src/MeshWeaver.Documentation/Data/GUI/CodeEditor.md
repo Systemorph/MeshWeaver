@@ -34,12 +34,28 @@ new CodeEditorControl()
         "    .Sum(p => p.Amount);")
     .WithLanguage("csharp")
     .WithReadonly(true)
-    .WithHeight("160px")
     .WithLineNumbers(true)
     .WithMinimap(false)
 ```
 
 Other options: `WithTheme(string)`, `WithWordWrap(bool)`, `WithPlaceholder(string)`.
+
+## Height
+
+**A read-only code view needs no height: it fits its content.** The renderer sizes the box from the
+editor's own rendered content height, which counts the rows of wrapped lines and the padding. A long
+excerpt is capped at 720px and scrolls inside that.
+
+| `WithHeight(…)` | read-only | editable |
+|---|---|---|
+| not set | fits its content | fixed default box (300px) |
+| `"auto"` | fits its content | fits its content, growing as the user types |
+| a CSS height (`"220px"`, `"100%"`) | that height | that height |
+
+Never compute a height from the line count. A line that word-wraps takes a second visual row, and
+where it wraps depends on the rendered width and font, which only the editor knows. A 9-line excerpt
+whose fifth line wrapped needed 10 rows, and a box sized for 9 hid its last line behind a scroll.
+Declare a fixed height only when the layout really needs one, such as a pane that fills its parent.
 
 ---
 

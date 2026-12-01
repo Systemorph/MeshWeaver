@@ -28,7 +28,12 @@ public record CodeEditorControl() : UiControl<CodeEditorControl>(ModuleSetup.Mod
     public new object? Readonly { get; init; }
 
     /// <summary>
-    /// The height of the editor (e.g., "300px", "100%").
+    /// The height of the editor (e.g., "300px", "100%"). Leave it unset on a READ-ONLY view: the
+    /// renderer then sizes the box from the editor's rendered content height (wrapped rows and padding
+    /// included, capped at 720px). <c>"auto"</c> asks any view, editable too, to fit its content. An
+    /// editable view without a height gets a fixed default box. Never compute a height from the line
+    /// count: a word-wrapped line takes a second row, and a box sized from the count hides the last
+    /// line behind a scroll (Doc/GUI/CodeEditor → "Height").
     /// </summary>
     public object? Height { get; init; }
 
