@@ -65,6 +65,7 @@ import json
 import os
 import re
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -733,15 +734,23 @@ GATE_AUDIENCES = {
 }
 
 
-def gate_headers(url: str, env: dict | None = None, opener=None) -> dict:
+GATE_TOKEN_REUSE_S = 120.0   # a GitHub OIDC token lives ~5 min: one mint serves a poll session, never an expired one
+_GATE_TOKENS: dict = {}       # audience → (minted at, token); this process only
+
+
+def gate_headers(url: str, env: dict | None = None, opener=None, clock=time.monotonic) -> dict:
     """{"X-Gate-Authorization": "Bearer <JWT>"} when `url` is behind the incoming gate and the job can mint its
     GitHub OIDC token (`permissions: id-token: write`); {} otherwise — best effort, never raises: the gate, not
-    this script, decides whether a call without one is admitted."""
+    this script, decides whether a call without one is admitted. A token is reused for GATE_TOKEN_REUSE_S, so a
+    polling loop mints once, not per request."""
     env = dict(os.environ) if env is None else env
     audience = next((a for b, a in GATE_AUDIENCES.items() if url == b or url.startswith(b + "/")), None)
     req_url, bearer = env.get("ACTIONS_ID_TOKEN_REQUEST_URL", ""), env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
     if audience is None or not req_url or not bearer:
         return {}
+    cached = _GATE_TOKENS.get(audience)
+    if cached and clock() - cached[0] < GATE_TOKEN_REUSE_S:
+        return {"X-Gate-Authorization": f"Bearer {cached[1]}"}
     req = urllib.request.Request(req_url + ("&" if "?" in req_url else "?") + "audience=" + urllib.parse.quote(audience, safe=""),
                                  headers={"Authorization": f"bearer {bearer}", "Accept": "application/json"})
     try:
@@ -749,7 +758,10 @@ def gate_headers(url: str, env: dict | None = None, opener=None) -> dict:
             value = json.loads(r.read().decode()).get("value")
     except Exception:  # noqa: BLE001 — best effort
         return {}
-    return {"X-Gate-Authorization": f"Bearer {value}"} if isinstance(value, str) and value.count(".") == 2 else {}
+    if not (isinstance(value, str) and value.count(".") == 2):
+        return {}
+    _GATE_TOKENS[audience] = (clock(), value)
+    return {"X-Gate-Authorization": f"Bearer {value}"}
 
 
 def _http_get(url: str) -> tuple[int, str]:
@@ -975,6 +987,15 @@ def self_test() -> int:
           and minted and minted[-1].endswith("audience=https%3A%2F%2Fcontrol.systemorph.com"), (gh, minted))
     check("no gate token off the gate", gate_headers("https://control.example.com/api/builds/queue", oidc_env, _mint) == {}
           and len(minted) == 1, minted)
+    check("a poll reuses the token", gate_headers("https://hooks.meshweaver.cloud/control/api/builds/queue", oidc_env, _mint)
+          == gh and len(minted) == 1, minted)
+    _GATE_TOKENS.clear()
+    later = [0.0]
+    gate_headers("https://hooks.meshweaver.cloud/control/x", oidc_env, _mint, clock=lambda: later[0])
+    later[0] += GATE_TOKEN_REUSE_S
+    gate_headers("https://hooks.meshweaver.cloud/control/x", oidc_env, _mint, clock=lambda: later[0])
+    check("an old token is minted afresh", len(minted) == 3, minted)
+    _GATE_TOKENS.clear()
     check("no gate token without id-token: write", gate_headers("https://hooks.meshweaver.cloud/control/x", {}, _mint) == {})
 
     def _refuse(req, timeout):

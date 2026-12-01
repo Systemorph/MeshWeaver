@@ -427,7 +427,8 @@ jobs:
               try:
                   r = urllib.request.Request(req + ("&" if "?" in req else "?") + "audience=" + urllib.parse.quote(a, safe=""),
                                              headers={"Authorization": "bearer " + tok})
-                  line = "X-Gate-Authorization: Bearer " + json.loads(urllib.request.urlopen(r, timeout=30).read())["value"] + "\n"
+                  v = json.loads(urllib.request.urlopen(r, timeout=30).read()).get("value")
+                  line = "X-Gate-Authorization: Bearer " + v + "\n" if isinstance(v, str) and v.count(".") == 2 else ""
               except Exception as e:
                   print(f"::notice::no gate token: GitHub refused the OIDC request ({type(e).__name__})")
           elif a:

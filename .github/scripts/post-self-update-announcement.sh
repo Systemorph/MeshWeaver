@@ -33,7 +33,7 @@ SIG=$(BODY="$BODY" SECRET="$SECRET" python3 -c 'import hashlib, hmac, os; print(
 # The job's GitHub OIDC token for the incoming gate (gate-oidc.py), from a 0600 FILE — never an argv. Empty when
 # the URL is not behind the gate or the job cannot mint one; the HMAC above stays the receiver's own check.
 gate_hdr="${RUNNER_TEMP:-/tmp}/announce-gate-$$"
-trap 'rm -f "$gate_hdr"' EXIT
+trap 'rm -f "$gate_hdr" "$resp"' EXIT   # the ONE exit trap (traps do not stack)
 python3 "$(dirname "$0")/gate-oidc.py" header-file "$URL" "$gate_hdr"
 code=$(curl -sS -o "$resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
   -X POST "$URL" -H 'Content-Type: application/json' \
