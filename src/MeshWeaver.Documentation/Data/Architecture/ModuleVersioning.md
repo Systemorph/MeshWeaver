@@ -146,6 +146,20 @@ manifest.lock records version '1.51.5', but this tree's content requires '1.51.6
 was annotated `content db7ff9…` and cut at a commit whose lock said 1.51.4 = `7364d8…`. Validate
 stayed red, so no package was handed to the registry. Self-test: `_self_test_first_claim_tag`.
 
+🚨 **A first claim the tip still OWES is a taken number, tag or no tag.** `tag-modules` needs
+`settle-locks`, so the settle of a feature merge is always derived before that merge's own run
+tags its first claim. When the settle changes the moved package's content itself (a
+`mesh-floor.lock` witness riding the settle), both witnesses still name the previous release, and
+the settle used to hand `committed + 1` to the settled tree — the very number the first claim
+tags minutes later for the feature tree. Main's `--check-versions` was then red until the next
+settle bumped past it: MeshWeaver.Plugins#1785, four times in three days (Hosting 4.5.53,
+Hosting 4.5.56, Process 4.6.0, Mail 4.2.4 — *"Mail: manifest.lock records version '4.2.4', but
+this tree's content requires '4.2.5'"*). `derive_release` therefore computes the trunk tip's
+content, and when the tip is unsettled for a package and the tree being derived differs from it,
+passes over the number the tip owes its own content; `--settle`'s postcondition accepts exactly
+that one-past disagreement with `--materialize` (`settled_past_first_claim`). Self-test:
+`_self_test_settle_past_pending_first_claim`.
+
 **The hash input is the Git-visible package tree:** tracked files plus non-ignored untracked files
 in the working tree. Git-ignored local outputs (for example, a test `.trx` file under a package)
 are not package content and do not affect `moduleVersion`. This keeps a developer's post-merge lock
@@ -805,12 +819,28 @@ that platform.
    says why, when no sealed build carries the commit yet or the branch is a fork; a
    `Requires-platform:` line in the pull request body still requests it for that pull request only. A
    floor is only ever raised, by the tool or the stamp.
-2. **A dependency floor is derived the same way.** A `requires` entry's floor (`Crm@^4.3.0`) is set by
-   the tool too: when a dependency's MAJOR.MINOR moved and the dependent's code changed after it, the
-   dependent requires at least that minor; when a change adds a public member to a package and uses it
-   from a dependent, the package's minor is bumped as well. MeshWeaver.Plugins derives it with
-   `scripts/check-requires-floor-moves.py` and its `Derive dependency floors` workflow writes the lines
-   onto the pull request (`Hosting/PackageFloors.md` → *Requires floors are derived*).
+2. **A dependency floor is COMPUTED, never typed — in every node repository.** A `requires` entry's
+   floor (`Crm@^4.3.0`, `Process@^4.19.0`) is written by the tool, never by the author:
+   - a dependency in the SAME repository moved its MAJOR.MINOR and the dependent's code changed after
+     it: the dependent requires at least that minor;
+   - a change adds a public member to a same-repository package and uses it from a dependent: the
+     package's minor is bumped as well;
+   - a dependency in ANOTHER repository (a satellite's `Process` or `Publish`, which live in
+     MeshWeaver.Plugins): the floor becomes the FIRST PUBLISHED release — the `<Package>/vX.Y.Z` tag in
+     the repository that owns it — carrying every node type (`"nodeType": "Process/Book"`) and public
+     C# name the change adds. A surface no published release carries yet is SAID on the run and left
+     alone; it is derived once that release is tagged, so a cross-repository pair lands its upstream
+     half first.
+
+   The derivation is `.github/scripts/derive-requires-floors.py` here, run by the reusable lane
+   `.github/workflows/node-repo-derive-floors.yml` that every node repository calls on its pull
+   requests (MeshWeaver.Plugins and each satellite keep only a thin caller). It writes the derived
+   lines onto the pull request's branch with the meshweaver-cloud App token, so the next run starts on
+   them. A floor typed by hand after a red gate is the defect this replaces (a satellite once typed
+   `Process@^4.19.0` for a release that lived in another repository); a floor is only ever raised.
+   Locally: `python3 <core>/.github/scripts/derive-requires-floors.py --root . --base origin/main
+   --upstream fleet --write` with `MW_UPSTREAM_TOKEN=$(gh auth token)`. MeshWeaver.Plugins'
+   `Hosting/PackageFloors.md` → *Requires floors are derived* is that repository's manual.
 3. **Wait until it is deployed.** A pull request builds on the set its build server RUNS. A
    requirement above that set builds nothing: the run reads `WAITING FOR PLATFORM` with a pending
    `Waiting for platform` status, and is re-run once a build server carrying the requirement is
