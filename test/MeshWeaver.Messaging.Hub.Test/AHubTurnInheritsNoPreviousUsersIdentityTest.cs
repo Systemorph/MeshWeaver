@@ -1,6 +1,5 @@
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
-using System.Reactive.Threading.Tasks;
 using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
@@ -116,9 +115,9 @@ public class AHubTurnInheritsNoPreviousUsersIdentityTest(ITestOutputHelper outpu
             host.Post(new Warmup(probeMode), o => o.WithTarget(host.Address).WithAccessContext(Carol));
         }, ct);
 
-        var probe = await probeSeen.FirstAsync().Timeout(10.Seconds()).ToTask(ct);
+        var probe = await probeSeen.FirstAsync().Timeout(10.Seconds()).Await(ct);
         // A refused follow-up never reaches Echo: "nothing within 2 s" is the fail-closed answer.
-        var echo = await echoSeen.FirstAsync().Timeout(2.Seconds(), Observable.Return<string?>("(refused)")).ToTask(ct);
+        var echo = await echoSeen.FirstAsync().Timeout(2.Seconds(), Observable.Return<string?>("(refused)")).Await(ct);
         var seen = new Observation(probe.Context, probe.Circuit, echo);
         return seen;
     }
@@ -193,11 +192,11 @@ public class AHubTurnInheritsNoPreviousUsersIdentityTest(ITestOutputHelper outpu
             finally { access.SetCircuitContext(null); }
         }, ct);
 
-        var probe = await probeSeen.FirstAsync().Timeout(10.Seconds()).ToTask(ct);
+        var probe = await probeSeen.FirstAsync().Timeout(10.Seconds()).Await(ct);
         probe.Context.Should().Be("carol",
             because: "the circuit's own post is stamped with the circuit user on the circuit's flow, " +
                      "and the turn runs as that delivery's user");
-        var echo = await echoSeen.FirstAsync().Timeout(10.Seconds()).ToTask(ct);
+        var echo = await echoSeen.FirstAsync().Timeout(10.Seconds()).Await(ct);
         echo.Should().Be("carol", because: "a follow-up inside carol's own turn runs as carol");
     }
 }
