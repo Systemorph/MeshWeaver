@@ -7,6 +7,7 @@ using MeshWeaver.Layout.Composition;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Messaging;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -34,11 +35,34 @@ namespace MeshWeaver.Graph;
 /// <para><b>Text.</b> Every visible string is a catalog key (<c>home.gettingStarted.*</c>) in
 /// English and German — the guide is platform-owned text, so it follows the VIEWER's language.
 /// See <c>Doc/Architecture/AppsHome</c> → "Getting started".</para>
+///
+/// <para><b>Declarable per instance.</b> The guide is the fleet default; an instance whose
+/// deployment record declares <see cref="EnabledConfigKey"/> <c>false</c> in so many words shows a
+/// default home without it (<see cref="IsEnabled(string)"/>) and renders nothing where an authored
+/// page embeds the area. Absent, <c>true</c> or anything else keeps the guide.</para>
 /// </summary>
 public static class HomeGettingStarted
 {
     /// <summary>The area name the default home embeds with <c>@@("area/HomeGettingStarted")</c>.</summary>
     public const string AreaName = "HomeGettingStarted";
+
+    /// <summary>The configuration key that declares the guide off for a whole instance
+    /// (<c>Home__GettingStarted__Enabled=false</c> as an environment variable).</summary>
+    public const string EnabledConfigKey = "Home:GettingStarted:Enabled";
+
+    /// <summary>Whether the guide is on for an instance whose <see cref="EnabledConfigKey"/> reads
+    /// <paramref name="value"/>: on unless the value is an explicit <c>false</c> (absent is the fleet
+    /// default, on). Pure.</summary>
+    /// <param name="value">The configured value, or null when absent.</param>
+    /// <returns>False only for an explicit <c>false</c>.</returns>
+    public static bool IsEnabled(string? value) =>
+        !string.Equals(value?.Trim(), bool.FalseString, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Whether the guide is on for the instance <paramref name="configuration"/> describes
+    /// (see <see cref="IsEnabled(string)"/>). Deployment config, read once per render.</summary>
+    /// <param name="configuration">The instance configuration, or null when the hub has none.</param>
+    /// <returns>False only when <see cref="EnabledConfigKey"/> is an explicit <c>false</c>.</returns>
+    public static bool IsEnabled(IConfiguration? configuration) => IsEnabled(configuration?[EnabledConfigKey]);
 
     /// <summary>The number of steps; each is the catalog key <c>home.gettingStarted.step{n}</c>.</summary>
     public const int StepCount = 5;
@@ -142,13 +166,14 @@ public static class HomeGettingStarted
     /// <summary>
     /// The <see cref="AreaName"/> view: emits the guide TEMPLATE at once and binds its visibility
     /// to the owner's node (<see cref="LiveStyle"/>, fed into <c>/data/{StyleId}</c>); nothing for
-    /// anyone but the home's owner.
+    /// anyone but the home's owner, and nothing on an instance that declared the guide off.
     /// </summary>
     internal static IObservable<UiControl?> View(LayoutAreaHost host, RenderingContext _)
     {
         var userPath = host.Hub.Address.ToString();
         var ownerId = userPath.StartsWith("User/") ? userPath[5..] : userPath;
-        if (!UserActivityLayoutAreas.IsViewerOwner(host.ViewerContext, ownerId))
+        if (!UserActivityLayoutAreas.IsViewerOwner(host.ViewerContext, ownerId)
+            || !IsEnabled(host.Hub.ServiceProvider.GetService<IConfiguration>()))
             return Observable.Return<UiControl?>(Nothing());
         var logger = host.Hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(HomeGettingStarted));
         // The button stays pending until the write is confirmed and reports a refusal, never swallows it.
