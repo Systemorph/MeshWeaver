@@ -322,6 +322,21 @@ So the lane now reports by what distinguishes the two cases, the age of the olde
 blocking — or the lane continuously full past `DefaultSustainedAfter`, 30 s — churn) versus `[DISPOSAL-LANE] burst absorbed (saturated)` (Information, with the oldest holder's age, so bursts stay
 countable). Read a `stuck` line as the original defect; read `burst absorbed` as the cap working.
 
+**Measured 2026-12-01 on memex-cloud: a hub QUEUED behind a burst is a wait, not a deadlock (#8709).** Three
+waves of grain deactivations (trigger not established) (00:00:31Z, 00:02:33Z, 00:06:16Z, one pod) each tore down thousands of
+`sync/*` hubs; 434 hubs reported `DISPOSAL DEADLOCK DETECTED … drainsAwaitingScheduler=1 on disposal-lane
+(liveThreads=64/64, drainsRunning=64, tasksQueued=…)` at Error 7316 — one red-log incident. The lane queue
+peaked at 2,517 drains and fell to ~100 within three seconds of each wave's reports, and the lane logged no
+`stuck` Warning in the six minutes (no holder past 1 s, never full for 30 s); nothing was reported after
+00:06:19Z. Every reported hub was waiting its FIFO turn on a lane that never stopped finishing drains: the lane
+was throughput-bound, and the wait exceeded the 8 s budget only because the queue ahead of it was that long.
+So the lane now counts the drains it FINISHES (`IDisposalDrainScheduler.DrainsCompleted`, also printed as
+`drainsCompleted=` in the lane state), and a pump verdict whose drain the lane accepted but has not started,
+while the lane finished other drains in the same budget, is Information `[DISPOSE-QUEUED]` instead of 7316
+(`DisposalStallRules.QueuedBehindAMovingLane`). A lane that finished NOTHING in the budget still gets 7316
+(`DisposalQueuedBehindAMovingLaneTest` holds both directions). A lane that stays full is still reported, once
+per lane rather than once per hub, by its own `stuck` Warning (`DefaultSustainedAfter`).
+
 ### A running drain also has to return its worker
 
 Global queueing does not preempt a drain that is already running. The original `DrainLoop`
@@ -359,6 +374,7 @@ and reaches exactly one verdict:
 | **busy** | turns completed since the last look | Information `[DISPOSE-BUSY]` |
 | **busy — young turn** | the turn on the block is younger than the budget | Information `[DISPOSE-BUSY]` |
 | **quiescing, reply owed** | a pending callback is owed by a shutting-down local hub | Information `[DISPOSE-BUSY]` |
+| **queued behind a moving lane** | the disposal lane accepted this hub's drain and has not started it, **and** finished other drains in the budget (#8709) | Information `[DISPOSE-QUEUED]` |
 | **wedged turn, first strike** | a turn held the block for a whole budget | **Error** `[DISPOSE-WEDGE]` (7311) |
 | **wedged turn, ignores cancellation** | same turn, a budget later | **Error** (7312) |
 | **ShutDown phase blocked** | the turn on the block *is* the `ShutdownRequest`, **and** `RunLevel >= ShutDown` | **Error** (7314) |

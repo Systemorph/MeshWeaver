@@ -48,6 +48,7 @@ public sealed class DisposalDrainLane : IDisposalDrainScheduler, IDisposable
     private readonly ILogger? logger;
     private readonly ConcurrentDictionary<long, RunningDrain> running = new();
     private long nextId;
+    private long drainsCompleted;
     private long lastWarnedTicks;
     private long lastNotedTicks;
     private long fullSinceTicks;
@@ -86,15 +87,19 @@ public sealed class DisposalDrainLane : IDisposalDrainScheduler, IDisposable
     {
         // Lock-free reads except the two short lock(_tasks) gauges: this runs inside a stall verdict.
         return $"lane state: liveThreads={scheduler.LiveDrainLoops}/{MaxThreads}, parkedThreads={scheduler.ParkedLaneThreads}, "
-            + $"drainsRunning={running.Count}, tasksQueued={scheduler.QueuedTasks}";
+            + $"drainsRunning={running.Count}, tasksQueued={scheduler.QueuedTasks}, "
+            + $"drainsCompleted={Interlocked.Read(ref drainsCompleted)}";
     }
+
+    /// <inheritdoc />
+    public long DrainsCompleted => Interlocked.Read(ref drainsCompleted);
 
     /// <inheritdoc />
     public IDisposable TrackDrain(string hubAddress, Func<string?> currentTurn)
     {
         var id = Interlocked.Increment(ref nextId);
         running[id] = new RunningDrain(hubAddress, currentTurn, Stopwatch.GetTimestamp());
-        return new Untrack(running, id);
+        return new Untrack(this, id);
     }
 
     /// <inheritdoc />
@@ -146,8 +151,13 @@ public sealed class DisposalDrainLane : IDisposalDrainScheduler, IDisposable
 
     private sealed record RunningDrain(string Address, Func<string?> CurrentTurn, long StartedTicks);
 
-    private sealed class Untrack(ConcurrentDictionary<long, RunningDrain> running, long id) : IDisposable
+    private sealed class Untrack(DisposalDrainLane lane, long id) : IDisposable
     {
-        public void Dispose() => running.TryRemove(id, out _);
+        // Counted once per drain: a second Dispose finds nothing to remove and counts nothing.
+        public void Dispose()
+        {
+            if (lane.running.TryRemove(id, out _))
+                Interlocked.Increment(ref lane.drainsCompleted);
+        }
     }
 }
