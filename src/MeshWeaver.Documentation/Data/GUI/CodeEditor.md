@@ -38,7 +38,33 @@ new CodeEditorControl()
     .WithMinimap(false)
 ```
 
-Other options: `WithTheme(string)`, `WithWordWrap(bool)`, `WithPlaceholder(string)`.
+Other options: `WithTheme(string)`, `WithWordWrap(bool)`, `WithPlaceholder(string)`,
+`WithFirstLineNumber(int)`.
+
+## Line numbers of an excerpt
+
+**An excerpt numbers its lines where they stand in the source.** When a view shows a few lines cut
+out of a larger file, such as one method or one call chain, the gutter should count the source's
+lines, not the excerpt's. `WithFirstLineNumber(n)` makes the first line show `n` and each line after
+it count on from there. Only the displayed numbers change. Diagnostics, selections and the edited
+text stay relative to the editor's own content.
+
+```csharp --render CodeEditorExcerptDemo --show-code
+new CodeEditorControl()
+    .WithValue(
+        "var totalAssets = positions\n" +
+        "    .Where(p => p.Amount > 0)\n" +
+        "    .Sum(p => p.Amount);")
+    .WithLanguage("csharp")
+    .WithReadonly(true)
+    .WithLineNumbers(true)
+    .WithFirstLineNumber(104)
+    .WithMinimap(false)
+```
+
+The gutter shows 104, 105 and 106. A number below 1 is refused (`ArgumentOutOfRangeException`), and
+without the option the first line is 1. Cut the excerpt's shared indentation away before you pass
+it in, so the code starts at the left margin.
 
 ## Height
 

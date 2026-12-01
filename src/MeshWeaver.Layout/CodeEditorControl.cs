@@ -43,6 +43,15 @@ public record CodeEditorControl() : UiControl<CodeEditorControl>(ModuleSetup.Mod
     public object? LineNumbers { get; init; }
 
     /// <summary>
+    /// The number the gutter shows on the editor's FIRST line (default 1). An excerpt cut out of a
+    /// larger source sets it to the line the excerpt starts at, so the gutter counts the source's own
+    /// lines (104, 105, …) rather than the excerpt's (1, 2, …). Only the displayed numbers change:
+    /// positions, diagnostics and the edited text stay relative to the editor's own content. Shown
+    /// only while line numbers are (<see cref="LineNumbers"/>).
+    /// </summary>
+    public object? FirstLineNumber { get; init; }
+
+    /// <summary>
     /// Whether to enable minimap.
     /// </summary>
     public object? Minimap { get; init; }
@@ -125,6 +134,16 @@ public record CodeEditorControl() : UiControl<CodeEditorControl>(ModuleSetup.Mod
     /// <param name="show">True to show line numbers; false to hide them.</param>
     /// <returns>A new instance with the updated LineNumbers setting.</returns>
     public CodeEditorControl WithLineNumbers(bool show) => this with { LineNumbers = show };
+    /// <summary>Returns a copy whose gutter numbers its first line <paramref name="firstLine"/> —
+    /// see <see cref="FirstLineNumber"/>.</summary>
+    /// <param name="firstLine">The number shown on the first line; 1 or more.</param>
+    /// <returns>A new instance with the updated FirstLineNumber.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="firstLine"/> is less than 1.</exception>
+    public CodeEditorControl WithFirstLineNumber(int firstLine)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(firstLine, 1);
+        return this with { FirstLineNumber = firstLine };
+    }
     /// <summary>Returns a copy with the minimap enabled or disabled per <paramref name="enabled"/>.</summary>
     /// <param name="enabled">True to show the minimap; false to hide it.</param>
     /// <returns>A new instance with the updated Minimap setting.</returns>
