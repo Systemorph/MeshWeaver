@@ -281,6 +281,14 @@ read_fact() {
     sed -n 's/^[[:space:]]*//;s/[[:space:]]*$//;/./{p;q;}' "$DIR/$1"
   fi
 }
+# The upstream half of the content key (publish-bake-bundles.sh, THE UPSTREAM MARKER): the sealed
+# upstream publications the bake composed, one `<source>=<commit>@<generation>` per line in
+# upstream-publications.txt, carried in the config blob as ONE line joined by ';'. Empty for a root.
+upstream_fact() {
+  if [ -f "$DIR/upstream-publications.txt" ]; then
+    sed 's/[[:space:]]*$//; /^$/d' "$DIR/upstream-publications.txt" | LC_ALL=C sort -u | paste -sd ';' -
+  fi
+}
 json_escape() {
   # The facts are tokens (a sha, a repository slug, an architecture, an identity) — refuse
   # anything a JSON string would need escaping for rather than escaping it wrong.
@@ -348,6 +356,7 @@ if [ "$SKIP_IF_PUBLISHED" -eq 1 ]; then
   if existing=$("$ORAS" resolve "${OFLAGS[@]}" "$PUB_REPO:$IDENTITY" 2>"$WORK/resolve.err"); then
     case "$existing" in sha256:*) ;; *) fail "resolve of $PUB_REPO:$IDENTITY answered '$existing', not a digest" ;; esac
     published_commit=""
+    published_upstreams=""
     published_layout=""
     if "$ORAS" manifest fetch "${OFLAGS[@]}" "$PUB_REPO@$existing" > "$WORK/existing-index.json" 2>"$WORK/fetch.err"; then
       existing_sidecar=$(tr -d '\n' < "$WORK/existing-index.json" \
@@ -356,17 +365,56 @@ if [ "$SKIP_IF_PUBLISHED" -eq 1 ]; then
           && "$ORAS" manifest fetch-config "${OFLAGS[@]}" "$PUB_REPO@$existing_sidecar" > "$WORK/existing-config.json" 2>"$WORK/fetch.err"; then
         published_commit=$(tr -d '\n' < "$WORK/existing-config.json" | sed -n 's/.*"sourceCommit":"\([^"]*\)".*/\1/p')
         published_layout=$(tr -d '\n' < "$WORK/existing-config.json" | sed -n 's/.*"layout":\([0-9]\{1,\}\).*/\1/p')
+        published_upstreams=$(tr -d '\n' < "$WORK/existing-config.json" | sed -n 's/.*"upstreams":"\([^"]*\)".*/\1/p')
       fi
     fi
+    local_upstreams=$(upstream_fact)
+    # 🚨 The commit alone is not the content (MeshWeaver.Reinsurance 25e0d4323c, 2026-11-30/12-01:
+    # five re-bakes against newer Plugins publications were each skipped here and the tag kept bytes
+    # no instance on the newer upstream could adopt). A config without `upstreams` reads as "".
     if [ -n "$published_commit" ] && [ "$published_commit" = "$local_commit" ] \
-        && [ "$published_layout" = "$PUBLICATION_LAYOUT" ]; then
+        && [ "$published_layout" = "$PUBLICATION_LAYOUT" ] \
+        && [ "${published_upstreams:-}" = "$local_upstreams" ]; then
       echo "::notice::$PUB_REPO:$IDENTITY already names a complete publication of THIS content ($existing, source $published_commit) — already published; skipping the push. The registry, like the shares, seals one publication per content × framework identity."
       publish_release_identity
       echo "bundle-publication: index=$existing bundles=${#BUNDLES[@]} tag=$IDENTITY registry=$REGISTRY source=$SOURCE repository=plugins/$SOURCE_LC skipped=already-published"
       record_outputs "$existing" "${#BUNDLES[@]}"
       exit 0
     fi
-    if [ -n "$published_commit" ] && [ "$published_commit" = "$local_commit" ]; then
+    if [ -n "$published_commit" ] && [ "$published_commit" = "$local_commit" ] \
+        && [ "${published_upstreams:-}" != "$local_upstreams" ]; then
+      # Same commit, other upstreams. Never move the tag backwards on the upstream axis: the
+      # generation leaf ends `-<run id>-<attempt>` and run ids grow (the share side asks the same).
+      upstream_order=$(python3 - "$local_upstreams" "${published_upstreams:-}" <<'PY'
+import re, sys
+def parse(text):
+    out = {}
+    for item in text.split(";"):
+        item = item.strip()
+        if not item or "=" not in item:
+            continue
+        src, rest = item.split("=", 1)
+        gen = rest.split("@", 1)[1] if "@" in rest else ""
+        m = re.search(r"-(\d+)-(\d+)$", gen)
+        out[src] = (int(m.group(1)), int(m.group(2))) if m else None
+    return out
+ours, theirs = parse(sys.argv[1]), parse(sys.argv[2])
+if set(ours) != set(theirs) or any(v is None for v in list(ours.values()) + list(theirs.values())):
+    print("different"); sys.exit(0)
+older = any(ours[k] < theirs[k] for k in ours)
+newer = any(ours[k] > theirs[k] for k in ours)
+print("behind" if older and not newer else "ahead" if newer and not older else "different")
+PY
+)
+      if [ "$upstream_order" = "behind" ]; then
+        echo "::notice title=Not moving the registry tag backwards::$PUB_REPO:$IDENTITY names a publication of this same commit $local_commit composed from NEWER upstream publications ($published_upstreams) than this one ($local_upstreams) — leaving the tag where it is."
+        publish_release_identity
+        echo "bundle-publication: index=$existing bundles=${#BUNDLES[@]} tag=$IDENTITY registry=$REGISTRY source=$SOURCE repository=plugins/$SOURCE_LC skipped=superseded"
+        record_outputs "$existing" "${#BUNDLES[@]}"
+        exit 0
+      fi
+      echo "$PUB_REPO:$IDENTITY names a publication of this same commit $local_commit but composed from other upstream publications ('${published_upstreams:-<unrecorded>}', this one '$local_upstreams', $upstream_order) — republishing (the tag moves last; the previous generation stays resident by digest)"
+    elif [ -n "$published_commit" ] && [ "$published_commit" = "$local_commit" ]; then
       echo "$PUB_REPO:$IDENTITY names a publication of THIS content but of layout '${published_layout:-none}', not $PUBLICATION_LAYOUT — republishing it in the current layout (the tag moves last; the previous generation stays resident by digest)"
     elif [ -z "$published_commit" ]; then
       echo "$PUB_REPO:$IDENTITY resolves to $existing but its source commit could not be read ($(tr '\n' ' ' < "$WORK/fetch.err")) — publishing, since a push is idempotent and a skip without proof is not"
@@ -459,6 +507,7 @@ done
   printf '{"schemaVersion":1,"identity":"%s","source":"%s"' "$(json_escape "$IDENTITY")" "$(json_escape "$SOURCE")"
   printf ',"sourceCommit":"%s"' "$(json_escape "$(read_fact source-commit.txt)")"
   printf ',"layout":%s' "$PUBLICATION_LAYOUT"
+  printf ',"upstreams":"%s"' "$(json_escape "$(upstream_fact)")"
   printf ',"repository":"%s"' "$(json_escape "$(read_fact repository.txt)")"
   printf ',"architecture":"%s"' "$(json_escape "$(read_fact architecture.txt)")"
   printf ',"release":"%s"' "$(json_escape "$RELEASE")"

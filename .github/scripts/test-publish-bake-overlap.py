@@ -1023,6 +1023,56 @@ def run_cases(script: Path, work: Path, expect_defect: bool) -> None:
           "receipt: " + (next((line for line in r.stdout.splitlines() if line.startswith("bake published:")),
                               "<no final receipt>")))
 
+    # ── 🚨 THE UPSTREAM HALF OF THE CONTENT KEY (upstream-publications.txt). ──────────────────────
+    # A downstream's types compile its upstream's SOURCE, so the same own commit baked against a
+    # MOVED upstream is different content. Keyed on the commit alone, MeshWeaver.Reinsurance
+    # 25e0d4323c was re-baked five times against newer Plugins publications (2026-11-30/12-01) and
+    # every one was "already published; skipping" — the instances kept bytes they had to DECLINE.
+    print("\nupstream key — the same commit against a moved upstream is a new publication:")
+    up_old = "plugins=3076f5d40@Systemorph-MeshWeaver.Plugins-46413643418-1"
+    up_new = "plugins=89e26a2ce@Systemorph-MeshWeaver.Plugins-46529972207-1"
+    downstream = "Systemorph/MeshWeaver.Reinsurance"
+
+    def upstream_marker(shelf) -> str:
+        f = shelf.dest / "upstream-publications.txt"
+        return f.read_text().strip() if f.exists() else "<absent>"
+
+    h.reset()
+    r = h.publish(sat, downstream, "3001", {"BAKE_UPSTREAM_PUBLICATIONS": up_old})
+    s = h.shelf()
+    check("a bake that composed upstreams publishes and records them (non-vacuous control)",
+          r.returncode == 0 and s.sealed() and upstream_marker(s) == up_old,
+          f"rc={r.returncode}, marker={upstream_marker(s)!r}, {denominator(s)}")
+    r = h.publish(sat, downstream, "3002", {"BAKE_UPSTREAM_PUBLICATIONS": up_old})
+    check("…the same commit against the SAME upstreams is still skipped as already published",
+          r.returncode == 0 and "already published; skipping" in r.stdout and "targets-already=1" in r.stdout,
+          f"rc={r.returncode}")
+    r = h.publish(sat, downstream, "3003", {"BAKE_UPSTREAM_PUBLICATIONS": up_new})
+    s = h.shelf()
+    check("…the same commit against a NEWER upstream is REPUBLISHED, not skipped",
+          r.returncode == 0 and "targets-published=1" in r.stdout and s.sealed()
+          and upstream_marker(s) == up_new and "already published; skipping" not in r.stdout,
+          f"rc={r.returncode}, marker={upstream_marker(s)!r}")
+    r = h.publish(sat, downstream, "3004", {"BAKE_UPSTREAM_PUBLICATIONS": up_old})
+    s = h.shelf()
+    check("…and a late run against an OLDER upstream does not seal backwards (superseded)",
+          r.returncode == 0 and "targets-superseded=1" in r.stdout and upstream_marker(s) == up_new,
+          f"rc={r.returncode}, marker={upstream_marker(s)!r}")
+    h.reset()
+    r = h.publish(sat, downstream, "3005")
+    r2 = h.publish(sat, downstream, "3006", {"BAKE_UPSTREAM_PUBLICATIONS": up_new})
+    s = h.shelf()
+    check("…a publication sealed before the marker existed is republished ONCE with it",
+          r.returncode == 0 and r2.returncode == 0 and "targets-published=1" in r2.stdout
+          and upstream_marker(s) == up_new,
+          f"rc={r.returncode}/{r2.returncode}, marker={upstream_marker(s)!r}")
+    h.reset()
+    r = h.publish(sat, downstream, "3008")
+    s = h.shelf()
+    check("…a root (no upstreams) writes no upstream marker",
+          r.returncode == 0 and s.sealed() and upstream_marker(s) == "<absent>",
+          f"rc={r.returncode}, marker={upstream_marker(s)!r}")
+
     # ── 🚨 THE EXACT-RELEASE SURFACE (policy exact-release-surface). ─────────────────────────────
     # One core commit is baked against many portal images whose module closures differ (ci.9468:
     # same core commit, same framework identity, a newer Plugins closure in the image). The
