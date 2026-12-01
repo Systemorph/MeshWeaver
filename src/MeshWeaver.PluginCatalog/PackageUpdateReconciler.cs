@@ -112,7 +112,7 @@ internal static class PackageUpdateReconciler
         string provenance,
         ILogger? logger,
         InstallOriginBinding? binding,
-        System.Collections.Immutable.ImmutableHashSet<string> retiring)
+        DeclaredDisabledRetirement.RetireState retiring)
     {
         var recordPath = $"{PackageInstaller.InstalledPartition}/{pkg.Id}";
         return storage.Read(recordPath, hub.JsonSerializerOptions)
@@ -129,15 +129,19 @@ internal static class PackageUpdateReconciler
                 // Not installed here → nothing to remind anyone about.
                 ? Observable.Return(Unit.Default)
                 : DeclaredDisabledRetirement.IsRetiring(record, retiring)
-                    ? Skip(pkg, logger)
+                    ? Skip(pkg, retiring, logger)
                 : Decide(hub, meshService, accessService, source, sourceRef, pkg, record, recordPath,
                     provenance, logger, binding));
     }
 
-    private static IObservable<Unit> Skip(PackageManifest pkg, ILogger? logger)
+    private static IObservable<Unit> Skip(PackageManifest pkg, DeclaredDisabledRetirement.RetireState retiring, ILogger? logger)
     {
-        logger?.LogInformation(
-            "Package update: {Id} is being retired by a feature flag declared off, so it is not updated unattended.", pkg.Id);
+        if (retiring.Unreadable is null)
+            logger?.LogInformation(
+                "Package update: {Id} is being retired by a feature flag declared off, so it is not updated unattended.", pkg.Id);
+        else
+            logger?.LogWarning(
+                "Package update: {Id} is not updated unattended this pass: {Why}.", pkg.Id, retiring.Why);
         return Observable.Return(Unit.Default);
     }
 

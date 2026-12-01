@@ -171,6 +171,82 @@ public class DeclaredDisabledFlagCompositionTest
         Assert.Null(DeclaredDisabledRetirement.LatestFailed([]));
         Assert.Equal(0, DeclaredDisabledRetirement.AttemptNumberOf("Admin/_PackageUninstall/no-attempt"));
     }
+
+    private static readonly System.Text.Json.JsonSerializerOptions Web = new(System.Text.Json.JsonSerializerDefaults.Web);
+
+    private static MeshNode RequestNode(string id, object? content) =>
+        new(id, PackageUninstallRequest.Namespace) { NodeType = PackageUninstallRequest.NodeType, Content = content };
+
+    /// <summary>
+    /// The listing is decided per node, from ONE query (the public instance, 2026-12-01):
+    /// a failed attempt retires nothing, a live one retires its identity, and a request whose content
+    /// cannot be read FAILS CLOSED — the identity its own id names counts as retiring; one that reads
+    /// with no identity takes that identity too. A person's request (no flag prefix) and a flag
+    /// request whose id names no attempt are not a flag retire's. (Before the fix — read from the replaced code — the unreadable node was dropped, and
+    /// its install read as NOT retiring.)
+    /// </summary>
+    [Fact]
+    public void TheListing_FailsClosedOnAnUnreadableRequest_AndAFailedAttemptRetiresNothing()
+    {
+        var listing = DeclaredDisabledRetirement.FromListing(
+        [
+            RequestNode("flag-retire-Hosting-aaaa-a1", new PackageUninstallRequest { Package = "Hosting", RetireKey = "flag-retire-Hosting-aaaa", Status = PackageUninstallStatus.Failed }),
+            RequestNode("flag-retire-Hosting-aaaa-a2", new PackageUninstallRequest { Package = "Hosting", RetireKey = "flag-retire-Hosting-aaaa", Status = PackageUninstallStatus.Failed }),
+            RequestNode("flag-retire-Mcp-bbbb-a1", new PackageUninstallRequest { Package = "Mcp", RetireKey = "flag-retire-Mcp-bbbb", Status = PackageUninstallStatus.Uninstalling }),
+            RequestNode("flag-retire-Crm-cccc-a3", System.Text.Json.JsonDocument.Parse("\"not a request\"").RootElement),
+            RequestNode("flag-retire-Old-dddd-a1", new PackageUninstallRequest { Package = "Old", Status = PackageUninstallStatus.Requested }),
+            RequestNode("flag-retire-Gone-eeee-a2", new PackageUninstallRequest { Package = "Gone", Status = PackageUninstallStatus.Failed }),
+            RequestNode("flag-retire-legacy", new PackageUninstallRequest { Package = "Legacy", Status = PackageUninstallStatus.Requested }),
+            RequestNode("20261201-Person", new PackageUninstallRequest { Package = "Person", Status = PackageUninstallStatus.Requested }),
+        ], Web);
+
+        Assert.Equal(5, listing.Readable.Count);
+        var unreadable = Assert.Single(listing.Unreadable);
+        Assert.Equal("flag-retire-Crm-cccc", unreadable.RetireKey);
+
+        var retiring = listing.Retiring();
+        Assert.False(retiring.Covers("flag-retire-Hosting-aaaa"), "every attempt failed: the install stays updatable");
+        Assert.True(retiring.Covers("flag-retire-Mcp-bbbb"), "a live attempt retires its install");
+        Assert.True(retiring.Covers("flag-retire-Crm-cccc"), "an unreadable request FAILS CLOSED for the install its id names");
+        Assert.True(retiring.Covers("flag-retire-Old-dddd"), "a request with no identity takes the one its id names — fail closed");
+        Assert.False(retiring.Covers("flag-retire-Gone-eeee"), "…and its status still decides");
+        Assert.DoesNotContain(listing.Readable, x => x.Request.Package == "Legacy");
+        Assert.False(retiring.Covers(null));
+        Assert.Equal("flag-retire-Crm-cccc", DeclaredDisabledRetirement.RetireKeyOfPath("Admin/_PackageUninstall/flag-retire-Crm-cccc-a3"));
+        Assert.Null(DeclaredDisabledRetirement.RetireKeyOfPath("Admin/_PackageUninstall/20261201-Person"));
+    }
+
+    /// <summary>
+    /// A listing that cannot be read at ALL fails closed for EVERY install, loudly (at Error), and
+    /// never faults the writer that asked. (Before the fix this answered the empty set — "this pass
+    /// treats no install as being retired" — at Warning, so an update overrode a retire in flight.)
+    /// </summary>
+    [Fact]
+    public void AnUnreadableListing_FailsClosedForEveryInstall_AtError()
+    {
+        var log = new CapturingLogger();
+        DeclaredDisabledRetirement.RetireState? state = null;
+        using (DeclaredDisabledRetirement.RetiringFrom(
+                       Observable.Throw<DeclaredDisabledRetirement.RequestListing>(new TimeoutException("the listing timed out")), log)
+                   .Subscribe(s => state = s))
+        {
+        }
+
+        Assert.NotNull(state);
+        Assert.Equal("the listing timed out", state!.Unreadable);
+        var record = new PackageManifest { Id = "Hosting", Source = "Plugins", Version = "4.2.0", InstalledAtUtc = DateTimeOffset.UnixEpoch };
+        Assert.True(DeclaredDisabledRetirement.IsRetiring(record, state), "unknown is held, never updated");
+        Assert.False(DeclaredDisabledRetirement.IsRetiringKey(null, state), "no record is never retiring");
+        Assert.Contains(log.Errors, l => l.Contains("FAIL CLOSED"));
+
+        // The readable empty listing is the only answer that leaves every install updatable.
+        DeclaredDisabledRetirement.RetireState? none = null;
+        using (DeclaredDisabledRetirement.RetiringFrom(Observable.Return(DeclaredDisabledRetirement.RequestListing.Empty), log)
+                   .Subscribe(s => none = s))
+        {
+        }
+        Assert.False(DeclaredDisabledRetirement.IsRetiring(record, none!));
+    }
 }
 
 /// <summary>The retire against a real mesh: the request, its executor, the install records and the content.</summary>
@@ -868,6 +944,50 @@ public class AnUnattendedWriterKeepsOffARetiringInstallTest(ITestOutputHelper ou
         var lines = await UnattendedUpdate(mcp, ct);
         Assert.Contains(lines, l => l.Contains("has an update"));
         Assert.DoesNotContain(lines, l => l.Contains("is being retired"));
+    }
+
+    /// <summary>
+    /// (the public instance, 2026-12-01) The update lane over an install whose NEWEST retire
+    /// attempt cannot be READ holds it: fail closed, never "has an update". And the history behind it —
+    /// earlier attempts, all refused — is read off ONE listing: no read entry (no hub activation) is
+    /// left on any of them; only the newest attempt, the one the decision turns on, is read from its
+    /// node. (The per-node read before the fix — read from the replaced code — dropped the unreadable
+    /// request, so the lane reached "has an update", and held a live read entry on every attempt.)
+    /// </summary>
+    [Fact(Timeout = 240_000)]
+    public async Task AnUnreadableNewestAttempt_HoldsTheUpdate_AndNoEarlierAttemptIsStreamed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var mcp = Record(Mcp);
+        await Write(mcp, ct);
+        var key = DeclaredDisabledRetirement.RetireKeyFor(mcp);
+        string PathOf(int attempt) => PackageUninstall.PathAt(DeclaredDisabledRetirement.RequestIdFor(key, attempt));
+        const int history = 5;
+        for (var attempt = 1; attempt <= history + 1; attempt++)
+            await Access.RunAsSystem(() => NodeFactory.CreateOrUpdateNode(
+                    MeshNode.FromPath(PathOf(attempt)) with
+                    {
+                        NodeType = PackageUninstallRequest.NodeType,
+                        Name = $"attempt {attempt}",
+                        State = MeshNodeState.Active,
+                        Content = attempt <= history
+                            ? new PackageUninstallRequest
+                            {
+                                Package = Mcp, RetireKey = key, RetiredByFlag = "off", Reason = "refused",
+                                Status = PackageUninstallStatus.Failed, Failure = "refused",
+                            }
+                            : System.Text.Json.JsonDocument.Parse("\"not a request\"").RootElement,
+                    }))
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+
+        var lines = await UnattendedUpdate(mcp, ct);
+        Assert.Contains(lines, l => l.Contains("FAIL CLOSED"));
+        Assert.Contains(lines, l => l.Contains("is being retired by a feature flag"));
+        Assert.DoesNotContain(lines, l => l.Contains("has an update"));
+
+        var cache = (MeshNodeStreamCache)Mesh.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
+        for (var attempt = 1; attempt <= history; attempt++)
+            Assert.False(cache.IsReadStreamLive(PathOf(attempt)), $"attempt {attempt} is history: listed, never streamed");
     }
 
     private sealed class SilentSource : IPackageSource
