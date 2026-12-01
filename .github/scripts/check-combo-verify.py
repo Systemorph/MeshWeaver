@@ -359,7 +359,9 @@ VERDICT_SCENARIOS = [
 # implementation of RecordVerification's merge over a raw mesh patch).
 LANDER_REQUIRED = {
     "the run's OIDC token is requested from the runner": "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=",
-    "the audience is the instance's own base URL": '--arg a "$BASE_URL"',
+    "the audience is the instance's own base URL": '--arg a "$AUDIENCE"',
+    "the audience defaults to the call base and differs only for a gate proxy base":
+        'AUDIENCE=${AUDIENCE:-$BASE_URL}',
     "the verdict is landed through the recording route": '-X POST "$BASE_URL/api/plugins/combo-verification"',
     "the landing is confirmed, not assumed": "jq -e '.recorded == true'",
     "a 401 names both provisioning halves": "Admin/_BuildPrincipal/systemorph--meshweaver",

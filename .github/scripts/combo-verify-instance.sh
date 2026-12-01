@@ -29,11 +29,17 @@
 #                   because this repository's logs and summaries are public and an installation's
 #                   module list is the client's inventory. The verdict is still LANDED on the
 #                   instance, in full, where its owner can read it.
-#   BASE_URL        e.g. https://memex.systemorph.com  (no trailing slash)
+#   BASE_URL        where this lander CALLS the instance, e.g. https://memex.meshweaver.cloud — or,
+#                   for an instance without a public route, the incoming gate's proxy base
+#                   (https://hooks.meshweaver.cloud/<target>; derive-combo-instances.py →
+#                   lock-pinned-digests.py GATE_PROXY_BASES). No trailing slash.
+#   AUDIENCE        the instance's own identity, which the OIDC token is minted for — https:// + the
+#                   ingress.host of its overlay. Defaults to BASE_URL; differs only when BASE_URL is a
+#                   gate proxy base, which forwards the Bearer token unchanged.
 #   ACTIONS_ID_TOKEN_REQUEST_URL / ACTIONS_ID_TOKEN_REQUEST_TOKEN
 #                   set by the runner when the job holds `id-token: write`. The run's OWN identity
 #                   is the only credential: a GitHub Actions OIDC token minted per call with
-#                   audience = BASE_URL, which the instance verifies against GitHub's JWKS and
+#                   audience = AUDIENCE, which the instance verifies against GitHub's JWKS and
 #                   resolves to its `Admin/_BuildPrincipal/systemorph--meshweaver` node (grant
 #                   `verify:combo`). No key and no token is stored anywhere (#3848).
 #   ACR             e.g. meshweaver.azurecr.io
@@ -57,6 +63,7 @@
 #                   point this at <dir>/mw-combo-verify.dll.
 set -euo pipefail
 
+AUDIENCE=${AUDIENCE:-$BASE_URL}
 PRIVATE=true
 [ "${INSTANCE_PRIVATE:-}" = "false" ] && PRIVATE=false
 if [ "$PRIVATE" = false ]; then
@@ -67,7 +74,7 @@ fi
 # What the audience must be SET TO. `$where` is a description for a private row, never a value to
 # configure — so the 401 guidance says where the real value is recorded instead of printing it.
 if [ "$PRIVATE" = false ]; then
-  audience_value=$BASE_URL
+  audience_value=$AUDIENCE
 else
   audience_value="the instance's own externally reachable base URL (https:// + the ingress.host of its deployment overlay; withheld here)"
 fi
@@ -83,7 +90,7 @@ body_of() {  # body_of <bytes> <file>
 # verification in step 3 can run for most of GATE_TIMEOUT, so a token minted up front would be
 # expired by the time the verdict is landed — and the landing is the one call that must not fail.
 #
-# The AUDIENCE is the instance's own base URL. The portal accepts a build token only for an audience
+# The AUDIENCE is the instance's own base URL (AUDIENCE — not where the call is routed). The portal accepts a build token only for an audience
 # it declares (`Plugins:Registry:BuildPrincipalAudience`), so a token minted for one instance cannot
 # be replayed at another.
 [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] \
@@ -93,7 +100,7 @@ mint_token() {
   local body value
   body=$(curl -sS --fail-with-body --connect-timeout 15 --max-time 60 \
     -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-    "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "$BASE_URL" '$a | @uri')") \
+    "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "$AUDIENCE" '$a | @uri')") \
     || fail "the runner refused an OIDC token for audience $where: ${body:0:300}"
   value=$(jq -r '.value // ""' <<<"$body")
   [ -n "$value" ] || fail "the runner's OIDC answer carried no token for audience $where"
