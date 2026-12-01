@@ -185,6 +185,9 @@ public static class UserActivityLayoutAreas
         var canSeeEmail = CanSeeEmailStream(host.Hub, capturedAccessContext, isOwner);
         // The viewer's locale, resolved ONCE on the render turn (the greeting is platform UI, not authored text).
         var locale = host.ViewerLocale();
+        // Whether the default home carries the Getting started guide: the fleet default unless this
+        // instance declared Home:GettingStarted:Enabled=false. Deployment config, read once per render.
+        var gettingStarted = HomeGettingStarted.IsEnabled(host.Hub.ServiceProvider.GetService<IConfiguration>());
 
         var areaLogger = host.Hub.ServiceProvider.GetService<ILoggerFactory>()
             ?.CreateLogger("MeshWeaver.Graph.UserActivityLayoutAreas");
@@ -223,7 +226,7 @@ public static class UserActivityLayoutAreas
                         nodeOwnerId, homeClock.ElapsedMilliseconds, ownerNode is not null);
 
                 if (isOwner)
-                    return (UiControl?)BuildOwnerHome(nodePath, ownerName, ownerNode, options, locale);
+                    return (UiControl?)BuildOwnerHome(nodePath, ownerName, ownerNode, options, locale, gettingStarted);
                 return (UiControl?)BuildProfile(nodePath, nodeOwnerId, ownerName, ownerNode,
                     isOwner: false, canSeeEmail: t.showEmail, options);
             })
@@ -296,11 +299,11 @@ public static class UserActivityLayoutAreas
     /// per-segment override — the page IS the override surface. Kept <c>internal</c> so the
     /// default-vs-override behaviour is unit-testable without standing up a hub.
     /// </summary>
-    internal static UiControl BuildOwnerHome(string nodePath, string ownerName, MeshNode? ownerNode, JsonSerializerOptions options, string? locale = null)
+    internal static UiControl BuildOwnerHome(string nodePath, string ownerName, MeshNode? ownerNode, JsonSerializerOptions options, string? locale = null, bool gettingStarted = true)
     {
         // ContentAs (not `as User`): the owner-node stream alternates typed↔JsonElement↔null frames.
         var body = ownerNode.ContentAs<User>(options)?.Body;
-        var markdown = string.IsNullOrWhiteSpace(body) ? UserWelcomeMarkdown(ownerName, locale) : body!;
+        var markdown = string.IsNullOrWhiteSpace(body) ? UserWelcomeMarkdown(ownerName, locale, gettingStarted) : body!;
         // HomeClass marks the page as THE home so the GUI can lay it out as one centred column (the
         // node page's own stack aligns its children to the start, which left the home flush left on a
         // wide window). A class, not a style: the layout belongs to the GUI (core carries no GUI technology).
@@ -318,7 +321,7 @@ public static class UserActivityLayoutAreas
     /// The default home page shown until the owner authors their own <see cref="User.Body"/> — and
     /// nothing else: a heading welcoming the owner by first name, the message box (start a thread right
     /// away), the <b>Getting started</b> guide until the owner hides it (<see cref="HomeGettingStarted"/>,
-    /// policy <c>home-getting-started-guide</c>), then the <b>Apps</b> grid — and nothing below it
+    /// policy <c>home-getting-started-guide</c>; left out on an instance that declared it off), then the <b>Apps</b> grid — and nothing below it
     /// (policy <c>home-is-apps-and-chat</c>: spaces and the viewer's own content are apps, Spaces and My files).
     /// No contributed cards, no content list, no footer note. The regions that are no longer on it
     /// (<c>area/HomeCards</c>, <c>area/Threads</c>, <c>area/HomeSections</c>) stay registered, so an authored body embedding them
@@ -327,17 +330,27 @@ public static class UserActivityLayoutAreas
     /// </summary>
     /// <param name="ownerName">The owner's display name; the heading greets its first word, as literal text.</param>
     /// <param name="locale">The viewer's locale for the greeting (catalog key <c>home.welcomeBack</c>).</param>
+    /// <param name="gettingStarted">Whether the guide is on this instance's default home
+    /// (<see cref="HomeGettingStarted.EnabledConfigKey"/>); false leaves the heading, the message box and the Apps grid.</param>
     /// <returns>The default home page markdown.</returns>
-    internal static string UserWelcomeMarkdown(string ownerName, string? locale = null) =>
-        $$"""
-        # {{LocalizationCatalog.Get("home.welcomeBack", locale, EscapeMarkdownText(FirstName(ownerName)))}}
+    internal static string UserWelcomeMarkdown(string ownerName, string? locale = null, bool gettingStarted = true) =>
+        gettingStarted
+            ? $$"""
+              # {{LocalizationCatalog.Get("home.welcomeBack", locale, EscapeMarkdownText(FirstName(ownerName)))}}
 
-        @@("area/Composer")
+              @@("area/Composer")
 
-        @@("area/HomeGettingStarted")
+              @@("area/{{HomeGettingStarted.AreaName}}")
 
-        @@("area/Catalog")
-        """;
+              @@("area/Catalog")
+              """
+            : $$"""
+              # {{LocalizationCatalog.Get("home.welcomeBack", locale, EscapeMarkdownText(FirstName(ownerName)))}}
+
+              @@("area/Composer")
+
+              @@("area/Catalog")
+              """;
 
     /// <summary>
     /// A display name as LITERAL markdown text: every ASCII punctuation character is backslash-escaped

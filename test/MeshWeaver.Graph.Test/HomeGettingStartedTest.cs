@@ -13,6 +13,7 @@ using MeshWeaver.Layout.Client;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Messaging;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -85,6 +86,46 @@ public class HomeGettingStartedTest(ITestOutputHelper output) : MonolithMeshTest
         Assert.NotNull(markdown);
         markdown.Should().NotContain("area/HomeGettingStarted",
             "a home whose owner wrote their own Body shows only what that page embeds");
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("", true)]
+    [InlineData("true", true)]
+    [InlineData("yes", true)]
+    [InlineData("false", false)]
+    [InlineData(" False ", false)]
+    public void TheGuide_IsOn_UnlessTheInstanceDeclaresItOff(string? value, bool expected)
+        => HomeGettingStarted.IsEnabled(value).Should().Be(expected,
+            "only an explicit false declares the guide off; absent is the fleet default");
+
+    [Fact]
+    public void TheSwitch_IsReadFromTheInstanceConfiguration()
+    {
+        HomeGettingStarted.EnabledConfigKey.Should().Be("Home:GettingStarted:Enabled");
+        var off = new ConfigurationBuilder()
+            .AddInMemoryCollection([new(HomeGettingStarted.EnabledConfigKey, "false")])
+            .Build();
+        HomeGettingStarted.IsEnabled(off).Should().BeFalse();
+        HomeGettingStarted.IsEnabled(new ConfigurationBuilder().Build()).Should().BeTrue("an absent key keeps the guide");
+        HomeGettingStarted.IsEnabled((IConfiguration?)null).Should().BeTrue("a hub without configuration keeps the guide");
+    }
+
+    [Fact]
+    public void AnInstanceThatDeclaredTheGuideOff_HasAHomeOfMessageBoxAndApps()
+    {
+        var home = UserActivityLayoutAreas.BuildOwnerHome(Alice, "Alice", MeshNode.FromPath(Alice) with
+        {
+            NodeType = UserNodeType.NodeType,
+            Content = new User(),
+        }, Mesh.JsonSerializerOptions, "en", gettingStarted: false);
+
+        var markdown = home.Should().BeOfType<MarkdownControl>().Which.Markdown?.ToString();
+        markdown.Should().NotBeNull().And.NotContain($"area/{HomeGettingStarted.AreaName}",
+            "the instance declared the guide off");
+        markdown.Should().Contain("area/Composer").And.Contain("area/Catalog");
+        UserActivityLayoutAreas.UserWelcomeMarkdown("Jane", "en", gettingStarted: true)
+            .Should().Contain($"area/{HomeGettingStarted.AreaName}", "the fleet default keeps the guide");
     }
 
     // ── Mesh: renders, binds, and Hide persists per user ────────────────────────────────────────

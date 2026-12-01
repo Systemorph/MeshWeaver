@@ -108,6 +108,13 @@ written — a data change, never a rebuild. Only the home's owner sees it. A hom
 their own `Body` shows only what that page embeds, so the guide appears there only if the page
 embeds `@@("area/HomeGettingStarted")`.
 
+**Declared off per instance.** The guide is the fleet default. An instance whose deployment record
+declares `Home:GettingStarted:Enabled` as `false` (environment variable
+`Home__GettingStarted__Enabled=false`) leaves it out of the default home — heading, message box and
+Apps grid only — and the area renders nothing where an authored page embeds it. Absent, `true` or
+any other value keeps the guide (`HomeGettingStarted.IsEnabled`). It is deployment config, read on
+each render of the home, so a changed value reaches a home the next time it renders.
+
 The text is platform-owned and follows the viewer's language: the catalog keys
 `home.gettingStarted.*` in `strings.{en,de}.json` (mirrored to MeshWeaver.Plugins
 `clients/react/src/i18n/`). Changing a step is a catalog change, not a content edit. Tests:
