@@ -26,6 +26,14 @@ public static class DisposalStallRules
            && drainsStartedNow > drainsStartedAtLastLook;
 
     /// <summary>
+    /// How many stall budgets of one teardown a hub may be reported as queued behind a moving lane before
+    /// the pump verdict (Error 7316) fires anyway (#8709): 7 budgets of 8 s, about a minute. A FIFO lane
+    /// that keeps finishing drains reaches a queued one in seconds; one still unstarted after this is
+    /// lost or starved, not queued.
+    /// </summary>
+    public const int MaxQueuedBudgets = 7;
+
+    /// <summary>
     /// Whether a pump whose drain the disposal lane ACCEPTED and has not started is merely QUEUED
     /// behind other hubs' drains (#8709): nothing of this hub's is running, a drain of it is waiting
     /// on the lane, and the lane finished other drains since the detector's last look. The lane is

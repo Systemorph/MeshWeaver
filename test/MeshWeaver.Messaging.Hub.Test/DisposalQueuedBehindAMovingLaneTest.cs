@@ -17,7 +17,7 @@ namespace MeshWeaver.Messaging.Hub.Test;
 ///
 /// <para><b>Measured.</b> memex-cloud, 2026-12-01 00:00–00:06Z: a wave of grain deactivations tore
 /// down thousands of <c>sync/*</c> hubs at once, the 64-thread lane was full and its queue ran to
-/// 2,517 drains, and 434 hubs each logged <c>DISPOSAL DEADLOCK DETECTED … drainsAwaitingScheduler=1
+/// 2,517 drains, and 436 Error records (433 of them this pump verdict) logged <c>DISPOSAL DEADLOCK DETECTED … drainsAwaitingScheduler=1
 /// on disposal-lane</c> at Error (event 7316) — one red-log incident. Within three seconds of each
 /// wave the queue had fallen to ~100 and the lane's own report (a Warning only once a holder is old)
 /// never fired: every hub was waiting its FIFO turn on a lane that never stopped finishing drains.</para>
@@ -59,9 +59,28 @@ public class DisposalQueuedBehindAMovingLaneTest : HubTestBase
 
         verdict.Level.Should().Be(LogLevel.Information,
             "a hub waiting its FIFO turn on a lane that is finishing other drains is a wait — an Error "
-            + "per hub filed 434 of them as one deadlock incident (#8709)");
+            + "per hub filed 436 of them as one deadlock incident (#8709)");
         capture.Entries.Where(e => e.Level >= LogLevel.Error && e.Message.Contains("DISPOSAL DEADLOCK DETECTED"))
             .Should().BeEmpty("the lane moved in the budget, so the pump verdict has nothing to report");
+    }
+
+    /// <summary>
+    /// The queue wait is BOUNDED: a drain a moving lane never reaches (lost, or starved by an unfair
+    /// scheduler) is an Error again after <see cref="DisposalStallRules.MaxQueuedBudgets"/> budgets —
+    /// it must not stay at Information forever.
+    /// </summary>
+    [Fact(Timeout = 150_000)]
+    public async Task AHubQueuedPastTheBound_IsAnErrorAgain()
+    {
+        lane.Moving = true;
+        var verdict = await DisposeWithTheLaneHolding("queued-past-the-bound", TestContext.Current.CancellationToken,
+            e => e.Level >= LogLevel.Error && e.Message.Contains("DISPOSAL DEADLOCK DETECTED"),
+            within: TimeSpan.FromSeconds(120));
+
+        verdict.EventId.Should().Be(7316);
+        capture.Entries.Count(e => e.Message.Contains("[DISPOSE-QUEUED]"))
+            .Should().Be(DisposalStallRules.MaxQueuedBudgets,
+                "every budget up to the bound is a queue wait; the one after it is the pump verdict");
     }
 
     [Fact(Timeout = 120_000)]
@@ -78,7 +97,8 @@ public class DisposalQueuedBehindAMovingLaneTest : HubTestBase
             "nothing finished on the lane, so 'queued behind other teardowns' would be a guess");
     }
 
-    private async Task<Entry> DisposeWithTheLaneHolding(string id, CancellationToken ct, Func<Entry, bool> match)
+    private async Task<Entry> DisposeWithTheLaneHolding(string id, CancellationToken ct, Func<Entry, bool> match,
+        TimeSpan? within = null)
     {
         var victim = (MessageHub)Mesh.GetHostedHub(new Address("sync", id), c => c
             .WithPostingIdentity(PostingIdentity.System)
@@ -102,7 +122,7 @@ public class DisposalQueuedBehindAMovingLaneTest : HubTestBase
                 .Where(e => e is not null)
                 .Select(e => e!)
                 .FirstAsync()
-                .Timeout(TimeSpan.FromSeconds(30))
+                .Timeout(within ?? TimeSpan.FromSeconds(30))
                 .Await(ct);
             Output.WriteLine($"{verdict.Level} {verdict.EventId}: {verdict.Message}");
             return verdict;

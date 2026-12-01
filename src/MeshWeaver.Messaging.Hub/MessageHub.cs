@@ -3105,6 +3105,9 @@ public sealed class MessageHub : IMessageHub
     // The disposal lane's finished-drain count at the last stall verdict (#8709): whether the lane
     // this pump is queued on is MOVING. -1 until the hub is on a lane that counts.
     private long stallLaneDrainsCompletedSeen = -1;
+    // [DISPOSE-QUEUED] verdicts of this teardown (#8709): the queue wait is bounded, so a drain the lane
+    // never reaches is an Error again after DisposalStallRules.MaxQueuedBudgets of them.
+    private int stallQueuedBudgets;
     private bool wedgedTurnCancelled;
     // Event ids for the stall verdicts: the red-log triage keys an incident on the log SITE and
     // deliberately ignores prose, so each verdict shape files as ONE issue however many hubs
@@ -3571,7 +3574,7 @@ public sealed class MessageHub : IMessageHub
             var drainsAwaiting = pumpView.DrainsAwaitingScheduler;
 
             // 🚨 QUEUED, NOT WEDGED (#8709). A wave of grain deactivations tore down thousands of `sync/*`
-            // hubs at once on memex-cloud (2026-12-01, 434 of these verdicts in three waves): the
+            // hubs at once on memex-cloud (2026-12-01, 436 Error records of this site in three waves): the
             // 64-thread lane was full, its queue ran to 2,517 drains, every hub reported
             // `drainsAwaitingScheduler=1`, and the queue then fell to ~100 within three seconds while
             // the lane's own report (Warning only when a holder is old) stayed silent. Every hub was
@@ -3580,16 +3583,20 @@ public sealed class MessageHub : IMessageHub
             // must have FINISHED drains in this very budget; a lane that finished none falls through
             // to the verdict below. A lane that stays full for long is the lane's own Warning
             // (DisposalDrainLane.SustainedAfter), so the wave stays visible once, not per hub.
+            // 🚨 BOUNDED. A FIFO lane that keeps finishing drains reaches this one in seconds (the
+            // measured waves drained ~2,400 in three); one still waiting after MaxQueuedBudgets
+            // such budgets (~1 min) is not queued but lost or starved, and falls through to 7316.
             if (DisposalStallRules.QueuedBehindAMovingLane(
-                    pumpView.DrainsInFlight, drainsAwaiting, laneCompletedNow, laneCompletedBefore))
+                    pumpView.DrainsInFlight, drainsAwaiting, laneCompletedNow, laneCompletedBefore)
+                && ++stallQueuedBudgets <= DisposalStallRules.MaxQueuedBudgets)
             {
                 TryLog(LogLevel.Information,
                     "[DISPOSE-QUEUED] {Address}: no teardown progress for {Timeout} because its drain is "
                     + "queued on the disposal lane behind other hubs' teardowns — the lane finished {Finished} "
                     + "drain(s) in that window ({DrainScheduler}). A mass teardown draining in FIFO order, "
-                    + "not a deadlock; waiting.",
+                    + "not a deadlock; waiting ({Budget}/{MaxBudgets} budgets before this is an Error).",
                     Address, DisposalWatchdogTimeout, laneCompletedNow - laneCompletedBefore,
-                    pump.DrainSchedulerName);
+                    pump.DrainSchedulerName, stallQueuedBudgets, DisposalStallRules.MaxQueuedBudgets);
                 return;
             }
 
