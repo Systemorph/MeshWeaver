@@ -43,13 +43,14 @@ Other options: `WithTheme(string)`, `WithWordWrap(bool)`, `WithPlaceholder(strin
 ## Height
 
 **A read-only code view needs no height: it fits its content.** The renderer sizes the box from the
-editor's own rendered content height, which counts the rows of wrapped lines and the padding. A long
-excerpt is capped at 720px and scrolls inside that.
+editor's own rendered content height, which counts the rows of wrapped lines and the padding. Every
+view that fits its content is capped at 720px — read-only with no height, and `"auto"` on any view,
+editable included — and a longer excerpt scrolls inside that.
 
 | `WithHeight(…)` | read-only | editable |
 |---|---|---|
-| not set | fits its content | fixed default box (300px) |
-| `"auto"` | fits its content | fits its content, growing as the user types |
+| not set | fits its content (capped at 720px) | fixed default box (300px) |
+| `"auto"` | fits its content (capped at 720px) | fits its content, growing as the user types up to 720px |
 | a CSS height (`"220px"`, `"100%"`) | that height | that height |
 
 Never compute a height from the line count. A line that word-wraps takes a second visual row, and
