@@ -78,7 +78,10 @@ name="oras_${ORAS_VERSION}_${system}_${arch}.tar.gz"
 url="https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/${name}"
 mkdir -p "$DEST"
 tgz="$DEST/$name"
-curl -fsSL --retry 3 --retry-delay 5 -o "$tgz" "$url" || die "could not download $url"
+# --retry-all-errors: the release CDN has answered a non-standard status (HTTP 618, core CD run
+# 46583733627) that plain --retry does not treat as transient; the sha256 pin below still refuses
+# whatever a retry delivers unless it is the exact pinned tarball.
+curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o "$tgz" "$url" || die "could not download $url"
 actual=$(sha256_of "$tgz")
 [ "$actual" = "$sha" ] || die "$name sha256 $actual != pinned $sha — refusing to install an unverified binary"
 tar -xzf "$tgz" -C "$DEST" oras || die "could not extract oras from $name"
