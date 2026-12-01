@@ -52,7 +52,7 @@ their dated numbers stay as evidence.
   artifacts listing reads `total_count: 0`. An earlier manual run, 39583344941, also used the
   store. Its one failure was the on-demand journey suite, which is a separate issue.
 - 🚨 **Deleting the overrides moved only the selected repositories.** `MeshWeaver.Reinsurance`,
-  `.Manufacturing`, `.Crm` and `.FundReporting` have no variable at any scope. For them `resolve`
+  `.Manufacturing` and `.FundReporting` have no variable at any scope. For them `resolve`
   maps the empty value to the GitHub branch, so they still write GitHub artifacts. Widening the
   selection does not move them by itself either: each repository also needs the
   `artifact-store:` / `artifact-store-id:` wiring that the three repositories on the store carry,
@@ -85,7 +85,6 @@ Actions storage cost **$263.29** net from 1 to 20 October. Actions compute was *
 | MeshWeaver.Education | 1,190–1,660 (before the 10-21 switch) | ~10 GB live before the switch: `bake-<sha>` 7.1 GB, `e2e-upstream` 2.8 GB; 1.2 GB of caches |
 | MeshWeaver.Reinsurance | **863, every full day since 09-22** | 7 MB of `gate-log-*`, no caches |
 | MeshWeaver.SocialMedia | ~550 | no live artifacts; 11.6 GB of caches, last restored 10-16 |
-| MeshWeaver.Crm | **514, every full day since 09-22** | 3 MB of `gate-log-*`, no caches |
 | MeshWeaver.Manufacturing | **48, every full day since 09-22** | 1.5 MB of `gate-log-*`, no caches |
 | MeshWeaver (public) | ~125,000 | not billed |
 
@@ -101,7 +100,7 @@ What to expect, and what is not explained:
   Memex `actions-cleanup.yml` was therefore red every night from 2026-09-26 and deleted nothing in
   Plugins. Memex#796 takes Plugins off its list, because Plugins no longer writes there. If Plugins
   ever returns to `gha`, the walk must first stop using the unfiltered listing.
-- 🚨 **Reinsurance, Crm and Manufacturing are billed a constant that no API explains.** Their
+- 🚨 **Reinsurance, Manufacturing and a since-archived repo were billed a constant that no API explains.** Their
   meter is identical to the GB-hour on every full day for a month, while their visible artifacts
   churn nightly and total a few MB. Nothing in this repository changes that number. It is a
   question for GitHub billing support: what is metered for those three repositories? Moving them
@@ -126,7 +125,6 @@ repos pay.
 | MeshWeaver.Reinsurance | 10.2 GB | $4.53 |
 | MeshWeaver.Education | 8.4 GB | $4.59 |
 | MeshWeaver.Manufacturing | 6.1 GB | $0.47 |
-| MeshWeaver.Crm | 6.0 GB | $2.51 |
 | MeshWeaver (public) | 4,353 GB avg | **$0** |
 
 🚨 **Actions CACHE is not billed.** Plugins holds 11.87 GB of cache and SocialMedia 11.38 GB against
@@ -149,7 +147,6 @@ expiry, and fitting the lag per repository, reconciles **every repo to within 1%
 |---|--:|--:|--:|
 | MeshWeaver.Plugins | 2.8 d | 21,885 | 21,904 |
 | MeshWeaver.Reinsurance | 5.0 d | 1,183 | 1,189 |
-| MeshWeaver.Crm | 5.8 d | 730 | 729 |
 | MeshWeaver.Manufacturing | 4.0 d | 228 | 228 |
 | MeshWeaver.Education | 4.8 d | 1,249 | 1,259 |
 | MeshWeaver.SocialMedia | 2.2 d | 584 | 573 |
@@ -301,7 +298,7 @@ reuse (`bake-run-id`)"*. **That reuse was never built**: `bake-run-id` exists in
 or input anywhere in the fleet, and `node-repo-publish-bake.yml` uploads no artifact at all and
 bakes its own mount. Two copies of identical bytes (every shard bakes the whole mount, so the fold
 is a union of duplicates), held three days — **66.8 GB across the fleet**, and ~100% of the
-Reinsurance, Manufacturing, Crm and Education bills.
+Reinsurance, Manufacturing and Education bills.
 
 🚨 **But "read by nothing" was WRONG, and the correction is the lesson.** #4578 deleted both uploads
 on a fleet-wide search that found no consumer; the search read **local checkouts**, and
@@ -309,7 +306,7 @@ MeshWeaver.Education's was eight commits stale. Its `main` downloads `bake-<sha>
 `e2e-install` and in the four-shard `e2e-mesh`, neither with `continue-on-error`, both feeding the
 blocking `mesh-gate` — and it calls the lane at `@main`, so the removal would have reddened its next
 run on an artifact that had simply stopped being produced. #4585 restored the uploads behind an
-`upload-bake` input **defaulting TRUE**; Reinsurance, SocialMedia, Crm and Manufacturing pass
+`upload-bake` input **defaulting TRUE**; Reinsurance, SocialMedia and Manufacturing pass
 `false` (verified 2026-09-17 against each repo's REMOTE default-branch workflows), Plugins' opt-out
 is MeshWeaver.Plugins#2024, and Education keeps it. That holds ~64.9 GB of the 66.8 and costs
 Education nothing.
@@ -413,7 +410,7 @@ the move to `azblob:` this page already recommends.
 > that did and did not move is under [Where it stands](#where-it-stands-measured-2026-10-21-rest-only).
 
 **`MW_ARTIFACT_STORE=gha` is set as a REPOSITORY variable on eight repositories** — `MeshWeaver`,
-`.Plugins`, `.Education`, `.Reinsurance`, `.SocialMedia`, `.Manufacturing`, `.Crm`, `.Feedback` —
+`.Plugins`, `.Education`, `.Reinsurance`, `.SocialMedia`, `.Manufacturing`, `.Feedback` and a since-archived repo —
 since 2026-09-19T05:35Z, on the maintainer's instruction, after ~9 h in which every
 `MeshWeaver.Plugins` run was red and 20 pull requests could not go green. A repository variable
 overrides the organisation one, so each is back on the GitHub-artifact path. It was verified on both

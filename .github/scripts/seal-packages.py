@@ -231,7 +231,7 @@ def _lines(path: Path) -> list[str]:
 #
 # Measured: the `plugins` publication for c003e001 sealed `Hosting` CARRIED (its lock waited) beside
 # `Store` FRESH, while `Hosting/InstanceAction`, `Hosting/ApprovalInbox` and `Hosting/InstanceRequest`
-# compile `shared=@Store/Core/Source` & co. Every Reinsurance, Manufacturing and Crm gate that
+# compile `shared=@Store/Core/Source` & co. Every Reinsurance and Manufacturing gate that
 # installed it from 2026-10-17 ~10:47Z on went red on exactly those three types.
 #
 # So both halves hold a pair (D compiles sources of P) to ONE rule: the files D read from P are the
@@ -1208,7 +1208,7 @@ def module_rider_cases(expect) -> None:
     moved sources), so its module package — declaring MeshWeaver.Markdown.Collaboration — is carried
     at the PREVIOUS build, while AI's module package, built fresh, rides the same assembly at THIS
     commit's build. Sealed as it was, every satellite gate composing AI + Essentials refused the set
-    (MeshWeaver.SocialMedia#246, MeshWeaver.Manufacturing#84, MeshWeaver.Crm#172)."""
+    (MeshWeaver.SocialMedia#246, MeshWeaver.Manufacturing#84)."""
     collab, ai, stripe = "MeshWeaver.Markdown.Collaboration", "MeshWeaver.AI", "MeshWeaver.Payments.Stripe"
     print("a carried module package and a fresh one riding the same assembly (one build per name):")
     with tempfile.TemporaryDirectory() as tmp:

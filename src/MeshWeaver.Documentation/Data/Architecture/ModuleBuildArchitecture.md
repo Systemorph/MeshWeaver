@@ -113,7 +113,7 @@ of this lane were shorter than the unit they were billed in — measured 2026-09
 MeshWeaver.Plugins: 4,975 sampled `Module bundles / Module bundle` legs at a **median of 1.1 min**
 (p90 8.4), 1,385 `Module bundles` parent legs at 1.1 min, 2,935 `Module tests` legs at 4.0 min (p90
 8.2); whole-minute rounding on the sub-minute legs was ≈12 % of Plugins' bill (~4,700 billed
-minutes a day) and 25–40 % in Crm / Reinsurance / SocialMedia. So `pack` and `tests` now expand
+minutes a day) and 25–40 % in Reinsurance / SocialMedia. So `pack` and `tests` now expand
 **one leg per batch** of `batch-size` modules (default 6, hard cap 10) — `select` cuts the
 selection deterministically (sorted by module name, striped over ⌈n/N⌉ legs so an alphabetical
 family such as `MeshWeaver.AI.*` is spread rather than stacked; ≤N modules is one leg, a
@@ -840,7 +840,7 @@ keeps the supersede model in the next section.
    included files differ ships bytes every adopter declines (`DECLINED before writing (#2813)`): a
    portal compiles them at boot, and a satellite gate that installs the publication fails
    `bake consumption`. Measured on the `plugins` publication of 2026-10-17: `Hosting` carried, `Store`
-   fresh, and every Reinsurance, Manufacturing and Crm gate red on `Hosting/InstanceAction`,
+   fresh, and every Reinsurance and Manufacturing gate red on `Hosting/InstanceAction`,
    `Hosting/ApprovalInbox` and `Hosting/InstanceRequest`. `withhold --content` therefore keeps such a
    pair on one source set — a fresh package whose included files moved under a carried dependent waits
    too (carried at the build that dependent was compiled against), and a fresh dependent over a
@@ -1073,7 +1073,7 @@ line of the verdict naming the CONTENT.
   maintainer rule, verbatim: *"for compile always find latest package of platform and plugins"*).
   A satellite resolves the newest platform-sealed core set at run time (#3842) and re-resolves it
   in the first step of every normal job, so a *Re-run failed jobs* tests the newest packages
-  (Education#320/#323, Reinsurance#202, Crm#94, Manufacturing#82, SocialMedia#181, Plugins#1739) —
+  (Education#320/#323, Reinsurance#202, Manufacturing#82, SocialMedia#181, Plugins#1739) —
   but a `uses:` job takes its digests as call-time inputs from the caller's stored `platform-ref`
   outputs, and GitHub offers no hook inside a reusable workflow to re-resolve. So `node-repo-gate.yml`
   (`plan`, then once more per shard against `plan`'s row as `PLATFORM_BASELINE`) and
@@ -1248,7 +1248,7 @@ same eight assemblies — the three `*/Gallery` types against `MeshWeaver.Maps`,
 `Cornerstone/Pricing` plus four `Store/*` types against `MeshWeaver.Payments.Stripe` — each with
 `0 new failure(s), 0 stale allow entr(ies)`: everything compiled, every test passed, and the *only*
 defect was the missing declarations. Naming all four took them to **114/114** and **103/103**
-adopted with zero declines. MeshWeaver.Crm already declared all four and never showed the shape —
+adopted with zero declines. A third satellite already declared all four and never showed the shape —
 the control that makes the reading conclusive.
 
 🚨 **The set is not "the modules we started with".** Core CD's `plugins-modules` packed every module
