@@ -188,8 +188,12 @@ def render_table(measured: dict[str, int], current_parts: dict[str, int], runs: 
 RETRY_DELAYS_S = (5, 20, 60)
 
 
+# …and so is a transport failure before any answer: the refresh of 2026-12-01 died on `dial tcp …: i/o timeout`.
+TRANSIENT = re.compile(r"HTTP 5\d\d|i/o timeout|connection reset|TLS handshake timeout|unexpected EOF")
+
+
 def transient(stderr: str) -> bool:
-    return re.search(r"HTTP 5\d\d", stderr) is not None
+    return TRANSIENT.search(stderr) is not None
 
 
 def gh(path: str, run=subprocess.run, sleep=time.sleep) -> str:
@@ -204,7 +208,7 @@ def gh(path: str, run=subprocess.run, sleep=time.sleep) -> str:
         if p.returncode == 0:
             return p.stdout
         if attempt < len(RETRY_DELAYS_S) and transient(p.stderr):
-            print(f"shard-weights: gh api {path} answered a server error ({p.stderr.strip()[-80:]}); "
+            print(f"shard-weights: gh api {path} failed transiently ({p.stderr.strip()[-80:]}); "
                   f"retry {attempt + 1} of {len(RETRY_DELAYS_S)} in {RETRY_DELAYS_S[attempt]} s", file=sys.stderr)
             sleep(RETRY_DELAYS_S[attempt])
             continue
@@ -479,6 +483,8 @@ def self_test() -> int:
     except SystemExit as e:
         expect("HTTP 502" in str(e) and len(calls) == len(RETRY_DELAYS_S) + 1,
                "a 5xx that never clears fails after the bounded retries, naming the error")
+    run, calls = scripted(Answer(1, 'Get "https://api.github.com/x": dial tcp 1.2.3.4:443: i/o timeout'), Answer(0, out="{}"))
+    expect(gh("x", run, lambda _: None) == "{}" and len(calls) == 2, "a transport i/o timeout is retried")
     run, calls = scripted(Answer(1, "gh: Not Found (HTTP 404)"), Answer(0, out="{}"))
     try:
         gh("x", run, lambda _: None)
