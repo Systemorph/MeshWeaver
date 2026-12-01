@@ -880,6 +880,9 @@ def main(argv):
     edits = [e for f in findings for e in f.edits]
     if opt("--plan"):
         pathlib.Path(opt("--plan")).write_text(json.dumps([e.__dict__ for e in edits], indent=2) + "\n", encoding="utf-8")
+        # Beside the plan: how many problems NO write can fix, so a lane that writes the plan can still
+        # go red on a run that has both (the exit code alone cannot tell "edits owed" from "refused").
+        pathlib.Path(opt("--plan") + ".red").write_text(f"{len(red)}\n", encoding="utf-8")
     if "--write" in argv:
         for e in write_edits(root, edits):
             print(f"wrote {e.describe()}")

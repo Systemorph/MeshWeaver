@@ -24,10 +24,11 @@
 #
 # This lane goes RED — and says why — only when it cannot write a floor it derived: a fork or
 # Dependabot branch (no App token reaches it), missing App credentials, or a derived problem no write
-# can fix (a floor above its in-tree dependency's own version). A head that moved while it ran is not
-# a failure: the run on the newer head derives again. The commit touches only `*/index.json`, so the
-# App needs Contents + Pull requests write on the caller, not `Workflows: write`. To READ the
-# releases of private upstream repositories it mints a second, read-only token across the org.
+# can fix (a floor above its in-tree dependency's own version) — also in a run that writes other lines.
+# A head that moved while it ran is not a failure: the run on the newer head derives again. The commit
+# touches only `*/index.json`, so the App needs Contents write on the caller, not `Workflows: write`.
+# To READ the releases of private upstream repositories it mints a second token, Contents read only and
+# scoped to exactly the repositories the `upstream` input names.
 #
 # Caller shape (the App secrets are per repository):
 #
@@ -66,7 +67,7 @@ on:
         default: fleet
     secrets:
       MESHWEAVER_APP_ID:
-        description: App id of the org's meshweaver-cloud GitHub App (Contents + Pull requests write on the caller).
+        description: App id of the org's meshweaver-cloud GitHub App (Contents write on the caller; Contents read on the upstreams).
         required: false
       MESHWEAVER_APP_PRIVATE_KEY:
         description: Private key (PEM) of that App.
@@ -112,7 +113,23 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
       # Rule 3 reads the release tags of the repositories that OWN a cross-repository dependency, most of
-      # them private: a read-only token across the App's installation (no `repositories:` = all of them).
+      # them private: a Contents-read token scoped to exactly the repositories the `upstream` input names.
+      - name: Which upstream repositories rule 3 reads
+        id: upstreams
+        env:
+          UPSTREAM: ${{ inputs.upstream }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          list="$UPSTREAM"
+          [ "$list" = "fleet" ] && list="${OWNER}/MeshWeaver.Plugins,${OWNER}/MeshWeaver.Reinsurance,${OWNER}/MeshWeaver.SocialMedia,${OWNER}/MeshWeaver.Manufacturing,${OWNER}/MeshWeaver.Education"
+          names=""
+          for r in ${list//,/ }; do
+            [ "${r%%/*}" = "$OWNER" ] || { echo "::error::upstream ${r} is outside ${OWNER} — the App token reads only this organisation"; exit 1; }
+            names="${names:+$names,}${r#*/}"
+          done
+          echo "repos=$list" >> "$GITHUB_OUTPUT"
+          echo "names=$names" >> "$GITHUB_OUTPUT"
       - name: Mint a read-only token for the upstream releases
         id: read
         if: ${{ steps.can.outputs.write == 'true' }}
@@ -121,6 +138,7 @@ jobs:
           app-id: ${{ secrets.MESHWEAVER_APP_ID }}
           private-key: ${{ secrets.MESHWEAVER_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.upstreams.outputs.names }}
           permission-contents: read
       # The merge ref (the default for pull_request): the tree the gate judges, main's tip as first parent.
       - uses: actions/checkout@v7
@@ -144,7 +162,7 @@ jobs:
         id: plan
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          UPSTREAM: ${{ inputs.upstream }}
+          UPSTREAM: ${{ steps.upstreams.outputs.repos }}
           MW_UPSTREAM_TOKEN: ${{ steps.read.outputs.token }}
         run: |
           set -uo pipefail
@@ -169,6 +187,7 @@ jobs:
           echo "plan=$plan" >> "$GITHUB_OUTPUT"
           echo "edits=$n" >> "$GITHUB_OUTPUT"
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "red=$(cat "$plan.red" 2>/dev/null || echo 1)" >> "$GITHUB_OUTPUT"
           echo "derived $n edit(s); the gate's verdict on the merge ref: exit $rc"
       - name: Write the derived floors onto the pull request's head
         if: ${{ steps.plan.outputs.edits != '0' }}
@@ -227,7 +246,9 @@ jobs:
             exit 1
           fi
       - name: A derived problem no write can fix
-        if: ${{ steps.plan.outputs.edits == '0' && steps.plan.outputs.rc != '0' }}
+        # Refused: nothing to write and a nonzero verdict, OR a problem no write can fix beside lines that
+        # were written (a mixed run) — `always()` so it reports even when the write step went red.
+        if: ${{ always() && steps.plan.outcome == 'success' && ((steps.plan.outputs.edits == '0' && steps.plan.outputs.rc != '0') || steps.plan.outputs.red != '0') }}
         run: |
           echo "::error title=Floor not derivable::derive-requires-floors.py refused (its output above) with nothing it could write — the line names why"
           exit 1
