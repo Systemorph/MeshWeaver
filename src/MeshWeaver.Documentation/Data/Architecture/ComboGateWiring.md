@@ -685,6 +685,15 @@ gate forwards the Bearer token unchanged and admits only the routes its target l
 (MeshWeaver.Deploy `deploy/incoming-gate/README.md` → *Proxy targets*), so the receiver still checks
 the audience it declares, not the address the request came through.
 
+**Since 2026-12-01 the host and the audience differ.** The two records name their private hosts
+(`control.net.meshweaver.cloud`, `systemorph.net.meshweaver.cloud`; owner: *"completely disable the
+public endpoint"*), while the audiences their receivers declare (`Plugins:Registry:BuildPrincipalAudience`)
+stayed `https://control.systemorph.com` and `https://memex.systemorph.com`. `GATE_PROXY_BASES` lists both
+names of each instance against the same gate target, and `GATE_AUDIENCES` declares the audience each gate
+base fronts. A row called through a gate base carries that audience (`audience`, written as `AUDIENCE`),
+never `https://<private host>`, which the receiver would refuse with 401. The same rule as
+`build-follow.py`'s `PROXY_AUDIENCES`.
+
 `.github/acr-retention/instances.json` is the only thing that removes an installation from the
 roster, and only by declaring it `retired` or `not-installed` **with a reason**. 🚨 **The overlays
 are the denominator and that file only explains an absence**: an installation it does not mention is

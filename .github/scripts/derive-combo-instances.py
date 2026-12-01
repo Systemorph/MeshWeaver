@@ -274,6 +274,11 @@ def derive(scans, roster) -> tuple[list[dict[str, str]], list[tuple[str, str, st
         call_url = lock.reach_base(instance.host)
         if call_url != row["baseUrl"]:
             row["callUrl"] = call_url
+        # The audience the receiver declares, when the gate base fronts one other than https://<host>: the
+        # records name their private hosts since 2026-12-01 while the audiences stayed the public names.
+        audience = lock.reach_audience(instance.host)
+        if audience != row["baseUrl"]:
+            row["audience"] = audience
         image = images.get((instance.gh_repo, instance.id))
         if image:
             row["imageRepository"] = image
@@ -708,7 +713,7 @@ def resolve_slot(rows: list[dict[str, str]], sources: str, slot: str,
             # token is minted for — the gate forwards the Bearer token and the receiver checks the
             # audience it declares, not the address the request came through.
             handle.write(f"BASE_URL={row.get('callUrl') or row['baseUrl']}\n")
-            handle.write(f"AUDIENCE={row['baseUrl']}\n")
+            handle.write(f"AUDIENCE={row.get('audience') or row['baseUrl']}\n")
             handle.write(f"SOURCES={sources}\n")
             handle.write(f"INSTANCE_PRIVATE={'true' if private else 'false'}\n")
             # The image the installation's record declares (#4413) — empty when it declares none;
@@ -839,6 +844,20 @@ def self_test() -> int:
          "callUrl": "https://hooks.meshweaver.cloud/memex"},
         {"name": "memex-cloud", "baseUrl": "https://memex.meshweaver.cloud"},
     ] and excluded == [], "two live overlays derive two instances, sorted, with no blocker")
+
+    # Since 2026-12-01 the overlays name the PRIVATE hosts: the row's identity follows the host, the call
+    # still goes through the gate, and the token is minted for the audience the receiver declares — the
+    # public name — never for https://<private host>, which would be refused 401.
+    private_rows, _, private_blockers = derive([_scan("Systemorph/Memex", [
+        ("control", "control.net.meshweaver.cloud", "deployments/aks/control/values.control.public.yaml"),
+        ("memex", "systemorph.net.meshweaver.cloud", "deployments/aks/memex/values.memex.public.yaml"),
+    ])], {})
+    check(private_blockers == [] and private_rows == [
+        {"name": "control", "baseUrl": "https://control.net.meshweaver.cloud",
+         "callUrl": "https://hooks.meshweaver.cloud/control", "audience": "https://control.systemorph.com"},
+        {"name": "memex", "baseUrl": "https://systemorph.net.meshweaver.cloud",
+         "callUrl": "https://hooks.meshweaver.cloud/memex", "audience": "https://memex.systemorph.com"},
+    ], f"a private-host overlay is called through the gate and keeps its declared audience: {private_rows}")
 
     sources, source_blockers = derive_sources(SOURCE_SCANS)
     check(source_blockers == [] and sources == (

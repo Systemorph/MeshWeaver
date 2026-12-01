@@ -2014,9 +2014,27 @@ VERSION_ROUTE = "/api/version"
 # https://<host> exactly as before. A base WITH a path: every join keeps it. The control entry is
 # pinned against `.github/control-instance.json` by the self-tests. Shared by AXIS 3's `/api/version`
 # probe here and by `derive-combo-instances.py` (combo verification), so the two cannot disagree.
+#
+# Since 2026-12-01 the two records name their PRIVATE hosts (Systemorph/Memex `mesh/Deployments/{control,memex}.json`
+# → `host`, owner: "completely disable the public endpoint"), so the overlays' `ingress.host` reads
+# control.net.meshweaver.cloud and systemorph.net.meshweaver.cloud. Both names are listed, beside the
+# retired public ones, so either vintage of the overlay reaches the same gate target.
 GATE_PROXY_BASES = {
     "control.systemorph.com": "https://hooks.meshweaver.cloud/control",
+    "control.net.meshweaver.cloud": "https://hooks.meshweaver.cloud/control",
     "memex.systemorph.com": "https://hooks.meshweaver.cloud/memex",
+    "systemorph.net.meshweaver.cloud": "https://hooks.meshweaver.cloud/memex",
+}
+
+# 🚨 THE OIDC AUDIENCE IS AN IDENTIFIER, NOT A NETWORK ADDRESS — the same rule as build-follow.py's
+# PROXY_AUDIENCES. The receiver checks a token's `aud` against the audience IT declares
+# (`Plugins:Registry:BuildPrincipalAudience` on its record), and those stayed the public names when the
+# records moved to their private hosts. So an installation called through a gate proxy base presents the
+# audience that base fronts, whichever host its overlay names; every other installation presents
+# https://<host>, as before.
+GATE_AUDIENCES = {
+    "https://hooks.meshweaver.cloud/control": "https://control.systemorph.com",
+    "https://hooks.meshweaver.cloud/memex": "https://memex.systemorph.com",
 }
 
 
@@ -2025,6 +2043,12 @@ def reach_base(host: str) -> str:
     GATE_PROXY_BASES declares one (canonical host: case-folded, trailing dot dropped), else
     `https://<host>` as written. Pure."""
     return GATE_PROXY_BASES.get((host or "").rstrip(".").lower(), f"https://{host}")
+
+
+def reach_audience(host: str) -> str:
+    """The OIDC audience a token for the installation at `host` is minted for — the identity its gate
+    proxy base fronts (GATE_AUDIENCES) when it is called through one, else `https://<host>`. Pure."""
+    return GATE_AUDIENCES.get(reach_base(host), f"https://{host}")
 
 
 REGISTRY_DISPOSITIONS = {"fleet-unlockable", "third-party"}
@@ -6522,8 +6546,18 @@ def self_test() -> int:
           and reach_base("Control.Systemorph.COM.") == "https://hooks.meshweaver.cloud/control",
           "a host GATE_PROXY_BASES declares (canonical: case-folded, trailing dot dropped) is reached at its gate base")
     check(reach_base("memex.meshweaver.cloud") == "https://memex.meshweaver.cloud"
-          and reach_base("systemorph.net.meshweaver.cloud") == "https://systemorph.net.meshweaver.cloud",
+          and reach_base("memex.net.meshweaver.cloud") == "https://memex.net.meshweaver.cloud",
           "a host GATE_PROXY_BASES does not declare is reached at https://<host> — no suffix pattern")
+    check(reach_base("systemorph.net.meshweaver.cloud") == "https://hooks.meshweaver.cloud/memex"
+          and reach_base("control.net.meshweaver.cloud") == "https://hooks.meshweaver.cloud/control",
+          "the private hosts the records name since 2026-12-01 reach the same gate targets as the public ones did")
+    check(reach_audience("systemorph.net.meshweaver.cloud") == "https://memex.systemorph.com"
+          and reach_audience("memex.systemorph.com") == "https://memex.systemorph.com"
+          and reach_audience("control.net.meshweaver.cloud") == "https://control.systemorph.com"
+          and reach_audience("memex.meshweaver.cloud") == "https://memex.meshweaver.cloud",
+          "the audience is the identity a gate base fronts, whichever host the overlay names; https://<host> otherwise")
+    check(set(GATE_AUDIENCES) == set(GATE_PROXY_BASES.values()),
+          "every gate proxy base declares the audience it fronts, and no audience names a base nothing reaches")
     shipped = Path(__file__).resolve().parent.parent / "control-instance.json"
     if shipped.is_file():
         declared = str(json.loads(shipped.read_text()).get("url", "")).rstrip("/")
