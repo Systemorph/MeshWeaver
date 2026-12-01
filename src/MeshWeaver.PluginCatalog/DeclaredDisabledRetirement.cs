@@ -296,8 +296,9 @@ public static class DeclaredDisabledRetirement
             {
                 var readable = listing.Readable.RemoveAll(x => string.Equals(x.Path, path, StringComparison.Ordinal));
                 var unreadable = listing.Unreadable.RemoveAll(x => string.Equals(x.Path, path, StringComparison.Ordinal));
-                if (request is { RetireKey: { Length: > 0 } })
-                    readable = readable.Add((path, request));
+                var identified = WithIdentity(path, request);
+                if (identified is { RetireKey: { Length: > 0 } })
+                    readable = readable.Add((path, identified));
                 else if (request is null && RetireKeyOfPath(path) is { } key)
                     unreadable = unreadable.Add((path, key));
                 listing = new RequestListing(readable, unreadable);
@@ -329,9 +330,9 @@ public static class DeclaredDisabledRetirement
 
     /// <summary>
     /// The listing read of one query, decided per node: a flag request (<see cref="RequestPrefix"/>)
-    /// whose content reads as a request with an identity is readable; one whose content does not
-    /// read at all is unreadable, with the identity its own id names (<see cref="RetireKeyOfPath"/>).
-    /// A request that reads but carries no identity is not a flag retire's (as before). Pure.
+    /// whose content reads as a request is readable — one that carries no identity takes the one its
+    /// own id names (<see cref="RetireKeyOfPath"/>) — and one whose content does not read at all is
+    /// unreadable, with that identity. A request whose id names no attempt is not a flag retire's. Pure.
     /// </summary>
     /// <param name="nodes">The listed request nodes.</param>
     /// <param name="options">The hub's serializer options.</param>
@@ -344,7 +345,7 @@ public static class DeclaredDisabledRetirement
             if (node.Id is not { } id || !id.StartsWith(RequestPrefix + "-", StringComparison.OrdinalIgnoreCase)
                 || string.IsNullOrEmpty(node.Path))
                 continue;
-            var request = ReadRequest(node, options);
+            var request = WithIdentity(node.Path, ReadRequest(node, options));
             if (request is { RetireKey: { Length: > 0 } })
                 readable.Add((node.Path, request));
             else if (request is null && RetireKeyOfPath(node.Path) is { } key)
@@ -352,6 +353,11 @@ public static class DeclaredDisabledRetirement
         }
         return new RequestListing(readable.ToImmutable(), unreadable.ToImmutable());
     }
+
+    // A flag request that reads but carries no identity takes the one its path names (fail closed:
+    // its status still decides); a request whose path names none is not a flag retire's.
+    private static PackageUninstallRequest? WithIdentity(string path, PackageUninstallRequest? request) =>
+        request is { RetireKey: null or "" } && RetireKeyOfPath(path) is { } key ? request with { RetireKey = key } : request;
 
     // A request's content in whatever shape it arrives; null when it does not read as one.
     private static PackageUninstallRequest? ReadRequest(MeshNode? node, System.Text.Json.JsonSerializerOptions options)

@@ -180,9 +180,9 @@ public class DeclaredDisabledFlagCompositionTest
     /// <summary>
     /// The listing is decided per node, from ONE query (the public instance, 2026-12-01):
     /// a failed attempt retires nothing, a live one retires its identity, and a request whose content
-    /// cannot be read FAILS CLOSED — the identity its own id names counts as retiring. A person's
-    /// request (no flag prefix) and a flag request that reads but carries no identity are not a flag
-    /// retire's. (Before the fix — read from the replaced code — the unreadable node was dropped, and
+    /// cannot be read FAILS CLOSED — the identity its own id names counts as retiring; one that reads
+    /// with no identity takes that identity too. A person's request (no flag prefix) and a flag
+    /// request whose id names no attempt are not a flag retire's. (Before the fix — read from the replaced code — the unreadable node was dropped, and
     /// its install read as NOT retiring.)
     /// </summary>
     [Fact]
@@ -195,10 +195,12 @@ public class DeclaredDisabledFlagCompositionTest
             RequestNode("flag-retire-Mcp-bbbb-a1", new PackageUninstallRequest { Package = "Mcp", RetireKey = "flag-retire-Mcp-bbbb", Status = PackageUninstallStatus.Uninstalling }),
             RequestNode("flag-retire-Crm-cccc-a3", System.Text.Json.JsonDocument.Parse("\"not a request\"").RootElement),
             RequestNode("flag-retire-Old-dddd-a1", new PackageUninstallRequest { Package = "Old", Status = PackageUninstallStatus.Requested }),
+            RequestNode("flag-retire-Gone-eeee-a2", new PackageUninstallRequest { Package = "Gone", Status = PackageUninstallStatus.Failed }),
+            RequestNode("flag-retire-legacy", new PackageUninstallRequest { Package = "Legacy", Status = PackageUninstallStatus.Requested }),
             RequestNode("20261201-Person", new PackageUninstallRequest { Package = "Person", Status = PackageUninstallStatus.Requested }),
         ], Web);
 
-        Assert.Equal(3, listing.Readable.Count);
+        Assert.Equal(5, listing.Readable.Count);
         var unreadable = Assert.Single(listing.Unreadable);
         Assert.Equal("flag-retire-Crm-cccc", unreadable.RetireKey);
 
@@ -206,7 +208,9 @@ public class DeclaredDisabledFlagCompositionTest
         Assert.False(retiring.Covers("flag-retire-Hosting-aaaa"), "every attempt failed: the install stays updatable");
         Assert.True(retiring.Covers("flag-retire-Mcp-bbbb"), "a live attempt retires its install");
         Assert.True(retiring.Covers("flag-retire-Crm-cccc"), "an unreadable request FAILS CLOSED for the install its id names");
-        Assert.False(retiring.Covers("flag-retire-Old-dddd"));
+        Assert.True(retiring.Covers("flag-retire-Old-dddd"), "a request with no identity takes the one its id names — fail closed");
+        Assert.False(retiring.Covers("flag-retire-Gone-eeee"), "…and its status still decides");
+        Assert.DoesNotContain(listing.Readable, x => x.Request.Package == "Legacy");
         Assert.False(retiring.Covers(null));
         Assert.Equal("flag-retire-Crm-cccc", DeclaredDisabledRetirement.RetireKeyOfPath("Admin/_PackageUninstall/flag-retire-Crm-cccc-a3"));
         Assert.Null(DeclaredDisabledRetirement.RetireKeyOfPath("Admin/_PackageUninstall/20261201-Person"));

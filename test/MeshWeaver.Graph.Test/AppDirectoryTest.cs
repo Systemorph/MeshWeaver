@@ -1079,8 +1079,9 @@ public class AppDirectoryTest(ITestOutputHelper output) : MonolithMeshTestBase(o
     /// against the per-node read this replaced): a live read entry was held per request, and this
     /// test is red on it. (On the public instance the same per-node read ran as the signed-in viewer and was
     /// refused with <c>UnauthorizedAccessException</c>; in this harness the viewer's context does not
-    /// reach the late per-node subscribe, so that half did not reproduce here — the query read is
-    /// System by construction, whatever context reaches it.)
+    /// reach the old code's late per-node subscribe, so that half did not reproduce here. The test
+    /// therefore executes the premise instead: the viewer's own read of a request IS refused, so the
+    /// evidence it sees can only come from the System query.)
     /// </summary>
     [Fact(Timeout = 60000)]
     public async Task ASignedInViewer_ReadsTheUninstallRequestsAsSystem_WithOneQueryAndNoPerNodeRead()
@@ -1100,6 +1101,14 @@ public class AppDirectoryTest(ITestOutputHelper output) : MonolithMeshTestBase(o
         var cache = (MeshWeaver.Hosting.MeshNodeStreamCache)Mesh.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
         foreach (var path in new[] { "DirRetired", "DirRefused" }.Select(p => $"{PackageUninstallRequest.Namespace}/20261013-{p}"))
             cache.IsReadStreamLive(path).Should().BeFalse($"no read entry (and no hub) is held for the request {path}");
+
+        // The premise, executed: the same viewer reading a request node itself is REFUSED — so the
+        // evidence above could only have come from a System read. (Last: it opens a read entry.)
+        var refused = await access.RunAs(viewer, () => cache.GetStream($"{PackageUninstallRequest.Namespace}/20261013-DirRetired", Mesh.JsonSerializerOptions))
+            .Select(_ => (Exception?)null)
+            .Catch((Exception ex) => Observable.Return<Exception?>(ex))
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
+        refused.Should().BeOfType<UnauthorizedAccessException>("the viewer has no grant under Admin/");
     }
 
     /// <summary>
