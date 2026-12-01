@@ -385,27 +385,8 @@ if [ "$SKIP_IF_PUBLISHED" -eq 1 ]; then
         && [ "${published_upstreams:-}" != "$local_upstreams" ]; then
       # Same commit, other upstreams. Never move the tag backwards on the upstream axis: the
       # generation leaf ends `-<run id>-<attempt>` and run ids grow (the share side asks the same).
-      upstream_order=$(python3 - "$local_upstreams" "${published_upstreams:-}" <<'PY'
-import re, sys
-def parse(text):
-    out = {}
-    for item in text.split(";"):
-        item = item.strip()
-        if not item or "=" not in item:
-            continue
-        src, rest = item.split("=", 1)
-        gen = rest.split("@", 1)[1] if "@" in rest else ""
-        m = re.search(r"-(\d+)-(\d+)$", gen)
-        out[src] = (int(m.group(1)), int(m.group(2))) if m else None
-    return out
-ours, theirs = parse(sys.argv[1]), parse(sys.argv[2])
-if set(ours) != set(theirs) or any(v is None for v in list(ours.values()) + list(theirs.values())):
-    print("different"); sys.exit(0)
-older = any(ours[k] < theirs[k] for k in ours)
-newer = any(ours[k] > theirs[k] for k in ours)
-print("behind" if older and not newer else "ahead" if newer and not older else "different")
-PY
-)
+      upstream_order=$(python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/upstream-order.py" \
+        "$local_upstreams" "${published_upstreams:-}")
       if [ "$upstream_order" = "behind" ]; then
         echo "::notice title=Not moving the registry tag backwards::$PUB_REPO:$IDENTITY names a publication of this same commit $local_commit composed from NEWER upstream publications ($published_upstreams) than this one ($local_upstreams) — leaving the tag where it is."
         publish_release_identity

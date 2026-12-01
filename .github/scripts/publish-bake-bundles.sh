@@ -1588,32 +1588,11 @@ release_lock_on_exit() {
   exit "$rc"
 }
 
-# Orders two upstream keys (THE UPSTREAM MARKER) of ONE commit: `behind` when every source the two
-# share is at the same or an OLDER generation in <ours> and at least one is older, `ahead` for the
-# mirror, otherwise `different` (mixed, a source in one key only, or a generation without a run
-# number — a flat publication). A generation leaf ends `-<run id>-<attempt>`; run ids grow. Only
-# `behind` skips, so an ordering that cannot be made republishes, as the commit order above does.
+# Orders two upstream keys of ONE commit (`behind` / `ahead` / `different`) — upstream-order.py beside
+# this script, the one implementation the registry publisher calls too. Only `behind` skips.
+UPSTREAM_ORDER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/upstream-order.py"
 upstream_order() { # <ours> <theirs>
-  python3 - "$1" "$2" <<'PY'
-import re, sys
-def parse(text):
-    out = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or "=" not in line:
-            continue
-        src, rest = line.split("=", 1)
-        gen = rest.split("@", 1)[1] if "@" in rest else ""
-        m = re.search(r"-(\d+)-(\d+)$", gen)
-        out[src] = (int(m.group(1)), int(m.group(2))) if m else None
-    return out
-ours, theirs = parse(sys.argv[1]), parse(sys.argv[2])
-if set(ours) != set(theirs) or any(v is None for v in list(ours.values()) + list(theirs.values())):
-    print("different"); sys.exit(0)
-older = any(ours[k] < theirs[k] for k in ours)
-newer = any(ours[k] > theirs[k] for k in ours)
-print("behind" if older and not newer else "ahead" if newer and not older else "different")
-PY
+  python3 "$UPSTREAM_ORDER" "$1" "$2"
 }
 
 publish_to_target() { # <target> — called in a SUBSHELL by the loop below: `exit 1` fails this target only

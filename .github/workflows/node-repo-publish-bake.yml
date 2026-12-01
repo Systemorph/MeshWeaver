@@ -2645,8 +2645,7 @@ jobs:
               commit=""
               [ ! -f "$PROV/$src.commit" ] || commit=$(tr -d '[:space:]' < "$PROV/$src.commit")
               gen=$(tr -d '[:space:]' < "$f")
-              BAKE_UPSTREAM_PUBLICATIONS="$BAKE_UPSTREAM_PUBLICATIONS$src=${commit:-unknown}@${gen}
-          "
+              BAKE_UPSTREAM_PUBLICATIONS+="$src=${commit:-unknown}@${gen}"$'\n'
             done
           fi
           export BAKE_UPSTREAM_PUBLICATIONS

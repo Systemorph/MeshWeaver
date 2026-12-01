@@ -1037,6 +1037,29 @@ def run_cases(script: Path, work: Path, expect_defect: bool) -> None:
         f = shelf.dest / "upstream-publications.txt"
         return f.read_text().strip() if f.exists() else "<absent>"
 
+    # The ONE ordering both publishers call (upstream-order.py): newline-separated as the shares'
+    # marker holds it, ';'-joined as the registry config's `upstreams` holds it.
+    order_py = Path(__file__).resolve().parent / "upstream-order.py"
+
+    def order(ours: str, theirs: str) -> str:
+        return subprocess.run([sys.executable, str(order_py), ours, theirs],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    two_old = "crm=c1@Systemorph-MeshWeaver.Crm-100-1\nplugins=p1@Systemorph-MeshWeaver.Plugins-200-1"
+    two_new = "crm=c1@Systemorph-MeshWeaver.Crm-100-1;plugins=p2@Systemorph-MeshWeaver.Plugins-300-1"
+    for ours, theirs, want, why in (
+        (up_old, up_new, "behind", "an older generation of the one upstream"),
+        (up_new, up_old, "ahead", "a newer generation of the one upstream"),
+        (two_old, two_new, "behind", "newline key vs ';' key, one source older and one equal"),
+        (two_new.replace(";", "\n"), two_old.replace("\n", ";"), "ahead", "the mirror, delimiters swapped"),
+        ("crm=c@X-5-1;plugins=p@Y-9-1", "crm=c@X-6-1;plugins=p@Y-8-1", "different", "mixed: one older, one newer"),
+        (up_new, "", "different", "a shelf with no recorded upstreams"),
+        (up_new, "plugins=p@flat", "different", "a generation without a run number"),
+        ("plugins=p@A-9-2", "plugins=p@A-9-1", "ahead", "a re-run attempt of the same run"),
+    ):
+        got = order(ours, theirs)
+        check(f"upstream-order: {why} is '{want}'", got == want, f"got {got!r}")
+
     h.reset()
     r = h.publish(sat, downstream, "3001", {"BAKE_UPSTREAM_PUBLICATIONS": up_old})
     s = h.shelf()
