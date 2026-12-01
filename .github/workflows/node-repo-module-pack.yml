@@ -1477,6 +1477,22 @@ jobs:
         if: (inputs.build-extensions-project != '' || inputs.module-libraries-project != '') && hashFiles('repo/global.json') == ''
         with:
           dotnet-version: "10.0.x"
+      # 🚨 main3 builds on SDK 10, but the runner image may carry a NEWER SDK too (measured on
+      # MeshWeaver.Plugins#6289, aks-silos: setup-dotnet found 10.0.404 installed and `dotnet --version`
+      # answered 11.0.100, because with no global.json the host takes the newest SDK it sees). When the
+      # caller pins nothing, pin the newest INSTALLED 10.0 SDK exactly — a temporary global.json
+      # (rollForward: disable, as msbuild-evaluate.py's --pin-sdk writes) in the PARENT of the workspace:
+      # outside every checkout and outside the build's /repo mount, found by `dotnet` walking up from
+      # `repo/`, and removed again once the evaluation below is done. The 10.0 check below is unchanged.
+      - name: Pin SDK 10 for a caller without a global.json (main3)
+        if: (inputs.build-extensions-project != '' || inputs.module-libraries-project != '') && hashFiles('repo/global.json') == ''
+        run: |
+          set -euo pipefail
+          v="$(dotnet --list-sdks | awk '{print $1}' | grep -E '^10\.0\.[0-9]+$' | sort -t. -k3,3n | tail -n1 || true)"
+          [ -n "$v" ] || { echo "::error::no 10.0 SDK is installed after setup-dotnet 10.0.x (installed: $(dotnet --list-sdks | awk '{print $1}' | paste -sd' ')) — main3 builds on SDK 10 only."; exit 1; }
+          pin="$(dirname "$GITHUB_WORKSPACE")/global.json"
+          printf '{"sdk":{"version":"%s","rollForward":"disable","allowPrerelease":false}}\n' "$v" > "$pin"
+          echo "pinned SDK $v for this job's evaluation ($pin)"
       - name: Resolve the SDK the build extension is published with
         id: ext-sdk
         if: inputs.build-extensions-project != '' || inputs.module-libraries-project != ''
@@ -1552,6 +1568,9 @@ jobs:
             echo "no diff base for this event — the scope reaches HEAD's evaluation and its declared patterns"
           fi
           rm -rf "${GITHUB_WORKSPACE:?}/.msbuild-eval-platform"
+      - name: Unpin the SDK 10 pin of a caller without a global.json (main3)
+        if: always()
+        run: rm -f "$(dirname "$GITHUB_WORKSPACE")/global.json"
       - name: Decide which module bundles this diff can reach
         id: scope
         env:
@@ -2388,6 +2407,20 @@ jobs:
         with:
           # EXACTLY the SDK select keyed the extension with; floating only when no extension is named.
           dotnet-version: ${{ needs.select.outputs.build-extensions-sdk || '10.0.x' }}
+      # 🚨 The same SDK 10 pin as select's (main3): setup-dotnet installed exactly the keyed SDK, but a
+      # newer one on the runner image wins `dotnet --version` without a global.json, and the publishes
+      # below refuse that mismatch. Pinned in the workspace's PARENT (never in the caller's tree, which
+      # is mounted as compiler input) and removed right after the publishes.
+      - name: Pin the keyed SDK for a caller without a global.json (main3)
+        if: (inputs.module-libraries-project != '' || inputs.build-extensions-project != '') && needs.select.outputs.build-extensions-sdk != '' && hashFiles('global.json') == ''
+        env:
+          KEYED_SDK: ${{ needs.select.outputs.build-extensions-sdk }}
+        run: |
+          set -euo pipefail
+          [[ "$KEYED_SDK" =~ ^10\.0\.[0-9]+$ ]] || { echo "::error::select keyed SDK '$KEYED_SDK', not an exact 10.0 SDK — main3 builds on SDK 10 only."; exit 1; }
+          pin="$(dirname "$GITHUB_WORKSPACE")/global.json"
+          printf '{"sdk":{"version":"%s","rollForward":"disable","allowPrerelease":false}}\n' "$KEYED_SDK" > "$pin"
+          echo "pinned SDK $KEYED_SDK for the shelf / extension publish ($pin)"
       - name: Publish the caller's module-libraries shelf
         id: shelf
         if: inputs.module-libraries-project != ''
@@ -2442,6 +2475,9 @@ jobs:
           rm -rf "${projdir:?}/obj" "${projdir:?}/bin"
           echo "build extension: $count assemblies from $PROJECT ($(tr -d '\n' < "$root/build-extension.json"))"
           echo "root=$root" >> "$GITHUB_OUTPUT"
+      - name: Unpin the keyed SDK (main3)
+        if: always()
+        run: rm -f "$(dirname "$GITHUB_WORKSPACE")/global.json"
       - name: Keep the platform checkout out of the global compiler's source mount
         if: inputs.module-libraries-project != '' || inputs.build-extensions-project != ''
         run: rm -rf "${GITHUB_WORKSPACE:?}/.module-libs-platform"
