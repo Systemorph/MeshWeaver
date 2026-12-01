@@ -96,7 +96,10 @@ run="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}"
 # post() writes the response here; assigned before the function is defined so the dependency is locally visible.
 resp="${RUNNER_TEMP:-/tmp}/registry-admission-resp-$$"
 : > "$resp"
-trap 'rm -f "$resp"' EXIT
+# The job's GitHub OIDC token for the incoming gate (gate-oidc.py), from a 0600 FILE — never an argv. Empty when
+# the URL is not behind the gate or the job cannot mint one; the HMAC stays the receiver's own check.
+gate_hdr="${RUNNER_TEMP:-/tmp}/registry-admission-gate-$$"
+trap 'rm -f "$resp" "$gate_hdr"' EXIT
 
 post() {
   # One signed POST. Prints the HTTP code on stdout; the body lands in $resp.
@@ -109,9 +112,11 @@ print(json.dumps({"event": "registry-publish-admission", "op": os.environ["OP"],
                  separators=(",", ":")))')
   # The HMAC is keyed from the ENVIRONMENT inside python3, never an argv (post-self-update-announcement.sh).
   sig=$(BODY="$body" SECRET="$CONTROL_WEBHOOK_SECRET" python3 -c 'import hashlib, hmac, os; print("sha256=" + hmac.new(os.environ["SECRET"].encode(), os.environ["BODY"].encode(), hashlib.sha256).hexdigest())')
+  # minted per POST: a token lives minutes, and `admit` re-asks for up to 20
+  python3 "$(dirname "$0")/gate-oidc.py" header-file "$URL" "$gate_hdr" >&2   # stdout is the HTTP code
   local code
   code=$(curl -sS -o "$resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
-    -X POST "$URL" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: $sig" --data "$body") || code=000
+    -X POST "$URL" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: $sig" -H "@$gate_hdr" --data "$body") || code=000
   printf '%s\n' "${code:-000}"
 }
 

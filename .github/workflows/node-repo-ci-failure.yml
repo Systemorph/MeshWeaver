@@ -413,9 +413,32 @@ jobs:
           BODY_FILE="$RUNNER_TEMP/event.json"
           [ -s "$BODY_FILE" ] || { echo "::error::the ledger said post=true but wrote no event body — nothing was delivered"; exit 1; }
           SIG=$(openssl dgst -sha256 -hmac "$SECRET" -hex "$BODY_FILE" | sed 's/^.*= /sha256=/')
+          # The job's GitHub OIDC token for the incoming gate (core's gate-oidc.py, inline: this lane
+          # fetches no core file here), from a 0600 file. Empty — and said — when the CALLER granted no
+          # `id-token: write`; the gate refuses such a call once it enforces. The HMAC stays the inbox's own check.
+          GATE_H="$RUNNER_TEMP/gate.h" python3 - <<'GATE'
+          import json, os, urllib.parse, urllib.request
+          url, out = os.environ["URL"], os.environ["GATE_H"]
+          aud = {"https://hooks.meshweaver.cloud/control": "https://control.systemorph.com",
+                 "https://hooks.meshweaver.cloud/memex": "https://memex.systemorph.com"}
+          a = next((v for k, v in aud.items() if url == k or url.startswith(k + "/")), None)
+          req, tok, line = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", ""), os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", ""), ""
+          if a and req and tok:
+              try:
+                  r = urllib.request.Request(req + ("&" if "?" in req else "?") + "audience=" + urllib.parse.quote(a, safe=""),
+                                             headers={"Authorization": "bearer " + tok})
+                  v = json.loads(urllib.request.urlopen(r, timeout=30).read()).get("value")
+                  line = "X-Gate-Authorization: Bearer " + v + "\n" if isinstance(v, str) and v.count(".") == 2 else ""
+              except Exception as e:
+                  print(f"::notice::no gate token: GitHub refused the OIDC request ({type(e).__name__})")
+          elif a:
+              print("::notice::no gate token: the calling job grants no `id-token: write` — the incoming gate refuses this call once it enforces")
+          fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          os.write(fd, line.encode()); os.close(fd)
+          GATE
           code=$(curl -sS -o "$RUNNER_TEMP/resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
             -X POST "$URL" -H 'Content-Type: application/json' \
-            -H "X-Hub-Signature-256: $SIG" --data-binary "@$BODY_FILE") || code=000
+            -H "X-Hub-Signature-256: $SIG" -H "@$RUNNER_TEMP/gate.h" --data-binary "@$BODY_FILE") || code=000
           echo "POST $URL -> $code"; cat "$RUNNER_TEMP/resp" || true; echo
           case "$code" in
             2*)

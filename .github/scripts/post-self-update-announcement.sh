@@ -30,9 +30,14 @@ resp="${RUNNER_TEMP:-/tmp}/announce-resp-$$"
 # readable by every process on the runner (/proc/<pid>/cmdline) for the life of the call, which is
 # exactly the exposure this script's contract rules out (review on MeshWeaver#8372).
 SIG=$(BODY="$BODY" SECRET="$SECRET" python3 -c 'import hashlib, hmac, os; print("sha256=" + hmac.new(os.environ["SECRET"].encode(), os.environ["BODY"].encode(), hashlib.sha256).hexdigest())')
+# The job's GitHub OIDC token for the incoming gate (gate-oidc.py), from a 0600 FILE — never an argv. Empty when
+# the URL is not behind the gate or the job cannot mint one; the HMAC above stays the receiver's own check.
+gate_hdr="${RUNNER_TEMP:-/tmp}/announce-gate-$$"
+trap 'rm -f "$gate_hdr" "$resp"' EXIT   # the ONE exit trap (traps do not stack)
+python3 "$(dirname "$0")/gate-oidc.py" header-file "$URL" "$gate_hdr"
 code=$(curl -sS -o "$resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
   -X POST "$URL" -H 'Content-Type: application/json' \
-  -H "X-Hub-Signature-256: $SIG" --data "$BODY") || code=000
+  -H "X-Hub-Signature-256: $SIG" -H "@$gate_hdr" --data "$BODY") || code=000
 echo "POST $URL -> $code"; cat "$resp"
 verdict=$(tr -d '\n' < "$resp" | sed -n 's/.*"signature"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
 case "$code" in

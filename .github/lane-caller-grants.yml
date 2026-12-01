@@ -106,12 +106,22 @@ repos:
         job: ci-failure
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
-        pending: the caller template is in node-repo-ci-failure.yml's header; this repository's ci.yml wiring PR lands it (maintainer decision 2026-09-12, core PR ci/node-repo-ci-failure)
+        pending: RETIRING — Systemorph/MeshWeaver.Plugins#6248 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: ci-failure
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.Plugins#6248 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: ci-green
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
-        pending: the caller template is in node-repo-ci-failure.yml's header; this repository's ci.yml wiring PR lands it (maintainer decision 2026-09-12, core PR ci/node-repo-ci-failure)
+        pending: RETIRING — Systemorph/MeshWeaver.Plugins#6248 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: ci-green
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.Plugins#6248 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: validate
         lane: node-repo-validate.yml
@@ -123,7 +133,12 @@ repos:
         job: ledger
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
-        pending: the caller lands with the MeshWeaver.Plugins pull request that follows #5205 (the publication-lag ledger)
+        pending: RETIRING — Systemorph/MeshWeaver.Plugins#6248 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: publication-lag.yml
+        job: ledger
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.Plugins#6248 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       # ── Automatic review answered (MeshWeaver.Plugins#2727, MeshWeaver#4776 step 2) — LANDED (Plugins requires it). Plugins merged
       # pull requests past unanswered Copilot findings (#3115, #2962 on 2026-10-07) because nothing in its
       # protection requires them answered. The caller is a separate review-answered.yml (the lane header's
@@ -241,12 +256,22 @@ repos:
         job: ci-failure
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
-        pending: the caller template is in node-repo-ci-failure.yml's header; this repository's ci.yml wiring PR lands it (maintainer decision 2026-09-12, core PR ci/node-repo-ci-failure)
+        pending: RETIRING — Systemorph/MeshWeaver.Education#457 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: ci-failure
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.Education#457 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: ci-green
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
-        pending: the caller template is in node-repo-ci-failure.yml's header; this repository's ci.yml wiring PR lands it (maintainer decision 2026-09-12, core PR ci/node-repo-ci-failure)
+        pending: RETIRING — Systemorph/MeshWeaver.Education#457 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: ci-green
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.Education#457 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       # `inherit` means the caller writes no `permissions:` block at all and takes the repository
       # default. It is satisfied only up to DEFAULT_FLOOR (contents/packages/metadata read) — never
       # `id-token`, which always needs an explicit grant.
@@ -282,6 +307,12 @@ repos:
         job: build-executor
         lane: node-repo-build-executor.yml
         grants: {contents: read}
+        pending: RETIRING — Systemorph/MeshWeaver.Education#457 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: build-executor
+        lane: node-repo-build-executor.yml
+        grants: {contents: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.Education#457 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: gate-follow
         lane: build-follow.yml
@@ -332,12 +363,22 @@ repos:
         job: ci-failure
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
-        pending: the caller template is in node-repo-ci-failure.yml's header; this repository's ci.yml wiring PR lands it (maintainer decision 2026-09-12, core PR ci/node-repo-ci-failure)
+        pending: RETIRING — Systemorph/MeshWeaver.Reinsurance#361 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: ci-failure
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.Reinsurance#361 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: ci-green
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
-        pending: the caller template is in node-repo-ci-failure.yml's header; this repository's ci.yml wiring PR lands it (maintainer decision 2026-09-12, core PR ci/node-repo-ci-failure)
+        pending: RETIRING — Systemorph/MeshWeaver.Reinsurance#361 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: ci-green
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.Reinsurance#361 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: validate
         lane: node-repo-validate.yml
@@ -371,6 +412,12 @@ repos:
         job: build-executor
         lane: node-repo-build-executor.yml
         grants: {contents: read}
+        pending: RETIRING — Systemorph/MeshWeaver.Reinsurance#361 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: build-executor
+        lane: node-repo-build-executor.yml
+        grants: {contents: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.Reinsurance#361 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: compile-check-follow
         lane: build-follow.yml
@@ -426,12 +473,22 @@ repos:
         job: ci-failure
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
-        pending: the caller template is in node-repo-ci-failure.yml's header; this repository's ci.yml wiring PR lands it (maintainer decision 2026-09-12, core PR ci/node-repo-ci-failure)
+        pending: RETIRING — Systemorph/MeshWeaver.SocialMedia#285 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: ci-failure
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.SocialMedia#285 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: ci-green
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
-        pending: the caller template is in node-repo-ci-failure.yml's header; this repository's ci.yml wiring PR lands it (maintainer decision 2026-09-12, core PR ci/node-repo-ci-failure)
+        pending: RETIRING — Systemorph/MeshWeaver.SocialMedia#285 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: ci-green
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.SocialMedia#285 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: validate
         lane: node-repo-validate.yml
@@ -465,6 +522,12 @@ repos:
         job: build-executor
         lane: node-repo-build-executor.yml
         grants: {contents: read}
+        pending: RETIRING — Systemorph/MeshWeaver.SocialMedia#285 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: build-executor
+        lane: node-repo-build-executor.yml
+        grants: {contents: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.SocialMedia#285 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: compile-check-follow
         lane: build-follow.yml
@@ -509,12 +572,22 @@ repos:
         job: ci-failure
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
-        pending: the caller template is in node-repo-ci-failure.yml's header; this repository's ci.yml wiring PR lands it (maintainer decision 2026-09-12, core PR ci/node-repo-ci-failure)
+        pending: RETIRING — Systemorph/MeshWeaver.Manufacturing#159 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: ci-failure
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.Manufacturing#159 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: ci-green
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
-        pending: the caller template is in node-repo-ci-failure.yml's header; this repository's ci.yml wiring PR lands it (maintainer decision 2026-09-12, core PR ci/node-repo-ci-failure)
+        pending: RETIRING — Systemorph/MeshWeaver.Manufacturing#159 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: ci-green
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.Manufacturing#159 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: validate
         lane: node-repo-validate.yml
@@ -548,6 +621,12 @@ repos:
         job: build-executor
         lane: node-repo-build-executor.yml
         grants: {contents: read}
+        pending: RETIRING — Systemorph/MeshWeaver.Manufacturing#159 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: build-executor
+        lane: node-repo-build-executor.yml
+        grants: {contents: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.Manufacturing#159 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: compile-check-follow
         lane: build-follow.yml
@@ -593,10 +672,22 @@ repos:
         job: ci-failure
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
+        pending: RETIRING — Systemorph/MeshWeaver.FundReporting#28 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: ci-failure
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.FundReporting#28 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: ci-green
         lane: node-repo-ci-failure.yml
         grants: {contents: read, issues: write, actions: read}
+        pending: RETIRING — Systemorph/MeshWeaver.FundReporting#28 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: ci-green
+        lane: node-repo-ci-failure.yml
+        grants: {contents: read, issues: write, actions: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.FundReporting#28 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: validate
         lane: node-repo-validate.yml
@@ -622,7 +713,12 @@ repos:
         job: build-executor
         lane: node-repo-build-executor.yml
         grants: {contents: read}
-        pending: the route lands in Systemorph/MeshWeaver.FundReporting#19
+        pending: RETIRING — Systemorph/MeshWeaver.FundReporting#28 adds the id-token write grant here (the incoming gate's caller token, Systemorph/MeshWeaver#8715); remove this row once it merges
+      - workflow: ci.yml
+        job: build-executor
+        lane: node-repo-build-executor.yml
+        grants: {contents: read, id-token: write}
+        pending: ARRIVING with Systemorph/MeshWeaver.FundReporting#28 (the incoming gate's caller token, Systemorph/MeshWeaver#8715)
       - workflow: ci.yml
         job: compile-check-follow
         lane: build-follow.yml

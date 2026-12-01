@@ -47,6 +47,7 @@ permissions:
   contents: read
   actions: read     # main-cd's promotion records and job timestamps
   issues: write     # the one `control-lag` issue
+  id-token: write   # the incoming gate checks the caller's GitHub OIDC token (scripts/gate-oidc.py)
 
 concurrency:
   group: control-always-latest

@@ -2202,7 +2202,14 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      id-token: write   # the incoming gate checks the caller's GitHub OIDC token (gate-oidc.py)
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts/gate-oidc.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: image-closure
@@ -2221,8 +2228,10 @@ jobs:
           BODY_FILE="$RUNNER_TEMP/image-closure/image-closure.json"
           [ -s "$BODY_FILE" ] || { echo "::error::the image-closure artifact is empty — portal-image recorded nothing"; exit 1; }
           SIG=$(openssl dgst -sha256 -hmac "$SECRET" -hex < "$BODY_FILE" | sed 's/^.*= /sha256=/')
+          # the job's OIDC token for the incoming gate, from a 0600 file (empty when none can be minted)
+          python3 .github/scripts/gate-oidc.py header-file "$URL" "$RUNNER_TEMP/gate.h"
           code=$(curl -sS -o "$RUNNER_TEMP/closure-resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
-            -X POST "$URL" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: $SIG" \
+            -X POST "$URL" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: $SIG" -H "@$RUNNER_TEMP/gate.h" \
             --data-binary "@$BODY_FILE") || code=000
           echo "POST $URL -> $code"; cat "$RUNNER_TEMP/closure-resp" || true; echo
           verdict=$(tr -d '\n' < "$RUNNER_TEMP/closure-resp" 2>/dev/null | sed -n 's/.*"signature"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
