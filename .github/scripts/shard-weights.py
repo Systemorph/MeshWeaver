@@ -49,6 +49,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections import defaultdict
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -180,17 +181,41 @@ def render_table(measured: dict[str, int], current_parts: dict[str, int], runs: 
 
 # ─────────────────────────────── REST ───────────────────────────────────────────────
 
-def gh(path: str) -> str:
-    p = subprocess.run(["gh", "api", path], capture_output=True, text=True)
-    if p.returncode != 0 and "escape sequences" in p.stderr:
-        # A job log carries the runner's ANSI colour codes, which a newer gh refuses to print without
-        # --allow-escape-sequences (#8471: the weekly check died here, naming no drift). The parser
-        # only matches marker lines, so the codes are harmless; an older gh lacks the flag and never
-        # refuses, so it never reaches this branch.
-        p = subprocess.run(["gh", "api", "--allow-escape-sequences", path], capture_output=True, text=True)
-    if p.returncode != 0:
-        raise SystemExit(f"shard-weights: gh api {path} failed (exit {p.returncode}): {p.stderr.strip()[-300:]}")
-    return p.stdout
+# A 5xx from the API is GitHub's own transient failure, not an answer about the runs: the weekly check died
+# on ONE `HTTP 502` among its ~120 calls on two consecutive runs (#8471, 2026-11-30 and 2026-12-01), naming
+# no drift, while the same request answered in 2 s minutes later. So a 5xx is retried, a bounded number of
+# times; anything else (a 404, a refused token, a malformed path) is an answer and fails at once.
+RETRY_DELAYS_S = (5, 20, 60)
+
+
+# …and so is a transport failure before any answer: the refresh of 2026-12-01 died on `dial tcp …: i/o timeout`.
+TRANSIENT = re.compile(r"HTTP 5\d\d|i/o timeout|connection reset|connection refused|TLS handshake timeout|unexpected EOF")
+
+
+def transient(stderr: str) -> bool:
+    return TRANSIENT.search(stderr) is not None
+
+
+def gh(path: str, run=subprocess.run, sleep=time.sleep) -> str:
+    for attempt in range(len(RETRY_DELAYS_S) + 1):
+        p = run(["gh", "api", path], capture_output=True, text=True)
+        if p.returncode != 0 and "escape sequences" in p.stderr:
+            # A job log carries the runner's ANSI colour codes, which a newer gh refuses to print without
+            # --allow-escape-sequences (#8471: the weekly check died here, naming no drift). The parser
+            # only matches marker lines, so the codes are harmless; an older gh lacks the flag and never
+            # refuses, so it never reaches this branch.
+            p = run(["gh", "api", "--allow-escape-sequences", path], capture_output=True, text=True)
+        if p.returncode == 0:
+            return p.stdout
+        if attempt < len(RETRY_DELAYS_S) and transient(p.stderr):
+            print(f"shard-weights: gh api {path} failed transiently ({p.stderr.strip()[-80:]}); "
+                  f"retry {attempt + 1} of {len(RETRY_DELAYS_S)} in {RETRY_DELAYS_S[attempt]} s", file=sys.stderr)
+            sleep(RETRY_DELAYS_S[attempt])
+            continue
+        break
+    # Say whether the retries were spent, so the log tells "GitHub was down for 85+ s" from "the token was refused".
+    retried = f" after {attempt} retr{'y' if attempt == 1 else 'ies'}" if attempt else ""
+    raise SystemExit(f"shard-weights: gh api {path} failed{retried} (exit {p.returncode}): {p.stderr.strip()[-300:]}")
 
 
 def on_line(run: dict, line: str, base_of_branch=lambda branch: None) -> bool:
@@ -436,6 +461,40 @@ def self_test() -> int:
         os.makedirs(os.path.join(empty, "test"))
         expect(any("discovered no test project" in p for p in check_assignment(empty, script, tbl, 3)),
                "negative control: a tree with no test project is not a pass")
+
+    # The API's transient 5xx is retried, a bounded number of times; any other failure is final at once.
+    class Answer:
+        def __init__(self, code: int, err: str = "", out: str = ""):
+            self.returncode, self.stderr, self.stdout = code, err, out
+
+    def scripted(*answers):
+        calls = []
+        def run(cmd, **_):
+            calls.append(cmd)
+            return answers[min(len(calls), len(answers)) - 1]
+        return run, calls
+
+    naps: list = []
+    run, calls = scripted(Answer(1, "gh: Server Error (HTTP 502)"), Answer(1, "gh: Server Error (HTTP 503)"), Answer(0, out="{}"))
+    expect(gh("x", run, naps.append) == "{}" and len(calls) == 3 and naps == [5, 20],
+           "a 502 then a 503 are retried, and the third answer is used")
+    run, calls = scripted(Answer(1, "gh: Server Error (HTTP 502)"))
+    try:
+        gh("x", run, lambda _: None)
+        expect(False, "a 5xx that never clears fails")
+    except SystemExit as e:
+        expect("HTTP 502" in str(e) and f"after {len(RETRY_DELAYS_S)} retries" in str(e) and len(calls) == len(RETRY_DELAYS_S) + 1,
+               "a 5xx that never clears fails after the bounded retries, naming the error")
+    run, calls = scripted(Answer(1, 'Get "https://api.github.com/x": dial tcp 1.2.3.4:443: i/o timeout'), Answer(0, out="{}"))
+    expect(gh("x", run, lambda _: None) == "{}" and len(calls) == 2, "a transport i/o timeout is retried")
+    run, calls = scripted(Answer(1, 'Get "https://api.github.com/x": dial tcp 1.2.3.4:443: connect: connection refused'), Answer(0, out="{}"))
+    expect(gh("x", run, lambda _: None) == "{}" and len(calls) == 2, "a refused connection is retried")
+    run, calls = scripted(Answer(1, "gh: Not Found (HTTP 404)"), Answer(0, out="{}"))
+    try:
+        gh("x", run, lambda _: None)
+        expect(False, "a 404 is not retried")
+    except SystemExit as e:
+        expect("HTTP 404" in str(e) and "after" not in str(e) and len(calls) == 1, "a 404 is an answer: not retried, fails at once")
 
     print("self-test: " + ("PASS" if fails == 0 else f"{fails} FAILED"))
     return 0 if fails == 0 else 1
