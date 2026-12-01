@@ -2172,6 +2172,22 @@ def run_control_webhook_cases(root, case) -> None:
     case("a malformed declaration is refused", rc == 1 and "cannot read" in log, f"rc={rc} log={log}")
     rc, log = check(None, good)
     case("a missing declaration is refused", rc == 1 and "cannot read" in log, f"rc={rc} log={log}")
+    # The declared base carries a PATH (the incoming gate's proxy target) — the join keeps it, and the
+    # equality pins host AND path prefix: the bare host, another prefix, or the old host are refused.
+    gate = json.dumps({"url": "https://gate.example/control"})
+    rc, log = check(gate, "https://gate.example/control/api/hooks/Hosting/PlatformBuilds")
+    case("a declared base WITH a path joins under it", rc == 0, f"rc={rc} log={log}")
+    for wrong in ("https://gate.example/api/hooks/Hosting/PlatformBuilds",
+                  "https://gate.example/other/api/hooks/Hosting/PlatformBuilds",
+                  "https://control.example/api/hooks/Hosting/PlatformBuilds"):
+        rc, log = check(gate, wrong)
+        case(f"a webhook outside the declared base path is refused ({wrong})", rc == 1 and "different inbox" in log,
+             f"rc={rc} log={log}")
+    for bad in ("https://gate.example/control/../x", "https://gate.example//control", "https://u:p@gate.example/control",
+                "https://gate.example:8443/control", "https://gate.example/control?x=1", "https://Gate.example/control",
+                "https://gate.example/con%2Ftrol"):
+        rc, log = check(json.dumps({"url": bad}), good)
+        case(f"an unsafe declared base is refused ({bad})", rc == 1 and "cannot read" in log, f"rc={rc} log={log}")
 
     # Wiring: the preflight must still sparse-checkout both files and invoke the checker.
     wf = yaml.safe_load((root / WORKFLOW).read_text())
@@ -2548,11 +2564,12 @@ def main() -> int:
     def reporter_host_matches(source: str) -> bool:
         doc = yaml.safe_load(source)
         inputs = (doc.get("on") or doc.get(True))["workflow_call"]["inputs"]
-        declared = json.loads((root / ".github/control-instance.json").read_text())["url"]
-        return inputs["control-webhook-host"]["default"] == urlsplit(declared).hostname
+        declared = urlsplit(json.loads((root / ".github/control-instance.json").read_text())["url"].rstrip("/"))
+        # host + the base's path prefix (the gate's proxy target): ci-failure-ledger.py --expected-host
+        return inputs["control-webhook-host"]["default"] == f"{declared.hostname}{declared.path}"
 
     case("the CI failure reporter accepts the declared control host", reporter_host_matches(reporter_text))
-    old_host = reporter_text.replace("default: control.systemorph.com", "default: memex.systemorph.com", 1)
+    old_host = reporter_text.replace("default: hooks.meshweaver.cloud/control", "default: control.systemorph.com", 1)
     case("the reporter guard detects its former host default",
          old_host != reporter_text and not reporter_host_matches(old_host))
     # 🚨 Policy `platform-module-deploy-separate`: the platform deploy packs, bakes and seals no

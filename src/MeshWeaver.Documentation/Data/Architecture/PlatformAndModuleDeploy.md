@@ -110,6 +110,37 @@ On the module side, two things still guard what an instance runs:
   that is parked at `AwaitingApproval` also counts as a rollout in flight, so the router opens
   nothing for that deployment until the parked roll is approved or rejected.
 
+### How CD reaches control: the incoming gate, never a public route
+
+Control has **no public route**. The owner decided this on 2026-11-30: *"no more public access at
+all"*. This repository is public, so its jobs run on GitHub-hosted runners, and those runners cannot
+join the private network. They reach control through the incoming gate's proxy target instead
+(MeshWeaver.Deploy `deploy/incoming-gate/README.md` → *Proxy targets*). The proxy maps
+`https://hooks.meshweaver.cloud/control/<path>` to control's private address. It admits only
+these routes and answers 404 for every other path: `GET /api/version`, `GET /health`,
+`GET /api/builds/…`, `PUT /api/builds/seeds/…`, `POST /api/registry-maintenance/admission`,
+`POST /api/hooks/Hosting/…` and `POST /api/hooks/Admin/ImageClosures`.
+
+- `.github/control-instance.json` `url` is the gate's base, `https://hooks.meshweaver.cloud/control`.
+  The base **has a path**, so every join keeps it (`<url>/api/version`, `<url>/api/hooks/…`). This
+  covers `check-control-webhook-url.py`, `registry-publish-admission.sh`, `arm-promoted-set.py`, and
+  the inbox base that `build-executor.py` derives from `BUILD_WEBHOOK_URL`.
+- The validators still require https. They pin both the host **and** the base path:
+  - `check-control-webhook-url.py` requires `CONTROL_WEBHOOK_URL` to be exactly the declared base
+    plus `/api/hooks/Hosting/PlatformBuilds`.
+  - `ci-failure-ledger.py --expected-host` and `cap-debt-triage.py --control-webhook-host` take
+    `host/base`, which defaults to `hooks.meshweaver.cloud/control`. The inbox path must sit under
+    `<base>/api/hooks/`.
+- 🚨 **The OIDC audience is an identifier, not an address.** Control checks a token's `aud` against
+  the audience it declares, and the address the request travelled through plays no part in that
+  check. So a job still requests the token for `https://control.systemorph.com`, the same string as
+  before. `build-follow.py`'s `PROXY_AUDIENCES` maps the gate's base back to that audience, and
+  `host-shard-results.py`, `host-build-outputs.py` and `build-artifacts-fetch.py` use the same
+  mapping. Every other API still derives its audience from its origin.
+- `vars.CONTROL_WEBHOOK_URL` and the org's `BUILD_WEBHOOK_URL` must name
+  `https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds`. CD preflight turns red
+  while the variable and the declaration disagree.
+
 ### Who rolls control (and why it is CD, not control's own self-updater)
 
 The first version of this design said "control's self-update rolls to it". It never did, and no
