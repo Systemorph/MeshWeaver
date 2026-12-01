@@ -1516,9 +1516,14 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             {
                 if (!DeclaredDisabledRetirement.IsRetiring(record, retiring))
                     return AdoptOneUnchecked(bundles, registryName, packageId, moduleName, recordPath, record, servedListing);
-                logger.LogInformation(
-                    "[RegistryUpdate] {Name}: {Package} is being retired by a feature flag declared off, so its module {Module} is not landed.",
-                    registryName, packageId, moduleName);
+                if (retiring.Unreadable is null)
+                    logger.LogInformation(
+                        "[RegistryUpdate] {Name}: {Package} is being retired by a feature flag declared off, so its module {Module} is not landed.",
+                        registryName, packageId, moduleName);
+                else
+                    logger.LogWarning(
+                        "[RegistryUpdate] {Name}: {Package}'s module {Module} is not landed this pass: {Why}.",
+                        registryName, packageId, moduleName, retiring.Why);
                 return Observable.Return<LandedModule?>(null);
             });
 

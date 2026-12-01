@@ -3873,8 +3873,9 @@ public sealed class InstanceAutoRegistrationService(
         {
             var skipped = targets
                 .Where(t => DeclaredDisabledRetirement.IsRetiringKey(t.RetireKey, retiring))
-                .Select(t => new DefaultInstallSkip(t.PackageId,
-                    "a feature flag declared off is retiring this install (phase 1 of the uninstall request) — never re-asserted"))
+                .Select(t => new DefaultInstallSkip(t.PackageId, retiring.Unreadable is null
+                    ? "a feature flag declared off is retiring this install (phase 1 of the uninstall request) — never re-asserted"
+                    : $"not re-asserted: {retiring.Why}"))
                 .ToImmutableList();
             if (skipped.Count > 0)
                 logger.LogInformation(
