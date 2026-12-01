@@ -2394,6 +2394,19 @@ def check_repository_roster(axis2: list[OverlayScan], declared: dict[str, str],
     return problems
 
 
+def _gate_headers(url: str) -> dict:
+    """The job's GitHub OIDC token for the incoming gate (gate-oidc.py, beside this script), or {} — the gate's OWN
+    header, which it never forwards; nothing of the instance's. Best effort: the gate decides."""
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("gate_oidc", Path(__file__).with_name("gate-oidc.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.gate_headers(url)[0]
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def probe_running_commit(host: str) -> tuple[str | None, str | None, str]:
     """(commit, version, error) from the installation's own `/api/version`.
 
@@ -2401,7 +2414,7 @@ def probe_running_commit(host: str) -> tuple[str | None, str | None, str]:
     instance's own answer rather than the cluster's or the record's: the overlay is what an
     instance SHOULD run and this is what it DOES. A non-answer is an error, never a zero."""
     url = f"{reach_base(host)}{VERSION_ROUTE}"
-    request = urllib.request.Request(url, headers={"User-Agent": "lock-pinned-digests"})
+    request = urllib.request.Request(url, headers={"User-Agent": "lock-pinned-digests", **_gate_headers(url)})
     try:
         with urllib.request.urlopen(request, timeout=INSTANCE_PROBE_TIMEOUT) as response:
             if response.status != 200:
