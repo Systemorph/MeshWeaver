@@ -1,0 +1,233 @@
+# ──────────── Derive dependency floors (reusable) ────────────
+#
+# A package's `requires` floors are COMPUTED and WRITTEN by this lane, never typed by the author
+# (owner, 2026-11-30: "correct instructions that, when new apis are used, it sets floor
+# automatically"). On every push to a pull request of the CALLER it derives the floors on GitHub's
+# MERGE REF — the tree the gates judge — with `.github/scripts/derive-requires-floors.py` (fetched
+# from THIS repository at the lane's `scripts-ref`), then writes the derived lines onto the pull
+# request's own head as one commit, pushed with the meshweaver-cloud App token so CI and review fire
+# on the new head (a push made with GITHUB_TOKEN starts no run).
+#
+# Three rules (the script's docstring is the manual):
+#   1. a dependency IN THE TREE moved its minor and the dependent's code changed since: floor -> that minor;
+#   2. a change adds a public member to an in-tree dependency and uses it: the dependency's minor is
+#      bumped and the floor raised to it;
+#   3. a dependency in ANOTHER REPOSITORY (Reinsurance's `Process`, Manufacturing's `Publish`): the
+#      floor becomes the FIRST PUBLISHED release — its `<Package>/vX.Y.Z` tag in the repository that
+#      owns it — carrying every node type and public C# name the change adds. A surface no published
+#      release carries yet is SAID (a notice), never written: it is derived once that release is tagged.
+#
+# It began as MeshWeaver.Plugins `.github/workflows/derive-floors.yml` (Plugins #6214), which only
+# that repository could run — so every satellite typed its floors by hand (Reinsurance #365 typed
+# `Process@^4.19.0`). Fleet rule: scripts are centralized, a repository keeps only its policy inputs;
+# every node repository calls THIS lane.
+#
+# This lane goes RED — and says why — only when it cannot write a floor it derived: a fork or
+# Dependabot branch (no App token reaches it), missing App credentials, or a derived problem no write
+# can fix (a floor above its in-tree dependency's own version). A head that moved while it ran is not
+# a failure: the run on the newer head derives again. The commit touches only `*/index.json`, so the
+# App needs Contents + Pull requests write on the caller, not `Workflows: write`. To READ the
+# releases of private upstream repositories it mints a second, read-only token across the org.
+#
+# Caller shape (the App secrets are per repository):
+#
+#   on:
+#     pull_request:
+#       types: [opened, synchronize, reopened, ready_for_review]
+#   concurrency:
+#     group: derive-floors-${{ github.event.pull_request.number }}
+#     cancel-in-progress: true
+#   permissions:
+#     contents: read
+#   jobs:
+#     derive:
+#       uses: Systemorph/MeshWeaver/.github/workflows/node-repo-derive-floors.yml@main
+#       secrets:
+#         MESHWEAVER_APP_ID: ${{ secrets.MESHWEAVER_APP_ID }}
+#         MESHWEAVER_APP_PRIVATE_KEY: ${{ secrets.MESHWEAVER_APP_PRIVATE_KEY }}
+#
+# Doc: Doc/Architecture/ModuleVersioning -> "Request the min version, then wait until it is deployed".
+name: Derive dependency floors (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      scripts-ref:
+        description: The ref of Systemorph/MeshWeaver the derivation is fetched at (the lane's own vintage).
+        required: false
+        type: string
+        default: main
+      upstream:
+        description: >-
+          Repositories whose `<Package>/vX.Y.Z` tags are the published releases of a cross-repository
+          dependency, comma-separated (`owner/name`); `fleet` = MeshWeaver.Plugins and every satellite.
+        required: false
+        type: string
+        default: fleet
+    secrets:
+      MESHWEAVER_APP_ID:
+        description: App id of the org's meshweaver-cloud GitHub App (Contents + Pull requests write on the caller).
+        required: false
+      MESHWEAVER_APP_PRIVATE_KEY:
+        description: Private key (PEM) of that App.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  derive:
+    name: Derive and write the requires floors
+    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      # The platform files this job reads come over git, not REST (Doc/Architecture/CiRestBudget).
+      - uses: Systemorph/MeshWeaver/.github/actions/core-file@main
+      - name: Can this lane write onto the branch?
+        id: can
+        env:
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          ACTOR: ${{ github.event.pull_request.user.login }}
+          EVENT: ${{ github.event_name }}
+          MESHWEAVER_APP_ID: ${{ secrets.MESHWEAVER_APP_ID }}
+          MESHWEAVER_APP_PRIVATE_KEY: ${{ secrets.MESHWEAVER_APP_PRIVATE_KEY }}
+        run: |
+          why=""
+          if [ "$EVENT" != "pull_request" ]; then why="the caller ran on '${EVENT}' — this lane writes onto a pull request's branch and is called on pull_request only"
+          elif [ "$SAME_REPO" != "true" ]; then why="the head branch lives in a fork, which no App token of this repository can push to"
+          elif [ "$ACTOR" = "dependabot[bot]" ]; then why="the branch is Dependabot's: a Dependabot run gets no Actions secrets, and this lane does not push onto a bot's dependency branch"
+          elif [ -z "$MESHWEAVER_APP_ID" ] || [ -z "$MESHWEAVER_APP_PRIVATE_KEY" ]; then
+            why="secrets.MESHWEAVER_APP_ID / MESHWEAVER_APP_PRIVATE_KEY (the meshweaver-cloud App) are not passed to this lane by the caller${ACTOR:+ (opened by $ACTOR)}"
+          fi
+          echo "why=$why" >> "$GITHUB_OUTPUT"
+          [ -z "$why" ] && echo "write=true" >> "$GITHUB_OUTPUT" || echo "write=false" >> "$GITHUB_OUTPUT"
+      - name: Mint an installation token whose pushes start CI
+        id: token
+        if: ${{ steps.can.outputs.write == 'true' }}
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.MESHWEAVER_APP_ID }}
+          private-key: ${{ secrets.MESHWEAVER_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+      # Rule 3 reads the release tags of the repositories that OWN a cross-repository dependency, most of
+      # them private: a read-only token across the App's installation (no `repositories:` = all of them).
+      - name: Mint a read-only token for the upstream releases
+        id: read
+        if: ${{ steps.can.outputs.write == 'true' }}
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.MESHWEAVER_APP_ID }}
+          private-key: ${{ secrets.MESHWEAVER_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+      # The merge ref (the default for pull_request): the tree the gate judges, main's tip as first parent.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Fetch the derivation at the lane's scripts ref
+        env:
+          SCRIPTS_REF: ${{ inputs.scripts-ref }}
+        run: |
+          set -euo pipefail
+          s=derive-requires-floors.py
+          "$RUNNER_TEMP/mw-core-file" "${SCRIPTS_REF}" ".github/scripts/${s}" > "$RUNNER_TEMP/${s}" \
+            || { echo "::error::could not fetch .github/scripts/${s} at ${SCRIPTS_REF} from Systemorph/MeshWeaver"; exit 1; }
+          head -c 400 "$RUNNER_TEMP/${s}" | grep -q "DERIVED" || { echo "::error::the fetched ${s} at ${SCRIPTS_REF} does not look like itself"; exit 1; }
+      - name: The derivation can derive, write and refuse (self-test)
+        run: python3 "$RUNNER_TEMP/derive-requires-floors.py" --self-test
+      - name: Derive on the merge ref
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          UPSTREAM: ${{ inputs.upstream }}
+          MW_UPSTREAM_TOKEN: ${{ steps.read.outputs.token }}
+        run: |
+          set -uo pipefail
+          plan="$RUNNER_TEMP/floor-plan.json"
+          # Pre-created: a derivation that dies without writing a plan must read as "0 edits, rc != 0" and
+          # reach the refusal step below, never an `--apply` on a missing file.
+          echo '[]' > "$plan"
+          args=(--root "$GITHUB_WORKSPACE" --base "$BASE_SHA" --plan "$plan")
+          if [ -n "${MW_UPSTREAM_TOKEN:-}" ]; then
+            args+=(--upstream "$UPSTREAM" --upstream-cache "$RUNNER_TEMP/upstream-releases")
+          else
+            echo "::notice title=Cross-repository floors not evaluated::no read token for the upstream repositories (see 'Can this lane write onto the branch?') - rules 1 and 2 only"
+          fi
+          # 🚨 `|| rc=$?`, never a bare call then `rc=$?`: GitHub runs this step as `bash -e {0}`, and
+          # `set -uo pipefail` does not turn -e off. The derivation exits 1 exactly when it HAS edits to
+          # write (it writes the plan, then reports the gate's verdict), so a bare call ended the step
+          # before its outputs were recorded and the write step never ran — measured on
+          # MeshWeaver.Plugins#6224, run 46463789073: plan written, job red, nothing pushed.
+          rc=0
+          python3 "$RUNNER_TEMP/derive-requires-floors.py" "${args[@]}" || rc=$?
+          n=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$plan")
+          echo "plan=$plan" >> "$GITHUB_OUTPUT"
+          echo "edits=$n" >> "$GITHUB_OUTPUT"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "derived $n edit(s); the gate's verdict on the merge ref: exit $rc"
+      - name: Write the derived floors onto the pull request's head
+        if: ${{ steps.plan.outputs.edits != '0' }}
+        env:
+          WRITE: ${{ steps.can.outputs.write }}
+          WHY: ${{ steps.can.outputs.why }}
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          SLUG: ${{ steps.token.outputs.app-slug }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PLAN: ${{ steps.plan.outputs.plan }}
+        run: |
+          set -euo pipefail
+          script="$RUNNER_TEMP/derive-requires-floors.py"
+          if [ "$WRITE" != "true" ]; then
+            echo "::error title=Derived floors not written::the floors below are derived, but this lane cannot write them: ${WHY}. Run locally: python3 <core>/.github/scripts/derive-requires-floors.py --root . --base origin/main --write"
+            cat "$PLAN"
+            exit 1
+          fi
+          id=$(gh api "/users/${SLUG}%5Bbot%5D" --jq .id)
+          [ -n "$id" ] || { echo "::error::could not resolve the user id of ${SLUG}[bot]"; exit 1; }
+          git fetch --quiet origin "$HEAD_SHA"
+          wt="$RUNNER_TEMP/floor-head"
+          git worktree add --quiet --detach "$wt" "$HEAD_SHA"
+          python3 "$script" --apply "$PLAN" --root "$wt" | tee "$RUNNER_TEMP/written.txt"
+          if git -C "$wt" diff --quiet; then
+            echo "the head already carries every derived floor — nothing to write"
+            exit 0
+          fi
+          git -C "$wt" add -- '*/index.json'
+          {
+            echo "floors: derive the requires floors this change owes"
+            echo
+            echo "Written by the Derive dependency floors lane (Systemorph/MeshWeaver"
+            echo ".github/workflows/node-repo-derive-floors.yml): a floor is computed from"
+            echo "what the change uses - an in-tree dependency's minor, or the first published"
+            echo "release of a dependency in another repository. Nobody types these lines."
+            echo
+            grep '^wrote ' "$RUNNER_TEMP/written.txt" | sed 's/^wrote /- /'
+          } > "$RUNNER_TEMP/msg.txt"
+          git -C "$wt" -c user.name="${SLUG}[bot]" -c user.email="${id}+${SLUG}[bot]@users.noreply.github.com" \
+            commit --quiet -F "$RUNNER_TEMP/msg.txt"
+          # actions/checkout persisted the read-only GITHUB_TOKEN as an extraheader; an EMPTY one resets it.
+          push_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if out=$(git -C "$wt" -c "http.https://github.com/.extraheader=" push \
+              "--force-with-lease=refs/heads/${HEAD_REF}:${HEAD_SHA}" "$push_url" "HEAD:refs/heads/${HEAD_REF}" 2>&1); then
+            echo "::notice title=Derived floors written::$(grep -c '^wrote ' "$RUNNER_TEMP/written.txt") line(s) pushed onto ${HEAD_REF} — pull before you push again"
+            { echo "### Derived floors written onto \`${HEAD_REF}\`"; echo; grep '^wrote ' "$RUNNER_TEMP/written.txt" | sed 's/^wrote /- /'; } >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$out" == *'stale info'* ]]; then
+            # ONLY the lease losing is "the head moved"; any other rejection (protection, a hook, a
+            # permission) is a failure to write and falls through to the red below.
+            echo "::notice title=The head moved::${HEAD_REF} moved past ${HEAD_SHA:0:10} while this lane ran — the run on the newer head derives again"
+          else
+            printf '%s\n' "$out"
+            echo "::error title=Derived floors not written::the push to ${HEAD_REF} failed (above)"
+            exit 1
+          fi
+      - name: A derived problem no write can fix
+        if: ${{ steps.plan.outputs.edits == '0' && steps.plan.outputs.rc != '0' }}
+        run: |
+          echo "::error title=Floor not derivable::derive-requires-floors.py refused (its output above) with nothing it could write — the line names why"
+          exit 1
