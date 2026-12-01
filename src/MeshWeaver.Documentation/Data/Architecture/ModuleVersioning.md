@@ -146,6 +146,20 @@ manifest.lock records version '1.51.5', but this tree's content requires '1.51.6
 was annotated `content db7ff9…` and cut at a commit whose lock said 1.51.4 = `7364d8…`. Validate
 stayed red, so no package was handed to the registry. Self-test: `_self_test_first_claim_tag`.
 
+🚨 **A first claim the tip still OWES is a taken number, tag or no tag.** `tag-modules` needs
+`settle-locks`, so the settle of a feature merge is always derived before that merge's own run
+tags its first claim. When the settle changes the moved package's content itself (a
+`mesh-floor.lock` witness riding the settle), both witnesses still name the previous release, and
+the settle used to hand `committed + 1` to the settled tree — the very number the first claim
+tags minutes later for the feature tree. Main's `--check-versions` was then red until the next
+settle bumped past it: MeshWeaver.Plugins#1785, four times in three days (Hosting 4.5.53,
+Hosting 4.5.56, Process 4.6.0, Mail 4.2.4 — *"Mail: manifest.lock records version '4.2.4', but
+this tree's content requires '4.2.5'"*). `derive_release` therefore computes the trunk tip's
+content, and when the tip is unsettled for a package and the tree being derived differs from it,
+passes over the number the tip owes its own content; `--settle`'s postcondition accepts exactly
+that one-past disagreement with `--materialize` (`settled_past_first_claim`). Self-test:
+`_self_test_settle_past_pending_first_claim`.
+
 **The hash input is the Git-visible package tree:** tracked files plus non-ignored untracked files
 in the working tree. Git-ignored local outputs (for example, a test `.trx` file under a package)
 are not package content and do not affect `moduleVersion`. This keeps a developer's post-merge lock
