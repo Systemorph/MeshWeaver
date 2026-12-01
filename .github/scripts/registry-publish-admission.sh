@@ -113,7 +113,7 @@ print(json.dumps({"event": "registry-publish-admission", "op": os.environ["OP"],
   # The HMAC is keyed from the ENVIRONMENT inside python3, never an argv (post-self-update-announcement.sh).
   sig=$(BODY="$body" SECRET="$CONTROL_WEBHOOK_SECRET" python3 -c 'import hashlib, hmac, os; print("sha256=" + hmac.new(os.environ["SECRET"].encode(), os.environ["BODY"].encode(), hashlib.sha256).hexdigest())')
   # minted per POST: a token lives minutes, and `admit` re-asks for up to 20
-  python3 "$(dirname "$0")/gate-oidc.py" header-file "$URL" "$gate_hdr"
+  python3 "$(dirname "$0")/gate-oidc.py" header-file "$URL" "$gate_hdr" >&2   # stdout is the HTTP code
   local code
   code=$(curl -sS -o "$resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
     -X POST "$URL" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: $sig" -H "@$gate_hdr" --data "$body") || code=000
