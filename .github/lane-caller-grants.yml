@@ -60,6 +60,13 @@ repos:
   Systemorph/MeshWeaver.Plugins:
     asserted-by: node-repo-validate
     callers:
+      # ── Derive dependency floors (MeshWeaver#8735, 2026-12-01) — ARRIVING: the lane landed first; this
+      # repository's derive-floors.yml caller spends the marker when it merges.
+      - workflow: derive-floors.yml
+        job: derive
+        lane: node-repo-derive-floors.yml
+        grants: {contents: read}
+        pending: "the caller pull request (derive-floors.yml) lands after MeshWeaver#8735"
       - workflow: ci.yml
         job: stage-gate
         lane: node-repo-stage-gate.yml
@@ -207,6 +214,13 @@ repos:
   Systemorph/MeshWeaver.Education:
     asserted-by: node-repo-validate
     callers:
+      # ── Derive dependency floors (MeshWeaver#8735, 2026-12-01) — ARRIVING: the lane landed first; this
+      # repository's derive-floors.yml caller spends the marker when it merges.
+      - workflow: derive-floors.yml
+        job: derive
+        lane: node-repo-derive-floors.yml
+        grants: {contents: read}
+        pending: "the caller pull request (derive-floors.yml) lands after MeshWeaver#8735"
       - workflow: auto-arm.yml
         job: arm
         lane: auto-arm.yml
@@ -292,6 +306,13 @@ repos:
   Systemorph/MeshWeaver.Reinsurance:
     asserted-by: node-repo-validate
     callers:
+      # ── Derive dependency floors (MeshWeaver#8735, 2026-12-01) — ARRIVING: the lane landed first; this
+      # repository's derive-floors.yml caller spends the marker when it merges.
+      - workflow: derive-floors.yml
+        job: derive
+        lane: node-repo-derive-floors.yml
+        grants: {contents: read}
+        pending: "the caller pull request (derive-floors.yml) lands after MeshWeaver#8735"
       - workflow: auto-arm.yml
         job: arm
         lane: auto-arm.yml
@@ -380,6 +401,13 @@ repos:
   Systemorph/MeshWeaver.SocialMedia:
     asserted-by: node-repo-validate
     callers:
+      # ── Derive dependency floors (MeshWeaver#8735, 2026-12-01) — ARRIVING: the lane landed first; this
+      # repository's derive-floors.yml caller spends the marker when it merges.
+      - workflow: derive-floors.yml
+        job: derive
+        lane: node-repo-derive-floors.yml
+        grants: {contents: read}
+        pending: "the caller pull request (derive-floors.yml) lands after MeshWeaver#8735"
       - workflow: auto-arm.yml
         job: arm
         lane: auto-arm.yml
@@ -469,6 +497,13 @@ repos:
   Systemorph/MeshWeaver.Manufacturing:
     asserted-by: node-repo-validate
     callers:
+      # ── Derive dependency floors (MeshWeaver#8735, 2026-12-01) — ARRIVING: the lane landed first; this
+      # repository's derive-floors.yml caller spends the marker when it merges.
+      - workflow: derive-floors.yml
+        job: derive
+        lane: node-repo-derive-floors.yml
+        grants: {contents: read}
+        pending: "the caller pull request (derive-floors.yml) lands after MeshWeaver#8735"
       - workflow: auto-arm.yml
         job: arm
         lane: auto-arm.yml
