@@ -40,6 +40,14 @@
 #                          repository.txt so an instance can attribute the seal (see the marker
 #                          below). Defaults to $GITHUB_REPOSITORY, which is the LANE's repository
 #                          and therefore right only when the lane bakes its own content.
+#   BAKE_UPSTREAM_PUBLICATIONS
+#                          optional. The sealed UPSTREAM publications this bake composed, one
+#                          `<source>=<commit>@<generation>` per line, sorted (node-repo-publish-bake.yml
+#                          reads them off the upstream gate's provenance). Recorded as
+#                          upstream-publications.txt — THE UPSTREAM MARKER below — and part of the
+#                          content key: a bake of an unchanged commit against a MOVED upstream is a
+#                          different publication, not an already-published one. Empty (a root such
+#                          as the platform or MeshWeaver.Plugins): no marker, the old key.
 #   BAKE_PLATFORM_SET / BAKE_TESTER_REF / BAKE_PORTAL_REF
 #                          optional, ALL THREE or none. The platform this bake ran on: the portal
 #                          image's own MESHWEAVER_PLATFORM_VERSION and the two image references
@@ -310,6 +318,29 @@ printf '%s\n' "${BAKE_CONTENT_REPOSITORY:-${GITHUB_REPOSITORY:-}}" > "$REPO_MARK
 ARCH_MARKER="architecture.txt"
 ARCH_MARKER_LOCAL="$SENTINEL_LOCAL_DIR/$ARCH_MARKER"
 printf '%s\n' "$BAKE_ARCHITECTURE" > "$ARCH_MARKER_LOCAL"
+
+# 🚨 THE UPSTREAM MARKER — `upstream-publications.txt`: which sealed upstream publications this bake
+# COMPOSED (`<source>=<commit>@<generation>`, one per line, sorted). Same contract as the content
+# marker: not part of the reader's contract, written BEFORE the sentinel, compared by the sealed-skip.
+# It exists because the content key used to be the OWN commit alone, and a downstream's types compile
+# the upstream's SOURCE (`shared=@Process/Source` and the like) — so its bundles' source fingerprints
+# move when the upstream moves, while its own commit does not. Measured 2026-11-30/12-01 on
+# MeshWeaver.Reinsurance 25e0d4323c: the publication sealed at 14:30Z was baked against the Plugins
+# publication of 3076f5d40 (Process 4.11); five later wakes (meshweaver-upstream-published and the
+# daily poll) re-baked against Process 4.13 and each was told "already published; skipping", so
+# plugins/reinsurance:c004e001 kept bytes whose fingerprints no instance holding Process 4.13 can
+# adopt (PrebuiltAssemblySeeder DECLINED them) — the wake whose whole purpose is the rebake was a
+# no-op. A root (no upstreams) writes no marker and keys exactly as before.
+UPSTREAM_MARKER="upstream-publications.txt"
+UPSTREAM_MARKER_LOCAL="$SENTINEL_LOCAL_DIR/$UPSTREAM_MARKER"
+UPSTREAM_KEY=$(printf '%s\n' "${BAKE_UPSTREAM_PUBLICATIONS:-}" | sed 's/[[:space:]]*$//; /^$/d' | LC_ALL=C sort -u)
+if [ -n "$UPSTREAM_KEY" ]; then
+  HAS_UPSTREAMS=true
+  printf '%s\n' "$UPSTREAM_KEY" > "$UPSTREAM_MARKER_LOCAL"
+  echo "upstream key: this bake composed $(printf '%s\n' "$UPSTREAM_KEY" | tr '\n' ' ')"
+else
+  HAS_UPSTREAMS=false
+fi
 
 # 🚨 THE PLATFORM SURFACE (MeshWeaver#3651) — `platform-surface.json`, written by the bake beside
 # framework-mvid.txt (BakeOutput.PlatformSurfaceFile; the name is ModulePlatformSurface.PublishedFileName
@@ -740,6 +771,7 @@ manifest_add "$SOURCE_MARKER" "$SOURCE_MARKER_LOCAL"
 if [ "$HAS_SURFACE" = "true" ]; then manifest_add "$SURFACE_FILE" "$SURFACE_LOCAL"; fi
 if [ "$HAS_PACKAGES" = "true" ]; then manifest_add "$PACKAGES_FILE" "$PACKAGES_LOCAL"; fi
 if [ "$HAS_PLATFORM_RECORD" = "true" ]; then manifest_add "$PLATFORM_RECORD_FILE" "$PLATFORM_RECORD_LOCAL"; fi
+if [ "$HAS_UPSTREAMS" = "true" ]; then manifest_add "$UPSTREAM_MARKER" "$UPSTREAM_MARKER_LOCAL"; fi
 manifest_add "$REPO_MARKER" "$REPO_MARKER_LOCAL"
 manifest_add "$ARCH_MARKER" "$ARCH_MARKER_LOCAL"
 # The denominator every verification prints and every refusal quotes. A publication with nothing
@@ -753,6 +785,7 @@ fi
 MARKER_COUNT=4
 if [ "$HAS_SURFACE" = "true" ]; then MARKER_COUNT=5; fi
 if [ "$HAS_PACKAGES" = "true" ]; then MARKER_COUNT=$((MARKER_COUNT + 1)); fi
+if [ "$HAS_UPSTREAMS" = "true" ]; then MARKER_COUNT=$((MARKER_COUNT + 1)); fi
 # The NON-PAYLOAD half of the manifest: the markers, the module index and the platform surface —
 # everything that describes WHAT was baked rather than the compiled bytes. Two bakes of the same
 # content produce byte-identical files here and DIFFERENT bundle zips (the compile is not
@@ -770,6 +803,10 @@ fi
 if [ "$HAS_PACKAGES" = "true" ]; then
   MARKER_RELS="$MARKER_RELS
 $PACKAGES_FILE"
+fi
+if [ "$HAS_UPSTREAMS" = "true" ]; then
+  MARKER_RELS="$MARKER_RELS
+$UPSTREAM_MARKER"
 fi
 is_marker() { # <path-under-dest>
   case "
@@ -808,6 +845,7 @@ if [ "$HAS_PACKAGES" = "true" ]; then plan_add "$PACKAGES_FILE" "$PACKAGES_LOCAL
 # Before architecture.txt, which stays the LAST planned upload (SealedPublicationGenerations: "Any
 # new marker file is LISTED and UPLOADED before architecture.txt").
 if [ "$HAS_PLATFORM_RECORD" = "true" ]; then plan_add "$PLATFORM_RECORD_FILE" "$PLATFORM_RECORD_LOCAL"; fi
+if [ "$HAS_UPSTREAMS" = "true" ]; then plan_add "$UPSTREAM_MARKER" "$UPSTREAM_MARKER_LOCAL"; fi
 plan_add "$REPO_MARKER" "$REPO_MARKER_LOCAL"
 plan_add "$ARCH_MARKER" "$ARCH_MARKER_LOCAL"
 PLAN_COUNT=$(grep -c '[^[:space:]]' "$PLAN" || true)
@@ -1550,6 +1588,13 @@ release_lock_on_exit() {
   exit "$rc"
 }
 
+# Orders two upstream keys of ONE commit (`behind` / `ahead` / `different`) — upstream-order.py beside
+# this script, the one implementation the registry publisher calls too. Only `behind` skips.
+UPSTREAM_ORDER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/upstream-order.py"
+upstream_order() { # <ours> <theirs>
+  python3 "$UPSTREAM_ORDER" "$1" "$2"
+}
+
 publish_to_target() { # <target> — called in a SUBSHELL by the loop below: `exit 1` fails this target only
   local target="$1"
   ACCOUNT="${target%%/*}"
@@ -1758,9 +1803,52 @@ publish_to_target() { # <target> — called in a SUBSHELL by the loop below: `ex
     # `resolve-platform.py --verify-source` — which refuses a receipt whose published+converged is
     # zero — PASSED BOTH SETS OVER as unattributable. A correct skip must not render as a failed
     # publication; `already` is what tells them apart.
-    if [ -n "${SOURCE_SHA:-}" ] && [ "$published_sha" = "$SOURCE_SHA" ]; then
-      echo "::notice::$ACCOUNT/$SHARE holds a COMPLETE publication of THIS content under $LIVE (sentinel present, source $published_sha) — already published; skipping."
+    # The upstream half of the key (THE UPSTREAM MARKER): what the sealed publication composed.
+    # Read only when this bake HAS upstreams; absent on the shelf reads as "" (a publication sealed
+    # before the marker existed), which differs from any non-empty key and so republishes ONCE.
+    # 🚨 Fail CLOSED towards publishing: an unreadable marker is "", never "equal".
+    published_upstreams=""
+    if [ "$HAS_UPSTREAMS" = "true" ]; then
+      # EXISTENCE FIRST, as for the architecture marker: absent is "" (sealed before the marker),
+      # an unanswerable or unreadable marker REFUSES this target rather than guessing either way.
+      up_exists=$(az storage file exists --account-name "$ACCOUNT" --share-name "$SHARE" \
+        --path "$LIVE/$UPSTREAM_MARKER" --auth-mode login --backup-intent --query exists -o tsv \
+        --only-show-errors) || up_exists="unknown"
+      case "$up_exists" in
+        false) ;;
+        true)
+          if ! az storage file download --account-name "$ACCOUNT" --share-name "$SHARE" \
+              --path "$LIVE/$UPSTREAM_MARKER" --dest "$SENTINEL_LOCAL_DIR/remote-$UPSTREAM_MARKER" \
+              --auth-mode login --backup-intent --only-show-errors > /dev/null; then
+            echo "::error::$LIVE/$UPSTREAM_MARKER EXISTS under $ACCOUNT/$SHARE but could not be read. Refusing: an unreadable upstream key cannot be compared."
+            exit 1
+          fi
+          published_upstreams=$(sed 's/[[:space:]]*$//; /^$/d' "$SENTINEL_LOCAL_DIR/remote-$UPSTREAM_MARKER" | LC_ALL=C sort -u)
+          rm -f "$SENTINEL_LOCAL_DIR/remote-$UPSTREAM_MARKER" ;;
+        *)
+          echo "::error::could not determine whether $ACCOUNT/$SHARE holds $LIVE/$UPSTREAM_MARKER (az answered '$up_exists'). Refusing rather than assuming it is absent or equal."
+          exit 1 ;;
+      esac
+    fi
+    if [ -n "${SOURCE_SHA:-}" ] && [ "$published_sha" = "$SOURCE_SHA" ] \
+        && [ "$published_upstreams" = "$UPSTREAM_KEY" ]; then
+      echo "::notice::$ACCOUNT/$SHARE holds a COMPLETE publication of THIS content under $LIVE (sentinel present, source $published_sha$([ "$HAS_UPSTREAMS" = "true" ] && echo ", the same upstream publications")) — already published; skipping."
       echo already >> "$OUTCOMES"
+      return 0
+    fi
+    if [ -n "${SOURCE_SHA:-}" ] && [ "$published_sha" = "$SOURCE_SHA" ]; then
+      # SAME commit, DIFFERENT upstreams. Never seal backwards on the upstream axis either: when
+      # every upstream the shelf composed is at least as new as ours (generation run number) and
+      # one is newer, a later run of this commit already sealed against newer upstreams.
+      order=$(upstream_order "$UPSTREAM_KEY" "$published_upstreams")
+      if [ "$order" = "behind" ]; then
+        echo "::notice::$ACCOUNT/$SHARE: the sealed publication under $LIVE is of this same commit $SOURCE_SHA but composed NEWER upstream publications ($(printf '%s' "$published_upstreams" | tr '\n' ' ')) than this bake ($(printf '%s' "$UPSTREAM_KEY" | tr '\n' ' ')) — a later run sealed first. Not sealing backwards; skipping."
+        echo superseded >> "$OUTCOMES"
+        return 0
+      fi
+      echo "sealed publication under $LIVE is of this same commit $SOURCE_SHA but composed other upstream publications (${published_upstreams:-<unrecorded>}) than this bake ($(printf '%s' "$UPSTREAM_KEY" | tr '\n' ' ')) — the types that compile upstream source carry other fingerprints; republishing ($order)."
+      echo "→ $ACCOUNT/$SHARE: $DEST (${#BUNDLES[@]} bundle(s), ${#MODULES[@]} module(s))"
+      publish_publication "$ACCOUNT" "$SHARE" "$DEST" true
       return 0
     fi
     if [ -z "${SOURCE_SHA:-}" ]; then

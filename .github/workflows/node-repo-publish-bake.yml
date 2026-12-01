@@ -2630,6 +2630,25 @@ jobs:
         # design).
         run: |
           set -euo pipefail
+          # 🚨 THE UPSTREAM HALF OF THE CONTENT KEY: the sealed upstream publications this bake
+          # composed, as the upstream gate recorded them (`<source>.commit` / `<source>.generation`
+          # under upstream-provenance). A downstream's types compile the upstream's SOURCE, so a
+          # re-bake of an unchanged commit against a MOVED upstream is a new publication — keyed on
+          # the commit alone it was "already published" and the wake that exists to rebake shipped
+          # nothing (MeshWeaver.Reinsurance 25e0d4323c, 2026-11-30/12-01). Empty for a root.
+          BAKE_UPSTREAM_PUBLICATIONS=""
+          PROV="$RUNNER_TEMP/upstream-provenance"
+          if [ -d "$PROV" ]; then
+            for f in "$PROV"/*.generation; do
+              [ -e "$f" ] || continue
+              src=$(basename "$f" .generation)
+              commit=""
+              [ ! -f "$PROV/$src.commit" ] || commit=$(tr -d '[:space:]' < "$PROV/$src.commit")
+              gen=$(tr -d '[:space:]' < "$f")
+              BAKE_UPSTREAM_PUBLICATIONS+="$src=${commit:-unknown}@${gen}"$'\n'
+            done
+          fi
+          export BAKE_UPSTREAM_PUBLICATIONS
           mw-platform/.github/scripts/publish-bake-bundles.sh "$BAKE_DIR" "${{ inputs.bake-source }}" "${{ steps.content.outputs.sha }}"
           echo "published=true" >> "$GITHUB_OUTPUT"
           {
