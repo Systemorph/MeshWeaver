@@ -969,7 +969,94 @@ def trunk_baseline(root: Path, trunk: str, module: str, major: int, minor: int) 
 
 
 def derive_release(root: Path, plugin: Path, content_hash: str,
-                   trunk: str | None = None) -> tuple[str, str]:
+                   trunk: str | None = None,
+                   files: dict[str, str] | None = None) -> tuple[str, str]:
+    """`(version, the evidence it rests on)` for THIS tree — `_derive_from_witnesses`, then the
+    number a pending FIRST CLAIM has already taken is passed over.
+
+    🚨 THE SETTLE RUNS BEFORE THE TIP'S OWN FIRST CLAIM IS TAGGED. Under `lockOwner: main` a
+    feature merge that moved a package publishes it from its own run as `committed + 1` for the
+    TIP's content (MeshWeaver.Plugins#5205) — but `tag-modules` needs `settle-locks`, so the settle
+    of that same tip is always derived while that tag does not exist yet. When the settle then
+    changes the package's content itself (a floor witness riding the settle, policy
+    `floor-stamp-rides-the-settle`), both witnesses still say `committed`, the derivation hands
+    `committed + 1` to the SETTLED content, and minutes later the first claim tags that number
+    for the tip's content. The settle merges, and `--check-versions` on main is red until the next
+    settle bumps past the tag (MeshWeaver.Plugins#1785: Hosting 4.5.53 on 11-28, Hosting 4.5.56 and
+    Process 4.6.0 on 11-29, Mail 4.2.4 on 12-01 — each a witness-only `mesh-floor.lock` change on
+    top of a first-claimed tree). So the number the trunk tip owes its own content is TAKEN for
+    any other content, tag or no tag yet.
+
+    `files` (this tree's hashed files, as `hash_files` returns them) is what lets the trunk's
+    content be computed; without it — or in a repo whose locks are branch-owned — nothing is
+    reserved and the result is `_derive_from_witnesses` unchanged.
+    """
+    version, basis = _derive_from_witnesses(root, plugin, content_hash, trunk)
+    owed = _first_claim_owed(root, plugin, trunk, files) if files is not None and trunk else None
+    if owed is not None and owed[0] == version and owed[1] != content_hash:
+        major, minor, patch = (int(p) for p in version.split("."))
+        return (f"{major}.{minor}.{patch + 1}",
+                f"{basis}; v{version} is the first claim main@{trunk[:10]} owes its own content "
+                f"{owed[1]}")
+    return version, basis
+
+
+def _first_claim_owed(root: Path, plugin: Path, trunk: str,
+                      files: dict[str, str]) -> tuple[str, str] | None:
+    """`(version, content hash)` the trunk commit's own run first-claims for `plugin`, or None.
+
+    A trunk commit owes a first claim exactly when its tree moved past its own committed lock
+    (`materialized_version` then names `committed + 1` for that tree). The trunk's content is
+    THIS tree's `files` with every path that differs from `trunk` read back from `trunk` — so a
+    clean checkout of the trunk costs one `git diff` and no blob reads.
+    """
+    try:
+        if lock_owner(root) != LOCK_OWNER_MAIN:
+            return None
+    except SystemExit:
+        return None
+    lock = _lock_at(root, trunk, plugin.name)
+    if lock is None or not VERSION_RE.fullmatch(str(lock.get("version", ""))):
+        return None
+    trunk_files = _files_at(root, plugin, trunk, files)
+    if trunk_files is None:
+        return None
+    trunk_hash = module_version(trunk_files)
+    if trunk_hash == lock.get("moduleVersion"):
+        return None                       # the trunk is settled for this package: nothing is owed
+    return materialized_version(plugin, trunk_hash, lock), trunk_hash
+
+
+def _files_at(root: Path, plugin: Path, rev: str, files: dict[str, str]) -> dict[str, str] | None:
+    """`files` as `rev` has them: every hashed path that differs between `rev` and the working tree
+    (tracked changes and untracked files alike) is re-read from `rev`, or dropped when `rev` lacks
+    it. None when git cannot answer — never a guess."""
+    diff = git(root, ["diff", "-z", "--no-renames", "--name-only", rev, "--"], preserve_output=True)
+    untracked = git(root, ["ls-files", "-z", "--others", "--exclude-standard"], preserve_output=True)
+    if diff is None or untracked is None:
+        return None
+    prefixes = [f"{plugin.name}/"] + [f"{d.relative_to(root).as_posix()}/"
+                                      for d in _module_source_dirs(plugin, root)]
+    out = dict(files)
+    for path in {p for p in (diff + untracked).split("\0") if p}:
+        if Path(path).name in EXCLUDE_FILES:
+            continue
+        if path not in out and not any(path.startswith(prefix) for prefix in prefixes):
+            continue
+        try:
+            blob = subprocess.run(["git", "cat-file", "blob", f"{rev}:{path}"], cwd=root,
+                                  capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if blob.returncode == 0:
+            out[path] = hashlib.sha256(blob.stdout).hexdigest()
+        else:
+            out.pop(path, None)               # absent at `rev`: added by the working tree
+    return out
+
+
+def _derive_from_witnesses(root: Path, plugin: Path, content_hash: str,
+                           trunk: str | None = None) -> tuple[str, str]:
     """`(version, the evidence it rests on)` for THIS tree: `major.minor.patch` + a one-line basis.
 
     Major/minor are authored (declared_series). The PATCH is derived — it counts content changes,
@@ -1030,9 +1117,10 @@ def derive_release(root: Path, plugin: Path, content_hash: str,
     return f"{major}.{minor}.{patch + 1}", f"content moved since {basis}"
 
 
-def release_version(root: Path, plugin: Path, content_hash: str, trunk: str | None = None) -> str:
+def release_version(root: Path, plugin: Path, content_hash: str, trunk: str | None = None,
+                    files: dict[str, str] | None = None) -> str:
     """The module's SemVer for THIS tree — see derive_release for how it is arrived at."""
-    return derive_release(root, plugin, content_hash, trunk)[0]
+    return derive_release(root, plugin, content_hash, trunk, files)[0]
 
 
 def git_head(root: Path) -> str | None:
@@ -1503,7 +1591,7 @@ def check_versions(root: Path, trunk: str | None = None) -> list[str]:
             # module is in this list, so the claim that IS made is always checked.
             unsettled.append(plugin.name)
             continue
-        expected, basis = derive_release(root, plugin, module_version(files), trunk)
+        expected, basis = derive_release(root, plugin, module_version(files), trunk, files)
         committed = (existing or {}).get("version")
         if committed != expected:
             # The direction says WHICH mistake this is, and they have opposite fixes. Committed
@@ -1601,6 +1689,21 @@ def settled_past_published(root: Path, module: str, materialized: str, settled: 
     return True
 
 
+def settled_past_first_claim(root: Path, plugin: Path, materialized: str, settled: str,
+                             content_hash: str, trunk: str) -> bool:
+    """True for the second disagreement `--settle` may have with `--materialize`: the settle wrote
+    ONE past the materialized number because the trunk tip's own run first-claims that number for
+    the tip's content, and the settled content is different (see derive_release). Exact bar: one
+    patch past, the trunk owes exactly the materialized number, and for other content."""
+    if not (VERSION_RE.fullmatch(materialized) and VERSION_RE.fullmatch(settled)):
+        return False
+    m = [int(p) for p in materialized.split(".")]
+    if [int(p) for p in settled.split(".")] != [m[0], m[1], m[2] + 1]:
+        return False
+    owed = _first_claim_owed(root, plugin, trunk, hash_files(plugin, root))
+    return owed is not None and owed[0] == materialized and owed[1] != content_hash
+
+
 def settle(root: Path, fetch: bool = True) -> int:
     """MAIN's step: write the locks the merged tree implies, then PROVE they are the claim.
 
@@ -1648,6 +1751,8 @@ def settle(root: Path, fetch: bool = True) -> int:
             expected = materialized_version(plugin, str(written.get("moduleVersion")), before)
             if written.get("version") != expected and not settled_past_published(
                     root, plugin.name, expected, str(written.get("version")),
+                    str(written.get("moduleVersion")), trunk) and not settled_past_first_claim(
+                    root, plugin, expected, str(written.get("version")),
                     str(written.get("moduleVersion")), trunk):
                 failures.append(
                     f"{plugin.name}: settled v{written.get('version')} but --materialize derives "
@@ -1697,7 +1802,8 @@ def generate(root: Path, fetch: bool = True, settling: bool = False) -> int:
         # restored tree hashes to an already-published one, so `files`/`moduleVersion` match and the
         # old skip left `version` pointing at a number that describes a DIFFERENT (later) tree. A
         # published version describes exactly one tree forever, so a revert must move FORWARD.
-        plans.append((plugin, files, version, release_version(root, plugin, version, trunk), existing))
+        plans.append((plugin, files, version, release_version(root, plugin, version, trunk, files),
+                      existing))
 
     # 🚨 NEVER REWRITE A VERSION DOWNWARD — refuse, naming the missing evidence (#4781).
     #
@@ -3342,6 +3448,10 @@ def _self_test_main_owned(repo: Path) -> list[str]:
     # a number the write never derived, and the settle went red over a consistent claim.
     failures.extend(_self_test_settle_behind_tip(repo.parent / "settle-behind-tip"))
 
+    # H2. A settle that changes a FIRST-CLAIMED package's content passes over the claimed number,
+    # although the tip's run has not tagged it yet (MeshWeaver.Plugins#1785).
+    failures.extend(_self_test_settle_past_pending_first_claim(repo.parent / "pending-first-claim"))
+
     # G. An unknown owner is refused, never read as the default.
     (repo / "scripts" / CONFIG_NAME).write_text(json.dumps(
         {"skip": ["scripts"], "lockOwner": "Main"}) + "\n")
@@ -3397,11 +3507,12 @@ def _self_test_settle_behind_tip(tmp: Path) -> list[str]:
     g("push", "-q", "origin", "HEAD:main")
     m1 = g("rev-parse", "HEAD")
     (work / "Mod" / "src.cs").write_text("second\n")             # M2: a legacy merge whose lock
-    quiet(generate, work, True, settling=True)                   # claims the next number (1.0.1)
-    g("commit", "-qam", "M2 (legacy lock commit)")
-    g("push", "-q", "origin", "HEAD:main")
-    if (read_existing(work / "Mod" / "manifest.lock") or {}).get("version") != "1.0.1":
-        failures.append("settle-behind-tip fixture: the tip's lock should claim 1.0.1")
+    quiet(generate, work, True, settling=True)                   # claims the next FREE number:
+    g("commit", "-qam", "M2 (legacy lock commit)")               # M1 is unsettled, so its own run
+    g("push", "-q", "origin", "HEAD:main")                       # first-claims 1.0.1 for "first"
+    if (read_existing(work / "Mod" / "manifest.lock") or {}).get("version") != "1.0.2":
+        failures.append("settle-behind-tip fixture: the tip's lock should claim 1.0.2 — 1.0.1 is "
+                        "the first claim the unsettled M1 owes its own content")
     g("checkout", "-q", "--detach", m1)                          # the run of M1, behind the tip
     rc = quiet(settle, work, True)
     if rc != 0:
@@ -3409,6 +3520,86 @@ def _self_test_settle_behind_tip(tmp: Path) -> list[str]:
                         "postcondition against ONE trunk — it went red over its own consistent claim")
     elif (read_existing(work / "Mod" / "manifest.lock") or {}).get("version") != "1.0.1":
         failures.append("--settle behind the tip must derive against ITSELF (#1426): M1 claims 1.0.1")
+    _CONFIG_CACHE.pop(work.resolve(), None)
+    return failures
+
+
+def _self_test_settle_past_pending_first_claim(tmp: Path) -> list[str]:
+    """The shape MeshWeaver.Plugins main reached four times in three days (#1785; Mail 4.2.4 on
+    2026-12-01): a feature merge moves a package (its lock still names the previous release), the
+    settle of that tip carries a floor witness for it — changing its content again — and is
+    derived BEFORE the tip's own run first-claims `committed + 1` for the feature tree. The settle
+    must write `committed + 2`; writing `committed + 1` handed one number to two trees and turned
+    `--check-versions` red on main once the first claim was tagged."""
+    import contextlib
+    import io as _io
+    failures: list[str] = []
+    origin, work = tmp / "origin.git", tmp / "work"
+    tmp.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], capture_output=True, check=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(work)], capture_output=True, check=True)
+
+    def g(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(work), *args], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def quiet(fn, *a, **kw):
+        with contextlib.redirect_stdout(_io.StringIO()):
+            return fn(*a, **kw)
+
+    def version() -> str | None:
+        return (read_existing(work / "Mod" / "manifest.lock") or {}).get("version")
+
+    g("config", "user.email", "t@example.com")
+    g("config", "user.name", "t")
+    (work / "scripts").mkdir()
+    (work / "scripts" / CONFIG_NAME).write_text(json.dumps(
+        {"skip": ["scripts"], "lockOwner": LOCK_OWNER_MAIN}) + "\n")
+    (work / "Mod").mkdir()
+    (work / "Mod" / "index.json").write_text('{"content": {"version": "1.0"}}\n')
+    (work / "Mod" / "src.cs").write_text("base\n")
+    (work / "Mod" / FLOOR_WITNESS).write_text('{"contentHash": "base"}\n')
+    _CONFIG_CACHE.pop(work.resolve(), None)
+    g("add", "-A")
+    g("commit", "-qm", "base")
+    g("push", "-q", "origin", "HEAD:main")
+    if quiet(settle, work, True) != 0 or version() != "1.0.0":
+        failures.append("pending-first-claim fixture: the base must settle as 1.0.0")
+    g("add", "-A")
+    g("commit", "-qm", "base, settled 1.0.0")
+    g("push", "-q", "origin", "HEAD:main")
+    (work / "Mod" / "src.cs").write_text("feature\n")           # the feature merge: unsettled,
+    g("commit", "-qam", "feature merge")                          # its run first-claims 1.0.1
+    g("push", "-q", "origin", "HEAD:main")
+    feature = g("rev-parse", "HEAD")
+    feature_hash = module_version(hash_files(work / "Mod", work))
+
+    # NEGATIVE CONTROL: a settle that carries nothing for Mod settles the claimed tree as 1.0.1.
+    if quiet(settle, work, True) != 0 or version() != "1.0.1":
+        failures.append(f"pending-first-claim: a lock-only settle of the feature tree must claim "
+                        f"1.0.1 (the first claim's own number), got {version()}")
+    g("checkout", "-q", "--", ".")
+
+    # The defect: the settle also rewrites the floor witness, so its tree is NOT the claimed one.
+    (work / "Mod" / FLOOR_WITNESS).write_text('{"contentHash": "feature"}\n')
+    rc = quiet(settle, work, True)
+    if rc != 0:
+        failures.append("pending-first-claim: --settle must accept settling one past the pending "
+                        "first claim (its postcondition went red)")
+    elif version() != "1.0.2":
+        failures.append(f"pending-first-claim: a settle that changes the first-claimed package must "
+                        f"pass over 1.0.1, which main@{feature[:8]}'s own run tags for other "
+                        f"content — got {version()}")
+    g("add", "-A")
+    g("commit", "-qm", "settle")
+    g("push", "-q", "origin", "HEAD:main")
+    # The first claim lands afterwards, as it does on main; the settled trunk must still verify.
+    g("tag", "-a", "Mod/v1.0.1", "-m", f"Mod 1.0.1 (content {feature_hash})", feature)
+    g("push", "-q", "origin", "Mod/v1.0.1")
+    errors = quiet(check_versions, work, g("rev-parse", "HEAD"))
+    if errors:
+        failures.append(f"pending-first-claim: --check-versions on the settled trunk after the first "
+                        f"claim was tagged must pass, got {errors[0]}")
     _CONFIG_CACHE.pop(work.resolve(), None)
     return failures
 
