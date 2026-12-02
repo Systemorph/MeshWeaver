@@ -794,6 +794,8 @@ The process-wide node cache follows rule 1 at its public surface: `IMeshNodeStre
 
 Pinned by `ASharedPartitionLookupAnswersEachCallerAsItselfTest` and `ASharedNodeCacheAnswersEachReaderAsItselfTest` (Graph.Test).
 
+**The exception is a fold that decides for a subject it is HANDED.** The permission fold and the account-lock register read their security queries through `IMeshNodeStreamCache.GetSharedQuery`, the shared entry with no reader view. They run inside platform turns (the inbound message gate, a node validator) whose `Context` can be empty while the circuit identity names a person, and a reader view would restore that person around every emission. The gate's continuation forwards the delivery it just authorised, so it then ran as that person: a portal hub's `CreateNodeRequest` reached its owner stamped as the circuit user, and the VUser rule refused it. Pinned by `ThePermissionFoldRestoresNoReaderTest` (Graph.Test).
+
 ## `IMeshNodeStreamCache.GetStream` is access-checked
 
 Beyond ensuring writes preserve user identity, reads through the process-wide `IMeshNodeStreamCache` are also gated by the caller's effective Read permission on the path.

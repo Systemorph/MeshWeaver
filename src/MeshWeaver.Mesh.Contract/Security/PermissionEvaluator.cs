@@ -1582,7 +1582,10 @@ internal static partial class PermissionEvaluator
     /// </summary>
     private static IObservable<IEnumerable<MeshNode>> SecurityQuery(
         IMeshNodeStreamCache cache, object queryId, JsonSerializerOptions options, string query)
-        => cache.GetQuery(queryId, options, SecurityQueries.Enumeration(query));
+        // The SHARED entry, never a person-reader view: the fold decides for the subject it is
+        // handed, and restoring an ambient person around its emissions made the message gate's
+        // continuation act as that person (IMeshNodeStreamCache.GetSharedQuery).
+        => cache.GetSharedQuery(queryId, options, SecurityQueries.Enumeration(query));
 
     // 🚨 Both global queries take the cache they read from rather than the hub they were asked on
     // (#2679): the fold resolves it ONCE at its entry point, so a later emission — after the hub's
