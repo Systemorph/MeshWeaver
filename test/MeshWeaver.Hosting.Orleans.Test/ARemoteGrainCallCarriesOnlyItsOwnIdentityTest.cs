@@ -1,5 +1,3 @@
-#pragma warning disable CS1591
-
 using System;
 using System.Collections.Concurrent;
 using System.Reactive.Linq;
@@ -140,9 +138,13 @@ public class ARemoteGrainCallCarriesOnlyItsOwnIdentityTest(RemoteIdentityProbeFi
 }
 
 /// <summary>A probe a node hub answers by recording the identity its turn sees.</summary>
+/// <param name="Marker">Names the call, so each fact reads only its own observation.</param>
 public sealed record RemoteIdentityProbe(string Marker);
 
 /// <summary>What the grain-side turn saw.</summary>
+/// <param name="Delivery">The delivery's own identity.</param>
+/// <param name="Context">The ambient request identity during the turn.</param>
+/// <param name="Circuit">The ambient circuit identity during the turn.</param>
 public sealed record RemoteIdentityObservation(string? Delivery, string? Context, string? Circuit);
 
 /// <summary>Process-wide sink: both silos of the in-process cluster record into it.</summary>
@@ -150,6 +152,8 @@ public static class RemoteIdentityProbeSink
 {
     private static readonly ConcurrentDictionary<string, ReplaySubject<RemoteIdentityObservation>> Seen = new();
 
+    /// <summary>What the turn for <paramref name="marker"/> saw, replayed.</summary>
+    /// <param name="marker">The call's marker.</param>
     public static IObservable<RemoteIdentityObservation> For(string marker) => Subject(marker);
 
     internal static void Record(string marker, RemoteIdentityObservation observation) =>
@@ -162,12 +166,14 @@ public static class RemoteIdentityProbeSink
 /// <summary>Two silos whose node hubs answer <see cref="RemoteIdentityProbe"/>.</summary>
 public class RemoteIdentityProbeFixture : TwoSiloCacheUpdateFixture
 {
+    /// <inheritdoc />
     protected override Type SiloConfiguratorType => typeof(RemoteIdentityProbeConfigurator);
 }
 
 /// <summary>Registers the probe type on every hub and its handler on every node hub.</summary>
 public class RemoteIdentityProbeConfigurator : TwoSiloConfigurator
 {
+    /// <inheritdoc />
     protected override MeshBuilder ConfigureAdditional(MeshBuilder builder) =>
         builder
             .ConfigureHub(c => c.WithTypes(typeof(RemoteIdentityProbe)))

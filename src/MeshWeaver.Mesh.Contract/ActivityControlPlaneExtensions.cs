@@ -461,7 +461,8 @@ public static class ActivityControlPlaneExtensions
         // flow-free, so it carries nothing of that thread either. The watcher lives as long as its
         // hub (Doc/Architecture/AccessContextPropagation → "A long-lived timer inherits nothing").
         var access = hub?.ServiceProvider.GetService<AccessService>();
-        var installedAs = access?.Context;
+        // The installer as a reader would resolve it (request identity, else a person's circuit).
+        var installedAs = access?.Context ?? AccessService.ReaderOf(access?.CircuitContext);
         var timerScheduler = scheduler ?? FlowFree.Default;
         var scheduleAfter = schedule
             ?? ((delay, reEstablish) => Observable.Timer(delay, timerScheduler).Subscribe(_ => reEstablish()));
