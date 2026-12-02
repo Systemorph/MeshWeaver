@@ -312,7 +312,13 @@ internal sealed class CompletionMemoryStore : IDisposable
         return mesh is null
             ? Observable.Throw<MeshNode>(new InvalidOperationException(
                 "No IMeshService is registered — the completion memory cannot be saved."))
-            : mesh.CreateOrUpdateNode(node);
+            // 🚨 Written as SYSTEM, never as the ambient identity. The save runs on the coalescer's
+            // Throttle timer, which carries the flow of whichever call last marked a viewer dirty —
+            // the load chain's emission included — so the ambient here can be another user. The
+            // path is the store's own ({viewer}/_Settings/…), derived from the viewer this save is
+            // for, so System writes exactly that viewer's memory and nothing else
+            // (Doc/Architecture/AccessContextPropagation → "A long-lived timer inherits nothing").
+            : hub.ServiceProvider.GetService<AccessService>().RunAsSystem(() => mesh.CreateOrUpdateNode(node));
     }
 
     public void Dispose()

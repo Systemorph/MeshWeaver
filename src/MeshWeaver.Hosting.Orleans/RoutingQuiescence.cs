@@ -48,7 +48,11 @@ namespace MeshWeaver.Hosting.Orleans;
 public sealed class RoutingQuiescence : IDisposable
 {
     private readonly Subject<int> deltas = new();
-    private readonly EventLoopScheduler scheduler = new();
+    // 🚨 Started FLOW-FREE: Rx starts an event loop's thread on its first Schedule, and that
+    // thread keeps the starting flow's ExecutionContext for life. This singleton is first
+    // touched inside some request, so every count, and every subscriber continuation it emits
+    // on, would otherwise run as that request's user (FlowFree.EventLoop).
+    private readonly EventLoopScheduler scheduler = FlowFree.EventLoop("RoutingQuiescence");
     private readonly IConnectableObservable<int> counts;
     // Owns the counts connection: released in Dispose(), through the one sanctioned spelling for a
     // rooted connection (ConnectOwnedBy) so the ratchet can see it is owned.
