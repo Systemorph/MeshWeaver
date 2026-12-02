@@ -166,7 +166,9 @@ public static class AccountLocks
     /// </summary>
     internal static IObservable<ImmutableDictionary<string, AccountLock>> ObserveAll(
         IMeshNodeStreamCache cache, JsonSerializerOptions options)
-        => cache.GetQuery(QueryId, options, Query).Select(nodes => Read(nodes, options));
+        // The shared entry — the fold reads the register for an explicit subject
+        // (IMeshNodeStreamCache.GetSharedQuery).
+        => cache.GetSharedQuery(QueryId, options, Query).Select(nodes => Read(nodes, options));
 
     /// <summary>
     /// Whether the lock APPLIES to <paramref name="userId"/>, live: a lock is in force on them and they
