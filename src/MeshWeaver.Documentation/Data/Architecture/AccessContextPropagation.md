@@ -790,7 +790,9 @@ A cached, replayed observable that several callers share answers all of them fro
 1. **The shared source hands each caller its own view.** That view restores the caller's identity around every emission, with `CarryAccessContext(..., restoreNullCapture: true)`, so a caller with no identity continues with none.
 2. **A handler that writes or posts from a continuation takes its identity from the DELIVERY**, captured once at entry, and issues those operations explicitly under it. `CodeNodeType.HandleExecuteScript` creates its Activity and posts its `SubmitCodeRequest` as the request's caller, never as the ambient identity after the partition lookup.
 
-Pinned by `ASharedPartitionLookupAnswersEachCallerAsItselfTest` (Graph.Test).
+The process-wide node cache follows rule 1 at its public surface: `IMeshNodeStreamCache.GetStream` and `GetQuery` hand a PERSON reader (`AccessService.ReaderOf`, request or circuit identity) its own view, outside every shared stage, including the wait for an on-demand type registration. In-mesh NodeType code reads the cache directly, so the `GetMeshNodeStream` handle's wrapper does not cover it. Infrastructure and System readers keep the shared observable itself, unchanged.
+
+Pinned by `ASharedPartitionLookupAnswersEachCallerAsItselfTest` and `ASharedNodeCacheAnswersEachReaderAsItselfTest` (Graph.Test).
 
 ## `IMeshNodeStreamCache.GetStream` is access-checked
 
