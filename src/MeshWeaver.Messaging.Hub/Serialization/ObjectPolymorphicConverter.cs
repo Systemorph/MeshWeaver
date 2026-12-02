@@ -386,6 +386,20 @@ public class ObjectPolymorphicConverter(
 
         var valueType = value.GetType();
 
+        // 🚨 A bare System.Object (`new object()` — a lock, an identity token) has no members, so it
+        // is `{}`. It must be answered HERE: every branch below serializes the value AS its runtime
+        // type, and for `object` that type's converter is this one, so the call re-entered this
+        // Write with the same value until the depth guard tripped (#8746: "Serialization depth 65
+        // exceeds MaxDepth 64 while serializing 'System.Object'" on a delivery whose Properties
+        // carried SynchronizationStream's own-write token) — or, on the unregistered branch, which
+        // reuses the same writer and so never reaches the guard, until the stack died. Not a cycle.
+        if (valueType == typeof(object))
+        {
+            writer.WriteStartObject();
+            writer.WriteEndObject();
+            return;
+        }
+
         // For primitive types, write directly
         if (valueType == typeof(string))
         {

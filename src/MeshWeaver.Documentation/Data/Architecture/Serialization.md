@@ -294,6 +294,30 @@ The rule, and how the resolver now honours it:
 The closure defect itself stays a defect and is fixed where closures are built; the resolver's job
 is to make sure it can no longer silence the report of some *other* request's failure.
 
+### A bare `object` is `{}`, and it is not a cycle
+
+`ObjectPolymorphicConverter` writes every value typed as `object` by serializing it as its
+runtime type. For a plain `new object()` (a lock, or an identity token such as the own-write token
+`SynchronizationStream` stamps in a delivery's `Properties`), that runtime type is `object`
+itself, and its converter is the same converter. So the converter called itself with the same
+value at every level, until `SerializationDepthGuard` threw *"Serialization depth 65 exceeds
+MaxDepth 64 while serializing 'System.Object' — the object graph is self-referencing"*. If the
+type registry does not list `object`, the converter takes a branch that reuses the same writer, so
+the guard never trips and the stack overflows.
+
+It surfaced on the public instance (MeshWeaver#8746, 2026-11-11 and twice on 2026-12-02). A sync hub that
+had reached `DisposeHostedHubs` refused its own `UpdateStreamRequest`. The router then handed the
+delivery to Orleans, and Orleans's deep copy serialized the envelope together with its token. No
+object graph was self-referencing; the converter was.
+
+A `System.Object` has no members, so the converter now writes `{}` for one before it reaches any
+branch that delegates by runtime type (`ABareObjectSerializesAsAnEmptyObjectTest`). The token's
+in-process identity does not survive the trip, which is intended: a stream accepts an own-write
+only by reference equality with its own token, so no other process can present one.
+
+When the depth guard names a real type rather than `System.Object`, it is a real cycle or a
+runaway structure. Fix the producer; never raise `MaxDepth`.
+
 ### Use typed query helpers
 
 `IMeshService.Query<T>` filters by `$type` and projects directly to `T`, avoiding manual
