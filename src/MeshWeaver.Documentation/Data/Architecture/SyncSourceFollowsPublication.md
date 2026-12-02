@@ -49,6 +49,19 @@ repository R1 to the publication repository R2 only when **all four** of these h
 A package on `Notify` or pinned is not re-pointed. An administrator who chose not to update
 automatically is not moved behind their back.
 
+Three more cases are never re-pointed unattended:
+
+- A **two-way** source (`twoWay: true`). It commits server-side edits back to its repository, and
+  moving it would aim that write-back at the publication's repository.
+- A source whose url cannot be identified as `owner/repo`. Its log line says so instead of claiming
+  that the registry lists it.
+- A source seen by a **bound** pass. The plugin update watcher reads one watched repository's listing,
+  not the registry's whole listing, so it cannot establish rule 3. Only the registry lane, which reads
+  a registry's whole feed, re-points.
+
+Every read the check makes (the config, and GitHub's archived flag) is bounded at 15 s. An
+unanswered read decides nothing.
+
 ## The write
 
 The write is the same one a provision makes. It runs as System on the typed `GitHubSyncConfig` and

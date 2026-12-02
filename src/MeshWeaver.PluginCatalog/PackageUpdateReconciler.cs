@@ -93,7 +93,10 @@ internal static class PackageUpdateReconciler
         // already makes for the identical reason.
         // The repositories the listing names — what tells a source somebody CHOSE (one the registry
         // lists) from one a moved package left behind (SyncSourceFollowsPublication).
-        var listed = SyncSourceFollowsPublication.ListedRepositories(candidates);
+        // 🚨 Only a pass that reads the registry's WHOLE listing (unbound) can say "the registry lists
+        // that repository for no package"; a bound pass reads one watched repository and never
+        // re-points (null).
+        IReadOnlySet<string>? listed = binding is null ? SyncSourceFollowsPublication.ListedRepositories(candidates) : null;
         return DeclaredDisabledRetirement.RetiringInstalls(hub, logger)
             .SelectMany(retiring => candidates
                 .Select(pkg => ReconcileOne(
@@ -116,7 +119,7 @@ internal static class PackageUpdateReconciler
         ILogger? logger,
         InstallOriginBinding? binding,
         DeclaredDisabledRetirement.RetireState retiring,
-        IReadOnlySet<string> listed)
+        IReadOnlySet<string>? listed)
     {
         var recordPath = $"{PackageInstaller.InstalledPartition}/{pkg.Id}";
         return storage.Read(recordPath, hub.JsonSerializerOptions)
@@ -161,7 +164,7 @@ internal static class PackageUpdateReconciler
         string provenance,
         ILogger? logger,
         InstallOriginBinding? binding,
-        IReadOnlySet<string> listed)
+        IReadOnlySet<string>? listed)
     {
         // 🚨 A LISTING without a hash is not evidence of a change — it is the ABSENCE of evidence,
         // and the two must not be confused. Without a `manifest.lock` the source states no content
@@ -399,7 +402,7 @@ internal static class PackageUpdateReconciler
         string recordPath,
         string provenance,
         ILogger? logger,
-        IReadOnlySet<string> listed)
+        IReadOnlySet<string>? listed)
     {
         // 🚨 policy package-min-mesh-version — the candidate is USABLE here only if the running
         // platform satisfies its declared floor. A held candidate is neither applied nor offered:
@@ -439,7 +442,7 @@ internal static class PackageUpdateReconciler
         string recordPath,
         string provenance,
         ILogger? logger,
-        IReadOnlySet<string> listed)
+        IReadOnlySet<string>? listed)
     {
         var delta = DescribeDelta(pkg, record);
         var detail = Describe(delta);

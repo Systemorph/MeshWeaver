@@ -65,6 +65,12 @@ public static class SyncSourceFollowsPublication
         /// <summary>The sync source names a repository with no evidence it ever published this package; left alone.</summary>
         LeftUnrelatedSource,
 
+        /// <summary>The sync source's repository url could not be identified as <c>owner/repo</c>; left alone.</summary>
+        LeftUnidentifiedSource,
+
+        /// <summary>A two-way sync source (it commits server-side edits back): never moved unattended.</summary>
+        LeftTwoWaySource,
+
         /// <summary>The sync source follows a publication that moved: re-point it.</summary>
         Repoint,
     }
@@ -125,12 +131,25 @@ public static class SyncSourceFollowsPublication
             return new Decision(Outcome.AlreadyFollows,
                 $"'{candidate.Id}' already syncs from {publishedTree}, where the registry publishes it");
 
+        if (syncing.Length == 0)
+            return new Decision(Outcome.LeftUnidentifiedSource,
+                $"'{candidate.Id}' syncs from '{sync.RepositoryUrl}', which could not be identified as an "
+                + $"owner/repo repository — left alone; a Store/Provision of '{candidate.Id}' moves it to {publishedTree}");
+
+        // 🚨 A TWO-WAY source carries server-side edits back to its repository. Moving it unattended
+        // would point that write-back at the publication's repository, as System — a person decides
+        // that (a provision), never this lane.
+        if (sync.TwoWay)
+            return new Decision(Outcome.LeftTwoWaySource,
+                $"'{candidate.Id}' syncs two-way from {syncingTree}; a two-way source is never moved "
+                + $"unattended — a Store/Provision of '{candidate.Id}' moves it to {publishedTree}");
+
         // 🚨 Step 3 before step 4: a repository the registry lists is a live publication somebody
         // chose, whatever else is true of it — including the publication's own repository at
         // another folder. Never moved.
-        if (syncing.Length == 0 || listedRepositories.Contains(syncing))
+        if (listedRepositories.Contains(syncing))
             return new Decision(Outcome.LeftListedSource,
-                $"'{candidate.Id}' syncs from {(syncingTree.Length == 0 ? sync.RepositoryUrl : syncingTree)}, "
+                $"'{candidate.Id}' syncs from {syncingTree}, "
                 + $"which the registry also lists — a deliberately chosen source, left alone although the "
                 + $"registry publishes the package from {publishedTree}");
 
@@ -187,16 +206,21 @@ public static class SyncSourceFollowsPublication
     /// <param name="hub">The calling hub.</param>
     /// <param name="candidate">The package as the registry serves it.</param>
     /// <param name="record">Its install record.</param>
-    /// <param name="listedRepositories">Every repository the registry's listing names.</param>
+    /// <param name="listedRepositories">Every repository the registry's WHOLE listing names — or null
+    /// on a pass that reads only part of it (one watched repository's listing): rule 3 cannot be
+    /// established there, so such a pass never re-points.</param>
     /// <param name="logger">Diagnostics.</param>
     public static IObservable<Decision> Reconcile(
         IMessageHub hub,
         PackageManifest candidate,
         PackageManifest record,
-        IReadOnlySet<string> listedRepositories,
+        IReadOnlySet<string>? listedRepositories,
         ILogger? logger)
     {
         ArgumentNullException.ThrowIfNull(hub);
+        if (listedRepositories is null)
+            return Observable.Return(new Decision(Outcome.NotApplicable,
+                "this pass reads one repository's listing, not the registry's whole listing"));
         var access = hub.ServiceProvider.GetRequiredService<AccessService>();
         var partition = PackageInstaller.TargetPartitionOf(candidate.Id, candidate);
         var configPath = GitHubSyncService.ConfigPath(partition);
@@ -213,6 +237,8 @@ public static class SyncSourceFollowsPublication
                         return resolver.IsArchived(read.Config!.RepositoryUrl!, read.CreatedBy)
                             .Take(1)
                             .DefaultIfEmpty(null)
+                            // Bounded: an unanswered GitHub read is "unknown", which re-points nothing.
+                            .Timeout(ReadBudget, Observable.Return<bool?>(null))
                             .Select(archived => (Decision: Decide(candidate, record, read.Config, listedRepositories, archived), Archived: archived));
                     })
                     .SelectMany(x => x.Decision.Repoints
@@ -229,6 +255,10 @@ public static class SyncSourceFollowsPublication
             });
     }
 
+    /// <summary>The bound on each read this check makes (the config, GitHub's archived flag). The
+    /// update lane runs on a cold pod at boot too; a stalled read must cost this, never the pass.</summary>
+    public static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(15);
+
     private sealed record ConfigRead(GitHubSyncConfig? Config, string? CreatedBy);
 
     /// <summary>The primary config, read as System (<c>_GitSync</c> nodes are RLS-filtered). Null config when absent.</summary>
@@ -239,12 +269,15 @@ public static class SyncSourceFollowsPublication
             return Observable.Return(new ConfigRead(null, null));
         return access.RunAsSystem(() => storage.Read(configPath, hub.JsonSerializerOptions).Take(1))
             .Select(node => new ConfigRead(node?.ContentAs<GitHubSyncConfig>(hub.JsonSerializerOptions), node?.CreatedBy))
-            .DefaultIfEmpty(new ConfigRead(null, null));
+            .DefaultIfEmpty(new ConfigRead(null, null))
+            // Bounded: an unanswered read decides nothing (no config ⇒ NotApplicable ⇒ the lane holds as before).
+            .Timeout(ReadBudget, Observable.Return(new ConfigRead(null, null)));
     }
 
     private static IObservable<Decision> Said(Decision decision, PackageManifest candidate, ILogger? logger)
     {
-        if (decision.Outcome is Outcome.LeftListedSource or Outcome.LeftUnrelatedSource)
+        if (decision.Outcome is Outcome.LeftListedSource or Outcome.LeftUnrelatedSource
+            or Outcome.LeftUnidentifiedSource or Outcome.LeftTwoWaySource)
             logger?.LogInformation("[SyncFollowsPublication] {Id}: {Reason}.", candidate.Id, decision.Reason);
         return Observable.Return(decision);
     }

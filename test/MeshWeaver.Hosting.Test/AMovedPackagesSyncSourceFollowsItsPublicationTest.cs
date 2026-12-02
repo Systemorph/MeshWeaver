@@ -47,7 +47,7 @@ public class SyncSourceFollowsPublicationRuleTest
     {
         RepositoryUrl = url, Subdirectory = subdirectory, Branch = "main",
         LastSyncCommitSha = "1111", LastAttemptedCommitSha = "1111",
-        TwoWay = true, Ignore = ["*.tmp"],
+        Direction = SyncDirection.ImportOnly, Ignore = ["*.tmp"],
     };
 
     private static readonly IReadOnlySet<string> ListsNewOnly =
@@ -121,6 +121,22 @@ public class SyncSourceFollowsPublicationRuleTest
     }
 
     [Fact]
+    public void ATwoWaySource_IsNeverMovedUnattended()
+    {
+        var d = SyncSourceFollowsPublication.Decide(Candidate(), Record(Old), Sync(Old) with { TwoWay = true }, ListsNewOnly, true);
+        Assert.Equal(SyncSourceFollowsPublication.Outcome.LeftTwoWaySource, d.Outcome);
+    }
+
+    [Fact]
+    public void AnUnidentifiableSourceUrl_IsLeftAlone_AndSaysSo()
+    {
+        var d = SyncSourceFollowsPublication.Decide(Candidate(), Record(Old), Sync("not-a-repository"), ListsNewOnly, true);
+        Assert.Equal(SyncSourceFollowsPublication.Outcome.LeftUnidentifiedSource, d.Outcome);
+        Assert.Contains("could not be identified", d.Reason);
+        Assert.DoesNotContain("registry also lists", d.Reason);
+    }
+
+    [Fact]
     public void ARepointWritesRepositoryAndFolder_ClearsTheOldBaselines_AndKeepsEverythingElse()
     {
         var current = Sync(Old);
@@ -131,7 +147,7 @@ public class SyncSourceFollowsPublicationRuleTest
         Assert.Null(after.LastSyncCommitSha);
         Assert.Null(after.LastAttemptedCommitSha);
         Assert.Equal("main", after.Branch);
-        Assert.True(after.TwoWay);
+        Assert.Equal(SyncDirection.ImportOnly, after.Direction);
         Assert.Equal(["*.tmp"], after.Ignore!);
     }
 }
@@ -185,6 +201,12 @@ public class AMovedPackagesSyncSourceFollowsItsPublicationTest(ITestOutputHelper
         await Sync.ReimportAtCommit(space, CommitA, UserId).Timeout(TestTimeouts.CrossSilo).Await(ct);
         await ConfigWhen(c => c.LastSyncCommitSha == CommitA, ct);
         await WriteRecord(ct);
+
+        // ── a pass that reads one repository's listing (a bound pass) cannot establish rule 3: no write ──
+        var bound = await SyncSourceFollowsPublication.Reconcile(Mesh, Candidate(), await Record(ct), null, null)
+            .Timeout(TestTimeouts.Convergence).Await(ct);
+        Assert.Equal(SyncSourceFollowsPublication.Outcome.NotApplicable, bound.Outcome);
+        Assert.Equal(OldRepo, (await ConfigWhen(_ => true, ct)).RepositoryUrl);
 
         // ── the unattended update lane: the sync source names the archived old home ──
         var first = await UpdatePass(ct);
