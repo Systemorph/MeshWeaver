@@ -4,6 +4,7 @@ using System.Reactive.Concurrency;
 using System.Reactive.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using MeshWeaver.Messaging;
 using MeshWeaver.PluginCatalog;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -57,7 +58,8 @@ public class AFlagRetireReadRidesOutABootTimeoutTest
 
         var result = await DeclaredDisabledRetirement
             .RetryTransientRead(read, logger, attempts: 3, NoPause, ImmediateScheduler.Instance)
-            .Timeout(TimeSpan.FromSeconds(10));
+            .Timeout(TimeSpan.FromSeconds(10))
+            .Await(TestContext.Current.CancellationToken);
 
         result.Should().Be("records");
         calls().Should().Be(2, "one timed-out attempt, then the one that answered");
@@ -76,7 +78,8 @@ public class AFlagRetireReadRidesOutABootTimeoutTest
 
         var act = async () => await DeclaredDisabledRetirement
             .RetryTransientRead(read, logger, attempts: 3, NoPause, ImmediateScheduler.Instance)
-            .Timeout(TimeSpan.FromSeconds(10));
+            .Timeout(TimeSpan.FromSeconds(10))
+            .Await(TestContext.Current.CancellationToken);
 
         var thrown = await act.Should().ThrowAsync<TimeoutException>();
         thrown.Which.Message.Should().Contain("on any of 3 attempt(s)",
@@ -100,7 +103,8 @@ public class AFlagRetireReadRidesOutABootTimeoutTest
 
         var act = async () => await DeclaredDisabledRetirement
             .RetryTransientRead(Read, logger, attempts: 3, NoPause, ImmediateScheduler.Instance)
-            .Timeout(TimeSpan.FromSeconds(10));
+            .Timeout(TimeSpan.FromSeconds(10))
+            .Await(TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<InvalidOperationException>();
         Volatile.Read(ref calls).Should().Be(1, "an unreadable record is a real fault, decided over at once");
