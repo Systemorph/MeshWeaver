@@ -1292,18 +1292,14 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
 
         EnsureActivationStarted();
 
-        // Apply user identity from Orleans RequestContext to the delivery up-front.
-        var userId = RequestContext.Get("UserId") as string;
-        var userName = RequestContext.Get("UserName") as string;
-        if (!string.IsNullOrEmpty(userId) &&
-            (delivery.AccessContext == null || delivery.AccessContext.ObjectId != userId))
-        {
-            delivery = delivery.SetAccessContext(new AccessContext
-            {
-                ObjectId = userId,
-                Name = userName ?? userId
-            });
-        }
+        // 🚨 THE DELIVERY'S OWN IDENTITY IS THE ONLY ONE. Its AccessContext crossed the silo boundary
+        // inside the envelope; nothing ambient on the call (an Orleans RequestContext value) is a
+        // statement about THIS delivery. Such a value belongs to the calling FLOW, and a flow is
+        // reused — a hub drain routes many turns on one flow, a shared emission runs many callers'
+        // continuations on one thread — so it can name whoever that flow carried before. This used to
+        // REPLACE the envelope's identity with RequestContext "UserId" whenever the two differed.
+        // Pinned by ARemoteGrainCallCarriesOnlyItsOwnIdentityTest;
+        // Doc/Architecture/AccessContextPropagation → "A turn inherits nothing".
 
         // #6623: remember, for the life of this activation, that a PERSON reached it. Sticky by
         // design — see TryRetire for the one decision it feeds.

@@ -3,6 +3,7 @@ using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Text.RegularExpressions;
 using MeshWeaver.Mesh;
+using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
@@ -108,7 +109,17 @@ internal sealed class CompletionUsageIndex(IMessageHub hub, ILogger logger) : ID
         // Held in `build` so the scan dies with its owner instead of outliving the request into
         // teardown; the CAS on `building` guarantees the previous scan has terminated before the
         // next one is assigned here.
-        build.Disposable = mesh.Query<MeshNode>(MeshQueryRequest.FromQuery(MeshWideQuery.Declare($"nodeType:Code limit:{MaxNodes}")))
+        //
+        // 🚨 ONE corpus serves EVERY user's completions, so it is read as NOBODY in particular: the
+        // published cells (an explicit Anonymous viewer), never as whichever user's keystroke found
+        // it stale. Read as that user, one person's private cells ranked everyone else's
+        // completions for the next 30 minutes. And the scan (its Throttle timer included) is
+        // started flow-free, so nothing of that keystroke's flow rides it
+        // (Doc/Architecture/AccessContextPropagation → "A long-lived timer inherits nothing").
+        build.Disposable = FlowFree.Create(() => mesh.Query<MeshNode>(MeshQueryRequest
+                .FromQuery(MeshWideQuery.Declare($"nodeType:Code limit:{MaxNodes}"))
+                .ForViewer(WellKnownUsers.Anonymous)
+                .AsPublicListing())
             .Scan(ImmutableDictionary<string, MeshNode>.Empty, (map, change) =>
             {
                 if (change.ChangeType is QueryChangeType.Initial or QueryChangeType.Reset)
@@ -148,7 +159,7 @@ internal sealed class CompletionUsageIndex(IMessageHub hub, ILogger logger) : ID
                     logger.LogDebug(ex, "Completion usage corpus query failed — ranking without the corpus prior");
                     builtAt = DateTimeOffset.UtcNow;
                     Interlocked.Exchange(ref building, 0);
-                });
+                }));
     }
 
     /// <summary>

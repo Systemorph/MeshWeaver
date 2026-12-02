@@ -4,9 +4,13 @@ using Orleans.Runtime;
 namespace MeshWeaver.Hosting.Orleans;
 
 /// <summary>
-/// Incoming grain call filter that logs the user identity propagated via Orleans RequestContext.
-/// The client side sets "UserId" and "UserName" in RequestContext before each grain call.
-/// This filter reads them on the silo side for diagnostics and verification.
+/// Incoming grain call filter: traces application grain calls at Debug and absorbs the shutdown
+/// <see cref="NullReferenceException"/> of Orleans' own streaming grains.
+///
+/// <para>🚨 It reads NO identity. The caller's identity rides the delivery envelope
+/// (<c>IMessageDelivery.AccessContext</c>); an Orleans <c>RequestContext</c> value belongs to the
+/// calling flow and may be left over from an earlier call, so nothing in the mesh writes or trusts
+/// one for identity (ARemoteGrainCallCarriesOnlyItsOwnIdentityTest).</para>
 /// </summary>
 public class AccessContextGrainCallFilter(ILogger<AccessContextGrainCallFilter> logger)
     : IIncomingGrainCallFilter
@@ -16,24 +20,11 @@ public class AccessContextGrainCallFilter(ILogger<AccessContextGrainCallFilter> 
     {
         try
         {
-            var userId = RequestContext.Get("UserId") as string;
-            var userName = RequestContext.Get("UserName") as string;
-
-            // Skip Orleans system grains — they don't carry user identity and
-            // they fire continuously (memorystreamqueue Dequeue, sys.svc.stream.agent
-            // InvokeCallbackAsync — 8 agents × ~10 polls/sec = 80+ log lines/sec
-            // at Debug, drowning out the application traces this filter exists to
-            // expose. Application grains start with a node-path prefix (e.g.
-            // `rbuergi/...`); system grains start with `sys.` or `memorystreamqueue`.
+            // Skip Orleans system grains — they fire continuously (memorystreamqueue Dequeue,
+            // sys.svc.stream.agent InvokeCallbackAsync) and would drown the application traces.
             if (logger.IsEnabled(LogLevel.Debug) && !IsSystemGrain(context))
-            {
-                logger.LogDebug(
-                    "GrainCallFilter: grain={Grain}, method={Method}, userId={UserId}, userName={UserName}",
-                    context.TargetId,
-                    context.MethodName,
-                    userId ?? "(none)",
-                    userName ?? "(none)");
-            }
+                logger.LogDebug("GrainCallFilter: grain={Grain}, method={Method}",
+                    context.TargetId, context.MethodName);
 
             await context.Invoke();
         }
@@ -47,8 +38,7 @@ public class AccessContextGrainCallFilter(ILogger<AccessContextGrainCallFilter> 
     }
 
     /// <summary>
-    /// True for Orleans system grains that fire continuously and don't carry
-    /// user identity — memory-stream pulling agents, queue grains, lifecycle
+    /// True for Orleans system grains that fire continuously — memory-stream pulling agents, queue grains, lifecycle
     /// grains. Filter skips logging these to keep Debug traces readable.
     /// </summary>
     private static bool IsSystemGrain(IIncomingGrainCallContext context)

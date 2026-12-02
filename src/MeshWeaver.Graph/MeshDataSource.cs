@@ -1073,7 +1073,10 @@ public static class MeshDataSourceExtensions
                         armed = true;
                     }
 
-                    window.Disposable = (scheduler is null ? Observable.Timer(interval) : Observable.Timer(interval, scheduler))
+                    // Flow-free: the window batches every later trigger too (other users' edits on
+                    // this node), and the save it emits is the hub's own identity-free self-write —
+                    // it must not run under the flow of whichever trigger opened it (FlowFree).
+                    window.Disposable = Observable.Timer(interval, scheduler ?? FlowFree.Default)
                         .Subscribe(__ =>
                         {
                             // Closed BEFORE it emits: a trigger that lands while the downstream runs opens the next window.

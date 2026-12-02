@@ -763,6 +763,26 @@ A post with no resolved identity is then refused, or posts as System on a System
 
 Pinned by `AHubTurnInheritsNoPreviousUsersIdentityTest` (Messaging.Hub.Test) and `AGrainHubTurnInheritsNoPreviousUsersIdentityTest` (Orleans.Test). The Orleans test covers a grain-hosted hub reached through hosted-hub routing on a co-hosted silo.
 
+## A long-lived timer inherits nothing
+
+The same capture happens to anything that OUTLIVES the request that created it. A `System.Threading.Timer`, and so every Rx default-scheduler timer (`Observable.Interval`, `Timer`, `Throttle`, `Delay`, `Sample`), and a started `Thread`, and so an `EventLoopScheduler`'s loop thread, capture the creating flow's `ExecutionContext` and run every later callback under it. A singleton first touched inside carol's request, or a hub-lifetime ticker started in carol's turn, then runs for the rest of its life as carol. A callback that posts without an explicit identity is stamped carol by the post pipeline, even when it is serving bob.
+
+The rule:
+
+- **Anything that outlives its creating request is created flow-free**, through `FlowFree` (Messaging.Hub): `FlowFree.EventLoop(name)` starts the loop thread at construction with flow suppressed; `FlowFree.Default` and `scheduler.WithoutCallerFlow()` are schedulers whose work items and timers capture nothing; `FlowFree.Create(...)` and `FlowFree.Run(...)` wrap any other construction (`new Timer`, `new Thread`, a `Task.Run` loop).
+- **A callback that must act as somebody names that identity explicitly**: `ImpersonateAsSystem`, `ImpersonateAsHub`, or a caller captured from the delivery. With no identity the post is refused, which is the correct answer for work that serves nobody in particular.
+- **A per-request timer needs nothing.** A timeout or a retry delay inside one request's own chain serves the same caller, so inheriting that caller is correct.
+
+Pinned by `ALongLivedTimerNeverActsAsTheUserWhoseFlowCreatedItTest` (Messaging.Hub.Test). Its first fact measures the hazard: a raw Rx timer created in carol's turn ticks as carol. If that ever stops holding, the other facts prove nothing and must be rebuilt.
+
+## A remote grain call carries only its envelope's identity
+
+A delivery that crosses silos carries its identity in the envelope, `IMessageDelivery.AccessContext`, and the grain-side turn runs as exactly that. Nothing ambient on the call decides it. An Orleans `RequestContext` value is an `AsyncLocal` of the CALLING flow: it outlives the call that wrote it and rides every later grain call that flow makes. A hub drain routes many turns on one flow, and a shared emission runs many callers' continuations on one thread, so such a value can name whoever the flow carried before.
+
+The router therefore writes no identity into `RequestContext`, and `MessageHubGrain.DeliverMessage` never reads one. It used to replace the envelope's identity with `RequestContext["UserId"]` whenever the two differed.
+
+Pinned by `ARemoteGrainCallCarriesOnlyItsOwnIdentityTest` (Orleans.Test, two silos; every call is made from both silos, so one leg always crosses silos).
+
 ## Shared emissions arrive as the reader
 
 A cached, replayed observable that several callers share answers all of them from ONE emission on ONE thread, for example `PartitionRegistry.GetPartition` (one `Replay(1).RefCount()` query per namespace). A continuation that writes or posts on that emission would act as whichever identity the emitting thread carries. Two rules apply:

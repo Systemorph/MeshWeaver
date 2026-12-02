@@ -651,12 +651,15 @@ public record MeshNodeTypeSource : TypeSourceWithType<MeshNode, MeshNodeTypeSour
             // Same severable-indirection idiom as the console-capture fix pinned by
             // ConsoleCaptureExecutionContextLeakTest.
             var cell = _flushCell;
-            _debounceTimer = new Timer(static state =>
+            // 🚨 Created FLOW-FREE: the flush writes and announces EVERY caller's queued saves, so it
+            // must not run under the flow of whichever caller re-armed the debounce last
+            // (Doc/Architecture/AccessContextPropagation → "A long-lived timer inherits nothing").
+            _debounceTimer = FlowFree.Create(() => new Timer(static state =>
             {
                 // Null once the source is torn down (FlushOnDispose severs the cell), so a
                 // queued-but-disposed timer that still fires is a no-op instead of a resurrection.
                 if (state is FlushCell { Target: { } src }) src.RunDebouncedFlush();
-            }, cell, DebounceInterval, Timeout.InfiniteTimeSpan);
+            }, cell, DebounceInterval, Timeout.InfiniteTimeSpan));
         }
     }
 
