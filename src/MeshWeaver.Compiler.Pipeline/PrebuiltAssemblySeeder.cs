@@ -951,6 +951,45 @@ public static class PrebuiltAssemblySeeder
     }
 
     /// <summary>
+    /// 🚨 <b>How loudly the stale-adoption bound (Memex#668) is reported for one decline</b> — pure, so
+    /// the level is pinned (<c>StaleBoundLogLevelTest</c>) rather than read out of an Rx pipeline.
+    /// Called only for a bundle that is same-MAJOR but past the bound, i.e. one
+    /// <see cref="DecideAfterStaleDecline"/> was asked about with <c>bundleAdoptable: false</c>
+    /// BECAUSE of the bound.
+    ///
+    /// <para>The bound refuses ONE thing: adopting these bytes as the last build the mesh holds. It
+    /// therefore changes the outcome only where <see cref="DecideAfterStaleDecline"/> would
+    /// otherwise have answered <see cref="StaleDeclineAction.AdoptBundle"/>. Everywhere else — the
+    /// live build resolves here, or a compile is in flight on a compiling mesh, or the record claims
+    /// no build — the bundle is declined exactly as it would have been within the bound, and the
+    /// decline line already prints the distance and the bound: <see cref="LogLevel.None"/>, no
+    /// further line. Where the bound DID refuse an adoption: <see cref="LogLevel.Warning"/> when a
+    /// compile of the current source follows (the type converges; that is the bound working), and
+    /// <see cref="LogLevel.Critical"/> when nothing can serve the type (said by the unservable
+    /// branch, with the bound's reason).</para>
+    ///
+    /// <para>Measured (MeshWeaver#8744, #8745, 2026-12-02): the line used to be said at Error before
+    /// any of this was known — 741 Errors in five hours on one instance, every one followed by
+    /// "compiling instead", zero unservable. An Error that needs no action trains the reader to
+    /// skip the Errors that do.</para>
+    /// </summary>
+    /// <param name="observed">The owner's current definition.</param>
+    /// <param name="liveBuildResolvesHere">The record's build loads on this process.</param>
+    /// <param name="canCompileLocally">This mesh compiles module content for this partition.</param>
+    public static LogLevel StaleBoundLogLevel(
+        NodeTypeDefinition observed, bool liveBuildResolvesHere, bool canCompileLocally)
+    {
+        ArgumentNullException.ThrowIfNull(observed);
+        if (DecideAfterStaleDecline(observed, liveBuildResolvesHere, canCompileLocally, bundleAdoptable: true)
+            is not StaleDeclineAction.AdoptBundle)
+            return LogLevel.None;
+        return DecideAfterStaleDecline(observed, liveBuildResolvesHere, canCompileLocally, bundleAdoptable: false)
+            is StaleDeclineAction.Unservable
+            ? LogLevel.Critical
+            : LogLevel.Warning;
+    }
+
+    /// <summary>
     /// 🚨 <b>A stale-source decline must never leave a DANGLING record</b> (measured on
     /// memex.systemorph.com, 2026-09-08). The decline-before-writing branch below leaves "the live
     /// build's coordinates in place" on the reasoning that the live build is serving. On a pod
@@ -1454,15 +1493,13 @@ public static class PrebuiltAssemblySeeder
                 distance, boundText);
             // Memex#668 — a version-compatible bundle further behind the live source than the
             // stale-adoption bound is NOT adopted as the last build either: same MAJOR is not a
-            // licence to serve an arbitrarily old program. Said at Error, with the bound.
-            if (tooFarBehind)
-                logger?.LogError(
-                    "Prebuilt assembly for {NodeTypePath} will NOT be adopted as a stale-but-serving "
-                    + "build (Memex#668): bundle module version {Adopted} over current {Current} is "
-                    + "{Distance}, past the stale-adoption {Bound}. A build of the current source lifts it.",
-                    nodeTypePath, ModuleVersionCompatibility.Display(moduleVersion),
-                    ModuleVersionCompatibility.Display(observed.CurrentModuleVersion),
-                    distance, boundText);
+            // licence to serve an arbitrarily old program. The decline line above already names
+            // the distance and the bound; WHETHER the bound changed anything is only known once
+            // AfterStaleDeclineObserved has probed the live build and the compile path, so the
+            // bound's own line is said there, at the level its consequence earns
+            // (StaleBoundLogLevel — MeshWeaver#8744/#8745: said here unconditionally at Error, it
+            // fired 741 times in five hours on one instance whose every decline was followed by a
+            // compile of the current source, and nothing was ever unservable).
             return AfterStaleDeclineObserved(
                 hub, workspace, store, observed, nodeTypePath, logger,
                 // Memex#668 — the refusal keeps its REASON: a same-MAJOR bundle past the bound is
@@ -1903,6 +1940,17 @@ public static class PrebuiltAssemblySeeder
             var action = DecideAfterStaleDecline(
                 observed, liveBuildResolvesHere, canCompileLocally,
                 bundleAdoptable: adoptAnyway is not null);
+            // Memex#668 / MeshWeaver#8744 — the bound's line, at the level its consequence earns.
+            // Critical (unservable) is said by the Unservable case below with the bound's reason.
+            if (pastBound is not null
+                && StaleBoundLogLevel(observed, liveBuildResolvesHere, canCompileLocally) == LogLevel.Warning)
+                logger?.LogWarning(
+                    "Prebuilt assembly for {NodeTypePath} would have been adopted as a stale-but-serving "
+                    + "build, but is NOT (Memex#668): {PastBound}. {Next}",
+                    nodeTypePath, pastBound,
+                    action is StaleDeclineAction.DispatchCompile
+                        ? "A compile of the current source is dispatched instead."
+                        : "The record is left as it is; a build of the current source lifts it.");
             switch (action)
             {
                 case StaleDeclineAction.KeepLiveBuild:

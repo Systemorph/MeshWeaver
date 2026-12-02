@@ -1463,7 +1463,17 @@ The rule (`StaleAdoptionBound`, policy `stale-adoption-bound` in
   source is compiled — **if that compile fails the type has no build, by design**: an arbitrarily
   old program must not keep running behind a red compile. On a mesh that cannot compile the
   coordinates are kept, the execute-time gate refuses them, and the type reads `Unavailable`
-  with the notice. Each refusal logs at **Error** with both versions, the distance and the bound.
+  with the notice. Each refusal of a SERVING build logs at **Error** with both versions, the
+  distance and the bound.
+- **A bundle the seeder declines is not a refusal of a serving build**, so it is said at the level
+  its consequence earns (`PrebuiltAssemblySeeder.StaleBoundLogLevel`, MeshWeaver#8744/#8745). The
+  decline warning always prints the distance and the bound. The bound refuses only one thing there
+  — adopting the bytes as the last build — so it adds a line only where that adoption would
+  otherwise have happened: **Warning** when a compile of the current source follows, **Critical**
+  when nothing can serve the type. Where the live build serves here or a compile is already in
+  flight, the bound changed nothing and adds nothing. Until 2026-12-02 the seeder said it at Error
+  before any of that was known — 741 Errors in five hours on one instance, every one followed by a
+  compile, none unservable.
 - **Within the bound it keeps serving, loudly**: the judgement's warning carries the distance and
   the bound, and `bake-report`'s live record census prints `STALE-BUT-SERVING: …` on every reading
   (per partition, the furthest distance, how many are past the bound) — `none` is printed as such.
