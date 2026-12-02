@@ -64,6 +64,15 @@ public class StaleBoundLogLevelTest
             StaleBoundLogLevel(ClaimingABuild(CompilationStatus.Compiling),
                 liveBuildResolvesHere: false, canCompileLocally: false));
 
+    /// <summary>A record that claims no build, on a compiling mesh: within the bound the bundle
+    /// WOULD have been adopted, so the bound refused an adoption — a Warning; the record is left
+    /// and the source compile path builds it.</summary>
+    [Fact]
+    public void NoBuildClaimed_BoundRefusedAnAdoption_Warning()
+        => Assert.Equal(LogLevel.Warning,
+            StaleBoundLogLevel(new NodeTypeDefinition { CompilationStatus = CompilationStatus.Ok },
+                liveBuildResolvesHere: false, canCompileLocally: true));
+
     /// <summary>Nothing can serve the type: the one case that stays at Critical (said by the
     /// unservable branch with the bound's reason).</summary>
     [Fact]
@@ -78,7 +87,11 @@ public class StaleBoundLogLevelTest
         foreach (var status in Enum.GetValues<CompilationStatus>())
             foreach (var resolves in new[] { true, false })
                 foreach (var compiles in new[] { true, false })
+                {
                     Assert.NotEqual(LogLevel.Error,
                         StaleBoundLogLevel(ClaimingABuild(status), resolves, compiles));
+                    Assert.NotEqual(LogLevel.Error,
+                        StaleBoundLogLevel(new NodeTypeDefinition { CompilationStatus = status }, resolves, compiles));
+                }
     }
 }

@@ -960,11 +960,13 @@ public static class PrebuiltAssemblySeeder
     /// <para>The bound refuses ONE thing: adopting these bytes as the last build the mesh holds. It
     /// therefore changes the outcome only where <see cref="DecideAfterStaleDecline"/> would
     /// otherwise have answered <see cref="StaleDeclineAction.AdoptBundle"/>. Everywhere else — the
-    /// live build resolves here, or a compile is in flight on a compiling mesh, or the record claims
-    /// no build — the bundle is declined exactly as it would have been within the bound, and the
+    /// live build resolves here, or a compile is in flight on a compiling mesh — the bundle is
+    /// declined exactly as it would have been within the bound, and the
     /// decline line already prints the distance and the bound: <see cref="LogLevel.None"/>, no
     /// further line. Where the bound DID refuse an adoption: <see cref="LogLevel.Warning"/> when a
-    /// compile of the current source follows (the type converges; that is the bound working), and
+    /// compile of the current source follows (the type converges; that is the bound working) or the
+    /// record is left as it is (it claims no build, or a compile is in flight on a mesh that does
+    /// not compile), and
     /// <see cref="LogLevel.Critical"/> when nothing can serve the type (said by the unservable
     /// branch, with the bound's reason).</para>
     ///
