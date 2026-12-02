@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Reactive;
+using System.Reactive.Concurrency;
 using System.Reactive.Linq;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Mesh;
@@ -419,7 +420,7 @@ public static class DeclaredDisabledRetirement
     {
         if (composition.Retired.Count == 0)
             return Observable.Return(Outcome.Empty);
-        return ReadInstalled(hub)
+        return RetryTransientRead(() => ReadInstalled(hub), logger, ReadAttempts, ReadBackoff, Scheduler.Default)
             .SelectMany(installed => Act(hub, installed, Decide(installed, composition.Retired), logger, settleBudget))
             .Catch((Exception ex) =>
             {
@@ -428,6 +429,55 @@ public static class DeclaredDisabledRetirement
                     + "Nothing further was retired; the next boot decides again.", ex.Message);
                 return Observable.Return(Outcome.Empty);
             });
+    }
+
+    /// <summary>How many times one boot reads the install records before it gives up (#8747).</summary>
+    internal const int ReadAttempts = 3;
+
+    /// <summary>The pause before read attempt <c>n + 1</c>, given that <c>n</c> attempts timed out.</summary>
+    internal static TimeSpan ReadBackoff(int failed) => TimeSpan.FromSeconds(5 * Math.Pow(2, failed - 1));
+
+    /// <summary>
+    /// 🚨 A read that TIMED OUT is re-asked; it is not this boot's verdict (#8747). At a pod's boot,
+    /// during a roll, the owners of the install records are still activating on other silos: on the
+    /// public instance, 2026-12-02 09:36Z, the install-record read timed out after its 30 s budget
+    /// while the process itself was healthy (liveness ticks at 10.00 s, nothing queued on the
+    /// pool) and 51 other reads on that pod timed out the same way in the same eight minutes. Giving up on
+    /// the first timeout logged an Error and left every flag-declared-off package installed until
+    /// the NEXT boot. Each timed-out attempt is a Warning naming the attempt; only the last one
+    /// fails the read, and the caller reports that at Error. Anything other than a
+    /// <see cref="TimeoutException"/> is not transient (an unreadable record is a real fault, and the
+    /// dependency picture must not be decided over it) and fails at once. The read is read-only, so
+    /// repeating it is safe; nothing that WRITES is retried here. Cold: each attempt re-subscribes
+    /// <paramref name="read"/>.
+    /// </summary>
+    /// <typeparam name="T">What the read emits.</typeparam>
+    /// <param name="read">Cold factory for one attempt.</param>
+    /// <param name="logger">Receives one Warning per timed-out attempt that is retried.</param>
+    /// <param name="attempts">Total attempts, including the first; below 1 means one.</param>
+    /// <param name="backoff">The pause before the next attempt, given how many have failed (1-based).</param>
+    /// <param name="scheduler">Schedules the pause.</param>
+    internal static IObservable<T> RetryTransientRead<T>(
+        Func<IObservable<T>> read, ILogger logger, int attempts, Func<int, TimeSpan> backoff, IScheduler scheduler)
+    {
+        var total = Math.Max(1, attempts);
+
+        IObservable<T> Attempt(int number) => Observable.Defer(read)
+            .Catch((TimeoutException ex) =>
+            {
+                if (number >= total)
+                    return Observable.Throw<T>(new TimeoutException(
+                        $"the install records did not answer within {ActivationRecycle.ReadBudget.TotalSeconds:0} s "
+                        + $"on any of {total} attempt(s)", ex));
+                var pause = backoff(number);
+                logger.LogWarning(
+                    "[FlagRetire] the install records did not answer within {Budget:0} s (attempt {Attempt}/{Total}) — "
+                    + "their owners are still activating; asking again in {Pause:0.#} s.",
+                    ActivationRecycle.ReadBudget.TotalSeconds, number, total, pause.TotalSeconds);
+                return Observable.Timer(pause, scheduler).SelectMany(_ => Attempt(number + 1));
+            });
+
+        return Attempt(1);
     }
 
     /// <summary>The install records, read authoritatively: the listing names the record paths; each
