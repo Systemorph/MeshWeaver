@@ -103,7 +103,14 @@ public static class PackageUninstallExecutor
                 .Timeout(ActivationRecycle.ReadBudget))
             // CQRS: the listing names which requests exist; each one's STATUS is read from its own
             // node — a listing's content trails the write that moved the request on.
-            .SelectMany(change => change.Items.Select(n => n.Path).ToObservable()
+            // 🚨 …but never a FLAG retire's (MeshWeaver#8741 follow-up): it is not counted below
+            // whatever its status, and its attempts pile up (~240 on the public instance, one
+            // identity with 177 attempts) — reading each one held a stream, and so a hub, per
+            // historical attempt, re-delivered to every one at each silo stop. Its id says what it
+            // is (DeclaredDisabledRetirement.RequestIdFor), so it is skipped before any read.
+            .SelectMany(change => change.Items
+                .Where(n => !IsFlagRetireId(n.Id))
+                .Select(n => n.Path).ToObservable()
                 .Select(p => access.RunAsSystem(() => hub.GetMeshNodeStream(p).Take(1).Timeout(ActivationRecycle.ReadBudget))
                     .Select(n => n.ContentAs<PackageUninstallRequest>(hub.JsonSerializerOptions))
                     .Catch((Exception _) => Observable.Empty<PackageUninstallRequest?>()))
@@ -124,6 +131,11 @@ public static class PackageUninstallExecutor
                     .Select(installed => uninstalled.Except(installed.Select(m => m.Id))))
             .Catch((Exception _) => Observable.Return(ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase)));
     }
+
+    /// <summary>Whether a request id is a flag retire's (<see cref="DeclaredDisabledRetirement.RequestIdFor"/>). Pure.</summary>
+    /// <param name="id">A request id.</param>
+    internal static bool IsFlagRetireId(string? id) =>
+        id is not null && id.StartsWith(DeclaredDisabledRetirement.RequestPrefix + "-", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The table a stored path belongs to: its satellite segment (<c>_Access</c>, …) or
     /// <c>mesh_nodes</c>. Pure.</summary>
