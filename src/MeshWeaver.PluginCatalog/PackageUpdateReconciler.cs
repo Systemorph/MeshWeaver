@@ -91,10 +91,16 @@ internal static class PackageUpdateReconciler
         // may compile node types. The boot caller runs this on a cold pod, where a parallel
         // fan-out is how you saturate it — the same call InstanceAutoRegistrationService.InstallAll
         // already makes for the identical reason.
+        // The repositories the listing names — what tells a source somebody CHOSE (one the registry
+        // lists) from one a moved package left behind (SyncSourceFollowsPublication).
+        // 🚨 Only a pass that reads the registry's WHOLE listing (unbound) can say "the registry lists
+        // that repository for no package"; a bound pass reads one watched repository and never
+        // re-points (null).
+        IReadOnlySet<string>? listed = binding is null ? SyncSourceFollowsPublication.ListedRepositories(candidates) : null;
         return DeclaredDisabledRetirement.RetiringInstalls(hub, logger)
             .SelectMany(retiring => candidates
                 .Select(pkg => ReconcileOne(
-                    hub, storage, meshService, accessService, source, sourceRef, pkg, provenance, logger, binding, retiring))
+                    hub, storage, meshService, accessService, source, sourceRef, pkg, provenance, logger, binding, retiring, listed))
                 .ToObservable()
                 .Concat()
                 .DefaultIfEmpty(Unit.Default)
@@ -112,7 +118,8 @@ internal static class PackageUpdateReconciler
         string provenance,
         ILogger? logger,
         InstallOriginBinding? binding,
-        DeclaredDisabledRetirement.RetireState retiring)
+        DeclaredDisabledRetirement.RetireState retiring,
+        IReadOnlySet<string>? listed)
     {
         var recordPath = $"{PackageInstaller.InstalledPartition}/{pkg.Id}";
         return storage.Read(recordPath, hub.JsonSerializerOptions)
@@ -131,7 +138,7 @@ internal static class PackageUpdateReconciler
                 : DeclaredDisabledRetirement.IsRetiring(record, retiring)
                     ? Skip(pkg, retiring, logger)
                 : Decide(hub, meshService, accessService, source, sourceRef, pkg, record, recordPath,
-                    provenance, logger, binding));
+                    provenance, logger, binding, listed));
     }
 
     private static IObservable<Unit> Skip(PackageManifest pkg, DeclaredDisabledRetirement.RetireState retiring, ILogger? logger)
@@ -156,7 +163,8 @@ internal static class PackageUpdateReconciler
         string recordPath,
         string provenance,
         ILogger? logger,
-        InstallOriginBinding? binding)
+        InstallOriginBinding? binding,
+        IReadOnlySet<string>? listed)
     {
         // 🚨 A LISTING without a hash is not evidence of a change — it is the ABSENCE of evidence,
         // and the two must not be confused. Without a `manifest.lock` the source states no content
@@ -238,7 +246,7 @@ internal static class PackageUpdateReconciler
         // before the floor gate, so a foreign candidate cannot even stamp a hold on the record.
         if (binding is null)
             return DecideBound(hub, meshService, accessService, source, sourceRef, pkg, record, recordPath,
-                provenance, logger);
+                provenance, logger, listed);
         // A pinned package is skipped on a bound pass, BEFORE the floor gate: nothing moves for it, so
         // nothing is bound, refused, held or dispatched. Handing it to DecideBound would let a candidate
         // from ANY watched repository — a foreign one included — stamp or clear HeldUpdate and dispatch
@@ -255,7 +263,7 @@ internal static class PackageUpdateReconciler
             .SelectMany(bound => bound is null
                 ? Observable.Return(Unit.Default)
                 : DecideBound(hub, meshService, accessService, source, sourceRef, pkg, bound, recordPath,
-                    provenance, logger));
+                    provenance, logger, listed));
     }
 
     /// <summary>
@@ -393,7 +401,8 @@ internal static class PackageUpdateReconciler
         PackageManifest record,
         string recordPath,
         string provenance,
-        ILogger? logger)
+        ILogger? logger,
+        IReadOnlySet<string>? listed)
     {
         // 🚨 policy package-min-mesh-version — the candidate is USABLE here only if the running
         // platform satisfies its declared floor. A held candidate is neither applied nor offered:
@@ -418,7 +427,7 @@ internal static class PackageUpdateReconciler
             ? ClearFloorHold(hub, accessService, recordPath, record, logger)
             : Observable.Return(record);
         return proceed.SelectMany(current => DecidePolicy(
-            hub, meshService, accessService, source, sourceRef, pkg, current, recordPath, provenance, logger));
+            hub, meshService, accessService, source, sourceRef, pkg, current, recordPath, provenance, logger, listed));
     }
 
     /// <summary>The policy half of <see cref="Decide"/> — reached only once the floor is met.</summary>
@@ -432,7 +441,8 @@ internal static class PackageUpdateReconciler
         PackageManifest record,
         string recordPath,
         string provenance,
-        ILogger? logger)
+        ILogger? logger,
+        IReadOnlySet<string>? listed)
     {
         var delta = DescribeDelta(pkg, record);
         var detail = Describe(delta);
@@ -483,9 +493,15 @@ internal static class PackageUpdateReconciler
                     // pass. This is the convergence the 10-03/10-04 holds lacked (maintainer,
                     // 2026-10-04: "a module held because _GitSync owns the partition must also
                     // converge, without a manual step").
+                    // 🚨 …and FIRST: does that sync source still follow the package's publication?
+                    // A package that moved repositories leaves its _GitSync naming the old one, which
+                    // never delivers again — the hold below would then be permanent (Crm on the
+                    // company instance, 2026-12-02). Re-pointed here, as System, by the rule in
+                    // SyncSourceFollowsPublication; left alone when it is a source somebody chose.
                     : ownership.Owner == PartitionContentOwner.SyncSource
-                        ? PartitionContentOwnership
-                            .SyncedModules(hub, PackageInstaller.TargetPartitionOf(pkg.Id, pkg))
+                        ? SyncSourceFollowsPublication.Reconcile(hub, pkg, record, listed, logger)
+                            .SelectMany(_ => PartitionContentOwnership
+                            .SyncedModules(hub, PackageInstaller.TargetPartitionOf(pkg.Id, pkg)))
                             .SelectMany(synced => PartitionContentOwnership.SyncDelivered(ownership, synced, pkg.Id, pkg.ModuleVersion)
                                 ? AdoptSyncedContent(hub, accessService, recordPath, pkg, logger)
                                 : HoldForSync(hub, meshService, accessService, recordPath, pkg, record,

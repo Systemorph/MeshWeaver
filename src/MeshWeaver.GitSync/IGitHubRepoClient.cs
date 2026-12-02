@@ -135,6 +135,23 @@ public interface IGitHubRepoClient
         => Observable.Return<RepoIdentity?>(null);
 
     /// <summary>
+    /// Whether GitHub reports the repository as ARCHIVED — read-only for good, so nothing will ever
+    /// be published from it again. The evidence the package update lane needs before it moves a
+    /// partition's sync source off a repository a package has left
+    /// (<c>Doc/Architecture/SyncSourceFollowsPublication</c>).
+    ///
+    /// <para>Emits <see langword="null"/> when it cannot be established (unreachable with this
+    /// token, a transport fault, a provider that cannot ask). Null is "unknown", never "not
+    /// archived": the caller must treat it as no evidence at all. The default implementation
+    /// answers null.</para>
+    /// </summary>
+    /// <param name="repositoryUrl">The repository url.</param>
+    /// <param name="accessToken">Token to read with; empty = anonymous (public repositories only).</param>
+    /// <returns>true archived, false live, null unknown. Never faults.</returns>
+    IObservable<bool?> IsArchived(string repositoryUrl, string accessToken)
+        => Observable.Return<bool?>(null);
+
+    /// <summary>
     /// The text of ONE file at <paramref name="commitish"/>, read with <paramref name="accessToken"/>
     /// — what the NodeType page's <c>Code</c> area shows a reader (MeshWeaver: "the Code page shows
     /// the file from GitHub"). The token is the READER's own connected credential there, so the read
