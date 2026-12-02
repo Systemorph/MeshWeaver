@@ -126,6 +126,22 @@ public sealed class OctokitGitHubRepoClient(
     }
 
     /// <inheritdoc />
+    /// <remarks>The same <c>GET /repos/{owner}/{repo}</c> as <see cref="GetCanonicalRepository"/>,
+    /// reading its <c>archived</c> flag. Any failure answers null ("unknown"), never false.</remarks>
+    public IObservable<bool?> IsArchived(string repositoryUrl, string accessToken)
+        => Observable.Defer(() =>
+            {
+                var (owner, repo) = ParseRepoUrl(repositoryUrl);
+                return Call<GitHubWireRepository>(HttpMethod.Get, RepoPath(owner, repo), accessToken)
+                    .Select(r => r?.Archived);
+            })
+            .Catch((Exception ex) =>
+            {
+                logger?.LogInformation(ex, "Could not read whether {Url} is archived.", repositoryUrl);
+                return Observable.Return<bool?>(null);
+            });
+
+    /// <inheritdoc />
     /// <remarks>The contents API (<c>GET /repos/{o}/{r}/contents/{path}?ref=…</c>) answers the file
     /// base64-encoded in its JSON — but only up to 1 MB. Above that it answers
     /// <c>"encoding": "none"</c> with an EMPTY <c>content</c> and the blob's <c>sha</c>, which must

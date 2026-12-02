@@ -84,6 +84,13 @@ public sealed class GitProviderRepoClient : IGitHubRepoClient
             : github.GetCanonicalRepository(repositoryUrl, accessToken));
 
     /// <inheritdoc />
+    /// <remarks>A URL a hosting provider claims answers null ("unknown").</remarks>
+    public IObservable<bool?> IsArchived(string repositoryUrl, string accessToken)
+        => Observable.Defer(() => providers.For(repositoryUrl) is not null
+            ? Observable.Return<bool?>(null)
+            : github.IsArchived(repositoryUrl, accessToken));
+
+    /// <inheritdoc />
     public IObservable<string> GetFileText(string repositoryUrl, string filePath, string commitish, string accessToken)
         => Route(repositoryUrl, c => c.GetFileText(repositoryUrl, filePath, commitish, accessToken));
 

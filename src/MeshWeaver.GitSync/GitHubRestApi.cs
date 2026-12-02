@@ -291,7 +291,7 @@ internal sealed class GitHubRestApi
 
 internal sealed record GitHubWireUser(string? Login);
 
-internal sealed record GitHubWireRepository(string? Name, GitHubWireUser? Owner, string? DefaultBranch);
+internal sealed record GitHubWireRepository(string? Name, GitHubWireUser? Owner, string? DefaultBranch, bool? Archived = null);
 
 internal sealed record GitHubWireNewRepository(string Name, bool Private, bool AutoInit);
 
