@@ -148,6 +148,14 @@ How it runs (`DeclaredDisabledRetirement`, called by the boot pass before the in
   rule every lane below uses). A record that names no source matches no source-scoped pattern and is
   **not** retired; it is named at Warning. The install records are read authoritatively: a listing
   names the record paths, and each manifest is read from its own node before anything is decided.
+  **A read that times out is asked again, up to three attempts with a 5 s and then a 10 s pause**
+  (`DeclaredDisabledRetirement.RetryTransientRead`, MeshWeaver#8747). A pod that boots during a
+  roll reads records whose owners are still activating on other silos. On memex-cloud on
+  2026-12-02, one such read timed out after its 30 s budget while the process was healthy, and 51
+  other reads on that pod timed out the same way within eight minutes. Each retried attempt is
+  logged at Warning. Only a read that fails on every attempt is logged at Error, and the next boot
+  then decides again. A failure that is not a timeout, such as a record that cannot be read as a
+  manifest, fails at once, because the dependency check must not be decided over a partial picture.
 - **A package another installed package requires is REFUSED, by name.** Retiring `Mcp` while
   `Essentials` (which requires it) stays installed would leave `Essentials` failing at use, so the
   retire is refused and logged at **Error** naming the flag, the package and every dependent — an
