@@ -40,7 +40,8 @@ public class ThePermissionFoldRestoresNoReaderTest(ITestOutputHelper output) : M
         var ct = TestContext.Current.CancellationToken;
         var access = Mesh.ServiceProvider.GetRequiredService<AccessService>();
         var meshService = Mesh.ServiceProvider.GetRequiredService<IMeshService>();
-        var portalHub = Mesh.ServiceProvider.CreateMessageHub(
+        // Disposed with the test: the hub is built on the mesh's provider, not tracked by the base.
+        using var portalHub = Mesh.ServiceProvider.CreateMessageHub(
             new Address("portal", "fold-" + Guid.NewGuid().ToString("N")[..8]), c => c);
         var id = "fold-visitor-" + Guid.NewGuid().ToString("N")[..8];
 
