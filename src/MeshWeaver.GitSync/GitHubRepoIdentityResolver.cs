@@ -141,6 +141,31 @@ public sealed class GitHubRepoIdentityResolver(
             .Replay(1)
             .AutoConnectOwnedBy(lookups, releaseLane, nameof(GitHubRepoIdentityResolver));
 
+    /// <summary>
+    /// Whether GitHub reports <paramref name="repositoryUrl"/> as ARCHIVED, read with the same
+    /// identities as <see cref="Resolve"/> (the given user's credential, the repository's declared
+    /// credential, the App installation, anonymous). Not cached: the one caller asks once per held
+    /// package per update pass, which is rare by construction.
+    /// </summary>
+    /// <param name="repositoryUrl">The repository url.</param>
+    /// <param name="userId">Identity to read with; null/empty = App, then anonymous.</param>
+    /// <returns>true archived, false live, null unknown. Never faults.</returns>
+    public IObservable<bool?> IsArchived(string repositoryUrl, string? userId)
+        => Parse(repositoryUrl) is null
+            ? Observable.Return<bool?>(null)
+            : ResolveToken(userId, repositoryUrl)
+                .Take(1)
+                .SelectMany(token => repoClient.IsArchived(repositoryUrl, token))
+                .Take(1)
+                .DefaultIfEmpty(null)
+                .Catch((Exception ex) =>
+                {
+                    logger?.LogInformation(ex,
+                        "Could not establish whether {Repo} is archived (as {User}).",
+                        repositoryUrl, string.IsNullOrEmpty(userId) ? "(app/anonymous)" : userId);
+                    return Observable.Return<bool?>(null);
+                });
+
     /// <summary>Releases every lookup still in flight; a <see cref="Resolve"/> after this is refused.</summary>
     public void Dispose() => lookups.Dispose();
 

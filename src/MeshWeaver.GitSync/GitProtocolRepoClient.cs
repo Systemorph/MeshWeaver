@@ -427,6 +427,11 @@ public sealed class GitProtocolRepoClient(
         => octokit.GetCanonicalRepository(repositoryUrl, accessToken);
 
     /// <inheritdoc />
+    /// <remarks>REST, like the rename lookup: the git wire protocol cannot say a repository is archived.</remarks>
+    public IObservable<bool?> IsArchived(string repositoryUrl, string accessToken)
+        => octokit.IsArchived(repositoryUrl, accessToken);
+
+    /// <inheritdoc />
     public IObservable<string> GetFileText(string repositoryUrl, string filePath, string commitish, string accessToken)
         => octokit.GetFileText(repositoryUrl, filePath, commitish, accessToken);
 
