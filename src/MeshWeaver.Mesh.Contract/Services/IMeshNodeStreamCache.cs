@@ -174,6 +174,24 @@ public interface IMeshNodeStreamCache
     internal IObservable<IEnumerable<MeshNode>> GetQuery(object id, JsonSerializerOptions options, params string[] queries);
 
     /// <summary>
+    /// <see cref="GetQuery(object, JsonSerializerOptions, string[])"/> WITHOUT the person-reader
+    /// view: the shared entry itself, whoever is ambient. For the platform's own folds that serve an
+    /// EXPLICIT subject — the permission fold and the account-lock register, which are handed the
+    /// user id they decide for and never act as the ambient reader.
+    ///
+    /// <para>🚨 Why they must not take the reader view. The permission fold runs inside platform
+    /// turns — the inbound message gate, a node validator — whose ambient <c>Context</c> can be
+    /// empty while <c>CircuitContext</c> names a person (a host identity, a circuit flow). The
+    /// reader view then restores THAT person around every emission, and the gate's continuation —
+    /// which forwards the very delivery it just authorised — runs as them: a portal hub's
+    /// <c>CreateNodeRequest</c> reached its owner stamped as the circuit user and was refused by the
+    /// VUser rule (Plugins main, 2026-12-02, after core #8748). The fold's verdict depends only on
+    /// the subject it is given, so there is no reader to restore.</para>
+    /// </summary>
+    internal IObservable<IEnumerable<MeshNode>> GetSharedQuery(object id, JsonSerializerOptions options, params string[] queries)
+        => GetQuery(id, options, queries);
+
+    /// <summary>
     /// Lookup-only overload: returns the cached observable for
     /// <paramref name="id"/>, or <c>null</c> if no synced query has been
     /// registered with that id (no get-or-create, so no options needed).

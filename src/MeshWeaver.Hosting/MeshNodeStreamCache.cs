@@ -4532,6 +4532,10 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     public IObservable<IEnumerable<MeshNode>> GetQuery(object id, JsonSerializerOptions options, params string[] queries)
         => AsTheReader(GetQueryShared(id, options, queries));
 
+    /// <inheritdoc cref="IMeshNodeStreamCache.GetSharedQuery"/>
+    public IObservable<IEnumerable<MeshNode>> GetSharedQuery(object id, JsonSerializerOptions options, params string[] queries)
+        => GetQueryShared(id, options, queries);
+
     private IObservable<IEnumerable<MeshNode>> GetQueryShared(object id, JsonSerializerOptions options, string[] queries)
     {
         var (raw, signature) = GetQueryRaw(id, queries);
