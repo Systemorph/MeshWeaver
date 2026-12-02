@@ -217,6 +217,20 @@ How it runs (`DeclaredDisabledRetirement`, called by the boot pass before the in
   failed one) — is not retiring, so it stays repairable and updatable; and a person's later
   re-install has a new identity, so it is not skipped either. A person's install from the catalog is
   never blocked — and is retired again by the next boot while the flag stays off.
+- **The rule FAILS CLOSED, and reads one listing.** A retire in flight must never be overridden by
+  an update because a read failed. `DeclaredDisabledRetirement.RetiringInstalls` reads the requests
+  as System with ONE query of `Admin/_PackageUninstall`, and re-reads from its own node only the
+  NEWEST attempt of each install identity whose listed status is not already `Failed` (the listing's
+  content trails status changes; a newer attempt is only written once every earlier one failed, so
+  the newest decides). It never opens a stream per request: the attempts pile up (on the public instance,
+  ~200 request nodes, one identity with 177 attempts), and a stream per node activated a hub per
+  historical attempt on every pass, re-delivered to each at every silo stop. A request whose content
+  cannot be read keeps the install its id names retiring; a listing that cannot be read at all
+  answers `RetireState.Unknown`, under which EVERY install is held for that pass — logged at Error
+  (`[FlagRetire] … FAIL CLOSED`), and the next pass reads again. Pinned by
+  `DeclaredDisabledFlagCompositionTest.TheListing_FailsClosedOnAnUnreadableRequest_AndAFailedAttemptRetiresNothing`,
+  `…AnUnreadableListing_FailsClosedForEveryInstall_AtError` and
+  `AnUnattendedWriterKeepsOffARetiringInstallTest.AnUnreadableNewestAttempt_HoldsTheUpdate_AndNoEarlierAttemptIsStreamed`.
 - **It blocks no re-install.** A flag-issued request (`RetiredByFlag`) is not counted by
   `PackageUninstallExecutor.UninstalledHere`: while the flag stays off its exclusion keeps the package
   out, and once the record stops declaring it off the package's own lanes bring it back.

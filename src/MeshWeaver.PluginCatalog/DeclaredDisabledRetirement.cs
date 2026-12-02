@@ -206,40 +206,195 @@ public static class DeclaredDisabledRetirement
     /// It is the retirement's actual STATE, never the flag match: a package whose retire was REFUSED
     /// (required by a dependent — no request at all — or a phase-1 safety refusal — a failed one) is
     /// NOT in it, so it stays repairable and updatable; and a person's later re-install has a new
-    /// identity, so it is not in it either. Read as System from a listing of the request namespace
-    /// (paths) and each request's own node (status). Never faults: an unreadable state is logged at
-    /// Warning and read as empty.
+    /// identity, so it is not in it either.
+    /// <para>Read as System with ONE query over the request namespace (<see cref="ReadRequests"/>), and
+    /// only the NEWEST attempt of each install identity re-read from its node (<see cref="Refreshed"/>)
+    /// — never a stream per request node, which activated one hub per historical attempt (~200 on
+    /// the public instance, one identity with 177 attempts, re-delivered at every silo stop).</para>
+    /// <para>🚨 <b>FAILS CLOSED.</b> A retire in flight must never be overridden by an update because
+    /// a read failed: a listed request whose content cannot be read keeps the install its id names
+    /// (<see cref="RetireKeyOfPath"/>) retiring, and a listing that cannot be read at all answers
+    /// <see cref="RetireState.Unknown"/>, under which EVERY install counts as retiring for this pass
+    /// — logged at Error, and the next pass reads again. Never faults.</para>
     /// </summary>
     /// <param name="hub">The mesh hub.</param>
     /// <param name="logger">Receives a read failure.</param>
-    public static IObservable<ImmutableHashSet<string>> RetiringInstalls(IMessageHub hub, ILogger? logger) =>
+    public static IObservable<RetireState> RetiringInstalls(IMessageHub hub, ILogger? logger) =>
         hub.ServiceProvider.GetService<IMeshService>() is null
-            ? Observable.Return(ImmutableHashSet<string>.Empty)
-            : ExistingRequests(hub)
-                .Select(all => all
-                    .Where(x => x.Request.Status != PackageUninstallStatus.Failed)
-                    .Select(x => x.Request.RetireKey!)
-                    .ToImmutableHashSet(StringComparer.Ordinal))
-                .Catch((Exception ex) =>
-                {
-                    logger?.LogWarning(ex,
-                        "[FlagRetire] the flag retirements in flight could not be read; this pass treats no install as being retired.");
-                    return Observable.Return(ImmutableHashSet<string>.Empty);
-                });
+            ? Observable.Return(RetireState.None)
+            : RetiringFrom(ReadRequests(hub).SelectMany(listed => Refreshed(hub, listed, keys: null)), logger);
+
+    /// <summary><see cref="RetiringInstalls(IMessageHub, ILogger)"/> over a given listing read — the
+    /// seam a test faults deterministically. Never faults.</summary>
+    /// <param name="listing">The request listing, read once.</param>
+    /// <param name="logger">Receives a read failure.</param>
+    internal static IObservable<RetireState> RetiringFrom(IObservable<RequestListing> listing, ILogger? logger) =>
+        listing
+            .Select(read =>
+            {
+                if (!read.Unreadable.IsEmpty)
+                    logger?.LogError(
+                        "[FlagRetire] {Count} flag retire request(s) could not be read: [{Paths}]. FAIL CLOSED — the "
+                        + "install each one names counts as being retired, so no unattended writer touches it this pass.",
+                        read.Unreadable.Count, string.Join(", ", read.Unreadable.Select(u => u.Path)));
+                return read.Retiring();
+            })
+            .Catch((Exception ex) =>
+            {
+                logger?.LogError(ex,
+                    "[FlagRetire] the flag retirements in flight could not be read ({Reason}). FAIL CLOSED — this pass "
+                    + "treats EVERY install as possibly being retired, so nothing is updated, repaired or landed "
+                    + "unattended until a pass reads them.", ex.Message);
+                return Observable.Return(RetireState.Unknown(ex.Message));
+            });
+
+    /// <summary>
+    /// The flag retirements as one read saw them: the install identities being (or having been)
+    /// retired, or — when the read failed — <see cref="Unknown"/>, which covers every identity.
+    /// </summary>
+    /// <param name="Keys">The identities a non-failed (or unreadable) request names.</param>
+    /// <param name="Unreadable">Why the listing could not be read; null when it was.</param>
+    public sealed record RetireState(ImmutableHashSet<string> Keys, string? Unreadable)
+    {
+        /// <summary>No install is being retired.</summary>
+        public static readonly RetireState None = new(ImmutableHashSet.Create<string>(StringComparer.Ordinal), null);
+
+        /// <summary>The retirements could not be read: every install counts as retiring (fail closed).</summary>
+        /// <param name="reason">Why the read failed.</param>
+        public static RetireState Unknown(string reason) =>
+            new(ImmutableHashSet.Create<string>(StringComparer.Ordinal), string.IsNullOrWhiteSpace(reason) ? "unknown" : reason);
+
+        /// <summary>Whether <paramref name="retireKey"/> counts as retiring. Null (no record) never does. Pure.</summary>
+        /// <param name="retireKey">The install identity.</param>
+        public bool Covers(string? retireKey) =>
+            retireKey is not null && (Unreadable is not null || Keys.Contains(retireKey));
+
+        /// <summary>Why an install this state covers is held — for the writer's log line.</summary>
+        public string Why => Unreadable is { } reason
+            ? $"the flag retirements in flight could not be read ({reason}), so it is held fail-closed this pass"
+            : "a feature flag declared off is retiring it";
+    }
+
+    /// <summary>The flag-issued requests one listing read named: those whose content was read, and
+    /// those whose content was not (each with the install identity its id names).</summary>
+    /// <param name="Readable">Every request read with its identity.</param>
+    /// <param name="Unreadable">Every request whose content could not be read.</param>
+    public sealed record RequestListing(
+        ImmutableList<(string Path, PackageUninstallRequest Request)> Readable,
+        ImmutableList<(string Path, string RetireKey)> Unreadable)
+    {
+        /// <summary>Nothing listed.</summary>
+        public static readonly RequestListing Empty = new([], []);
+
+        /// <summary>This listing with each of <paramref name="read"/>'s requests replaced by what its own
+        /// node said (null: unreadable). Pure.</summary>
+        /// <param name="read">The requests read from their nodes.</param>
+        public RequestListing Replacing(IEnumerable<(string Path, PackageUninstallRequest? Request)> read)
+        {
+            var listing = this;
+            foreach (var (path, request) in read)
+            {
+                var readable = listing.Readable.RemoveAll(x => string.Equals(x.Path, path, StringComparison.Ordinal));
+                var unreadable = listing.Unreadable.RemoveAll(x => string.Equals(x.Path, path, StringComparison.Ordinal));
+                var identified = WithIdentity(path, request);
+                if (identified is { RetireKey: { Length: > 0 } })
+                    readable = readable.Add((path, identified));
+                else if (request is null && RetireKeyOfPath(path) is { } key)
+                    unreadable = unreadable.Add((path, key));
+                listing = new RequestListing(readable, unreadable);
+            }
+            return listing;
+        }
+
+        /// <summary>The NEWEST attempt of each install identity — readable (with its request) or
+        /// unreadable (null). A newer attempt is only ever written once every earlier one failed, so
+        /// the newest is the one that decides; the older ones are history. Pure.</summary>
+        public ImmutableDictionary<string, (string Path, PackageUninstallRequest? Request)> Newest() =>
+            Readable.Select(x => (Key: x.Request.RetireKey!, x.Path, Request: (PackageUninstallRequest?)x.Request))
+                .Concat(Unreadable.Select(u => (Key: u.RetireKey, u.Path, Request: (PackageUninstallRequest?)null)))
+                .GroupBy(x => x.Key, StringComparer.Ordinal)
+                .ToImmutableDictionary(
+                    g => g.Key,
+                    g => g.OrderByDescending(x => AttemptNumberOf(x.Path)).ThenByDescending(x => x.Path, StringComparer.Ordinal)
+                        .Select(x => (x.Path, x.Request)).First(),
+                    StringComparer.Ordinal);
+
+        /// <summary>The identities whose NEWEST attempt is not failed — or could not be read (fail
+        /// closed). Pure.</summary>
+        public RetireState Retiring() => new(
+            Newest().Where(kv => kv.Value.Request is null || kv.Value.Request.Status != PackageUninstallStatus.Failed)
+                .Select(kv => kv.Key)
+                .ToImmutableHashSet(StringComparer.Ordinal),
+            null);
+    }
+
+    /// <summary>
+    /// The listing read of one query, decided per node: a flag request (<see cref="RequestPrefix"/>)
+    /// whose content reads as a request is readable — one that carries no identity takes the one its
+    /// own id names (<see cref="RetireKeyOfPath"/>) — and one whose content does not read at all is
+    /// unreadable, with that identity. A request whose id names no attempt is not a flag retire's. Pure.
+    /// </summary>
+    /// <param name="nodes">The listed request nodes.</param>
+    /// <param name="options">The hub's serializer options.</param>
+    public static RequestListing FromListing(IEnumerable<MeshNode> nodes, System.Text.Json.JsonSerializerOptions options)
+    {
+        var readable = ImmutableList.CreateBuilder<(string Path, PackageUninstallRequest Request)>();
+        var unreadable = ImmutableList.CreateBuilder<(string Path, string RetireKey)>();
+        foreach (var node in nodes)
+        {
+            if (node.Id is not { } id || !id.StartsWith(RequestPrefix + "-", StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrEmpty(node.Path))
+                continue;
+            var request = WithIdentity(node.Path, ReadRequest(node, options));
+            if (request is { RetireKey: { Length: > 0 } })
+                readable.Add((node.Path, request));
+            else if (request is null && RetireKeyOfPath(node.Path) is { } key)
+                unreadable.Add((node.Path, key));
+        }
+        return new RequestListing(readable.ToImmutable(), unreadable.ToImmutable());
+    }
+
+    // A flag request that reads but carries no identity takes the one its path names (fail closed:
+    // its status still decides); a request whose path names none is not a flag retire's.
+    private static PackageUninstallRequest? WithIdentity(string path, PackageUninstallRequest? request) =>
+        request is { RetireKey: null or "" } && RetireKeyOfPath(path) is { } key ? request with { RetireKey = key } : request;
+
+    // A request's content in whatever shape it arrives; null when it does not read as one.
+    private static PackageUninstallRequest? ReadRequest(MeshNode? node, System.Text.Json.JsonSerializerOptions options)
+    {
+        try
+        {
+            return node?.Content is null ? null : node.ContentAs<PackageUninstallRequest>(options);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The install identity a request path names: its id with the attempt suffix
+    /// (<see cref="RequestIdFor"/>'s <c>-a{n}</c>) removed; null when it ends in none. Pure.</summary>
+    /// <param name="path">A request path.</param>
+    public static string? RetireKeyOfPath(string path)
+    {
+        var id = path[(path.LastIndexOf('/') + 1)..];
+        var at = id.LastIndexOf("-a", StringComparison.Ordinal);
+        return at > 0 && AttemptNumberOf(id) > 0 ? id[..at] : null;
+    }
 
     /// <summary>Whether <paramref name="record"/>'s install is being (or has been) retired by a flag —
     /// <see cref="RetiringInstalls"/> applied to one record. Pure.</summary>
     /// <param name="record">The install record as the writer read it.</param>
     /// <param name="retiring">The identities <see cref="RetiringInstalls"/> answered.</param>
-    public static bool IsRetiring(PackageManifest record, ImmutableHashSet<string> retiring) =>
+    public static bool IsRetiring(PackageManifest record, RetireState retiring) =>
         IsRetiringKey(RetireKeyFor(record), retiring);
 
     /// <summary><see cref="IsRetiring"/> for a caller that
     /// carries the install identity (<see cref="RetireKeyFor"/>) rather than the record. Pure.</summary>
     /// <param name="retireKey">The install identity; null (no record) is never retiring.</param>
     /// <param name="retiring">The identities <see cref="RetiringInstalls"/> answered.</param>
-    public static bool IsRetiringKey(string? retireKey, ImmutableHashSet<string> retiring) =>
-        retireKey is not null && retiring.Contains(retireKey);
+    public static bool IsRetiringKey(string? retireKey, RetireState retiring) =>
+        retiring.Covers(retireKey);
 
     /// <summary>How long one boot waits for one request's phase 1 to settle before it counts the
     /// package as staying (refusing whatever it requires this boot) and says so at Error.</summary>
@@ -323,7 +478,8 @@ public static class DeclaredDisabledRetirement
             .Reverse()
             .ToImmutableList();
 
-        return ExistingRequests(hub)
+        return ReadRequests(hub)
+            .SelectMany(listed => Refreshed(hub, listed, order))
             .SelectMany(existing =>
             {
                 // 🚨 The WHOLE batch is pending on the coordinator before its first request runs, so
@@ -340,18 +496,26 @@ public static class DeclaredDisabledRetirement
             });
     }
 
-    /// <summary>The attempt <paramref name="covered"/> is retired by on this boot: the install's ACTIVE
-    /// attempt when one exists (joined, never duplicated), else the next one. Pure.</summary>
-    private static (string Path, PackageUninstallRequest? Live, int Number, ImmutableList<(string Path, PackageUninstallRequest Request)> Failed) Attempt(
-        Covered covered, ImmutableList<(string Path, PackageUninstallRequest Request)> existing)
+    /// <summary>The attempt <paramref name="covered"/> is retired by on this boot: the install's NEWEST
+    /// attempt when it is still active (joined, never duplicated) — or could not be read, which counts
+    /// as active (fail closed) — else the next one, numbered past the HIGHEST attempt listed, so it can
+    /// never collide with one. Pure.</summary>
+    private static (string Path, PackageUninstallRequest? Live, int Number, ImmutableList<(string Path, PackageUninstallRequest Request)> Failed, bool Unread) Attempt(
+        Covered covered, RequestListing existing)
     {
         var key = RetireKeyFor(covered.Record);
-        var attempts = existing.Where(x => string.Equals(x.Request.RetireKey, key, StringComparison.Ordinal)).ToImmutableList();
-        var live = attempts.FirstOrDefault(x => x.Request.Status != PackageUninstallStatus.Failed);
-        if (live.Path is not null)
-            return (live.Path, live.Request, 0, []);
-        var number = attempts.Count + 1;
-        return (PackageUninstall.PathAt(RequestIdFor(key, number)), null, number, attempts);
+        if (existing.Newest().TryGetValue(key, out var newest))
+        {
+            if (newest.Request is null)
+                return (newest.Path, null, 0, [], true);
+            if (newest.Request.Status != PackageUninstallStatus.Failed)
+                return (newest.Path, newest.Request, 0, [], false);
+        }
+        var attempts = existing.Readable.Where(x => string.Equals(x.Request.RetireKey, key, StringComparison.Ordinal)).ToImmutableList();
+        var number = attempts.Select(x => AttemptNumberOf(x.Path))
+            .Concat(existing.Unreadable.Where(u => string.Equals(u.RetireKey, key, StringComparison.Ordinal)).Select(u => AttemptNumberOf(u.Path)))
+            .DefaultIfEmpty(0).Max();
+        return (PackageUninstall.PathAt(RequestIdFor(key, Math.Max(number, attempts.Count) + 1)), null, Math.Max(number, attempts.Count) + 1, attempts, false);
     }
 
     /// <summary>The failed attempt with the highest attempt number (<see cref="RequestIdFor"/>'s
@@ -377,10 +541,10 @@ public static class DeclaredDisabledRetirement
     /// is new or still in its phase 1 — an attempt already past phase 1 states nothing again, and a
     /// pending enrolment nobody resolves would hold every other restart back. Pure.</summary>
     private static bool NeedsRestartEnrolment(IMessageHub hub, Covered covered,
-        ImmutableList<(string Path, PackageUninstallRequest Request)> existing) =>
+        RequestListing existing) =>
         !string.IsNullOrWhiteSpace(covered.Record.Module)
         && hub.ServiceProvider.GetService<IModuleActivationRestart>() is not null
-        && Attempt(covered, existing).Live is null or { Status: PackageUninstallStatus.Requested or PackageUninstallStatus.Uninstalling };
+        && Attempt(covered, existing) is { Unread: false, Live: null or { Status: PackageUninstallStatus.Requested or PackageUninstallStatus.Uninstalling } };
 
     /// <summary>States <see cref="PackageRestartFactKind.Pending"/> for each enrolled request, in order.
     /// Never faults: an enrolment that cannot be stated weakens only the batching (a restart may be
@@ -432,7 +596,7 @@ public static class DeclaredDisabledRetirement
     /// re-validated against what has settled so far (a dependent that failed stays installed).</summary>
     private static IObservable<Progress> Walk(
         IMessageHub hub, IReadOnlyList<PackageManifest> installed, ImmutableList<Covered> order,
-        ImmutableList<(string Path, PackageUninstallRequest Request)> existing, ILogger logger, TimeSpan settleBudget, Progress progress)
+        RequestListing existing, ILogger logger, TimeSpan settleBudget, Progress progress)
     {
         if (order.IsEmpty)
             return Observable.Return(progress);
@@ -475,27 +639,55 @@ public static class DeclaredDisabledRetirement
     /// create was refused or failed for any reason other than a collision (#7959 review).</param>
     private sealed record Step(string Path, bool Written, bool Retired, string? Failure, bool Exists = true);
 
-    /// <summary>Every flag-issued request, read authoritatively (listing for paths, each from its node).</summary>
-    private static IObservable<ImmutableList<(string Path, PackageUninstallRequest Request)>> ExistingRequests(IMessageHub hub)
+    /// <summary>The query that lists every package-uninstall request.</summary>
+    internal static readonly string RequestsQuery =
+        $"namespace:{PackageUninstallRequest.Namespace} scope:children nodeType:{PackageUninstallRequest.NodeType}";
+
+    /// <summary>
+    /// Every flag-issued request, read as System with ONE query (<see cref="FromListing"/>). 🚨 Never a
+    /// stream per request node: each one activates the request's hub, and the requests accumulate one
+    /// per attempt (on the public instance: ~200 nodes, one identity with 177 attempts), so a per-node read
+    /// activated hundreds of hubs on every pass and re-delivered to each at every silo stop. The
+    /// listing's CONTENT trails status changes, so the decision reads the newest attempt of each
+    /// identity from its own node (<see cref="Refreshed"/>). Faults when the listing cannot be read.
+    /// </summary>
+    private static IObservable<RequestListing> ReadRequests(IMessageHub hub)
     {
         var mesh = hub.ServiceProvider.GetRequiredService<IMeshService>();
         var access = hub.ServiceProvider.GetRequiredService<AccessService>();
-        return access.RunAsSystem(() => mesh.Query<MeshNode>(MeshQueryRequest.FromQuery(
-                    $"namespace:{PackageUninstallRequest.Namespace} scope:children nodeType:{PackageUninstallRequest.NodeType}"))
+        return access.RunAsSystem(() => mesh.Query<MeshNode>(MeshQueryRequest.FromQuery(RequestsQuery))
                 .Take(1)
                 .Timeout(ActivationRecycle.ReadBudget))
-            .SelectMany(change => change.Items
-                .Where(n => n.Id.StartsWith(RequestPrefix + "-", StringComparison.OrdinalIgnoreCase))
-                .Select(n => n.Path)
-                .ToObservable()
-                .Select(path => access.RunAsSystem(() => hub.GetMeshNodeStream(path).Take(1).Timeout(ActivationRecycle.ReadBudget))
-                    .Select(node => (Path: path, Request: node.ContentAs<PackageUninstallRequest>(hub.JsonSerializerOptions))))
-                .MergeBounded(8)
-                .ToList())
-            .Select(read => read
-                .Where(x => x.Request is { RetireKey: not null })
-                .Select(x => (x.Path, x.Request!))
-                .ToImmutableList());
+            .Select(change => FromListing(change.Items, hub.JsonSerializerOptions));
+    }
+
+    /// <summary>
+    /// The listing with the NEWEST attempt of each install identity re-read from its own node — the one
+    /// attempt the decision turns on, and the one read the index trails: a status change does not reach
+    /// the listing's content (measured in the monolith: an attempt refused minutes earlier still listed
+    /// as <c>Requested</c>). An attempt the index already says FAILED is not re-read — failed is
+    /// terminal. Bounded by the install identities (<paramref name="keys"/>: only those; null: all),
+    /// never by the attempts that pile up behind them. A node that cannot be read stays an unreadable
+    /// attempt (fail closed).
+    /// </summary>
+    private static IObservable<RequestListing> Refreshed(IMessageHub hub, RequestListing listing, IReadOnlyList<Covered>? keys)
+    {
+        var wanted = keys?.Select(c => RetireKeyFor(c.Record)).ToImmutableHashSet(StringComparer.Ordinal);
+        var reread = listing.Newest()
+            .Where(kv => wanted is null || wanted.Contains(kv.Key))
+            .Where(kv => kv.Value.Request is not { Status: PackageUninstallStatus.Failed })
+            .Select(kv => kv.Value.Path)
+            .ToImmutableList();
+        if (reread.IsEmpty)
+            return Observable.Return(listing);
+        var access = hub.ServiceProvider.GetRequiredService<AccessService>();
+        return reread.ToObservable()
+            .Select(path => access.RunAsSystem(() => hub.GetMeshNodeStream(path).Take(1).Timeout(ActivationRecycle.ReadBudget))
+                .Select(node => (Path: path, Request: ReadRequest(node, hub.JsonSerializerOptions)))
+                .Catch((Exception _) => Observable.Return((Path: path, Request: (PackageUninstallRequest?)null))))
+            .MergeBounded(8)
+            .ToList()
+            .Select(listing.Replacing);
     }
 
     /// <summary>
@@ -506,12 +698,12 @@ public static class DeclaredDisabledRetirement
     /// failure at Error, on THIS boot, naming the flag and the package.
     /// </summary>
     private static IObservable<Step> One(
-        IMessageHub hub, Covered covered, ImmutableList<(string Path, PackageUninstallRequest Request)> existing,
+        IMessageHub hub, Covered covered, RequestListing existing,
         ILogger logger, TimeSpan settleBudget)
     {
         var key = RetireKeyFor(covered.Record);
-        var (path, live, attempt, failedAttempts) = Attempt(covered, existing);
-        if (live is not null)
+        var (path, live, attempt, failedAttempts, unread) = Attempt(covered, existing);
+        if (live is not null || unread)
             return Settle(hub, covered, path, logger, settleBudget).Select(s => s with { Written = false });
         // 🚨 Only the attempt this one SUPERSEDES is reported (#8020): every earlier one was reported
         // by the boot that superseded IT. Logging the whole history made one boot's line count grow with
