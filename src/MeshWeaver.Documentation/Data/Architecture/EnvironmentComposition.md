@@ -233,7 +233,9 @@ How it runs (`DeclaredDisabledRetirement`, called by the boot pass before the in
   `AnUnattendedWriterKeepsOffARetiringInstallTest.AnUnreadableNewestAttempt_HoldsTheUpdate_AndNoEarlierAttemptIsStreamed`.
 - **It blocks no re-install.** A flag-issued request (`RetiredByFlag`) is not counted by
   `PackageUninstallExecutor.UninstalledHere`: while the flag stays off its exclusion keeps the package
-  out, and once the record stops declaring it off the package's own lanes bring it back.
+  out, and once the record stops declaring it off the package's own lanes bring it back. It is not even
+  READ there: the ledger skips a flag retire by its id before any node read, so the attempts that pile
+  up behind a standing refusal never cost a hub each at boot.
 
 **An exclusion is applied last, after the dependency closure**, so it also removes a package the
 closure pulled back in as somebody's requirement — the operator's explicit statement outranks an

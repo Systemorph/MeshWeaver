@@ -990,6 +990,58 @@ public class AnUnattendedWriterKeepsOffARetiringInstallTest(ITestOutputHelper ou
             Assert.False(cache.IsReadStreamLive(PathOf(attempt)), $"attempt {attempt} is history: listed, never streamed");
     }
 
+    /// <summary>
+    /// (MeshWeaver#8741 follow-up, measured on the public instance after #8741 rolled: every new pod
+    /// still re-delivered to all ~240 request nodes at the next silo stop.) The boot's uninstall
+    /// ledger never counts a flag retire, so it never reads one: no read entry (no hub) is left on
+    /// any flag attempt, while a person's request is still read and counted. Negative control
+    /// (measured): without the skip this test is red — a live read entry on every flag attempt.
+    /// </summary>
+    [Fact(Timeout = 240_000)]
+    public async Task TheUninstallLedger_NeverReadsAFlagRetireAttempt()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var key = DeclaredDisabledRetirement.RetireKeyFor(Record(Mcp));
+        string PathOf(int attempt) => PackageUninstall.PathAt(DeclaredDisabledRetirement.RequestIdFor(key, attempt));
+        const int attempts = 5;
+        for (var attempt = 1; attempt <= attempts; attempt++)
+            await Access.RunAsSystem(() => NodeFactory.CreateOrUpdateNode(
+                    MeshNode.FromPath(PathOf(attempt)) with
+                    {
+                        NodeType = PackageUninstallRequest.NodeType,
+                        Name = $"attempt {attempt}",
+                        State = MeshNodeState.Active,
+                        Content = new PackageUninstallRequest
+                        {
+                            Package = Mcp, RetireKey = key, RetiredByFlag = "off", Reason = "refused",
+                            Status = PackageUninstallStatus.Failed, Failure = "refused",
+                        },
+                    }))
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+        var person = PackageUninstall.PathAt("20261202-FlagRetirePerson");
+        await Access.RunAsSystem(() => NodeFactory.CreateOrUpdateNode(
+                MeshNode.FromPath(person) with
+                {
+                    NodeType = PackageUninstallRequest.NodeType,
+                    Name = "a person's uninstall",
+                    State = MeshNodeState.Active,
+                    Content = new PackageUninstallRequest
+                    {
+                        Package = "FlagRetirePerson", Reason = "not needed", RequestedBy = "max-muster",
+                        Status = PackageUninstallStatus.AwaitingConfirmation,
+                    },
+                }))
+            .Timeout(TestTimeouts.Convergence).Await(ct);
+
+        var uninstalled = await PackageUninstallExecutor.UninstalledHere(Mesh).Timeout(TestTimeouts.Convergence).Await(ct);
+
+        Assert.Contains("FlagRetirePerson", uninstalled);
+        Assert.DoesNotContain(Mcp, uninstalled);
+        var cache = (MeshNodeStreamCache)Mesh.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
+        for (var attempt = 1; attempt <= attempts; attempt++)
+            Assert.False(cache.IsReadStreamLive(PathOf(attempt)), $"flag attempt {attempt} is never read by the ledger");
+    }
+
     private sealed class SilentSource : IPackageSource
     {
         public IObservable<IReadOnlyList<PackageManifest>> ListPackages(string gitRef) =>
