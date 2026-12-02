@@ -744,12 +744,12 @@ public class OrleansRoutingService : IRoutingService, IDisposable
         var addressPath = address.ToString();
         var msgType = delivery.Message.GetType().Name;
         var dispatchStartTicks = Stopwatch.GetTimestamp();
+        // 🚨 The identity rides the ENVELOPE (delivery.AccessContext), never the Orleans
+        // RequestContext. A RequestContext value is an AsyncLocal of the CALLING flow and outlives
+        // this call: written here, it stayed on the flow and was carried by every later grain call
+        // the flow made, including one for a delivery with no identity of its own.
+        // Pinned by ARemoteGrainCallCarriesOnlyItsOwnIdentityTest.
         var accessContext = delivery.AccessContext;
-        if (accessContext != null)
-        {
-            RequestContext.Set("UserId", accessContext.ObjectId);
-            RequestContext.Set("UserName", accessContext.Name);
-        }
 
         if (accessContext == null || msgType.Contains("Submit", StringComparison.Ordinal))
             logger.LogWarning("Orleans: delivering {MessageType} to {Address}, accessContext={AccessUser}, sender={Sender}",

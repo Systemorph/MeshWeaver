@@ -456,7 +456,14 @@ public static class ActivityControlPlaneExtensions
         // disposal is disposed on assignment.
         var pendingReEstablish = new System.Reactive.Disposables.SerialDisposable();
         var disposed = false;
-        var timerScheduler = scheduler ?? System.Reactive.Concurrency.DefaultScheduler.Instance;
+        // 🚨 A RE-establish re-opens the source under the identity the watcher was INSTALLED with,
+        // never under the flow of whatever thread delivered the fault — and its timer is created
+        // flow-free, so it carries nothing of that thread either. The watcher lives as long as its
+        // hub (Doc/Architecture/AccessContextPropagation → "A long-lived timer inherits nothing").
+        var access = hub?.ServiceProvider.GetService<AccessService>();
+        // The installer as a reader would resolve it (request identity, else a person's circuit).
+        var installedAs = access?.Context ?? AccessService.ReaderOf(access?.CircuitContext);
+        var timerScheduler = scheduler ?? FlowFree.Default;
         var scheduleAfter = schedule
             ?? ((delay, reEstablish) => Observable.Timer(delay, timerScheduler).Subscribe(_ => reEstablish()));
         // 🚨 The PACING state of the re-establish loop. `consecutive` counts re-establishes since the
@@ -507,6 +514,7 @@ public static class ActivityControlPlaneExtensions
             // raw scheduler thread with nothing above it, and an unhandled throw there kills the
             // host (#2468's shape, #3026's crash). Defer forwards a factory throw to OnError, where
             // the classifier below owns it like any other fault.
+            using var asInstalled = access?.SwitchAccessContext(installedAs);
             serial.Disposable = Observable.Defer(source).Subscribe(
                 x =>
                 {

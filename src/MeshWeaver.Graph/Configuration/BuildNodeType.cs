@@ -293,7 +293,9 @@ public static class BuildNodeType
         // the evidence is a membership verdict or an aged heartbeat. The tick is cheap by
         // construction: Arbitrate returns the node unchanged unless a pending claim exists AND the
         // holder no longer holds it, so a quiet node writes nothing.
-        var staleTick = Observable.Interval(HeartbeatInterval)
+        // Flow-free: the arbiter lives as long as the hub, and the hub is typically built inside
+        // some user's delivery; its ticks serve no one user (FlowFree).
+        var staleTick = Observable.Interval(HeartbeatInterval, FlowFree.Default)
             .Subscribe(_ => TryArbitrate());
 
         return new System.Reactive.Disposables.CompositeDisposable(

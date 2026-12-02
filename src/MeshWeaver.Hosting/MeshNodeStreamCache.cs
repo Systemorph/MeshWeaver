@@ -1008,7 +1008,9 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         // ACacheWhoseHubWentDownMidConstructionHoldsNothingTest.
         try
         {
-            idleSweep = Observable.Interval(readStreamSweepInterval)
+            // Flow-free: a process singleton, resolved lazily — possibly inside a request — and
+            // swept for the life of the process (FlowFree).
+            idleSweep = Observable.Interval(readStreamSweepInterval, FlowFree.Default)
                 .Subscribe(
                     _ =>
                     {
@@ -3524,7 +3526,30 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// <see cref="IMeshNodeStreamCache.GetStream(string, JsonSerializerOptions)"/>.
     /// </summary>
     public IObservable<MeshNode> GetStream(string path, JsonSerializerOptions options) =>
-        TypeStream(GetStreamRaw(path), options, logger, contentTypeRegistry, degradations, ensureRegistered);
+        AsTheReader(TypeStream(GetStreamRaw(path), options, logger, contentTypeRegistry, degradations, ensureRegistered));
+
+    /// <summary>
+    /// 🚨 SHARED EMISSIONS ARRIVE AS THE READER. Every reader of a path (or a query) shares ONE
+    /// replayed entry, and a change reaches them all from one emission on one thread — under the
+    /// writer's delivery identity, the cache's own plumbing identity, or (for an emission held for a
+    /// type registration) the identity of whichever reader's registration attempt answered it. A
+    /// DIRECT reader of this cache (in-mesh NodeType code reaches it without the
+    /// <c>GetMeshNodeStream</c> handle's wrapper) whose continuation writes, posts or reads with a
+    /// permission check would act as that identity. So a PERSON reading here gets its own view that
+    /// restores it around every emission, outside every shared stage.
+    ///
+    /// <para>Only a person is restored (<see cref="AccessService.ReaderOf"/>): infrastructure and
+    /// System readers keep the shared observable itself — reference-stable, which the memoised
+    /// query wrappers rely on — exactly as the handle's own wrapper treats them. Pinned by
+    /// ASharedNodeCacheAnswersEachReaderAsItselfTest; Doc/Architecture/AccessContextPropagation →
+    /// "Shared emissions arrive as the reader".</para>
+    /// </summary>
+    private IObservable<T> AsTheReader<T>(IObservable<T> shared)
+    {
+        var access = meshHub.ServiceProvider.GetService<AccessService>();
+        var reader = AccessService.ReaderOf(access?.Context ?? access?.CircuitContext);
+        return reader is null ? shared : shared.CarryAccessContext(meshHub.ServiceProvider, reader);
+    }
 
     /// <summary>
     /// The body of <see cref="GetStream(string, JsonSerializerOptions)"/>: each raw emission typed
@@ -4435,7 +4460,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     public IObservable<IEnumerable<MeshNode>>? GetQuery(object id)
         => _queries.TryGetValue(id, out var entry)
             && entry.BySignature.TryGetValue(entry.LatestSignature, out var latest)
-                ? latest.Handle
+                ? AsTheReader(latest.Handle)
                 : null;
 
     /// <inheritdoc />
@@ -4505,6 +4530,9 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     }
 
     public IObservable<IEnumerable<MeshNode>> GetQuery(object id, JsonSerializerOptions options, params string[] queries)
+        => AsTheReader(GetQueryShared(id, options, queries));
+
+    private IObservable<IEnumerable<MeshNode>> GetQueryShared(object id, JsonSerializerOptions options, string[] queries)
     {
         var (raw, signature) = GetQueryRaw(id, queries);
         if (options is null) return raw;
