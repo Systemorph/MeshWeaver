@@ -150,7 +150,7 @@ How it runs (`DeclaredDisabledRetirement`, called by the boot pass before the in
   names the record paths, and each manifest is read from its own node before anything is decided.
   **A read that times out is asked again, up to three attempts with a 5 s and then a 10 s pause**
   (`DeclaredDisabledRetirement.RetryTransientRead`, MeshWeaver#8747). A pod that boots during a
-  roll reads records whose owners are still activating on other silos. On memex-cloud on
+  roll reads records whose owners are still activating on other silos. On the public instance on
   2026-12-02, one such read timed out after its 30 s budget while the process was healthy, and 51
   other reads on that pod timed out the same way within eight minutes. Each retried attempt is
   logged at Warning. Only a read that fails on every attempt is logged at Error, and the next boot
