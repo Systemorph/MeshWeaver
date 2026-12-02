@@ -92,7 +92,14 @@ public sealed class PartitionRegistry
                 .Replay(1)
                 .RefCount();
             return entry;
-        });
+        })
+        // 🚨 The entry is SHARED: one replayed query answers every caller for this namespace, so
+        // whichever caller's emission arrives first would otherwise drive EVERY subscriber's
+        // continuation under its own identity — and a continuation that writes or posts (an
+        // Activity create, a SubmitCodeRequest) would do it as that other caller. Each caller gets
+        // its own view that restores ITS identity around every emission, a null capture included.
+        // Doc/Architecture/AccessContextPropagation → "Shared emissions arrive as the reader".
+        .CarryAccessContext(hub.ServiceProvider, restoreNullCapture: true);
 
     /// <summary>Test seam: the partition query. Null in production.</summary>
     internal Func<IObservable<QueryResultChange<MeshNode>>>? OpenQueryOverride { get; set; }

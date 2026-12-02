@@ -1776,9 +1776,15 @@ public class MessageService : IMessageService
             }
             // A saturated lane says so NOW, naming the turns that hold its threads.
             try { lane?.NoteQueued(Address.ToString()); } catch { /* diagnostics must never fail a schedule */ }
-            Task.Factory.StartNew(() => DrainOne(generation, lane), CancellationToken.None,
-                TaskCreationOptions.DenyChildAttach | TaskCreationOptions.PreferFairness,
-                scheduler);
+            // 🚨 A TURN INHERITS NOTHING. StartNew captures the CALLING thread's ExecutionContext,
+            // and the caller is whoever happened to post to the idle hub (or to complete an async
+            // turn) — every turn this drain trampolines through would then run under THAT flow's
+            // AsyncLocals, whoever sent the message: its circuit identity above all, which the post
+            // pipeline falls back to for any post with no Context. A turn's identity is its
+            // delivery's (MessageHub.HandleMessageAsync), never the drain starter's, so the pump
+            // starts from an EMPTY context. Pinned by AHubTurnInheritsNoPreviousUsersIdentityTest;
+            // Doc/Architecture/AccessContextPropagation → "A turn inherits nothing".
+            StartDrainWithoutCallerContext(() => DrainOne(generation, lane), scheduler);
         }
         catch (Exception ex)
         {
@@ -1989,6 +1995,25 @@ public class MessageService : IMessageService
         // Keep the latch: posts racing this handoff enqueue behind the same single drain.
         // ScheduleDrainOne retains the configured scheduler and reports scheduling failures.
         ScheduleDrainOne();
+    }
+
+    /// <summary>
+    /// Starts one drain task on <paramref name="scheduler"/> WITHOUT the calling thread's
+    /// <see cref="ExecutionContext"/>, so no ambient value of the poster — an identity above all —
+    /// reaches the turns it runs. Flow is restored before returning; a caller that already
+    /// suppressed it keeps it suppressed.
+    /// </summary>
+    private static void StartDrainWithoutCallerContext(Action drain, TaskScheduler scheduler)
+    {
+        if (ExecutionContext.IsFlowSuppressed())
+        {
+            Task.Factory.StartNew(drain, CancellationToken.None,
+                TaskCreationOptions.DenyChildAttach | TaskCreationOptions.PreferFairness, scheduler);
+            return;
+        }
+        using (ExecutionContext.SuppressFlow())
+            Task.Factory.StartNew(drain, CancellationToken.None,
+                TaskCreationOptions.DenyChildAttach | TaskCreationOptions.PreferFairness, scheduler);
     }
 
     private void LogPumpError(Exception ex)
