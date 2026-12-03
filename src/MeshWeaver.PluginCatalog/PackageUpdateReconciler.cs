@@ -403,6 +403,46 @@ internal static class PackageUpdateReconciler
         string provenance,
         ILogger? logger,
         IReadOnlySet<string>? listed)
+        // 🚨 WHICH REPOSITORY A PACKAGE SYNCS FROM never depends on whether its next version's floor
+        // is met (maintainer, 2026-12-03). The re-point runs BEFORE the floor gate: measured on the
+        // company instance, Crm 4.4.1 (floor 4.0.14836) was floor-held on 4.0.14827, the floor gate
+        // returned before the policy step, and Crm/_GitSync stayed on the archived repository for a
+        // whole roll cycle. Moving the sync source writes no content: the sync applies its own floor
+        // gate before it lands anything, so a floor-held package stays held.
+        => FollowPublication(hub, pkg, record, listed, logger)
+            .SelectMany(_ => DecideFloor(hub, meshService, accessService, source, sourceRef, pkg, record,
+                recordPath, provenance, logger, listed));
+
+    /// <summary>
+    /// <see cref="SyncSourceFollowsPublication.Reconcile"/> for a package set to update automatically
+    /// (the only policy under which this lane moves anything). Emits once; never faults.
+    /// </summary>
+    private static IObservable<Unit> FollowPublication(
+        IMessageHub hub, PackageManifest pkg, PackageManifest record, IReadOnlySet<string>? listed, ILogger? logger)
+        => record.EffectiveUpdatePolicy == PackageUpdatePolicy.Auto && listed is not null
+            ? SyncSourceFollowsPublication.Reconcile(hub, pkg, record, listed, logger)
+                .Select(_ => Unit.Default)
+                .DefaultIfEmpty(Unit.Default)
+                .Catch((Exception ex) =>
+                {
+                    logger?.LogWarning(ex, "Package update: whether {Id}'s sync source follows its publication could not be decided.", pkg.Id);
+                    return Observable.Return(Unit.Default);
+                })
+            : Observable.Return(Unit.Default);
+
+    /// <summary>The floor half of <see cref="DecideBound"/>.</summary>
+    private static IObservable<Unit> DecideFloor(
+        IMessageHub hub,
+        IMeshService meshService,
+        AccessService accessService,
+        IPackageSource source,
+        string sourceRef,
+        PackageManifest pkg,
+        PackageManifest record,
+        string recordPath,
+        string provenance,
+        ILogger? logger,
+        IReadOnlySet<string>? listed)
     {
         // 🚨 policy package-min-mesh-version — the candidate is USABLE here only if the running
         // platform satisfies its declared floor. A held candidate is neither applied nor offered:
@@ -427,7 +467,7 @@ internal static class PackageUpdateReconciler
             ? ClearFloorHold(hub, accessService, recordPath, record, logger)
             : Observable.Return(record);
         return proceed.SelectMany(current => DecidePolicy(
-            hub, meshService, accessService, source, sourceRef, pkg, current, recordPath, provenance, logger, listed));
+            hub, meshService, accessService, source, sourceRef, pkg, current, recordPath, provenance, logger));
     }
 
     /// <summary>The policy half of <see cref="Decide"/> — reached only once the floor is met.</summary>
@@ -441,8 +481,7 @@ internal static class PackageUpdateReconciler
         PackageManifest record,
         string recordPath,
         string provenance,
-        ILogger? logger,
-        IReadOnlySet<string>? listed)
+        ILogger? logger)
     {
         var delta = DescribeDelta(pkg, record);
         var detail = Describe(delta);
@@ -493,15 +532,11 @@ internal static class PackageUpdateReconciler
                     // pass. This is the convergence the 10-03/10-04 holds lacked (maintainer,
                     // 2026-10-04: "a module held because _GitSync owns the partition must also
                     // converge, without a manual step").
-                    // 🚨 …and FIRST: does that sync source still follow the package's publication?
-                    // A package that moved repositories leaves its _GitSync naming the old one, which
-                    // never delivers again — the hold below would then be permanent (Crm on the
-                    // company instance, 2026-12-02). Re-pointed here, as System, by the rule in
-                    // SyncSourceFollowsPublication; left alone when it is a source somebody chose.
+                    // (A sync source that no longer follows the package's publication was already
+                    // re-pointed in DecideBound, ahead of the floor gate — SyncSourceFollowsPublication.)
                     : ownership.Owner == PartitionContentOwner.SyncSource
-                        ? SyncSourceFollowsPublication.Reconcile(hub, pkg, record, listed, logger)
-                            .SelectMany(_ => PartitionContentOwnership
-                            .SyncedModules(hub, PackageInstaller.TargetPartitionOf(pkg.Id, pkg)))
+                        ? PartitionContentOwnership
+                            .SyncedModules(hub, PackageInstaller.TargetPartitionOf(pkg.Id, pkg))
                             .SelectMany(synced => PartitionContentOwnership.SyncDelivered(ownership, synced, pkg.Id, pkg.ModuleVersion)
                                 ? AdoptSyncedContent(hub, accessService, recordPath, pkg, logger)
                                 : HoldForSync(hub, meshService, accessService, recordPath, pkg, record,

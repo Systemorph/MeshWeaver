@@ -169,6 +169,7 @@ public class AMovedPackagesSyncSourceFollowsItsPublicationTest(ITestOutputHelper
     private const string CommitB = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
     private const string HashA = "aaaaaaaaaaaaaaaa";
     private const string HashB = "bbbbbbbbbbbbbbbb";
+    private const string RunningPlatform = "4.0.14827";
 
     private readonly ReposByUrl repos = new();
     private string space = "";
@@ -183,6 +184,9 @@ public class AMovedPackagesSyncSourceFollowsItsPublicationTest(ITestOutputHelper
             .ConfigureServices(services =>
             {
                 services.AddGitHubSyncServices();
+                // The company instance's shape on 2026-12-03: platform 4.0.14827. The existing tests'
+                // candidates declare no floor, so only the floor-held test below is affected.
+                services.AddSingleton(new RunningPlatformVersionOverride(RunningPlatform));
                 return services.AddSingleton<IGitHubRepoClient>(repos);
             });
 
@@ -231,6 +235,38 @@ public class AMovedPackagesSyncSourceFollowsItsPublicationTest(ITestOutputHelper
         Assert.Equal(HashB, adopted.ModuleVersion);
     }
 
+    /// <summary>
+    /// 🚨 Which repository a package syncs from never depends on whether its next version's floor is
+    /// met (maintainer, 2026-12-03). Measured on the company instance: Crm 4.4.1 declared floor
+    /// 4.0.14836, the instance ran 4.0.14827, the floor gate returned before the re-point, and
+    /// Crm/_GitSync stayed on the archived repository for a whole roll cycle. Here the same shape:
+    /// the sync source is re-pointed, and the UPDATE stays held on the floor. Negative control
+    /// (measured): with the re-point after the floor gate, the config stays on the old repository.
+    /// </summary>
+    [Fact(Timeout = 300_000)]
+    public async Task AFloorHeldPackage_IsStillRepointed_AndItsUpdateStaysHeld()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        space = "Held" + Guid.NewGuid().ToString("N")[..8];
+        repos.Stage(OldRepo, CommitA, Tree("Note A", HashA));
+        repos.Archive(OldRepo);
+
+        await Armed(OldRepo, ct);
+        await Sync.ReimportAtCommit(space, CommitA, UserId).Timeout(TestTimeouts.CrossSilo).Await(ct);
+        await ConfigWhen(c => c.LastSyncCommitSha == CommitA, ct);
+        await WriteRecord(ct);
+
+        var lines = await UpdatePass(ct, minMeshVersion: "4.0.14836");
+
+        Assert.Contains(lines, l => l.Contains("RE-POINTED"));
+        var repointed = await ConfigWhen(c => c.RepositoryUrl == NewRepo, ct);
+        Assert.Equal(space, repointed.Subdirectory);
+        var record = await RecordWhen(r => r.HeldUpdate is not null, ct);
+        Assert.Equal("4.2.0", record.Version);
+        Assert.Equal(HashA, record.ModuleVersion);
+        Assert.Contains("4.0.14836", record.HeldUpdate);
+    }
+
     [Fact(Timeout = 300_000)]
     public async Task AnUnrelatedCustomSource_IsLeftAlone()
     {
@@ -253,8 +289,9 @@ public class AMovedPackagesSyncSourceFollowsItsPublicationTest(ITestOutputHelper
         Assert.Equal("4.2.0", (await Record(ct)).Version);
     }
 
-    private PackageManifest Candidate() => new()
+    private PackageManifest Candidate(string? minMeshVersion = null) => new()
     {
+        MinMeshVersion = minMeshVersion,
         Id = space, Name = space, Kind = PackageKind.NodeRepo, TargetPartition = space, SourceFolder = space,
         Version = "4.3.0", ModuleVersion = HashB, RepositoryUrl = NewRepo, Source = "Plugins",
     };
@@ -275,10 +312,10 @@ public class AMovedPackagesSyncSourceFollowsItsPublicationTest(ITestOutputHelper
                 }))
             .Timeout(TestTimeouts.Convergence).Await(ct);
 
-    private async Task<IReadOnlyList<string>> UpdatePass(CancellationToken ct)
+    private async Task<IReadOnlyList<string>> UpdatePass(CancellationToken ct, string? minMeshVersion = null)
     {
         var log = new CapturingLogger();
-        await PackageUpdateReconciler.ReconcileInstalled(Mesh, new NoSource(), "HEAD", [Candidate()], "test", log)
+        await PackageUpdateReconciler.ReconcileInstalled(Mesh, new NoSource(), "HEAD", [Candidate(minMeshVersion)], "test", log)
             .Timeout(TestTimeouts.CrossSilo).Await(ct);
         foreach (var line in log.Lines)
             Output.WriteLine(line);
