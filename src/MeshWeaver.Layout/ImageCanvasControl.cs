@@ -14,7 +14,8 @@ namespace MeshWeaver.Layout;
 /// lines of pointer handling — <c>Doc/GUI/CrossRendererAuthoring</c>, rule 2.</para>
 ///
 /// <para><b>Shapes.</b> When <see cref="Shapes"/> is bound to a list, the viewer also draws,
-/// selects, moves and deletes vector shapes (annotations) with the active <see cref="Tool"/>.
+/// selects, moves, resizes (a selected box by its handles, see <see cref="ImageCanvasShape.Resize"/>)
+/// and deletes vector shapes (annotations) with the active <see cref="Tool"/>.
 /// The renderer never DRAWS the shapes — they are part of the server-rendered picture — it only
 /// hit-tests them, outlines the selected one and shows the gesture in progress. Each finished
 /// gesture writes the WHOLE list back once; every element property other than the geometry
@@ -60,7 +61,7 @@ public record ImageCanvasControl(object Image, object Alt)
     /// <summary>
     /// The shapes drawn on the picture — a binding to a list whose elements carry at least the
     /// <see cref="ImageCanvasShape"/> members (<c>kind, x, y, x2, y2</c>, plus <c>text, fontSize</c>
-    /// for a text shape), in model units. Absent = no shape tools.
+    /// for a text shape and an optional <c>keepAspect</c>), in model units. Absent = no shape tools.
     /// </summary>
     public object? Shapes { get; init; }
 
@@ -241,8 +242,18 @@ public record ImageCanvasShape(string Kind, double X, double Y, double? X2 = nul
     /// <summary>The font size of a text shape in model units; <see cref="ImageCanvasShapes.DefaultFontSize"/> when unset.</summary>
     public double? FontSize { get; init; }
 
+    /// <summary>
+    /// Whether a resize keeps the shape's width-to-height ratio — for a picture placed on the
+    /// canvas, which would otherwise be stretched. A renderer then offers only the four corner
+    /// handles, and <see cref="Resize"/> ignores an edge-only resize. Absent = false.
+    /// </summary>
+    public bool? KeepAspect { get; init; }
+
     /// <summary>Whether the shape is a single anchored point (text) rather than a span.</summary>
     public bool IsPoint => X2 is null || Y2 is null;
+
+    /// <summary>Whether the shape is a box (a span that is not a segment) — the only kind with resize handles.</summary>
+    public bool IsBox => !IsPoint && !IsSegment;
 
     /// <summary>Whether the shape is a segment (line, arrow), hit-tested by distance to it.</summary>
     public bool IsSegment => !IsPoint && ImageCanvasTool.SegmentKinds.Contains(Kind);
@@ -299,6 +310,73 @@ public record ImageCanvasShape(string Kind, double X, double Y, double? X2 = nul
         dy = ImageCanvasShapes.Snap(Math.Clamp(dy, -minY, Math.Max(-minY, height - maxY)));
         return this with { X = X + dx, Y = Y + dy, X2 = X2 + dx, Y2 = Y2 + dy };
     }
+
+    /// <summary>
+    /// The shape resized by dragging the given edges of its box by (dx, dy) — the ONE resize rule,
+    /// mirrored by the JS renderers. Only a box (<see cref="IsBox"/>) resizes; a point or a segment
+    /// comes back unchanged, and so does a resize naming both edges of one axis.
+    /// <list type="bullet">
+    /// <item><b>Free</b> (no <see cref="KeepAspect"/>): each dragged edge moves by its axis' delta,
+    /// stays on the picture (<c>[0, width] × [0, height]</c>) and stops one unit short of the
+    /// opposite edge — the dragged edge gives way, the other never moves.</item>
+    /// <item><b>Keep aspect</b>: only a corner (one horizontal and one vertical edge) resizes. The
+    /// opposite corner stays fixed and both sides scale by one factor
+    /// <c>s = 1 + (u·w + v·h) / (w² + h²)</c>, where (u, v) is the pointer's movement measured
+    /// outward from the box: the dragged corner follows the pointer's projection onto the box's
+    /// diagonal, so any drag — diagonal, horizontal or vertical — resizes. <c>s</c> is clamped so
+    /// the box keeps at least one unit per side and stays on the picture; where the two conflict
+    /// (an anchor less than one unit from the picture's edge), staying on the picture wins.</item>
+    /// </list>
+    /// The moved coordinates are snapped (<see cref="ImageCanvasShapes.Snap"/>), and each point keeps
+    /// its role: a box drawn right-to-left still has <see cref="X"/> on its right edge afterwards.
+    /// </summary>
+    /// <param name="edges">The dragged edges — values of <see cref="ImageCanvasEdge"/>; a corner names two. Unknown values are ignored.</param>
+    /// <param name="dx">The pointer's x movement in model units.</param>
+    /// <param name="dy">The pointer's y movement in model units.</param>
+    /// <param name="width">The picture's width in model units.</param>
+    /// <param name="height">The picture's height in model units.</param>
+    /// <returns>The resized shape.</returns>
+    public ImageCanvasShape Resize(IReadOnlyCollection<string> edges, double dx, double dy, double width, double height)
+    {
+        if (IsSegment || X2 is not { } x2Before || Y2 is not { } y2Before)
+            return this; // only a box resizes: a point (text) or a segment comes back unchanged
+        bool left = edges.Contains(ImageCanvasEdge.Left), right = edges.Contains(ImageCanvasEdge.Right);
+        bool top = edges.Contains(ImageCanvasEdge.Top), bottom = edges.Contains(ImageCanvasEdge.Bottom);
+        if (left && right || top && bottom)
+            return this;
+        var (l, t, r, b) = Bounds();
+        if (KeepAspect == true)
+        {
+            if (!(left || right) || !(top || bottom))
+                return this;
+            double w = r - l, h = b - t;
+            if (w <= 0 || h <= 0)
+                return this;
+            // The fixed corner is the one opposite the handle.
+            double anchorX = left ? r : l, anchorY = top ? b : t;
+            // The pointer's movement measured OUTWARD from the box, projected onto its diagonal.
+            double u = left ? -dx : dx, v = top ? -dy : dy;
+            var proposed = 1 + (u * w + v * h) / (w * w + h * h);
+            var room = Math.Min((left ? anchorX : width - anchorX) / w, (top ? anchorY : height - anchorY) / h);
+            // Staying on the picture wins over the one-unit minimum when the two conflict.
+            var s = Math.Min(Math.Max(proposed, Math.Max(1 / w, 1 / h)), room);
+            var cornerX = ImageCanvasShapes.Snap(left ? anchorX - w * s : anchorX + w * s);
+            var cornerY = ImageCanvasShapes.Snap(top ? anchorY - h * s : anchorY + h * s);
+            (l, r) = left ? (cornerX, r) : (l, cornerX);
+            (t, b) = top ? (cornerY, b) : (t, cornerY);
+        }
+        else
+        {
+            if (left) l = ImageCanvasShapes.Snap(ImageCanvasShapes.Clamp(l + dx, 0, r - 1));
+            if (right) r = ImageCanvasShapes.Snap(ImageCanvasShapes.Clamp(r + dx, l + 1, width));
+            if (top) t = ImageCanvasShapes.Snap(ImageCanvasShapes.Clamp(t + dy, 0, b - 1));
+            if (bottom) b = ImageCanvasShapes.Snap(ImageCanvasShapes.Clamp(b + dy, t + 1, height));
+        }
+        // Each point keeps its role: X is the left edge only if it was before.
+        var (x, x2) = X <= x2Before ? (l, r) : (r, l);
+        var (y, y2) = Y <= y2Before ? (t, b) : (b, t);
+        return this with { X = x, Y = y, X2 = x2, Y2 = y2 };
+    }
 }
 
 /// <summary>
@@ -327,6 +405,16 @@ public static class ImageCanvasShapes
     /// <param name="value">The coordinate in model units.</param>
     /// <returns>The snapped coordinate.</returns>
     public static double Snap(double value) => Math.Floor(value + 0.5);
+
+    /// <summary>
+    /// Clamps a value to <c>[min, max]</c>, where an empty range (<paramref name="max"/> &lt; <paramref name="min"/>)
+    /// yields <paramref name="min"/> — the JS renderers' <c>clamp</c>; .NET's <see cref="Math.Clamp(double, double, double)"/> throws instead.
+    /// </summary>
+    /// <param name="value">The value.</param>
+    /// <param name="min">The lower bound, which wins over an upper bound below it.</param>
+    /// <param name="max">The upper bound.</param>
+    /// <returns>The clamped value.</returns>
+    public static double Clamp(double value, double min, double max) => Math.Min(Math.Max(value, min), Math.Max(min, max));
 
     /// <summary>The topmost shape within <paramref name="tolerance"/> of a point — the LAST in the list, as it is drawn last.</summary>
     /// <param name="shapes">The shapes in drawing order.</param>

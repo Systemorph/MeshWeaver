@@ -2179,6 +2179,7 @@
   "imageCanvas.cornerBottomRight": "Rechte untere Ecke des Zuschnitts",
   "imageCanvas.drawingSurface": "Zeichenfläche — ziehen, um mit dem gewählten Werkzeug zu zeichnen; mit Auswählen eine Form anklicken, um sie auszuwählen",
   "imageCanvas.selectedShape": "Form ausgewählt — ziehen oder Pfeiltasten zum Verschieben, Entf löscht, Esc hebt die Auswahl auf",
+  "imageCanvas.resizeHandle": "Griff zum Skalieren — ziehen, um die Größe der ausgewählten Form zu ändern",
   "ui.threadQueueAdminsOnly": "Die Thread-Warteschlange listet Threads aller Partitionen, deshalb kann sie nur ein Plattform-Admin lesen.",
   "ui.threadQueueTitle": "Thread-Warteschlange",
   "ui.threadQueueCounts": "**{0}** laufen bei einer Obergrenze von **{1}** · **{2}** warten · {3}",

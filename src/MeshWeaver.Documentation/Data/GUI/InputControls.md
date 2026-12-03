@@ -212,14 +212,23 @@ outlines the selected one and shows the gesture in progress. Every finished gest
 | `Rectangle`, `Ellipse`, `Line`, `Arrow`, `Highlight`, `Blur` | drag | appends a shape from the press to the release |
 | `Text` | click | appends a point shape anchored at the click (the left end of its baseline) |
 | `Select` (and any unknown value) | click / drag / keys | selects the topmost shape under the pointer, moves it; arrows nudge it (Shift = 10), Delete removes it, Escape deselects |
+| `Select`, on a selected **box** | drag a handle | resizes it by the dragged edges (`ImageCanvasShape.Resize`) |
 
 An element needs only the geometry of `ImageCanvasShape` — `kind, x, y, x2, y2` in model units, plus
-`text` and `fontSize` for a text shape. Every other property (colour, stroke width, a `$type`) is
+`text` and `fontSize` for a text shape, and an optional `keepAspect`. Every other property (colour, stroke width, a `$type`) is
 carried through unchanged, so a package keeps its own shape record; a new element copies the
 `newShape` template and sets its kind and points. The rules — topmost hit wins, segments hit by
 distance and boxes by inside, a move clamped to the picture, a press shorter than
 `ImageCanvasShapes.DragThreshold` screen pixels is a click — are `ImageCanvasShapes`, and every
 renderer applies them.
+
+**Resizing.** A selected box (any span that is not a `Line` or an `Arrow`) shows handles on its
+outline: eight, or only the four corners when the element says `keepAspect: true`. Dragging one
+applies `ImageCanvasShape.Resize`. Freely, the dragged edges move with the pointer, stay on the
+picture and stop one unit short of the opposite edge. With `keepAspect` the opposite corner stays
+fixed and both sides scale by one factor, the pointer's projection onto the box's diagonal, so a
+placed picture (a logo on a photo) can be enlarged or shrunk but never stretched. A point (text) or
+a segment has no handles.
 
 **The selection.** Bind `WithSelection` to a number and the renderer writes the full-list index of
 the selected shape there: on a click that selects or deselects, on drawing (the new shape becomes
