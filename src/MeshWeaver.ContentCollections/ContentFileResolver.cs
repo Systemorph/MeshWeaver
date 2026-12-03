@@ -1,4 +1,4 @@
-using System.Collections.Immutable;
+﻿using System.Collections.Immutable;
 using System.Reactive.Linq;
 using System.Text.Json;
 using MeshWeaver.Data;
@@ -31,9 +31,10 @@ public sealed record ContentFileResolution(
     string FilePath,
     Address Owner)
 {
-    /// <summary>The config renamed to <see cref="QualifiedName"/> and attributed to <see cref="Owner"/>.</summary>
+    /// <summary>The config renamed to <see cref="QualifiedName"/> and attributed to <see cref="Owner"/>,
+    /// as a borrowed registration (<see cref="ContentCollectionConfig.Borrowed"/>): never child-visible.</summary>
     public ContentCollectionConfig QualifiedConfig =>
-        Collection with { Name = QualifiedName, Address = Owner };
+        Collection.Borrowed(QualifiedName, Owner);
 }
 
 /// <summary>
