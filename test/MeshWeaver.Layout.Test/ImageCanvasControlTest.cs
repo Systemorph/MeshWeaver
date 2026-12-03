@@ -230,4 +230,68 @@ public class ImageCanvasControlTest(ITestOutputHelper output) : HubTestBase(outp
         new ImageCanvasShape(ImageCanvasTool.Rectangle, 10, 10, 20, 20).Move(0.5, 0.5, 400, 300)
             .Should().Be(new ImageCanvasShape(ImageCanvasTool.Rectangle, 11, 11, 21, 21));
     }
+
+    // Situation: a 100×50 box at (10,10) on a 400×300 picture, its bottom-right corner dragged.
+    // Action: free resizes by edges and corners, and drags past the picture or the opposite edge.
+    // Expected: only the dragged edges move, they stay on the picture and stop one unit short of
+    //           the opposite edge; points keep their roles.
+    // Why: every renderer applies this ONE rule, so a resize means the same thing in Blazor and JS.
+    [Fact]
+    public void Resize_Free_MovesOnlyTheDraggedEdges_ClampedAndSnapped()
+    {
+        var box = new ImageCanvasShape(ImageCanvasTool.Rectangle, 10, 10, 110, 60);
+
+        box.Resize([ImageCanvasEdge.Right], 20.4, 99, 400, 300).Should().Be(box with { X2 = 130 }, "a right-edge drag ignores dy");
+        box.Resize([ImageCanvasEdge.Bottom, ImageCanvasEdge.Right], 500, 500, 400, 300)
+            .Should().Be(box with { X2 = 400, Y2 = 300 }, "the corner stops at the picture's edge");
+        box.Resize([ImageCanvasEdge.Left], 200, 0, 400, 300)
+            .Should().Be(box with { X = 109 }, "the dragged edge stops one unit short of the opposite one");
+        box.Resize([ImageCanvasEdge.Top, ImageCanvasEdge.Left], -50, -50, 400, 300)
+            .Should().Be(box with { X = 0, Y = 0 });
+
+        var reversed = new ImageCanvasShape(ImageCanvasTool.Ellipse, 110, 60, 10, 10);
+        reversed.Resize([ImageCanvasEdge.Right], 20, 0, 400, 300)
+            .Should().Be(reversed with { X = 130 }, "X was the right edge before, so it stays the right edge");
+    }
+
+    // Situation: a 100×50 picture placed at (100,100) with keepAspect.
+    // Action: corner drags inward, outward, mostly along one axis, and past the picture; an edge drag.
+    // Expected: the opposite corner stays, both sides scale by the pointer's projection onto the diagonal, clamped to the
+    //           picture; an edge-only drag changes nothing.
+    // Why: a logo must never be stretched, and a corner that leaves the picture must stop, not distort.
+    [Fact]
+    public void Resize_KeepAspect_ScalesFromTheOppositeCorner()
+    {
+        var logo = new ImageCanvasShape("Layer", 100, 100, 200, 150) { KeepAspect = true };
+
+        logo.Resize([ImageCanvasEdge.Bottom, ImageCanvasEdge.Right], 100, 50, 400, 300)
+            .Should().Be(logo with { X2 = 300, Y2 = 200 }, "a drag along the diagonal by one box doubles it");
+        logo.Resize([ImageCanvasEdge.Bottom, ImageCanvasEdge.Right], 100, 0, 400, 300)
+            .Should().Be(logo with { X2 = 280, Y2 = 190 }, "a horizontal drag projects onto the diagonal: s = 1 + 100·100/12500 = 1.8");
+        logo.Resize([ImageCanvasEdge.Top, ImageCanvasEdge.Left], 50, 0, 400, 300)
+            .Should().Be(logo with { X = 140, Y = 120 }, "shrinking (s = 0.6) keeps the bottom-right corner fixed");
+        logo.Resize([ImageCanvasEdge.Bottom, ImageCanvasEdge.Right], 1000, 1000, 400, 300)
+            .Should().Be(logo with { X2 = 400, Y2 = 250 }, "the factor stops where the first side meets the picture (width 300 → x 400)");
+        logo.Resize([ImageCanvasEdge.Right], 50, 0, 400, 300).Should().Be(logo, "an edge-only drag would stretch it");
+    }
+
+    // Situation: shapes that are not boxes, and a resize naming both edges of an axis.
+    // Action: resize them.
+    // Expected: unchanged.
+    // Why: only a box has resize handles; a contradictory edge set must not invert the box.
+    [Fact]
+    public void Resize_LeavesPointsSegmentsAndContradictionsUnchanged()
+    {
+        var text = new ImageCanvasShape(ImageCanvasTool.Text, 10, 10) { Text = "Hi" };
+        var arrow = new ImageCanvasShape(ImageCanvasTool.Arrow, 10, 10, 50, 50);
+        var box = new ImageCanvasShape(ImageCanvasTool.Highlight, 10, 10, 50, 50);
+
+        text.Resize([ImageCanvasEdge.Right], 10, 0, 400, 300).Should().Be(text);
+        arrow.Resize([ImageCanvasEdge.Right], 10, 0, 400, 300).Should().Be(arrow);
+        box.Resize([ImageCanvasEdge.Left, ImageCanvasEdge.Right], 10, 0, 400, 300).Should().Be(box);
+        box.IsBox.Should().BeTrue();
+        arrow.IsBox.Should().BeFalse();
+        text.IsBox.Should().BeFalse();
+        ImageCanvasShapes.Clamp(5, 10, 3).Should().Be(10, "an empty range yields its lower bound, like the JS clamp");
+    }
 }
