@@ -324,7 +324,8 @@ public record ImageCanvasShape(string Kind, double X, double Y, double? X2 = nul
     /// <c>s = 1 + (u·w + v·h) / (w² + h²)</c>, where (u, v) is the pointer's movement measured
     /// outward from the box: the dragged corner follows the pointer's projection onto the box's
     /// diagonal, so any drag — diagonal, horizontal or vertical — resizes. <c>s</c> is clamped so
-    /// the box stays on the picture and keeps at least one unit per side.</item>
+    /// the box keeps at least one unit per side and stays on the picture; where the two conflict
+    /// (an anchor less than one unit from the picture's edge), staying on the picture wins.</item>
     /// </list>
     /// The moved coordinates are snapped (<see cref="ImageCanvasShapes.Snap"/>), and each point keeps
     /// its role: a box drawn right-to-left still has <see cref="X"/> on its right edge afterwards.
@@ -337,8 +338,8 @@ public record ImageCanvasShape(string Kind, double X, double Y, double? X2 = nul
     /// <returns>The resized shape.</returns>
     public ImageCanvasShape Resize(IReadOnlyCollection<string> edges, double dx, double dy, double width, double height)
     {
-        if (!IsBox)
-            return this;
+        if (IsSegment || X2 is not { } x2Before || Y2 is not { } y2Before)
+            return this; // only a box resizes: a point (text) or a segment comes back unchanged
         bool left = edges.Contains(ImageCanvasEdge.Left), right = edges.Contains(ImageCanvasEdge.Right);
         bool top = edges.Contains(ImageCanvasEdge.Top), bottom = edges.Contains(ImageCanvasEdge.Bottom);
         if (left && right || top && bottom)
@@ -357,7 +358,8 @@ public record ImageCanvasShape(string Kind, double X, double Y, double? X2 = nul
             double u = left ? -dx : dx, v = top ? -dy : dy;
             var proposed = 1 + (u * w + v * h) / (w * w + h * h);
             var room = Math.Min((left ? anchorX : width - anchorX) / w, (top ? anchorY : height - anchorY) / h);
-            var s = ImageCanvasShapes.Clamp(proposed, Math.Max(1 / w, 1 / h), room);
+            // Staying on the picture wins over the one-unit minimum when the two conflict.
+            var s = Math.Min(Math.Max(proposed, Math.Max(1 / w, 1 / h)), room);
             var cornerX = ImageCanvasShapes.Snap(left ? anchorX - w * s : anchorX + w * s);
             var cornerY = ImageCanvasShapes.Snap(top ? anchorY - h * s : anchorY + h * s);
             (l, r) = left ? (cornerX, r) : (l, cornerX);
@@ -371,8 +373,8 @@ public record ImageCanvasShape(string Kind, double X, double Y, double? X2 = nul
             if (bottom) b = ImageCanvasShapes.Snap(ImageCanvasShapes.Clamp(b + dy, t + 1, height));
         }
         // Each point keeps its role: X is the left edge only if it was before.
-        var (x, x2) = X <= X2!.Value ? (l, r) : (r, l);
-        var (y, y2) = Y <= Y2!.Value ? (t, b) : (b, t);
+        var (x, x2) = X <= x2Before ? (l, r) : (r, l);
+        var (y, y2) = Y <= y2Before ? (t, b) : (b, t);
         return this with { X = x, Y = y, X2 = x2, Y2 = y2 };
     }
 }

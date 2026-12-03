@@ -273,6 +273,9 @@ public class ImageCanvasControlTest(ITestOutputHelper output) : HubTestBase(outp
         logo.Resize([ImageCanvasEdge.Bottom, ImageCanvasEdge.Right], 1000, 1000, 400, 300)
             .Should().Be(logo with { X2 = 400, Y2 = 250 }, "the factor stops where the first side meets the picture (width 300 → x 400)");
         logo.Resize([ImageCanvasEdge.Right], 50, 0, 400, 300).Should().Be(logo, "an edge-only drag would stretch it");
+        var tiny = new ImageCanvasShape("Layer", 0, 0, 2, 0.5) { KeepAspect = true };
+        tiny.Resize([ImageCanvasEdge.Top, ImageCanvasEdge.Left], 5, 5, 400, 300)
+            .Should().Be(tiny, "the one-unit minimum asks s = 2, the picture allows only s = 1: the picture wins, so the corner stays at (0,0) instead of leaving it");
     }
 
     // Situation: shapes that are not boxes, and a resize naming both edges of an axis.
