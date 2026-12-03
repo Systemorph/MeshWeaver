@@ -80,4 +80,20 @@ public record ContentCollectionConfig
     /// <c>ImmutableDictionary&lt;,&gt;</c> without converting.
     /// </summary>
     public IReadOnlyDictionary<string, string>? Settings { get; set; }
+
+    /// <summary>
+    /// This config as a BORROWED registration: another node's collection that a hub registers in
+    /// its own content service under a qualified name (<c>{node}/{collection}</c>) only so that it
+    /// can move bytes through it — an upload, a listing, an export, a staging transfer.
+    ///
+    /// <para>🚨 A borrowed registration is never child-visible. The hub that borrows is very often
+    /// the ROOT hub (an MCP session, a kernel script, the mail assistant), and every node hub
+    /// inherits the root's child-visible collections: a qualified copy that kept the owner's
+    /// <c>ExposeInChildren = true</c> put every partition anyone had uploaded to on every node's
+    /// Files page, one file browser per borrowed partition. The named lookup the borrower uses
+    /// (<c>GetCollectionConfig</c>) does not filter on the flag, so hiding it costs the borrower
+    /// nothing.</para>
+    /// </summary>
+    public ContentCollectionConfig Borrowed(string qualifiedName, Address owner) =>
+        this with { Name = qualifiedName, Address = owner, ExposeInChildren = false };
 }

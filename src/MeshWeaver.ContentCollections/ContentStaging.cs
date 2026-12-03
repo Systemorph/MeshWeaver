@@ -158,7 +158,7 @@ internal static class OutOfBandContentTransfer
                     return Observable.Throw<ContentCollection?>(
                         new CollectionNotDeclaredByNodeException(collectionName, node, owner));
 
-                var registered = config with { Name = qualifiedName, Address = node };
+                var registered = config.Borrowed(qualifiedName, node);
                 contentService.AddConfiguration(registered);
                 // 🚨 The STORE, never the loaded collection (MeshWeaver#8158). GetCollection
                 // initializes what it opens — a parse of every markdown file under the root plus a

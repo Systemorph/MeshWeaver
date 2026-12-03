@@ -3110,7 +3110,7 @@ public partial class MeshOperations
                     };
                     var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
                     if (sourceConfig == null) return (ContentCollectionConfig?)null;
-                    return sourceConfig with { Name = qualifiedCollectionName, Address = targetAddress };
+                    return sourceConfig.Borrowed(qualifiedCollectionName, targetAddress);
                 })
                 .SelectMany(collectionConfig =>
                 {
@@ -3237,7 +3237,7 @@ public partial class MeshOperations
                     };
                     var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
                     if (sourceConfig == null) return (ContentCollectionConfig?)null;
-                    return sourceConfig with { Name = qualifiedCollectionName, Address = targetAddress };
+                    return sourceConfig.Borrowed(qualifiedCollectionName, targetAddress);
                 })
                 .SelectMany(collectionConfig =>
                 {
@@ -4441,7 +4441,7 @@ public partial class MeshOperations
                 var qualified = $"{nodePath}/{collectionName}";
                 // Register the config on this hub's content service (same mechanism as Upload) so the
                 // collection resolves locally against its backing store (FileSystem BasePath, blob, …).
-                contentService.AddConfiguration(config with { Name = qualified, Address = new Address(nodePath) });
+                contentService.AddConfiguration(config.Borrowed(qualified, new Address(nodePath)));
                 return contentService.GetCollection(qualified)
                     .SelectMany(collection => collection is null
                         ? Observable.Empty<ExportedFile>()
