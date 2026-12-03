@@ -32,8 +32,13 @@ against: …"*.
 
 ## The rule
 
-The unattended update lane (`PackageUpdateReconciler`, policy Auto) checks a sync-owned package
-before it holds it (`SyncSourceFollowsPublication`). It re-points `{partition}/_GitSync` from the old
+The unattended update lane (`PackageUpdateReconciler`, policy Auto) checks every package with a
+changed candidate, **before the platform-floor gate** (`SyncSourceFollowsPublication`). Which
+repository a package syncs from never depends on whether its next version's floor is met
+(maintainer, 2026-12-03). On the company instance, Crm 4.4.1 declared floor 4.0.14836 while the
+instance ran 4.0.14827, the floor gate returned first, and `Crm/_GitSync` stayed on the archived
+repository for a whole roll cycle. Moving the sync source writes no content: the sync applies its own
+floor check before it lands anything, so a floor-held update stays held. It re-points `{partition}/_GitSync` from the old
 repository R1 to the publication repository R2 only when **all four** of these hold:
 
 1. The registry serves the package with a hosted repository R2 (`PackageManifest.RepositoryUrl`).
