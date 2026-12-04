@@ -188,7 +188,7 @@ public record UiContribution
     /// <para>The tab id is the contribution node's id, so <c>/{host}/area/{appArea}/{id}</c> deep-links it like
     /// a built-in category; a contributed id that collides with one the app ships is dropped, never
     /// shadowing. The tab's body EMBEDS <see cref="Area"/> of the hub at <see cref="Address"/> (unset ⇒ the
-    /// contribution node itself) through the platform's <c>LayoutAreaControl</c>, in the viewer's context,
+    /// contribution's partition root, as the Store's AppTabs lane reads the same context) through the platform's <c>LayoutAreaControl</c>, in the viewer's context,
     /// and the address obeys the partition rule of every embedding context (it must lie inside the
     /// contribution node's own partition). Gated by <see cref="RequiredPermission"/> on the HOST node
     /// (floored at Read), the closed node-shape <see cref="Gates"/> against the host node, and — live, as
