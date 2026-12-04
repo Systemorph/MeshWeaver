@@ -727,6 +727,38 @@ compatibility check for each new platform build.
 source. A PR touching a module that references `MeshWeaver.AI` therefore still compiles AI as a
 sibling, because the Roslyn workspace has no binary reuse of in-repo dependencies.
 
+### A pull request does not build a bundle whose shipped bytes it cannot change
+
+Owner, 2026-12-04: *"for one module we must NOT HAVE A SINGLE BUILD — the container is there and we
+must not build a new one."* Measured on MeshWeaver.Plugins#6368 (run 47274797580): Essentials node
+content plus one new file in `src/MeshWeaver.Mail.MicrosoftGraph.Test`. The lane built **10 of 44**
+bundles. Eight were the gates' always set; `MeshWeaver.Markdown.Collaboration` and
+`MeshWeaver.SelfUpdate.Aks` were selected because their packages (Essentials, and Hosting, which
+requires it) were in the affected node closure; Mail.MicrosoftGraph because its test project changed.
+Publication reuse refused every candidate. For AI, Import, Codex and Acp it was because
+`packages/Essentials` (a content hash) moved in their keys, though AI's bytes compile nothing from
+Essentials' content. For the rest it was because the new test file lay "outside the node packages",
+although the scope had already shown, from MSBuild's own evaluation, that the shelf and the build
+extension do not reach it.
+
+So on `pull_request` / `merge_group`, `node-repo-publication-reuse.py`:
+
+- treats **every `container` entry** with a live bundle in the publication run as a candidate, not
+  only the floor. A reused entry keeps its owed suite (`reuse.needTest`): the bundle is taken, never
+  the verdict, and the tests lane still runs it (narrowed by `test-modules` as before);
+- compares the baseline and HEAD on **`bundle_inputs`**, the bytes view of the key. It keeps the
+  entry project and every in-repo project it references, the `Directory.*` files above them, the
+  global build inputs, and `build`/`accept`. It drops the other packages' content hashes, the entry
+  package's own content hash and release version (manifest fields no gate composes), and the sibling
+  `<dir>.Test` project, which is run, never shipped. An `sdk` entry keeps the full key;
+- withdraws reuse for a path changed since the baseline only when it is in the shelf's or the
+  extension's **MSBuild-evaluated reach** at HEAD or at the publication baseline. The lane's
+  msbuild-eval step now also evaluates that baseline tree. Without both evaluations the old blanket
+  rule (any path outside the node packages) stands.
+
+A push, the publishing path, is unchanged: the floor only, on the full key. The exact-toolchain rule
+is unchanged too, so a PR on a newer platform set than the newest green main publication still builds.
+
 ### What a satellite passes
 
 ```yaml
