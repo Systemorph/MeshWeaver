@@ -117,7 +117,7 @@ gives the pack tab precedence, compared case-insensitively (MeshWeaver.Plugins#4
 
 Other packages add tabs to an app as DATA: a `UiContribution` node with `Context: AppTab` and `Host`
 naming the node that renders the app (e.g. `Crm/Portfolio`) — see
-[UI extensibility → `AppTab`](../Architecture/UiExtensibility). `Render(host)` asks the registered
+[UI extensibility → `AppTab`](/Doc/Architecture/UiExtensibility). `Render(host)` asks the registered
 `ICatalogAppContributions` (the graph's, over the live contribution catalog) for the host's tabs, already
 gated for the viewer, and appends them after the app's own categories (`MenuCategories`,
 `WithContributed`): the app's own tabs are the first frame, a contributed one joins when it answers and

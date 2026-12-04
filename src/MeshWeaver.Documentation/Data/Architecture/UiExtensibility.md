@@ -257,7 +257,7 @@ still narrowed by `RequiredPermission` against the viewer's permission on the HO
 gates — an Administration section is hidden from a non-admin by `Gates.AdminOnly`, not by its host.
 
 **Tabs in another package's app — `AppTab`.** A `UiContribution` with `Context: AppTab` adds a TAB to the
-[catalog app](../GUI/CatalogApp) rendered on ONE host node (`Host`, e.g. `Crm/Portfolio`), after the app's own
+[catalog app](/Doc/GUI/CatalogApp) rendered on ONE host node (`Host`, e.g. `Crm/Portfolio`), after the app's own
 categories, sorted by `Order`. The tab id is the contribution node's id (`/{host}/area/{appArea}/{id}` deep-links
 it; an id the app already ships is dropped, never shadowed), and its body embeds `Area` of `Address` (inside the
 contribution's own partition; unset ⇒ the contribution node itself) through `LayoutAreaControl`. Gated by
