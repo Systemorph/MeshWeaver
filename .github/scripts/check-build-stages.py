@@ -67,7 +67,7 @@ STAGES_FILE = ".github/build-stages.json"
 CI_WORKFLOW = ".github/workflows/ci.yml"
 STAGE_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 KINDS = {"build", "test"}
-# The runner's own STAGE_NEEDS (MeshWeaver.Deploy build-run.py) — a need the runner binds and this rule refuses reds every
+# The runner's own STAGE_NEEDS (MeshWeaver.Deploy build-run.py) — a need the runner binds; refusing it here reds every
 # declaration that uses it (MeshWeaver.Plugins#6378: `modules`, the installed layer a `builds: 0` run reuses).
 NEEDS = {"plugins", "outputs", "nuget", "modules"}
 MAX_TIMEOUT_MINUTES = 45
