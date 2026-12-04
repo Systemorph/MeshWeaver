@@ -11,7 +11,8 @@ A declaration is `{"stages": [...], "owes": [...], "ciEquivalent": true?, "resto
 
   * `stages` — what a host runs, in order (the runner, MeshWeaver.Deploy `build-run.py`, validates the
     same schema: one-segment name, kind build|test, a command, `timeoutMinutes` in (0, 45], `needs`
-    drawn from plugins|outputs|nuget);
+    drawn from plugins|outputs|nuget|modules — `modules` binds the host's installed module layer, the
+    registry's published bundles for its framework identity, as $MW_MODULES_DIR);
   * `restore` — optional: `{"command": "…", "timeoutMinutes": N}` (N in (0, 45], default 20), the
     restore the host runs ONCE per restore key from the DEFAULT BRANCH's tip to warm its shared NuGet
     cache (MeshWeaver.Deploy#68, build-run.py `validate_restore`); a run's own declaration is never
@@ -66,7 +67,9 @@ STAGES_FILE = ".github/build-stages.json"
 CI_WORKFLOW = ".github/workflows/ci.yml"
 STAGE_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 KINDS = {"build", "test"}
-NEEDS = {"plugins", "outputs", "nuget"}
+# The runner's own STAGE_NEEDS (MeshWeaver.Deploy build-run.py) — a need the runner binds; refusing it here reds every
+# declaration that uses it (MeshWeaver.Plugins#6378: `modules`, the installed layer a `builds: 0` run reuses).
+NEEDS = {"plugins", "outputs", "nuget", "modules"}
 MAX_TIMEOUT_MINUTES = 45
 HARD_CODED_HOST = re.compile(r"(^|[\s\"'=])/host/")
 
@@ -761,6 +764,8 @@ def _self_test() -> int:
     red(mutate(node, lambda d: d["stages"][0].update(timeoutMinutes=90)), "node-repo", "timeoutMinutes", "a stage cap past 45 minutes")
     red(mutate(node, lambda d: d["stages"][0].update(kind="deploy")), "node-repo", "kind", "an unknown kind")
     red(mutate(node, lambda d: d["stages"][0].update(needs=["secrets"])), "node-repo", "needs", "an unknown need")
+    expect(problems(json.dumps(mutate(node, lambda d: d["stages"][0].update(needs=["modules"]))), "node-repo", NODE_CI)[0] == [],
+           "a stage that binds the host's installed module layer (`needs: [modules]`, the runner's STAGE_NEEDS) is green")
     red(mutate(node, lambda d: d["stages"].append(dict(d["stages"][0]))), "node-repo", "declared twice", "a stage declared twice")
     red(mutate(node, lambda d: d["stages"][0].update(name="Build/x")), "node-repo", "path segment", "a stage name that is not one segment")
     print("parallel (fan-out on one host):")
