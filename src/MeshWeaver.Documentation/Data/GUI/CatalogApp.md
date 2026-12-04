@@ -113,6 +113,27 @@ back to the first. The selection is carried as the tabs' `ActiveTabId`.
 and a category id share the ONE reference id, so the host decides which wins — the Plugins host
 gives the pack tab precedence, compared case-insensitively (MeshWeaver.Plugins#4056).
 
+### Contributed tabs
+
+Other packages add tabs to an app as DATA: a `UiContribution` node with `Context: AppTab` and `Host`
+naming the node that renders the app (e.g. `Crm/Portfolio`) — see
+[UI extensibility → `AppTab`](../Architecture/UiExtensibility). `Render(host)` asks the registered
+`ICatalogAppContributions` (the graph's, over the live contribution catalog) for the host's tabs, already
+gated for the viewer, and appends them after the app's own categories (`MenuCategories`,
+`WithContributed`): the app's own tabs are the first frame, a contributed one joins when it answers and
+leaves when its contribution or the viewer's grant goes, and an id the app already uses is dropped. A
+contributed tab is a `CatalogCategory` whose `Body` — the contributing package's area, embedded — replaces
+the searches; the shared query bar does not narrow it. Its id is the contribution node's id, so
+`…/area/{App}/{id}` deep-links it like any category. An app composed by hand with `Compose(typed,
+selected, refused, contributed)` passes the stream itself; without one it shows its own categories only.
+
+```json
+{ "$type": "MeshNode", "id": "Submissions", "namespace": "Desk/AppTabs", "nodeType": "UiContribution",
+  "content": { "$type": "UiContribution", "context": "AppTab", "host": "Crm/Portfolio",
+               "label": "Submissions", "labelKey": "desk.tabs.submissions", "order": 10,
+               "address": "Desk/Underwriting/Submissions", "area": "Search" } }
+```
+
 ## What is NOT in yet
 
 - **Counts and icons in the menu.** The tab skin carries a label only. A count must stay LAZY (never

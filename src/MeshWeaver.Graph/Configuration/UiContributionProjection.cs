@@ -58,6 +58,16 @@ internal static class UiContributionProjection
                 if (target is null)
                     continue;
             }
+            // An AppTab entry belongs to ONE host app as well: as a menu it surfaces only on that host,
+            // and it opens the area its tab embeds (the declared Address, else the contribution node).
+            if (contribution.Context == UiContribution.AppTabContext)
+            {
+                if (!IsHost(contribution.Host, menuPath))
+                    continue;
+                target = AppSettingsAddress(contribution, node.Path, node.Path ?? menuPath);
+                if (target is null)
+                    continue;
+            }
             var required = RequiredPermissionFloor(contribution);
             if (!perms.HasFlag(required))
                 continue;
@@ -419,6 +429,66 @@ internal static class UiContributionProjection
         }
         return tabs;
     }
+
+    /// <summary>
+    /// Projects the catalog's <see cref="UiContribution.AppTabContext"/> entries into the tabs the catalog
+    /// app on <paramref name="hostPath"/> appends after its own categories. Gates: the context, a non-empty
+    /// Area, the entry's <see cref="UiContribution.Host"/> naming this node (<see cref="IsHost"/>), the
+    /// closed node-shape vocabulary against the host node (an entry whose gates need the node's shape is
+    /// held back while it is unknown — narrowing, never widening), and the partition rule on the embedded
+    /// address. The address is the declared <see cref="UiContribution.Address"/>, else the contribution
+    /// node's own path. The tab id is the contribution node's id. The permission floor
+    /// (<see cref="AppTab.RequiredPermission"/>) and <see cref="UiContributionGates.RequireAddressAccess"/>
+    /// (<see cref="AppTab.RequireAddressAccess"/>) are returned for the caller to apply against the
+    /// viewer's LIVE answers. Ordered by <see cref="UiContribution.Order"/>, then id. Pure.
+    /// </summary>
+    /// <param name="contributions">The catalog snapshot.</param>
+    /// <param name="hostPath">The node whose catalog app is being rendered.</param>
+    /// <param name="hostNode">That node, for the node-shape gates (null while it loads).</param>
+    /// <param name="isAdmin">Whether the viewer is a platform admin.</param>
+    /// <param name="viewerId">The viewer's id, for the viewer-home gate.</param>
+    public static IReadOnlyList<AppTab> ProjectAppTabs(
+        IReadOnlyList<(MeshNode Node, UiContribution Content)> contributions,
+        string hostPath,
+        MeshNode? hostNode,
+        bool isAdmin,
+        string? viewerId)
+    {
+        var tabs = new List<AppTab>();
+        foreach (var (node, contribution) in contributions)
+        {
+            if (contribution.Context != UiContribution.AppTabContext)
+                continue;
+            if (contribution.Area is not { Length: > 0 } area)
+                continue;
+            if (!IsHost(contribution.Host, hostPath))
+                continue;
+            if (hostNode is null && NeedsNodeShape(contribution.Gates))
+                continue;
+            if (!PassesNodeGates(contribution.Gates, hostPath, hostNode, isAdmin, viewerId))
+                continue;
+            var address = contribution.Address is { Length: > 0 } declared ? declared.Trim('/') : node.Path?.Trim('/');
+            if (address is not { Length: > 0 } || !IsInContributorsPartition(address, node.Path))
+                continue;
+            tabs.Add(new AppTab(
+                Id: node.Id is { Length: > 0 } id ? id : area,
+                Label: contribution.Label ?? area,
+                Icon: contribution.Icon,
+                Address: address,
+                Area: area,
+                Order: contribution.Order,
+                RequiredPermission: RequiredPermissionFloor(contribution),
+                RequireAddressAccess: contribution.Gates?.RequireAddressAccess == true));
+        }
+        return [.. tabs.OrderBy(t => t.Order).ThenBy(t => t.Id, StringComparer.Ordinal)];
+    }
+
+    /// <summary>The projected <see cref="AppTab"/>s the viewer's LIVE permissions on the host node allow:
+    /// Read always, plus the mask each tab declares on top. Pure.</summary>
+    /// <param name="tabs">The projected tabs.</param>
+    /// <param name="permissions">The viewer's effective permissions on the host node.</param>
+    public static IReadOnlyList<AppTab> FilterAppTabs(IReadOnlyList<AppTab> tabs, Permission permissions)
+        => permissions.HasFlag(Permission.Read) ? [.. tabs.Where(t => permissions.HasFlag(t.RequiredPermission))] : [];
 
     /// <summary>
     /// True when an <see cref="UiContribution.AppSettingsContext"/> tab's <paramref name="host"/>

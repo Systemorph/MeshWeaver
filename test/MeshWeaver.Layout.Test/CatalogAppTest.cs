@@ -370,4 +370,56 @@ public class CatalogAppTest
         Assert.Equal(["Menu"], stack.Areas.Select(a => a.Id?.ToString()));
         Assert.Equal([["clients"], ["clients", "space"], ["clients"]], sets);
     }
+
+    [Fact]
+    public void AContributedTab_FollowsTheAppsOwnCategories_AndNeverShadowsOne()
+    {
+        var own = new CatalogApp()
+            .WithCategory("clients", "Clients", CatalogSearch.Of(Clients))
+            .WithCategory("deals", "Deals", CatalogSearch.Of(Deals))
+            .Categories;
+        CatalogCategory Tab(string id) => new(id, id, []) { Body = Controls.Markdown(id) };
+
+        var merged = CatalogApp.WithContributed(own, [Tab("Submissions"), Tab("deals"), Tab("Book"), Tab("submissions")]);
+
+        Assert.Equal(["clients", "deals", "Submissions", "Book"], merged.Select(c => c.Id));
+    }
+
+    [Fact]
+    public void AContributedTabsBody_ReplacesTheSearches_UnderItsHeader()
+    {
+        var category = new CatalogCategory("Submissions", "Submissions", [CatalogSearch.Of(Deals)])
+        {
+            Header = Controls.Markdown("legend"),
+            Body = Controls.LayoutArea(new Address("Desk/Underwriting/Submissions"), "Search"),
+        };
+
+        var body = CatalogApp.Body(category, NothingTyped);
+
+        Assert.Equal(["Header", "Body"], body.Areas.Select(a => a.Id?.ToString()));
+    }
+
+    [Fact]
+    public void TheMenu_GainsAndLosesContributedTabs_Live_AndARepeatIsNotReRendered()
+    {
+        var contributed = new Subject<IReadOnlyList<CatalogCategory>>();
+        var app = new CatalogApp()
+            .WithCategory("clients", "Clients", CatalogSearch.Of(Clients))
+            .WithoutQueryBar();
+        CatalogCategory Tab(string id) => new(id, id, []) { Body = Controls.Markdown(id) };
+
+        var sets = new List<string[]>();
+        // The app's own tabs at once — before any contribution answers — then each change, a repeat not at all.
+        app.MenuCategories(contributed).Subscribe(cs => sets.Add([.. cs.Select(c => c.Id)]), _ => { });
+
+        contributed.OnNext([Tab("Submissions")]);
+        contributed.OnNext([Tab("Submissions")]);
+        contributed.OnNext([]);
+
+        Assert.Equal([["clients"], ["clients", "Submissions"], ["clients"]], sets);
+        // A deep link to the contributed tab opens it once it is in the menu.
+        var menu = CatalogApp.Menu(CatalogApp.WithContributed(app.Categories, [Tab("Submissions")]), NothingTyped, "Submissions");
+        Assert.Equal("Submissions", menu.Skin.ActiveTabId);
+        Assert.Equal(["Menu"], app.Compose(NothingTyped, null, null, contributed).Areas.Select(a => a.Id?.ToString()));
+    }
 }

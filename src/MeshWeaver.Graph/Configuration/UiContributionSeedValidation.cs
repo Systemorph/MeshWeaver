@@ -58,6 +58,7 @@ public static class UiContributionSeedValidation
         UiContribution.AppSettingsContext,
         UiContribution.InboxContext,
         UiContribution.HomeContext,
+        UiContribution.AppTabContext,
         NodeMenuItemsExtensions.AiMenuContext,
         NodeMenuItemsExtensions.GitHubMenuContext,
     ];
@@ -136,9 +137,11 @@ public static class UiContributionSeedValidation
             // projection drops any other one, silently.
             if (content.Context is UiContribution.AppSettingsContext && (content.Host?.Trim().Trim('/') ?? "").Length == 0)
                 problems.Add($"{path}: Context 'AppSettings' without a Host — the tab belongs to no app's settings page and renders NOWHERE, silently");
+            if (content.Context is UiContribution.AppTabContext && (content.Host?.Trim().Trim('/') ?? "").Length == 0)
+                problems.Add($"{path}: Context 'AppTab' without a Host — the tab belongs to no app and renders NOWHERE, silently");
 
             if (content.Context is UiContribution.ProfileContext or UiContribution.PersonAppContext or UiContribution.AppSettingsContext
-                    or UiContribution.InboxContext or UiContribution.HomeContext
+                    or UiContribution.InboxContext or UiContribution.HomeContext or UiContribution.AppTabContext
                 && content.Address is { Length: > 0 } embedded
                 && !UiContributionProjection.IsInContributorsPartition(embedded.Trim('/'), path))
                 problems.Add($"{path}: Address '{embedded}' lies outside the contribution's own partition — the projection drops the entry, silently");
