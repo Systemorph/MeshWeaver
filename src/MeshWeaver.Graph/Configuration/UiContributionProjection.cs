@@ -59,12 +59,12 @@ internal static class UiContributionProjection
                     continue;
             }
             // An AppTab entry belongs to ONE host app as well: as a menu it surfaces only on that host,
-            // and it opens the area its tab embeds (the declared Address, else the contribution node).
+            // and it opens the area its tab embeds (the declared Address, else the contribution's partition root — the Store lane's rule).
             if (contribution.Context == UiContribution.AppTabContext)
             {
                 if (!IsHost(contribution.Host, menuPath))
                     continue;
-                target = AppSettingsAddress(contribution, node.Path, node.Path ?? menuPath);
+                target = AppSettingsAddress(contribution, node.Path, AppTabDefaultAddress(node.Path) ?? menuPath);
                 if (target is null)
                     continue;
             }
@@ -436,8 +436,8 @@ internal static class UiContributionProjection
     /// Area, the entry's <see cref="UiContribution.Host"/> naming this node (<see cref="IsHost"/>), the
     /// closed node-shape vocabulary against the host node (an entry whose gates need the node's shape is
     /// held back while it is unknown — narrowing, never widening), and the partition rule on the embedded
-    /// address. The address is the declared <see cref="UiContribution.Address"/>, else the contribution
-    /// node's own path. The tab id is the contribution node's id. The permission floor
+    /// address. The address is the declared <see cref="UiContribution.Address"/>, else the contribution's
+    /// partition root (the Store's AppTabs lane, the same context, reads it so). The tab id is the contribution node's id. The permission floor
     /// (<see cref="AppTab.RequiredPermission"/>) and <see cref="UiContributionGates.RequireAddressAccess"/>
     /// (<see cref="AppTab.RequireAddressAccess"/>) are returned for the caller to apply against the
     /// viewer's LIVE answers. Ordered by <see cref="UiContribution.Order"/>, then id. Pure.
@@ -467,7 +467,7 @@ internal static class UiContributionProjection
                 continue;
             if (!PassesNodeGates(contribution.Gates, hostPath, hostNode, isAdmin, viewerId))
                 continue;
-            var address = contribution.Address is { Length: > 0 } declared ? declared.Trim('/') : node.Path?.Trim('/');
+            var address = contribution.Address is { Length: > 0 } declared ? declared.Trim('/') : AppTabDefaultAddress(node.Path);
             if (address is not { Length: > 0 } || !IsInContributorsPartition(address, node.Path))
                 continue;
             tabs.Add(new AppTab(
@@ -482,6 +482,16 @@ internal static class UiContributionProjection
         }
         return [.. tabs.OrderBy(t => t.Order).ThenBy(t => t.Id, StringComparer.Ordinal)];
     }
+
+    /// <summary>
+    /// The hub an <see cref="UiContribution.AppTabContext"/> entry embeds when it declares no
+    /// <see cref="UiContribution.Address"/>: the contribution's PARTITION ROOT (its package), the rule the
+    /// Store's own app-tab lane (MeshWeaver.Plugins <c>Store/Core/Source/AppTabs.cs</c>, the Examples app)
+    /// applies to the same context — one key, one meaning, whichever renderer reads it. Null for no path. Pure.
+    /// </summary>
+    /// <param name="contributionPath">The contribution node's path.</param>
+    internal static string? AppTabDefaultAddress(string? contributionPath)
+        => contributionPath?.Trim('/').Split('/', 2)[0] is { Length: > 0 } partition ? partition : null;
 
     /// <summary>The projected <see cref="AppTab"/>s the viewer's LIVE permissions on the host node allow:
     /// Read always, plus the mask each tab declares on top. Pure.</summary>

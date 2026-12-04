@@ -260,14 +260,20 @@ gates — an Administration section is hidden from a non-admin by `Gates.AdminOn
 [catalog app](/Doc/GUI/CatalogApp) rendered on ONE host node (`Host`, e.g. `Crm/Portfolio`), after the app's own
 categories, sorted by `Order`. The tab id is the contribution node's id (`/{host}/area/{appArea}/{id}` deep-links
 it; an id the app already ships is dropped, never shadowed), and its body embeds `Area` of `Address` (inside the
-contribution's own partition; unset ⇒ the contribution node itself) through `LayoutAreaControl`. Gated by
+contribution's own partition; unset ⇒ the contribution's partition root) through `LayoutAreaControl`. Gated by
 `RequiredPermission` on the HOST node (floored at Read), the node-shape gates against the host node, and — live,
 as on the `PersonApp` lane — `Gates.RequireAddressAccess`, which hides the tab until the viewer may read the
 embedded address. As a node menu (`$Menu:AppTab`) it appears only on its host, like `AppSettings`. This is how
 one package's pages become tabs of another package's app without either naming the other in code — an underwriting desk's
 Submissions inside the Client Portfolio. Code: `UiContributionProjection.ProjectAppTabs`,
 `CatalogAppContributions` (the graph's `ICatalogAppContributions`); tests: `AppTabContributionTest`,
-`CatalogAppTest`.
+`AppTabRendersOnItsHostTest`, `CatalogAppTest`. 🚨 **One key, two renderers.** The Store's app-tab lane
+(MeshWeaver.Plugins `Store/Core/Source/AppTabs.cs` — the Examples app on `Developer/Home`, a grouped side
+navigation) reads the SAME `AppTab` context with the same fields (plus `group`). A host renders through
+whichever it uses, and each renders only the tabs naming it as `Host`. The two agree on the rules: an unset
+`Address` is the contribution's partition root, and the address must lie inside that partition. They differ in
+two places. The Store derives the tab id from the package (`{package}` or `{package}-{node id}`) and requires
+the package's install record; a catalog-app host uses the node id and relies on the read gate.
 
 **Start-page cards — `Home`.** A `UiContribution` with `Context: Home` embeds `Area` of `Address` (inside the
 contribution's own partition; unset ⇒ the person's own user node) as a card on the signed-in start page, through
