@@ -55,8 +55,8 @@ public class AppTabContributionTest
 
         tabs.Select(t => (t.Id, t.Address, t.Area)).Should().Equal(
             [("Submissions", "Desk/Underwriting/Submissions", "Search"), ("Book", "Desk/Underwriting/Submissions/Book", "Book"),
-             ("Guide", "Desk/AppTabs/Guide", "Overview")],
-            "ordered; the tab id is the contribution's id; an unset address is the contribution node itself; a foreign "
+             ("Guide", "Desk", "Overview")],
+            "ordered; the tab id is the contribution's id; an unset address is the contribution's partition root (the Store lane's rule); a foreign "
             + "address, another host, an admin-only entry for a non-admin and another context are dropped");
         UiContributionProjection.ProjectAppTabs(contributions, Host, Board, isAdmin: true, viewerId: "jroe")
             .Select(t => t.Id).Should().Contain("AdminOnly", "the gate subtracts for non-admins only");
