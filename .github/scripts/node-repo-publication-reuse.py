@@ -34,6 +34,32 @@ Both trees are keyed with HEAD's matrix entry, so a compiler switch (`build` / `
 its workflow after the baseline is invisible to the keys: any change under .github/ since the baseline
 therefore withdraws every reuse too. Anything unkeyable withdraws the reuse; a failure of the comparison itself
 keeps every normal build.
+
+ON A PULL REQUEST A BUNDLE WHOSE SHIPPED BYTES ARE UNCHANGED IS NEVER BUILT (MeshWeaver.Plugins, owner
+2026-12-04: "for one module we must NOT HAVE A SINGLE BUILD — the container is there and we must not build
+a new one"). A validation run publishes nothing, so what it needs from a module is its BYTES, and those are
+a function of less than the publication key: the entry project and every in-repo project it references,
+the Directory.* files above them, the global build inputs, the compiler (`build`/`accept`) and the
+toolchain (equal by construction — the baseline resolver hands out a publication run only on identical
+resolved toolchain inputs). NOT in the bytes: another package's node content (`packages` — a package is
+in that set because its MODULE project is in the closure, whose tree hash is keyed already, or because it
+is `require`d, which no compiler reads), the entry package's own content hash and release version (the
+pack stamps them into the manifest, which no gate composes), and the sibling `<dir>.Test` project (it is
+RUN, never shipped). Measured on MeshWeaver.Plugins#6368 (run 47274797580): an Essentials content change
+moved `packages/Essentials` in the keys of MeshWeaver.AI and MeshWeaver.Import, and ten bundles were built
+whose bytes nothing in the diff could reach. So on pull_request / merge_group (`--event`):
+  * every `container` entry with a live bundle in the publication run is a candidate, whatever its `test`
+    flag — not only the floor. A reused entry whose suite is owed keeps it: `reuse.needTest` carries the
+    selector's `test`, the pack leg plans REUSE with that need_test, and the tests lane runs the suite
+    (the lane's test-modules narrowing still applies). Only the bundle is taken, never the verdict;
+  * the comparison at the baseline and HEAD is over `bundle_inputs`, the bytes view above. An `sdk` entry
+    keeps the full key (its pack follows `--deps-closure` and MeshWeaverPackWith items, which no static
+    walk lists);
+  * the shelf / extension guard asks MSBuild's own evaluation (`--msbuild-evaluation`, the lane's
+    msbuild-evaluate.py output at HEAD and at the publication baseline) whether a changed path is in their
+    reach — the same predicate node-repo-scope.py uses to let the diff narrow at all. Without an
+    evaluation of BOTH trees the blanket rule above stands.
+A push (the publishing path) is unchanged: floor entries only, the full key.
 """
 import argparse
 import json
@@ -76,7 +102,13 @@ def stored_artifacts(store, repo, run_id, attempt=None, expected_store_id=None):
 SOURCE_EVENTS = frozenset({"push", "schedule", "repository_dispatch"})
 
 
-def annotate(entries, run, sha, artifacts):
+def annotate(entries, run, sha, artifacts, validation=False):
+    """Mark the entries whose bundle the publication run holds as reusable.
+
+    On a push only the floor (`test: false`) qualifies. On a validation run (`validation=True`: a pull
+    request or a merge group, which publishes nothing) every `container` entry qualifies, and the mark
+    carries `needTest` — the selector's `test` — so a reused bundle whose suite is owed is still tested.
+    `bundle_inputs` then decides, per entry, whether the bytes really are the publication's."""
     if (run.get("status") != "completed" or run.get("conclusion") != "success"
             or run.get("event") not in SOURCE_EVENTS or run.get("head_branch") != "main"
             or run.get("head_sha") != sha or not re.fullmatch(r"[0-9a-f]{40}", sha)):
@@ -85,9 +117,13 @@ def annotate(entries, run, sha, artifacts):
     result = []
     for entry in entries:
         name = f"module-bundle-{entry['module']}"
-        if entry.get("test") is False and not entry.get("ledger") and name in live:
-            entry = {**entry, "reuse": {"runId": str(run["id"]), "name": name,
-                                        "source": run["html_url"]}}
+        floor = entry.get("test") is False
+        candidate = floor or (validation and (entry.get("build") or "sdk") == "container")
+        if candidate and not entry.get("ledger") and name in live:
+            mark = {"runId": str(run["id"]), "name": name, "source": run["html_url"]}
+            if validation:
+                mark["needTest"] = not floor
+            entry = {**entry, "reuse": mark}
         result.append(entry)
     return result
 
@@ -187,6 +223,75 @@ def build_inputs(root, entry, mbk):
     return {"key": mbk.compute(root, entry, "-", "-", "-")["key"], "version": version}
 
 
+def bundle_dirs(root, project, mbk):
+    """The project directories whose sources a bundle SHIPS: the entry project and every in-repo project
+    it references, transitively — NOT the sibling `<dir>.Test` (module-build-key.py's `closure_dirs`
+    adds it because the lane runs it; it is never in the bundle)."""
+    root = Path(root).resolve()
+    start = (root / project).resolve()
+    if not start.is_file():
+        raise ValueError(f"project {project} does not exist under {root}")
+    seen, queue = set(), [start]
+    while queue:
+        p = queue.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        queue.extend(mbk.project_references(root, p))
+    return sorted({p.parent.relative_to(root).as_posix() for p in seen})
+
+
+def bundle_inputs(root, entry, mbk):
+    """What decides a bundle's BYTES at `root` — the validation-run comparison (module docstring, "ON A
+    PULL REQUEST A BUNDLE WHOSE SHIPPED BYTES ARE UNCHANGED…"). The publication key minus what only the
+    manifest, the suite or another package's node content carries: `packages`, `moduleVersion`, the
+    release version and the sibling test project. An `sdk` entry keeps `build_inputs` (its pack reads
+    inputs no static walk lists). Raises ValueError when the entry cannot be keyed there."""
+    if (entry.get("build") or "sdk") != "container":
+        return build_inputs(root, entry, mbk)
+    root = Path(root)
+    inputs = dict(mbk.compute(root, entry, "-", "-", "-")["inputs"])
+    dirs = bundle_dirs(root, entry.get("project") or "", mbk)
+    for gone in ("packages", "moduleVersion"):
+        inputs.pop(gone, None)
+    inputs["closure"] = {d: mbk.tree_hash(root.resolve(), d) for d in dirs}
+    inputs["imports"] = mbk.directory_imports(root, dirs)
+    return {"bundle": inputs}
+
+
+def _load_scope_module():
+    """node-repo-scope.py beside this file — the SAME evaluated reach the scope narrows by."""
+    import importlib.util
+    path = Path(__file__).with_name("node-repo-scope.py")
+    spec = importlib.util.spec_from_file_location("node_repo_scope", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def evaluated_reach(root, evaluations, projects, scope=None):
+    """Every reach entry (a directory, a file or an MSBuild glob) of the named caller projects over the
+    given MSBuild evaluations, or None when an evaluation is missing — the caller then keeps the blanket
+    rule. ValueError (from node-repo-scope.py) when a named project is in no evaluation."""
+    if not projects:
+        return frozenset()
+    if not evaluations or any(e is None for e in evaluations):
+        return None
+    scope = scope or _load_scope_module()
+    reach = set()
+    for project in projects:
+        reach |= scope.union_reach(Path(root), list(evaluations), project)
+    return frozenset(reach)
+
+
+def in_reach(changed, reach, scope=None):
+    """The changed paths inside `reach` — node-repo-scope.py's own test (a path under a reached directory,
+    or matching a reached file or glob; `**` reaches every path). Pure apart from the glob matcher."""
+    scope = scope or _load_scope_module()
+    return sorted(p for p in changed if p and not p.startswith(NEVER_COMPILED)
+                  and any(p.startswith(d + "/") or scope.msbuild_glob_matches(p, d) for d in reach))
+
+
 # The caller's shelf and build extension are evaluated by MSBuild, whose inputs (linked files,
 # explicit imports, property-resolved references) no static walk can enumerate. So when either is
 # named, reuse on a pull request also demands that NOTHING outside the node packages changed since
@@ -241,7 +346,8 @@ def unchanged_since_baseline(entries, head_inputs, base_inputs):
         if entry.get("reuse"):
             try:
                 same = head_inputs(entry) == base_inputs(entry)
-                why = "its build inputs changed between the baseline and this tree (main moved it after the baseline published)"
+                why = ("its bundle's build inputs changed between the baseline and this tree (this change, "
+                       "or main after the baseline published, reaches what the bundle ships)")
             except ValueError as exc:
                 same, why = False, f"it cannot be keyed on both trees ({exc})"
             if not same:
@@ -251,10 +357,12 @@ def unchanged_since_baseline(entries, head_inputs, base_inputs):
     return result, withdrawn
 
 
-def baseline_tree_guard(root, sha, extra_projects):
+def baseline_tree_guard(root, sha, extra_projects, evaluations=None):
     """The `since` hook for publication_reuse on a pull request: a worktree at the baseline sha, its
     main-owned locks materialized by the generator beside this script (the one the lane's HEAD used),
-    and every annotated entry compared on build_inputs."""
+    and every annotated entry compared on bundle_inputs (the bytes view). `evaluations`: MSBuild's
+    evaluation of HEAD and of the baseline tree; with both, the shelf / extension guard withdraws only for a
+    changed path in their evaluated reach, otherwise for any path outside the node packages."""
     mbk = _load_key_module()
 
     def since(entries):
@@ -270,7 +378,7 @@ def baseline_tree_guard(root, sha, extra_projects):
                     subprocess.run([sys.executable, str(generator), "--materialize"], capture_output=True,
                                    text=True, timeout=600, check=True, env={**os.environ, "MW_REPO_ROOT": str(base)})
                 kept, withdrawn = unchanged_since_baseline(
-                    entries, lambda e: build_inputs(root, e, mbk), lambda e: build_inputs(base, e, mbk))
+                    entries, lambda e: bundle_inputs(root, e, mbk), lambda e: bundle_inputs(base, e, mbk))
                 changed = []
                 if any(e.get("reuse") for e in kept):
                     changed = changed_since(root, sha)
@@ -282,15 +390,27 @@ def baseline_tree_guard(root, sha, extra_projects):
                         f"`accept`), which both trees were keyed with HEAD's value of"))
                     withdrawn += more
                 if extra_projects and any(e.get("reuse") for e in kept):
-                    packages = {d.name for t in (Path(root), base) for d in t.iterdir()
-                                if d.is_dir() and (d / "index.json").is_file()}
-                    outside = outside_packages(changed, packages)
-                    if outside:
-                        kept, more = withdraw_all(kept, (
-                            f"{len(outside)} path(s) outside the node packages changed since the baseline "
-                            f"(e.g. {', '.join(outside[:3])}) and could be an input of "
-                            f"{', '.join(extra_projects)}"))
-                        withdrawn += more
+                    reach = evaluated_reach(root, evaluations, extra_projects)
+                    if reach is not None:
+                        touched = in_reach(changed, reach)
+                        if touched:
+                            kept, more = withdraw_all(kept, (
+                                f"{len(touched)} changed path(s) are in MSBuild's evaluated reach of "
+                                f"{', '.join(extra_projects)} (e.g. {', '.join(touched[:3])})"))
+                            withdrawn += more
+                        else:
+                            print(f"publication reuse: no changed path is in MSBuild's evaluated reach of "
+                                  f"{', '.join(extra_projects)} (HEAD and the baseline tree)", file=sys.stderr)
+                    else:
+                        packages = {d.name for t in (Path(root), base) for d in t.iterdir()
+                                    if d.is_dir() and (d / "index.json").is_file()}
+                        outside = outside_packages(changed, packages)
+                        if outside:
+                            kept, more = withdraw_all(kept, (
+                                f"{len(outside)} path(s) outside the node packages changed since the baseline "
+                                f"(e.g. {', '.join(outside[:3])}) and could be an input of "
+                                f"{', '.join(extra_projects)} — no MSBuild evaluation of both trees was given"))
+                            withdrawn += more
             finally:
                 subprocess.run(["git", "-C", str(root), "worktree", "remove", "--force", str(base)],
                                capture_output=True, text=True, timeout=120)
@@ -351,7 +471,7 @@ def cohere(entries, root, shipped=None):
     return entries, withdrawn
 
 
-def publication_reuse(entries, fetch, sha, root, shipped=None, since=None):
+def publication_reuse(entries, fetch, sha, root, shipped=None, since=None, validation=False):
     """The matrix with publication reuse applied, or the matrix UNCHANGED when it cannot be.
 
     All or nothing: the annotated list is returned only once coherence has ALSO succeeded. A
@@ -362,7 +482,7 @@ def publication_reuse(entries, fetch, sha, root, shipped=None, since=None):
     """
     try:
         run, artifacts = fetch()
-        annotated = annotate(entries, run, sha, artifacts)
+        annotated = annotate(entries, run, sha, artifacts, validation)
         if since is not None:
             annotated = since(annotated)
         coherent, withdrawn = cohere(annotated, root, shipped)
@@ -601,7 +721,110 @@ def self_test():
         assert outside_packages(detected, {"Pkg"}) == [], (
             "NEGATIVE CONTROL: with rename detection the source end vanishes, which is the defect "
             f"changed_since exists to prevent (got {detected})")
-    print("publication reuse: 47 assertions passed")
+    validation_self_test(run)
+    print("publication reuse: 47 + 22 assertions passed (the last 22: a validation run's bundle-bytes reuse)")
+
+
+def validation_self_test(run):
+    """A pull request reuses every bundle whose SHIPPED inputs are unchanged, and nothing else."""
+    # annotate: on a validation run every container entry is a candidate and keeps its owed suite.
+    live = [{"name": f"module-bundle-{m}"} for m in ("Floor", "Changed", "Sdk")]
+    es = [{"module": "Floor", "test": False, "build": "container"},
+          {"module": "Changed", "test": True, "build": "container"},
+          {"module": "Sdk", "test": True}]
+    got = {e["module"]: e for e in annotate(es, run, "a" * 40, live, validation=True)}
+    assert got["Floor"]["reuse"]["needTest"] is False, got
+    assert got["Changed"]["reuse"]["needTest"] is True, "a reused bundle whose suite is owed is still TESTED"
+    assert "reuse" not in got["Sdk"], "an sdk entry's pack reads inputs no static walk lists — never a candidate"
+    pushed = {e["module"]: e for e in annotate(es, run, "a" * 40, live)}
+    assert "reuse" in pushed["Floor"] and "needTest" not in pushed["Floor"]["reuse"], pushed
+    assert "reuse" not in pushed["Changed"], "NEGATIVE CONTROL: a push (the publishing path) reuses the floor only"
+    # bundle_inputs: what a pull request compares at the baseline and HEAD.
+    mbk = _load_key_module()
+    with tempfile.TemporaryDirectory() as tmp:
+        def tree(name):
+            t = Path(tmp) / name
+            for d, refs in (("Collab", ""), ("AI", '<ProjectReference Include="../Collab/Collab.csproj" />'),
+                            ("AI.Test", '<ProjectReference Include="../AI/AI.csproj" />')):
+                (t / "src" / d).mkdir(parents=True)
+                (t / "src" / d / f"{d}.csproj").write_text(f"<Project><ItemGroup>{refs}</ItemGroup></Project>")
+                (t / "src" / d / "Code.cs").write_text(f"class {d.replace('.', '')} {{}}")
+            for pkg, module, requires in (("AI", "AI", []), ("Essentials", "Collab", ["AI"])):
+                (t / pkg).mkdir()
+                (t / pkg / "index.json").write_text(json.dumps(
+                    {"content": {"module": module, "requires": requires}}))
+                (t / pkg / "manifest.lock").write_text('{"moduleVersion": "m1", "version": "1.0.0"}')
+            return t
+        base, head = tree("base"), tree("head")
+        ai = {"package": "AI", "module": "AI", "project": "src/AI/AI.csproj", "build": "container"}
+        assert bundle_dirs(head, ai["project"], mbk) == ["src/AI", "src/Collab"], bundle_dirs(head, ai["project"], mbk)
+        assert bundle_inputs(head, ai, mbk) == bundle_inputs(base, ai, mbk)
+        # The #6368 shape: Essentials' node content moved, so its content hash moved — AI's bytes did not.
+        (head / "Essentials" / "manifest.lock").write_text('{"moduleVersion": "m2", "version": "1.1.0"}')
+        assert build_inputs(head, ai, mbk) != build_inputs(base, ai, mbk), \
+            "the publication key DOES move (packages/Essentials) — the reason this view exists"
+        assert bundle_inputs(head, ai, mbk) == bundle_inputs(base, ai, mbk), \
+            "another package's node content is not an input of AI's bytes"
+        # The entry's own content hash and release version are manifest fields, not bytes.
+        (head / "AI" / "manifest.lock").write_text('{"moduleVersion": "m9", "version": "1.0.7"}')
+        assert bundle_inputs(head, ai, mbk) == bundle_inputs(base, ai, mbk)
+        # The sibling test project is RUN, never shipped.
+        (head / "src" / "AI.Test" / "NewTest.cs").write_text("class T {}")
+        assert bundle_inputs(head, ai, mbk) == bundle_inputs(base, ai, mbk), "a test-only change ships nothing"
+        # NEGATIVE CONTROLS: a referenced project's source, an inherited Directory file, the compiler.
+        (head / "src" / "Collab" / "Code.cs").write_text("class Collab { int x; }")
+        assert bundle_inputs(head, ai, mbk) != bundle_inputs(base, ai, mbk), \
+            "NEGATIVE CONTROL: a referenced project's source is a shipped input"
+        (base / "src" / "Collab" / "Code.cs").write_text("class Collab { int x; }")
+        assert bundle_inputs(head, ai, mbk) == bundle_inputs(base, ai, mbk)
+        (head / "src" / "Directory.Build.props").write_text("<Project />")
+        assert bundle_inputs(head, ai, mbk) != bundle_inputs(base, ai, mbk), \
+            "NEGATIVE CONTROL: a Directory file above the closure is a compiler input"
+        (base / "src" / "Directory.Build.props").write_text("<Project />")
+        assert bundle_inputs(head, {**ai, "accept": "targets"}, mbk) != bundle_inputs(base, ai, mbk), \
+            "NEGATIVE CONTROL: the compiler contract (`accept`) is an input"
+        sdk = {k: v for k, v in ai.items() if k != "build"}
+        assert bundle_inputs(head, sdk, mbk) != bundle_inputs(base, sdk, mbk), \
+            "NEGATIVE CONTROL: an sdk entry keeps the full key, so a moved release version is a different build"
+        # The shelf guard: MSBuild's evaluated reach, both trees, the scope's own predicate.
+        evaluation = {"projects": {"src/Shelf/Shelf.csproj": {
+            "imports": ["src/Directory.Build.props"], "items": {"Compile": ["src/Shelf/A.cs", "tools/Linked.cs"]},
+            "references": [], "declaredPatterns": ["tools/*.props"]}}}
+        (head / "src" / "Shelf").mkdir()
+        reach = evaluated_reach(head, [evaluation, evaluation], ["src/Shelf/Shelf.csproj"])
+        assert in_reach(["src/AI.Test/NewTest.cs", "Essentials/Email/Source/X.cs"], reach) == [], \
+            "a test project file and node content are outside the shelf's evaluated reach"
+        assert in_reach(["src/Shelf/B.cs", "tools/Linked.cs", "tools/new.props", "src/Directory.Build.props"],
+                        reach) == ["src/Directory.Build.props", "src/Shelf/B.cs", "tools/Linked.cs", "tools/new.props"], \
+            "NEGATIVE CONTROL: the shelf's directory, its linked item, its glob and its import are in reach"
+        assert evaluated_reach(head, [evaluation, None], ["src/Shelf/Shelf.csproj"]) is None, \
+            "a missing evaluation of either tree keeps the blanket rule"
+        assert evaluated_reach(head, None, ["src/Shelf/Shelf.csproj"]) is None
+        unknown = {"projects": {"src/Shelf/Shelf.csproj": {**evaluation["projects"]["src/Shelf/Shelf.csproj"],
+                                                           "unknownPatterns": ["$(Prop)/**"]}}}
+        assert in_reach(["src/AI.Test/NewTest.cs"], evaluated_reach(head, [unknown, evaluation],
+                                                                    ["src/Shelf/Shelf.csproj"])) != [], \
+            "NEGATIVE CONTROL: an unresolved pattern reaches every path"
+        assert load_evaluations([]) is None and load_evaluations(["one.json"]) is None, \
+            "fewer than two evaluations keeps the blanket rule"
+
+
+def load_evaluations(paths):
+    """The MSBuild evaluations named, or None unless exactly two (HEAD's and the baseline's) are readable —
+    a reach read off one tree cannot see a path the other tree alone reaches."""
+    paths = [x for x in paths if x]
+    if len(paths) != 2:
+        if paths:
+            print(f"publication reuse: {len(paths)} MSBuild evaluation(s) given, not HEAD's and the baseline's — "
+                  "the shelf guard keeps the blanket rule", file=sys.stderr)
+        return None
+    try:
+        scope = _load_scope_module()
+        return [scope.load_msbuild_evaluation(x) for x in paths]
+    except (OSError, ValueError) as exc:
+        print(f"publication reuse: an MSBuild evaluation is unreadable ({exc}) — the shelf guard keeps the "
+              "blanket rule", file=sys.stderr)
+        return None
 
 
 def main():
@@ -618,6 +841,9 @@ def main():
                    help="the run's event; pull_request / merge_group also key every entry at the baseline and HEAD")
     p.add_argument("--key-project", action="append", default=[],
                    help="a caller compiler-input project (shelf, build extension) whose tree must also be unchanged since the baseline on a pull request; repeatable")
+    p.add_argument("--msbuild-evaluation", action="append", default=[],
+                   help="msbuild-evaluate.py output for a --key-project tree, HEAD's and the publication "
+                        "baseline's (repeatable); with both, the shelf guard reads MSBuild's evaluated reach")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--expect-store-id", default=None, help="physical store identity resolved by this run's first producer")
     a = p.parse_args()
@@ -634,7 +860,8 @@ def main():
         except ArtifactStoreError as exc:
             print(f"::error::{exc}", file=sys.stderr)
             return 1
-    if a.run and a.sha and any(e.get("test") is False for e in entries):
+    validation = a.event in REUSE_ONLY_EVENTS
+    if a.run and a.sha and (validation or any(e.get("test") is False for e in entries)):
         if not a.run.isdigit() or not re.fullmatch(r"[\w.-]+/[\w.-]+", a.repo):
             print("::warning::publication artifacts unavailable; retaining normal builds", file=sys.stderr)
         else:
@@ -651,10 +878,11 @@ def main():
                 return run, [art for page in pages for art in page["artifacts"]]
             try:
                 since = None
-                if a.event in REUSE_ONLY_EVENTS:
-                    since = (baseline_tree_guard(Path(a.root), a.sha, [k for k in a.key_project if k])
+                if validation:
+                    evaluations = load_evaluations(a.msbuild_evaluation)
+                    since = (baseline_tree_guard(Path(a.root), a.sha, [k for k in a.key_project if k], evaluations)
                              if a.root else (lambda es: [{k: v for k, v in e.items() if k != "reuse"} for e in es]))
-                entries = publication_reuse(entries, fetch, a.sha, a.root, since=since)
+                entries = publication_reuse(entries, fetch, a.sha, a.root, since=since, validation=validation)
             except ArtifactStoreError as exc:
                 print(f"::error::{exc}", file=sys.stderr)
                 return 1
