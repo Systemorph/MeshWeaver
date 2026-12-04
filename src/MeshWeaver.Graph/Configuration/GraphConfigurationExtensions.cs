@@ -142,6 +142,8 @@ public static class GraphConfigurationExtensions
             // Doc/Architecture/ActionLinkContracts.
             builder.AddActionHandlerRuleType();
             builder.ConfigureServices(s => s.AddSingleton<UiContributionCatalog>());
+            // Tabs one package contributes to another package's catalog app (UiContribution, context AppTab).
+            builder.ConfigureServices(s => s.AddSingleton<ICatalogAppContributions, CatalogAppContributions>());
             // The inbox's own item handlers — what Delete and Undo mean for the two item types
             // core owns. Every other type's handler arrives with its package (IInboxItemHandler).
             builder.ConfigureServices(s => s

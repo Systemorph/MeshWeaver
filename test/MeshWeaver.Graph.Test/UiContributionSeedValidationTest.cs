@@ -57,8 +57,8 @@ public class UiContributionSeedValidationTest
                 [Seed("C", WellFormed with
                 {
                     Context = context,
-                    // An AppSettings tab must name its host app (a hostless one renders nowhere).
-                    Host = context == UiContribution.AppSettingsContext ? "Admin" : null,
+                    // An AppSettings or AppTab tab must name its host app (a hostless one renders nowhere).
+                    Host = context is UiContribution.AppSettingsContext or UiContribution.AppTabContext ? "Admin" : null,
                 })])));
         Assert.Contains(UiContribution.SettingsContext, UiContributionSeedValidation.PlatformContexts);
         Assert.Contains(UiContribution.NodeSettingsContext, UiContributionSeedValidation.PlatformContexts);
