@@ -449,7 +449,7 @@ public record CatalogApp(string? Title = null)
     /// <summary>The categories in the menu, live: the app's visible own categories
     /// (<see cref="VisibleCategories"/>), then the <paramref name="contributed"/> tabs
     /// (<see cref="WithContributed"/>) — the app's own at once, before any contribution answers. A
-    /// re-emission that changes no tab id is not re-emitted, so it never rebuilds the menu.</summary>
+    /// re-emission that changes no tab id or label is not re-emitted, so it never rebuilds the menu.</summary>
     /// <param name="contributed">The contributed tabs, live; null for none.</param>
     public IObservable<ImmutableList<CatalogCategory>> MenuCategories(IObservable<IReadOnlyList<CatalogCategory>>? contributed)
     {
@@ -461,7 +461,7 @@ public record CatalogApp(string? Title = null)
         return contributed is null
             ? own
             : own.CombineLatest(contributed.StartWith(ImmediateScheduler.Instance, (IReadOnlyList<CatalogCategory>)[]), WithContributed)
-                .DistinctUntilChanged(cs => string.Join('\n', cs.Select(c => c.Id)), StringComparer.Ordinal);
+                .DistinctUntilChanged(cs => string.Join('\n', cs.Select(c => c.Id + '|' + c.Label)), StringComparer.Ordinal);
     }
 
     /// <summary>The app's own <paramref name="own"/> categories, then the <paramref name="contributed"/>
