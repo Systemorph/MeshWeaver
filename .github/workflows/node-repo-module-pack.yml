@@ -1553,6 +1553,26 @@ jobs:
           else
             echo "no diff base for this event — the scope reaches HEAD's evaluation and its declared patterns"
           fi
+          # 🎯 THE PUBLICATION BASELINE TREE TOO, on a validation run that reuses from a publication:
+          # node-repo-publication-reuse.py withdraws reuse for a path changed since THAT baseline only when it
+          # is in the shelf's / extension's evaluated reach at HEAD or there (MeshWeaver.Plugins#6368: a new
+          # file in a test project withdrew every reuse, though the scope had already proved it outside that
+          # reach). Fail-soft: without this file the reuse keeps its blanket rule, which only builds more.
+          pub="$RUNNER_TEMP/msbuild-evaluation-publication.json"
+          if [ -n "${BASE_REF:-}" ] && [[ "$PUBLICATION_RUN" =~ ^[0-9]+$ ]] && [[ "$PUBLICATION_BASE" =~ ^[0-9a-f]{40}$ ]]; then
+            if [ "$PUBLICATION_BASE" = "$base" ] && [ -f "$RUNNER_TEMP/msbuild-evaluation-base.json" ]; then
+              cp "$RUNNER_TEMP/msbuild-evaluation-base.json" "$pub"
+              echo "the publication baseline $PUBLICATION_BASE is the diff base: its evaluation is the base's"
+            elif git -C repo worktree add --detach "$RUNNER_TEMP/msbuild-publication-tree" "$PUBLICATION_BASE" \
+                && python3 build-logic/.github/scripts/msbuild-evaluate.py --root "$RUNNER_TEMP/msbuild-publication-tree" \
+                     "${projects[@]}" --skip-missing --pin-sdk "$HEAD_SDK" --out "$pub" "${platform[@]}"; then
+              echo "evaluated the publication baseline $PUBLICATION_BASE too: the reuse guard reads HEAD ∪ that tree"
+            else
+              rm -f "$pub"
+              echo "::notice title=Publication baseline not evaluated::$PUBLICATION_BASE could not be evaluated — publication reuse keeps its blanket shelf rule (it builds more, never less)"
+            fi
+            git -C repo worktree remove --force "$RUNNER_TEMP/msbuild-publication-tree" 2>/dev/null || true
+          fi
           rm -rf "${GITHUB_WORKSPACE:?}/.msbuild-eval-platform"
       - name: Decide which module bundles this diff can reach
         id: scope
@@ -1734,10 +1754,18 @@ jobs:
           # module-owned sibling, so a reused one beside it would put the sibling into the composed
           # set at two builds (MeshWeaver#3732; MeshWeaver.Plugins#4253: AI rebuilt, Essentials
           # reused, MeshWeaver.Markdown.Collaboration refused at the gate).
+          # MSBuild's evaluation of the shelf / extension at HEAD and at the publication baseline (the
+          # msbuild-eval step): with both, the reuse guard reads their evaluated reach; with fewer it keeps
+          # its blanket rule. The ORDER is irrelevant; the COUNT (two) is what the script checks.
+          evaluations=()
+          for f in "$RUNNER_TEMP/msbuild-evaluation.json" "$RUNNER_TEMP/msbuild-evaluation-publication.json"; do
+            [ ! -f "$f" ] || evaluations+=(--msbuild-evaluation "$f")
+          done
           python3 build-logic/.github/scripts/node-repo-publication-reuse.py \
             --matrix "$MATRIX" --run "$PUBLICATION_RUN" --sha "$PUBLICATION_BASE" --root repo \
             --artifact-store "$ARTIFACT_STORE" --expect-store-id "$ARTIFACT_STORE_ID" \
-            --event "$EVENT" --key-project "$SHELF_PROJECT" --key-project "$EXTENSIONS_PROJECT"
+            --event "$EVENT" --key-project "$SHELF_PROJECT" --key-project "$EXTENSIONS_PROJECT" \
+            "${evaluations[@]}"
 
       # ───────────── THE PUBLICATION PLAN — decided once, here, for both executors ─────────────
       # MeshWeaver.Plugins#4478 (slice 3). The pack leg decides `need_publish` per module from inputs
@@ -1772,7 +1800,10 @@ jobs:
       # entry's plan` step answers as `need_test`, restated here because a matrix has to be known
       # before the job it drives exists:
       #
-      #     need_test = (ledger says REUSE) ? ledger.needTest : (entry.test != false)
+      #     need_test = (publication REUSE) ? reuse.needTest : (ledger says REUSE) ? ledger.needTest : (entry.test != false)
+      #
+      # (`reuse.needTest` exists on a validation run only, where a bundle whose shipped inputs are unchanged
+      # is reused and its owed suite still runs; a push's floor reuse carries none, i.e. false.)
       #
       # 🚨 TWO PLACES COMPUTING ONE PREDICATE IS A DRIFT RISK, SO THE VERIFIER CROSS-CHECKS THEM
       # rather than trusting them to agree: the pack leg records in its receipt which lane owns its
@@ -1796,7 +1827,7 @@ jobs:
           set -euo pipefail
           printf '%s' "${SELECTION:-[]}" > "$RUNNER_TEMP/final.json"
           jq -c '[ .[] | select(
-                    if .reuse != null then false
+                    if .reuse != null then (.reuse.needTest == true)
                     elif (.ledger.decision // "build") == "reuse"
                     then (.ledger.needTest == true)
                     else (.test != false) end) ]' "$RUNNER_TEMP/final.json" > "$RUNNER_TEMP/suites.json"
@@ -3258,11 +3289,14 @@ jobs:
             ( set -euo pipefail
               decision=build; key=""; need_test="$RUN_TESTS"; need_publish="$PUBLISH"; art_run=""; art_name=""; sha=""; holder=""; store_loc=""
               if [ "$ENTRY_REUSE" != "null" ] && [ -n "$ENTRY_REUSE" ]; then
-                decision=reuse; need_test=false; need_publish=false
+                # A validation run reuses a bundle whose SHIPPED inputs are unchanged and keeps its owed
+                # suite (`needTest`, node-repo-publication-reuse.py): the bundle is taken, never the verdict.
+                decision=reuse; need_publish=false
+                need_test=$(jq -r 'if .needTest == true then "true" else "false" end' <<< "$ENTRY_REUSE")
                 art_run=$(jq -er '.runId' <<< "$ENTRY_REUSE")
                 art_name=$(jq -er '.name' <<< "$ENTRY_REUSE")
                 holder=$(jq -er '.source' <<< "$ENTRY_REUSE")
-                echo "plan: REUSE unchanged $MODULE from successful publication $holder — no compile, tests or publish owed"
+                echo "plan: REUSE unchanged $MODULE bundle from successful publication $holder — no compile, no publish; tests: $need_test"
               elif [ "$LEDGER" = "required" ] && [ "$ENTRY_LEDGER" != "null" ] && [ -n "$ENTRY_LEDGER" ]; then
                 decision=$(jq -r '.decision // "build"' <<< "$ENTRY_LEDGER")
                 key=$(jq -r '.key // ""' <<< "$ENTRY_LEDGER")
