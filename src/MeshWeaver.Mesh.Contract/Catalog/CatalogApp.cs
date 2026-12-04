@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Collections.Immutable;
+using System.Reactive.Concurrency;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using MeshWeaver.Application.Styles;
@@ -252,6 +253,27 @@ public record CatalogCategory(string Id, string Label, ImmutableList<CatalogSear
 
     /// <summary>An optional control above the searches — e.g. a legend for what the hits' badges mean.</summary>
     public UiControl? Header { get; init; }
+
+    /// <summary>
+    /// An optional control rendered INSTEAD of the searches — what a CONTRIBUTED tab is (a
+    /// <c>UiContribution</c> in the <c>AppTab</c> context, <see cref="ICatalogAppContributions"/>): the
+    /// contributing package's own layout area, embedded. The shared query bar does not narrow it.
+    /// </summary>
+    public UiControl? Body { get; init; }
+}
+
+/// <summary>
+/// The categories OTHER packages contribute to the catalog app rendered on a host — the <c>AppTab</c>
+/// lane of <c>UiContribution</c> (Doc/GUI/CatalogApp → "Contributed tabs"). Registered by the graph;
+/// absent, a catalog app shows its own categories only. <see cref="CatalogApp.Render"/> asks it once
+/// per render for the live list of the host's contributed tabs, already gated for the viewer, in order.
+/// </summary>
+public interface ICatalogAppContributions
+{
+    /// <summary>The live contributed tabs of the app rendered in <paramref name="host"/> (the host's
+    /// hub address names the app node), each a category with a <see cref="CatalogCategory.Body"/>.</summary>
+    /// <param name="host">The layout area host rendering the app.</param>
+    IObservable<IReadOnlyList<CatalogCategory>> TabsFor(LayoutAreaHost host);
 }
 
 /// <summary>
@@ -345,8 +367,13 @@ public record CatalogApp(string? Title = null)
         var owner = new CompositeDisposable();
         host.RegisterForDisposal(owner);
         var logger = host.Hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger<CatalogApp>();
-        return Retained(owner, host.Hub.ServiceProvider.GetRequiredService<ReleaseLane>()).Compose(typed, selected ?? CategoryIdOf(host.Reference.Id?.ToString()),
-            logger is null ? null : details => logger.LogWarning("{Details}", details));
+        var lane = host.Hub.ServiceProvider.GetRequiredService<ReleaseLane>();
+        // Tabs other packages contribute to THIS host's app (UiContribution, context AppTab), live —
+        // replayed like the computed filters, so a menu rebuilt by a When change keeps them.
+        var contributed = host.Hub.ServiceProvider.GetService<ICatalogAppContributions>()?.TabsFor(host)
+            .Replay(1).AutoConnectOwnedBy(owner, lane, nameof(CatalogApp));
+        return Retained(owner, lane).Compose(typed, selected ?? CategoryIdOf(host.Reference.Id?.ToString()),
+            logger is null ? null : details => logger.LogWarning("{Details}", details), contributed);
     }
 
     /// <summary>
@@ -392,6 +419,18 @@ public record CatalogApp(string? Title = null)
     /// <param name="selected">The category id to open on; null or unknown means the first.</param>
     /// <param name="refused">Told the details of a refused section.</param>
     public StackControl Compose(IObservable<string> typed, string? selected, Action<string>? refused = null)
+        => Compose(typed, selected, refused, contributed: null);
+
+    /// <summary><see cref="Compose(IObservable{string}, string?, Action{string}?)"/> with the tabs other
+    /// packages contribute appended after the app's own categories (<see cref="MenuCategories"/>). A separate
+    /// overload rather than an optional parameter: a plugin bundle compiled against the three-argument form
+    /// keeps binding to it.</summary>
+    /// <param name="typed">What the reader typed, raw.</param>
+    /// <param name="selected">The category id to open on; null or unknown means the first.</param>
+    /// <param name="refused">Told the details of a refused section.</param>
+    /// <param name="contributed">The contributed tabs (<see cref="ICatalogAppContributions"/>), live; null for none.</param>
+    public StackControl Compose(IObservable<string> typed, string? selected, Action<string>? refused,
+        IObservable<IReadOnlyList<CatalogCategory>>? contributed)
     {
         // Title, bar and tabs sit close together: one tight vertical rhythm for the whole header.
         var stack = Controls.Stack.WithWidth("100%").WithVerticalGap(HeaderGap);
@@ -400,11 +439,40 @@ public record CatalogApp(string? Title = null)
         if (ShowQueryBar)
             stack = stack.WithView(QueryBar(), "Query");
 
-        if (Categories.All(c => c.When is null))
+        if (contributed is null && Categories.All(c => c.When is null))
             return stack.WithView(Menu(Categories, typed, selected, refused), "Menu");
 
-        var visible = VisibleCategories().Select(cs => (UiControl?)Menu(cs, typed, selected, refused));
+        var visible = MenuCategories(contributed).Select(cs => (UiControl?)Menu(cs, typed, selected, refused));
         return stack.WithView(visible, "Menu");
+    }
+
+    /// <summary>The categories in the menu, live: the app's visible own categories
+    /// (<see cref="VisibleCategories"/>), then the <paramref name="contributed"/> tabs
+    /// (<see cref="WithContributed"/>) — the app's own at once, before any contribution answers. A
+    /// re-emission that changes no tab id is not re-emitted, so it never rebuilds the menu.</summary>
+    /// <param name="contributed">The contributed tabs, live; null for none.</param>
+    public IObservable<ImmutableList<CatalogCategory>> MenuCategories(IObservable<IReadOnlyList<CatalogCategory>>? contributed)
+    {
+        // Immediate, not trampolined: the app's own tabs are the menu's FIRST frame, never queued behind a
+        // contribution that answers on the same turn.
+        var own = Categories.All(c => c.When is null)
+            ? Observable.Return(Categories, ImmediateScheduler.Instance)
+            : VisibleCategories();
+        return contributed is null
+            ? own
+            : own.CombineLatest(contributed.StartWith(ImmediateScheduler.Instance, (IReadOnlyList<CatalogCategory>)[]), WithContributed)
+                .DistinctUntilChanged(cs => string.Join('\n', cs.Select(c => c.Id)), StringComparer.Ordinal);
+    }
+
+    /// <summary>The app's own <paramref name="own"/> categories, then the <paramref name="contributed"/>
+    /// tabs in their order. A contributed tab whose id an own category (or an earlier contributed tab)
+    /// already uses is dropped: a contribution never shadows a tab the app ships. Pure.</summary>
+    /// <param name="own">The app's visible categories.</param>
+    /// <param name="contributed">The contributed tabs, in order.</param>
+    public static ImmutableList<CatalogCategory> WithContributed(ImmutableList<CatalogCategory> own, IReadOnlyList<CatalogCategory> contributed)
+    {
+        var ids = new HashSet<string>(own.Select(c => c.Id), StringComparer.OrdinalIgnoreCase);
+        return own.AddRange(contributed.Where(c => ids.Add(c.Id)));
     }
 
     /// <summary>One category's page: its <see cref="CatalogCategory.Header"/>, then each search as its
@@ -417,6 +485,8 @@ public record CatalogApp(string? Title = null)
         var body = Controls.Stack.WithWidth("100%");
         if (category.Header is not null)
             body = body.WithView(category.Header, "Header");
+        if (category.Body is not null)
+            return body.WithView(category.Body, "Body");
         for (var i = 0; i < category.Searches.Count; i++)
             body = body.WithView(category.Searches[i].Section(typed, category.Label, category.Searches.Count == 1, refused).Select(c => (UiControl?)c), $"Search{i}");
         return body;
