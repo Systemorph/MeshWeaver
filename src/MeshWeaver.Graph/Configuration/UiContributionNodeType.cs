@@ -179,9 +179,29 @@ public record UiContribution
     public const string HomeContext = "Home";
 
     /// <summary>
+    /// The APP-TAB context (<c>AppTab</c>): a contribution here adds a TAB to the catalog app (core
+    /// <c>CatalogApp</c>, Doc/GUI/CatalogApp) rendered on ONE host node — the node named by
+    /// <see cref="Host"/>, e.g. <c>Crm/Portfolio</c> — after the app's own categories, sorted by
+    /// <see cref="Order"/>. It is how one package's pages become tabs of ANOTHER package's app without
+    /// that app naming it (an underwriting desk's Submissions inside the Client Portfolio).
+    ///
+    /// <para>The tab id is the contribution node's id, so <c>/{host}/area/{appArea}/{id}</c> deep-links it like
+    /// a built-in category; a contributed id that collides with one the app ships is dropped, never
+    /// shadowing. The tab's body EMBEDS <see cref="Area"/> of the hub at <see cref="Address"/> (unset ⇒ the
+    /// contribution node itself) through the platform's <c>LayoutAreaControl</c>, in the viewer's context,
+    /// and the address obeys the partition rule of every embedding context (it must lie inside the
+    /// contribution node's own partition). Gated by <see cref="RequiredPermission"/> on the HOST node
+    /// (floored at Read), the closed node-shape <see cref="Gates"/> against the host node, and — live, as
+    /// on the <see cref="PersonAppContext"/> lane — <see cref="UiContributionGates.RequireAddressAccess"/>,
+    /// which hides the tab until the viewer can read the address it embeds. The shared query bar does not
+    /// narrow a contributed tab. Projected by <c>UiContributionProjection.ProjectAppTabs</c>.</para>
+    /// </summary>
+    public const string AppTabContext = "AppTab";
+
+    /// <summary>
     /// Which menu the entry contributes to: <c>Node</c>, <c>Mesh</c>, <c>Settings</c> (the GLOBAL
     /// settings page), <c>NodeSettings</c> (the PER-NODE settings page), <c>TopBar</c>, <c>AI</c>,
-    /// <c>Profile</c>, <c>PersonApp</c>, <c>AppSettings</c> (with <see cref="Host"/>) or any key a
+    /// <c>Profile</c>, <c>PersonApp</c>, <c>AppSettings</c> or <c>AppTab</c> (with <see cref="Host"/>) or any key a
     /// <c>TopBar</c> declaration introduces. Unset ⇒ <c>Node</c>.
     ///
     /// <para>🚨 A context nobody consumes renders NOWHERE — no error, no warning, not even an

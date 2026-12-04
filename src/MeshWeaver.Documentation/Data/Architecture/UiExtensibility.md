@@ -256,6 +256,19 @@ itself, each link landing on an area that node does not serve (#6814). On the ho
 still narrowed by `RequiredPermission` against the viewer's permission on the HOST node and by the
 gates — an Administration section is hidden from a non-admin by `Gates.AdminOnly`, not by its host.
 
+**Tabs in another package's app — `AppTab`.** A `UiContribution` with `Context: AppTab` adds a TAB to the
+[catalog app](/Doc/GUI/CatalogApp) rendered on ONE host node (`Host`, e.g. `Crm/Portfolio`), after the app's own
+categories, sorted by `Order`. The tab id is the contribution node's id (`/{host}/area/{appArea}/{id}` deep-links
+it; an id the app already ships is dropped, never shadowed), and its body embeds `Area` of `Address` (inside the
+contribution's own partition; unset ⇒ the contribution node itself) through `LayoutAreaControl`. Gated by
+`RequiredPermission` on the HOST node (floored at Read), the node-shape gates against the host node, and — live,
+as on the `PersonApp` lane — `Gates.RequireAddressAccess`, which hides the tab until the viewer may read the
+embedded address. As a node menu (`$Menu:AppTab`) it appears only on its host, like `AppSettings`. This is how
+one package's pages become tabs of another package's app without either naming the other in code — an underwriting desk's
+Submissions inside the Client Portfolio. Code: `UiContributionProjection.ProjectAppTabs`,
+`CatalogAppContributions` (the graph's `ICatalogAppContributions`); tests: `AppTabContributionTest`,
+`CatalogAppTest`.
+
 **Start-page cards — `Home`.** A `UiContribution` with `Context: Home` embeds `Area` of `Address` (inside the
 contribution's own partition; unset ⇒ the person's own user node) as a card on the signed-in start page, through
 the `@@("area/HomeCards")` region the default welcome template places under its heading
