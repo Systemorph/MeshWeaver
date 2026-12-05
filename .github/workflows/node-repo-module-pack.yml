@@ -3334,8 +3334,13 @@ jobs:
                 echo "plan: $MODULE is built and tested but NOT published — the caller withholds its package '$(bk get --module "$MODULE" package)' from this run's publication (publish-withhold)"
               fi
               bk set --module "$MODULE" "withheld=$withheld"
+              # `reuse_from`: a PUBLICATION reuse (a validation run's bytes view, node-repo-publication-reuse.py) is keyed
+              # without the package's release version, so its bundle may carry an older one than this tree's lock;
+              # a LEDGER reuse is keyed with it. The fetch below tells them apart by this fact.
+              reuse_from=""
+              [ "$decision" != reuse ] || { [ "$ENTRY_REUSE" != "null" ] && [ -n "$ENTRY_REUSE" ] && reuse_from=publication || reuse_from=ledger; }
               bk set --module "$MODULE" "decision=$decision" "key=$key" "need_test=$need_test" "need_publish=$need_publish" \
-                "art_run=$art_run" "art_name=$art_name" "sha=$sha" "holder=$holder" "store_loc=$store_loc"
+                "art_run=$art_run" "art_name=$art_name" "sha=$sha" "holder=$holder" "store_loc=$store_loc" "reuse_from=$reuse_from"
             )
             rc=$?
             set -e
@@ -3892,6 +3897,20 @@ jobs:
                   --path "$RUNNER_TEMP/bundles/$MODULE"
               else
                 gh run download "$ART_RUN" -R "$GITHUB_REPOSITORY" -n "$ART_NAME" -D "$RUNNER_TEMP/bundles/$MODULE"
+              fi
+              REUSE_FROM="$(bk get --module "$MODULE" reuse_from --default '')"
+              if [ ! -f "$bundle" ] && [ "$REUSE_FROM" = publication ] && [ "$(bk get --module "$MODULE" need_publish)" = false ]; then
+                # 🚨 A PUBLICATION reuse on a validation run compares the bundle's BYTES view, which leaves the package's
+                # release version out (node-repo-publication-reuse.py, "ON A PULL REQUEST A BUNDLE WHOSE SHIPPED BYTES
+                # ARE UNCHANGED…"): a pull request that changes the package's node content materializes the next patch
+                # while the module's bytes are untouched (MeshWeaver.Plugins#6413: Hosting content moved Hosting to
+                # 4.6.19, MeshWeaver.SelfUpdate.Aks reused at 4.6.18). Nothing of this run is published, so the
+                # publication's bundle is taken under the version it carries — exactly ONE of this package, never a guess.
+                mapfile -t candidates < <(find "$RUNNER_TEMP/bundles/$MODULE" -maxdepth 1 -name "MeshWeaver.Plugin.$PACKAGE.*.module.nupkg" | sort)
+                if [ "${#candidates[@]}" -eq 1 ]; then
+                  echo "reuse: $MODULE's publication bundle is $(basename "${candidates[0]}"); this tree's lock says $VERSION — the package's version moved, the module's bytes did not (validation run, never published)"
+                  bundle="${candidates[0]}"
+                fi
               fi
               if [ ! -f "$bundle" ]; then
                 found=$(find "$RUNNER_TEMP/bundles/$MODULE" -name '*.module.nupkg' | head -1)
