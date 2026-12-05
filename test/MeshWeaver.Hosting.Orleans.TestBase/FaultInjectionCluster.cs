@@ -222,8 +222,9 @@ public class FaultInjectionCluster : IAsyncLifetime, MeshWeaver.Fixture.ITimeout
     /// <summary>
     /// The silo a grain for <paramref name="path"/> on the LINGERING silo <paramref name="leaving"/>
     /// hands its address off to — computed by the production rule itself
-    /// (<c>MessageHubGrain.AnotherActiveSilo</c> → <see cref="DrainHandOffTarget.Choose"/>: the other
-    /// active silos that the leaving silo does not know to be draining, ranked by a FIXED hash of the
+    /// (<c>MessageHubGrain.AnotherActiveSilo</c> → <c>DrainHandOffTarget.Choose</c>: the other
+    /// active silos that the leaving silo does not know to be draining, narrowed to the replacement build's
+    /// cohort as the leaving silo's grain manifest names it (#8765), ranked by a FIXED hash of the
     /// key and each silo's identity, #6865). A case uses it to choose a path whose hand-off lands where
     /// the case needs it, and asserts the landing afterwards, so a change to the production rule shows
     /// up as a failed precondition rather than as a case that silently measures something else.
@@ -239,7 +240,12 @@ public class FaultInjectionCluster : IAsyncLifetime, MeshWeaver.Fixture.ITimeout
                 .SiloAddress))
             .Where(c => !draining.Contains(c.Address))
             .ToArray();
-        var target = DrainHandOffTarget.Choose(path, candidates.Select(c => c.Address))
+        var leavingSilo = Silo(leaving);
+        var manifest = leavingSilo.GetRequiredService<global::Orleans.Runtime.IClusterManifestProvider>().Current;
+        var grainType = leavingSilo.GetRequiredService<global::Orleans.Metadata.GrainTypeResolver>()
+            .GetGrainType(typeof(MessageHubGrain));
+        var target = DrainHandOffTarget.Choose(path, candidates.Select(c => c.Address),
+                         silo => PlatformBuildGrainPropertyAttribute.BuildOf(manifest, silo, grainType))
                      ?? throw new InvalidOperationException(
                          $"no silo for '{path}' to be handed off to from silo {leaving}");
         return candidates.Single(c => c.Address.Equals(target)).Index;
