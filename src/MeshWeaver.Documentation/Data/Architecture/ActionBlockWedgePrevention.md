@@ -102,6 +102,29 @@ for any *future* defect: a per-hub **aggregate** backpressure breaker.
 `AggregateSheds` / `AggregateShedCount`, and the shed shows up on a delivery's fate trail as
 `SHED_AGGREGATE` (see [Debugging Message Flow](/Doc/Architecture/DebuggingMessageFlow)).
 
+### 🚨 The breaker's line names the hub, not the producer — and the example in its text is fixed
+
+The `ACTION-BLOCK OVERLOAD` Error prints `(e.g. StreamEndedEvent)` or `(e.g. HeartBeatEvent)` as an
+example of what MAY be shed; it says nothing about what filled the queue. One fingerprint (#5532)
+has had four unrelated producers behind it, so read the HUB the line names before anything else:
+
+| Hub in the line | Producer found | Fix |
+|---|---|---|
+| `mesh/…` (2026-09-23) | subscriber-requested stream ends announced back | #5635 |
+| `portal/nodeops-…` (2026-10) | a live module swap's per-definition recycle cascades | #6800, #6810 |
+| `mesh/…` (2026-11-21) | phase-locked mirror heartbeats after a mass activation | #8484 |
+| **`sync/…`** (2026-12-04, 12-05) | **one layout area re-emitting its view faster than its stream renders it** — 112,392 and 277,474 queued `UpdateStreamRequest`s, which are NOT sheddable, so the breaker could only watch | `LayoutAreaHost.UpdateArea` renders only the newest queued view of an area |
+
+A `sync/…` hub in the line means the queue is that one stream's own writes. The stream's
+`[SYNC_STREAM] Update backlog on hub sync/…` Warning names the writer (for every layout area that is
+`LayoutAreaHost.<UpdateArea>`) and the area's owner and reference; since the supersede fix, the
+`[LAYOUT] Area '…' … re-emitted its view faster than its stream applies renders` Warning names the
+AREA whose observable keeps emitting. A queued `UpdateArea` is skipped (a no-op write) when a newer
+one for the same area is already queued: the newer write removes the area and its descendants and
+renders its own view, so the skipped render could never have survived. The newest write keeps its
+own queue position, so data-before-control ordering is unchanged
+(`test/MeshWeaver.Layout.Test/AreaRenderSupersedeTest.cs`).
+
 ## Tests (the acceptance criteria — "done" = these are green)
 
 All deterministic. Run the saturation tests under `DOTNET_PROCESSOR_COUNT=2` (the CI 2-core

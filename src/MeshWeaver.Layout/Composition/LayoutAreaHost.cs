@@ -1280,8 +1280,25 @@ public record LayoutAreaHost : IDisposable
     /// <param name="view">The view object to render; <c>null</c> clears the area.</param>
     public void UpdateArea(RenderingContext context, object? view)
     {
+        var area = context.Area;
+        // Stamped at POST time: the newest write for this area holds the highest generation.
+        var generation = areaWriteGenerations.AddOrUpdate(area, 1L, (_, current) => current + 1);
         Stream.Update(store =>
         {
+            // 🚨 LATEST VIEW WINS (MeshWeaver#5532). A newer UpdateArea for this SAME area is already
+            // queued behind this one, and it replaces everything this write would produce — it
+            // removes the area and its descendants and renders its own view. Rendering this one
+            // anyway costs a full render on the stream's single turn (and subscribes nested
+            // generators the newer write disposes again), so an area that emits faster than its
+            // stream applies renders queued without bound: 112,392 and 277,474 writes on one
+            // `sync/` hub on memex-cloud (2026-12-04/05), tripping the action-block breaker. The
+            // skipped write is a no-op (`null`), so ordering is untouched: the newest view still
+            // lands at its OWN position in the queue, after every write posted before it.
+            if (areaWriteGenerations.TryGetValue(area, out var newest) && newest != generation)
+            {
+                ReportSupersededAreaWrite(area);
+                return null;
+            }
             var changes = DisposeChildAreas(store ?? new EntityStore(), context);
             var updates = RenderArea(context, view, changes.Store);
             // This path composes INSIDE the update: compose is marked here, delivery once it committed.
@@ -1295,6 +1312,41 @@ public record LayoutAreaHost : IDisposable
                     )
             );
         }, ex => logger.LogWarning(ex, "Cannot update {Area}", context.Area), ReportFirstFullFrame);
+    }
+
+    // The generation of the newest UpdateArea posted per area (MeshWeaver#5532). Entries are never
+    // removed: a removal could let an older write, posted from another thread but queued after the
+    // newest, see no entry and render a stale view over the newer one. Bounded by the host's areas.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> areaWriteGenerations = new();
+    // Per area: renders skipped because a newer view was queued, and the last count reported.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Skipped, long Reported)> supersededAreaWrites = new();
+
+    /// <summary>The first count of superseded renders on one area that is reported; then each tenfold.</summary>
+    internal const long SupersededAreaWriteReportFloor = 1000;
+
+    /// <summary>
+    /// Counts one superseded render and, at <see cref="SupersededAreaWriteReportFloor"/> and each
+    /// tenfold of it, logs ONE Warning naming the AREA. The stream's own backlog warning can only name
+    /// <c>LayoutAreaHost.UpdateArea</c> — every area writes through it — so this is the line that says
+    /// WHICH view keeps re-emitting. Runs on the stream's turn (serial), so no CAS is needed.
+    /// </summary>
+    private void ReportSupersededAreaWrite(string area)
+    {
+        var (skipped, reported) = supersededAreaWrites.GetValueOrDefault(area);
+        skipped++;
+        var threshold = SupersededAreaWriteReportFloor;
+        while (threshold * 10 <= skipped)
+            threshold *= 10;
+        var report = skipped >= SupersededAreaWriteReportFloor && threshold > reported;
+        supersededAreaWrites[area] = (skipped, report ? threshold : reported);
+        if (report)
+            logger.LogWarning(
+                "[LAYOUT] Area '{Area}' on {Hub} (rendering '{RequestedArea}') re-emitted its view faster "
+                + "than its stream applies renders: {Skipped} renders were superseded by a newer view "
+                + "already queued and skipped (reporting depth {Threshold}). Only the newest view is "
+                + "rendered, so the page is correct — but a view that emits this often is a loop or a "
+                + "flood in that area's observable.",
+                area, Hub.Address, resolvedArea, skipped, threshold);
     }
 
     /// <summary>
