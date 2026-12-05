@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Reactive;
 using System.Linq;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
@@ -74,6 +75,9 @@ public class StreamResyncAckBehindQueuedFramesTest(ITestOutputHelper output) : H
 
     /// <summary>Fresh-snapshot requests the mirror posted after the loss — THE discriminator.</summary>
     private int reAsks;
+
+    /// <summary>1 once the test releases the mirror's deliberately parked hub.</summary>
+    private int mirrorReleased;
 
     /// <summary>The mirror's terminal error, if any. Must stay null.</summary>
     private volatile Exception? mirrorFault;
@@ -179,45 +183,56 @@ public class StreamResyncAckBehindQueuedFramesTest(ITestOutputHelper output) : H
         Volatile.Read(ref reAsks).Should().Be(1, "one gap, one outstanding re-ask");
 
         // ── BLOCK THE MIRROR'S OWN HUB ─────────────────────────────────────────────────────────
-        using var entered = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
+        // A deliberately parked worker: released through a volatile int polled under a bounded
+        // SpinUntil, written in a `finally` so a throwing assertion never strands it.
+        var entered = new AsyncSubject<Unit>();
         clientStream.Hub.InvokeAsync(() =>
         {
-            entered.Set();
-            release.Wait(TimeSpan.FromSeconds(30));
+            entered.OnNext(Unit.Default);
+            entered.OnCompleted();
+            SpinWait.SpinUntil(() => Volatile.Read(ref mirrorReleased) == 1, TimeSpan.FromSeconds(30));
         });
-        entered.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue("the mirror's hub must be held busy");
-
-        // ── HAND THE HELD WIRE TO THE SUBSCRIBER, IN POSTING ORDER ─────────────────────────────
-        holdingEnabled = false;
-        var order = held.Select(d => d.Message switch
+        try
         {
-            SubscribeAck => "ack",
-            DataChangedEvent { ChangeType: ChangeType.Full } => "Full",
-            _ => "patch",
-        }).ToArray();
-        Output.WriteLine($"held wire order: {string.Join(", ", order)}");
-        // The order IS the scenario: a patch queued ahead of the answering Full, and the Full ahead
-        // of its ack. Without it the pre-fix tree would pass here, so it is asserted, not assumed.
-        var firstFull = Array.IndexOf(order, "Full");
-        var firstAck = Array.IndexOf(order, "ack");
-        firstFull.Should().BeGreaterThan(0,
-            "at least one patch must be queued ahead of the answering Full — that queued frame is "
-            + "what earns the miscounted re-ask on the pre-fix tree");
-        order.Take(firstFull).Should().OnlyContain(kind => kind == "patch",
-            "everything ahead of the answer must be the owner's own frames");
-        firstAck.Should().BeGreaterThan(firstFull,
-            "the owner posts the acknowledgement after the Full answering it (#3058)");
-        while (held.TryDequeue(out var delivery))
-            ((MessageHub)client).DeliverMessage(delivery);
+            await entered.Should().Within(10.Seconds()).Emit("the mirror's hub must be held busy");
 
-        // Let the HOST work through everything it was handed — the acknowledgement included — while
-        // the frames and the Full still sit on the blocked stream.
-        using var hostDrained = new ManualResetEventSlim();
-        client.InvokeAsync(() => hostDrained.Set());
-        hostDrained.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue("the host must drain its queue");
+            // ── HAND THE HELD WIRE TO THE SUBSCRIBER, IN POSTING ORDER ─────────────────────────
+            holdingEnabled = false;
+            var order = held.Select(d => d.Message switch
+            {
+                SubscribeAck => "ack",
+                DataChangedEvent { ChangeType: ChangeType.Full } => "Full",
+                _ => "patch",
+            }).ToArray();
+            Output.WriteLine($"held wire order: {string.Join(", ", order)}");
+            // The order IS the scenario: a patch queued ahead of the answering Full, and the Full
+            // ahead of its ack. Without it the pre-fix tree would pass here, so it is asserted.
+            var firstFull = Array.IndexOf(order, "Full");
+            var firstAck = Array.IndexOf(order, "ack");
+            firstFull.Should().BeGreaterThan(0,
+                "at least one patch must be queued ahead of the answering Full — that queued frame "
+                + "is what earns the miscounted re-ask on the pre-fix tree");
+            order.Take(firstFull).Should().OnlyContain(kind => kind == "patch",
+                "everything ahead of the answer must be the owner's own frames");
+            firstAck.Should().BeGreaterThan(firstFull,
+                "the owner posts the acknowledgement after the Full answering it (#3058)");
+            while (held.TryDequeue(out var delivery))
+                ((MessageHub)client).DeliverMessage(delivery);
 
-        release.Set();
+            // Let the HOST work through everything it was handed — the acknowledgement included —
+            // while the frames and the Full still sit on the blocked stream.
+            var hostDrained = new AsyncSubject<Unit>();
+            client.InvokeAsync(() =>
+            {
+                hostDrained.OnNext(Unit.Default);
+                hostDrained.OnCompleted();
+            });
+            await hostDrained.Should().Within(10.Seconds()).Emit("the host must drain its queue");
+        }
+        finally
+        {
+            Volatile.Write(ref mirrorReleased, 1);
+        }
 
         // Converges on the answer that was queued all along: every document is there.
         await clientStream
