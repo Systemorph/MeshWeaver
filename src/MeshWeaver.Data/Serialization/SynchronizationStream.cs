@@ -808,14 +808,18 @@ public record SynchronizationStream<TStream> : ISynchronizationStream<TStream>, 
     /// — so the backlog warning (<see cref="UpdateBacklog"/>) names the code that keeps writing,
     /// never this class's own wrapper lambda.
     /// </summary>
-    private void PostUpdate(
+    /// <returns><c>false</c> only when the post was REFUSED (a Failed or Ignored delivery): the write
+    /// will never run and nothing has told <paramref name="exceptionCallback"/> so. <c>true</c> when
+    /// the write is queued, or when the stream is gone and <paramref name="exceptionCallback"/> has
+    /// already been told. Callers that must not be left without an answer act on <c>false</c>.</returns>
+    private bool PostUpdate(
         Func<TStream?, ChangeItem<TStream>?> update, Action<Exception> exceptionCallback, Action? applied,
         Delegate origin)
     {
         if (!TryGetActiveHub(out var hub))
         {
             SignalDisposedToProducer(exceptionCallback);
-            return;
+            return true;
         }
         // A present LIVE context always wins; only fall back to the captured creation
         // context when the live AsyncLocal is null (the deferred/continuation case — a
@@ -893,9 +897,10 @@ public record SynchronizationStream<TStream> : ISynchronizationStream<TStream>, 
         if (posted is null or { State: MessageDeliveryState.Failed or MessageDeliveryState.Ignored })
         {
             Interlocked.Decrement(ref queuedUpdates);
-            return;
+            return false;
         }
         ReportUpdateBacklog(depth, origin);
+        return true;
     }
 
     /// <summary>
@@ -2609,6 +2614,9 @@ public record SynchronizationStream<TStream> : ISynchronizationStream<TStream>, 
                 "[SYNC_STREAM] Resync has not converged for {StreamId}: asking {Owner} for a fresh snapshot again (attempt {Attempt}) — the previous request produced no base snapshot",
                 StreamId, StreamIdentity.Owner, resyncAttempts);
         Set<JsonElement?>(null);
+        // This ask's number — see SettleAcknowledgedResync. Taken under the gate, so asks are
+        // numbered in the order they were made.
+        var ask = Interlocked.Increment(ref resyncAskSequence);
         var accessService = Host.ServiceProvider
             .GetService(typeof(AccessService)) as AccessService;
         // 🚨 AS THE SUBSCRIBER, never as System for a person's mirror. A re-subscribe is a fresh
@@ -2678,18 +2686,82 @@ public record SynchronizationStream<TStream> : ISynchronizationStream<TStream>, 
                         // from the re-assert's own update turn, after the frame is already in its
                         // outbound queue (#3058) — so if a base snapshot never follows, the answer
                         // died on the leg rather than never being sent, which is exactly the
-                        // non-convergence MaxUnansweredResyncs bounds. Counted HERE and nowhere
-                        // else, deliberately: a re-ask REFUSED transiently is ridden out (#2745)
-                        // and must not accumulate towards a fault, and an increment that races an
-                        // answering Full is undone by that Full's reset a moment later.
+                        // non-convergence MaxUnansweredResyncs bounds. Counted in
+                        // SettleAcknowledgedResync and nowhere else, deliberately: a re-ask REFUSED
+                        // transiently is ridden out (#2745) and must not accumulate towards a fault.
+                        //
+                        // 🚨 …BUT "FOLLOWS" IS DECIDED ON THIS STREAM'S QUEUE, NOT ON THE HOST'S
+                        // (MeshWeaver#8766). The ack completes this callback on the HOST's turn; the
+                        // answering Full is routed into THIS stream's own hub (sync/{id}) and waits
+                        // there behind every frame that reached it first. On a hot stream that queue
+                        // is deep, so the ack overtakes its own answer on the SUBSCRIBER side — the
+                        // mirror image of #3058 — and each frame still ahead of the Full re-proves
+                        // "no base", earns a re-ask, and is acked in turn: memex-cloud 2026-12-04
+                        // 18:42:06, three acks in 41 ms, give-up, and every view bound to that area
+                        // logged the fault. So the verdict is posted onto this stream's hub and read
+                        // there, AFTER every frame that arrived before the ack — the answering Full
+                        // included. If the post is refused, it is read here instead: the previous
+                        // behaviour, never a gate left shut.
                         logger.LogDebug(
                             "[SYNC_STREAM] Fresh-snapshot request for {StreamId} acknowledged by owner {Owner}",
                             StreamId, StreamIdentity.Owner);
-                        Interlocked.Increment(ref unansweredResyncs);
-                        ReleaseResyncGate();
+                        bool queued;
+                        try
+                        {
+                            queued = PostUpdate(
+                                _ =>
+                                {
+                                    SettleAcknowledgedResync(ask);
+                                    return null;
+                                },
+                                ResyncRefused,
+                                null,
+                                (Action<int>)SettleAcknowledgedResync);
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogDebug(ex,
+                                "[SYNC_STREAM] Could not queue the acknowledgement of {StreamId}'s fresh-snapshot request behind its frames — settling it on the host's turn",
+                                StreamId);
+                            queued = false;
+                        }
+                        if (!queued)
+                            SettleAcknowledgedResync(ask);
                     },
                     ResyncRefused);
         }
+    }
+
+    /// <summary>
+    /// The number of the most recent fresh-snapshot request (<see cref="RequestFreshSnapshot"/>).
+    /// An acknowledgement settled after a LATER ask was made belongs to a request that is no longer
+    /// the outstanding one, and must neither count nor release the later ask's gate.
+    /// </summary>
+    private int resyncAskSequence;
+
+    /// <summary>
+    /// Reads the verdict on an acknowledged fresh-snapshot request — on this stream's own hub, in
+    /// order, after every frame that reached the stream before the acknowledgement
+    /// (MeshWeaver#8766).
+    ///
+    /// <para>The owner posts the answering <see cref="ChangeType.Full"/> before the acknowledgement
+    /// (#3058), so by the time this runs the answer has either been applied — the mirror holds a base
+    /// again, nothing is counted — or it never reached this stream, which is the evidence
+    /// <see cref="MaxUnansweredResyncs"/> bounds. Counting at the moment the ack reached the HOST
+    /// instead counted every answer still queued behind this stream's own frames as lost.</para>
+    ///
+    /// <para>Either way the request is no longer outstanding, so the gate is released — unless a
+    /// later ask has been made meanwhile (a Full landed, released the gate, and a new gap was
+    /// proven): that ask owns the gate now, and its own acknowledgement settles it.</para>
+    /// </summary>
+    /// <param name="ask">The number <see cref="RequestFreshSnapshot"/> gave the acknowledged request.</param>
+    private void SettleAcknowledgedResync(int ask)
+    {
+        if (Volatile.Read(ref resyncAskSequence) != ask)
+            return;
+        if (Get<JsonElement?>() is null)
+            Interlocked.Increment(ref unansweredResyncs);
+        ReleaseResyncGate();
     }
 
     /// <summary>
