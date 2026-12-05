@@ -362,6 +362,44 @@ the very `RequestTimeout` the ack exists to prevent. It also cannot produce the 
 re-ask reaches that path at most once per gap, because `RegisterClientSubscription` makes the
 next one a re-assert.
 
+#### 🚨 …and not on the subscriber either: the verdict is read on the stream's own queue (#8766)
+
+The ordering above holds on the WIRE and was lost again one hop later. The re-ask is
+`Host.Observe(...)`, so its acknowledgement completes on the subscriber's **host** hub, while
+the answering Full is routed (`RouteStreamMessage`) into the mirror's own `sync/{id}` hub and
+waits there behind every frame that reached it first. On a hot stream that queue is deep, so
+the ack overtook its answer on the subscriber side — the mirror image of #3058:
+
+```
+18:42:06.549  Frame loss detected: incoming Patch v221072 chains onto v221071, last applied v221017
+18:42:06.580  Resync has not converged … (attempt 2)
+18:42:06.586  Resync has not converged … (attempt 3)
+18:42:06.590  Resync gave up: 3 consecutive fresh-snapshot requests … were acknowledged
+```
+
+Three acks in **41 ms** on a layout area whose owner-side stream was reporting a 100,000-write
+backlog (memex-cloud, 2026-12-04). Every frame still queued ahead of the Full re-proved "no
+base", earned a re-ask once the host had released the gate, and was acknowledged in turn.
+The fault then reached every Blazor view bound to that area — ~140 Error lines across
+`LayoutStackView`, `ContainerView`, `ImageCanvasView`, `DispatchView` and `NamedAreaView`,
+filed as five separate issues (#8766–#8770).
+
+So the ack no longer settles anything on the host's turn. It posts the verdict onto the
+stream's own hub (`PostUpdate` with a no-op transform), where it runs **after** every frame
+that arrived before the ack — the answering Full included — and `SettleAcknowledgedResync`
+reads it there: if the mirror holds a base again, the ask was answered and nothing is counted;
+if it does not, the snapshot never reached this stream, which is the evidence
+`MaxUnansweredResyncs` bounds. Either way the gate is released — unless a later ask has been
+made meanwhile (a Full landed, released the gate, and a new gap was proven), which then owns
+the gate; asks are numbered for that. If the stream refuses the post, the verdict is read on
+the host's turn as before: never a gate left shut.
+
+Pinned by `StreamResyncAckBehindQueuedFramesTest`: after a real wire loss, everything the owner
+sends the mirror is held in posting order (measured: `patch, patch, patch, Full, ack`); the
+mirror's hub is blocked, the held wire is handed to the subscriber's host, the host drains
+(ack included), and the stream is released. On the pre-fix tree the mirror re-asks on the first
+queued patch (2 re-asks, deterministically); with the fix it asks once and converges.
+
 Every path posts exactly **one** ack, failure arms included — a path that posts none leaves
 the subscriber's pending callback open until `RequestTimeout`, which is the wedge the ack
 exists to prevent.
@@ -552,7 +590,7 @@ permanently by construction) and it is already how the code reads since #2654. I
 what produced the incident above: `LayoutAreaReference` *is* a `WorkspaceReference`, so the
 Present-area stream took the ordinary path, asked, was acknowledged, and was never answered.
 
-Pinned by **two** tests, one per direction, and neither passes without the other's code:
+Pinned by **three** tests — the first two one per direction, neither passing without the other's code:
 
 - `StreamResyncGivesUpTest` — one mid-burst Patch eaten to start the resync, then **every**
   fresh snapshot eaten, one write per proven gap. The mirror must fault with a
@@ -565,6 +603,9 @@ Pinned by **two** tests, one per direction, and neither passes without the other
   leg they leave through the same queue. The burst's own patches keep flowing. The mirror
   must ask **once**, never fault, and converge the moment the answer is released. On the
   pre-#3058 tree the ack escapes the hold and the mirror asks again per frame.
+- `StreamResyncAckBehindQueuedFramesTest` — the same invariant one hop further in: the answer
+  has reached the subscriber but is still queued on the mirror's own hub behind earlier frames
+  while the host processes the ack (#8766). The mirror must ask **once**.
 
 ---
 
