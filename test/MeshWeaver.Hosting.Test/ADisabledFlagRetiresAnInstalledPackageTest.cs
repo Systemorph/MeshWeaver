@@ -247,6 +247,55 @@ public class DeclaredDisabledFlagCompositionTest
         }
         Assert.False(DeclaredDisabledRetirement.IsRetiring(record, none!));
     }
+
+    /// <summary>
+    /// (MeshWeaver#8763, the public and company instances during a roll) A re-read of the newest attempt
+    /// that FAULTS — its owner activation sits on a stopping pod, so the route refuses as ShuttingDown —
+    /// learned nothing: the attempt keeps what the LISTING read, still counts as retiring (fail closed),
+    /// and nothing is logged at Error. A re-read that SUCCEEDS still decides (a Failed status releases the
+    /// install), and an attempt the listing could not read either stays unreadable — the Error is kept for
+    /// that. Negative control (measured): with the replaced code the faulted re-read turned the readable
+    /// attempt unreadable and logged "could not be read … FAIL CLOSED" at Error.
+    /// </summary>
+    [Fact]
+    public void AFaultedReRead_KeepsTheListingsReading_AndLogsNoError()
+    {
+        const string Live = "Admin/_PackageUninstall/flag-retire-Mcp-bbbb-a1";
+        const string Released = "Admin/_PackageUninstall/flag-retire-Hosting-aaaa-a2";
+        const string Garbled = "Admin/_PackageUninstall/flag-retire-Crm-cccc-a3";
+        var listing = DeclaredDisabledRetirement.FromListing(
+        [
+            RequestNode("flag-retire-Mcp-bbbb-a1", new PackageUninstallRequest { Package = "Mcp", RetireKey = "flag-retire-Mcp-bbbb", Status = PackageUninstallStatus.Uninstalling }),
+            RequestNode("flag-retire-Hosting-aaaa-a2", new PackageUninstallRequest { Package = "Hosting", RetireKey = "flag-retire-Hosting-aaaa", Status = PackageUninstallStatus.Requested }),
+            RequestNode("flag-retire-Crm-cccc-a3", System.Text.Json.JsonDocument.Parse("\"not a request\"").RootElement),
+        ], Web);
+
+        IObservable<MeshNode?> Read(string path) => path switch
+        {
+            Released => Observable.Return<MeshNode?>(RequestNode("flag-retire-Hosting-aaaa-a2",
+                new PackageUninstallRequest { Package = "Hosting", RetireKey = "flag-retire-Hosting-aaaa", Status = PackageUninstallStatus.Failed })),
+            Garbled => throw new InvalidOperationException("a reader that throws before it returns a stream"),
+            _ => Observable.Throw<MeshNode?>(new InvalidOperationException("Host is shutting down, cannot route to " + path)),
+        };
+
+        var log = new CapturingLogger();
+        DeclaredDisabledRetirement.RetireState? state = null;
+        using (DeclaredDisabledRetirement.RetiringFrom(
+                       DeclaredDisabledRetirement.RefreshedWith(listing, wanted: null, Read, Web, log), log)
+                   .Subscribe(s => state = s))
+        {
+        }
+
+        Assert.NotNull(state);
+        Assert.Null(state!.Unreadable);
+        Assert.True(state.Covers("flag-retire-Mcp-bbbb"), "the faulted re-read keeps the listing's live attempt: still retiring");
+        Assert.False(state.Covers("flag-retire-Hosting-aaaa"), "a re-read that succeeds still decides: Failed releases the install");
+        Assert.True(state.Covers("flag-retire-Crm-cccc"), "an attempt the listing could not read stays unreadable: fail closed");
+        var error = Assert.Single(log.Errors);
+        Assert.Contains(Garbled, error);
+        Assert.DoesNotContain(Live, error);
+        Assert.Contains(log.Lines, l => l.Contains(Live) && l.Contains("keeps what the request listing read"));
+    }
 }
 
 /// <summary>The retire against a real mesh: the request, its executor, the install records and the content.</summary>
