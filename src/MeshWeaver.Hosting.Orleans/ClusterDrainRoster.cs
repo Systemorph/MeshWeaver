@@ -93,6 +93,52 @@ internal static class DrainHandOffTarget
     /// <param name="candidates">The silos it may go to.</param>
     /// <returns>The target silo, or <c>null</c>.</returns>
     public static SiloAddress? Choose(string key, IEnumerable<SiloAddress> candidates) =>
+        Rank(key, candidates);
+
+    /// <summary>
+    /// The hand-off target among the REPLACEMENT COHORT of <paramref name="candidates"/>: the silos that
+    /// run the same platform build as the most recently started candidate (MeshWeaver#8765).
+    ///
+    /// <para>🚨 <b>Why the cohort.</b> During a rolling update the candidates are a MIX of the generation
+    /// being replaced and the one replacing it, and membership tells them apart by nothing. A singleton
+    /// handed to a silo of the outgoing build moves again when that silo drains — and when the incoming
+    /// build raised a package's platform floor, the outgoing silo cannot even LOAD the singleton's
+    /// NodeType ("NOT RUN on this replica — package requires platform ≥ …"), so the address sits on a
+    /// replica that serves nothing until that replica drains too. Measured on the control instance
+    /// 2026-12-04: the fleet-watch sweeper's pod drained at 17:24:31Z, the address was handed to an
+    /// outgoing-build pod, the sweep's next pass opened only at about 17:37Z and every replica filed the
+    /// sweep OVERDUE at 17:28:44Z, although two replacement pods had been Active since 17:14Z and
+    /// 17:20Z.</para>
+    ///
+    /// <para><b>The rule.</b> The candidate that STARTED last (<see cref="SiloAddress.Generation"/> is
+    /// the silo's start instant) is a replacement pod in a roll forward and in a roll back alike, so its
+    /// build names the cohort; the rendezvous pick then runs over that cohort only. A cluster of one build
+    /// is one cohort and the pick is exactly <see cref="Choose(string, IEnumerable{SiloAddress})"/>. The
+    /// cohort is named by the newest candidate whose build is KNOWN, and a candidate whose build is not
+    /// known (an older build that publishes none, or a silo whose manifest has not arrived yet) is left
+    /// out whenever any build is known — so the first roll onto this rule already avoids the outgoing
+    /// pods, which publish nothing. With no build known at all, every candidate is eligible, exactly as
+    /// before.</para>
+    /// </summary>
+    /// <param name="key">The grain key being handed off.</param>
+    /// <param name="candidates">The silos it may go to.</param>
+    /// <param name="buildOf">The platform build a silo runs, or <c>null</c> when it publishes none.</param>
+    /// <returns>The target silo, or <c>null</c>.</returns>
+    public static SiloAddress? Choose(
+        string key, IEnumerable<SiloAddress> candidates, Func<SiloAddress, string?> buildOf)
+    {
+        var all = candidates.Select(silo => (Silo: silo, Build: buildOf(silo))).ToArray();
+        var known = all.Where(c => c.Build is not null).ToArray();
+        if (known.Length == 0)
+            return Rank(key, all.Select(c => c.Silo));
+        var cohort = known
+            .OrderByDescending(c => c.Silo.Generation)
+            .ThenBy(c => c.Silo.ToParsableString(), StringComparer.Ordinal)
+            .First().Build;
+        return Rank(key, known.Where(c => string.Equals(c.Build, cohort, StringComparison.Ordinal)).Select(c => c.Silo));
+    }
+
+    private static SiloAddress? Rank(string key, IEnumerable<SiloAddress> candidates) =>
         candidates
             .Select(silo => (Silo: silo, Identity: silo.ToParsableString()))
             .OrderByDescending(c => Score(key, c.Identity))
