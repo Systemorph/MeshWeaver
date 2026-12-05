@@ -233,11 +233,16 @@ How it runs (`DeclaredDisabledRetirement`, called by the boot pass before the in
   the newest decides). It never opens a stream per request: the attempts pile up (on the public instance,
   ~200 request nodes, one identity with 177 attempts), and a stream per node activated a hub per
   historical attempt on every pass, re-delivered to each at every silo stop. A request whose content
-  cannot be read keeps the install its id names retiring; a listing that cannot be read at all
+  cannot be read keeps the install its id names retiring. A re-read that merely FAULTS (the request's
+  owner activation is on a stopping pod, so the route refuses as `ShuttingDown`, or the read times out)
+  learned nothing, so the attempt keeps what the LISTING read — which already counts it as retiring —
+  and is logged at Information, not Error: every roll used to report such a request as "could not be
+  read" (MeshWeaver#8763); a listing that cannot be read at all
   answers `RetireState.Unknown`, under which EVERY install is held for that pass — logged at Error
   (`[FlagRetire] … FAIL CLOSED`), and the next pass reads again. Pinned by
   `DeclaredDisabledFlagCompositionTest.TheListing_FailsClosedOnAnUnreadableRequest_AndAFailedAttemptRetiresNothing`,
-  `…AnUnreadableListing_FailsClosedForEveryInstall_AtError` and
+  `…AnUnreadableListing_FailsClosedForEveryInstall_AtError`,
+  `…AFaultedReRead_KeepsTheListingsReading_AndLogsNoError` and
   `AnUnattendedWriterKeepsOffARetiringInstallTest.AnUnreadableNewestAttempt_HoldsTheUpdate_AndNoEarlierAttemptIsStreamed`.
 - **It blocks no re-install.** A flag-issued request (`RetiredByFlag`) is not counted by
   `PackageUninstallExecutor.UninstalledHere`: while the flag stays off its exclusion keeps the package

@@ -223,7 +223,7 @@ public static class DeclaredDisabledRetirement
     public static IObservable<RetireState> RetiringInstalls(IMessageHub hub, ILogger? logger) =>
         hub.ServiceProvider.GetService<IMeshService>() is null
             ? Observable.Return(RetireState.None)
-            : RetiringFrom(ReadRequests(hub).SelectMany(listed => Refreshed(hub, listed, keys: null)), logger);
+            : RetiringFrom(ReadRequests(hub).SelectMany(listed => Refreshed(hub, listed, keys: null, logger)), logger);
 
     /// <summary><see cref="RetiringInstalls(IMessageHub, ILogger)"/> over a given listing read — the
     /// seam a test faults deterministically. Never faults.</summary>
@@ -529,7 +529,7 @@ public static class DeclaredDisabledRetirement
             .ToImmutableList();
 
         return ReadRequests(hub)
-            .SelectMany(listed => Refreshed(hub, listed, order))
+            .SelectMany(listed => Refreshed(hub, listed, order, logger))
             .SelectMany(existing =>
             {
                 // 🚨 The WHOLE batch is pending on the coordinator before its first request runs, so
@@ -717,12 +717,39 @@ public static class DeclaredDisabledRetirement
     /// the listing's content (measured in the monolith: an attempt refused minutes earlier still listed
     /// as <c>Requested</c>). An attempt the index already says FAILED is not re-read — failed is
     /// terminal. Bounded by the install identities (<paramref name="keys"/>: only those; null: all),
-    /// never by the attempts that pile up behind them. A node that cannot be read stays an unreadable
-    /// attempt (fail closed).
+    /// never by the attempts that pile up behind them.
     /// </summary>
-    private static IObservable<RequestListing> Refreshed(IMessageHub hub, RequestListing listing, IReadOnlyList<Covered>? keys)
+    private static IObservable<RequestListing> Refreshed(IMessageHub hub, RequestListing listing, IReadOnlyList<Covered>? keys, ILogger? logger)
     {
-        var wanted = keys?.Select(c => RetireKeyFor(c.Record)).ToImmutableHashSet(StringComparer.Ordinal);
+        var access = hub.ServiceProvider.GetRequiredService<AccessService>();
+        return RefreshedWith(listing, keys?.Select(c => RetireKeyFor(c.Record)).ToImmutableHashSet(StringComparer.Ordinal),
+            path => access.RunAsSystem(() => hub.GetMeshNodeStream(path).Take(1).Timeout(ActivationRecycle.ReadBudget)),
+            hub.JsonSerializerOptions, logger);
+    }
+
+    /// <summary>
+    /// <see cref="Refreshed(IMessageHub, RequestListing, IReadOnlyList{Covered}, ILogger)"/> over a given
+    /// node reader — the seam a test faults deterministically. A node whose CONTENT does not read as a
+    /// request is an unreadable attempt (fail closed). 🚨 A re-read that FAULTS — the request's owner
+    /// activation is on a pod that is stopping, so the route refuses as <c>ShuttingDown</c>, or the read
+    /// times out — learned nothing, so the attempt keeps what the LISTING read for it (MeshWeaver#8763:
+    /// every roll on the public and company instances turned a request the listing had read whole into
+    /// "could not be read" at Error). That is no less closed: only an attempt that is not failed is
+    /// re-read, so the listing's reading already counts it as retiring, exactly as an unreadable one
+    /// would. An attempt the listing could not read either stays unreadable. Never faults.
+    /// </summary>
+    /// <param name="listing">The listing read.</param>
+    /// <param name="wanted">The install identities to re-read; null: all.</param>
+    /// <param name="read">Reads one request node (one emission).</param>
+    /// <param name="options">The hub's serializer options.</param>
+    /// <param name="logger">Receives a faulted re-read, at Information.</param>
+    internal static IObservable<RequestListing> RefreshedWith(
+        RequestListing listing,
+        ImmutableHashSet<string>? wanted,
+        Func<string, IObservable<MeshNode?>> read,
+        System.Text.Json.JsonSerializerOptions options,
+        ILogger? logger)
+    {
         var reread = listing.Newest()
             .Where(kv => wanted is null || wanted.Contains(kv.Key))
             .Where(kv => kv.Value.Request is not { Status: PackageUninstallStatus.Failed })
@@ -730,14 +757,20 @@ public static class DeclaredDisabledRetirement
             .ToImmutableList();
         if (reread.IsEmpty)
             return Observable.Return(listing);
-        var access = hub.ServiceProvider.GetRequiredService<AccessService>();
         return reread.ToObservable()
-            .Select(path => access.RunAsSystem(() => hub.GetMeshNodeStream(path).Take(1).Timeout(ActivationRecycle.ReadBudget))
-                .Select(node => (Path: path, Request: ReadRequest(node, hub.JsonSerializerOptions)))
-                .Catch((Exception _) => Observable.Return((Path: path, Request: (PackageUninstallRequest?)null))))
+            .Select(path => read(path)
+                .Select(node => (Path: path, Read: true, Request: ReadRequest(node, options)))
+                .Catch((Exception ex) =>
+                {
+                    logger?.LogInformation(
+                        "[FlagRetire] re-reading {Path} failed ({Reason}); its attempt keeps what the request listing read "
+                        + "for it, which counts it as retiring unless that listing could not read it either.",
+                        path, ex.Message);
+                    return Observable.Return((Path: path, Read: false, Request: (PackageUninstallRequest?)null));
+                }))
             .MergeBounded(8)
             .ToList()
-            .Select(listing.Replacing);
+            .Select(results => listing.Replacing(results.Where(r => r.Read).Select(r => (r.Path, r.Request))));
     }
 
     /// <summary>
