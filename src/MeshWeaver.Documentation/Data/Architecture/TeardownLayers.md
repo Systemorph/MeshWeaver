@@ -215,6 +215,45 @@ Pinned by:
 - `DrainHandOffTargetTest` — the score is a pinned constant, so it is the same in every process.
   The pick does not depend on the candidates' order.
 - `RelocateOnDrainRegistersItsHubTest` — the opt-in registers its hub with the process's one signal.
+
+### Onto the incoming build, never the outgoing one (#8765)
+
+Excluding draining pods is not enough during a rolling update. The pods of the OUTGOING build that
+have not begun to drain yet are still `Active` and not draining, so the rendezvous pick could hand a
+singleton to one of them. It then moves again when that pod drains. Worse, when the incoming build
+raised a package's platform floor, the outgoing pod cannot load the singleton's NodeType at all
+(`… NOT RUN on this replica — package 'Hosting' requires platform ≥ …`). The address then sits on a
+replica that serves nothing until that replica drains in turn.
+
+Measured on the control instance, 2026-12-04: the pod hosting `Hosting/PlatformBuilds` began to drain
+at 17:24:31Z. Its address went to a pod of the outgoing build, which logged the floor refusal at
+17:24:42Z, and the fleet-watch sweep opened its next pass only at about 17:37Z, after that pod had
+drained too. Two pods of the incoming build had been `Active` since 17:14Z and 17:20Z. The heartbeat
+on every replica correctly filed the sweep OVERDUE at 17:28:44Z (MeshWeaver#8765). The alarm was
+right: the sweep really did stand still for about 13 minutes.
+
+The fix lets a silo tell which build each peer runs, and narrows the pick to the replacement cohort:
+
+- **Every silo publishes its build in its grain manifest.** `[PlatformBuildGrainProperty]` on
+  `MessageHubGrain` writes `PlatformBuildInfo.PlatformVersion` under `meshweaver.platform-build`.
+  Silos already exchange the manifest with every peer, across platform generations
+  (`CrossGenerationManifestExchangeTest`), and a peer reads it synchronously. Orleans' silo metadata
+  was not used: it needs a second exchange that an older silo cannot answer, and Orleans logs every
+  failed fetch at Error, through exactly the roll it would serve.
+- **The cohort is the build of the newest-started candidate** (`SiloAddress.Generation` is the start
+  instant). That is a replacement pod in a roll forward and in a roll back alike, so the rule does
+  not compare version numbers. The rendezvous pick then runs over that cohort only.
+- **A candidate whose build is unknown is left out whenever any build is known.** That covers an
+  older silo that publishes nothing, which is why the first roll onto this rule already avoids the
+  outgoing pods, and a silo whose manifest has not arrived yet. With no build known at all, every
+  candidate is eligible, exactly as before. With one build across the cluster, the pick is the plain
+  rendezvous pick.
+
+Pinned by `DrainHandOffCohortTest`: the roll-forward pick lands in the incoming cohort for a key whose
+plain hash prefers an outgoing pod, a roll back picks the newest-started cohort although its version
+is lower, a single build gives the plain pick, unknown builds are eligible only when nothing is known,
+and the manifest reader reads only the published property. `PlatformBuildInTheGrainManifestTest`
+shows, in a real two-silo cluster, that each silo reads its peer's build from the manifest.
 - `DrainEndpointTest.TheFirstInPodDrainProbe_BeginsTermination_ForTheSingletonsToLeave` and
   `ADrainProbeFromOutsideThePod_Reports_ButNeverBeginsTermination`.
 

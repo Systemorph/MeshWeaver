@@ -43,6 +43,7 @@ namespace MeshWeaver.Hosting.Orleans;
 /// <param name="meshHub">The mesh hub used to resolve services, addresses and node streams.</param>
 [global::Orleans.Concurrency.Reentrant]
 [global::Orleans.Placement.PreferLocalPlacement]
+[PlatformBuildGrainProperty]
 public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHub)
     : Grain, IMessageHubGrain
 {
@@ -1712,13 +1713,18 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
         if (membership is null || local is null)
             return null;
         var draining = ServiceProvider.GetService<ClusterDrainRoster>()?.Current;
+        // The replacement cohort (MeshWeaver#8765): during a roll, hand off to a silo of the build that is
+        // taking over, never to one of the build that is leaving — see DrainHandOffTarget.Choose.
+        var manifest = ServiceProvider.GetService<IClusterManifestProvider>()?.Current;
+        var grainType = this.GetGrainId().Type;
         return DrainHandOffTarget.Choose(
             this.GetPrimaryKeyString(),
             membership.CurrentSnapshot.Members.Values
                 .Where(m => m.Status == SiloStatus.Active
                             && !m.SiloAddress.Equals(local)
                             && draining?.Contains(m.SiloAddress) != true)
-                .Select(m => m.SiloAddress));
+                .Select(m => m.SiloAddress),
+            silo => PlatformBuildGrainPropertyAttribute.BuildOf(manifest, silo, grainType));
     }
 
     /// <summary>
