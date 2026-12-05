@@ -274,6 +274,7 @@ public class DeclaredDisabledFlagCompositionTest
         {
             Released => Observable.Return<MeshNode?>(RequestNode("flag-retire-Hosting-aaaa-a2",
                 new PackageUninstallRequest { Package = "Hosting", RetireKey = "flag-retire-Hosting-aaaa", Status = PackageUninstallStatus.Failed })),
+            Garbled => throw new InvalidOperationException("a reader that throws before it returns a stream"),
             _ => Observable.Throw<MeshNode?>(new InvalidOperationException("Host is shutting down, cannot route to " + path)),
         };
 

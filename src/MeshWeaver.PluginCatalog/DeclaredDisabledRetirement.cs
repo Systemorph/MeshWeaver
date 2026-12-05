@@ -758,11 +758,11 @@ public static class DeclaredDisabledRetirement
         if (reread.IsEmpty)
             return Observable.Return(listing);
         return reread.ToObservable()
-            .Select(path => read(path)
+            .Select(path => Observable.Defer(() => read(path))
                 .Select(node => (Path: path, Read: true, Request: ReadRequest(node, options)))
                 .Catch((Exception ex) =>
                 {
-                    logger?.LogInformation(
+                    logger?.LogInformation(ex,
                         "[FlagRetire] re-reading {Path} failed ({Reason}); its attempt keeps what the request listing read "
                         + "for it, which counts it as retiring unless that listing could not read it either.",
                         path, ex.Message);
