@@ -197,6 +197,17 @@ public class StreamResyncAckBehindQueuedFramesTest(ITestOutputHelper output) : H
             _ => "patch",
         }).ToArray();
         Output.WriteLine($"held wire order: {string.Join(", ", order)}");
+        // The order IS the scenario: a patch queued ahead of the answering Full, and the Full ahead
+        // of its ack. Without it the pre-fix tree would pass here, so it is asserted, not assumed.
+        var firstFull = Array.IndexOf(order, "Full");
+        var firstAck = Array.IndexOf(order, "ack");
+        firstFull.Should().BeGreaterThan(0,
+            "at least one patch must be queued ahead of the answering Full — that queued frame is "
+            + "what earns the miscounted re-ask on the pre-fix tree");
+        order.Take(firstFull).Should().OnlyContain(kind => kind == "patch",
+            "everything ahead of the answer must be the owner's own frames");
+        firstAck.Should().BeGreaterThan(firstFull,
+            "the owner posts the acknowledgement after the Full answering it (#3058)");
         while (held.TryDequeue(out var delivery))
             ((MessageHub)client).DeliverMessage(delivery);
 
