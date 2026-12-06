@@ -130,6 +130,15 @@ public static class TreeBake
         /// are the same either way, plus one line counting what was reused.
         /// </summary>
         public string? CompileCacheDirectory { get; init; }
+
+        /// <summary>
+        /// Directories of SEALED bundles (<c>compile --prebuilt</c>, MeshWeaver#8504) whose
+        /// assemblies are adopted, per NodeType, wherever they were compiled from exactly this
+        /// tree's inputs for this bake's framework identity — see <see cref="PrebuiltAdoption"/>.
+        /// Empty (the default) compiles every type, exactly as before. Refused together with an
+        /// ENFORCED <see cref="Warnings"/> baseline: an adopted type carries no warning measurement.
+        /// </summary>
+        public IReadOnlyList<string> PrebuiltDirectories { get; init; } = [];
     }
 
     /// <summary>One NodeType's outcome.</summary>
@@ -255,6 +264,11 @@ public static class TreeBake
                 "AppDirectory was given without SharedFrameworksRoot — the platform host's shared "
                 + "frameworks are part of its reference set and are never inferred from the running "
                 + "runtime (pass --shared-frameworks <dotnet root>/shared)."));
+        if (options.PrebuiltDirectories.Count > 0 && options.Warnings.Enforced)
+            return Observable.Return(new Report(processIdentity, [], [],
+                "PrebuiltDirectories was given with an ENFORCED warning baseline — an adopted sealed "
+                + "assembly carries no warning measurement, so its baseline entries would read as stale "
+                + "(compiled clean). Adopt prebuilts only in an observe-only bake (no --warning-baseline)."));
 
         RepoSnapshot snapshot;
         try
@@ -683,6 +697,22 @@ public static class TreeBake
                 : $"bake: compile cache '{cacheDirectory}' — reference surfaces {cache.ReferenceKey[..16]}");
         }
 
+        // The SEALED assemblies this bake may adopt per NodeType instead of compiling (#8504). An
+        // unreadable directory or bundle is SAID and offers nothing — every type it would have
+        // covered compiles, never a different verdict.
+        PrebuiltAdoption? prebuilt = null;
+        if (options.PrebuiltDirectories.Count > 0)
+        {
+            prebuilt = PrebuiltAdoption.Open(options.PrebuiltDirectories, out var prebuiltProblems);
+            foreach (var problem in prebuiltProblems)
+                options.Output.WriteLine($"bake: prebuilt: {problem}");
+            options.Output.WriteLine(
+                $"bake: prebuilt: {prebuilt.Offered} sealed NodeType assembl(ies) offered by "
+                + $"{prebuilt.Bundles} bundle(s) in {options.PrebuiltDirectories.Count} director(ies)");
+        }
+        var packagePrefixes = packages.ToImmutableDictionary(
+            p => p.Id, p => (p.SourceFolder ?? p.Id) + "/", StringComparer.Ordinal);
+
         var compilable = treeNodes
             .Where(t => t.Node.Content is NodeTypeDefinition)
             .OrderBy(t => t.Node.Path, StringComparer.Ordinal)
@@ -743,9 +773,30 @@ public static class TreeBake
                 // is network state), and a miss falls through to the unchanged compile.
                 string? cacheKey = null;
                 NodeSetCompiler.CompiledNode? reused = null;
-                if (cache is not null)
+                // 🚨 ADOPT FIRST (#8504): a sealed assembly compiled from exactly these inputs for
+                // this identity is taken as sealed — the comparison a mesh makes before it adopts a
+                // bundle, plus the definition file the fingerprint does not cover.
+                NodeSetCompiler.CompileInputs? resolvedInputs = null;
+                if (prebuilt is not null)
                 {
-                    var inputs = NodeSetCompiler.ResolveInputs(
+                    resolvedInputs = NodeSetCompiler.ResolveInputs(
+                        nodeSet, candidate.Node, definition.Sources, definition.Tests,
+                        definition.Configuration, definition.ContentCollections, options.Logger);
+                    var prefix = packagePrefixes.GetValueOrDefault(candidate.Package, candidate.Package + "/");
+                    var definitionPath = Path.Combine(options.RepoRoot, candidate.RelativePath);
+                    reused = candidate.RelativePath.StartsWith(prefix, StringComparison.Ordinal)
+                             && File.Exists(definitionPath)
+                        ? prebuilt.TryAdopt(
+                            candidate.Node.Path, resolvedInputs,
+                            NodeTypeSourceFingerprint.Compute(
+                                resolution.Sources, candidate.Node.Path, resolvedInputs.ResolvedIncludes, options.Logger),
+                            File.ReadAllBytes(definitionPath), candidate.RelativePath[prefix.Length..],
+                            frameworkIdentity, idOf, toolchainId, compileDirectory)
+                        : prebuilt.Decline(PrebuiltAdoption.Reasons.DefinitionDiffers);
+                }
+                if (reused is null && cache is not null)
+                {
+                    var inputs = resolvedInputs ?? NodeSetCompiler.ResolveInputs(
                         nodeSet, candidate.Node, definition.Sources, definition.Tests,
                         definition.Configuration, definition.ContentCollections, options.Logger);
                     if (inputs.NuGetReferences.Length > 0)
@@ -885,7 +936,7 @@ public static class TreeBake
             // directory lazily — so it is entered too, and an unsubscription during it cannot
             // delete that directory under a bundle being written.
             .Select(settled => lifetime.Run(() => Fold(
-                options, packages, snapshot, host, settled, wall.Elapsed, cache)));
+                options, packages, snapshot, host, settled, wall.Elapsed, cache, prebuilt)));
     }
 
     /// <summary>One attempted compile: its verdict, its bundle entry when it produced bytes, and
@@ -905,7 +956,8 @@ public static class TreeBake
         BakeHost host,
         ImmutableArray<Cascade.NodeResult<ImmutableArray<TypeOutcome>>> settled,
         TimeSpan wall,
-        CompileCache? cache = null)
+        CompileCache? cache = null,
+        PrebuiltAdoption? prebuilt = null)
     {
         var frameworkIdentity = host.FrameworkIdentity;
         var results = ImmutableArray.CreateBuilder<TypeResult>();
@@ -948,6 +1000,9 @@ public static class TreeBake
                 + $"{cache.Stored} stored, {cache.Uncacheable} not cacheable (NuGet references)"
                 + (pruned is { } removed ? $", {removed} unused entr(ies) pruned" : string.Empty));
         }
+
+        if (prebuilt is not null)
+            options.Output.WriteLine(prebuilt.Summary());
 
         var bundles = WriteBundles(
             options, packages, snapshot, frameworkIdentity, entriesByPackage, host.Surface);

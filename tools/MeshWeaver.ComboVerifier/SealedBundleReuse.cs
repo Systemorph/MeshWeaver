@@ -96,6 +96,14 @@ public sealed record SealedBundlePlan(
 /// mount is the filter). The seed the gate consumes is that bake plus every reused bundle the bake
 /// did not itself produce.</para>
 ///
+/// <para><b>Per NodeType inside the bake (MeshWeaver#8504).</b> This plan decides per PACKAGE, so a
+/// package that differs from its seal only in a doc page or an <c>index.json</c> is staged whole,
+/// and so is everything it needs installed. The same seals are therefore also handed to the bake
+/// (<c>compile --prebuilt</c>, the tester's <c>PrebuiltAdoption</c>, when its gate host declares
+/// <see cref="TesterCapabilities.CompilePrebuilt"/>), which adopts each staged NodeType whose sealed
+/// assembly was compiled from exactly this tree's inputs and compiles only the rest. This plan stays
+/// the fast path: a package whose seal stands byte for byte is not even staged.</para>
+///
 /// <para><b>Safety net, not the decision.</b> The gate's seeder still validates every reused bundle
 /// per NodeType — framework identity, source fingerprint, dependency record — exactly as a portal
 /// does, and a decline makes the gate's bake-consumption postcondition RED by name. So a reuse this
