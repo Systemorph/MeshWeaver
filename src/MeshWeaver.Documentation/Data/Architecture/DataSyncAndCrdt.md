@@ -263,6 +263,23 @@ identical control on every page load. The skip now adopts the frame's version si
 the warning: a run whose loss lines all sit right after `Skipping SetCurrent … same value (patch)`
 for the chained-onto version was never losing frames.
 
+🚨 **A broken chain on a frame that does not ADVANCE the clock is not a loss either (#8779).**
+The monotonicity guard drops an owner frame whose version is *below* the mirror's; its boundary is a
+Patch stamped *with* the mirror's current version whose `BasedOnVersion` is older. The owner stamps
+every frame of one turn with that turn's version, so the state at that version already contains the
+patch — the mirror applied this very frame before (a redelivery), or the Full that set its version
+was built after it (a resync snapshot that overtook the patch's backlog). Such a frame is dropped at
+Debug. Before the fix it re-asked for a snapshot, and the Full that answered set the clock to the
+owner's *current* version — which the next backlogged patch then met the same way, one re-ask per
+queued frame. Measured on the public instance on 2026-12-05: about 7,300 loss lines in 30 minutes on
+one pod, across hundreds of streams of a single node, every sampled line with incoming == last applied,
+while that pod's ThreadPool queue held 500–3,200 items for the whole window — slow enough that a peer
+pod's routing queue to a portal on it was 724 frames deep when that peer stopped (the
+`RoutingQuiescence … did not land` Error of #8779). The rule: a frame **ahead** of the mirror with a
+broken chain still proves a gap and re-asks; a frame **at or below** it never does — test
+`AlreadyAppliedPatchIsNotAFrameLossTest`. Reader's corollary: a loss line whose incoming version
+equals the last applied one is this shape, and cannot appear on a build carrying the fix.
+
 ⚠️ **The trade this makes, invisible afterwards:** before #3530 the spurious detection was
 accidentally a self-heal — had `ValuesEqual` ever answered *equal* for values that differ, the
 mirror would have diverged and the very next frame's broken chain would have pulled a Full that

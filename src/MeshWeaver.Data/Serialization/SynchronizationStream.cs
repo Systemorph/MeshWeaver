@@ -2314,6 +2314,26 @@ public record SynchronizationStream<TStream> : ISynchronizationStream<TStream>, 
             if (delivery.Message is DataChangedEvent { BasedOnVersion: >= 0 } chained
                 && chained.BasedOnVersion != Current.Version)
             {
+                // 🚨 A broken chain on a frame that does NOT ADVANCE the clock is not a loss — it is a
+                // frame this mirror already holds (#8779). The monotonicity guard above drops an owner
+                // frame BELOW Current; this is its boundary: a Patch stamped WITH Current.Version whose
+                // predecessor is older than Current. The owner stamps every frame of one turn with that
+                // turn's Hub.Version, so the state at Current.Version already contains this patch —
+                // either because this very frame was applied before (a redelivery) or because the Full
+                // that set Current was built after it (a resync snapshot that overtook the patch's
+                // backlog). Re-asking for a snapshot here earns a Full at the owner's CURRENT version,
+                // which the NEXT backlogged patch then "chains" against the same way: measured on
+                // memex-cloud 2026-12-05, a portal mirror logged ~7,300 such lines in 30 min across
+                // hundreds of streams of one node — every sampled line had incoming == last applied —
+                // while that pod's ThreadPool queue held 500–3,200 items for the whole window.
+                // A frame AHEAD of Current with a broken chain still proves the gap below.
+                if (delivery.Message.Version <= Current.Version)
+                {
+                    logger.LogDebug(
+                        "[SYNC_STREAM] Dropping already-applied Patch for {StreamId}: incoming v{In} (chained onto v{Based}) does not advance current v{Cur}",
+                        StreamId, delivery.Message.Version, chained.BasedOnVersion, Current.Version);
+                    return;
+                }
                 logger.LogWarning(
                     "[SYNC_STREAM] Frame loss detected for {StreamId}: incoming Patch v{In} chains onto v{Based} but the last applied frame is v{Cur} — a frame was lost in transport; requesting fresh snapshot from {Owner}",
                     StreamId, delivery.Message.Version, chained.BasedOnVersion, Current.Version, StreamIdentity.Owner);
