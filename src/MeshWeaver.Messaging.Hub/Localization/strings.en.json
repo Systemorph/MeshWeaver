@@ -438,7 +438,7 @@
   "chat.newThreadFromCell": "New thread from this cell",
   "chat.diff": "Diff",
   "chat.dictate": "Dictate",
-  "chat.composerMenu": "More: attach, agent, model",
+  "chat.composerMenu": "More: attach, harness, agent, model",
   "chat.enterSends": "Enter sends",
   "chat.stopAndTranscribe": "Stop and transcribe",
   "chat.microphoneUnavailable": "Microphone unavailable",
