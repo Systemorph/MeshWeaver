@@ -643,15 +643,22 @@ def control_first_retry(runs: list[dict], jobs_of: Callable[[dict], list[dict] |
     prefix = prefix or CONTROL_FIRST_JOB_PREFIX
     out = {"action": "none", "why": "", "run_id": "", "job_id": "", "attempt": "", "run_url": ""}
     for run in runs:
-        if run.get("status") != "completed":
-            continue
         jobs = jobs_of(run)
         if jobs is None:
             return {**out, "action": "unreadable", "run_id": str(run.get("id", "")),
                     "run_url": str(run.get("html_url", "")),
                     "why": f"main-cd run {run.get('id')}'s jobs cannot be read — the newest control hand-over is unknown"}
-        hits = [j for j in jobs if str(j.get("name", "")).startswith(prefix)
-                and j.get("conclusion") not in (None, "skipped")]
+        mine = [j for j in jobs if str(j.get("name", "")).startswith(prefix)]
+        if run.get("status") != "completed":
+            # A run in flight is passed over ONLY once its control-first is decided SKIPPED (a poll that
+            # publishes nothing). Otherwise — not created yet, queued, running, or this catch-up's own
+            # re-run — it is the newest hand-over, so the catch-up WAITS a tick rather than descending
+            # to an older build and racing two hand-overs (review on MeshWeaver#8786).
+            if mine and all(j.get("conclusion") == "skipped" for j in mine):
+                continue
+            return {**out, "run_id": str(run.get("id", "")), "run_url": str(run.get("html_url", "")),
+                    "why": f"main-cd run {run.get('id')} is still in flight and may hand control a build — waiting a tick"}
+        hits = [j for j in mine if j.get("conclusion") not in (None, "skipped")]
         if not hits:
             continue
         j = hits[0]
@@ -689,7 +696,7 @@ def read_public_with_retry(fetch: Callable[[str], tuple[int, str]], url: str, de
             return decide(code, body)
         except ValueError as e:
             last = e
-            print(f"::warning::{url} read {n + 1}/{attempts}: {e}", file=sys.stderr)
+            print(f"::warning::{url} read {n + 1}/{attempts}: {e}")
     assert last is not None
     raise last
 
@@ -2362,9 +2369,15 @@ def self_test() -> int:
                               jobs_by({2: cf("failure")}))
     check("catch-up: bounded — a hand-over that failed every attempt is `exhausted` (RED), not re-run forever",
           got["action"] == "exhausted", str(got))
-    got = control_first_retry([{"id": 4, "status": "in_progress"}, *runs_[1:]], jobs_by({2: cf("cancelled", 5)}))
-    check("catch-up: a run still in progress is passed over; a CANCELLED hand-over is re-run too",
-          got["action"] == "rerun" and got["job_id"] == "5", str(got))
+    got = control_first_retry([{"id": 4, "status": "in_progress"}, *runs_[1:]],
+                              jobs_by({4: sched, 2: cf("cancelled", 5)}))
+    check("catch-up: an in-flight run whose control-first is decided SKIPPED is passed over; a CANCELLED hand-over "
+          "is re-run too", got["action"] == "rerun" and got["job_id"] == "5", str(got))
+    for label, live in (("not created yet", []), ("running (this catch-up's own re-run)", cf(None))):
+        got = control_first_retry([{"id": 4, "status": "in_progress"}, *runs_[1:]],
+                                  jobs_by({4: live, 2: cf("failure", 22)}))
+        check(f"catch-up: an in-flight run whose control-first is {label} WAITS — an older failure is not re-run "
+              "beside it (review on #8786)", got["action"] == "none" and got["run_id"] == "4", str(got))
     got = control_first_retry(runs_, jobs_by({3: None}))
     check("catch-up: an unreadable run is `unreadable` (RED), never guessed past", got["action"] == "unreadable", str(got))
     got = control_first_retry(runs_, jobs_by({3: sched, 2: sched, 1: sched}))

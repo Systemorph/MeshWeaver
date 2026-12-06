@@ -321,7 +321,7 @@ current, and the fleet stayed unarmed until `fleet-unarmed` fired at 6.4 h (Mesh
 - The same 30-minute workflow then runs `arm-promoted-set.py control-first-catchup`. On control's
   line it finds the newest main-cd run whose `Deploy control first` job ran (not skipped). If that
   job did not succeed, the step re-runs it through the REST job re-run, which re-decides
-  idempotently (tag, line, announce). An older failure behind a newer success is never re-run. The
+  idempotently (tag, line, announce). An older failure behind a newer success is never re-run. While a newer run is still in flight and its control-first is not yet decided as skipped, the step waits a tick instead of re-running an older build beside it. The
   re-runs stop at 6 attempts of one run (`exhausted`, RED), as does a run whose jobs cannot be read
   (`unreadable`, RED). The step runs even when the lag reading above is red, because it is the step
   that ends that lag.
