@@ -2446,6 +2446,12 @@ def main() -> int:
     case("the control-always-latest alarm reads control per LINE (--control-record), never `main` by default",
          re.search(r"arm-promoted-set\.py control-lag[^\n]*--control-record", alarm) is not None,
          "control-always-latest.yml runs control-lag without --control-record")
+    # MeshWeaver#8784: a failed `Deploy control first` is re-run by the alarm, past a lag red (always()),
+    # with the token scope that a job re-run needs.
+    case("the control-always-latest alarm re-runs a failed control hand-over (always(), actions: write)",
+         re.search(r"if: always\(\)[^\n]*\n(?:[^\n]*\n){0,3}[^\n]*arm-promoted-set\.py control-first-catchup --control-record",
+                   alarm) is not None and re.search(r"^\s*actions: write", alarm, re.M) is not None,
+         "control-always-latest.yml no longer re-runs a failed control-first, or lost `actions: write`")
     # 🚨 The one-producer gate in `portal-image` READS the published module set out of this workflow
     # (check-platform-reference-set.sh). #6143 removed the job it read and CD published nothing for
     # ~30 runs — so the reader is executed here against the real workflow, and against a mutation.

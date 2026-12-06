@@ -614,6 +614,86 @@ def control_given_at(jobs: list[dict] | None, prefix: str = "") -> str | None:
     return None
 
 
+# How many attempts one main-cd run may reach through the control-first catch-up before it stops
+# re-running and the hand-over is left to a person (the control-image issue already names it).
+CONTROL_FIRST_MAX_ATTEMPTS = 6
+
+
+def control_first_retry(runs: list[dict], jobs_of: Callable[[dict], list[dict] | None],
+                        max_attempts: int = CONTROL_FIRST_MAX_ATTEMPTS, prefix: str = "") -> dict:
+    """🚨 Policy `control-first-never-silent`, the RECOVERY half (MeshWeaver#8784): which main-cd job, if
+    any, the catch-up re-runs so control is handed the newest build its line accepted. Pure.
+
+    WHY: `Deploy control first` runs ONCE, inside the run that built the set. When that one attempt
+    fails on something transient — measured 2026-12-06: the incoming gate (disk full, 04:00–09:35Z)
+    answered control's `/api/version` with the 200 body followed by its own 500, twice (4.0.15036,
+    4.0.15043) — nothing ever ran it again: the hourly poll publishes nothing for an already-promoted
+    commit, so its `control-first` is skipped, `control-lag` counts only SUCCEEDED hand-overs (so it
+    read control as current), and the fleet waited on control for 6.4 h until `fleet-unarmed` fired.
+    The job's own report says "a re-run re-decides idempotently"; this is what performs that re-run.
+
+    `runs` is the line's main-cd runs, NEWEST FIRST (REST shape: id, status, run_attempt, html_url).
+    Only the NEWEST run whose control-first job actually ran (not skipped) is examined: an older build
+    is never handed to control past a newer one (`control_first`), so re-running it would give control
+    nothing. A run still in progress is passed over (its control-first may not have run yet); an
+    unreadable run is reported (`unreadable`), never guessed past.
+
+    Returns `{"action": "none" | "rerun" | "exhausted" | "unreadable", "why", "run_id", "job_id",
+    "attempt", "run_url"}`."""
+    prefix = prefix or CONTROL_FIRST_JOB_PREFIX
+    out = {"action": "none", "why": "", "run_id": "", "job_id": "", "attempt": "", "run_url": ""}
+    for run in runs:
+        if run.get("status") != "completed":
+            continue
+        jobs = jobs_of(run)
+        if jobs is None:
+            return {**out, "action": "unreadable", "run_id": str(run.get("id", "")),
+                    "run_url": str(run.get("html_url", "")),
+                    "why": f"main-cd run {run.get('id')}'s jobs cannot be read — the newest control hand-over is unknown"}
+        hits = [j for j in jobs if str(j.get("name", "")).startswith(prefix)
+                and j.get("conclusion") not in (None, "skipped")]
+        if not hits:
+            continue
+        j = hits[0]
+        base = {**out, "run_id": str(run.get("id", "")), "job_id": str(j.get("id", "")),
+                "attempt": str(run.get("run_attempt") or 1), "run_url": str(run.get("html_url", ""))}
+        conclusion = str(j.get("conclusion"))
+        if conclusion == "success":
+            return {**base, "why": f"the newest control hand-over (run {base['run_id']}) succeeded — nothing to re-run"}
+        attempt = int(run.get("run_attempt") or 1)
+        if attempt >= max_attempts:
+            return {**base, "action": "exhausted",
+                    "why": f"the newest control hand-over (run {base['run_id']}) is `{conclusion}` after {attempt} "
+                           f"attempt(s) — the catch-up stops at {max_attempts}; the failure is not transient, read it"}
+        return {**base, "action": "rerun",
+                "why": f"the newest control hand-over (run {base['run_id']}, attempt {attempt}) is `{conclusion}` — "
+                       "re-running it (it re-decides idempotently: tag, line, announce)"}
+    return {**out, "why": "no main-cd run examined handed control a build — nothing to re-run"}
+
+
+def read_public_with_retry(fetch: Callable[[str], tuple[int, str]], url: str, decide: Callable[[int, str], dict],
+                           attempts: int = 4, sleep: Callable[[float], None] | None = None,
+                           delay: float = 20.0) -> dict:
+    """`decide(fetch(url))`, retried on a ValueError up to `attempts` times. A single garbled or failed
+    read of control's `/api/version` (2026-12-06: a full-disk incoming gate appended its own 500 to the
+    200 body) must not be the whole hand-over; a control that stays unreadable is still RED — the LAST
+    ValueError is raised, never "announce anyway"."""
+    import time
+    sleep = sleep or time.sleep
+    last: ValueError | None = None
+    for n in range(max(1, attempts)):
+        if n:
+            sleep(delay * n)
+        code, body = fetch(url)
+        try:
+            return decide(code, body)
+        except ValueError as e:
+            last = e
+            print(f"::warning::{url} read {n + 1}/{attempts}: {e}", file=sys.stderr)
+    assert last is not None
+    raise last
+
+
 def read_control(url: str, get: Get, core_token: str, core_shas: list[str],
                  fetch: Callable[[str], tuple[int, str]] | None = None) -> dict:
     """The control instance as the platform verdict reads it: its running core commit (public
@@ -2267,6 +2347,41 @@ def self_test() -> int:
                          given_={**given, 13199: "2026-11-14T13:00:00Z"})
     check("a REAL lag on control's own line is still reported, clocked from the first build it missed",
           state == "lag" and "3.1.13199" in text and "300 min" in text, f"{state}: {text}")
+    # ── control-first catch-up (MeshWeaver#8784) ──
+    cf = lambda c, jid=7: [{"id": jid, "name": "Deploy control first: memex-control:<version>", "conclusion": c}]
+    sched = [{"id": 9, "name": "Deploy control first: memex-control:<version>", "conclusion": "skipped"}]
+    runs_ = [{"id": 3, "status": "completed", "run_attempt": 1}, {"id": 2, "status": "completed", "run_attempt": 1},
+             {"id": 1, "status": "completed", "run_attempt": 1}]
+    jobs_by = lambda m: (lambda r: m.get(r["id"]))
+    got = control_first_retry(runs_, jobs_by({3: sched, 2: cf("failure", 22), 1: cf("success")}))
+    check("catch-up: past the poll's SKIPPED control-first, the newest FAILED hand-over is re-run (#8784)",
+          got["action"] == "rerun" and got["job_id"] == "22" and got["run_id"] == "2", str(got))
+    got = control_first_retry(runs_, jobs_by({3: sched, 2: cf("success"), 1: cf("failure")}))
+    check("catch-up: an OLDER failure behind a newer success is never re-run", got["action"] == "none", str(got))
+    got = control_first_retry([{**runs_[1], "run_attempt": CONTROL_FIRST_MAX_ATTEMPTS}],
+                              jobs_by({2: cf("failure")}))
+    check("catch-up: bounded — a hand-over that failed every attempt is `exhausted` (RED), not re-run forever",
+          got["action"] == "exhausted", str(got))
+    got = control_first_retry([{"id": 4, "status": "in_progress"}, *runs_[1:]], jobs_by({2: cf("cancelled", 5)}))
+    check("catch-up: a run still in progress is passed over; a CANCELLED hand-over is re-run too",
+          got["action"] == "rerun" and got["job_id"] == "5", str(got))
+    got = control_first_retry(runs_, jobs_by({3: None}))
+    check("catch-up: an unreadable run is `unreadable` (RED), never guessed past", got["action"] == "unreadable", str(got))
+    got = control_first_retry(runs_, jobs_by({3: sched, 2: sched, 1: sched}))
+    check("catch-up: no hand-over in the examined runs → nothing to re-run", got["action"] == "none", str(got))
+    gate_garbled = ('{"version":"4.0.0\\u002B0385a5658cee1e190a0b881fbbb5b277b197fa3b","commit":"0385a5658cee1e190a0b881fbbb5b277b197fa3b"}'
+                    'HTTP/1.0 500 Internal Server Error\r\nServer: incoming-gate \r\n')
+    clean = '{"version":"4.0.0+0385a5658cee1e190a0b881fbbb5b277b197fa3b"}'
+    answers = iter([(200, gate_garbled), (200, clean)])
+    slept: list[float] = []
+    rows_ = read_public_with_retry(lambda u: next(answers), "https://ctl/api/version",
+                                   lambda c, b: control_line("4.0.15043", c, b), sleep=slept.append)
+    check("control-line: ONE garbled gate answer (200 + the gate's own 500, measured 2026-12-06) is retried, not the "
+          "whole hand-over", rows_["line_announce"] is True and len(slept) == 1, f"{rows_} {slept}")
+    check("control-line: a control that STAYS unreadable is still RED after the bounded retries",
+          _raises(lambda: read_public_with_retry(lambda u: (200, gate_garbled), "https://ctl/api/version",
+                                                 lambda c, b: control_line("4.0.15043", c, b), attempts=3,
+                                                 sleep=lambda s: None)))
     print(f"arm-promoted-set self-test: {failures} failure(s)")
     return 1 if failures else 0
 
@@ -2290,7 +2405,7 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("command", nargs="?",
                     choices=("select", "armed-base", "armed-state", "control-first", "control-announcement", "control-line",
-                             "control-lag", "first-instance"))
+                             "control-lag", "control-first-catchup", "first-instance"))
     ap.add_argument("--manifests", type=Path, help="armed-base/armed-state: memex-portal-ai manifest metadata (JSON list)")
     ap.add_argument("--control-manifests", type=Path, help="control-first: memex-control manifest metadata (JSON list)")
     ap.add_argument("--version", default="", help="control-first/control-announcement: THIS run's accepted platform version")
@@ -2375,8 +2490,7 @@ def main() -> int:
             else:
                 base, who = str(load_control_instance(a.control_instance)["url"]), "control"
             url = f"{base.rstrip('/')}/api/version"
-            code, body = _fetch_public(url)
-            rows = control_line(a.version, code, body, who=who)
+            rows = read_public_with_retry(_fetch_public, url, lambda c, b: control_line(a.version, c, b, who=who))
         except (OSError, ValueError) as e:
             print(f"::error::cannot decide whether {a.version} is on control's line: {e}")
             return 1
@@ -2439,6 +2553,42 @@ def main() -> int:
     except (OSError, ValueError) as e:
         print(f"::error::which instance is control cannot be read: {e}")
         return 1
+    if a.command == "control-first-catchup":
+        # 🚨 THE RECOVERY of a failed hand-over (MeshWeaver#8784, see `control_first_retry`): on control's
+        # line (from its record, as control-lag), re-run the newest `Deploy control first` job that did
+        # not succeed. RED when it cannot tell, or when the bounded re-runs are spent.
+        if a.control_record is None:
+            print("::error::control-first-catchup needs --control-record: which line control follows is declared there")
+            return 1
+        try:
+            pattern = record_update_pattern(json.loads(a.control_record.read_text()))
+            line = line_of_major(declared_line_majors(a.delivery_lines, core_token), pattern_major(pattern))
+        except (OSError, ValueError, RuntimeError) as e:
+            print(f"::error::control's line cannot be derived: {e}")
+            return 1
+        code, page = http_get(f"repos/{CORE}/actions/workflows/main-cd.yml/runs?branch={line}&per_page=30", core_token)
+        if code != 200 or not isinstance(page, dict):
+            print(f"::error::main-cd's runs on {line} cannot be read (HTTP {code}) — the newest hand-over is unknown")
+            return 1
+        runs = [r for r in page.get("workflow_runs", []) if isinstance(r, dict)]
+        rows = control_first_retry(runs, lambda r: read_run_jobs(http_get, core_token, r.get("id")))
+        if rows["action"] == "rerun":
+            try:
+                ghrest.post(f"repos/{CORE}/actions/jobs/{rows['job_id']}/rerun", core_token, api=API, timeout=60)
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                print(f"::error::re-running control-first job {rows['job_id']} ({rows['run_url']}) failed: {e}")
+                return 1
+            print(f"::warning title=control-first re-run::[line {line}] {rows['why']} — {rows['run_url']}")
+        elif rows["action"] in ("unreadable", "exhausted"):
+            print(f"::error title=control-first not recovered::[line {line}] {rows['why']} — {rows['run_url']}")
+        else:
+            print(f"[line {line}] {rows['why']}")
+        _write_rows(rows)
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a") as f:
+                f.write(f"### control-first catch-up — **{rows['action']}**\n\n[line {line}] {rows['why']}\n")
+        return 1 if rows["action"] in ("unreadable", "exhausted") else 0
     if a.command == "control-lag":
         # 🚨 PER LINE (MeshWeaver#8197, policy `major-lines-run-separately`): control is compared ONLY
         # with builds of the line its record's `updatePattern` names. Ancestry across lines means

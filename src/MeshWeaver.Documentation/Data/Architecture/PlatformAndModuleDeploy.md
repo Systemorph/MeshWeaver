@@ -306,6 +306,26 @@ the reading is a floor and says *"at least"*.
   check goes **RED**, and the one open `control-lag` issue is commented with control's commit, the
   newest build and how long ago it was given. The next green reading closes the issue.
 
+**Recovery: a hand-over that failed is re-run.** The reading above counts only hand-overs that
+SUCCEEDED, so a `Deploy control first` job that failed is invisible to it, and nothing else ran
+that job again: it runs once, in the run that built the set, and the hourly poll publishes nothing
+for a commit that is already promoted. On 2026-12-06 the incoming gate (disk full, 04:00–09:35Z)
+answered control's `/api/version` with the 200 body followed by its own `500`. `control-line` could
+not read a version, so 4.0.15036 and 4.0.15043 were never tagged on `memex-control` and never
+announced. Control's own self-update correctly read *"no newer release"*, control-lag read control as
+current, and the fleet stayed unarmed until `fleet-unarmed` fired at 6.4 h (MeshWeaver#8784,
+#8785). Two changes close this:
+
+- `control-line` retries a read it cannot decide (four reads, growing back-off) before it goes RED.
+  A control that stays unreadable is still RED; it is never announced to anyway.
+- The same 30-minute workflow then runs `arm-promoted-set.py control-first-catchup`. On control's
+  line it finds the newest main-cd run whose `Deploy control first` job ran (not skipped). If that
+  job did not succeed, the step re-runs it through the REST job re-run, which re-decides
+  idempotently (tag, line, announce). An older failure behind a newer success is never re-run. The
+  re-runs stop at 6 attempts of one run (`exhausted`, RED), as does a run whose jobs cannot be read
+  (`unreadable`, RED). The step runs even when the lag reading above is red, because it is the step
+  that ends that lag.
+
 **Module half.** This half runs in MeshWeaver.Plugins as `FleetTarget.ControlBreaches` (Hosting).
 It reads the control instance's own module inventory report. A module whose served version is
 newer than the installed one is a breach once it has been behind for longer than the bound. This
