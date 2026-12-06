@@ -178,6 +178,24 @@ public interface ISynchronizationStream<TStream>
     /// <param name="exceptionCallback">Invoked synchronously if the write fails.</param>
     /// <param name="applied">Invoked in the same turn, after the change was applied.</param>
     void Update(Func<TStream?, ChangeItem<TStream>?> update, Action<Exception> exceptionCallback, Action? applied);
+    /// <summary>
+    /// <see cref="Update(Func{TStream, ChangeItem{TStream}}, Action{Exception}, Action)"/> that also says
+    /// whether the write was ADMITTED to the stream's queue. <c>false</c> means the post was refused (the
+    /// hub's storm breaker dropped it, or the delivery failed before it was queued — e.g. no identity):
+    /// the write will never run and <paramref name="exceptionCallback"/> has NOT been told. A writer whose
+    /// other writes defer to this one (a layout area skipping a render a newer one replaces,
+    /// MeshWeaver#5532) must count it only when this returns <c>true</c>. The default implementation
+    /// cannot see a refusal and reports every write as admitted.
+    /// </summary>
+    /// <param name="update">Builds the change item from the current value, or returns null for a no-op.</param>
+    /// <param name="exceptionCallback">Invoked synchronously if the write fails.</param>
+    /// <param name="applied">Invoked in the same turn, after the change was applied.</param>
+    /// <returns><c>false</c> only when the post was refused and the write will never run.</returns>
+    bool TryUpdate(Func<TStream?, ChangeItem<TStream>?> update, Action<Exception> exceptionCallback, Action? applied)
+    {
+        Update(update, exceptionCallback, applied);
+        return true;
+    }
     /// <summary>Change-based write whose failures are ignored; see the overload taking an exception callback.</summary>
     /// <param name="update">Builds the change item from the current value, or returns null for a no-op.</param>
     void Update(Func<TStream?, ChangeItem<TStream>?> update) => Update(update, _ => { });

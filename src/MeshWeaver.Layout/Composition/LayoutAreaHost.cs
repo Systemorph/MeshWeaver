@@ -1281,9 +1281,10 @@ public record LayoutAreaHost : IDisposable
     public void UpdateArea(RenderingContext context, object? view)
     {
         var area = context.Area;
-        // Stamped at POST time: the newest write for this area holds the highest generation.
+        // Allocated at POST time: the newest write for this area holds the highest generation. It
+        // supersedes older writes only once the stream has ADMITTED it (see below).
         var generation = areaWriteGenerations.AddOrUpdate(area, 1L, (_, current) => current + 1);
-        Stream.Update(store =>
+        var admitted = Stream.TryUpdate(store =>
         {
             // 🚨 LATEST VIEW WINS (MeshWeaver#5532). A newer UpdateArea for this SAME area is already
             // queued behind this one, and it replaces everything this write would produce — it
@@ -1294,13 +1295,25 @@ public record LayoutAreaHost : IDisposable
             // `sync/` hub on memex-cloud (2026-12-04/05), tripping the action-block breaker. The
             // skipped write is a no-op (`null`), so ordering is untouched: the newest view still
             // lands at its OWN position in the queue, after every write posted before it.
-            if (areaWriteGenerations.TryGetValue(area, out var newest) && newest != generation)
+            //
+            // 🚨 Only an ADMITTED newer write counts (the follow-up to #8774). A post the hub refuses
+            // — the storm breaker dropping a stream's writes, a delivery failed for want of an
+            // identity — never runs, so skipping in its favour left the area on a stale view (or
+            // empty) with nothing queued to repair it. The marker is raised only after TryUpdate
+            // says the newer write is in the queue; a refused one leaves this write to render.
+            if (areaAdmittedGenerations.TryGetValue(area, out var newest) && newest > generation)
             {
                 ReportSupersededAreaWrite(area);
+                // Kept as the fallback the newer write renders if its OWN render throws — the view
+                // that would have shown had this write not been skipped.
+                // Never one older than a view already rendered: falling back to it would regress.
+                if (generation > areaRenderedGenerations.GetValueOrDefault(area))
+                    supersededAreaViews.AddOrUpdate(area, (generation, context, view),
+                        (_, held) => held.Generation > generation ? held : (generation, context, view));
                 return null;
             }
             var changes = DisposeChildAreas(store ?? new EntityStore(), context);
-            var updates = RenderArea(context, view, changes.Store);
+            var updates = RenderNewestOrFallback(area, generation, context, view, changes.Store);
             // This path composes INSIDE the update: compose is marked here, delivery once it committed.
             if (CarriesRequestedArea(updates.Store))
                 firstFrame.MarkComposed();
@@ -1312,12 +1325,61 @@ public record LayoutAreaHost : IDisposable
                     )
             );
         }, ex => logger.LogWarning(ex, "Cannot update {Area}", context.Area), ReportFirstFullFrame);
+        if (admitted)
+            areaAdmittedGenerations.AddOrUpdate(area, generation,
+                (_, current) => Math.Max(current, generation));
     }
 
-    // The generation of the newest UpdateArea posted per area (MeshWeaver#5532). Entries are never
-    // removed: a removal could let an older write, posted from another thread but queued after the
-    // newest, see no entry and render a stale view over the newer one. Bounded by the host's areas.
+    /// <summary>
+    /// Renders <paramref name="view"/>; if that render THROWS and an older write of the same area was
+    /// skipped in its favour, renders that older view instead — the one that would have shown before
+    /// the supersede skip existed (#8774 follow-up). With no skipped view held, the exception
+    /// propagates exactly as before (the write's exception callback logs it and the store is kept).
+    /// Runs on the stream's turn, like every write of the area.
+    /// </summary>
+    private EntityStoreAndUpdates RenderNewestOrFallback(
+        string area, long generation, RenderingContext context, object? view, EntityStore store)
+    {
+        try
+        {
+            var rendered = RenderArea(context, view, store);
+            areaRenderedGenerations.AddOrUpdate(area, generation, (_, current) => Math.Max(current, generation));
+            DropFallbackUpTo(area, generation);
+            return rendered;
+        }
+        catch (Exception ex) when (supersededAreaViews.TryGetValue(area, out var fallback)
+                                   && fallback.Generation < generation
+                                   && fallback.Generation > areaRenderedGenerations.GetValueOrDefault(area))
+        {
+            DropFallbackUpTo(area, generation);
+            logger.LogWarning(ex,
+                "[LAYOUT] Rendering the newest view of area '{Area}' on {Hub} threw; rendering the "
+                + "previous view (superseded and skipped while the newer one was queued) instead.",
+                area, Hub.Address);
+            var rendered = RenderArea(fallback.Context, fallback.View, store);
+            areaRenderedGenerations.AddOrUpdate(area, fallback.Generation, (_, current) => Math.Max(current, fallback.Generation));
+            return rendered;
+        }
+    }
+
+    private void DropFallbackUpTo(string area, long generation)
+    {
+        if (supersededAreaViews.TryGetValue(area, out var held) && held.Generation < generation)
+            supersededAreaViews.TryRemove(new KeyValuePair<string, (long, RenderingContext, object?)>(area, held));
+    }
+
+    // The generation counter per area: each UpdateArea takes the next one at post time (MeshWeaver#5532).
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> areaWriteGenerations = new();
+    // The generation of the newest UpdateArea the stream ADMITTED per area — the only writes an older
+    // render may defer to. Entries are never removed: a removal could let an older write, posted from
+    // another thread but queued after the newest, see no entry and render a stale view over the newer
+    // one. Bounded by the host's areas.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> areaAdmittedGenerations = new();
+    // The generation of the newest view actually rendered per area (written on the stream's turn).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> areaRenderedGenerations = new();
+    // Per area: the newest view skipped in favour of a newer write, until a newer render succeeds —
+    // the fallback when that newer render throws (see RenderNewestOrFallback).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Generation, RenderingContext Context, object? View)> supersededAreaViews = new();
     // Per area: renders skipped because a newer view was queued, and the last count reported.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Skipped, long Reported)> supersededAreaWrites = new();
 

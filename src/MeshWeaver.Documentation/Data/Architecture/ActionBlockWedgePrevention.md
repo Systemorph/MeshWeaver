@@ -125,6 +125,26 @@ renders its own view, so the skipped render could never have survived. The newes
 own queue position, so data-before-control ordering is unchanged
 (`test/MeshWeaver.Layout.Test/AreaRenderSupersedeTest.cs`).
 
+🚨 **Only an ADMITTED newer render supersedes** (the follow-up to #8774). The skip used to count the
+newer render from the moment it was *stamped*, before its post. When the post was then refused, all
+older renders still skipped themselves for a write that never ran, and the area stayed on a stale
+view, or empty if it had never rendered. Two ways the post is refused: the storm breaker drops one
+stream's writes above 2,000/s for 2 s, which is the #5532 flood itself, and the no-identity guard
+fails the post. `UpdateArea` now posts through `ISynchronizationStream.TryUpdate`, which reports
+whether the write was admitted, and raises the area's "newest admitted" generation only for an
+admitted write. If the newest post is refused, the newest *admitted* render runs. If the newest
+render THROWS, it falls back to the newest view skipped in its favour, the one that would have shown
+before the skip existed. It never falls back below a view that has already rendered. In the normal
+path (every post admitted, no throw) the behaviour is unchanged: intermediate renders are still
+skipped and only the newest renders. Tests: `A_refused_newest_render_does_not_suppress_the_admitted_ones`,
+`A_newest_render_that_throws_falls_back_to_the_view_it_superseded` and
+`A_newest_render_that_throws_never_regresses_below_a_view_already_rendered`, all in the same test file.
+
+⚠️ What the breaker still costs: during its 2 s cooldown it drops EVERY write of that stream. That
+includes the first render of a nested child area that the admitted render subscribed. The area itself
+lands, but such a child stays empty until the area emits again. The breaker caused this before #8774
+as well, and this fix does not change it.
+
 ## Tests (the acceptance criteria — "done" = these are green)
 
 All deterministic. Run the saturation tests under `DOTNET_PROCESSOR_COUNT=2` (the CI 2-core
