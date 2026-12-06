@@ -273,11 +273,33 @@ public sealed class DockerImageGate(
                 + "so no bake runs.");
         else
         {
+            // 🚨 ADOPT PER NODETYPE (MeshWeaver#8504). The plan above stages a whole package when
+            // any of its bytes differ — a doc page, an index.json — and stages what it needs
+            // installed with it, so the bake used to recompile types whose seals stood (320 types on
+            // the largest instance, two thirds of them sealed). Handing the same seals to the bake
+            // lets it adopt every type whose sealed assembly was compiled from exactly this tree's
+            // inputs; only a type whose sources, definition or dependency record differ compiles.
+            // Passed only to a tester that declares it (TesterCapabilities): an older gate host
+            // compiles every staged type, exactly as before.
+            var declared = TesterDeclaresPrebuilt(fullHost);
+            var prebuilt = PrebuiltMounts(sealedBundles, fullHost);
+            output.WriteLine(sealedBundles is null
+                ? "per-NodeType adoption: OFF — no sealed bundles were fetched, so every staged NodeType compiles."
+                : !declared
+                    ? "per-NodeType adoption: OFF — the gate host's tester does not declare "
+                      + $"'{TesterCapabilities.CompilePrebuilt}', so every staged NodeType compiles."
+                    : prebuilt.IsEmpty
+                        ? "per-NodeType adoption: OFF — the tester declares it, but none of the "
+                          + $"{sealedBundles.Directories.Length} fetched seal director(ies) exists on disk, so "
+                          + "every staged NodeType compiles."
+                        : $"per-NodeType adoption: ON — {prebuilt.Length} sealed-bundle director(ies) handed to the "
+                          + "bake; a staged NodeType whose sealed assembly matches this tree is adopted, not compiled.");
             output.WriteLine(
                 $"baking the combo with mw-plugin-test compile as {imageRef} ({Platform}), gate host "
                 + $"'{fullHost}', over '{compileRoot}' into '{bakeRoot}' (no mesh) …");
             var compile = RunDocker(
-                CompileArgs(imageRef, compileRoot, fullHost, bakeRoot, Platform, modules, boot), ct, runBudget);
+                CompileArgs(imageRef, compileRoot, fullHost, bakeRoot, Platform, modules, boot, prebuilt),
+                ct, runBudget);
             compileTail = Tail(compile.Output);
             if (compile.TimedOut)
                 return new CandidateGateRun
@@ -559,7 +581,8 @@ public sealed class DockerImageGate(
     /// </summary>
     internal static string[] CompileArgs(
         string imageRef, string fullRoot, string fullHost, string fullBake, string platform,
-        ComboModuleComposition? modules = null, ImageBootModuleSet? boot = null) =>
+        ComboModuleComposition? modules = null, ImageBootModuleSet? boot = null,
+        ImmutableArray<string> prebuilt = default) =>
     [
         "run", "--rm",
         "--init",
@@ -570,6 +593,8 @@ public sealed class DockerImageGate(
         .. modules is { Modules.Length: > 0 }
             ? new[] { "-v", $"{modules.Root}:{ModulesMount}:ro" }
             : [],
+        .. (prebuilt.IsDefault ? [] : prebuilt)
+            .SelectMany((directory, i) => new[] { "-v", $"{directory}:{PrebuiltMount}/{i}:ro" }),
         "--entrypoint", "dotnet",
         imageRef,
         $"{HostMount}/mw-plugin-test.dll",
@@ -579,7 +604,32 @@ public sealed class DockerImageGate(
         "--shared-frameworks", PortalSharedFrameworks,
         .. boot is null ? [] : boot.TesterArgs(),
         .. modules is null ? [] : modules.TesterArgs(ModulesMount),
+        .. (prebuilt.IsDefault ? [] : prebuilt)
+            .SelectMany((_, i) => new[] { "--prebuilt", $"{PrebuiltMount}/{i}" }),
     ];
+
+    /// <summary>Where the sealed-bundle directories are mounted, read-only, one per index, for the
+    /// bake's <c>--prebuilt</c> (MeshWeaver#8504).</summary>
+    internal const string PrebuiltMount = "/prebuilt";
+
+    /// <summary>
+    /// The sealed-bundle directories to hand the bake for per-NodeType adoption: every fetched one
+    /// that exists, when the gate host's tester declares <see cref="TesterCapabilities.CompilePrebuilt"/>;
+    /// empty otherwise (the bake then compiles every staged type, as before).
+    /// </summary>
+    /// <param name="sealedBundles">The fetched seals, or null.</param>
+    /// <param name="fullHost">The composed gate host.</param>
+    internal static ImmutableArray<string> PrebuiltMounts(SealedBundleSource? sealedBundles, string fullHost) =>
+        sealedBundles is null || !TesterDeclaresPrebuilt(fullHost)
+            ? []
+            : [.. sealedBundles.Directories.Where(Directory.Exists).Select(Path.GetFullPath)];
+
+    /// <summary>Whether the composed gate host's tester declares
+    /// <see cref="TesterCapabilities.CompilePrebuilt"/>.</summary>
+    /// <param name="fullHost">The composed gate host.</param>
+    internal static bool TesterDeclaresPrebuilt(string fullHost) =>
+        TesterCapabilities.Read(Path.Combine(fullHost, "mw-plugin-test.dll"))
+            .Contains(TesterCapabilities.CompilePrebuilt);
 
     /// <summary>Where the run's bake is mounted, writable, for <see cref="CompileArgs"/>.</summary>
     internal const string BakeMount = "/bake";

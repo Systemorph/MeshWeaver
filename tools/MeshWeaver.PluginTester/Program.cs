@@ -266,12 +266,20 @@ static int RunCompile(string[] args)
     var compileModules = new List<string>();
     var compileMaxParallel = Math.Max(1, Environment.ProcessorCount);
     string? compileCache = null;
+    var compilePrebuilt = new List<string>();
     for (var i = 0; i < args.Length; i++)
     {
         switch (args[i])
         {
             case "--output" when i + 1 < args.Length:
                 outputDirectory = args[++i];
+                break;
+            // SEALED bundles to ADOPT per NodeType (MeshWeaver#8504, PrebuiltAdoption): a type whose
+            // sealed assembly was compiled from exactly this tree's inputs for this host's identity
+            // is taken as sealed instead of compiled. Repeatable. A directory that is not there is
+            // SAID and offers nothing — every type compiles, never a different verdict.
+            case "--prebuilt" when i + 1 < args.Length:
+                compilePrebuilt.Add(args[++i]);
                 break;
             // The CROSS-RUN compile cache (Doc/Architecture/NodeTypeCompileCache): a directory that
             // outlives this run. Keyed on each compile's inputs and the reference set's SURFACES, so
@@ -421,7 +429,7 @@ static int RunCompile(string[] args)
                 break;
             case "--output" or "--source-sha" or "--allow" or "--module" or "--app"
                 or "--shared-frameworks" or "--warning-baseline" or "--dynamic-baseline" or "--repo-name"
-                or "--compile-cache":
+                or "--compile-cache" or "--prebuilt":
                 Console.Error.WriteLine($"Option '{args[i]}' requires a value.");
                 return 2;
             case "--help" or "-h":
@@ -473,6 +481,7 @@ static int RunCompile(string[] args)
         Warnings = compileWarnings,
         MaxParallel = compileMaxParallel,
         CompileCacheDirectory = compileCache,
+        PrebuiltDirectories = compilePrebuilt,
     });
     if (bake.FatalError is not null)
         Console.Error.WriteLine($"compile: FATAL — {bake.FatalError}");
@@ -546,7 +555,11 @@ static string CompileUsage() =>
     "usage: mw-compiler compile <checkout-root> --output <dir> [--allow <file>] "
     + "[--warning-baseline <file>] [--dynamic-baseline <file>] [--repo-name <owner/repo>] "
     + "[--source-sha <sha>] [--module <dll>]... [--app <dir> --shared-frameworks <dir>] "
-    + "[--max-parallel <n>] [--compile-cache <dir>]\n"
+    + "[--max-parallel <n>] [--compile-cache <dir>] [--prebuilt <dir>]...\n"
+    + "  --prebuilt adopts a SEALED NodeType assembly from the bundles in <dir> instead of compiling "
+    + "the type, when it was sealed for this host's framework identity and its source fingerprint, "
+    + "definition file and dependency record equal this tree's. Repeatable; refused with an "
+    + "enforced --warning-baseline (an adopted type carries no warning measurement).\n"
     + "  --compile-cache reuses NodeType compiles across runs: an entry is keyed on the compile's "
     + "inputs and on the PUBLIC SURFACE of every reference, so unchanged content against unchanged "
     + "APIs compiles nothing, and any surface change recompiles.\n"
