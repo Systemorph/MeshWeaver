@@ -151,4 +151,85 @@ public class AreaRenderSupersedeTest(ITestOutputHelper output) : HubTestBase(out
         data.Should().Be("seeded");
         Volatile.Read(ref renders).Should().Be(1, "the first render was superseded by the second");
     }
+
+    // A view whose render THROWS on the stream's turn: its nested generator is invoked synchronously
+    // while the area renders, and throws before returning an observable.
+    private static UiControl ThrowingView()
+        => Controls.Stack.WithView(
+            (ViewStream<UiControl>)((_, _, _) => throw new InvalidOperationException("render fails")),
+            "Child");
+
+    [HubFact]
+    public async Task A_refused_newest_render_does_not_suppress_the_admitted_ones()
+    {
+        // #8774 follow-up: the newest render was counted as superseding at POST time, so when the
+        // hub REFUSED its post (here the per-hub storm breaker, which drops one stream's writes above
+        // 2,000/s — exactly the flood #5532 is about) every admitted older render skipped itself in
+        // favour of a write that never ran, and the area stayed empty. Only an admitted write may
+        // supersede: the newest ADMITTED view lands, and it is the only one rendered.
+        // Plain views, no nested child: once the breaker trips it drops EVERY write of this stream
+        // for its cooldown, a nested child's own render included, so only the area itself can be read.
+        var host = await RenderProbeAreaAsync();
+        const int posted = 6000;
+
+        await PostInOneTurn(host, () =>
+        {
+            for (var i = 0; i < posted; i++)
+                host.UpdateArea(new RenderingContext(Flooded), Controls.Html($"v{i}"));
+        });
+
+        var shown = await areaStream!.GetControlStream(Flooded)
+            .Should().Within(10.Seconds()).Match(c => c is HtmlControl,
+                cancellationToken: TestContext.Current.CancellationToken);
+        var index = int.Parse(((HtmlControl)shown!).Data!.ToString()![1..]);
+        index.Should().BeLessThan(posted - 1,
+            "the storm breaker must have refused the newest posts, or this test exercised nothing");
+        index.Should().BeGreaterThan(0, "the newest ADMITTED view lands, not the first one");
+    }
+
+    [HubFact]
+    public async Task A_newest_render_that_throws_falls_back_to_the_view_it_superseded()
+    {
+        // Before #8774 the older render ran and stayed on screen when the newer one threw. With the
+        // supersede skip the older render is skipped, so the throwing render falls back to it.
+        var host = await RenderProbeAreaAsync();
+        var renders = 0;
+
+        await PostInOneTurn(host, () =>
+        {
+            host.UpdateArea(new RenderingContext(Flooded), CountedView("older", () => Interlocked.Increment(ref renders)));
+            host.UpdateArea(new RenderingContext(Flooded), ThrowingView());
+        });
+
+        await areaStream!.GetControlStream($"{Flooded}/Child")
+            .Should().Within(10.Seconds()).Match(c => c is HtmlControl { Data: "older" },
+                cancellationToken: TestContext.Current.CancellationToken);
+        Volatile.Read(ref renders).Should().Be(1, "the superseded view is rendered once, as the fallback");
+    }
+
+    [HubFact]
+    public async Task A_newest_render_that_throws_never_regresses_below_a_view_already_rendered()
+    {
+        // A view that already rendered stays when a later render throws and nothing newer was skipped
+        // — no fallback to an older view, the store simply keeps what it had (the pre-#8774 outcome).
+        var host = await RenderProbeAreaAsync();
+        var renders = 0;
+
+        await PostInOneTurn(host, () =>
+            host.UpdateArea(new RenderingContext(Flooded), CountedView("rendered", () => Interlocked.Increment(ref renders))));
+        await areaStream!.GetControlStream($"{Flooded}/Child")
+            .Should().Within(10.Seconds()).Match(c => c is HtmlControl { Data: "rendered" },
+                cancellationToken: TestContext.Current.CancellationToken);
+
+        await PostInOneTurn(host, () => host.UpdateArea(new RenderingContext(Flooded), ThrowingView()));
+        // A marker write queued behind the throwing render: once it lands, the render has run.
+        await PostInOneTurn(host, () => host.UpdateData("after", "done"));
+        await host.GetDataStream<string>("after")
+            .Should().Within(10.Seconds()).Emit(cancellationToken: TestContext.Current.CancellationToken);
+
+        var child = await areaStream!.GetControlStream($"{Flooded}/Child")
+            .Should().Within(10.Seconds()).Emit(cancellationToken: TestContext.Current.CancellationToken);
+        child.Should().BeOfType<HtmlControl>().Which.Data.Should().Be("rendered");
+        Volatile.Read(ref renders).Should().Be(1);
+    }
 }

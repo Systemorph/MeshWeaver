@@ -802,6 +802,10 @@ public record SynchronizationStream<TStream> : ISynchronizationStream<TStream>, 
     public void Update(Func<TStream?, ChangeItem<TStream>?> update, Action<Exception> exceptionCallback, Action? applied)
         => PostUpdate(update, exceptionCallback, applied, update);
 
+    /// <inheritdoc cref="ISynchronizationStream{TStream}.TryUpdate(System.Func{TStream,ChangeItem{TStream}},System.Action{System.Exception},System.Action)"/>
+    public bool TryUpdate(Func<TStream?, ChangeItem<TStream>?> update, Action<Exception> exceptionCallback, Action? applied)
+        => PostUpdate(update, exceptionCallback, applied, update);
+
     /// <summary>
     /// The one place an <see cref="UpdateStreamRequest"/> is posted. <paramref name="origin"/> is
     /// the delegate the CALLER wrote — the value transform for the value-form writes, which wrap it
