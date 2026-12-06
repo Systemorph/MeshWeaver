@@ -2327,6 +2327,12 @@ public record SynchronizationStream<TStream> : ISynchronizationStream<TStream>, 
                 // hundreds of streams of one node — every sampled line had incoming == last applied —
                 // while that pod's ThreadPool queue held 500–3,200 items for the whole window.
                 // A frame AHEAD of Current with a broken chain still proves the gap below.
+                // Two frames of ONE turn can share a version, but they cannot share a base: the owner
+                // chains each frame onto the one it sent immediately before on the same forwarding
+                // subscription (JsonSynchronizationStream.ToDataChanged, serialised), so the second
+                // carries BasedOnVersion == v and passes the chain check above. A v-stamped frame based
+                // BELOW v that reaches a mirror at v was sent BEFORE the frame or snapshot that took the
+                // mirror to v, and the state at v already holds it.
                 if (delivery.Message.Version <= Current.Version)
                 {
                     logger.LogDebug(

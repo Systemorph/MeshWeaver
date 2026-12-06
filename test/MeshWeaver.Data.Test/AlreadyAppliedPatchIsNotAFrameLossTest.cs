@@ -38,9 +38,12 @@ public class AlreadyAppliedPatchIsNotAFrameLossTest(ITestOutputHelper output) : 
             .AddPostPipeline(p => p.AddPipeline((d, next) =>
             {
                 var result = next.Invoke(d);
+                // A delivery on the owner's post pipeline always names its target; one that did not
+                // would simply not be redelivered, and the assertion on `redelivered` below says so.
                 if (d.Message is DataChangedEvent { ChangeType: ChangeType.Patch } patch
+                    && d.Target is { } target
                     && Interlocked.Exchange(ref redelivered, 1) == 0)
-                    p.Hub.Post(patch, o => o.WithTarget(d.Target!).WithProperties(d.Properties));
+                    p.Hub.Post(patch, o => o.WithTarget(target).WithProperties(d.Properties));
                 return result;
             }));
 
