@@ -203,11 +203,42 @@ public sealed class ComboGateReusesSealedBundlesTest : IDisposable
         Assert.Null(run.Error);
         Assert.Equal(2, docker.Containers.Count);
         Assert.Contains($"{SealedBundleReuse.StageRootFor(WorkRoot)}:/work", docker.Containers[0]);
+        // This host's tester declares no capability (there is none in it): an older gate host is
+        // never handed an argument it would refuse (MeshWeaver#8504).
+        Assert.DoesNotContain("--prebuilt", docker.Containers[0]);
         var seed = DockerImageGate.BakeRootFor(WorkRoot);
         Assert.Equal(
             ["App", "Lib", "Other"],
             Directory.EnumerateFiles(seed, "*.zip").Select(f => BundleReader.ReadManifest(f)?.Plugin)
                 .OrderBy(p => p, StringComparer.Ordinal));
+    }
+
+    /// <summary>🚨 MeshWeaver#8504: when the gate host's tester declares
+    /// <see cref="TesterCapabilities.CompilePrebuilt"/>, the bake is handed every fetched seal
+    /// directory, read-only, so it adopts each staged NodeType whose sealed assembly matches this tree
+    /// instead of compiling it.</summary>
+    [Fact]
+    public void ATesterThatDeclaresIt_IsHandedTheSealsForPerTypeAdoption()
+    {
+        // The real tester assembly, which declares the capability in its metadata.
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "mw-plugin-test.dll"), Path.Combine(HostDir, "mw-plugin-test.dll"));
+        SealAll();
+        WritePackage("Other", "other v2");
+        var docker = new FakeDocker(onCompile: (_, bake) =>
+        {
+            File.WriteAllText(Path.Combine(bake, DockerImageGate.FrameworkMvidFile), Identity);
+            WriteBundle(Path.Combine(bake, "Other.zip"), "Other", Identity, "other v2");
+        });
+        var run = Gate(docker).Execute(Image, WorkRoot, CancellationToken.None);
+
+        Assert.Null(run.Error);
+        var compile = docker.Containers[0];
+        Assert.Contains($"{Path.GetFullPath(SealDir)}:{DockerImageGate.PrebuiltMount}/0:ro", compile);
+        var at = compile.IndexOf("--prebuilt");
+        Assert.True(at > 0, "the compile call carries no --prebuilt");
+        Assert.Equal($"{DockerImageGate.PrebuiltMount}/0", compile[at + 1]);
+        // The gate call is unchanged: it consumes the bake, it never reads the seals itself.
+        Assert.DoesNotContain("--prebuilt", docker.Containers[1]);
     }
 
     /// <summary>A bake keyed to another identity than the reused bundles cannot be one seed.</summary>

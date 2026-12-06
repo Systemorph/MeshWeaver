@@ -153,6 +153,22 @@ public static class DependencyEdgesFile
     public static JsonElement ToBundleJson(DependencyEdgeSet edges, string? commit) =>
         JsonSerializer.SerializeToElement(edges with { Commit = edges.Commit ?? commit }, Json);
 
+    /// <summary>The inverse of <see cref="ToBundleJson"/>: a bundle entry's edge set, or null when it
+    /// is not one this reader can read (the adopting bake then lists the type as "without" edges,
+    /// never with an invented set).</summary>
+    /// <param name="json">The bundle entry's <c>dependencyEdges</c>.</param>
+    public static DependencyEdgeSet? FromBundleJson(JsonElement json)
+    {
+        try
+        {
+            return json.ValueKind == JsonValueKind.Object ? json.Deserialize<DependencyEdgeSet>(Json) : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>The document's JSON text (camelCase, nulls omitted).</summary>
     /// <param name="document">The document.</param>
     public static string Serialize(Document document) => JsonSerializer.Serialize(document, Json);

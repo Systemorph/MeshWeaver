@@ -1284,6 +1284,50 @@ plus every reused bundle the bake did not produce. A bake keyed to a different i
 reused bundles cannot form one seed with them, so that run is NotVerifiable. The run log prints the
 plan: how many packages reused their seal, how many were rebuilt, and why each one was.
 
+### Inside the bake, a sealed assembly is adopted per NodeType (#8504)
+
+The package plan above is all or nothing. On the largest instance it still left too much to
+compile. In run [47628472423](https://github.com/Systemorph/MeshWeaver/actions/runs/47628472423),
+20 packages were rebuilt: several differed from their seal only in a non-code file (an `index.json`,
+an exercise JSON, a doc page), and 11 more were rebuilt because they include sources of one of them.
+The bake then compiled the 46 staged packages, which included 13 packages whose seals still stood
+(about 112 of the 320 assemblies): 320 NodeTypes, 1,079 s wall and 4,099 s of compile work. With
+17–21 minutes of gate runtime over 126 modules after that, the 2100 s budget was spent before the
+gate finished, and the verdict read NotVerifiable on most runs. The release gate then alarmed on
+the streak.
+
+So the lander hands the same seals to the bake, and the bake decides per NodeType
+(`mw-plugin-test compile --prebuilt <dir>`, `PrebuiltAdoption` in the tester). A staged type is
+taken from its seal instead of compiled when all of these hold:
+
+1. a fetched bundle carries an assembly for the type's path, keyed to this bake's framework identity;
+2. the assembly's recorded source fingerprint (the sources plus the `@@`-include closure,
+   `NodeTypeSourceFingerprint`) equals the fingerprint of the type's inputs in this tree. A mesh makes
+   the same comparison before it adopts a bundle;
+3. the type's own definition file is byte-for-byte the one sealed beside the assembly. That file
+   holds the `configuration` lambda, the content collections and the source queries, which the
+   fingerprint does not cover, so this check is stricter than a mesh's adoption;
+4. its dependency record validates against the bake's host (`CompiledDependencies.Validate`: the
+   composed modules and the toolchain);
+5. the type declares no `#r "nuget:"` reference.
+
+Otherwise the type compiles, and the log line `bake: prebuilt: N of M NodeType(s) adopted … — K
+different sources, …` counts each reason. A doc-only difference therefore compiles nothing. A
+source change in one NodeType compiles that type, plus every type whose include closure reads the
+changed file. A staged package whose seal still stands compiles nothing. A type with different
+sources is never adopted, so the verdict is the same as a full compile's. An adopted entry carries
+no warning measurement, so the bake refuses `--prebuilt` when the warning ratchets are enforced.
+The combo bake runs observe-only.
+
+The verifier is built from the newest core commit, while the gate host's tester comes from the
+instance's roll target, which can be an older release set. A tester that does not know `--prebuilt`
+would refuse the argument, the bake would die, and the slot would read NotVerifiable. So the verifier
+reads the tester's capabilities from its assembly metadata (`TesterCapabilities`,
+`[assembly: AssemblyMetadata("MeshWeaver.PluginTester.Capabilities", "compile-prebuilt")]`). It
+passes the option only when the tester declares it, and logs `per-NodeType adoption: ON` or `OFF`.
+`PrebuiltAdoptionTest` pins the per-type decision. `ComboGateReusesSealedBundlesTest` pins the
+docker argv and the capability read.
+
 **The safety net.** The gate's seeder still checks every adopted bundle per NodeType, the same way a
 portal does: framework identity, source fingerprint, and dependency record. A decline turns the
 bake-consumption postcondition red by name, so a wrong reuse decision fails loudly and never passes

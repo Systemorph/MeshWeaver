@@ -91,10 +91,15 @@ env:
   # 45320319170 the bake took ~10 min and the gate was killed at 25 min total, 15 min in, with the
   # Hosting types half done: no per-module result is written for a killed gate, so every module read
   # "not verified" and the slot said NotVerifiable although the candidate compiled (181/181) and the
-  # tests were passing. The gate recompiles every Hosting type (see ComboGateWiring, "the gate
-  # compiles the large package a second time"), which is what a bigger budget pays for until that
-  # is fixed at its root. 2100 is the most the 45-minute job cap leaves (about 8 min of setup before the
-  # tool starts, about 2 after it): a bigger budget needs the second compile gone, not a longer job.
+  # tests were passing. 2100 is the most the 45-minute job cap leaves (about 8 min of setup before
+  # the tool starts, about 2 after it), so a bigger budget is not available from a longer job.
+  #
+  # The gate no longer compiles anything a second time: it adopts every assembly the bake sealed (run
+  # 47628472423 on the largest instance: no Roslyn pass in the gate). What the clock pays for is the
+  # bake plus 17–21 min of gate runtime over 126 modules, and the bake is what overran it (#8504:
+  # 320 NodeTypes in 18 min). The bake now adopts a sealed assembly per NodeType wherever it was
+  # compiled from exactly the instance's inputs (`compile --prebuilt`, see SealedBundleReuse and the
+  # tester's PrebuiltAdoption), so it compiles only what actually differs.
   GATE_TIMEOUT: "2100"
 
 jobs:
@@ -461,10 +466,11 @@ jobs:
           # declares a compiled module, so an empty value is a red naming it, never a gate run
           # without the modules.
           BAKE_PUBLISH_TARGETS: ${{ vars.BAKE_PUBLISH_TARGETS }}
-          # The gate recompiles types the bake already compiled on every memex-sized slot (#4413);
-          # the adoption lines that say why are below the gate's default Warning level. The
-          # verifier forwards this to the gate container (DockerImageGate.ForwardedEnvironment) and
-          # the tester raises only these categories (GateVerbosity.CategoryFilters).
+          # The adoption lines (does the gate adopt every assembly the bake sealed, and if not, why)
+          # are below the gate's default Warning level; they are how #4413 and #8504 established
+          # that the gate compiles nothing a second time. The verifier forwards this to the gate
+          # container (DockerImageGate.ForwardedEnvironment) and the tester raises only these
+          # categories (GateVerbosity.CategoryFilters).
           MW_LOG_CATEGORIES: "bake-seed=Debug,MeshWeaver.Graph.CompileWatcher=Debug"
           # The job's 45 minutes minus what ran before the lander (checkout, login, the verifier
           # download: ~1.5 min measured) and what runs after it (post steps, ~1 min), less 90 s of
