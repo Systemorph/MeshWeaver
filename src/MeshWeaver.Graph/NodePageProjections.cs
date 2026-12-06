@@ -236,7 +236,9 @@ internal sealed record MetaLine(
     string ChangedStyle, string ChangedLabel, string ChangedText)
 {
     /// <summary>The style of a visible segment.</summary>
-    internal const string Visible = "align-items: center;";
+    // Top, not centre (2026-12-05): a Label renders a paragraph with a 16px bottom margin, so a label's box is
+    // 36px against the type Link's 20px, and centring dropped the link 8px below "Type:". Tops align the text.
+    internal const string Visible = "align-items: flex-start;";
 
     /// <summary>
     /// Projects the segments (<see cref="MeshNodeLayoutAreas.BuildMetaEntries"/>) into the three
