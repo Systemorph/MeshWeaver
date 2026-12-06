@@ -69,7 +69,7 @@ public sealed class PrebuiltAdoptionTest(ITestOutputHelper output) : IDisposable
         TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
         WriteTree();
         var seal = Seal();
-        Write("App/B/Source/B.cs", "public record B { public int Changed { get; init; } }");
+        Write("App/B/Source/B.cs", "public record B { public string Name { get; init; } = string.Empty; public int Changed { get; init; } }");
 
         var (adopted, total, dlls) = Bake("b1", seal);
         var sealedDlls = DllsIn(seal);
@@ -78,6 +78,25 @@ public sealed class PrebuiltAdoptionTest(ITestOutputHelper output) : IDisposable
         Assert.NotEqual(sealedDlls["App/B"], dlls["App/B"]);
         Assert.Equal(sealedDlls["App/A"], dlls["App/A"]);
         Assert.Equal(sealedDlls["Lib/Core"], dlls["Lib/Core"]);
+    }
+
+    /// <summary>A change to a type's TEST source compiles that type: the test queries resolve into
+    /// the same source set the fingerprint is taken over (<c>NodeSet.ResolveSources</c> expands the
+    /// sources AND the tests), so a sealed assembly carrying the old test code is never adopted.</summary>
+    [Fact(Timeout = 300_000)]
+    public void ATestSourceChange_CompilesThatType()
+    {
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
+        WriteTree();
+        var seal = Seal();
+        Write("App/B/Test/BTests.cs", "public static class BTests { public static void Named() { _ = new B().Name.Length; } }");
+
+        var (adopted, total, dlls) = Bake("b1", seal);
+        var sealedDlls = DllsIn(seal);
+
+        Assert.Equal((2, 3), (adopted, total));
+        Assert.NotEqual(sealedDlls["App/B"], dlls["App/B"]);
+        Assert.Equal(sealedDlls["App/A"], dlls["App/A"]);
     }
 
     /// <summary>A change to a SHARED source compiles every type whose inputs read it (the true
@@ -141,9 +160,10 @@ public sealed class PrebuiltAdoptionTest(ITestOutputHelper output) : IDisposable
         // 3. App/A's recorded fingerprint no longer names this tree's sources.
         RewriteManifest(Path.Combine(seal, "App.zip"), m =>
         {
-            foreach (var assembly in m["assemblies"]!.AsArray())
-                if ((string?)assembly!["nodePath"] == "App/A")
-                    assembly["sourceFingerprint"] = "0000000000000000";
+            Assert.True(m["assemblies"] is JsonArray, "the manifest lists no assemblies");
+            foreach (var assembly in m["assemblies"] is JsonArray assemblies ? assemblies : [])
+                if (assembly is JsonObject entry && (string?)entry["nodePath"] == "App/A")
+                    entry["sourceFingerprint"] = "0000000000000000";
         });
 
         var (adopted, total, dlls) = Bake("b1", seal, out var log);
@@ -247,10 +267,12 @@ public sealed class PrebuiltAdoptionTest(ITestOutputHelper output) : IDisposable
     private static void RewriteManifest(string bundle, Action<JsonObject> change)
     {
         using var archive = ZipFile.Open(bundle, ZipArchiveMode.Update);
-        var entry = archive.GetEntry(NuGetPackageWriter.ManifestEntry)!;
-        JsonObject manifest;
+        var entry = archive.GetEntry(NuGetPackageWriter.ManifestEntry);
+        Assert.NotNull(entry);
+        JsonObject? manifest;
         using (var reader = new StreamReader(entry.Open()))
-            manifest = JsonNode.Parse(reader.ReadToEnd())!.AsObject();
+            manifest = JsonNode.Parse(reader.ReadToEnd()) as JsonObject;
+        Assert.NotNull(manifest);
         change(manifest);
         entry.Delete();
         using var writer = new StreamWriter(archive.CreateEntry(NuGetPackageWriter.ManifestEntry).Open());
@@ -273,6 +295,7 @@ public sealed class PrebuiltAdoptionTest(ITestOutputHelper output) : IDisposable
         Write("App/A/Source/A.cs", "public record A { public int Answer() => Helper.Answer(); }");
         Write("App/B.json", NodeType("App", "B"));
         Write("App/B/Source/B.cs", "public record B { public string Name { get; init; } = string.Empty; }");
+        Write("App/B/Test/BTests.cs", "public static class BTests { public static void Named() { _ = new B().Name; } }");
     }
 
     private static string Index(string id, string description) =>
@@ -290,7 +313,8 @@ public sealed class PrebuiltAdoptionTest(ITestOutputHelper output) : IDisposable
     private void Write(string relative, string content)
     {
         var full = Path.Combine(Repo, relative.Replace('/', Path.DirectorySeparatorChar));
-        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(full)
+            ?? throw new ArgumentException($"'{full}' has no parent directory", nameof(relative)));
         File.WriteAllText(full, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
     }
 }

@@ -281,14 +281,19 @@ public sealed class DockerImageGate(
             // inputs; only a type whose sources, definition or dependency record differ compiles.
             // Passed only to a tester that declares it (TesterCapabilities): an older gate host
             // compiles every staged type, exactly as before.
+            var declared = TesterDeclaresPrebuilt(fullHost);
             var prebuilt = PrebuiltMounts(sealedBundles, fullHost);
             output.WriteLine(sealedBundles is null
-                ? "per-NodeType adoption: no sealed bundles were fetched — every staged NodeType compiles."
-                : prebuilt.IsEmpty
+                ? "per-NodeType adoption: OFF — no sealed bundles were fetched, so every staged NodeType compiles."
+                : !declared
                     ? "per-NodeType adoption: OFF — the gate host's tester does not declare "
                       + $"'{TesterCapabilities.CompilePrebuilt}', so every staged NodeType compiles."
-                    : $"per-NodeType adoption: ON — {prebuilt.Length} sealed-bundle director(ies) handed to the "
-                      + "bake; a staged NodeType whose sealed assembly matches this tree is adopted, not compiled.");
+                    : prebuilt.IsEmpty
+                        ? "per-NodeType adoption: OFF — the tester declares it, but none of the "
+                          + $"{sealedBundles.Directories.Length} fetched seal director(ies) exists on disk, so "
+                          + "every staged NodeType compiles."
+                        : $"per-NodeType adoption: ON — {prebuilt.Length} sealed-bundle director(ies) handed to the "
+                          + "bake; a staged NodeType whose sealed assembly matches this tree is adopted, not compiled.");
             output.WriteLine(
                 $"baking the combo with mw-plugin-test compile as {imageRef} ({Platform}), gate host "
                 + $"'{fullHost}', over '{compileRoot}' into '{bakeRoot}' (no mesh) …");
@@ -615,11 +620,16 @@ public sealed class DockerImageGate(
     /// <param name="sealedBundles">The fetched seals, or null.</param>
     /// <param name="fullHost">The composed gate host.</param>
     internal static ImmutableArray<string> PrebuiltMounts(SealedBundleSource? sealedBundles, string fullHost) =>
-        sealedBundles is null
-        || !TesterCapabilities.Read(Path.Combine(fullHost, "mw-plugin-test.dll"))
-            .Contains(TesterCapabilities.CompilePrebuilt)
+        sealedBundles is null || !TesterDeclaresPrebuilt(fullHost)
             ? []
             : [.. sealedBundles.Directories.Where(Directory.Exists).Select(Path.GetFullPath)];
+
+    /// <summary>Whether the composed gate host's tester declares
+    /// <see cref="TesterCapabilities.CompilePrebuilt"/>.</summary>
+    /// <param name="fullHost">The composed gate host.</param>
+    internal static bool TesterDeclaresPrebuilt(string fullHost) =>
+        TesterCapabilities.Read(Path.Combine(fullHost, "mw-plugin-test.dll"))
+            .Contains(TesterCapabilities.CompilePrebuilt);
 
     /// <summary>Where the run's bake is mounted, writable, for <see cref="CompileArgs"/>.</summary>
     internal const string BakeMount = "/bake";
