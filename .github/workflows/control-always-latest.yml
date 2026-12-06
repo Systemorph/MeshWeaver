@@ -45,7 +45,7 @@ on:
 
 permissions:
   contents: read
-  actions: read     # main-cd's promotion records and job timestamps
+  actions: write    # main-cd's promotion records and job timestamps (read); the control-first catch-up re-runs a failed hand-over (write)
   issues: write     # the one `control-lag` issue
   id-token: write   # the incoming gate checks the caller's GitHub OIDC token (scripts/gate-oidc.py)
 
@@ -100,6 +100,7 @@ jobs:
           repositories: ${{ steps.record.outputs.name }}
           permission-contents: read
       - name: Read control's record (its updatePattern names the line control follows)
+        id: record-read
         env:
           GH_TOKEN: ${{ steps.record-token.outputs.token }}
           REPO: ${{ steps.record.outputs.repo }}
@@ -161,6 +162,19 @@ jobs:
               exit 1
               ;;
           esac
+      # 🔁 THE RECOVERY (MeshWeaver#8784, policy `control-first-never-silent`). `Deploy control first`
+      # runs once, in the run that built the set, and the hourly poll publishes nothing for an
+      # already-promoted commit — so a hand-over lost to one transient failure (2026-12-06: the
+      # incoming gate garbled control's /api/version for 5.5 h; 4.0.15036 and 4.0.15043 were never
+      # handed over) stayed lost, while the reading above counts only SUCCEEDED hand-overs and read
+      # control as current. Every half hour this re-runs the newest control-first job of control's
+      # line that did not succeed (bounded attempts; it re-decides idempotently). `always()`: a lag
+      # red above must not stop the one step that can end it.
+      - name: Re-run the newest control hand-over that did not succeed
+        if: always() && steps.record-read.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/arm-promoted-set.py control-first-catchup --control-record "$RUNNER_TEMP/control-record.json"
 
   # No `if:` anywhere in this job. It asserts, it does not decide whether to assert: a missing
   # credential is RED naming what to provision, never a skipped (green-looking) reading.
