@@ -42,6 +42,7 @@ Features__Flags__betaChat=true
 | **Declared ⇒ on** | Declaring the flag in an environment's values IS the opt-in. `Enabled: false` switches it off *without deleting the declaration*, which is what makes a shared base file plus a one-line per-environment override work under helm's last-wins layering. |
 | **Undeclared ⇒ off** | `IsEnabled` on a flag nobody declared is `false`. |
 | **An ENABLED flag installs its packages** | Reconciled on **every** boot. |
+| **…but a whole-source pattern installs only FREE packages** | A flag's `Plugins/*` selects only packages whose tier is `free` (or absent); a package the flag names exactly (`Plugins/Chess`) installs whatever its tier. See [Only FREE packages install by default](/Doc/Architecture/PluginRegistry#only-free-packages-install-by-default). |
 | **A declared-but-DISABLED flag EXCLUDES its packages** | And the exclusion **wins over every other selection signal**, the platform's own `preInstalled` baseline included. |
 | **A non-boolean `Enabled` is not consent** | `yes` / `1` / `on` read as OFF and are named at Warning. These flags install content. |
 | Flag names are matched **case-insensitively** | Configuration keys are, and env-var delivery mangles casing. |

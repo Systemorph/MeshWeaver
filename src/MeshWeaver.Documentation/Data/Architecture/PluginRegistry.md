@@ -142,6 +142,34 @@ and they are independent:
   🚨 Use this, not `InstallByDefault`, to ASSERT what a portal always has — the seed is
   ledger-gated, so it never re-installs a package it delivered once and an operator removed. Full treatment: [Environment Composition](/Doc/Architecture/EnvironmentComposition).
 
+#### Only FREE packages install by default
+
+🚨 **A package reached only through a DEFAULT lane is installed only when its tier is free** (owner,
+2026-12-06: *"by default, reinsurance, manufacturing, social media, and all this stuff should not be
+installed"* / *"only free plugins"*). The default lanes are a whole-source pattern (`Plugins/*` in
+`InstallByDefault` or in a flag's `Packages`), the `preInstalled` baseline and the `defaultApp` lane.
+A package matched only by one of them whose root `content.tier` is `personal`, `pro`, `dedicated`,
+`enterprise` — or any id this build does not know — is **held**: not installed, and named once per
+pass at Information (`[DefaultInstall] N non-free package(s) are NOT installed by default — only free
+packages are: [Id (tier), …]`). Implemented by `InstanceAutoRegistrationService.HoldsAsNonFreeDefault`,
+pinned by `OnlyFreePackagesInstallByDefaultTest`.
+
+| Case | Installed by default? |
+|---|---|
+| tier `free` | yes |
+| **no tier** | **yes** — the registry's own licence rule (`PlanTierRanks.CoversInstance`) reads a missing tier as the platform BASELINE (rank 0, e.g. `Store`), covered by every plan; the default install agrees with it |
+| an unknown tier id (a typo) | no — fails closed, as the ladder does for an unknown package tier |
+| any non-free tier, matched only by a default lane | **no** — held and named |
+| any tier, named **exactly** (`Source/Package`) in `InstallByDefault` or in an enabled flag's `Packages` | yes — a declared requirement (policy `declared-not-derived`); a plan-tier refusal by the registry still wins |
+| a non-free package a selected package **requires** | yes — the requirement closure runs over the full catalog after the rule (only a *commercial* requirement still needs the configuration's authority, see above) |
+
+What this does NOT do: it **uninstalls nothing**. A non-free package already installed on an instance
+stays, keeps updating, and is removed only by an operator — the rule changes what a pass *selects*,
+never what an instance has. Mac and iPhone installations are free instances and get exactly this free
+default set. Because the requirement closure still applies, a free baseline package that declares a
+non-free requirement brings it in — so making a package truly optional means dropping it from its
+dependents' `requires`, not only giving it a tier.
+
 ### The bootstrap: modules first, then nodes
 
 **A mixed package's MODULE lands before ANY package's nodes are written** (policy

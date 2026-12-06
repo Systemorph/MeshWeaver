@@ -2092,13 +2092,28 @@ public sealed class InstanceAutoRegistrationService(
                 bool IsNamed(InstallCandidate c) =>
                     named.Any(w => w.PackageId != PluginGrantEntry.AllPackages
                                     && w.Matches(c.Package.Source ?? "", c.Package.Id));
-                var selected = catalog
+                // Named EXACTLY by a declaration of this deployment — an operator entry (the
+                // record's or the instance's own) or an enabled feature flag's package list — never
+                // merely covered by a whole-source Source/* pattern. Read by the free-tier rule.
+                bool IsDeclaredExactly(InstallCandidate c) =>
+                    IsSelectedExactly(c)
+                    || included.Any(i => i.Entry.PackageId != PluginGrantEntry.AllPackages
+                                         && i.Entry.Matches(c.Package.Source ?? "", c.Package.Id));
+                var matched = catalog
                     .Where(c => IsPlatformDefault(c) || IsIncluded(c) || IsWanted(c))
                     .ToList();
+                // 🚨 ONLY FREE PACKAGES BY DEFAULT (owner, 2026-12-06: "by default, reinsurance,
+                // manufacturing, social media, and all this stuff should not be installed" / "only
+                // free plugins"). A package reached only through a DEFAULT lane — a whole-source
+                // pattern, the preInstalled baseline, the defaultApp lane, a flag's whole-source
+                // pattern — is selected only when its tier is free (see HoldsAsNonFreeDefault). A
+                // package a declaration names exactly still installs whatever its tier, and the
+                // requirement closure below still pulls in what a selected package needs.
+                var (selected, heldNonFree) = SplitNonFreeDefaults(matched, c => c.Package, IsDeclaredExactly);
                 // Judge the FLAG lane on its own too, for the same reason the operator's patterns
                 // are judged on their own below: with a baseline selected, "matched something" is
                 // true overall while every flag pattern matched nothing.
-                if (included.Count > 0 && !selected.Any(IsIncluded))
+                if (included.Count > 0 && !matched.Any(IsIncluded))
                     logger.LogWarning(
                         "[DefaultInstall] the environment's feature flags matched no packages "
                         + "([{Included}]). If the registry predates source-stamped catalog entries, "
@@ -2109,7 +2124,7 @@ public sealed class InstanceAutoRegistrationService(
                 // requirement going unmet (see ReportUnselectedOperatorEntries).
                 ReportUnselectedOperatorEntries(
                     logger, named, wanted, catalog.Select(c => c.Package).ToList(),
-                    sources.Select(s => s.Name).ToList(), selected.Count, listingComplete: !listingIncomplete);
+                    sources.Select(s => s.Name).ToList(), matched.Count, listingComplete: !listingIncomplete);
 
                 // 🚨 THE DEPLOYMENT CONFIGURATION AUTHORIZES WHAT IT NAMES — policy
                 // `deployment-config-authorizes-named-commercial`. A package named EXACTLY in
@@ -2161,6 +2176,7 @@ public sealed class InstanceAutoRegistrationService(
                     selected.Select(c => c.Package).ToImmutableList(),
                     logger,
                     configAuthorized);
+                ReportHeldNonFree(logger, heldNonFree.Select(c => c.Package).ToList(), withDependencies);
 
                 // The TOLERANT sort: a cycle warns and still yields every package exactly once
                 // (the requirement closing the loop is ignored; order within the cycle is
@@ -2517,6 +2533,96 @@ public sealed class InstanceAutoRegistrationService(
                         onListed(new RegistryListing { Packages = packages, Retired = retired });
                 })
                 .Select(_ => packages));
+
+    /// <summary>
+    /// Whether <paramref name="tier"/> — a package's declared <see cref="PackageManifest.Tier"/> — is
+    /// FREE for the default install: <c>free</c>, or no tier at all. Pure.
+    ///
+    /// <para>A MISSING tier is free, consistently with the registry's licence rule
+    /// (<see cref="PlanTierRanks.CoversInstance(string?, string?)"/>): a package that declares no
+    /// tier is the platform BASELINE (rank 0, e.g. <c>Store</c>), covered by every plan, and an
+    /// instance without it is not a smaller portal but a broken one. An id the rule does not know
+    /// (a typo, a tier this build has never seen) is NOT free — the fail-closed direction the ladder
+    /// takes for an unknown package tier: a typo must never widen what an instance receives
+    /// unasked. A retired plan id is read through <see cref="PlanTierRanks.Canonical"/>.</para>
+    /// </summary>
+    /// <param name="tier">The declared tier; null or blank = none.</param>
+    /// <returns>True when the package is free.</returns>
+    internal static bool IsFreeTier(string? tier) =>
+        PlanTierRanks.Canonical(tier) is "" or PlanTierRanks.BaselinePlan;
+
+    /// <summary>
+    /// 🚨 Whether the default install HOLDS a package back because it is not free — the rule the
+    /// owner set on 2026-12-06 ("only free plugins"; "by default, reinsurance, manufacturing,
+    /// social media, and all this stuff should not be installed"). Pure.
+    ///
+    /// <para>Held: a package selected only through a DEFAULT lane — a whole-source pattern
+    /// (<c>Plugins/*</c> in <see cref="PluginCatalogOptions.InstallByDefault"/> or in a feature
+    /// flag's package list), the <c>preInstalled</c> baseline, the <c>defaultApp</c> lane — whose
+    /// tier is not free (<see cref="IsFreeTier"/>).</para>
+    ///
+    /// <para>Never held: a package a declaration of this deployment names EXACTLY
+    /// (<c>Source/Package</c> in <see cref="PluginCatalogOptions.InstallByDefault"/> or in an enabled
+    /// flag's package list) — a declared requirement, policy <c>declared-not-derived</c>; and a
+    /// plan-tier REFUSAL row (<see cref="PackageManifest.IsRefused"/>), which never installs anyway
+    /// and stays in the selection so the plan-tier report keeps naming the cause. A held package
+    /// that a selected package REQUIRES is still installed: the requirement closure runs over the
+    /// full catalog, after this rule (<see cref="DependencyClosure"/>).</para>
+    /// </summary>
+    /// <param name="package">The candidate's manifest.</param>
+    /// <param name="declaredExactly">Whether a declaration names the package exactly.</param>
+    /// <returns>True when the default install holds the package back.</returns>
+    internal static bool HoldsAsNonFreeDefault(PackageManifest package, bool declaredExactly) =>
+        !declaredExactly && !package.IsRefused && !IsFreeTier(package.Tier);
+
+    /// <summary>
+    /// Splits the packages the default lanes matched into what is selected and what is held as
+    /// non-free (<see cref="HoldsAsNonFreeDefault"/>). Order is preserved. Pure.
+    /// </summary>
+    /// <typeparam name="T">The candidate shape (a manifest, or the service's install candidate).</typeparam>
+    /// <param name="matched">What the lanes matched.</param>
+    /// <param name="manifest">The candidate's manifest.</param>
+    /// <param name="declaredExactly">Whether a declaration names the candidate exactly.</param>
+    /// <returns>The selected candidates and the held ones.</returns>
+    internal static (List<T> Selected, List<T> Held) SplitNonFreeDefaults<T>(
+        IReadOnlyList<T> matched, Func<T, PackageManifest> manifest, Func<T, bool> declaredExactly)
+    {
+        var selected = new List<T>();
+        var held = new List<T>();
+        foreach (var candidate in matched)
+            (HoldsAsNonFreeDefault(manifest(candidate), declaredExactly(candidate)) ? held : selected).Add(candidate);
+        return (selected, held);
+    }
+
+    /// <summary>
+    /// Says, at Information and once per pass, which non-free packages the default install held
+    /// back (<see cref="HoldsAsNonFreeDefault"/>) — never silently. A held package the requirement
+    /// closure pulled back in (<paramref name="installed"/>) is not held and is named separately.
+    /// </summary>
+    /// <param name="logger">Receives the line.</param>
+    /// <param name="held">The packages the free-tier rule held.</param>
+    /// <param name="installed">The selection after the requirement closure.</param>
+    /// <returns>The ids actually held back, ordered.</returns>
+    internal static IReadOnlyList<string> ReportHeldNonFree(
+        ILogger? logger, IReadOnlyList<PackageManifest> held, IReadOnlyList<PackageManifest> installed)
+    {
+        var installedIds = installed.Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
+        var stillHeld = held.Where(p => !installedIds.Contains(p.Id))
+            .OrderBy(p => p.Id, StringComparer.Ordinal).ToList();
+        var required = held.Where(p => installedIds.Contains(p.Id))
+            .Select(p => p.Id).OrderBy(id => id, StringComparer.Ordinal).ToList();
+        if (stillHeld.Count > 0)
+            logger?.LogInformation(
+                "[DefaultInstall] {Count} non-free package(s) are NOT installed by default — only free "
+                + "packages are: [{Held}]. Name one exactly (Source/Package) in "
+                + "PluginCatalog:InstallByDefault, or provision it, to install it here.",
+                stillHeld.Count, string.Join(", ", stillHeld.Select(p => $"{p.Id} ({p.Tier})")));
+        if (required.Count > 0)
+            logger?.LogInformation(
+                "[DefaultInstall] {Count} non-free package(s) are installed anyway because a selected "
+                + "package requires them: [{Required}]", required.Count, string.Join(", ", required));
+        return stillHeld.Select(p => p.Id).ToList();
+    }
 
     /// <summary>
     /// <paramref name="selected"/> plus everything it transitively REQUIRES that the catalog can
