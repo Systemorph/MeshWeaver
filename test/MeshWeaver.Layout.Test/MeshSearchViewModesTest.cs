@@ -73,7 +73,7 @@ public class MeshSearchViewModesTest
         Assert.Equal(MeshSearchRenderMode.Table,
             MeshSearchViewModes.Resolve(declared, MeshSearchRenderMode.Table, MeshSearchRenderMode.Flat));
         Assert.Equal(MeshSearchRenderMode.Flat,
-            MeshSearchViewModes.Resolve(declared, null, MeshSearchRenderMode.Table));
+            MeshSearchViewModes.Resolve(declared, null, MeshSearchRenderMode.Flat));
     }
 
     /// <summary>A choice kept in the browser outlives the declaration it was made against: when the
@@ -83,6 +83,41 @@ public class MeshSearchViewModesTest
         Assert.Equal(MeshSearchRenderMode.Grouped,
             MeshSearchViewModes.Resolve(
                 [MeshSearchRenderMode.Grouped, MeshSearchRenderMode.Table], MeshSearchRenderMode.Flat, MeshSearchRenderMode.Flat));
+
+    /// <summary>The initializer validates too: the same declaration never throws through the builder and
+    /// is swallowed through <c>with</c> or an object initializer (control and scope tab alike).</summary>
+    [Fact]
+    public void EveryAuthoringPath_Validates()
+    {
+        Assert.Throws<ArgumentException>(() => Controls.MeshSearch with { ViewModes = [MeshSearchRenderMode.Table, MeshSearchRenderMode.NamespaceTree] });
+        Assert.Throws<ArgumentException>(() => new MeshSearchScopeTab("A", "q") { ViewModes = [MeshSearchRenderMode.Table, MeshSearchRenderMode.Icons] });
+        Assert.Throws<ArgumentException>(() => new MeshSearchScopeTab("A", "q").WithViewModes());
+        Assert.Throws<ArgumentException>(() => new MeshSearchScopeTab("A", "q") { ViewModes = [] });
+    }
+
+    [Fact]
+    public void AScopeTab_WithViewModes_SetsItsRenderMode()
+    {
+        var tab = new MeshSearchScopeTab("A", "q").WithViewModes(MeshSearchRenderMode.Table, MeshSearchRenderMode.Flat);
+
+        Assert.Equal([MeshSearchRenderMode.Table, MeshSearchRenderMode.Flat], tab.ViewModes!.ToArray());
+        Assert.Equal("Table", tab.RenderMode);
+    }
+
+    /// <summary>A later <c>WithRenderMode</c> to an offered mode moves the default with it: the mode a reader
+    /// without a choice sees and the one an older client renders stay the same.</summary>
+    [Fact]
+    public void ALaterRenderMode_IsTheDefault_WhenOffered()
+    {
+        var control = Controls.MeshSearch
+            .WithViewModes(MeshSearchRenderMode.Flat, MeshSearchRenderMode.Table)
+            .WithRenderMode(MeshSearchRenderMode.Table);
+
+        Assert.Equal(MeshSearchRenderMode.Table,
+            MeshSearchViewModes.Resolve(control.ViewModes, null, (MeshSearchRenderMode)control.RenderMode!));
+        Assert.Equal(MeshSearchRenderMode.Flat,
+            MeshSearchViewModes.Resolve(control.ViewModes, null, MeshSearchRenderMode.Icons));
+    }
 
     [Fact]
     public void ScopeTabs_CarryTheirOwnChoices()
@@ -130,6 +165,9 @@ public class MeshSearchViewModesTest
     [InlineData("flat", MeshSearchRenderMode.Flat)]
     [InlineData("Icons", null)]
     [InlineData("7", null)]
+    [InlineData("0x7", null)]
+    [InlineData(" +7", null)]
+    [InlineData(" Table ", MeshSearchRenderMode.Table)]
     [InlineData("nonsense", null)]
     [InlineData("", null)]
     [InlineData(null, null)]

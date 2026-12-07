@@ -25,7 +25,10 @@ public static class MeshSearchViewModes
     /// error is the author's, and surfaces where the view is built.</summary>
     public static ImmutableArray<MeshSearchRenderMode> Validate(IEnumerable<MeshSearchRenderMode> modes)
     {
-        var declared = modes.Distinct().ToImmutableArray();
+        // An explicit first-occurrence dedup: "the first is the default" must not rest on an order
+        // Distinct() leaves unspecified.
+        var seen = new HashSet<MeshSearchRenderMode>();
+        var declared = modes.Where(seen.Add).ToImmutableArray();
         if (declared.IsEmpty)
             throw new ArgumentException("Declare at least one view mode; the first is the default.", nameof(modes));
         var refused = declared.Where(m => !IsSwitchable(m)).ToArray();
@@ -37,26 +40,36 @@ public static class MeshSearchViewModes
     }
 
     /// <summary>The modes the View selector offers for <paramref name="declared"/>: the switchable
-    /// ones, in declared order, without duplicates. Fewer than two ⇒ empty: no selector.</summary>
+    /// ones, in declared order, without duplicates. Fewer than two ⇒ empty: no selector. Every
+    /// authoring path validates (<see cref="MeshSearchControl.WithViewModes"/>,
+    /// <see cref="MeshSearchScopeTab.WithViewModes"/> and both <c>ViewModes</c> initializers), so a
+    /// non-switchable entry only reaches this from a foreign or hand-edited payload — skipped here
+    /// rather than breaking the page.</summary>
     public static IReadOnlyList<MeshSearchRenderMode> Offered(IReadOnlyList<MeshSearchRenderMode>? declared)
     {
         if (declared is null)
             return [];
-        var offered = declared.Where(IsSwitchable).Distinct().ToArray();
+        var seen = new HashSet<MeshSearchRenderMode>();
+        var offered = declared.Where(m => IsSwitchable(m) && seen.Add(m)).ToArray();
         return offered.Length > 1 ? offered : [];
     }
 
     /// <summary>The mode in effect: the reader's <paramref name="chosen"/> mode when the selector
-    /// offers it, otherwise the first offered (the declared default), otherwise
-    /// <paramref name="fallback"/> — the control's own <see cref="MeshSearchControl.RenderMode"/>.
-    /// A stale choice (the author dropped that mode) therefore falls back instead of sticking.</summary>
+    /// offers it; otherwise the default — <paramref name="fallback"/> (the control's own
+    /// <see cref="MeshSearchControl.RenderMode"/>, which <see cref="MeshSearchControl.WithViewModes"/>
+    /// sets to the first declared mode) when it is offered, else the first offered; with no
+    /// selector, <paramref name="fallback"/>. So the default a reader sees and the mode an older
+    /// client renders are the same one, even after a later <c>WithRenderMode</c>. A stale choice
+    /// (the author dropped that mode) falls back instead of sticking.</summary>
     public static MeshSearchRenderMode Resolve(
         IReadOnlyList<MeshSearchRenderMode>? declared, MeshSearchRenderMode? chosen, MeshSearchRenderMode fallback)
     {
         var offered = Offered(declared);
         if (offered.Count == 0)
             return fallback;
-        return chosen is { } c && offered.Contains(c) ? c : offered[0];
+        if (chosen is { } c && offered.Contains(c))
+            return c;
+        return offered.Contains(fallback) ? fallback : offered[0];
     }
 
     /// <summary>The label the View selector shows for <paramref name="mode"/>: <c>Cards</c> for
@@ -75,9 +88,14 @@ public static class MeshSearchViewModes
 
     /// <summary>Reads a stored choice back (the enum member's NAME, as the client keeps it);
     /// anything else — null, empty, an unknown or a non-switchable name — is no choice.</summary>
-    public static MeshSearchRenderMode? Parse(string? stored) =>
-        Enum.TryParse<MeshSearchRenderMode>(stored, ignoreCase: true, out var mode)
-            && !int.TryParse(stored, out _) && IsSwitchable(mode)
+    public static MeshSearchRenderMode? Parse(string? stored)
+    {
+        // By NAME only: Enum.TryParse also reads numeric forms ("7", "0x7", " +7"), which are no
+        // stored choice of this client.
+        var name = Enum.GetNames<MeshSearchRenderMode>()
+            .FirstOrDefault(n => string.Equals(n, stored?.Trim(), StringComparison.OrdinalIgnoreCase));
+        return name is not null && Enum.Parse<MeshSearchRenderMode>(name) is var mode && IsSwitchable(mode)
             ? mode
             : null;
+    }
 }

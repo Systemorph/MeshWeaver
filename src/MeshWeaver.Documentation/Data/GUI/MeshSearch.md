@@ -312,12 +312,16 @@ Controls.Catalog("Clients", "nodeType:Crm/Client is:main", "Card", new CatalogSo
   switch is the author's offer, not a display option. One mode, or none, renders no selector and
   the control behaves exactly as before.
 - **The first mode is the default** and `WithViewModes` sets it as `RenderMode` too, so a client
-  that predates the switch renders the default.
+  that predates the switch renders the default. A later `WithRenderMode` to another OFFERED mode
+  makes that one the default — the reader's default and the older client's mode never diverge.
+- **Every authoring path validates**: `WithViewModes` on the control or on a scope tab, and the
+  `ViewModes` initializers (`with { ViewModes = … }`) — an empty list or a non-switchable mode
+  throws where the view is built, never silently shows no selector.
 - **The choice is kept per browser**, like the other view-bar choices. A kept choice the author
   has since dropped falls back to the default instead of sticking.
 - **Switchable are the presentations of the same result set in place**: `Flat` (cards), `List`,
   `Grouped` and `Table`. The browse surfaces (namespace tree, graph navigator, hierarchy) and the
-  icon grid are not; declaring one throws where the view is built.
+  icon grid are not.
 - **Table keeps the grouping.** A grouped view (`Grouped` + `WithGroupBy`) switched to Table shows
   one table per section, with the same counts — the reader trades cards for rows, not the
   analysis for a flat list.

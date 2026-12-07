@@ -176,9 +176,25 @@ public record MeshSearchScopeTab(string Label, string Query)
     /// <summary>
     /// The presentations a reader may switch between while this scope is active, REPLACING the
     /// control-level <see cref="MeshSearchControl.ViewModes"/> (see there). Null keeps the
-    /// control-level set.
+    /// control-level set. Validated like the control's: an empty declaration or a non-switchable
+    /// mode throws where the tab is built.
     /// </summary>
-    public IReadOnlyList<MeshSearchRenderMode>? ViewModes { get; init; }
+    public IReadOnlyList<MeshSearchRenderMode>? ViewModes
+    {
+        get;
+        init => field = value is null ? null : MeshSearchViewModes.Validate(value);
+    }
+
+    /// <summary>Returns a copy whose reader may switch between <paramref name="modes"/> while this
+    /// scope is active (see <see cref="ViewModes"/>); the first is the scope's default and becomes its
+    /// <see cref="RenderMode"/>.</summary>
+    /// <param name="modes">At least one switchable mode (Flat, List, Grouped, Table), default first.</param>
+    /// <exception cref="System.ArgumentException">No mode, or a mode that is not switchable.</exception>
+    public MeshSearchScopeTab WithViewModes(params MeshSearchRenderMode[] modes)
+    {
+        var declared = MeshSearchViewModes.Validate(modes);
+        return this with { ViewModes = declared, RenderMode = declared[0].ToString() };
+    }
 }
 
 /// <summary>
@@ -294,8 +310,14 @@ public record MeshSearchControl()
     /// <see cref="Columns"/>, so declare them with it. Fewer than two switchable entries render no
     /// selector. Null (the default): no selector, the control renders in <see cref="RenderMode"/>
     /// exactly as before. An active scope's <see cref="MeshSearchScopeTab.ViewModes"/> replace these.
+    /// Validated on every authoring path — the initializer too — so a declaration cannot throw
+    /// through <see cref="WithViewModes"/> and be swallowed through <c>with { ViewModes = … }</c>.
     /// </summary>
-    public IReadOnlyList<MeshSearchRenderMode>? ViewModes { get; init; }
+    public IReadOnlyList<MeshSearchRenderMode>? ViewModes
+    {
+        get;
+        init => field = value is null ? null : MeshSearchViewModes.Validate(value);
+    }
 
     /// <summary>
     /// Scope tabs rendered as a strip above the search header (see
