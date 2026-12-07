@@ -305,6 +305,14 @@ public record CatalogApp(string? Title = null)
     /// <summary>The query bar's placeholder; null derives one from the title (localise before passing).</summary>
     public string? Placeholder { get; init; }
 
+    /// <summary>
+    /// The menu's order, as a host configures it: category ids or labels, case-insensitive. The categories it names
+    /// lead in its order, CONTRIBUTED tabs included (<see cref="ICatalogAppContributions"/>), so an installation can
+    /// put another package's tab first; every category it does not name follows in its usual order (the app's own,
+    /// then the contributed). Empty keeps the usual order. See <see cref="Ordered"/>.
+    /// </summary>
+    public ImmutableList<string> MenuOrder { get; init; } = [];
+
     /// <summary>The bar's placeholder when none is given: language-neutral (the typed orders by example; the bar's own search icon is the affordance), so no viewer meets English they did not ask for. Pass a localised one for words.</summary>
     public static readonly string DefaultPlaceholder =
         string.Join(", ", CatalogSort.WellKnown.Where(s => s != CatalogSort.LastActivity).Select(s => s.Sort));
@@ -336,6 +344,33 @@ public record CatalogApp(string? Title = null)
     /// <summary>Returns a copy whose bar shows <paramref name="placeholder"/>.</summary>
     /// <param name="placeholder">The placeholder text.</param>
     public CatalogApp WithPlaceholder(string placeholder) => this with { Placeholder = placeholder };
+
+    /// <summary>Sets <see cref="MenuOrder"/>: the categories named lead, by id or label; blanks are ignored.</summary>
+    /// <param name="order">Category ids or labels, in the order they should lead; null or empty keeps the usual order.</param>
+    public CatalogApp WithMenuOrder(IEnumerable<string>? order)
+        => this with { MenuOrder = order?.Where(o => !string.IsNullOrWhiteSpace(o)).Select(o => o.Trim()).ToImmutableList() ?? [] };
+
+    /// <summary>
+    /// <paramref name="categories"/> with the ones <paramref name="order"/> names first, in its order (matched by id,
+    /// then label, case-insensitive), and the rest after them in their given order. A name that matches nothing is
+    /// skipped, and a category is never listed twice. Pure.
+    /// </summary>
+    /// <param name="categories">The menu's categories in their usual order.</param>
+    /// <param name="order">Category ids or labels.</param>
+    public static ImmutableList<CatalogCategory> Ordered(ImmutableList<CatalogCategory> categories, IReadOnlyList<string> order)
+    {
+        if (order.Count == 0 || categories.Count < 2)
+            return categories;
+        var leading = new List<CatalogCategory>();
+        foreach (var name in order)
+        {
+            var match = categories.FirstOrDefault(c => string.Equals(c.Id, name, StringComparison.OrdinalIgnoreCase))
+                        ?? categories.FirstOrDefault(c => string.Equals(c.Label, name, StringComparison.OrdinalIgnoreCase));
+            if (match is not null && !leading.Contains(match))
+                leading.Add(match);
+        }
+        return leading.Count == 0 ? categories : [.. leading, .. categories.Where(c => !leading.Contains(c))];
+    }
 
     /// <summary>
     /// The app, rendered into <paramref name="host"/>'s area: title, bar, menu. The selected category is
@@ -440,7 +475,7 @@ public record CatalogApp(string? Title = null)
             stack = stack.WithView(QueryBar(), "Query");
 
         if (contributed is null && Categories.All(c => c.When is null))
-            return stack.WithView(Menu(Categories, typed, selected, refused), "Menu");
+            return stack.WithView(Menu(Ordered(Categories, MenuOrder), typed, selected, refused), "Menu");
 
         var visible = MenuCategories(contributed).Select(cs => (UiControl?)Menu(cs, typed, selected, refused));
         return stack.WithView(visible, "Menu");
@@ -448,7 +483,7 @@ public record CatalogApp(string? Title = null)
 
     /// <summary>The categories in the menu, live: the app's visible own categories
     /// (<see cref="VisibleCategories"/>), then the <paramref name="contributed"/> tabs
-    /// (<see cref="WithContributed"/>) — the app's own at once, before any contribution answers. A
+    /// (<see cref="WithContributed"/>), in the host's <see cref="MenuOrder"/> — the app's own at once, before any contribution answers. A
     /// re-emission that changes no tab id or label is not re-emitted, so it never rebuilds the menu.</summary>
     /// <param name="contributed">The contributed tabs, live; null for none.</param>
     public IObservable<ImmutableList<CatalogCategory>> MenuCategories(IObservable<IReadOnlyList<CatalogCategory>>? contributed)
@@ -458,9 +493,11 @@ public record CatalogApp(string? Title = null)
         var own = Categories.All(c => c.When is null)
             ? Observable.Return(Categories, ImmediateScheduler.Instance)
             : VisibleCategories();
+        // The host's order applies to the WHOLE menu, contributed tabs included (MenuOrder).
         return contributed is null
-            ? own
+            ? own.Select(cs => Ordered(cs, MenuOrder))
             : own.CombineLatest(contributed.StartWith(ImmediateScheduler.Instance, (IReadOnlyList<CatalogCategory>)[]), WithContributed)
+                .Select(cs => Ordered(cs, MenuOrder))
                 .DistinctUntilChanged(cs => string.Join('\n', cs.Select(c => c.Id + '|' + c.Label)), StringComparer.Ordinal);
     }
 

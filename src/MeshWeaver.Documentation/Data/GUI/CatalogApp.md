@@ -134,6 +134,13 @@ selected, refused, contributed)` passes the stream itself; without one it shows 
                "address": "Desk/Underwriting/Submissions", "area": "Search" } }
 ```
 
+**The host decides the menu's order.** `WithMenuOrder(["Submissions", "Clients"])` names the tabs that lead, by
+id or label, case-insensitive, contributed tabs included. Every tab it does not name follows in its usual order:
+the app's own first, then the contributed ones. A name that matches nothing is skipped (`CatalogApp.Ordered`).
+That is how one installation puts another package's tab first without the app knowing the package. An app reads
+the order from its own node's settings, so it is configured per installation. Crm's board reads it from
+`BoardContent.MenuOrder`.
+
 ## What is NOT in yet
 
 - **Counts and icons in the menu.** The tab skin carries a label only. A count must stay LAZY (never
