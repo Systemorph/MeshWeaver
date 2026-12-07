@@ -64,6 +64,28 @@ public class ControlsSerializationTest(ITestOutputHelper output) : HubTestBase(o
     }
 
     /// <summary>
+    /// <see cref="MeshSearchControl.ViewModes"/> must cross the wire by NAME, beside the columns the
+    /// Table choice shows: the renderer builds its View selector from exactly this list.
+    /// </summary>
+    [HubFact]
+    public void MeshSearchViewModesSurviveSerialization()
+    {
+        var host = GetHost();
+        var search = Controls.MeshSearch
+            .WithViewModes(MeshSearchRenderMode.Flat, MeshSearchRenderMode.Table)
+            .WithColumns(new MeshSearchColumn("Name", "name"));
+
+        var serialized = JsonSerializer.Serialize<UiControl>(search, host.JsonSerializerOptions);
+        Output.WriteLine($"Serialized: {serialized}");
+        serialized.Should().Contain("\"viewModes\":[\"Flat\",\"Table\"]");
+
+        var roundTripped = JsonSerializer.Deserialize<UiControl>(serialized, host.JsonSerializerOptions)
+            .Should().BeOfType<MeshSearchControl>().Subject;
+        roundTripped.ViewModes.Should().Equal(MeshSearchRenderMode.Flat, MeshSearchRenderMode.Table);
+        Controls.MeshSearch.ViewModes.Should().BeNull();
+    }
+
+    /// <summary>
     /// #6954: a navigating chip is a <see cref="BadgeControl"/> with <c>Href</c>, <c>Tooltip</c> and
     /// <c>MaxWidth</c>. All three must cross the wire under their camelCase names — the Blazor and
     /// React renderers read exactly those — and equality must see them, or a diff that only changes

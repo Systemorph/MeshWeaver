@@ -172,6 +172,13 @@ public record MeshSearchScopeTab(string Label, string Query)
     /// control-level <see cref="MeshSearchControl.Columns"/>. Null keeps the control-level set.
     /// </summary>
     public IReadOnlyList<MeshSearchColumn>? Columns { get; init; }
+
+    /// <summary>
+    /// The presentations a reader may switch between while this scope is active, REPLACING the
+    /// control-level <see cref="MeshSearchControl.ViewModes"/> (see there). Null keeps the
+    /// control-level set.
+    /// </summary>
+    public IReadOnlyList<MeshSearchRenderMode>? ViewModes { get; init; }
 }
 
 /// <summary>
@@ -275,6 +282,20 @@ public record MeshSearchControl()
     /// Null or empty: every section renders the control's way, as before.
     /// </summary>
     public IReadOnlyList<MeshSearchTypeView>? TypeViews { get; init; }
+
+    /// <summary>
+    /// The presentations a READER may switch between — a <i>View</i> selector in the results header
+    /// (Cards ⇄ Table, List ⇄ Table, …). The FIRST entry is the default and is what
+    /// <see cref="WithViewModes"/> also sets as <see cref="RenderMode"/>; the reader's choice is
+    /// kept per browser. Only <see cref="MeshSearchRenderMode.Flat"/>,
+    /// <see cref="MeshSearchRenderMode.List"/>, <see cref="MeshSearchRenderMode.Grouped"/> and
+    /// <see cref="MeshSearchRenderMode.Table"/> are switchable (see
+    /// <see cref="MeshSearchViewModes.IsSwitchable"/>); the Table choice shows the declared
+    /// <see cref="Columns"/>, so declare them with it. Fewer than two switchable entries render no
+    /// selector. Null (the default): no selector, the control renders in <see cref="RenderMode"/>
+    /// exactly as before. An active scope's <see cref="MeshSearchScopeTab.ViewModes"/> replace these.
+    /// </summary>
+    public IReadOnlyList<MeshSearchRenderMode>? ViewModes { get; init; }
 
     /// <summary>
     /// Scope tabs rendered as a strip above the search header (see
@@ -541,6 +562,16 @@ public record MeshSearchControl()
         // A snapshot, never the caller's array: replacing an element afterwards must not reach
         // back into a control value that has already been built.
         this with { Columns = System.Collections.Immutable.ImmutableArray.Create(columns) };
+
+    /// <summary>Returns a copy whose reader may switch between <paramref name="modes"/> (see
+    /// <see cref="ViewModes"/>); the first is the default and becomes the <see cref="RenderMode"/>.</summary>
+    /// <param name="modes">At least one switchable mode (Flat, List, Grouped, Table), default first.</param>
+    /// <exception cref="System.ArgumentException">No mode, or a mode that is not switchable.</exception>
+    public MeshSearchControl WithViewModes(params MeshSearchRenderMode[] modes)
+    {
+        var declared = MeshSearchViewModes.Validate(modes);
+        return this with { ViewModes = declared, RenderMode = declared[0] };
+    }
 
     /// <summary>Returns a copy with the per-type section presentations set (see <see cref="TypeViews"/>).</summary>
     /// <param name="views">One entry per NodeType that declares its instance list.</param>

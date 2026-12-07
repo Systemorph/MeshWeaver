@@ -292,6 +292,40 @@ Controls.MeshSearch
 - **A selector with a hyphen** (`content.policy-id`) sorts ascending as `sort:content.policy-id-asc`:
   the parser reads the text after the last hyphen as the direction.
 
+## A View switch — the reader picks cards or a table
+
+The render mode an author sets is the DEFAULT, not a verdict: a catalog that opens as cards can
+also let the reader see the same hits as a table. Declare the presentations the reader may pick —
+the first is the default — and the columns the table shows:
+
+```csharp
+Controls.Catalog("Clients", "nodeType:Crm/Client is:main", "Card", new CatalogSort("Last activity", "sort:lastModified-desc"), 20)
+    .WithViewModes(MeshSearchRenderMode.Flat, MeshSearchRenderMode.Table)
+    .WithColumns(
+        new MeshSearchColumn("Client", "name"),
+        new MeshSearchColumn("Next step", "content.nextStepDate"),
+        new MeshSearchColumn("Last activity", "lastModified"));
+```
+
+- **A *View* selector** (Cards · List · Grouped · Table) appears in the results header as soon as
+  more than one mode is declared — also on a catalog that shows no view-options bar, because the
+  switch is the author's offer, not a display option. One mode, or none, renders no selector and
+  the control behaves exactly as before.
+- **The first mode is the default** and `WithViewModes` sets it as `RenderMode` too, so a client
+  that predates the switch renders the default.
+- **The choice is kept per browser**, like the other view-bar choices. A kept choice the author
+  has since dropped falls back to the default instead of sticking.
+- **Switchable are the presentations of the same result set in place**: `Flat` (cards), `List`,
+  `Grouped` and `Table`. The browse surfaces (namespace tree, graph navigator, hierarchy) and the
+  icon grid are not; declaring one throws where the view is built.
+- **Table keeps the grouping.** A grouped view (`Grouped` + `WithGroupBy`) switched to Table shows
+  one table per section, with the same counts — the reader trades cards for rows, not the
+  analysis for a flat list.
+- **Per scope.** `MeshSearchScopeTab.ViewModes` replaces the control-level set while that scope is
+  active, next to the scope's own `Columns`.
+- The resolution is the pure `MeshSearchViewModes` (`Offered`, `Resolve`, `Label`, `Parse`), so
+  every client reads a declaration and a kept choice the same way.
+
 ## A catalog app — a menu of catalogs with one query bar
 
 When a page holds SEVERAL places a reader perceives as different (clients, partners, the deals,
