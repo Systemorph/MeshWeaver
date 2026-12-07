@@ -3,7 +3,9 @@ using System.Collections.Immutable;
 namespace MeshWeaver.Mesh.Services;
 
 /// <summary>
-/// A rectangle of an image, in that image's pixels: the part an edit may change.
+/// A rectangle of an image, in that image's pixels: the part an edit may change. Implementations
+/// CLAMP it into the picture (a rectangle that overshoots an edge keeps its in-picture part); they
+/// never widen it, and refuse with OnError when the picture's size cannot be read to apply it.
 /// </summary>
 /// <param name="X">Left edge.</param>
 /// <param name="Y">Top edge.</param>
@@ -19,7 +21,7 @@ public sealed record ImageRegion(int X, int Y, int Width, int Height);
 /// <param name="Prompt">What to change.</param>
 /// <param name="Region">The part that may change; null lets the model change the whole picture. The
 /// rest of the picture is context. A backend turns it into its own mask format.</param>
-/// <param name="Candidates">How many alternative results to return (1–4).</param>
+/// <param name="Candidates">How many alternative results to return; implementations clamp it into 1–4.</param>
 /// <param name="ModelId">An explicit model path or id; the first image model when null.</param>
 public sealed record ImageEditRequest(
     byte[] Image,
