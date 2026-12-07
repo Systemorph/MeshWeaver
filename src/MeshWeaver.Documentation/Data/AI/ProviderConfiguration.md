@@ -285,6 +285,23 @@ To wire in a new provider (a second Azure OpenAI deployment, a hosted local mode
 
 ---
 
+## Image Models — Generate and Edit
+
+Two contracts in `MeshWeaver.Mesh.Contract` reach a raster image model; both pick the model the same way (an explicit model path or id, else the first `ModelCapability.Image` model by `Order`) and route by the model's **provider**, so the backend is configuration, never code:
+
+| Contract | What it does | Request |
+|---|---|---|
+| `IImageGenerator.GenerateImageAsync` | creates a picture from text | prompt, size hint |
+| `IImageEditor.EditImage` | changes an existing picture by instruction | picture bytes, prompt, optional `ImageRegion`, number of candidates |
+
+**`IImageEditor` is vendor-neutral on purpose.** The region is a rectangle in the input's own pixels — not a provider's mask file — and no provider option appears in the request. Each backend translates: an OpenAI-style backend turns the region into a mask PNG the size of the picture, whose transparent pixels mark what may change. A self-hosted model behind an OpenAI-compatible `/v1/images/edits` endpoint is therefore reached by the same backend, with nothing to change but a model node under its provider.
+
+Two things the contract deliberately does **not** promise: that pixels outside the region stay untouched, and that the result has the input's size. Models repaint context and some APIs only return fixed sizes, so a caller that needs an exact result (an editor that must not alter the rest of a picture) pastes the region back into its original itself.
+
+**Data residency applies as for chat models**: on an EU-only instance an image model must be admitted and its route resolved before any request is built — the picture is sent to the provider, so the same refusal rules hold.
+
+---
+
 ## Related
 
 - [Agentic AI](/Doc/AI/AgenticAI) — what agents are and how they're composed
