@@ -26,3 +26,4 @@
 # for ~40 minutes every C#-touching pull request in the fleet was red on somebody else's merge.
 # See Doc/Architecture/TransitionalAllowEntries.
 VersionHistoryDrain  #8445 — added by #8443 hours earlier; its only consumer is the unmerged Plugins Postgres half, rebased onto this shape and built in the same platform set, so no published bundle carries the old signature
+SliderControl  #8796 — the unbound (int Min, int Max, int Step) record becomes the bound SliderControl(object Data) with double Min/Max/Step; nothing outside core constructed it or read its members (Controls.Slider(int, int, int), the only external entry point, keeps its signature)
