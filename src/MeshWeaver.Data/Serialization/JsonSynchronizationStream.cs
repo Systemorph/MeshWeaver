@@ -674,7 +674,8 @@ public static class JsonSynchronizationStream
         // CompositeDisposable is race-free: anything Add()ed after it is disposed is disposed
         // immediately, so the async onError tearing it down can't lose to the synchronous
         // heartbeat setup below (or vice-versa).
-        var keepAlive = new System.Reactive.Disposables.CompositeDisposable();
+        // Tracked, so a stall in its teardown names the keep-alive entry (see TrackedCompositeDisposable).
+        var keepAlive = new TrackedCompositeDisposable();
         reduced.RegisterForDisposal(keepAlive);
         // Initial SubscribeRequest — surface a terminal NotFound, nothing more.
         //   • NO retry/resubscribe loop — a watchdog that re-posts SubscribeRequest is the forbidden

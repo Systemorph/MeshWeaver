@@ -288,26 +288,25 @@ public class ShutDownPhaseStallVerdictTest : HubTestBase
 
     /// <summary>
     /// The production shape behind the triage finding fb-5fda895c: a synchronization stream registers
-    /// its whole lifetime as ONE <c>CompositeDisposable</c> on its <c>sync/{id}</c> hub (with its
-    /// keep-alive composite nested inside it), and an entry of it blocks. The 7314 verdict must name
-    /// that ENTRY — its position and the delegate it was created from — not the composite's type; and
-    /// walking the composite entry by entry must still run every entry exactly once, a throwing entry
-    /// included in the "keeps going" rule.
+    /// its whole lifetime as ONE composite on its <c>sync/{id}</c> hub (with its keep-alive composite
+    /// nested inside it), and an entry of it blocks. The 7314 verdict must name that ENTRY — its
+    /// position and the delegate it was created from — not the composite's type; and every entry must
+    /// still run exactly once, past a throwing one.
     ///
-    /// <para><b>Control, measured:</b> on the previous revision the verdict reads
-    /// <c>DisposingRegistrant(System.Reactive.Disposables.CompositeDisposable, …ms)</c> and contains
-    /// neither <see cref="ParkInsideTheComposite"/> nor "entry"; and the throwing entry ended Rx's walk,
-    /// so <see cref="EntryAfterThePark"/> never ran.</para>
+    /// <para><b>Control, measured:</b> with Rx's <c>CompositeDisposable</c> (what the stream held
+    /// before) the verdict reads <c>DisposingRegistrant(System.Reactive.Disposables.CompositeDisposable,
+    /// …ms)</c> and contains neither <see cref="ParkInsideTheComposite"/> nor "entry"; and the throwing
+    /// entry ended Rx's walk, so <see cref="EntryAfterThePark"/> never ran.</para>
     /// </summary>
     [Fact(Timeout = 120_000)]
     public async Task ABlockingEntryOfARegisteredComposite_IsNamed_AndEveryEntryRunsOnce()
     {
         var hub = (MessageHub)Mesh.GetHostedHub(new Address("sync", Guid.NewGuid().AsString()),
             c => c.WithPostingIdentity(PostingIdentity.System), HostedHubCreation.Always)!;
-        var keepAlive = new System.Reactive.Disposables.CompositeDisposable(
+        var keepAlive = new TrackedCompositeDisposable(
             System.Reactive.Disposables.Disposable.Create(NestedKeepAliveEntry),
             System.Reactive.Disposables.Disposable.Create(ParkInsideTheComposite));
-        var streamDisposables = new System.Reactive.Disposables.CompositeDisposable(
+        var streamDisposables = new TrackedCompositeDisposable(
             System.Reactive.Disposables.Disposable.Create(FirstStreamEntry),
             keepAlive,
             System.Reactive.Disposables.Disposable.Create(ThrowingEntry),
@@ -345,7 +344,7 @@ public class ShutDownPhaseStallVerdictTest : HubTestBase
         entryRuns.GetValueOrDefault(nameof(NestedKeepAliveEntry)).Should().Be(1);
         entryRuns.GetValueOrDefault(nameof(EntryAfterThePark)).Should().Be(1,
             "an entry that throws is named and the walk continues past it");
-        streamDisposables.IsDisposed.Should().BeTrue("the composite itself is disposed at the end");
+        streamDisposables.IsDisposed.Should().BeTrue();
         keepAlive.IsDisposed.Should().BeTrue();
     }
 
