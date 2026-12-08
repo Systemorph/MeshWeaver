@@ -302,7 +302,7 @@ public sealed class DockerImageGate(
             // gate finished. The tester's cross-run cache (Doc/Architecture/NodeTypeCompileCache) is
             // keyed on the compile's inputs and the reference SURFACES, so it cannot change a verdict:
             // a type it cannot serve compiles.
-            var cache = CompileCacheMount(compileCache, fullHost);
+            var cache = CompileCacheMount(compileCache, fullHost, output);
             output.WriteLine(compileCache is null
                 ? "compile cache: OFF — no cache directory was handed to the verifier, so every NodeType not adopted compiles."
                 : cache is null
@@ -638,7 +638,7 @@ public sealed class DockerImageGate(
     /// </summary>
     /// <param name="compileCache">The directory the caller handed over, or null.</param>
     /// <param name="fullHost">The composed gate host.</param>
-    internal static string? CompileCacheMount(string? compileCache, string fullHost)
+    internal static string? CompileCacheMount(string? compileCache, string fullHost, TextWriter? output = null)
     {
         if (compileCache is null
             || !TesterCapabilities.AcceptsCompileCache(
@@ -646,7 +646,53 @@ public sealed class DockerImageGate(
             return null;
         var full = Path.GetFullPath(compileCache);
         Directory.CreateDirectory(full);
+        var skipped = MakeCacheWritable(full);
+        if (skipped.Count > 0)
+            output?.WriteLine(
+                $"compile cache: {skipped.Count} entr(ies) could not be made writable for the bake's user, left as "
+                + "they are (the tester reports what it cannot use): "
+                + string.Join("; ", skipped.Take(5)) + (skipped.Count > 5 ? "; …" : ""));
         return full;
+    }
+
+    /// <summary>
+    /// 🚨 The bake runs as the portal image's NON-ROOT user, so the cache — created by this process,
+    /// or restored by the runner from an earlier run — must be writable by it, every directory and
+    /// file under it included: the tester stores new entries, replaces damaged ones and prunes old
+    /// ones. Without this the first run on the fleet read <c>bake: compile cache '/compile-cache' NOT
+    /// used — UnauthorizedAccessException: Access to the path '/compile-cache/entries' is denied</c>
+    /// on every slot (run 48125819933), and nothing was ever stored. An entry this process cannot
+    /// change (owned by another user) is left as it is; the tester then says what it could not use.
+    /// </summary>
+    /// <param name="root">The cache directory.</param>
+    /// <returns>Each entry this process could not change, with why — empty when every one was.</returns>
+    internal static IReadOnlyList<string> MakeCacheWritable(string root)
+    {
+        var skipped = new List<string>();
+        if (OperatingSystem.IsWindows())
+            return skipped;
+        MakeWorldWritable(root);
+        // IgnoreInaccessible: a subtree this process cannot list is skipped by the walk itself rather
+        // than thrown out of MoveNext, outside any per-entry catch, which would lose the whole cache.
+        var walk = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
+        foreach (var entry in Directory.EnumerateFileSystemEntries(root, "*", walk))
+        {
+            try
+            {
+                if (Directory.Exists(entry))
+                    MakeWorldWritable(entry);
+                else
+                    File.SetUnixFileMode(entry, File.GetUnixFileMode(entry)
+                        | UnixFileMode.UserRead | UnixFileMode.UserWrite
+                        | UnixFileMode.GroupRead | UnixFileMode.GroupWrite
+                        | UnixFileMode.OtherRead | UnixFileMode.OtherWrite);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                skipped.Add($"{Path.GetRelativePath(root, entry)} ({ex.GetType().Name}: {ex.Message})");
+            }
+        }
+        return skipped;
     }
 
     /// <summary>Where the sealed-bundle directories are mounted, read-only, one per index, for the
