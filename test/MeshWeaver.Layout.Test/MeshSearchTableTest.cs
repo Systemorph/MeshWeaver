@@ -183,5 +183,46 @@ public class MeshSearchTableTest
     public void AFormatTheValueCannotTake_RendersTheValue_NotAnError() =>
         Assert.Equal("2026-10-01", MeshSearchColumn.FormatValue(new DateOnly(2026, 10, 1), "Q"));
 
+    /// <summary>A node-path column is declared as such, and stays sortable by its stored path.</summary>
+    [Fact]
+    public void ANodePathColumn_ShowsTheName_AndStillSortsByThePath()
+    {
+        var plain = new MeshSearchColumn("Country", "content.country");
+        var named = plain with { ShowsNodeName = true };
+
+        Assert.False(plain.ShowsNodeName);
+        Assert.True(named.ShowsNodeName);
+        Assert.True(named.Sortable);
+        Assert.Equal("sort:content.country", MeshSearchColumnSort.Toggle(null, named.Field).Term);
+    }
+
+    [Theory]
+    [InlineData("Crm/Country/CH", "CH")]
+    [InlineData("EmpireBenefit", "EmpireBenefit")]
+    [InlineData("/Acme/Deals/D1/", "D1")]
+    [InlineData("", "")]
+    [InlineData(null, "")]
+    public void ThePathFallback_IsTheLastSegment(string? path, string expected) =>
+        Assert.Equal(expected, MeshSearchColumn.PathFallbackName(path));
+
+    [Fact]
+    public void WithGroupOptions_DeclaresNamedChoicesInOrder_AndSnapshotsTheCallersArray()
+    {
+        var options = new[]
+        {
+            new MeshSearchGroupOption("Client", "namespace") { ShowsNodeName = true },
+            new MeshSearchGroupOption("State", "content.state"),
+        };
+        var control = Controls.MeshSearch.WithViewOptions().WithGroupOptions(options);
+
+        options[0] = new MeshSearchGroupOption("Other", "other");
+
+        Assert.Equal(["Client", "State"], control.GroupOptions!.Select(o => o.Label));
+        Assert.Equal(["namespace", "content.state"], control.GroupOptions!.Select(o => o.Property));
+        Assert.True(control.GroupOptions![0].ShowsNodeName);
+        Assert.False(control.GroupOptions![1].ShowsNodeName);
+        Assert.Null(Controls.MeshSearch.GroupOptions);
+    }
+
     private enum DayStatus { Bound }
 }
