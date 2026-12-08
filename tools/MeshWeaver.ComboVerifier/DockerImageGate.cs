@@ -51,7 +51,8 @@ namespace MeshWeaver.ComboVerifier;
 /// </summary>
 public sealed class DockerImageGate(
     IoPoolRegistry pools, TimeSpan runBudget, TextWriter output, string platform, string hostDir,
-    ComboModuleComposition? modules = null, SealedBundleSource? sealedBundles = null)
+    ComboModuleComposition? modules = null, SealedBundleSource? sealedBundles = null,
+    string? compileCache = null)
 {
     /// <summary>How many trailing characters of the combined docker output the run keeps for
     /// diagnostics.</summary>
@@ -294,11 +295,26 @@ public sealed class DockerImageGate(
                           + "every staged NodeType compiles."
                         : $"per-NodeType adoption: ON — {prebuilt.Length} sealed-bundle director(ies) handed to the "
                           + "bake; a staged NodeType whose sealed assembly matches this tree is adopted, not compiled.");
+            // 🚨 REUSE LAST RUN'S COMPILES (MeshWeaver#8504). Adoption covers a type whose SEAL matches;
+            // a type its producer has not sealed yet (a package that follows a moving ref ahead of its
+            // newest seal) compiled from scratch on EVERY run — the same 77 types, 2,499–2,926 s of
+            // compile work, three runs in a row on 2026-12-07, each killed at the budget before its
+            // gate finished. The tester's cross-run cache (Doc/Architecture/NodeTypeCompileCache) is
+            // keyed on the compile's inputs and the reference SURFACES, so it cannot change a verdict:
+            // a type it cannot serve compiles.
+            var cache = CompileCacheMount(compileCache, fullHost);
+            output.WriteLine(compileCache is null
+                ? "compile cache: OFF — no cache directory was handed to the verifier, so every NodeType not adopted compiles."
+                : cache is null
+                    ? "compile cache: OFF — the gate host's tester does not declare "
+                      + $"'{TesterCapabilities.CompileCache}', so every NodeType not adopted compiles."
+                    : $"compile cache: ON — '{cache}' is mounted for the bake; a compile whose inputs and "
+                      + "reference surfaces an earlier run already compiled is reused, not compiled.");
             output.WriteLine(
                 $"baking the combo with mw-plugin-test compile as {imageRef} ({Platform}), gate host "
                 + $"'{fullHost}', over '{compileRoot}' into '{bakeRoot}' (no mesh) …");
             var compile = RunDocker(
-                CompileArgs(imageRef, compileRoot, fullHost, bakeRoot, Platform, modules, boot, prebuilt),
+                CompileArgs(imageRef, compileRoot, fullHost, bakeRoot, Platform, modules, boot, prebuilt, cache),
                 ct, runBudget);
             compileTail = Tail(compile.Output);
             if (compile.TimedOut)
@@ -582,7 +598,7 @@ public sealed class DockerImageGate(
     internal static string[] CompileArgs(
         string imageRef, string fullRoot, string fullHost, string fullBake, string platform,
         ComboModuleComposition? modules = null, ImageBootModuleSet? boot = null,
-        ImmutableArray<string> prebuilt = default) =>
+        ImmutableArray<string> prebuilt = default, string? compileCache = null) =>
     [
         "run", "--rm",
         "--init",
@@ -595,6 +611,7 @@ public sealed class DockerImageGate(
             : [],
         .. (prebuilt.IsDefault ? [] : prebuilt)
             .SelectMany((directory, i) => new[] { "-v", $"{directory}:{PrebuiltMount}/{i}:ro" }),
+        .. compileCache is null ? [] : new[] { "-v", $"{compileCache}:{CompileCacheMountPath}" },
         "--entrypoint", "dotnet",
         imageRef,
         $"{HostMount}/mw-plugin-test.dll",
@@ -606,7 +623,31 @@ public sealed class DockerImageGate(
         .. modules is null ? [] : modules.TesterArgs(ModulesMount),
         .. (prebuilt.IsDefault ? [] : prebuilt)
             .SelectMany((_, i) => new[] { "--prebuilt", $"{PrebuiltMount}/{i}" }),
+        .. compileCache is null ? [] : new[] { "--compile-cache", CompileCacheMountPath },
     ];
+
+    /// <summary>Where the cross-run compile cache is mounted, writable, for the bake's
+    /// <c>--compile-cache</c> (MeshWeaver#8504).</summary>
+    internal const string CompileCacheMountPath = "/compile-cache";
+
+    /// <summary>
+    /// The cache directory to mount for the bake: <paramref name="compileCache"/> as a full path
+    /// (created when absent) when the gate host's tester accepts <c>--compile-cache</c>
+    /// (<see cref="TesterCapabilities.AcceptsCompileCache"/>); null otherwise, and the bake then
+    /// compiles every type it does not adopt, exactly as before.
+    /// </summary>
+    /// <param name="compileCache">The directory the caller handed over, or null.</param>
+    /// <param name="fullHost">The composed gate host.</param>
+    internal static string? CompileCacheMount(string? compileCache, string fullHost)
+    {
+        if (compileCache is null
+            || !TesterCapabilities.AcceptsCompileCache(
+                TesterCapabilities.Read(Path.Combine(fullHost, "mw-plugin-test.dll"))))
+            return null;
+        var full = Path.GetFullPath(compileCache);
+        Directory.CreateDirectory(full);
+        return full;
+    }
 
     /// <summary>Where the sealed-bundle directories are mounted, read-only, one per index, for the
     /// bake's <c>--prebuilt</c> (MeshWeaver#8504).</summary>

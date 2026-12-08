@@ -10,6 +10,13 @@ using MeshWeaver.Compiler;
 using MeshWeaver.Mesh;
 using Microsoft.CodeAnalysis;
 
+// The capability the combo verifier reads off this assembly's metadata before it passes
+// `compile --compile-cache` to a gate host's tester (MeshWeaver#8504; the verifier's
+// TesterCapabilities.CompileCache). Declared beside PrebuiltAdoption's under the same key.
+[assembly: System.Reflection.AssemblyMetadata(
+    MeshWeaver.PluginTester.PrebuiltAdoption.CapabilityKey,
+    MeshWeaver.PluginTester.CompileCache.CapabilityValue)]
+
 namespace MeshWeaver.PluginTester;
 
 /// <summary>
@@ -41,6 +48,10 @@ namespace MeshWeaver.PluginTester;
 /// </summary>
 internal sealed class CompileCache
 {
+    /// <summary>The capability value declared under <see cref="PrebuiltAdoption.CapabilityKey"/>:
+    /// <c>compile</c> accepts <c>--compile-cache &lt;dir&gt;</c>.</summary>
+    public const string CapabilityValue = "compile-cache";
+
     /// <summary>The layout and key version — bumped whenever either changes meaning.</summary>
     public const string Version = "nodetype-compile/v1";
 

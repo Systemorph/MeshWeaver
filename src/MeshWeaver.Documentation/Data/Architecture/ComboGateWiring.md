@@ -1328,6 +1328,22 @@ passes the option only when the tester declares it, and logs `per-NodeType adopt
 `PrebuiltAdoptionTest` pins the per-type decision. `ComboGateReusesSealedBundlesTest` pins the
 docker argv and the capability read.
 
+**Types nobody has sealed yet: the cross-run compile cache.** Adoption covers only a type whose
+seal matches. A package that follows a moving ref ahead of its newest seal compiles from source, and
+it used to compile from scratch on every run. Measured on the largest slot on 2026-12-07, with
+adoption ON: the same 77 types compiled three runs in a row (candidates 4.0.15126 and 4.0.15129,
+714–844 s wall, 2,499–2,926 s of compile work). Each gate was then killed at the budget, and the
+NotVerifiable streak raised the `[ComboGate] ALARM`. Once the seals caught up (4.0.15134), the same
+slot compiled 55 types in 31 s and landed its verdict. So each verify job now restores a per-slot
+compile cache ([NodeType Compile Cache](../NodeTypeCompileCache)) before the lander and saves it
+after, through the actions cache, encrypted with a purpose-bound subkey like the fleet scans: it
+holds assemblies compiled from private repositories, and a public repository's caches can be restored
+by a fork's pull-request run. The lander passes it as `mw-combo-verify --compile-cache`, and the
+verifier hands it to the bake only when the tester accepts the option (it declares `compile-cache`,
+or `compile-prebuilt`, which is younger than the cache option). The log says `compile cache: ON` or
+why it is `OFF`. The cache is keyed on each compile's inputs and the reference surfaces, so a reused
+compile is the bytes a compile would emit and cannot change a verdict.
+
 **The safety net.** The gate's seeder still checks every adopted bundle per NodeType, the same way a
 portal does: framework identity, source fingerprint, and dependency record. A decline turns the
 bake-consumption postcondition red by name, so a wrong reuse decision fails loudly and never passes

@@ -204,6 +204,11 @@ public sealed class PrebuiltAdoptionTest(ITestOutputHelper output) : IDisposable
         Assert.Contains(
             MeshWeaver.ComboVerifier.TesterCapabilities.CompilePrebuilt,
             MeshWeaver.ComboVerifier.TesterCapabilities.Read(tester));
+        // …and the cross-run compile cache, under the same key (MeshWeaver#8504).
+        Assert.Equal(CompileCache.CapabilityValue, MeshWeaver.ComboVerifier.TesterCapabilities.CompileCache);
+        Assert.Contains(
+            MeshWeaver.ComboVerifier.TesterCapabilities.CompileCache,
+            MeshWeaver.ComboVerifier.TesterCapabilities.Read(tester));
         // An assembly that declares nothing (this test assembly) and a missing file: no capability.
         Assert.Empty(MeshWeaver.ComboVerifier.TesterCapabilities.Read(typeof(PrebuiltAdoptionTest).Assembly.Location));
         Assert.Empty(MeshWeaver.ComboVerifier.TesterCapabilities.Read(Path.Combine(root, "absent.dll")));

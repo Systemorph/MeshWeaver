@@ -88,6 +88,11 @@ a file store (`file:/ci-artifacts`, the share every runner pod mounts) and the p
 the flag. Otherwise it prints why and compiles everything. The bake job of a multi-shard run and a
 one-shard gate both go through it; `node-repo-publish-bake.yml` does not use it.
 
+`combo-verify.yml` uses it too (MeshWeaver#8504): each verify job restores an encrypted per-slot
+cache from the actions cache, hands it to `mw-combo-verify --compile-cache`, and saves it again only
+when the bake stored or pruned an entry. The verifier passes it to the bake only when the gate host's
+tester accepts the option ([Combo Gate Wiring](../ComboGateWiring)).
+
 The bake prints one line with the denominator:
 
 ```

@@ -61,6 +61,10 @@
 #                   Doc/Architecture/CiProfile2026-11: seven slots each built it for ~2.2 min). For a
 #                   local run: `dotnet publish tools/MeshWeaver.ComboVerifier -c Release -o <dir>` and
 #                   point this at <dir>/mw-combo-verify.dll.
+#   COMBO_COMPILE_CACHE  optional: a directory that outlives the run, handed to the verifier as
+#                   `--compile-cache` (MeshWeaver#8504). The workflow restores it per slot before this
+#                   script and saves it after; the verifier passes it to the bake only when the gate
+#                   host's tester accepts it. Unset: every NodeType the bake does not adopt compiles.
 set -euo pipefail
 
 AUDIENCE=${AUDIENCE:-$BASE_URL}
@@ -544,6 +548,10 @@ verifier_cmd=(dotnet "$COMBO_VERIFIER" --assembled
   "${src_args[@]}"
   ${module_args[@]+"${module_args[@]}"}
   ${sealed_args[@]+"${sealed_args[@]}"})
+if [ -n "${COMBO_COMPILE_CACHE:-}" ]; then
+  mkdir -p "$COMBO_COMPILE_CACHE"
+  verifier_cmd+=(--compile-cache "$COMBO_COMPILE_CACHE")
+fi
 set +e
 if [ "$PRIVATE" = false ]; then
   "${verifier_cmd[@]}"

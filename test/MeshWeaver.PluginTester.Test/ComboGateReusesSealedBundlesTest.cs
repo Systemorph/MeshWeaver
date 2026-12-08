@@ -241,6 +241,69 @@ public sealed class ComboGateReusesSealedBundlesTest : IDisposable
         Assert.DoesNotContain("--prebuilt", docker.Containers[1]);
     }
 
+    /// <summary>🚨 MeshWeaver#8504: a type its producer has not sealed yet compiled from scratch on
+    /// every run (77 types, three runs in a row, each killed at the budget). When the caller hands a
+    /// cache directory and the gate host's tester accepts <c>--compile-cache</c>, the BAKE gets it,
+    /// writable, so the next run reuses those compiles; the gate call never sees it.</summary>
+    [Fact]
+    public void ATesterThatAcceptsIt_IsHandedTheCompileCache_TheGateIsNot()
+    {
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "mw-plugin-test.dll"), Path.Combine(HostDir, "mw-plugin-test.dll"));
+        SealAll();
+        WritePackage("Other", "other v2");
+        var cache = Path.Combine(scratch, "compile-cache");
+        var docker = new FakeDocker(onCompile: (_, bake) =>
+        {
+            File.WriteAllText(Path.Combine(bake, DockerImageGate.FrameworkMvidFile), Identity);
+            WriteBundle(Path.Combine(bake, "Other.zip"), "Other", Identity, "other v2");
+        });
+        var log = new StringWriter();
+        var run = Gate(docker, cache, log).Execute(Image, WorkRoot, CancellationToken.None);
+
+        Assert.Null(run.Error);
+        Assert.True(Directory.Exists(cache), "the cache directory is created for the bake to write");
+        var compile = docker.Containers[0];
+        Assert.Contains($"{Path.GetFullPath(cache)}:{DockerImageGate.CompileCacheMountPath}", compile);
+        var at = compile.IndexOf("--compile-cache");
+        Assert.True(at > compile.IndexOf("compile"), "--compile-cache is a tester argument, after the image");
+        Assert.Equal(DockerImageGate.CompileCacheMountPath, compile[at + 1]);
+        Assert.DoesNotContain("--compile-cache", docker.Containers[1]);
+        Assert.DoesNotContain($"{Path.GetFullPath(cache)}:{DockerImageGate.CompileCacheMountPath}", docker.Containers[1]);
+        Assert.Contains("compile cache: ON", log.ToString());
+    }
+
+    /// <summary>A gate host whose tester declares nothing may predate <c>--compile-cache</c>: it is
+    /// never handed the option (an unknown argument would kill the bake and land a NotVerifiable),
+    /// and the log says why the cache is off.</summary>
+    [Fact]
+    public void ATesterThatDeclaresNothing_IsNotHandedTheCompileCache()
+    {
+        SealAll();
+        WritePackage("Other", "other v2");
+        var docker = new FakeDocker(onCompile: (_, bake) =>
+        {
+            File.WriteAllText(Path.Combine(bake, DockerImageGate.FrameworkMvidFile), Identity);
+            WriteBundle(Path.Combine(bake, "Other.zip"), "Other", Identity, "other v2");
+        });
+        var log = new StringWriter();
+        var run = Gate(docker, Path.Combine(scratch, "compile-cache"), log).Execute(Image, WorkRoot, CancellationToken.None);
+
+        Assert.Null(run.Error);
+        Assert.DoesNotContain("--compile-cache", docker.Containers[0]);
+        Assert.Contains($"compile cache: OFF — the gate host's tester does not declare '{TesterCapabilities.CompileCache}'", log.ToString());
+    }
+
+    /// <summary>The acceptance rule: the explicit capability, or <c>compile-prebuilt</c> (younger than
+    /// the cache option, so a tester declaring it has both); a tester declaring neither does not.</summary>
+    [Fact]
+    public void CompileCacheAcceptance_FollowsTheDeclaredCapabilities()
+    {
+        Assert.True(TesterCapabilities.AcceptsCompileCache([TesterCapabilities.CompileCache]));
+        Assert.True(TesterCapabilities.AcceptsCompileCache([TesterCapabilities.CompilePrebuilt]));
+        Assert.False(TesterCapabilities.AcceptsCompileCache([]));
+        Assert.False(TesterCapabilities.AcceptsCompileCache(["something-else"]));
+    }
+
     /// <summary>A bake keyed to another identity than the reused bundles cannot be one seed.</summary>
     [Fact]
     public void ABakeOfAnotherIdentity_IsAnError()
@@ -264,9 +327,9 @@ public sealed class ComboGateReusesSealedBundlesTest : IDisposable
 
     private SealedBundlePlan Plan() => SealedBundleReuse.Plan(WorkRoot, Source);
 
-    private DockerImageGate Gate(FakeDocker docker) =>
-        new(pools, Budget, TextWriter.Null, DockerImageGate.FleetPlatform, HostDir,
-            modules: null, sealedBundles: Source)
+    private DockerImageGate Gate(FakeDocker docker, string? compileCache = null, TextWriter? log = null) =>
+        new(pools, Budget, log ?? TextWriter.Null, DockerImageGate.FleetPlatform, HostDir,
+            modules: null, sealedBundles: Source, compileCache: compileCache)
         {
             DockerOverride = docker.Call,
         };
