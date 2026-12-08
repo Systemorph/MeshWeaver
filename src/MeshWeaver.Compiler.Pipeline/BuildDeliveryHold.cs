@@ -218,6 +218,30 @@ public static class BuildDeliveryHold
     public static bool IsHeld(NodeTypeDefinition? def)
         => def?.BuildProvenance is BuildProvenance.StaleAdopted or BuildProvenance.AdoptionRefused;
 
+    /// <summary>
+    /// 🚨 Whether settling <paramref name="before"/> into <paramref name="after"/> re-states a hold
+    /// the record ALREADY carries — the same hold kind over the same adopted and current module
+    /// versions — rather than entering or changing one. The compile watcher says a too-far-behind
+    /// refusal at Error when it is new and at Information when it is this repeat.
+    ///
+    /// <para><b>Measured on the public instance (2026-12-01 → 12-07).</b> NodeTypes of a partition
+    /// that tracks no source on that mesh were refused on the stale-adoption bound; nothing could
+    /// change that until an operator acted, yet every re-check of the type re-said the same refusal
+    /// at Error (398 lines of that logger in seven days, 16 on one pod in one day) and fed the same
+    /// fingerprint to instance telemetry again and again. A refusal over DIFFERENT versions — the
+    /// source moved again, or another build was adopted — is a new fact and stays an Error. Pure.</para>
+    /// </summary>
+    /// <param name="before">The record as the re-check read it, or null.</param>
+    /// <param name="after">The record the hold settles it into.</param>
+    public static bool IsUnchangedHold(NodeTypeDefinition? before, NodeTypeDefinition after)
+    {
+        ArgumentNullException.ThrowIfNull(after);
+        return IsHeld(before) && IsHeld(after)
+            && before!.BuildProvenance == after.BuildProvenance
+            && string.Equals(before.AdoptedModuleVersion, after.AdoptedModuleVersion, StringComparison.Ordinal)
+            && string.Equals(before.CurrentModuleVersion, after.CurrentModuleVersion, StringComparison.Ordinal);
+    }
+
     /// <summary>The stale-but-serving sentence: which build serves, which source is current, what
     /// is awaited. English — an operator/log surface; the page localizes its own copy from the
     /// same fields.</summary>
