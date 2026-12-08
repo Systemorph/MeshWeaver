@@ -310,15 +310,17 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
                 // silo is Active; latched once a target is asked for, like the drain hand-off.
                 else if (MustLeaveBelowFloor())
                 {
-                    var target = AnotherActiveSilo(otherBuildOnly: true);
-                    if (target is not null && Interlocked.Exchange(ref _belowFloorReported, 1) == 0)
+                    // The Warning names the target only once the hand-off was actually COMMITTED: a
+                    // HandOffTheAddress that no-ops (already deactivated, a hand-off already under way)
+                    // reports nothing and consumes no latch.
+                    if (AnotherActiveSilo(otherBuildOnly: true) is { } target
+                        && HandOffTheAddress(target)
+                        && Interlocked.Exchange(ref _belowFloorReported, 1) == 0)
                         logger.LogWarning(
                             "Grain {GrainId}: this replica (build {Build}) is below the platform floor of the hub's "
-                            + "NodeType package and serves only the below-floor diagnosis — handing it to silo "
-                            + "{Target} of a newer build now, not when this pod drains (MeshWeaver#8765)",
+                            + "NodeType package and serves only the below-floor diagnosis — handed it to silo "
+                            + "{Target} of a newer build, not waiting for this pod to drain (MeshWeaver#8765)",
                             this.GetPrimaryKeyString(), PlatformBuildInfo.PlatformVersion, target);
-                    if (target is not null)
-                        HandOffTheAddress(target);
                 }
                 return Task.CompletedTask;
             },
@@ -1675,10 +1677,12 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
     /// once without a preStop drain announce nothing, and there the hop is bounded and loud as
     /// before.</para>
     /// </summary>
-    private void HandOffTheAddress(SiloAddress? chosen = null)
+    /// <param name="chosen">A target already chosen by the caller (the below-floor hand-off), or null to choose one.</param>
+    /// <returns>True only when THIS call committed a migration request.</returns>
+    private bool HandOffTheAddress(SiloAddress? chosen = null)
     {
         if (_deactivated || Volatile.Read(ref _handOffRequested) != 0)
-            return;
+            return false;
         var target = chosen ?? AnotherActiveSilo();
         if (target is null)
         {
@@ -1687,10 +1691,10 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
                 "Grain {GrainId}: its host is stopping and no other silo is active yet — keeping this "
                 + "activation until one is",
                 this.GetPrimaryKeyString());
-            return;
+            return false;
         }
         if (Interlocked.Exchange(ref _handOffRequested, 1) != 0)
-            return;
+            return false;
         // Save and restore the ambient hint rather than removing it: a caller in this execution flow
         // may have set one of its own (OrleansRoutingService does the same around Attach).
         var hintKey = global::Orleans.Runtime.Placement.IPlacementDirector.PlacementHintKey;
@@ -1702,6 +1706,7 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
             logger.LogInformation(
                 "Grain {GrainId}: handing the address off to silo {Target} — its host is stopping",
                 this.GetPrimaryKeyString(), target);
+            return true;
         }
         catch (InvalidOperationException ex)
         {
@@ -1710,6 +1715,7 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
             logger.LogDebug(ex,
                 "Grain {GrainId}: MigrateOnIdle after the activation died — treating as no-op",
                 this.GetPrimaryKeyString());
+            return false;
         }
         finally
         {

@@ -79,6 +79,8 @@ public class BelowFloorActivationLeavesForANewerBuildTest : HubTestBase
         DrainHandOffTarget.ChooseAnotherBuild("k", unknown, _ => null, Old).Should().BeNull(
             "an unknown build may be below the same floor");
         DrainHandOffTarget.ChooseAnotherBuild("k", [], _ => New, Old).Should().BeNull();
+        DrainHandOffTarget.ChooseAnotherBuild("k", [Silo(3, 900)], _ => Old, "").Should().BeNull(
+            "a process that cannot name its own build cannot tell a newer build from its own");
     }
 
     /// <summary>

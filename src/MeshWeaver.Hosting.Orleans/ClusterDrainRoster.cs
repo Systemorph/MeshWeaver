@@ -158,6 +158,9 @@ internal static class DrainHandOffTarget
     public static SiloAddress? ChooseAnotherBuild(
         string key, IEnumerable<SiloAddress> candidates, Func<SiloAddress, string?> buildOf, string localBuild)
     {
+        // A process that cannot name its own build cannot tell "newer" from "the same": stay.
+        if (string.IsNullOrWhiteSpace(localBuild))
+            return null;
         var target = Choose(key, candidates, buildOf);
         return target is not null
                && buildOf(target) is { } build
