@@ -25,6 +25,21 @@ public static class TesterCapabilities
     /// <c>PrebuiltAdoption.CapabilityValue</c>).</summary>
     public const string CompilePrebuilt = "compile-prebuilt";
 
+    /// <summary><c>compile</c> accepts <c>--compile-cache &lt;dir&gt;</c>, the cross-run compile
+    /// cache (Doc/Architecture/NodeTypeCompileCache; the tester's <c>CompileCache.CapabilityValue</c>).
+    /// A tester that declares only <see cref="CompilePrebuilt"/> accepts it too: the option shipped on
+    /// 2026-11-15, three weeks before <c>--prebuilt</c> (2026-12-06), so every tester that declares
+    /// anything has it — see <see cref="AcceptsCompileCache"/>.</summary>
+    public const string CompileCache = "compile-cache";
+
+    /// <summary>Whether a tester declaring <paramref name="declared"/> accepts
+    /// <c>compile --compile-cache</c>: it declares <see cref="CompileCache"/>, or it declares
+    /// <see cref="CompilePrebuilt"/>, which is younger than the cache option. A tester that declares
+    /// neither may predate both and is not handed the option.</summary>
+    /// <param name="declared">What the tester declares (<see cref="Read"/>).</param>
+    public static bool AcceptsCompileCache(ImmutableHashSet<string> declared) =>
+        declared.Contains(CompileCache) || declared.Contains(CompilePrebuilt);
+
     /// <summary>Every capability the assembly at <paramref name="assemblyPath"/> declares; empty when
     /// the file is absent, unreadable or declares none — "unknown" is answered as "not supported".</summary>
     /// <param name="assemblyPath">The tester's <c>mw-plugin-test.dll</c>.</param>

@@ -450,6 +450,53 @@ jobs:
           name: combo-verifier
           path: ${{ runner.temp }}/combo-verifier
 
+      # 🚨 THE SLOT'S CROSS-RUN COMPILE CACHE (#8504). Per-NodeType adoption reuses every type whose
+      # SEAL matches; a type its producer has not sealed yet — a package that follows a moving ref
+      # ahead of its newest seal — compiled from scratch on every run. On 2026-12-07 the largest slot
+      # compiled the same 77 types three runs in a row (2,499–2,926 s of compile work, 714–844 s
+      # wall), each gate was killed at the budget, and the NotVerifiable streak raised the alarm.
+      # The tester's cache (Doc/Architecture/NodeTypeCompileCache) is keyed on each compile's inputs
+      # and the reference SURFACES, so a reused compile is byte-for-byte what a compile would emit
+      # and it can never change a verdict. It is kept per SLOT (never per installation name: this
+      # repository is public) and ENCRYPTED with a purpose-bound subkey, exactly like the fleet
+      # scans above, because it holds assemblies compiled from private repositories and a public
+      # repository's caches can be restored by a fork's pull-request run. A cache that cannot be
+      # read is dropped and said; the bake then compiles what it does not adopt, as before.
+      - name: "Restore the compile cache of slot ${{ matrix.slot }}"
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/combo-compile-cache.enc
+          key: combo-compile-cache-v1-slot-${{ matrix.slot }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            combo-compile-cache-v1-slot-${{ matrix.slot }}-
+
+      - name: "Open the compile cache of slot ${{ matrix.slot }}"
+        env:
+          MW_COMBO_DIGEST_KEY: ${{ secrets.FLEET_READER_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/combo-compile-cache"
+          enc="$RUNNER_TEMP/combo-compile-cache.enc"
+          mkdir -p "$dir"
+          if [ -s "$enc" ]; then
+            # A purpose-bound subkey, never the App key itself: HMAC-SHA256(key, "combo-compile-cache-v1").
+            MW_COMBO_CACHE_KEY=$(python3 -c 'import hmac,hashlib,os;print(hmac.new(os.environ["MW_COMBO_DIGEST_KEY"].encode(),b"combo-compile-cache-v1",hashlib.sha256).hexdigest())')
+            export MW_COMBO_CACHE_KEY
+            if openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:MW_COMBO_CACHE_KEY -in "$enc" | tar -xf - -C "$dir"; then
+              echo "compile cache: restored $(find "$dir" -type f | wc -l) file(s), $(du -sh "$dir" | cut -f1)"
+            else
+              rm -rf "$dir" && mkdir -p "$dir"
+              echo "::notice title=Compile cache unreadable::the restored compile cache of this slot could not be opened, so it is dropped — the bake compiles every NodeType it does not adopt and stores a new cache"
+            fi
+          else
+            echo "compile cache: none restored for this slot — the bake compiles every NodeType it does not adopt and stores what it compiled"
+          fi
+          rm -f "$enc"
+          # What the cache held BEFORE the bake (names and sizes; a reuse that only reads changes
+          # nothing), so the save below stores a new entry only when the bake stored or pruned one.
+          (cd "$dir" && find . -type f -printf '%P %s\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1) > "$RUNNER_TEMP/combo-compile-cache.before"
+          echo "COMBO_COMPILE_CACHE=$dir" >> "$GITHUB_ENV"
+
       - name: "Verify, and LAND the verdict on the installation at slot ${{ matrix.slot }}"
         env:
           # INSTANCE_NAME, BASE_URL and SOURCES come from $GITHUB_ENV — written by the slot step
@@ -473,10 +520,11 @@ jobs:
           # categories (GateVerbosity.CategoryFilters).
           MW_LOG_CATEGORIES: "bake-seed=Debug,MeshWeaver.Graph.CompileWatcher=Debug"
           # The job's 45 minutes minus what ran before the lander (checkout, login, the verifier
-          # download: ~1.5 min measured) and what runs after it (post steps, ~1 min), less 90 s of
-          # slack (2700 - 90 - 60 - 90 = 2460): the lander
+          # download: ~1.5 min measured; the compile cache restore, up to ~0.5 min) and what runs
+          # after it (post steps and the compile cache save, ~1.5 min), less 90 s of slack
+          # (2700 - 120 - 90 - 90 = 2400): the lander
           # clamps the tool's budget to what is LEFT of this, so the tool's clock fires first.
-          JOB_SECONDS: "2460"
+          JOB_SECONDS: "2400"
         run: |
           set -euo pipefail
           : "${INSTANCE_NAME:?the slot step resolved no installation name}"
@@ -486,6 +534,42 @@ jobs:
           # 🚨 No credential is passed: the lander mints this run's own OIDC token per call
           # (the workflow holds `id-token: write`), audience = AUDIENCE (the slot step writes it; BASE_URL is where the call goes).
           bash .github/scripts/combo-verify-instance.sh
+
+      # The cache the bake used, stored only when the bake stored or pruned an entry (#8504). Runs
+      # whatever the verdict: only SUCCESSFUL compiles are ever stored in it, so a Red or a
+      # NotVerifiable slot's compiles are as reusable as a Green one's. Not when the run was
+      # cancelled — the cache may then be half written, and the next run simply restores the last.
+      - name: "Seal the compile cache of slot ${{ matrix.slot }}"
+        id: compile-cache-seal
+        if: ${{ !cancelled() }}
+        env:
+          MW_COMBO_DIGEST_KEY: ${{ secrets.FLEET_READER_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          dir="${COMBO_COMPILE_CACHE:-}"
+          if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+            echo "compile cache: none to save"; echo "save=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # The bake writes the cache as the container's root: read it as root too.
+          after=$(cd "$dir" && sudo find . -type f -printf '%P %s\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
+          if [ "$after" = "$(cat "$RUNNER_TEMP/combo-compile-cache.before" 2>/dev/null)" ]; then
+            echo "compile cache: unchanged by this run — not saved again"; echo "save=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          MW_COMBO_CACHE_KEY=$(python3 -c 'import hmac,hashlib,os;print(hmac.new(os.environ["MW_COMBO_DIGEST_KEY"].encode(),b"combo-compile-cache-v1",hashlib.sha256).hexdigest())')
+          export MW_COMBO_CACHE_KEY
+          # Not compressed again: the tester stores every entry gzip'd.
+          sudo tar -cf - -C "$dir" . \
+            | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:MW_COMBO_CACHE_KEY -out "$RUNNER_TEMP/combo-compile-cache.enc"
+          test -s "$RUNNER_TEMP/combo-compile-cache.enc"
+          echo "compile cache: sealed $(sudo find "$dir" -type f | wc -l) file(s), $(du -sh "$RUNNER_TEMP/combo-compile-cache.enc" | cut -f1) encrypted"
+          echo "save=true" >> "$GITHUB_OUTPUT"
+
+      - name: "Save the compile cache of slot ${{ matrix.slot }}"
+        if: ${{ !cancelled() && steps.compile-cache-seal.outputs.save == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/combo-compile-cache.enc
+          key: combo-compile-cache-v1-slot-${{ matrix.slot }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # 🚨 NAMED BY SLOT, files included (#3848): an artifact's name and the file names inside it
       # are not masked, and a public repository's artifacts can be downloaded.
