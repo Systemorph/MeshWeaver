@@ -86,6 +86,34 @@ public class ControlsSerializationTest(ITestOutputHelper output) : HubTestBase(o
     }
 
     /// <summary>
+    /// <see cref="MeshSearchColumn.ShowsNodeName"/> and <see cref="MeshSearchControl.GroupOptions"/> must
+    /// cross the wire under their camelCase names — the renderer resolves names and builds its Group-by
+    /// dropdown from exactly these — and a <c>false</c> must come back false.
+    /// </summary>
+    [HubFact]
+    public void MeshSearchNodeNameColumnsAndGroupOptionsSurviveSerialization()
+    {
+        var host = GetHost();
+        var search = Controls.MeshSearch
+            .WithColumns(
+                new MeshSearchColumn("Deal", "name"),
+                new MeshSearchColumn("Client", "namespace") { ShowsNodeName = true })
+            .WithGroupOptions(
+                new MeshSearchGroupOption("Client", "namespace") { ShowsNodeName = true },
+                new MeshSearchGroupOption("State", "content.state"));
+
+        var serialized = JsonSerializer.Serialize<UiControl>(search, host.JsonSerializerOptions);
+        Output.WriteLine($"Serialized: {serialized}");
+        serialized.Should().Contain("\"showsNodeName\":true").And.Contain("\"groupOptions\":[");
+
+        var roundTripped = JsonSerializer.Deserialize<UiControl>(serialized, host.JsonSerializerOptions)
+            .Should().BeOfType<MeshSearchControl>().Subject;
+        roundTripped.Columns!.Select(c => c.ShowsNodeName).Should().Equal(false, true);
+        roundTripped.GroupOptions!.Select(o => (o.Label, o.Property, o.ShowsNodeName)).Should().Equal(
+            ("Client", "namespace", true), ("State", "content.state", false));
+    }
+
+    /// <summary>
     /// #6954: a navigating chip is a <see cref="BadgeControl"/> with <c>Href</c>, <c>Tooltip</c> and
     /// <c>MaxWidth</c>. All three must cross the wire under their camelCase names — the Blazor and
     /// React renderers read exactly those — and equality must see them, or a diff that only changes

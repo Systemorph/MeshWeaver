@@ -33,6 +33,15 @@ public record MeshSearchColumn(string Title, string Field)
     /// </summary>
     public bool Sortable { get; init; } = true;
 
+    /// <summary>
+    /// The cell's value is a NODE PATH (<c>content.country</c> holding <c>Crm/Country/CH</c>, a deal's
+    /// <c>namespace</c> naming its client): show that node's NAME instead of the path. The renderer
+    /// resolves the distinct paths on screen in one batched read and shows <see cref="PathFallbackName"/>
+    /// while it loads or when a path cannot be read. Sorting is unchanged: a header click still orders by
+    /// the STORED value (the path), because the store has no name to sort by. Default false.
+    /// </summary>
+    public bool ShowsNodeName { get; init; }
+
     /// <summary>The default date format of a cell: ISO date, the same on every machine.</summary>
     public const string DefaultDateFormat = "yyyy-MM-dd";
 
@@ -42,6 +51,19 @@ public record MeshSearchColumn(string Title, string Field)
 
     /// <summary>The cell text of a boolean <c>false</c>.</summary>
     public const string FalseText = "✗";
+
+    /// <summary>
+    /// What a <see cref="ShowsNodeName"/> cell shows before (or instead of) the node's name: the path's
+    /// LAST segment (<c>Crm/Country/CH</c> ⇒ <c>CH</c>), which is the node's id and usually reads better
+    /// than the whole path. Empty for a null or empty path. Pure.
+    /// </summary>
+    /// <param name="path">The node path the cell holds.</param>
+    public static string PathFallbackName(string? path)
+    {
+        var trimmed = path?.Trim().Trim('/') ?? "";
+        var slash = trimmed.LastIndexOf('/');
+        return slash < 0 ? trimmed : trimmed[(slash + 1)..];
+    }
 
     // An ISO-8601 date or date-time at the START of a string ("2026-10-01", "2026-10-01T09:30:00Z").
     // Only these are read as dates: DateTime.TryParse alone would turn "1/2" or "10.5" into one.
