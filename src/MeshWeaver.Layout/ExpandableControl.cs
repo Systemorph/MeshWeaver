@@ -164,11 +164,11 @@ public static class SliderValues
 [AttributeUsage(AttributeTargets.Property)]
 public sealed class SliderAttribute(double min, double max, double step) : Attribute
 {
-    /// <summary>The smallest selectable value.</summary>
-    public double Min { get; } = min;
+    /// <summary>The smallest selectable value (the smaller bound, so a reversed pair is read in order).</summary>
+    public double Min { get; } = Math.Min(min, max);
 
-    /// <summary>The largest selectable value.</summary>
-    public double Max { get; } = max;
+    /// <summary>The largest selectable value (the larger bound).</summary>
+    public double Max { get; } = Math.Max(min, max);
 
     /// <summary>The increment between selectable values.</summary>
     public double Step { get; } = step;

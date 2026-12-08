@@ -85,8 +85,9 @@ public record MeshNodeEditorField(string Key, string Label, MeshNodeEditorFieldK
     /// </summary>
     public double NormalizeNumber(double value)
     {
-        var min = Min ?? double.MinValue;
-        var max = Max ?? double.MaxValue;
+        var (min, max) = (Min ?? double.MinValue, Max ?? double.MaxValue);
+        if (min > max)
+            (min, max) = (max, min);
         var normalized = Min is not null && Step is { } step
             ? SliderValues.Normalize(value, min, max, step)
             : Math.Clamp(double.IsFinite(value) ? value : (Min ?? 0), min, max);
@@ -194,18 +195,22 @@ public record MeshNodeEditorField(string Key, string Label, MeshNodeEditorFieldK
         if (p.GetCustomAttribute<SliderAttribute>() is { } slider)
             return new MeshNodeEditorField(key, label, MeshNodeEditorFieldKind.Slider)
             {
-                Min = Math.Min(slider.Min, slider.Max),
-                Max = Math.Max(slider.Min, slider.Max),
+                Min = slider.Min,
+                Max = slider.Max,
                 Step = slider.Step > 0 ? slider.Step : null,
                 Format = slider.Format,
                 Unit = slider.Unit,
                 Integer = integer,
             };
         var range = p.GetCustomAttribute<RangeAttribute>();
+        var (low, high) = (ToDouble(range?.Minimum), ToDouble(range?.Maximum));
+        // A reversed [Range(12, 1)] compiles; read it in order so the clamp never sees min > max.
+        if (low > high)
+            (low, high) = (high, low);
         return new MeshNodeEditorField(key, label, MeshNodeEditorFieldKind.Number)
         {
-            Min = range is null ? null : ToDouble(range.Minimum),
-            Max = range is null ? null : ToDouble(range.Maximum),
+            Min = low,
+            Max = high,
             Integer = integer,
         };
     }

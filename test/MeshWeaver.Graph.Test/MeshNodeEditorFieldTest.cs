@@ -230,4 +230,31 @@ public class MeshNodeEditorFieldTest
 
         Assert.Equal(-1e9, plain.NormalizeNumber(-1e9));      // unbounded
     }
+
+    private record Reversed
+    {
+        [System.ComponentModel.DataAnnotations.Range(12, 1)]
+        public int Months { get; init; }
+
+        [MeshWeaver.Layout.Slider(3.0, 0.5, 0.01)]
+        public double Factor { get; init; }
+    }
+
+    /// <summary>
+    /// A reversed bound pair compiles (<c>[Range(12, 1)]</c>, <c>[Slider(3.0, 0.5, …)]</c>). It is read in
+    /// order, so the field never carries min &gt; max and normalising never throws.
+    /// </summary>
+    [Fact]
+    public void ReversedBounds_AreReadInOrder()
+    {
+        var fields = MeshNodeEditorField.FromType(typeof(Reversed));
+        var months = fields.Single(f => f.Key == "months");
+        var factor = fields.Single(f => f.Key == "factor");
+
+        Assert.Equal((1d, 12d), (months.Min, months.Max));
+        Assert.Equal(12, months.NormalizeNumber(40));
+        Assert.Equal((0.5, 3.0), (factor.Min, factor.Max));
+        Assert.Equal(3.0, factor.NormalizeNumber(7));
+        Assert.Equal(5, new MeshNodeEditorField("x", "x", MeshNodeEditorFieldKind.Number) { Min = 10, Max = 1 }.NormalizeNumber(5));
+    }
 }
