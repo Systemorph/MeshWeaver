@@ -646,7 +646,42 @@ public sealed class DockerImageGate(
             return null;
         var full = Path.GetFullPath(compileCache);
         Directory.CreateDirectory(full);
+        MakeCacheWritable(full);
         return full;
+    }
+
+    /// <summary>
+    /// 🚨 The bake runs as the portal image's NON-ROOT user, so the cache — created by this process,
+    /// or restored by the runner from an earlier run — must be writable by it, every directory and
+    /// file under it included: the tester stores new entries, replaces damaged ones and prunes old
+    /// ones. Without this the first run on the fleet read <c>bake: compile cache '/compile-cache' NOT
+    /// used — UnauthorizedAccessException: Access to the path '/compile-cache/entries' is denied</c>
+    /// on every slot (run 48125819933), and nothing was ever stored. An entry this process cannot
+    /// change (owned by another user) is left as it is; the tester then says what it could not use.
+    /// </summary>
+    /// <param name="root">The cache directory.</param>
+    internal static void MakeCacheWritable(string root)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        MakeWorldWritable(root);
+        foreach (var entry in Directory.EnumerateFileSystemEntries(root, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                if (Directory.Exists(entry))
+                    MakeWorldWritable(entry);
+                else
+                    File.SetUnixFileMode(entry, File.GetUnixFileMode(entry)
+                        | UnixFileMode.UserRead | UnixFileMode.UserWrite
+                        | UnixFileMode.GroupRead | UnixFileMode.GroupWrite
+                        | UnixFileMode.OtherRead | UnixFileMode.OtherWrite);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                // Not ours to change: the tester reports the entry it cannot use.
+            }
+        }
     }
 
     /// <summary>Where the sealed-bundle directories are mounted, read-only, one per index, for the
