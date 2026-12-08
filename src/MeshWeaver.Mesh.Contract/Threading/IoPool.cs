@@ -639,6 +639,23 @@ public sealed class IoPool : IIoPool, IDisposable
               + "blocking lane thread(s) have not left their loops, so Disposed has not been published";
     }
 
+    /// <summary>
+    /// The ledger entry for an <see cref="InvokeBlocking{T}"/> leaf whose work has RETURNED and whose
+    /// continuation is delivering the result or terminal to the subscriber, inside the leaf's admission
+    /// region (MeshWeaver#8791). Reported under the work's own site plus <see cref="SubscriberDeliverySuffix"/>.
+    /// </summary>
+    /// <param name="Work">The leaf's work delegate, whose site names the operation being delivered.</param>
+    private sealed record SubscriberDelivery(object Work);
+
+    /// <summary>
+    /// What a residual appends to the work's site when the pool is held by the SUBSCRIBER's handling of a
+    /// finished leaf's result, not by the leaf itself — so the report never reads "fix the leaf" when the
+    /// frame to fix is the subscriber's (MeshWeaver#8791).
+    /// </summary>
+    internal const string SubscriberDeliverySuffix =
+        "→ delivering its result to the subscriber (the work returned; the subscriber's OnNext/OnCompleted/OnError "
+        + "is running inside the leaf's admission region)";
+
     /// <summary>What a leaf's opener reads as when <see cref="CaptureLeafOpeners"/> is off.</summary>
     internal const string UncapturedOpener = "(not captured — IoPoolOptions.CaptureLeafOpeners is off)";
 
@@ -646,6 +663,8 @@ public sealed class IoPool : IIoPool, IDisposable
     // subscribe path's observable) can only offer its type, which still says WHICH chain is stuck.
     private static string SiteOf(object work)
     {
+        if (work is SubscriberDelivery delivery)
+            return $"{SiteOf(delivery.Work)} {SubscriberDeliverySuffix}";
         if (work is Delegate del)
         {
             var m = del.Method;
@@ -1373,6 +1392,21 @@ public sealed class IoPool : IIoPool, IDisposable
                     }, cts.Token)
                     .ContinueWith(t =>
                     {
+                        // 🚨 THE DELIVERY IS A LEAF TOO — MeshWeaver#8791. This continuation hands the
+                        // result (or the terminal) to the SUBSCRIBER while it still holds the leaf's
+                        // admission region — deliberately, see the cancelled arm below: a delivery made
+                        // inside the region happens strictly before Disposed fires. But the work's own
+                        // ledger entry was retired in the delegate's finally, so for as long as the
+                        // subscriber's OnNext/OnCompleted/OnError runs, the pool holds a region that NO
+                        // leaf accounts for. A subscriber that blocks there (a lock, a synchronous wait)
+                        // held FileSystem's Disposed past the 30 s silo join three times on two
+                        // instances, and the only report the join could give was the anonymous
+                        // "no leaf and no cancel is in flight, yet 1 admission region(s) are still
+                        // open". Ledgered as a SYNCHRONOUS leaf on the delivering thread, the same
+                        // expiry now names the work whose result is being delivered and the thread, and
+                        // the silo teardown reads that thread's stack (#7277) — the blocking frame of the
+                        // subscriber, which is the code to fix.
+                        var delivery = EnterLeaf(new SubscriberDelivery(work), opener, synchronous: true);
                         try
                         {
                             if (t.IsCanceled)
@@ -1456,6 +1490,9 @@ public sealed class IoPool : IIoPool, IDisposable
                         }
                         finally
                         {
+                            // Retired BEFORE the region: the residual must never read a released region
+                            // as still delivering.
+                            LeaveLeaf(delivery);
                             // Unconditional and idempotent: this continuation is the ONE place
                             // reached whether the delegate ran, faulted, or was cancelled before the
                             // scheduler ever granted it a slot — and that last case is the one that
