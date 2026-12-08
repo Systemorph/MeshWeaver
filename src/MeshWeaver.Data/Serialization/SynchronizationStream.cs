@@ -277,8 +277,12 @@ public record SynchronizationStream<TStream> : ISynchronizationStream<TStream>, 
     /// <para>The hub registration is KEPT as a backstop — this composite is hooked onto the hub once,
     /// so a hub that tears down WITHOUT the stream being disposed still releases everything.
     /// <see cref="CompositeDisposable"/> is idempotent, so the two paths cannot double-dispose.</para>
+    ///
+    /// <para>A <see cref="TrackedCompositeDisposable"/> (Rx's contract, plus the entry it is disposing)
+    /// so a 7314 verdict on this stream's <c>sync/{id}</c> hub names the blocking ENTRY, not the
+    /// container (triage finding fb-5fda895c).</para>
     /// </summary>
-    private readonly CompositeDisposable streamDisposables = new();
+    private readonly TrackedCompositeDisposable streamDisposables = new();
 
     /// <summary>0 until the composite above has been hooked onto the hub's own disposal (once).</summary>
     private int hubDisposalHooked;

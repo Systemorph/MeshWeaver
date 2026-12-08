@@ -535,6 +535,49 @@ produce it. `ShutDownPhaseStallVerdictTest` builds both shapes. One is an owner 
 parks inside its walk; the other is a hub parked in a reactive dispose action. The test asserts on
 the emitted verdicts.
 
+### A stream's composite names its blocking ENTRY (fb-5fda895c)
+
+The #6883 naming stopped one level too high. A synchronization stream registers its whole lifetime
+on its `sync/{id}` hub as ONE composite (`SynchronizationStream.streamDisposables`, with the remote
+keep-alive composite nested inside it). Builds carrying #8713 still logged 7314 on `sync/*` hubs,
+eleven at once on one pod on 2026-12-03 and again on 2026-12-04, each for 16 s then 24 s, and every
+line read `DisposingRegistrant(System.Reactive.Disposables.CompositeDisposable, …)`. That names a type
+with dozens of instances and no line to open.
+
+Both composites are now a `TrackedCompositeDisposable` (`MeshWeaver.Messaging`). It records the entry
+it is disposing, and the registrant description appends it whenever a registrant reports one
+(`IReportsRunningDisposal`). The line reads:
+
+```
+DisposingRegistrant(MeshWeaver.Messaging.TrackedCompositeDisposable → entry 2/4: MeshWeaver.Messaging.TrackedCompositeDisposable, 16004ms → entry 2/2: System.Reactive.Disposables.AnonymousDisposable(My.Type.MyCleanup), 16004ms, 16004ms)
+```
+
+`entry i/n` is the entry's position, which is the order it was added in. An entry is named by its type
+and the first delegate field it holds. `Disposable.Create(action)` and `MeshWeaver.Utils.AnonymousDisposable`
+keep their action in such a field, so for them the name is exact. For a type that holds several
+delegates it is a heuristic, so read the type beside it. The name is read before the entry runs,
+because Rx's anonymous disposable clears its action as it runs it.
+
+🚨 **It keeps Rx's contract, because callers depend on it.** `IsDisposed` turns true *before* any entry
+is disposed, `Add` on a disposed composite disposes the item on the spot, and `Remove` disposes what it
+removes and does nothing on a disposed composite. The first attempt walked a registered Rx composite
+entry by entry from the hub with `Remove`. That left `IsDisposed` false while the entries ran, and
+`OwnedConnectionExtensions.Register` reads it from inside an entry to tell an owner release from a
+terminated chain. A subscriber waiting on an in-flight content collection then never got its
+terminal (`InFlightCollectionReleasedWithItsHubTest`, 3/3 red locally). `TrackedCompositeDisposableTest`
+pins each rule against Rx's own type. One difference is deliberate: an entry that throws does not end
+the walk. Every entry still runs, and the fault is rethrown afterwards. Rx ended on the first throw and
+skipped every entry after it.
+
+`ShutDownPhaseStallVerdictTest.ABlockingEntryOfARegisteredComposite_IsNamed_AndEveryEntryRunsOnce`
+builds the stream's shape and asserts the name, the order and that every entry ran exactly once.
+With Rx's composite it fails on the name.
+
+**Not established yet.** Which entry blocked in the 2026-12-03/04 sightings, and what it waited on.
+Read from code, no entry the stream registers waits synchronously. The next 7314 on a `sync/*` hub
+names it. A composite registered elsewhere still prints its type only: switch it to the tracked
+composite where a stall shows it.
+
 ---
 
 ## The order to read a 7313 / 7316 in
