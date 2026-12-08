@@ -712,6 +712,22 @@ says which of the two remaining holds it is: an admission region still open, or 
 not yet out of their loops. A residual is never an anonymous zero. Pinned by
 `IoPoolSiloTeardownTest.WhenTheJoinExpiresOverAParkedCancel_TheReportNamesTheCancelAndTheFrameItIsParkedIn`.
 
+**An open region with no leaf was a SUBSCRIBER holding a finished leaf's delivery (#8791).**
+`InvokeBlocking`'s continuation hands the result (or the terminal) to the subscriber while it still
+holds the leaf's admission region — on purpose, so a delivery happens strictly before `Disposed`
+fires — but the work's ledger entry is retired in the delegate's `finally`, before that delivery. A
+subscriber whose `OnNext` blocked (a lock, a synchronous wait) therefore held the pool's `Disposed`
+with nothing in the ledger, and the silo join could only say
+`FileSystem=0 [IoPool: no leaf and no cancel is in flight, yet 1 admission region(s) are still open …]`
+— three production occurrences (2026-12-06 and 2026-12-08, two instances, each a pod stop during a
+roll, each the full 30 s budget). The delivery is now its own SYNCHRONOUS ledger entry on the
+delivering thread, reported as the work's site followed by `→ delivering its result to the subscriber`,
+so the expiry names the operation and the stack capture prints the subscriber's blocking frame — the
+code to fix. The expiry stays an Error: the silo really does release over a thread still running
+subscriber code. Pinned by
+`IoPoolSiloTeardownTest.WhenASubscriberBlocksOnAFinishedLeafsResult_TheReportNamesTheDelivery`, which
+reproduces the production report byte for byte without the fix.
+
 **What parked a cancel — before #7968.** Cancelling the pool token runs, inline on the `IoPool-cancel`
 thread, one callback per live `SubscribeThroughPool` subscription. Until #7968 that callback was
 `inner.Dispose(); observer.OnCompleted();` — the subscription's whole downstream teardown — and the
