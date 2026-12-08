@@ -304,6 +304,22 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
                             this.GetPrimaryKeyString());
                     HandOffTheAddress();
                 }
+                // MeshWeaver#8765: this replica runs a platform BELOW the floor of the hub's NodeType package,
+                // so the activation can only serve the below-floor card. Hand it to a silo of a newer build
+                // as soon as one is Active — not when this pod drains. Re-checked every tick while no such
+                // silo is Active; latched once a target is asked for, like the drain hand-off.
+                else if (MustLeaveBelowFloor())
+                {
+                    var target = AnotherActiveSilo(otherBuildOnly: true);
+                    if (target is not null && Interlocked.Exchange(ref _belowFloorReported, 1) == 0)
+                        logger.LogWarning(
+                            "Grain {GrainId}: this replica (build {Build}) is below the platform floor of the hub's "
+                            + "NodeType package and serves only the below-floor diagnosis — handing it to silo "
+                            + "{Target} of a newer build now, not when this pod drains (MeshWeaver#8765)",
+                            this.GetPrimaryKeyString(), PlatformBuildInfo.PlatformVersion, target);
+                    if (target is not null)
+                        HandOffTheAddress(target);
+                }
                 return Task.CompletedTask;
             },
             new GrainTimerCreationOptions
@@ -1597,6 +1613,19 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
         && signal.MustLeave(built.Address);
 
     /// <summary>
+    /// True when this activation's hub is bound to a NodeType THIS process is below the package floor of
+    /// (<see cref="HostDrainExtensions.LeaveWhenBelowFloor"/>, MeshWeaver#8765): it serves only the
+    /// diagnosis card here, and a silo of a newer build would serve the type.
+    /// </summary>
+    private bool MustLeaveBelowFloor() =>
+        _hub is { } built
+        && built.ServiceProvider.GetService(typeof(HostDrainSignal)) is HostDrainSignal signal
+        && signal.IsBelowFloor(built.Address);
+
+    /// <summary>0 until this activation has reported its below-floor hand-off — once per activation.</summary>
+    private int _belowFloorReported;
+
+    /// <summary>
     /// True when a delivery to this drain-bound singleton must be REFUSED rather than served: drain has
     /// begun AND the activation can actually leave — a hand-off is already under way, or another silo is
     /// Active and not draining to take it (#6092 review, #6865). With nowhere to go (a single-pod
@@ -1646,11 +1675,11 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
     /// once without a preStop drain announce nothing, and there the hop is bounded and loud as
     /// before.</para>
     /// </summary>
-    private void HandOffTheAddress()
+    private void HandOffTheAddress(SiloAddress? chosen = null)
     {
         if (_deactivated || Volatile.Read(ref _handOffRequested) != 0)
             return;
-        var target = AnotherActiveSilo();
+        var target = chosen ?? AnotherActiveSilo();
         if (target is null)
         {
             // Not latched: a survivor may still be joining, and the next refusal asks again.
@@ -1706,7 +1735,11 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
     /// draining pods had no reason to agree.</para>
     /// </summary>
     /// <returns>The target silo, or <c>null</c>.</returns>
-    private SiloAddress? AnotherActiveSilo()
+    /// <param name="otherBuildOnly">
+    /// True for a below-floor hand-off (MeshWeaver#8765): the target must be of the replacement cohort AND
+    /// of a build other than this process's own — moving to a silo of the same build cannot meet the floor.
+    /// </param>
+    private SiloAddress? AnotherActiveSilo(bool otherBuildOnly = false)
     {
         var membership = ServiceProvider.GetService<IClusterMembershipService>();
         var local = ServiceProvider.GetService<ILocalSiloDetails>()?.SiloAddress;
@@ -1717,14 +1750,16 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
         // taking over, never to one of the build that is leaving — see DrainHandOffTarget.Choose.
         var manifest = ServiceProvider.GetService<IClusterManifestProvider>()?.Current;
         var grainType = this.GetGrainId().Type;
-        return DrainHandOffTarget.Choose(
-            this.GetPrimaryKeyString(),
-            membership.CurrentSnapshot.Members.Values
-                .Where(m => m.Status == SiloStatus.Active
-                            && !m.SiloAddress.Equals(local)
-                            && draining?.Contains(m.SiloAddress) != true)
-                .Select(m => m.SiloAddress),
-            silo => PlatformBuildGrainPropertyAttribute.BuildOf(manifest, silo, grainType));
+        var candidates = membership.CurrentSnapshot.Members.Values
+            .Where(m => m.Status == SiloStatus.Active
+                        && !m.SiloAddress.Equals(local)
+                        && draining?.Contains(m.SiloAddress) != true)
+            .Select(m => m.SiloAddress);
+        string? BuildOf(SiloAddress silo) => PlatformBuildGrainPropertyAttribute.BuildOf(manifest, silo, grainType);
+        return otherBuildOnly
+            ? DrainHandOffTarget.ChooseAnotherBuild(
+                this.GetPrimaryKeyString(), candidates, BuildOf, PlatformBuildInfo.PlatformVersion)
+            : DrainHandOffTarget.Choose(this.GetPrimaryKeyString(), candidates, BuildOf);
     }
 
     /// <summary>
