@@ -269,4 +269,33 @@ public class BuildDeliveryHoldTest
     public void AnUnknownMembershipHold_WithNothingToServe_IsNull_SoTheGateParks()
         => BuildDeliveryHold.SettleUnknownMembership(AuthoredWithAUsableBuild(), hasUsableBuild: false, "x")
             .Should().BeNull();
+
+    /// <summary>
+    /// 🚨 A too-far-behind refusal is said at Error once per hold: re-settling a record that already
+    /// carries the same refusal (same kind, same adopted and current module versions) is a repeat,
+    /// while entering a hold, changing its kind, or the source moving again is new — measured on the
+    /// public instance, one untracked partition's types re-said the same refusal at Error on every
+    /// re-check for a week.
+    /// </summary>
+    [Fact]
+    public void AnUnchangedHold_IsARepeat_AnyMoveIsNew()
+    {
+        var refused = SourceMovedPast("4.62.0", "4.68.0", BuildProvenance.AdoptionRefused);
+        BuildDeliveryHold.IsUnchangedHold(refused, refused with { CompilationStatus = CompilationStatus.Error })
+            .Should().BeTrue();
+
+        // Entering the hold from a serving build.
+        BuildDeliveryHold.IsUnchangedHold(SourceMovedPast("4.62.0", "4.68.0"), refused).Should().BeFalse();
+        // No record read.
+        BuildDeliveryHold.IsUnchangedHold(null, refused).Should().BeFalse();
+        // The source moved again.
+        BuildDeliveryHold.IsUnchangedHold(refused, refused with { CurrentModuleVersion = "4.69.0" }).Should().BeFalse();
+        // Another build adopted.
+        BuildDeliveryHold.IsUnchangedHold(refused, refused with { AdoptedModuleVersion = "4.63.0" }).Should().BeFalse();
+        // The hold changed kind (serving → refused).
+        BuildDeliveryHold.IsUnchangedHold(SourceMovedPast("4.62.0", "4.68.0", BuildProvenance.StaleAdopted), refused)
+            .Should().BeFalse();
+        // Leaving the hold.
+        BuildDeliveryHold.IsUnchangedHold(refused, SourceMovedPast("4.68.0", "4.68.0")).Should().BeFalse();
+    }
 }
