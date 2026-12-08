@@ -289,6 +289,13 @@ Controls.MeshSearch
   node field behind every other column (`description`, `lastModified`, …), so the view adds them to
   a hidden query whose own `select:` leaves them out (a `select:` without `content` yields nodes
   whose Content is null — the cells would silently stay empty).
+- **A cell that holds a node PATH shows that node's NAME** when its column says so:
+  `new MeshSearchColumn("Country", "content.country") { ShowsNodeName = true }`. The view collects
+  the distinct paths those columns hold on screen, reads their names in ONE query
+  (`path:("a" OR "b") scope:exact`), keeps them for the life of the view, and shows the path's last
+  segment (`MeshSearchColumn.PathFallbackName` — `Crm/Country/CH` ⇒ `CH`) while the read is out or
+  when a path cannot be read. The tooltip carries the same name. Sorting still orders by the stored
+  path — the store has no name to sort by.
 - **A selector with a hyphen** (`content.policy-id`) sorts ascending as `sort:content.policy-id-asc`:
   the parser reads the text after the last hyphen as the direction.
 
@@ -325,6 +332,13 @@ Controls.Catalog("Clients", "nodeType:Crm/Client is:main", "Card", new CatalogSo
 - **Table keeps the grouping.** A grouped view (`Grouped` + `WithGroupBy`) switched to Table shows
   one table per section, with the same counts — the reader trades cards for rows, not the
   analysis for a flat list.
+- **Named group-by choices.** By default the view-options bar's *Group by* offers None, Type,
+  Namespace and Category. A control that knows its records declares what is worth grouping by
+  instead: `.WithGroupOptions(new MeshSearchGroupOption("Client", "namespace") { ShowsNodeName = true },
+  new MeshSearchGroupOption("State", "content.state"))`. The dropdown then offers None plus exactly
+  these, by label; each `Property` is a selector read like a column's `Field`, and a
+  `ShowsNodeName` option heads each section with the node's name rather than its path. A
+  `WithGroupBy` that equals an option's property shows as that option.
 - **Per scope.** `MeshSearchScopeTab.ViewModes` replaces the control-level set while that scope is
   active, next to the scope's own `Columns`.
 - The resolution is the pure `MeshSearchViewModes` (`Offered`, `Resolve`, `Label`, `Parse`), so

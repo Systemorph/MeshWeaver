@@ -86,6 +86,26 @@ public enum MeshSearchRenderMode
 public record MeshSearchSortOption(string Label, string Query);
 
 /// <summary>
+/// One NAMED choice of the view-options "Group by" dropdown: the <paramref name="Label"/> a reader
+/// sees ("Client", "State") and the <paramref name="Property"/> the results are grouped by — a
+/// query-language selector, read the way a <see cref="MeshSearchColumn.Field"/> is (<c>namespace</c>,
+/// <c>content.state</c>). Declared with <see cref="MeshSearchControl.WithGroupOptions"/>; when a control
+/// declares any, the dropdown offers "None" plus exactly these, instead of the generic Type / Namespace /
+/// Category choices.
+/// </summary>
+/// <param name="Label">The dropdown entry. Authored, so it renders as authored.</param>
+/// <param name="Property">The selector the sections are formed by, e.g. <c>namespace</c> or <c>content.state</c>.</param>
+public record MeshSearchGroupOption(string Label, string Property)
+{
+    /// <summary>
+    /// The grouped value is a NODE PATH (a deal's <c>namespace</c> is its client): each section header
+    /// shows that node's name, resolved the same way a <see cref="MeshSearchColumn.ShowsNodeName"/> cell
+    /// is. Default false.
+    /// </summary>
+    public bool ShowsNodeName { get; init; }
+}
+
+/// <summary>
 /// One SCOPE tab of a search surface — a display <paramref name="Label"/> and the scope's hidden
 /// <paramref name="Query"/>, rendered as a tab strip above the search header. Switching scopes
 /// swaps only the hidden query (and, when <see cref="SortOptions"/> is set, the sort choices)
@@ -258,7 +278,8 @@ public record MeshSearchControl()
 
     /// <summary>
     /// Whether to show the discreet view-options bar above the results (default false).
-    /// When true, a small "Group by" combobox (None / Type / Namespace / Category) and a
+    /// When true, a small "Group by" combobox (None / Type / Namespace / Category, or the control's
+    /// own <see cref="GroupOptions"/>) and a
     /// display menu (show/hide the search bar and section counts) are rendered. Opt-in so
     /// the many embedded usages of the search control are unaffected. Only meaningful for
     /// the Flat and Grouped render modes.
@@ -289,6 +310,14 @@ public record MeshSearchControl()
     /// column.
     /// </summary>
     public IReadOnlyList<MeshSearchColumn>? Columns { get; init; }
+
+    /// <summary>
+    /// The named choices of the view-options "Group by" dropdown (see <see cref="MeshSearchGroupOption"/>),
+    /// in order; the dropdown adds "None" in front. Null or empty: the generic choices (Type, Namespace,
+    /// Category), as before. A configured <see cref="GroupingConfig.GroupByProperty"/> that equals an
+    /// option's <see cref="MeshSearchGroupOption.Property"/> is shown as that option.
+    /// </summary>
+    public IReadOnlyList<MeshSearchGroupOption>? GroupOptions { get; init; }
 
     /// <summary>
     /// Per-NodeType presentation of a catalog grouped by type: each entry names a type that DECLARES
@@ -584,6 +613,12 @@ public record MeshSearchControl()
         // A snapshot, never the caller's array: replacing an element afterwards must not reach
         // back into a control value that has already been built.
         this with { Columns = System.Collections.Immutable.ImmutableArray.Create(columns) };
+
+    /// <summary>Returns a copy whose "Group by" dropdown offers <paramref name="options"/> (see <see cref="GroupOptions"/>).</summary>
+    /// <param name="options">The named group-by choices, in dropdown order.</param>
+    public MeshSearchControl WithGroupOptions(params MeshSearchGroupOption[] options) =>
+        // A snapshot, never the caller's array (see WithColumns).
+        this with { GroupOptions = System.Collections.Immutable.ImmutableArray.Create(options) };
 
     /// <summary>Returns a copy whose reader may switch between <paramref name="modes"/> (see
     /// <see cref="ViewModes"/>); the first is the default and becomes the <see cref="RenderMode"/>.</summary>
