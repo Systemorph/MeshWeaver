@@ -254,6 +254,31 @@ plain hash prefers an outgoing pod, a roll back picks the newest-started cohort 
 is lower, a single build gives the plain pick, unknown builds are eligible only when nothing is known,
 and the manifest reader reads only the published property. `PlatformBuildInTheGrainManifestTest`
 shows, in a real two-silo cluster, that each silo reads its peer's build from the manifest.
+
+### A below-floor activation leaves without waiting for a drain (#8765, second occurrence)
+
+The cohort rule governs only a DRAIN hand-off. On the public instance, 2026-12-08, a module generation
+that raised the Hosting package's platform floor went live at about 06:37Z while `Hosting/PlatformBuilds`
+lived on a pod of the outgoing build. That pod could not load `Hosting/PlatformBuildInbox` (`… requires
+platform ≥ 4.0.15142; this instance runs 4.0.15135`), so the activation served only the below-floor card.
+Each overlay self-heal recycled it, and the next delivery placed it again on the same pod
+(`[PreferLocalPlacement]`): four self-heals, "stuck AGAIN", and no pass from 06:32Z until that pod drained
+at 06:44Z, while two pods of the incoming build were `Active`. Every replica filed the sweep OVERDUE at
+06:42:32Z. Nothing was draining, so the drain hand-off never ran.
+
+The fix moves the decision to the replica that knows it cannot serve the type:
+
+- **The below-floor overlay marks its hub.** `WithBelowPackageFloorOverlay` adds
+  `HostDrainExtensions.LeaveWhenBelowFloor()`, which records the hub's address on the process's
+  `HostDrainSignal` (`MarkBelowFloor`) and clears it when the hub is disposed.
+- **The grain's drain-watch tick hands a marked address off.** It asks for a target of the replacement
+  cohort whose build is KNOWN and is not this process's own (`DrainHandOffTarget.ChooseAnotherBuild`),
+  logs one Warning naming the target, and migrates there. A silo of the same build is below the same
+  floor, and one of unknown build may be, so with no such silo the address stays and the tick asks again.
+
+Pinned by `BelowFloorActivationLeavesForANewerBuildTest`: the incident's cluster picks a replacement pod,
+same-build or unknown-build peers give no target, a replica of the newest build does not move to an older
+one, and the overlay marks its hub, unmarks it on dispose, and leaves unrelated hubs unmarked.
 - `DrainEndpointTest.TheFirstInPodDrainProbe_BeginsTermination_ForTheSingletonsToLeave` and
   `ADrainProbeFromOutsideThePod_Reports_ButNeverBeginsTermination`.
 

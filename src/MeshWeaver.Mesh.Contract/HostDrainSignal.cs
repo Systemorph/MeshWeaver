@@ -27,6 +27,7 @@ public sealed class HostDrainSignal : IDisposable
     private readonly ReplaySubject<Unit> began = new(1);
     private int begun;
     private ImmutableHashSet<string> relocating = ImmutableHashSet.Create<string>(StringComparer.Ordinal);
+    private ImmutableHashSet<string> belowFloor = ImmutableHashSet.Create<string>(StringComparer.Ordinal);
 
     /// <summary>True once termination has begun on this process.</summary>
     public bool Begun => Volatile.Read(ref begun) != 0;
@@ -58,6 +59,26 @@ public sealed class HostDrainSignal : IDisposable
     /// <param name="address">The hub's address.</param>
     public bool MustLeave(Address address) => Begun && Relocates(address);
 
+    /// <summary>
+    /// Records that THIS process cannot load the NodeType the hub at <paramref name="address"/> is bound to,
+    /// because the type's package declares a platform floor this process does not meet (MeshWeaver#8765,
+    /// #6195). Such an activation serves only the below-floor diagnosis card; it must move to a silo of a
+    /// NEWER build rather than wait here for a drain. Cleared by <see cref="ClearBelowFloor"/> when that
+    /// hub is disposed.
+    /// </summary>
+    /// <param name="address">The hub's address.</param>
+    public void MarkBelowFloor(Address address) =>
+        ImmutableInterlocked.Update(ref belowFloor, set => set.Add(address.ToString()));
+
+    /// <summary>Forgets a <see cref="MarkBelowFloor"/> mark — the hub that carried it is gone.</summary>
+    /// <param name="address">The hub's address.</param>
+    public void ClearBelowFloor(Address address) =>
+        ImmutableInterlocked.Update(ref belowFloor, set => set.Remove(address.ToString()));
+
+    /// <summary>True when the hub at <paramref name="address"/> cannot load its NodeType on this process.</summary>
+    /// <param name="address">The hub's address.</param>
+    public bool IsBelowFloor(Address address) => Volatile.Read(ref belowFloor).Contains(address.ToString());
+
     /// <inheritdoc />
     public void Dispose() => began.Dispose();
 }
@@ -76,5 +97,22 @@ public static class HostDrainExtensions
         {
             if (hub.ServiceProvider.GetService(typeof(HostDrainSignal)) is HostDrainSignal signal)
                 signal.Relocate(hub.Address);
+        });
+
+    /// <summary>
+    /// Marks this hub as bound to a NodeType THIS process is below the package floor of (MeshWeaver#8765):
+    /// the hosting grain hands its address to a silo of a newer build as soon as one is Active, instead of
+    /// serving the below-floor diagnosis from here until this pod drains. The mark lives as long as the
+    /// hub. Monolith: a no-op (one process, nowhere to go).
+    /// </summary>
+    /// <param name="config">The hub configuration.</param>
+    public static MessageHubConfiguration LeaveWhenBelowFloor(this MessageHubConfiguration config) =>
+        config.WithInitialization(hub =>
+        {
+            if (hub.ServiceProvider.GetService(typeof(HostDrainSignal)) is not HostDrainSignal signal)
+                return;
+            var address = hub.Address;
+            signal.MarkBelowFloor(address);
+            hub.RegisterForDisposal(_ => signal.ClearBelowFloor(address));
         });
 }

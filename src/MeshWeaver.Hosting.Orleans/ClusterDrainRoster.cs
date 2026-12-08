@@ -138,6 +138,37 @@ internal static class DrainHandOffTarget
         return Rank(key, known.Where(c => string.Equals(c.Build, cohort, StringComparison.Ordinal)).Select(c => c.Silo));
     }
 
+    /// <summary>
+    /// The hand-off target for an activation whose NodeType THIS process cannot load because it is below
+    /// the type's package floor (MeshWeaver#8765): the <see cref="Choose(string, IEnumerable{SiloAddress}, Func{SiloAddress, string?})"/>
+    /// pick, but only when that silo's build is KNOWN and differs from <paramref name="localBuild"/>.
+    /// Otherwise <c>null</c> — the address stays: a silo of the same build is below the same floor, and a
+    /// silo of an unknown build may be too, so moving there would only repeat the stall somewhere else.
+    ///
+    /// <para>Measured on the public instance 2026-12-08: a module generation raising the Hosting package's
+    /// floor went live while the fleet-watch sweeper's address lived on an outgoing-build pod. It could not
+    /// load its type there, every self-heal recycle re-placed it on that same pod, and the sweep stood still
+    /// from 06:32Z to 06:44Z — until that pod drained — while two replacement pods were Active.</para>
+    /// </summary>
+    /// <param name="key">The grain key being handed off.</param>
+    /// <param name="candidates">The silos it may go to (Active, not draining, not this one).</param>
+    /// <param name="buildOf">The platform build a silo runs, or <c>null</c> when it publishes none.</param>
+    /// <param name="localBuild">The build this process runs.</param>
+    /// <returns>The target silo, or <c>null</c>.</returns>
+    public static SiloAddress? ChooseAnotherBuild(
+        string key, IEnumerable<SiloAddress> candidates, Func<SiloAddress, string?> buildOf, string localBuild)
+    {
+        // A process that cannot name its own build cannot tell "newer" from "the same": stay.
+        if (string.IsNullOrWhiteSpace(localBuild))
+            return null;
+        var target = Choose(key, candidates, buildOf);
+        return target is not null
+               && buildOf(target) is { } build
+               && !string.Equals(build, localBuild, StringComparison.Ordinal)
+            ? target
+            : null;
+    }
+
     private static SiloAddress? Rank(string key, IEnumerable<SiloAddress> candidates) =>
         candidates
             .Select(silo => (Silo: silo, Identity: silo.ToParsableString()))
