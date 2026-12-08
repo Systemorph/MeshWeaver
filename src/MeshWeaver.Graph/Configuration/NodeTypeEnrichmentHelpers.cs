@@ -2416,7 +2416,12 @@ internal static class NodeTypeEnrichmentHelpers
             + $"'{nodeType}' ({bytes}): {unmet}",
             ErrorType.CompilationFailed,
             nodeType);
-        return node with { HubConfiguration = config => overlay(config).Set(nack) };
+        // 🚨 MeshWeaver#8765: the activation must not STAY on a replica below the floor. A replica that
+        // meets it serves the type; this one can only show the card. Marked, the hosting grain hands the
+        // address to a silo of a newer build as soon as one is Active — before, it sat here until this pod
+        // drained (the fleet-watch sweep stood still ~12 min on 2026-12-08 06:32–06:44Z while two
+        // replacement pods were Active), and every self-heal recycle re-placed it on the same replica.
+        return node with { HubConfiguration = config => overlay(config).Set(nack).LeaveWhenBelowFloor() };
     }
 
     /// <summary>Localization key for the below-package-floor overlay's lead-in.</summary>
