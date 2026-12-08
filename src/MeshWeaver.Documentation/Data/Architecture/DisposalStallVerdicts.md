@@ -535,6 +535,44 @@ produce it. `ShutDownPhaseStallVerdictTest` builds both shapes. One is an owner 
 parks inside its walk; the other is a hub parked in a reactive dispose action. The test asserts on
 the emitted verdicts.
 
+### A registered composite is walked entry by entry, so its blocking ENTRY is named (fb-5fda895c)
+
+The #6883 naming stopped one level too high. A synchronization stream registers its whole lifetime
+on its `sync/{id}` hub as ONE `CompositeDisposable` (`SynchronizationStream.streamDisposables`, with
+the remote keep-alive composite nested inside it). Builds carrying #8713 still logged 7314 on
+`sync/*` hubs, eleven at once on one pod on 2026-12-03 and again on 2026-12-04, each for 16 s then
+24 s, and every line read `DisposingRegistrant(System.Reactive.Disposables.CompositeDisposable, …)`.
+That names a type with dozens of instances and no line to open.
+
+On the registrant walk a registered composite is no longer disposed whole. The walk disposes it one
+entry at a time, in its order, and pushes each entry on the same stack while it runs, recursing into
+nested composites up to four levels deep. The line now reads, innermost first:
+
+```
+DisposingRegistrant(System.Reactive.Disposables.CompositeDisposable entry 2/4: System.Reactive.Disposables.CompositeDisposable entry 2/2: System.Reactive.Disposables.AnonymousDisposable(My.Type.MyCleanup), 16002ms)
+```
+
+`entry i/n` is the entry's position in its composite, which is its registration order. An entry is
+described by the delegate it was built from (`Disposable.Create(action)` and the framework's own
+anonymous disposables keep the action in a field, read just before the entry runs because Rx clears
+it as it runs). Other entries are described by their type, which for an Rx operator's subscription
+names the operator.
+
+The cleanups are the same and run in the same order. `composite.Remove(entry)` disposes what it
+removes, and it disposes nothing for an entry another thread already removed or a composite another
+thread already disposed, so a racing `stream.Dispose()` cannot run an entry twice. The composite is
+disposed last, which also disposes anything added while the walk ran. One behaviour changes, and on
+purpose: an entry that throws is logged as `[DISPOSE-REGISTRANT]` with its position and the walk goes
+on. Rx's own `Dispose` ended on the first throw and skipped every entry after it. Composites with more
+than 1,024 entries are disposed whole, because `Remove` is linear. `ShutDownPhaseStallVerdictTest
+.ABlockingEntryOfARegisteredComposite_IsNamed_AndEveryEntryRunsOnce` builds the stream's shape and
+asserts the name, the order and that every entry ran exactly once. On the previous revision it fails
+on the name.
+
+**Not established yet.** Which entry blocked in the 2026-12-03/04 sightings, and what it waited on.
+Read from code, no entry the stream registers waits synchronously. The next 7314 on a `sync/*` hub
+names it.
+
 ---
 
 ## The order to read a 7313 / 7316 in

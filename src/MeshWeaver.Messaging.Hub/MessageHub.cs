@@ -3737,7 +3737,7 @@ public sealed class MessageHub : IMessageHub
         return step.Step switch
         {
             ShutDownSteps.RegistrantWalk when running is not null =>
-                $"It is in the registrant walk, and the registered cleanup {running.Registrant.Describe()} has "
+                $"It is in the registrant walk, and the registered cleanup {running.Name()} has "
                 + $"been disposing for {(long)Stopwatch.GetElapsedTime(running.StartedAt).TotalMilliseconds}ms: "
                 + "its Dispose is what blocks — find what it waits on (a lock, a synchronous wait, a teardown "
                 + "joining a turn this block is itself occupying). Registrants=0 below is expected: the "
@@ -3779,7 +3779,7 @@ public sealed class MessageHub : IMessageHub
     /// <param name="blockers">The same stack snapshot the caller described the innermost entry from.</param>
     private static string DescribeOuterRegistrants(ImmutableStack<RegistrantOnBlock> blockers)
     {
-        var outer = blockers.Skip(1).Select(r => r.Registrant.Describe()).ToArray();
+        var outer = blockers.Skip(1).Select(r => r.Name()).ToArray();
         return outer.Length == 0
             ? string.Empty
             : $" It is nested inside the cleanup(s) [{string.Join(" ← ", outer)}], each still running.";
@@ -3912,8 +3912,16 @@ public sealed class MessageHub : IMessageHub
             var onWalk = Volatile.Read(ref hub.walkThreadId) == Environment.CurrentManagedThreadId;
             var outer = hub.registrantsOnBlock;
             if (onWalk)
-                hub.registrantsOnBlock = outer.Push(new RegistrantOnBlock(this, Stopwatch.GetTimestamp()));
-            try { registrant.Dispose(); }
+                hub.registrantsOnBlock = outer.Push(new RegistrantOnBlock(Describe, Stopwatch.GetTimestamp()));
+            try
+            {
+                // A registered COMPOSITE is walked entry by entry on the walk, so a blocking entry is
+                // named rather than the composite's type (see DisposeCompositeEntryByEntry).
+                if (onWalk && registrant is System.Reactive.Disposables.CompositeDisposable composite)
+                    hub.DisposeCompositeEntryByEntry(composite, Describe, depth: 1);
+                else
+                    registrant.Dispose();
+            }
             catch (Exception e)
             {
                 // 🚨 The EXCEPTION, not its ToString(): a registrant that throws here is a bug in
@@ -3932,6 +3940,114 @@ public sealed class MessageHub : IMessageHub
                 if (onWalk)
                     hub.registrantsOnBlock = outer;
             }
+        }
+    }
+
+    /// <summary>How deep a registered composite's nested composites are walked entry by entry.</summary>
+    private const int MaxCompositeWalkDepth = 4;
+
+    /// <summary>Above this many entries a composite is disposed whole: <c>Remove</c> is linear.</summary>
+    private const int MaxCompositeWalkEntries = 1024;
+
+    /// <summary>
+    /// Disposes a registered <see cref="System.Reactive.Disposables.CompositeDisposable"/> ONE ENTRY AT
+    /// A TIME on the registrant walk, pushing each entry on <see cref="registrantsOnBlock"/> while it
+    /// runs, so a 7314 verdict names the ENTRY that blocks instead of the composite.
+    ///
+    /// <para>🚨 <b>Why (fb-5fda895c, after #6888).</b> A synchronization stream registers its whole
+    /// lifetime — keep-alive, owner subscription, unsubscribe announcement, forwarding legs — as ONE
+    /// composite on its <c>sync/{id}</c> hub. Production's 7314s then read
+    /// <c>DisposingRegistrant(System.Reactive.Disposables.CompositeDisposable, 16003ms)</c> on eleven
+    /// hubs at once, for 16 s and then 24 s, and named nothing a reader could open.</para>
+    ///
+    /// <para><b>Same cleanups, same order, each exactly once.</b> Each entry is disposed by
+    /// <c>composite.Remove(entry)</c>, which disposes what it removes and returns <c>false</c> — disposing
+    /// nothing — for an entry another thread already removed or a composite another thread already
+    /// disposed, so a racing disposer cannot run an entry twice. The composite itself is disposed last,
+    /// which also disposes anything added while the walk ran. Nested composites are walked the same way
+    /// (to <see cref="MaxCompositeWalkDepth"/>) before they are removed from their parent. An entry that
+    /// throws is named and the walk continues, as for the hub's own registrants (Rx's composite ended
+    /// the walk on the first throw and skipped every entry after it).</para>
+    /// </summary>
+    /// <param name="composite">The registered composite.</param>
+    /// <param name="owner">Describes the cleanup the composite belongs to.</param>
+    /// <param name="depth">The nesting depth, 1 for a composite registered on the hub itself.</param>
+    private void DisposeCompositeEntryByEntry(
+        System.Reactive.Disposables.CompositeDisposable composite, Func<string> owner, int depth)
+    {
+        // CopyTo snapshots under the composite's own lock; a disposed composite copies nothing.
+        var entries = composite.Where(e => e is not null).ToArray();
+        if (entries.Length > MaxCompositeWalkEntries)
+        {
+            composite.Dispose();
+            return;
+        }
+        for (var i = 0; i < entries.Length; i++)
+        {
+            var entry = entries[i];
+            var index = i + 1;
+            // Read BEFORE the entry is disposed: Rx's anonymous disposable nulls its action as it runs
+            // it, so a description taken when the verdict is written would have lost the delegate.
+            var entryName = DescribeDisposable(entry);
+            string Name() => $"{owner()} entry {index}/{entries.Length}: {entryName}";
+            var outer = registrantsOnBlock;
+            registrantsOnBlock = outer.Push(new RegistrantOnBlock(Name, Stopwatch.GetTimestamp()));
+            try
+            {
+                if (entry is System.Reactive.Disposables.CompositeDisposable nested
+                    && depth < MaxCompositeWalkDepth)
+                    DisposeCompositeEntryByEntry(nested, Name, depth + 1);
+                composite.Remove(entry);
+            }
+            catch (Exception e)
+            {
+                TryLog(LogLevel.Warning, e,
+                    "[DISPOSE-REGISTRANT] {Address}: a registered cleanup ({Registrant}) faulted. "
+                    + "The remaining cleanups still ran.",
+                    Address, Name());
+            }
+            finally
+            {
+                registrantsOnBlock = outer;
+            }
+        }
+        composite.Dispose();
+    }
+
+    /// <summary>
+    /// Names one entry of a registered composite for a stall verdict: a guarded registrant by its own
+    /// description, a nested composite by its type, and any other disposable by its type plus the
+    /// delegate it holds — <c>Disposable.Create(action)</c> and the framework's own anonymous
+    /// disposables keep the action in a field, and its declaring type and method are what a reader can
+    /// open. Taken just before the entry is disposed, because the anonymous disposable clears that field
+    /// as it runs; it costs one reflection read per entry of a registered composite, on the walk only.
+    /// </summary>
+    /// <param name="entry">The entry to describe.</param>
+    /// <returns>A one-line description; never null.</returns>
+    internal static string DescribeDisposable(IDisposable entry)
+    {
+        try
+        {
+            if (entry is GuardedRegistrant guarded)
+                return guarded.Describe();
+            var type = entry.GetType();
+            var typeName = type.FullName ?? type.Name;
+            for (var t = type; t is not null && t != typeof(object); t = t.BaseType)
+            {
+                foreach (var field in t.GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public
+                                                  | BindingFlags.DeclaredOnly))
+                {
+                    if (!typeof(Delegate).IsAssignableFrom(field.FieldType)
+                        || field.GetValue(entry) is not Delegate action)
+                        continue;
+                    return $"{typeName}({action.Method.DeclaringType?.FullName ?? "?"}.{action.Method.Name})";
+                }
+            }
+            return typeName;
+        }
+        catch (Exception e)
+        {
+            return $"{entry.GetType().FullName} (description failed: {e.GetType().Name})";
         }
     }
 
@@ -4093,7 +4209,7 @@ public sealed class MessageHub : IMessageHub
               .Append((long)Stopwatch.GetElapsedTime(step.StartedAt).TotalMilliseconds).Append("ms)");
         // Innermost first; an outer entry is a cleanup that registered the inner one while it ran.
         foreach (var running in registrantsOnBlock)
-            sb.Append(" DisposingRegistrant(").Append(running.Registrant.Describe()).Append(", ")
+            sb.Append(" DisposingRegistrant(").Append(running.Name()).Append(", ")
               .Append((long)Stopwatch.GetElapsedTime(running.StartedAt).TotalMilliseconds).Append("ms)");
         if (callbackOnBlock is { } callback)
             sb.Append(" ErroringCallback(").Append(callback.Describe()).Append(')');
@@ -5101,10 +5217,11 @@ public sealed class MessageHub : IMessageHub
     /// <param name="StartedAt">A <see cref="Stopwatch.GetTimestamp"/> reading.</param>
     private sealed record ShutDownStepMark(string Step, long StartedAt);
 
-    /// <summary>A registered cleanup that is disposing, and the timestamp it started at.</summary>
-    /// <param name="Registrant">The guarded registrant; described lazily, only when a verdict reads it.</param>
+    /// <summary>A registered cleanup (or one entry of a registered composite) that is disposing, and
+    /// the timestamp it started at.</summary>
+    /// <param name="Name">Describes the cleanup; invoked lazily, only when a verdict reads it.</param>
     /// <param name="StartedAt">A <see cref="Stopwatch.GetTimestamp"/> reading.</param>
-    private sealed record RegistrantOnBlock(GuardedRegistrant Registrant, long StartedAt);
+    private sealed record RegistrantOnBlock(Func<string> Name, long StartedAt);
 
     /// <summary>
     /// The steps of the ShutDown phase, in the order <c>HandleShutdownCore</c> runs them. A closed
