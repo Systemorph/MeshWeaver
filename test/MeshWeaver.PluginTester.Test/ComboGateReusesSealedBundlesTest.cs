@@ -272,6 +272,32 @@ public sealed class ComboGateReusesSealedBundlesTest : IDisposable
         Assert.Contains("compile cache: ON", log.ToString());
     }
 
+    /// <summary>🚨 The bake runs as the portal image's non-root user: the cache root and everything
+    /// restored under it must be writable by others, or the tester refuses the cache
+    /// (UnauthorizedAccessException on '/compile-cache/entries', run 48125819933) and stores nothing.</summary>
+    [Fact]
+    public void TheCompileCache_IsMadeWritableForTheContainersUser_RestoredEntriesIncluded()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "mw-plugin-test.dll"), Path.Combine(HostDir, "mw-plugin-test.dll"));
+        var cache = Path.Combine(scratch, "restored-cache");
+        var entries = Directory.CreateDirectory(Path.Combine(cache, "entries", "ab"));
+        var file = Path.Combine(entries.FullName, "entry.json");
+        File.WriteAllText(file, "{}");
+        const UnixFileMode ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        File.SetUnixFileMode(cache, ownerOnly);
+        File.SetUnixFileMode(entries.FullName, ownerOnly);
+        File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+        Assert.Equal(Path.GetFullPath(cache), DockerImageGate.CompileCacheMount(cache, HostDir));
+
+        foreach (var directory in new[] { cache, Path.Combine(cache, "entries"), entries.FullName })
+            Assert.True(File.GetUnixFileMode(directory).HasFlag(UnixFileMode.OtherWrite | UnixFileMode.OtherExecute),
+                $"'{directory}' is not writable by the container's user");
+        Assert.True(File.GetUnixFileMode(file).HasFlag(UnixFileMode.OtherWrite), "a restored entry is not writable by the container's user");
+    }
+
     /// <summary>A gate host whose tester declares nothing may predate <c>--compile-cache</c>: it is
     /// never handed the option (an unknown argument would kill the bake and land a NotVerifiable),
     /// and the log says why the cache is off.</summary>
