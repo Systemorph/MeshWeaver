@@ -422,4 +422,30 @@ public class CatalogAppTest
         Assert.Equal("Submissions", menu.Skin.ActiveTabId);
         Assert.Equal(["Menu"], app.Compose(NothingTyped, null, null, contributed).Areas.Select(a => a.Id?.ToString()));
     }
+
+    [Fact]
+    public void TheHostsMenuOrder_LeadsTheMenu_ContributedTabsIncluded()
+    {
+        var contributed = new Subject<IReadOnlyList<CatalogCategory>>();
+        var app = new CatalogApp()
+            .WithCategory("deals", "Opportunities", CatalogSearch.Of(Deals))
+            .WithCategory("attention", "Action needed", CatalogSearch.Of(Deals))
+            .WithCategory("clients", "Clients", CatalogSearch.Of(Clients))
+            .WithMenuOrder(["submissions", " Clients ", "", "no such tab", "CLIENTS"])
+            .WithoutQueryBar();
+        // A contributed tab's id is its contribution node's; the host may name it by its label.
+        CatalogCategory Tab(string id, string label) => new(id, label, []) { Body = Controls.Markdown(id) };
+
+        var sets = new List<string[]>();
+        app.MenuCategories(contributed).Subscribe(cs => sets.Add([.. cs.Select(c => c.Id)]), _ => { });
+        contributed.OnNext([Tab("EslSubmissions", "Submissions"), Tab("EslBook", "Book")]);
+
+        // Named first, in the host's order (a label or an id, any case); the rest keep their usual order.
+        Assert.Equal([["clients", "deals", "attention"], ["EslSubmissions", "clients", "deals", "attention", "EslBook"]], sets);
+        Assert.Equal(["submissions", "Clients", "no such tab", "CLIENTS"], app.MenuOrder);
+        Assert.Same(app.Categories, CatalogApp.Ordered(app.Categories, []));
+        // Without contributions (the shortcut render) the app's own tabs follow the order too.
+        var menu = CatalogApp.Menu(CatalogApp.Ordered(app.Categories, app.MenuOrder), NothingTyped, selected: null);
+        Assert.Equal(["clients", "deals", "attention"], menu.Areas.Select(a => a.Id?.ToString()));
+    }
 }
