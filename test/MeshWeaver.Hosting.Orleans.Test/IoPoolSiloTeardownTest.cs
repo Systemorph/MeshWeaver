@@ -300,6 +300,71 @@ public class IoPoolSiloTeardownTest
     }
 
     /// <summary>
+    /// 🚨 MeshWeaver#8791: the work RETURNED, but the SUBSCRIBER's handling of its result blocks. The
+    /// continuation delivers inside the leaf's admission region, so the pool's Disposed cannot fire and
+    /// the silo join expires — and before this fix the work's ledger entry was already retired, so the
+    /// expiry could only say "no leaf and no cancel is in flight, yet 1 admission region(s) are still
+    /// open" (three production occurrences on the FileSystem pool). The delivery is now its own
+    /// synchronous ledger entry: the report names the work being delivered and says the subscriber
+    /// holds it.
+    /// </summary>
+    [Fact(Timeout = 30000)]
+    public async Task WhenASubscriberBlocksOnAFinishedLeafsResult_TheReportNamesTheDelivery()
+    {
+        var registry = new IoPoolRegistry(new IoPoolOptions
+        {
+            SiloJoinBudget = TimeSpan.FromMilliseconds(300)
+        });
+        var services = new ServiceCollection();
+        services.AddSingleton(registry);
+        await using var provider = services.BuildServiceProvider();
+
+        var logger = new CapturingLogger();
+        var observer = (ILifecycleObserver)new IoPoolSiloTeardown(provider, logger);
+        await observer.OnStart(TestContext.Current.CancellationToken);
+
+        var delivering = new AsyncSubject<Unit>();
+        var release = 0;
+        using var leaf = registry.Get(IoPoolNames.FileSystem)
+            // The work itself returns at once and observes its token — it is not the fault.
+            .InvokeBlocking(ct => 42)
+            .Subscribe(_ =>
+            {
+                delivering.OnNext(Unit.Default);
+                delivering.OnCompleted();
+                // The SUBSCRIBER blocks while handling the result: that IS the fault under test.
+                SpinWait.SpinUntil(() => Volatile.Read(ref release) == 1, Budget);
+            }, _ => { });
+
+        try
+        {
+            await delivering.Should().Within(Budget).Emit(
+                "precondition: the subscriber must be inside its OnNext before the join is asked to wait");
+
+            await observer.OnStop(TestContext.Current.CancellationToken);
+
+            var expiry = logger.Entries.Should().ContainSingle(
+                e => e.Level == LogLevel.Error
+                     && e.Message.Contains("did not finish within", StringComparison.Ordinal),
+                "a delivery that holds the region keeps Disposed from firing — the expiry is real and stays an error")
+                .Subject;
+
+            expiry.Message.Should().Contain(IoPoolNames.FileSystem, "the report names the pool");
+            expiry.Message.Should().Contain("delivering its result or terminal to the subscriber",
+                "the report must say the SUBSCRIBER's delivery is what holds the pool, not an anonymous region");
+            expiry.Message.Should().Contain(
+                nameof(WhenASubscriberBlocksOnAFinishedLeafsResult_TheReportNamesTheDelivery),
+                "and it names the work whose result is being delivered, through the lambda's enclosing method");
+            expiry.Message.Should().NotContain("no leaf and no cancel is in flight",
+                "the region is accounted for now — the unattributed residual is the reading this fix retires");
+        }
+        finally
+        {
+            Volatile.Write(ref release, 1);
+        }
+    }
+
+    /// <summary>
     /// 🚨 #7277: a SYNCHRONOUS leaf that outlives the join — a <c>SubscribeThroughPool</c> subscribe
     /// that blocks, the shape of the production <c>Query=1</c> — is reported with the STACK of the
     /// thread it holds, so the report names the frame it is stuck in. The expiry's site alone names
