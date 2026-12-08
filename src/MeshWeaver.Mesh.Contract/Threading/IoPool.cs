@@ -653,7 +653,7 @@ public sealed class IoPool : IIoPool, IDisposable
     /// frame to fix is the subscriber's (MeshWeaver#8791).
     /// </summary>
     internal const string SubscriberDeliverySuffix =
-        "→ delivering its result to the subscriber (the work returned; the subscriber's OnNext/OnCompleted/OnError "
+        "→ delivering its result or terminal to the subscriber (the work returned; the subscriber's OnNext/OnCompleted/OnError "
         + "is running inside the leaf's admission region)";
 
     /// <summary>What a leaf's opener reads as when <see cref="CaptureLeafOpeners"/> is off.</summary>
@@ -1406,9 +1406,12 @@ public sealed class IoPool : IIoPool, IDisposable
                         // expiry now names the work whose result is being delivered and the thread, and
                         // the silo teardown reads that thread's stack (#7277) — the blocking frame of the
                         // subscriber, which is the code to fix.
-                        var delivery = EnterLeaf(new SubscriberDelivery(work), opener, synchronous: true);
+                        // Assigned INSIDE the try, so even a throwing ledger insert cannot skip the region
+                        // release in the finally (LeaveLeaf of the 0 ticket is a no-op: tickets start at 1).
+                        long delivery = 0;
                         try
                         {
+                            delivery = EnterLeaf(new SubscriberDelivery(work), opener, synchronous: true);
                             if (t.IsCanceled)
                             {
                                 // 🚨 SILENT ONLY FOR AN UNSUBSCRIBE — issue #4545. This arm is reached

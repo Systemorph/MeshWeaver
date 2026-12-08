@@ -350,7 +350,7 @@ public class IoPoolSiloTeardownTest
                 .Subject;
 
             expiry.Message.Should().Contain(IoPoolNames.FileSystem, "the report names the pool");
-            expiry.Message.Should().Contain("delivering its result to the subscriber",
+            expiry.Message.Should().Contain("delivering its result or terminal to the subscriber",
                 "the report must say the SUBSCRIBER's delivery is what holds the pool, not an anonymous region");
             expiry.Message.Should().Contain(
                 nameof(WhenASubscriberBlocksOnAFinishedLeafsResult_TheReportNamesTheDelivery),
