@@ -25,6 +25,24 @@ store (see [Data Binding](../DataBinding)); in these standalone demos it is a pl
 
 ---
 
+# Slider
+
+`SliderControl` binds a number to a range slider — decimal steps included — and, with
+`WithNumberInput()`, puts a number input beside the track bound to the same value, so a value can be
+slid or typed exactly. The renderer writes a JSON number, clamped to the range and snapped to the step
+(`SliderControl.Normalize`); text that is not a number is shown as invalid and not written.
+
+```csharp
+Controls.Slider(new JsonPointerReference("factor"), 0.5, 3.0, 0.01)   // bound, with number input
+    .WithFormat("0.00", "×")
+    .WithLabel("Adjustment");
+```
+
+On a content record, declare it with `[Slider(min, max, step)]` (see [Attributes](../Attributes)) and
+the Editor macro and the node content editor render it for you.
+
+---
+
 # Checkbox and Switch
 
 `CheckBoxControl` binds a boolean to a classic checkbox; `SwitchControl` is the same boolean as a

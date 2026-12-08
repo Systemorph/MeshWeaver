@@ -815,6 +815,7 @@
   "comments.placeholder": "Write your comment...",
   "ui.icon": "Icon",
   "ui.numericInput": "Numeric input",
+  "ui.numberInvalid": "Not a number — nothing was saved",
   "ui.submit": "Submit",
   "ui.open": "Open",
   "ui.readOnlyContent": "Read-only content",
