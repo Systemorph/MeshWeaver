@@ -68,7 +68,10 @@ public class ShutDownPhaseStallVerdictTest : HubTestBase
     /// A registered cleanup whose <c>Dispose</c> parks the action block. Named on purpose: the
     /// verdict must print THIS method's name, which is how a reader finds the line.
     /// </summary>
-    private void ParkTheRegistrantWalk(IMessageHub _)
+    private void ParkTheRegistrantWalk(IMessageHub _) => Park();
+
+    /// <summary>Parks the calling (ShutDown) turn until the test releases it.</summary>
+    private void Park()
     {
         parked.OnNext(Unit.Default);
         parked.OnCompleted();
@@ -270,6 +273,79 @@ public class ShutDownPhaseStallVerdictTest : HubTestBase
 
         await hub.DisposalCompleted.Should().Within(TestTimeouts.Convergence).Emit(
             "released, the walk finishes", cancellationToken: TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>Counts how often each composite entry below ran; every one must run exactly once.</summary>
+    private readonly ConcurrentDictionary<string, int> entryRuns = new();
+
+    private void FirstStreamEntry() => entryRuns.AddOrUpdate(nameof(FirstStreamEntry), 1, (_, n) => n + 1);
+    private void NestedKeepAliveEntry() => entryRuns.AddOrUpdate(nameof(NestedKeepAliveEntry), 1, (_, n) => n + 1);
+    private void EntryAfterThePark() => entryRuns.AddOrUpdate(nameof(EntryAfterThePark), 1, (_, n) => n + 1);
+    private static void ThrowingEntry() => throw new InvalidOperationException("entry fault");
+
+    /// <summary>The nested entry that blocks; its NAME is what the verdict must carry.</summary>
+    private void ParkInsideTheComposite() => Park();
+
+    /// <summary>
+    /// The production shape behind the triage finding fb-5fda895c: a synchronization stream registers
+    /// its whole lifetime as ONE composite on its <c>sync/{id}</c> hub (with its keep-alive composite
+    /// nested inside it), and an entry of it blocks. The 7314 verdict must name that ENTRY — its
+    /// position and the delegate it was created from — not the composite's type; and every entry must
+    /// still run exactly once, past a throwing one.
+    ///
+    /// <para><b>Control, measured:</b> with Rx's <c>CompositeDisposable</c> (what the stream held
+    /// before) the verdict reads <c>DisposingRegistrant(System.Reactive.Disposables.CompositeDisposable,
+    /// …ms)</c> and contains neither <see cref="ParkInsideTheComposite"/> nor "entry"; and the throwing
+    /// entry ended Rx's walk, so <see cref="EntryAfterThePark"/> never ran.</para>
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ABlockingEntryOfARegisteredComposite_IsNamed_AndEveryEntryRunsOnce()
+    {
+        var hub = (MessageHub)Mesh.GetHostedHub(new Address("sync", Guid.NewGuid().AsString()),
+            c => c.WithPostingIdentity(PostingIdentity.System), HostedHubCreation.Always)!;
+        var keepAlive = new TrackedCompositeDisposable(
+            System.Reactive.Disposables.Disposable.Create(NestedKeepAliveEntry),
+            System.Reactive.Disposables.Disposable.Create(ParkInsideTheComposite));
+        var streamDisposables = new TrackedCompositeDisposable(
+            System.Reactive.Disposables.Disposable.Create(FirstStreamEntry),
+            keepAlive,
+            System.Reactive.Disposables.Disposable.Create(ThrowingEntry),
+            System.Reactive.Disposables.Disposable.Create(EntryAfterThePark));
+        hub.RegisterForDisposal(streamDisposables);
+
+        try
+        {
+            hub.Dispose();
+            await parked.Should().Within(TestTimeouts.Convergence).Emit(
+                "the nested entry must actually park the walk",
+                cancellationToken: TestContext.Current.CancellationToken);
+
+            var verdict = await Verdict(ShutDownPhaseBlocked, hub.Address);
+            Output.WriteLine(verdict);
+            verdict.Should().Contain(nameof(ParkInsideTheComposite),
+                "the entry whose Dispose holds the block is the finding, not the composite holding it");
+            verdict.Should().Contain("entry 2/4",
+                "the outer composite's position of the nested keep-alive composite is named");
+            verdict.Should().Contain("entry 2/2",
+                "and the blocking entry's position inside the nested composite");
+            entryRuns.GetValueOrDefault(nameof(FirstStreamEntry)).Should().Be(1,
+                "the walk keeps registration order: the entry before the park already ran");
+            entryRuns.GetValueOrDefault(nameof(EntryAfterThePark)).Should().Be(0,
+                "and the entry after it has not");
+        }
+        finally
+        {
+            Volatile.Write(ref release, 1);
+        }
+
+        await hub.DisposalCompleted.Should().Within(TestTimeouts.Convergence).Emit(
+            "released, the walk finishes", cancellationToken: TestContext.Current.CancellationToken);
+        entryRuns.GetValueOrDefault(nameof(FirstStreamEntry)).Should().Be(1);
+        entryRuns.GetValueOrDefault(nameof(NestedKeepAliveEntry)).Should().Be(1);
+        entryRuns.GetValueOrDefault(nameof(EntryAfterThePark)).Should().Be(1,
+            "an entry that throws is named and the walk continues past it");
+        streamDisposables.IsDisposed.Should().BeTrue();
+        keepAlive.IsDisposed.Should().BeTrue();
     }
 
     /// <summary>Posted to a hub that handles it without ever answering.</summary>

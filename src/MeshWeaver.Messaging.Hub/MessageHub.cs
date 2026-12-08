@@ -3897,9 +3897,15 @@ public sealed class MessageHub : IMessageHub
         /// <returns>A one-line description; never null.</returns>
         public string Describe()
         {
-            if (origin is not null)
-                return $"{origin.Method.DeclaringType?.FullName ?? "?"}.{origin.Method.Name}";
-            return registrant.GetType().FullName ?? registrant.GetType().Name;
+            var name = origin is not null
+                ? $"{origin.Method.DeclaringType?.FullName ?? "?"}.{origin.Method.Name}"
+                : registrant.GetType().FullName ?? registrant.GetType().Name;
+            // A container that tracks its own walk (TrackedCompositeDisposable) names the ENTRY on the
+            // block — a stream's whole lifetime is ONE such registrant on its sync/{id} hub, and its
+            // type alone named nothing (triage finding fb-5fda895c).
+            return registrant is IReportsRunningDisposal tracked && tracked.DescribeRunningEntry() is { } entry
+                ? $"{name} → {entry}"
+                : name;
         }
 
         public void Dispose()
