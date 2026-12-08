@@ -163,7 +163,7 @@ jobs:
           g=gen-manifests.py
           "$RUNNER_TEMP/mw-core-file" "${SCRIPTS_REF}" ".github/scripts/${g}" > "$RUNNER_TEMP/${g}" \
             || { echo "::error::could not fetch .github/scripts/${g} at ${SCRIPTS_REF} from Systemorph/MeshWeaver"; exit 1; }
-          grep -q "manifest.lock" "$RUNNER_TEMP/${g}" || { echo "::error::the fetched ${g} at ${SCRIPTS_REF} does not look like itself"; exit 1; }
+          head -c 400 "$RUNNER_TEMP/${g}" | grep -q "manifest.lock" || { echo "::error::the fetched ${g} at ${SCRIPTS_REF} does not look like itself"; exit 1; }
       - name: The derivation can derive, write and refuse (self-test)
         run: python3 "$RUNNER_TEMP/derive-requires-floors.py" --self-test
       - name: Derive on the merge ref
@@ -230,7 +230,7 @@ jobs:
           # one gets nothing written (the generator says so). A generator that cannot vouch for its
           # baseline is red HERE, never an index-only commit that reds validate on the next run.
           if ! MW_REPO_ROOT="$wt" python3 "$RUNNER_TEMP/gen-manifests.py" | tee "$RUNNER_TEMP/locks.txt"; then
-            echo "::error title=Derived floors not written::the floors are derived, but regenerating manifest.lock over them failed (above) — an index-only commit would leave the lock stale. Run locally: python3 <core>/.github/scripts/derive-requires-floors.py --root . --base origin/main --write && python3 scripts/gen-manifests.py"
+            echo "::error title=Derived floors not written::the floors are derived, but regenerating manifest.lock over them failed (above) — an index-only commit would leave the lock stale. Run locally: python3 <core>/.github/scripts/derive-requires-floors.py --root . --base origin/main --write && MW_REPO_ROOT=. python3 <core>/.github/scripts/gen-manifests.py"
             exit 1
           fi
           git -C "$wt" add -- '*/index.json'
