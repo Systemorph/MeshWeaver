@@ -323,7 +323,23 @@ public static class Controls
     /// <param name="max">The maximum selectable value.</param>
     /// <param name="step">The increment between selectable values.</param>
     /// <returns>A new <see cref="SliderControl"/>.</returns>
-    public static SliderControl Slider(int min, int max, int step) => new(min, max, step);
+    // ONE public constructor on purpose: the control is deserialized on the client, and a second
+    // public constructor leaves System.Text.Json without a constructor to pick (the control reads as null).
+    public static SliderControl Slider(int min, int max, int step) =>
+        new SliderControl((object)min).WithRange(min, max, step);
+
+    /// <summary>
+    /// Creates a slider bound to <paramref name="data"/> over [<paramref name="min"/>,
+    /// <paramref name="max"/>] in steps of <paramref name="step"/> (decimals allowed), with a number
+    /// input beside the track bound to the same value.
+    /// </summary>
+    /// <param name="data">The bound value or binding expression (e.g. a <see cref="JsonPointerReference"/>).</param>
+    /// <param name="min">The minimum selectable value.</param>
+    /// <param name="max">The maximum selectable value.</param>
+    /// <param name="step">The increment between selectable values.</param>
+    /// <returns>A new bound <see cref="SliderControl"/>.</returns>
+    public static SliderControl Slider(object data, double min, double max, double step) =>
+        new SliderControl(data).WithRange(min, max, step).WithNumberInput();
 
     /// <summary>
     /// Control representing a progress bar

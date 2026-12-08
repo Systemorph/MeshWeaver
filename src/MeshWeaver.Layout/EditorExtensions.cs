@@ -567,6 +567,10 @@ public static class EditorExtensions
                 host.UpdateData(id, ConvertEnumToOptions(enumType, ViewerLocaleOf(host)));
                 return RenderListControl(host, Controls.Select, jsonPointerReference, id);
             });
+        // A numeric property declared [Slider(min, max, step)] renders as a slider with a number input
+        // beside it, both bound to the property (the same declaration the node content editor reads).
+        if (propertyInfo.PropertyType.IsNumber() && propertyInfo.GetCustomAttribute<SliderAttribute>() is not null)
+            return editor.WithView((host, _) => RenderControl(host, typeof(SliderControl), propertyInfo, label, jsonPointerReference));
         if (propertyInfo.PropertyType.IsNumber())
             return editor.WithView((host, _) => RenderControl(host, typeof(NumberFieldControl), propertyInfo, label, jsonPointerReference, host.Hub.ServiceProvider.GetRequiredService<ITypeRegistry>().GetOrAddType(propertyInfo.PropertyType)));
         if (propertyInfo.PropertyType == typeof(string))
@@ -694,6 +698,8 @@ public static class EditorExtensions
                 host.UpdateData(id, ConvertEnumToOptions(enumType, ViewerLocaleOf(host)));
                 return RenderListControl(host, Controls.Select, jsonPointerReference, id).WithAriaLabel(propertySkinLabel);
             }), skinConfiguration);
+        if (propertyInfo.PropertyType.IsNumber() && propertyInfo.GetCustomAttribute<SliderAttribute>() is not null)
+            return editor.WithView(Described((host, _) => RenderControl(host, typeof(SliderControl), propertyInfo, label, jsonPointerReference)), skinConfiguration);
         if (propertyInfo.PropertyType.IsNumber())
             return editor.WithView(Described((host, _) => RenderControl(host, typeof(NumberFieldControl), propertyInfo, label, jsonPointerReference, host.Hub.ServiceProvider.GetRequiredService<ITypeRegistry>().GetOrAddType(propertyInfo.PropertyType))), skinConfiguration);
         if (propertyInfo.PropertyType == typeof(string))
@@ -907,6 +913,17 @@ public static class EditorExtensions
     private static readonly Dictionary<Type, Func<JsonPointerReference, PropertyInfo, object, UiControl>>
         BasicControls = new()
         {
+            {
+                typeof(SliderControl),
+                (reference, property, _) => property.GetCustomAttribute<SliderAttribute>() is { } slider
+                    ? new SliderControl(reference)
+                    {
+                        Min = slider.Min, Max = slider.Max, Step = slider.Step,
+                        Format = slider.Format, Unit = slider.Unit, ShowNumberInput = true,
+                        Readonly = property.GetCustomAttribute<EditableAttribute>()?.AllowEdit == false,
+                    }
+                    : new SliderControl(reference) { ShowNumberInput = true }
+            },
             {
                 typeof(DateTimeControl),
                 (reference, property, _) => new DateTimeControl(reference)
@@ -1533,6 +1550,20 @@ public static class EditorExtensions
             editCtrl = isToggleable
                 ? selectCtrl.WithBlurAction(ctx => SwitchToReadOnlyMode(ctx, editStateId))
                 : selectCtrl;
+        }
+        else if ((propType.IsIntegerType() || propType.IsRealType())
+                 && property.GetCustomAttribute<SliderAttribute>() is { } slider)
+        {
+            // [Slider(min, max, step)]: a slider with a number input beside it, bound to the same value.
+            var sliderCtrl = new SliderControl(jsonPointer)
+            {
+                Min = slider.Min, Max = slider.Max, Step = slider.Step,
+                Format = slider.Format, Unit = slider.Unit, ShowNumberInput = true,
+                Required = isRequired,
+            };
+            editCtrl = isToggleable
+                ? sliderCtrl.WithBlurAction(ctx => SwitchToReadOnlyMode(ctx, editStateId))
+                : sliderCtrl;
         }
         else if (propType.IsIntegerType() || propType.IsRealType())
         {

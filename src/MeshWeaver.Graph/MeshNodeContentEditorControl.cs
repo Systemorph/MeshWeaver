@@ -21,6 +21,15 @@ public enum MeshNodeEditorFieldKind
     /// <see cref="MeshNodeEditorField.Options"/>; the stored value is the option name (enums
     /// serialize as their string name — see <c>EnumMemberJsonStringEnumConverter</c>).</summary>
     Enum,
+    /// <summary>Number input over a numeric member. The renderer writes a JSON NUMBER (never a string),
+    /// clamped to <see cref="MeshNodeEditorField.Min"/>/<see cref="MeshNodeEditorField.Max"/> when the
+    /// member declares a range; text that is not a number is shown as invalid and not written.</summary>
+    Number,
+    /// <summary>Slider with a number input beside it, both bound to the same numeric member, over
+    /// <see cref="MeshNodeEditorField.Min"/>..<see cref="MeshNodeEditorField.Max"/> in steps of
+    /// <see cref="MeshNodeEditorField.Step"/> — declared on the member with
+    /// <see cref="SliderAttribute"/>.</summary>
+    Slider,
 }
 
 /// <summary>
@@ -48,6 +57,48 @@ public record MeshNodeEditorField(string Key, string Label, MeshNodeEditorFieldK
     /// entry when one exists, otherwise the stored value itself.</summary>
     public string LabelFor(string option)
         => OptionLabels.TryGetValue(option, out var label) ? label : option;
+
+    /// <summary>For a <see cref="MeshNodeEditorFieldKind.Number"/> or
+    /// <see cref="MeshNodeEditorFieldKind.Slider"/> field, the smallest value written; null = unbounded.</summary>
+    public double? Min { get; init; }
+
+    /// <summary>For a numeric field, the largest value written; null = unbounded.</summary>
+    public double? Max { get; init; }
+
+    /// <summary>For a numeric field, the increment the value snaps to; null = no snapping.</summary>
+    public double? Step { get; init; }
+
+    /// <summary>For a numeric field, the .NET numeric format of the shown value (e.g. <c>"0.00"</c>).</summary>
+    public string? Format { get; init; }
+
+    /// <summary>For a numeric field, the unit shown after the value (e.g. <c>"%"</c>).</summary>
+    public string? Unit { get; init; }
+
+    /// <summary>Whether a whole number is required (the member is an integer type).</summary>
+    public bool Integer { get; init; }
+
+    /// <summary>
+    /// The value a renderer writes for a typed or slid number on this field: clamped to
+    /// <see cref="Min"/>/<see cref="Max"/> where set, snapped to <see cref="Step"/> where set, and
+    /// rounded to a whole number for an <see cref="Integer"/> field. Pure — every renderer calls it
+    /// (or its port) so a value is normalised the same way wherever it is written.
+    /// </summary>
+    public double NormalizeNumber(double value)
+    {
+        var min = Min ?? double.MinValue;
+        var max = Max ?? double.MaxValue;
+        var normalized = Min is not null && Step is { } step
+            ? SliderValues.Normalize(value, min, max, step)
+            : Math.Clamp(double.IsFinite(value) ? value : (Min ?? 0), min, max);
+        return Integer ? Math.Round(normalized) : normalized;
+    }
+
+    /// <summary>
+    /// Parses text typed into this numeric field and normalises it (<see cref="NormalizeNumber"/>);
+    /// null when the text is not a number, which the renderer shows as invalid and does not write.
+    /// </summary>
+    public double? ParseNumber(string? text, System.Globalization.CultureInfo? culture = null)
+        => SliderValues.Parse(text, culture) is { } v ? NormalizeNumber(v) : null;
 
     /// <summary>
     /// Builds the editable field list from a content record type: <c>[Browsable(false)]</c> and
@@ -122,10 +173,62 @@ public record MeshNodeEditorField(string Key, string Label, MeshNodeEditorFieldK
                     {
                         Options = Enum.GetNames(t).ToImmutableList(),
                     };
+                if (NumericTypes.Contains(t))
+                    return NumberField(p, t, key, label);
                 var kind = t == typeof(bool) ? MeshNodeEditorFieldKind.Bool : MeshNodeEditorFieldKind.Text;
                 return new MeshNodeEditorField(key, label, kind);
             })
             .ToImmutableList();
+
+    /// <summary>
+    /// The field of a numeric member: <see cref="MeshNodeEditorFieldKind.Slider"/> when it carries
+    /// <see cref="SliderAttribute"/> (range, step, format, unit from the attribute), otherwise
+    /// <see cref="MeshNodeEditorFieldKind.Number"/> — bounded by a DataAnnotations
+    /// <see cref="RangeAttribute"/> when the member has one. A number member used to be a TEXT field,
+    /// whose renderers wrote the typed text back as a JSON STRING over a member the record declares as
+    /// a number; a Number field writes a JSON number.
+    /// </summary>
+    private static MeshNodeEditorField NumberField(PropertyInfo p, Type t, string key, string label)
+    {
+        var integer = IntegerTypes.Contains(t);
+        if (p.GetCustomAttribute<SliderAttribute>() is { } slider)
+            return new MeshNodeEditorField(key, label, MeshNodeEditorFieldKind.Slider)
+            {
+                Min = Math.Min(slider.Min, slider.Max),
+                Max = Math.Max(slider.Min, slider.Max),
+                Step = slider.Step > 0 ? slider.Step : null,
+                Format = slider.Format,
+                Unit = slider.Unit,
+                Integer = integer,
+            };
+        var range = p.GetCustomAttribute<RangeAttribute>();
+        return new MeshNodeEditorField(key, label, MeshNodeEditorFieldKind.Number)
+        {
+            Min = range is null ? null : ToDouble(range.Minimum),
+            Max = range is null ? null : ToDouble(range.Maximum),
+            Integer = integer,
+        };
+    }
+
+    private static double? ToDouble(object? value) =>
+        value is null ? null
+        : double.TryParse(Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d)
+            && double.IsFinite(d) ? d : null;
+
+    /// <summary>The numeric CLR types a Number/Slider field edits (immutable).</summary>
+    private static readonly ImmutableHashSet<Type> NumericTypes =
+    [
+        typeof(byte), typeof(sbyte), typeof(short), typeof(ushort), typeof(int), typeof(uint),
+        typeof(long), typeof(ulong), typeof(float), typeof(double), typeof(decimal),
+    ];
+
+    /// <summary>The numeric types that hold whole numbers only (immutable).</summary>
+    private static readonly ImmutableHashSet<Type> IntegerTypes =
+    [
+        typeof(byte), typeof(sbyte), typeof(short), typeof(ushort), typeof(int), typeof(uint),
+        typeof(long), typeof(ulong),
+    ];
 
     /// <summary>Whether a member of <paramref name="type"/> serializes as a JSON scalar — the only
     /// shape a single text, checkbox or dropdown control can write back without changing the

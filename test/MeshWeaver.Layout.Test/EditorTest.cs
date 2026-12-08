@@ -37,6 +37,17 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
     }
 
 
+    /// <summary>A record with one numeric member declared as a slider (range, decimal step, format, unit).</summary>
+    public record Tuned
+    {
+        [Description("The factor")]
+        [Slider(0.5, 3.0, 0.01, Format = "0.00", Unit = "×")]
+        public double Factor { get; init; } = 1.0;
+    }
+
+    private UiControl? SliderEditor(LayoutAreaHost host, RenderingContext ctx) =>
+        host.Hub.Edit(new Tuned(), t => Controls.Markdown($"{t.Factor:0.00}"));
+
     private record MyDimension([property: Key] int Code, string DisplayName) : INamed;
     private UiControl? EditorWithoutResult(LayoutAreaHost host, RenderingContext ctx) =>
         host.Hub.Edit(new Calculator(), "calc");
@@ -140,6 +151,64 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
 
         control.Should().BeOfType<MarkdownControl>().Subject.Markdown.Should().Be("2");
     }
+    /// <summary>
+    /// A numeric property declared <see cref="SliderAttribute"/> renders as a BOUND slider (range, step,
+    /// format, unit and the number input from the attribute), and a value written through its binding
+    /// reaches the edited record — the round trip a renderer's slide or typed number takes.
+    /// </summary>
+    [Fact]
+    public async Task SliderProperty_RendersABoundSlider_AndAValueRoundTrips()
+    {
+        var client = GetClient();
+        var workspace = client.GetWorkspace();
+        var area = workspace.GetRemoteStream<JsonElement, LayoutAreaReference>(
+            CreateHostAddress(),
+            new LayoutAreaReference(nameof(SliderEditor)));
+        var control = await area
+            .GetControlStream(nameof(SliderEditor))
+            .Should().Within(10.Seconds()).Match(x => x is not null);
+
+        var stack = control.Should().BeOfType<StackControl>().Subject;
+        control = await area
+            .GetControlStream(stack.Areas.First().Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is not null);
+        var editor = control.Should().BeOfType<EditorControl>().Subject;
+
+        var field = await area.GetControlStream(editor.Areas.Single().Area.ToString()!)
+            .Should().Within(5.Seconds()).Match(x => x is not null);
+        var slider = field.Should().BeOfType<SliderControl>().Subject;
+        slider.Min.Should().Be(0.5);
+        slider.Max.Should().Be(3.0);
+        slider.Step.Should().Be(0.01);
+        slider.Format.Should().Be("0.00");
+        slider.Unit.Should().Be("×");
+        slider.ShowNumberInput.Should().BeTrue();
+        slider.Data.Should().BeOfType<JsonPointerReference>();
+
+        area.UpdatePointer(1.25, editor.DataContext!, new("factor"));
+        control = await area
+            .GetControlStream(stack.Areas.Last().Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is MarkdownControl { Markdown: "1.25" });
+    }
+
+    /// <summary>The shared number rules: clamp into the range, snap to the step from the minimum with
+    /// the binary noise rounded away, and refuse text that is not a finite number.</summary>
+    [Fact]
+    public void SliderValues_ClampSnapAndParse()
+    {
+        SliderValues.Normalize(0.30000000000000004, 0, 1, 0.1).Should().Be(0.3);
+        SliderValues.Normalize(5, 0.5, 3, 0.01).Should().Be(3);
+        SliderValues.Normalize(-5, 0.5, 3, 0.01).Should().Be(0.5);
+        SliderValues.Normalize(2.996, 0.5, 3, 0.01).Should().Be(3);
+        SliderValues.Normalize(double.NaN, 0.5, 3, 0.01).Should().Be(0.5);
+        SliderValues.Normalize(7.3, 0, 30, 0.1).Should().Be(7.3);
+        Controls.Slider(0, 100, 5).Normalize(42).Should().Be(40);
+        SliderValues.Parse("1.5").Should().Be(1.5);
+        SliderValues.Parse("abc").Should().BeNull();
+        SliderValues.Parse("NaN").Should().BeNull();
+        SliderValues.Parse("  ").Should().BeNull();
+    }
+
     [Fact]
     public async Task TestEditorWithDelayed()
     {
@@ -368,6 +437,7 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
     {
         return base.ConfigureHost(configuration).AddLayout(layout => layout
             .WithView(nameof(EditorWithoutResult), EditorWithoutResult)
+            .WithView(nameof(SliderEditor), SliderEditor)
             .WithView(nameof(EditorWithResult), EditorWithResult)
             .WithView(nameof(EditorWithDelayedResult), EditorWithDelayedResult)
             .WithView(nameof(EditorWithListFormProperties), EditorWithListFormProperties)

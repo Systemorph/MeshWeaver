@@ -180,6 +180,25 @@ public record Preferences
 
 ---
 
+### `[Slider]`
+
+Makes a numeric property a **slider with a number input beside it**, both bound to the same value: the user slides to tune it or types the exact figure. Range and step may be decimal; values are clamped to the range and snapped to the step, and typed text that is not a number is shown as invalid and never written.
+
+```csharp
+public record Pricing
+{
+    [Slider(0.5, 3.0, 0.01, Format = "0.00", Unit = "×")]
+    public double Adjustment { get; init; } = 1.0;
+
+    [Slider(0, 30, 0.1, Unit = "%")]
+    public double Margin { get; init; }
+}
+```
+
+Both the Editor macro (`SliderControl` bound to the property) and the node content editor (`MeshNodeContentEditorControl`, field kind `Slider`) read it. Without `[Slider]` a number renders as a plain number field — in the node content editor bounded by `[Range]` when present, and always written back as a JSON number.
+
+---
+
 ### `[Dimension<T>]`
 
 Populates a dropdown from a typed data source. Decorate the foreign-key property with the entity type that holds the valid values. The Editor queries all records of that type and presents them as selectable options.
@@ -297,7 +316,7 @@ When no override attribute is present, the Editor picks the most appropriate con
 | Property Type | Default Control |
 |---|---|
 | `string` | `TextFieldControl` |
-| `int`, `double`, `decimal` | `NumberFieldControl` |
+| `int`, `double`, `decimal` | `NumberFieldControl` (`SliderControl` with `[Slider]`) |
 | `bool` | `CheckBoxControl` |
 | `DateTime` | `DateTimeControl` |
 

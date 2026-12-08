@@ -155,4 +155,79 @@ public class MeshNodeEditorFieldTest
         Assert.Contains("at", keys);
         Assert.Contains("id", keys);
     }
+
+    private record Tunable
+    {
+        [MeshWeaver.Layout.Slider(0.5, 3.0, 0.01, Format = "0.00", Unit = "×")]
+        public double Factor { get; init; } = 1.0;
+
+        [MeshWeaver.Layout.Slider(0, 30, 0.1, Unit = "%")]
+        public decimal? Margin { get; init; }
+
+        [System.ComponentModel.DataAnnotations.Range(1, 12)]
+        public int Months { get; init; } = 12;
+
+        public double Plain { get; init; }
+    }
+
+    /// <summary>
+    /// A numeric member is a NUMBER field (its renderers write a JSON number, never the typed text as a
+    /// string); <see cref="MeshWeaver.Layout.SliderAttribute"/> makes it a SLIDER carrying range, step,
+    /// format and unit; a DataAnnotations <c>[Range]</c> bounds a plain Number field; an integer member
+    /// is flagged so a renderer writes whole numbers.
+    /// </summary>
+    [Fact]
+    public void FromType_MapsNumbersToNumberAndSliderFields()
+    {
+        var fields = MeshNodeEditorField.FromType(typeof(Tunable));
+
+        var factor = fields.Single(f => f.Key == "factor");
+        Assert.Equal(MeshNodeEditorFieldKind.Slider, factor.Kind);
+        Assert.Equal(0.5, factor.Min);
+        Assert.Equal(3.0, factor.Max);
+        Assert.Equal(0.01, factor.Step);
+        Assert.Equal("0.00", factor.Format);
+        Assert.Equal("×", factor.Unit);
+        Assert.False(factor.Integer);
+
+        Assert.Equal(MeshNodeEditorFieldKind.Slider, fields.Single(f => f.Key == "margin").Kind); // Nullable<decimal>
+
+        var months = fields.Single(f => f.Key == "months");
+        Assert.Equal(MeshNodeEditorFieldKind.Number, months.Kind);
+        Assert.Equal(1, months.Min);
+        Assert.Equal(12, months.Max);
+        Assert.True(months.Integer);
+
+        var plain = fields.Single(f => f.Key == "plain");
+        Assert.Equal(MeshNodeEditorFieldKind.Number, plain.Kind);
+        Assert.Null(plain.Min);
+        Assert.Null(plain.Max);
+    }
+
+    /// <summary>
+    /// What a renderer writes: a slid or typed value clamped into the range and snapped to the step
+    /// (with the binary noise of the snap rounded away), a whole number on an integer field, and NOTHING
+    /// for text that is not a number — the renderer shows it as invalid instead of writing it.
+    /// </summary>
+    [Fact]
+    public void NumberFields_ClampSnapAndRefuseNonNumbers()
+    {
+        var fields = MeshNodeEditorField.FromType(typeof(Tunable));
+        var factor = fields.Single(f => f.Key == "factor");
+        var months = fields.Single(f => f.Key == "months");
+        var plain = fields.Single(f => f.Key == "plain");
+
+        Assert.Equal(3.0, factor.NormalizeNumber(7));        // clamped to max
+        Assert.Equal(0.5, factor.NormalizeNumber(0.1));      // clamped to min
+        Assert.Equal(1.23, factor.NormalizeNumber(1.2349));  // snapped to 0.01
+        Assert.Equal(1.2, factor.ParseNumber("1.2"));
+        Assert.Equal(1.25, factor.ParseNumber("1,25", System.Globalization.CultureInfo.GetCultureInfo("de-DE")));
+        Assert.Null(factor.ParseNumber("abc"));
+        Assert.Null(factor.ParseNumber(""));
+
+        Assert.Equal(12, months.NormalizeNumber(40));
+        Assert.Equal(3, months.NormalizeNumber(2.6));        // whole numbers on an integer field
+
+        Assert.Equal(-1e9, plain.NormalizeNumber(-1e9));      // unbounded
+    }
 }
