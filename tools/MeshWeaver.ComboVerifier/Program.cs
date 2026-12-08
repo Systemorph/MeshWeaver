@@ -85,6 +85,7 @@ var sources = ImmutableDictionary<string, string>.Empty
 var moduleBundleDirs = ImmutableList<string>.Empty;
 var sealedBundleDirs = ImmutableArray<string>.Empty;
 string? frameworkIdentity = null;
+string? compileCacheDir = null;
 var assembleOnly = false;
 var reuseAssembly = false;
 
@@ -147,6 +148,9 @@ for (var i = 0; i < args.Length; i++)
         case "--sealed-bundles" when i + 1 < args.Length:
             sealedBundleDirs = sealedBundleDirs.Add(args[++i]);
             break;
+        case "--compile-cache" when i + 1 < args.Length:
+            compileCacheDir = args[++i];
+            break;
         case "--framework-identity" when i + 1 < args.Length:
             frameworkIdentity = args[++i];
             break;
@@ -162,7 +166,7 @@ for (var i = 0; i < args.Length; i++)
         // case as "Unknown argument" — a misleading message for a missing value.
         case "--work-root" or "--verdict" or "--tag" or "--source" or "--default-source"
             or "--token-env" or "--fetch-timeout" or "--gate-timeout" or "--platform" or "--host"
-            or "--module-bundles" or "--sealed-bundles" or "--framework-identity":
+            or "--module-bundles" or "--sealed-bundles" or "--framework-identity" or "--compile-cache":
             Console.Error.WriteLine($"Option '{args[i]}' requires a value. Try --help.");
             return 2;
         case "--help" or "-h":
@@ -172,6 +176,7 @@ for (var i = 0; i < args.Length; i++)
                 + "[--allow-incomplete] [--source <name>=<url>]... [--default-source <url>] "
                 + "[--fetch-timeout <s>] [--gate-timeout <s>] [--token-env <VAR>] "
                 + "[--module-bundles <dir>]... [--sealed-bundles <dir>... --framework-identity <id>] "
+                + "[--compile-cache <dir>] "
                 + $"[--platform <os/arch>, default {DockerImageGate.FleetPlatform}] "
                 + "[--assemble-only | --assembled]\n"
                 + "  --assemble-only: materialise the combo into --work-root and stop; exit 1 with the "
@@ -184,7 +189,10 @@ for (var i = 0; i < args.Length; i++)
                 + "tester ships none, so without them every Skill/Agent install is refused.\n"
                 + "  --sealed-bundles <dir>: one source's NodeType bundles sealed for "
                 + "--framework-identity. A package whose sealed bundle is byte-for-byte this tree's "
-                + "build is not re-baked; only the rest is compiled.");
+                + "build is not re-baked; only the rest is compiled.\n"
+                + "  --compile-cache <dir>: a directory that outlives the run, handed to the bake as "
+                + "its cross-run compile cache when the gate host's tester accepts it; a compile whose "
+                + "inputs and reference surfaces an earlier run compiled is reused. Never changes a verdict.");
             return 0;
         default:
             if (args[i].StartsWith('-') || imageRef is not null)
@@ -431,7 +439,7 @@ if (hostDir is not { } gateHost)
     return 2;
 }
 var gate = new DockerImageGate(
-    pools, gateTimeout, Console.Out, platform, gateHost, moduleSet, sealedBundles);
+    pools, gateTimeout, Console.Out, platform, gateHost, moduleSet, sealedBundles, compileCacheDir);
 
 // 🚨 THE INSTRUMENT FIRST (#3848). A gate with no tester to start exits 127 with no report, which
 // folds into a NotVerifiable that reads as a statement about the candidate — and was landed on live
