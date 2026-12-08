@@ -1464,7 +1464,13 @@ The rule (`StaleAdoptionBound`, policy `stale-adoption-bound` in
   old program must not keep running behind a red compile. On a mesh that cannot compile the
   coordinates are kept, the execute-time gate refuses them, and the type reads `Unavailable`
   with the notice. Each refusal of a SERVING build logs at **Error** with both versions, the
-  distance and the bound.
+  distance and the bound — **once per hold**: when the compile watcher re-checks a record that
+  already carries the same refusal (same hold kind, same adopted and current module versions,
+  `BuildDeliveryHold.IsUnchangedHold`), the line is said at Information. Measured on the public
+  instance, 2026-12-01 → 12-07: NodeTypes of a partition that tracks no source on that mesh re-said
+  the same refusal at Error on every re-check (398 Error lines of that logger in seven days), and
+  instance telemetry re-reported the same fingerprint each time. A move on either side is a new
+  fact and is an Error again.
 - **A bundle the seeder declines is not a refusal of a serving build**, so it is said at the level
   its consequence earns (`PrebuiltAssemblySeeder.StaleBoundLogLevel`, MeshWeaver#8744/#8745). The
   decline warning always prints the distance and the bound. The bound refuses only one thing there

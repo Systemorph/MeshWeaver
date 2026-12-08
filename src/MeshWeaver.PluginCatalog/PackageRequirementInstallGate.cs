@@ -247,13 +247,37 @@ internal static class PackageRequirementInstallGate
         var requirement = pkg.Requires.FirstOrDefault(r => PackageRequirement.DependencyId(r) == dependency)
                           ?? dependency;
         var unmet = new UnmetPackageDependency(requirement.Trim(), dependency, "", "") { NotInstalledBecause = why };
-        logger?.LogError(
+        logger?.Log(
+            HoldLogLevel(record, pkg, unmet),
             "Package update: {Id} {Version} is HELD — it requires '{Dependency}', which is not installed on "
             + "this instance and could not be installed with the update: {Why}. The installed version "
             + "keeps serving; the update applies once '{Required}' is installed.",
             pkg.Id, pkg.ReleasedVersion ?? pkg.Version ?? pkg.ModuleVersion, dependency, why, dependency);
         return seams.Hold(pkg, record, unmet).Select(_ => new InstallResult(0, 0));
     }
+
+    /// <summary>
+    /// 🚨 The level a requirement hold is said at: <see cref="LogLevel.Error"/> when it is NEW — the
+    /// install record does not already carry this exact hold — and <see cref="LogLevel.Information"/>
+    /// when the record already names it (<see cref="PackageDependencyFloorGate.HeldSentence"/>, the
+    /// same sentence <see cref="PackageDependencyFloorGate.RecordHold"/> stamps and compares).
+    ///
+    /// <para><b>Measured on the control instance (2026-12-01 → 12-08).</b> One update held on a
+    /// requirement the package source does not offer for that instance's plan was re-decided on every
+    /// reconcile pass of every replica and said at Error each time: 1,201 identical Error lines in
+    /// seven days (~170 a day, three replicas, one pass every ~30 min). The hold itself was right and
+    /// already stamped on the record; repeating it at Error buried every other error of that logger
+    /// and fed the same fingerprint to instance telemetry over and over. A hold whose sentence
+    /// CHANGES (another version, another requirement, another reason) is a new fact and is said at
+    /// Error again. Pure.</para>
+    /// </summary>
+    /// <param name="record">The install record the decision read.</param>
+    /// <param name="candidate">The held candidate.</param>
+    /// <param name="unmet">The requirement that holds it.</param>
+    internal static LogLevel HoldLogLevel(PackageManifest record, PackageManifest candidate, UnmetPackageDependency unmet)
+        => string.Equals(record.HeldUpdate, PackageDependencyFloorGate.HeldSentence(candidate, unmet), StringComparison.Ordinal)
+            ? LogLevel.Information
+            : LogLevel.Error;
 
     private sealed class DependencyInstallFailed(string dependency, Exception inner)
         : Exception($"installing required package '{dependency}' failed", inner)

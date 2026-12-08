@@ -860,6 +860,14 @@ written, the installed version keeps serving, and the record's `heldUpdate` name
 why. The next pass that finds it installable (or installed) applies the update. Never an update that
 lands and parks its NodeTypes.
 
+The hold is said at **Error** when it is new and at **Information** on every later pass that finds the
+record already carrying the same hold sentence (`PackageRequirementInstallGate.HoldLogLevel`, the
+sentence `PackageDependencyFloorGate.RecordHold` stamps). Measured on the control instance,
+2026-12-01 → 12-08: one update held on a requirement the source does not offer for that instance's
+plan was re-decided on every reconcile pass of every replica and said at Error each time — 1,201
+identical lines in seven days. A hold for another version, requirement or reason is new and is an
+Error again.
+
 **Under which authority** (`PackageRequirementInstallGate.WhyNotCovered`) — the one that admitted the
 *requiring* package, never a wider one:
 

@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using MeshWeaver.Fixture;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.PluginCatalog;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace MeshWeaver.Hosting.Test;
@@ -83,6 +84,63 @@ public class AnUpdateThatAddsARequirementInstallsOrHoldsTest
         Assert.Equal(1, rig.Proceeded);
         Assert.Empty(rig.Holds);
         Assert.Equal(5, result.Total);
+    }
+
+    private sealed class RecordingLogger : ILogger
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            lock (Entries)
+                Entries.Add((logLevel, formatter(state, exception)));
+        }
+    }
+
+    /// <summary>
+    /// 🚨 A hold is said at Error when it is NEW and at Information when the install record already
+    /// carries this exact hold — measured on the control instance: one unchanged hold, re-decided on
+    /// every reconcile pass of every replica, wrote 1,201 identical Error lines in seven days. A hold
+    /// whose sentence changes (another version or requirement) is a new fact and is Error again.
+    /// </summary>
+    [Fact]
+    public async Task AHoldTheRecordAlreadyCarries_IsSaidAtInformation_ANewOneAtError()
+    {
+        var update = Pkg("Essentials", "e2", "Approvals@^4.0.0");
+        var unmet = new UnmetPackageDependency("Approvals@^4.0.0", "Approvals", "", "")
+        {
+            NotInstalledBecause = "the package source does not offer 'Approvals'",
+        };
+        var sentence = PackageDependencyFloorGate.HeldSentence(update, unmet);
+
+        // First pass: the record carries no hold yet → Error.
+        var fresh = new RecordingLogger();
+        var rig = new Rig([Pkg("Essentials", "e1")]);
+        await PackageRequirementInstallGate.Ensure(new Source(update), "main", update, fresh, rig.Proceed, rig.Seams)
+            .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+        var said = Assert.Single(fresh.Entries, e => e.Message.Contains("is HELD", StringComparison.Ordinal));
+        Assert.Equal(LogLevel.Error, said.Level);
+        Assert.Equal(sentence, PackageDependencyFloorGate.HeldSentence(update, Assert.Single(rig.Holds)));
+
+        // Every later pass: the record already carries that hold → Information, and it is still stamped.
+        var repeat = new RecordingLogger();
+        var heldRig = new Rig([Pkg("Essentials", "e1") with { HeldUpdate = sentence }]);
+        await PackageRequirementInstallGate.Ensure(new Source(update), "main", update, repeat, heldRig.Proceed, heldRig.Seams)
+            .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+        Assert.Equal(LogLevel.Information,
+            Assert.Single(repeat.Entries, e => e.Message.Contains("is HELD", StringComparison.Ordinal)).Level);
+        Assert.Single(heldRig.Holds);
+        Assert.DoesNotContain(repeat.Entries, e => e.Level >= LogLevel.Error);
+
+        // A DIFFERENT hold over a record carrying the old one (a newer version) is new → Error.
+        var newer = Pkg("Essentials", "e3", "Approvals@^4.0.0") with { Version = "4.1.2" };
+        var moved = new RecordingLogger();
+        var movedRig = new Rig([Pkg("Essentials", "e1") with { HeldUpdate = sentence }]);
+        await PackageRequirementInstallGate.Ensure(new Source(newer), "main", newer, moved, movedRig.Proceed, movedRig.Seams)
+            .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+        Assert.Equal(LogLevel.Error,
+            Assert.Single(moved.Entries, e => e.Message.Contains("is HELD", StringComparison.Ordinal)).Level);
     }
 
     [Fact]

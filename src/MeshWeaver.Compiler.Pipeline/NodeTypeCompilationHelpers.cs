@@ -411,8 +411,13 @@ internal static class NodeTypeCompilationHelpers
                                 settled.AdoptedModuleVersion, settled.CurrentModuleVersion, staleBound))
                             // Memex#668 — a refusal ON THE BOUND is said at Error at every
                             // enforcement site (this gate, the adoption stamp, the seeder), with
-                            // both versions, the distance and the configured bound.
-                            logger?.LogError(
+                            // both versions, the distance and the configured bound — ONCE per
+                            // hold: a record that already carries this very refusal is re-said at
+                            // Information (BuildDeliveryHold.IsUnchangedHold).
+                            logger?.Log(
+                                BuildDeliveryHold.IsUnchangedHold(pendingDefinition, settled)
+                                    ? LogLevel.Information
+                                    : LogLevel.Error,
                                 "Compile watcher: {HubPath} is held by delivery (#3583) — its adopted build is "
                                 + "TOO FAR BEHIND its source ({AdoptedVersion} over {CurrentVersion}: {Distance}, "
                                 + "past the stale-adoption {Bound}) and is not run (Memex#668); awaiting a build "
