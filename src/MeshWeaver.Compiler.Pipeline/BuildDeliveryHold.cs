@@ -236,8 +236,8 @@ public static class BuildDeliveryHold
     public static bool IsUnchangedHold(NodeTypeDefinition? before, NodeTypeDefinition after)
     {
         ArgumentNullException.ThrowIfNull(after);
-        return IsHeld(before) && IsHeld(after)
-            && before!.BuildProvenance == after.BuildProvenance
+        return before is not null && IsHeld(before) && IsHeld(after)
+            && before.BuildProvenance == after.BuildProvenance
             && string.Equals(before.AdoptedModuleVersion, after.AdoptedModuleVersion, StringComparison.Ordinal)
             && string.Equals(before.CurrentModuleVersion, after.CurrentModuleVersion, StringComparison.Ordinal);
     }
