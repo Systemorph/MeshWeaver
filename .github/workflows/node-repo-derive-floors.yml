@@ -156,6 +156,14 @@ jobs:
           "$RUNNER_TEMP/mw-core-file" "${SCRIPTS_REF}" ".github/scripts/${s}" > "$RUNNER_TEMP/${s}" \
             || { echo "::error::could not fetch .github/scripts/${s} at ${SCRIPTS_REF} from Systemorph/MeshWeaver"; exit 1; }
           head -c 400 "$RUNNER_TEMP/${s}" | grep -q "DERIVED" || { echo "::error::the fetched ${s} at ${SCRIPTS_REF} does not look like itself"; exit 1; }
+          # The lock generator too: a floor line edits `index.json`, which is hashed into the module's
+          # `moduleVersion`, so in a repository whose locks are BRANCH-owned the same commit must carry
+          # the regenerated `manifest.lock` (Reinsurance#370: the bot's index-only commit turned
+          # validate stale-red). Under `lockOwner: main` the generator writes nothing, by design.
+          g=gen-manifests.py
+          "$RUNNER_TEMP/mw-core-file" "${SCRIPTS_REF}" ".github/scripts/${g}" > "$RUNNER_TEMP/${g}" \
+            || { echo "::error::could not fetch .github/scripts/${g} at ${SCRIPTS_REF} from Systemorph/MeshWeaver"; exit 1; }
+          grep -q "manifest.lock" "$RUNNER_TEMP/${g}" || { echo "::error::the fetched ${g} at ${SCRIPTS_REF} does not look like itself"; exit 1; }
       - name: The derivation can derive, write and refuse (self-test)
         run: python3 "$RUNNER_TEMP/derive-requires-floors.py" --self-test
       - name: Derive on the merge ref
@@ -217,7 +225,16 @@ jobs:
             echo "the head already carries every derived floor — nothing to write"
             exit 0
           fi
+          # 🚨 The lock travels WITH the floor it hashes. A branch-owned repository (no `lockOwner: main`)
+          # gets every touched module's `manifest.lock` regenerated in this same commit; a main-owned
+          # one gets nothing written (the generator says so). A generator that cannot vouch for its
+          # baseline is red HERE, never an index-only commit that reds validate on the next run.
+          if ! MW_REPO_ROOT="$wt" python3 "$RUNNER_TEMP/gen-manifests.py" | tee "$RUNNER_TEMP/locks.txt"; then
+            echo "::error title=Derived floors not written::the floors are derived, but regenerating manifest.lock over them failed (above) — an index-only commit would leave the lock stale. Run locally: python3 <core>/.github/scripts/derive-requires-floors.py --root . --base origin/main --write && python3 scripts/gen-manifests.py"
+            exit 1
+          fi
           git -C "$wt" add -- '*/index.json'
+          git -C "$wt" add -A -- ':(glob)*/manifest.lock'
           {
             echo "floors: derive the requires floors this change owes"
             echo
@@ -227,6 +244,12 @@ jobs:
             echo "release of a dependency in another repository. Nobody types these lines."
             echo
             grep '^wrote ' "$RUNNER_TEMP/written.txt" | sed 's/^wrote /- /'
+            locks=$(git -C "$wt" diff --cached --name-only -- ':(glob)*/manifest.lock')
+            if [ -n "$locks" ]; then
+              echo
+              echo "Regenerated in the same commit (index.json is hashed into the lock):"
+              printf '%s\n' "$locks" | sed 's/^/- /'
+            fi
           } > "$RUNNER_TEMP/msg.txt"
           git -C "$wt" -c user.name="${SLUG}[bot]" -c user.email="${id}+${SLUG}[bot]@users.noreply.github.com" \
             commit --quiet -F "$RUNNER_TEMP/msg.txt"
