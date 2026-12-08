@@ -3994,10 +3994,19 @@ public sealed class MessageHub : IMessageHub
             registrantsOnBlock = outer.Push(new RegistrantOnBlock(Name, Stopwatch.GetTimestamp()));
             try
             {
-                if (entry is System.Reactive.Disposables.CompositeDisposable nested
-                    && depth < MaxCompositeWalkDepth)
-                    DisposeCompositeEntryByEntry(nested, Name, depth + 1);
-                composite.Remove(entry);
+                try
+                {
+                    if (entry is System.Reactive.Disposables.CompositeDisposable nested
+                        && depth < MaxCompositeWalkDepth)
+                        DisposeCompositeEntryByEntry(nested, Name, depth + 1);
+                }
+                finally
+                {
+                    // Removed from its parent even when the nested walk faulted (its trailing Dispose
+                    // can fault on an entry added during the walk): the fault is logged below under
+                    // this entry's name, which is the composite it happened in.
+                    composite.Remove(entry);
+                }
             }
             catch (Exception e)
             {
@@ -4016,8 +4025,10 @@ public sealed class MessageHub : IMessageHub
 
     /// <summary>
     /// Names one entry of a registered composite for a stall verdict: a guarded registrant by its own
-    /// description, a nested composite by its type, and any other disposable by its type plus the
-    /// delegate it holds — <c>Disposable.Create(action)</c> and the framework's own anonymous
+    /// description, a nested composite by its type, and any other disposable by its type plus the FIRST
+    /// delegate-typed field it holds — a heuristic: exact for the single-action anonymous disposables,
+    /// while a type holding several delegates may be named by one that is not its cleanup, so read the
+    /// type beside it — <c>Disposable.Create(action)</c> and the framework's own anonymous
     /// disposables keep the action in a field, and its declaring type and method are what a reader can
     /// open. Taken just before the entry is disposed, because the anonymous disposable clears that field
     /// as it runs; it costs one reflection read per entry of a registered composite, on the walk only.
