@@ -1,5 +1,6 @@
 ﻿using System.Collections.Immutable;
 using MeshWeaver.Data;
+using MeshWeaver.Data.Serialization;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Messaging;
 using MeshWeaver.Messaging.Security;
@@ -957,6 +958,12 @@ public static class NodeUpsertRejection
         UnauthorizedAccessException => NodeUpsertRejectionReason.Unauthorized,
         DeliveryFailureException { Failure.ErrorType: ErrorType.ShuttingDown } =>
             NodeUpsertRejectionReason.AddressRecycling,
+        // The same verdict after the write's sync stream stopped re-asking (MeshWeaver#8811): every
+        // refusal it counted was the route's ShuttingDown answer and NO owner activation answered,
+        // so nothing was written and the address comes back. Flattening it to Unknown made a caller
+        // that defers while an address recycles (the content-index reconcile) log a rolling update
+        // as an Error.
+        SyncStreamOwnerRefusedException => NodeUpsertRejectionReason.AddressRecycling,
         _ => NodeUpsertRejectionReason.Unknown,
     };
 
