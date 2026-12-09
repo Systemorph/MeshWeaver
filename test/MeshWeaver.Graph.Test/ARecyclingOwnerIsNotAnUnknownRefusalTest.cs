@@ -1,4 +1,5 @@
 ﻿using System;
+using MeshWeaver.Data.Serialization;
 using MeshWeaver.Mesh;
 using MeshWeaver.Messaging;
 using Xunit;
@@ -84,6 +85,27 @@ public class ARecyclingOwnerIsNotAnUnknownRefusalTest
             .Should().Be(NodeUpsertRejectionReason.Unknown);
         NodeUpsertRejection.Classify(null)
             .Should().Be(NodeUpsertRejectionReason.Unknown);
+    }
+
+    /// <summary>
+    /// MeshWeaver#8811: during a rolling update the write's sync stream met the route's ShuttingDown
+    /// answer 17 times, no owner activation answered, and the stream ended with
+    /// <see cref="SyncStreamOwnerRefusedException"/>. That is the same "the address comes back" verdict
+    /// as a ShuttingDown delivery failure, reached after the re-ask budget rather than on the first
+    /// refusal — so it must be named as a recycle, or a caller that defers while an address recycles
+    /// cannot tell it from a defect and logs the roll as an Error.
+    /// </summary>
+    [Fact]
+    public void ASyncStreamThatGaveUpOnARecyclingRoute_IsNamedAsARecycle()
+    {
+        var refused = new SyncStreamOwnerRefusedException(
+            "stream-1", "Admin/ContentIndex",
+            "giving up on owner Admin/ContentIndex — the ROUTE to it refused 17 re-subscribes as ShuttingDown");
+
+        NodeUpsertRejection.Classify(refused)
+            .Should().Be(NodeUpsertRejectionReason.AddressRecycling);
+        NodeUpsertRejection.ClassifyFailureKind(refused)
+            .Should().BeNull("a known legacy reason takes precedence over the open failure kind");
     }
 
 }

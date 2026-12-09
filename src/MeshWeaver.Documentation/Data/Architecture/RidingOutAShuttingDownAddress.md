@@ -248,6 +248,13 @@ stream itself still does not retry. The reader decides when to read again, on it
 - The fleet watch (`FleetWatchHeartbeat.HeldReadings`, MeshWeaver.Plugins) reports the read as lost
   and opens it again on the node's next mention by its listing: a write (`Updated`) or a fresh frame.
   It does not re-open while the read is live, and it does not use a timer.
+- A node upsert (`CreateOrUpdateNodeRequest`) whose inner write ends this way answers
+  `RejectionReason = AddressRecycling`, the same reason as a first `ShuttingDown` refusal
+  (`NodeUpsertRejection.Classify`, #8811). Every refusal the stream counted was "the address comes
+  back", and no owner activation answered, so nothing was written. Before #8811 it answered `Unknown`,
+  and a caller that defers while an address recycles (the content-index reconcile) could not tell a
+  rolling update from a defect: on memex-cloud on 2026-12-08 at 23:23Z it logged the roll as an Error
+  after its write retries ran out.
 
 ### Why a roll spent the budget
 
