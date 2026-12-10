@@ -178,16 +178,29 @@ public static class PrebuiltAssemblySeeder
     }
 
     /// <summary>
-    /// The NAMED refusal the compile watcher parks a MODULE's NodeType with when its partition
-    /// tracks no source on this mesh and no prebuilt build for it landed (MeshWeaver#3583) — the
-    /// sibling of <see cref="RequiredParkReason"/> for a mesh that CAN compile but must not compile
-    /// THIS: the "live source" of a partition nothing syncs is whatever an install left behind, and
-    /// compiling it serves old code that reads as current. Two shapes, because the fix differs:
-    /// <paramref name="offered"/> means a bundle for this identity DID name the type and was
-    /// declined — for ANY reason the seeder logs (a source fingerprint that disagrees with the
-    /// files here, or a platform floor newer than the running build: #6930 measured the latter
-    /// under the former's wording), otherwise no bundle for this identity named it at all (the bake has not landed).
-    /// Pure.
+    /// The NAMED refusal the compile watcher parks (or, with a build to serve, holds) a MODULE's
+    /// NodeType with when its partition tracks no source on this mesh and no prebuilt build for the
+    /// current source landed (MeshWeaver#3583) — the sibling of <see cref="RequiredParkReason"/> for
+    /// a mesh that CAN compile but must not compile THIS: the files of a partition nothing syncs
+    /// are delivered with the package, and the package's own build is the one to serve.
+    ///
+    /// <para>🚨 <b>"Tracks no source" is the NORMAL state of a registry-installed package</b>
+    /// (Systemorph/Memex#1317). A package that reaches an instance through the registry
+    /// (install-defaults, auto-update) has no sync source by design. Its newer source routinely
+    /// lands a few minutes before the bake for this framework identity, so the bundle on hand is
+    /// declined on fingerprint and the type is held — and the next bundle is adopted with nobody
+    /// acting (<c>HeldNodeTypeBundleRetry</c>). Measured on the public instance 2026-12-09: source
+    /// 4.92 landed, 4.91.0 declined at 23:01Z, 4.92.0 adopted at 23:05Z. The text used to call this
+    /// "an install's leftover copy" and lead with "add a sync source", which sent triage to ask an
+    /// owner to provision or uninstall a partition that was simply mid-update. It now says what is
+    /// true: held until the bundle for the current source arrives, then adopted; a person is
+    /// needed only when that bundle never comes.</para>
+    ///
+    /// <para>Two shapes, because the finding differs: <paramref name="offered"/> means a bundle
+    /// for this identity DID name the type and was declined — for ANY reason the seeder logs (a
+    /// source fingerprint that disagrees with the files here, or a platform floor newer than the
+    /// running build: #6930 measured the latter under the former's wording) — otherwise no bundle
+    /// for this identity named it at all (the bake has not landed). Pure.</para>
     /// </summary>
     public static string UntrackedPartitionParkReason(string nodeTypePath, bool offered)
     {
@@ -196,18 +209,21 @@ public static class PrebuiltAssemblySeeder
         var finding = offered
             ? $"the prebuilt bundle for framework {LiveFrameworkMvid}/{ReleaseArchitecture.Live} "
               + "names this type but was DECLINED (the 'Prebuilt assembly … DECLINED' log line "
-              + "names why: its source fingerprint disagrees with the files this mesh holds, or "
-              + "a platform build newer than the one running here produced it), and nothing "
-              + "syncs those files"
+              + "names why: usually the package's newer source arrived before its bundle, so the "
+              + "source fingerprints disagree, or a platform build newer than the one running here "
+              + "produced it)"
             : $"no prebuilt bundle for framework {LiveFrameworkMvid}/{ReleaseArchitecture.Live} "
-              + "names this type";
-        return $"Untracked module content: NodeType '{nodeTypePath}' is a module's content, but "
-            + $"partition '{partition}' tracks no source on this mesh (no configured sync source), "
-            + $"and {finding}. This mesh does not compile a module's content it does not track — "
-            + "a local build of an install's leftover copy would serve old code as if it were "
-            + $"current. Fix: add a sync source for '{partition}' (Partition Sync administration) "
-            + $"and sync it, or publish/rebake the package for this framework identity; then "
-            + "request a release to retry (MeshWeaver#3583).";
+              + "names this type yet";
+        return $"Untracked module content: NodeType '{nodeTypePath}' is a module's content, and "
+            + $"partition '{partition}' tracks no source on this mesh (no configured sync source) — "
+            + "the normal state of a package installed from the registry — so this mesh serves the "
+            + "package's prebuilt build rather than compiling the files it holds. "
+            + $"Currently {finding}. The type is held until the bundle built from its current source "
+            + "is published for this framework identity, and that bundle is then adopted with no "
+            + "action needed. Only if it never arrives does this need a person: rebake and publish "
+            + $"the package, or add a sync source for '{partition}' (Partition Sync administration) "
+            + "if this mesh should track that source itself; then request a release to retry "
+            + "(MeshWeaver#3583).";
     }
 
     /// <summary>
