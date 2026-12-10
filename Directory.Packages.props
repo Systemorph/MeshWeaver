@@ -39,6 +39,18 @@
          needs a Satellite-pins: declaration. -->
     <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="11.0.0" />
     <PackageVersion Include="System.Security.Cryptography.Xml" Version="11.0.0" />
+    <!-- Microsoft.Bcl.Cryptography: 10.0.2 via Microsoft.IdentityModel.Tokens 8.x (Microsoft.Identity.Web,
+         Snowflake.Data — MeshWeaver.Plugins' auth, AI and Snowflake projects) — GHSA-jhxf-6qff-p2jg /
+         CVE-2026-128145 (High, JSON/CBOR validation DoS); affected 10.0.0..10.0.15 and 11.0.0, first
+         patched 10.0.16 / 11.0.1. 11.0.1 because the platform targets net11.0 and every other
+         runtime-family pin here is on 11.x. No src/ project in THIS repository resolves the package,
+         so the root Directory.Build.props carries no direct reference for it: the pin is consumed by
+         (a) the container build's transitive pinning — this file is published with the image and
+         scripts/container-refs.py turns it into a pinned PackageVersion, (b) the direct reference in
+         test/Directory.Build.props, which MeshWeaver.Plugins' *.Test projects import, and (c)
+         MeshWeaver.Plugins' versionless mirror in its src/Directory.Build.props. Same removal rule as
+         above, Satellite-pins: included. -->
+    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
     <!-- The TOTP rung's enrolment QR code — a dependency-free QR encoder that writes SVG. -->
     <PackageVersion Include="Net.Codecrete.QrCodeGenerator" Version="3.2.1" />
     <PackageVersion Include="Microsoft.Orleans.Core.Abstractions" Version="10.4.2" />

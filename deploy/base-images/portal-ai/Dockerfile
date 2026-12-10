@@ -29,6 +29,24 @@
 ARG DOTNET_VERSION=11.0
 FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION}
 
+# ── Runtime SERVICING floor ──────────────────────────────────────────────────────────────────
+# `aspnet:11.0` floats over servicing releases, but this base is NAMED BY ITS CONTENT
+# (.github/scripts/portal-ai-base.py): CD rebuilds it only when a file in this directory changes,
+# so a patched runtime reaches the fleet only through an edit here. Runtime 11.0.0 carries
+# CVE-2026-128145 / GHSA-jhxf-6qff-p2jg (High — validating crafted JSON or CBOR input burns CPU,
+# an unauthenticated DoS; System.Text.Json and System.Formats.Cbor ship IN the shared framework, so
+# no package pin can fix it), first patched 11.0.1. The floor below is that edit, and it also refuses
+# a build that resolves the floating tag to an older runtime (a stale mirror or a cached layer)
+# instead of shipping it. Raise it with the next runtime advisory; the content tag moves with it.
+ARG DOTNET_RUNTIME_FLOOR=11.0.1
+RUN set -eu; \
+    have="$(ls /usr/share/dotnet/shared/Microsoft.NETCore.App | sort -V | tail -n 1)"; \
+    lowest="$(printf '%s\n%s\n' "$have" "$DOTNET_RUNTIME_FLOOR" | sort -V | head -n 1)"; \
+    if [ "$lowest" != "$DOTNET_RUNTIME_FLOOR" ]; then \
+      echo "base resolved Microsoft.NETCore.App $have, below the servicing floor $DOTNET_RUNTIME_FLOOR" >&2; exit 1; \
+    fi; \
+    echo "Microsoft.NETCore.App $have >= servicing floor $DOTNET_RUNTIME_FLOOR"
+
 # git is required by BOTH the co-hosted CLIs (Claude Code / Copilot operate on a working tree)
 # AND the in-portal working-tree feature (GitWorkingTreeService shells `git` for clone/commit/push).
 # One system git, shared by all three — so a tree the harness edits and a tree the editor edits are
