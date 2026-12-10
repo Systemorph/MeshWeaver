@@ -100,11 +100,24 @@ public class CreateMenuHonoursTheParentTypeTest(ITestOutputHelper output) : Mono
         // nodes, the `Templates/Import/*` code templates). Not one of them is a type declaration,
         // and dropping them is the menu and its own query legs finally agreeing; the named
         // assertion below is what makes sure no TYPE went with them.
+        //
+        // 🚨 …and minus the static INSTANCES that never opted out because their type is creatable
+        // (`Role/Editor`, `Admin/UiContribution/About`): offering one is how a person created a
+        // node typed as a Role and stranded it on the activation error overlay (#8814). They are
+        // listed so a dropped TYPE could not hide among them.
         var config = Mesh.ServiceProvider.GetRequiredService<MeshConfiguration>();
-        var staticItems = Mesh.ServiceProvider.EnumerateStaticNodes()
+        var createVisible = Mesh.ServiceProvider.EnumerateStaticNodes()
             .Where(n => !config.IsExcludedFromContext(n.NodeType, MeshContexts.Create)
                         && !n.IsExcludedFromContext(MeshContexts.Create))
+            .ToArray();
+        var staticInstances = createVisible
+            .Where(n => NodeTypeDeclarationProbe.IsStaticInstance(n, Mesh.JsonSerializerOptions))
             .Select(n => n.Path)
+            .ToArray();
+        Output.WriteLine($"static instances not offered: {string.Join(", ", staticInstances.Order())}");
+        var staticItems = createVisible
+            .Select(n => n.Path)
+            .Except(staticInstances, StringComparer.OrdinalIgnoreCase)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         staticItems.Should().NotBeEmpty("the form passed these as the picker's fixed Items");
 
