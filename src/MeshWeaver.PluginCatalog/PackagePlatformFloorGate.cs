@@ -129,9 +129,8 @@ public static class PackagePlatformFloorGate
     /// record's <see cref="PackageManifest.ReleasedVersion"/> can name a version days older than what
     /// runs — measured on the public instance 2026-12-08: the ticket said AI 1.36.9, the record 4.5.2,
     /// the loaded <c>MeshWeaver.AI</c> 4.5.4. Without a loaded reading (a content-only package, or a
-    /// module not loaded from a landed generation) the record is all there is:
-    /// <see cref="PackageManifest.ReleasedVersion"/>, then <see cref="PackageManifest.Version"/>, then
-    /// the content hash.
+    /// module not loaded from a landed generation) the record is all there is, read by
+    /// <see cref="RecordVersionOf"/>.
     /// </summary>
     /// <param name="record">The install record as read.</param>
     /// <param name="loadedModuleVersion">The loaded module's version, or null.</param>
@@ -139,8 +138,46 @@ public static class PackagePlatformFloorGate
     {
         ArgumentNullException.ThrowIfNull(record);
         return string.IsNullOrWhiteSpace(loadedModuleVersion)
-            ? record.ReleasedVersion ?? record.Version ?? record.ModuleVersion
+            ? RecordVersionOf(record)
             : loadedModuleVersion.Trim();
+    }
+
+    /// <summary>
+    /// The version an install record says is installed (pure): when <see cref="PackageManifest.ReleasedVersion"/>
+    /// and <see cref="PackageManifest.Version"/> are BOTH ordered versions, the NEWER of the two; otherwise
+    /// <see cref="PackageManifest.ReleasedVersion"/>, then <see cref="PackageManifest.Version"/>, then the content
+    /// hash.
+    ///
+    /// <para>🚨 Not <c>ReleasedVersion ?? Version</c>. The released SemVer is refreshed only by an install that
+    /// read a <c>manifest.lock</c>; a package a sync source owns is re-stamped by the update lane, which carries
+    /// the old value forward when the listing names none — so it froze across the 2026-11 renumbering while
+    /// <see cref="PackageManifest.Version"/> kept moving. Measured on the company instance 2026-12-10:
+    /// <c>Plugins/Hosting</c> read version 4.11.10 and releasedVersion 1.59.11, and its held ticket said
+    /// "installed 1.59.11 keeps running" (Systemorph/Memex#1312; AI read 4.5.2 against 1.36.9).</para>
+    /// </summary>
+    /// <param name="record">The install record as read.</param>
+    public static string? RecordVersionOf(PackageManifest record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        var released = Blank(record.ReleasedVersion);
+        var version = Blank(record.Version);
+        if (released is not null && version is not null && IsOrderedVersion(released) && IsOrderedVersion(version))
+            return NuGetVersionComparer.Instance.Compare(version, released) > 0 ? version : released;
+        return released ?? version ?? Blank(record.ModuleVersion);
+    }
+
+    private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    /// <summary>A MAJOR[.MINOR[.PATCH[.REV]]] core, optionally with a pre-release or build suffix — never a commit sha.</summary>
+    private static bool IsOrderedVersion(string text)
+    {
+        var core = text.Trim();
+        var cut = core.IndexOfAny(['-', '+']);
+        if (cut >= 0)
+            core = core[..cut];
+        var parts = core.Split('.');
+        return parts.Length is >= 2 and <= 4
+               && parts.All(p => p.Length > 0 && p.All(char.IsAsciiDigit));
     }
 
     /// <summary>
