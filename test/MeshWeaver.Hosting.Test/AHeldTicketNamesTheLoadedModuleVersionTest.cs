@@ -99,10 +99,35 @@ public class AHeldTicketNamesTheLoadedModuleVersionTest
             null, Activation, new Dictionary<string, string> { [Module] = "MeshWeaver.AI@g454" }).Should().BeNull();
 
         var ticket = PackagePlatformFloorGate.Ticket(Candidate(), Record(), Held(), loadedModuleVersion: null);
-        ticket.InstalledVersion.Should().Be("1.36.9", "without a loaded reading the record is all there is");
-        PackagePlatformFloorGate.Ticket(Candidate(), Record(), Held()).InstalledVersion.Should().Be("1.36.9",
+        ticket.InstalledVersion.Should().Be("4.5.2",
+            "without a loaded reading the record is all there is — and of its two versions the newer, never the frozen releasedVersion");
+        ticket.Unblocks.Should().Contain("until then AI 4.5.2 keeps running").And.NotContain("1.36.9");
+        PackagePlatformFloorGate.Ticket(Candidate(), Record(), Held()).InstalledVersion.Should().Be("4.5.2",
             "the reading-less overload is the same ticket with no loaded version");
-        PackagePlatformFloorGate.InstalledVersionOf(Record(), "  ").Should().Be("1.36.9", "a blank reading is no reading");
-        PackagePlatformFloorGate.InstalledVersionOf(Record() with { ReleasedVersion = null }, null).Should().Be("4.5.2");
+        PackagePlatformFloorGate.InstalledVersionOf(Record(), "  ").Should().Be("4.5.2", "a blank reading is no reading");
+    }
+
+    [Fact]
+    public void TheRecordNamesTheNewerOfItsTwoVersions_NeverAFrozenReleasedVersion()
+    {
+        // Measured 2026-12-10: Plugins/Hosting read version 4.11.10 and releasedVersion 1.59.11.
+        var hosting = new PackageManifest { Id = "Hosting", Version = "4.11.10", ReleasedVersion = "1.59.11", ModuleVersion = "a9e8d8e08e913952" };
+        PackagePlatformFloorGate.RecordVersionOf(hosting).Should().Be("4.11.10");
+
+        // NEGATIVE CONTROLS: a current releasedVersion wins over an older version; equal is either.
+        PackagePlatformFloorGate.RecordVersionOf(hosting with { Version = "4.11.9", ReleasedVersion = "4.11.10" }).Should().Be("4.11.10");
+        PackagePlatformFloorGate.RecordVersionOf(hosting with { Version = "4.11.10", ReleasedVersion = "4.11.10" }).Should().Be("4.11.10");
+
+        // A version that is not an ordered version (a commit sha, as older sources wrote) is never compared:
+        // the released SemVer stands.
+        PackagePlatformFloorGate.RecordVersionOf(hosting with { Version = "fb5dcd6ccaa1e8bc", ReleasedVersion = "4.11.10" }).Should().Be("4.11.10");
+        PackagePlatformFloorGate.RecordVersionOf(hosting with { Version = "20261210", ReleasedVersion = "4.11.10" }).Should().Be("4.11.10",
+            "a single number is not an ordered version here");
+
+        // Fallbacks when one or both are missing.
+        PackagePlatformFloorGate.RecordVersionOf(hosting with { ReleasedVersion = null }).Should().Be("4.11.10");
+        PackagePlatformFloorGate.RecordVersionOf(hosting with { Version = null }).Should().Be("1.59.11");
+        PackagePlatformFloorGate.RecordVersionOf(hosting with { Version = " ", ReleasedVersion = null }).Should().Be("a9e8d8e08e913952");
+        PackagePlatformFloorGate.RecordVersionOf(new PackageManifest { Id = "X" }).Should().BeNull();
     }
 }

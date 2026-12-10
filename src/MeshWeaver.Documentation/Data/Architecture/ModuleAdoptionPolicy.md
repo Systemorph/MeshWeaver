@@ -143,8 +143,12 @@ running version, the version that keeps running, and what unblocks it.
   a compiled module (`content.module`) that this process loaded from a landed generation:
   `ModuleActivationStatus.RunningVersion` reads the activation record against the generation the
   process loaded (the head's version when the head is loaded, the previous generation's when that
-  is). Only without such a reading does the ticket fall back to the install record
-  (`releasedVersion`, then `version`, then the content hash). A live module reload moves the module and
+  is). Only without such a reading does the ticket fall back to the install record, and then to
+  the NEWER of its `version` and `releasedVersion` when both are ordered versions (else
+  `releasedVersion`, then `version`, then the content hash). A sync-owned package's
+  `releasedVersion` is carried forward unchanged when its listing names none, so it froze across
+  the 2026-11 renumbering: on 2026-12-10 `Plugins/Hosting` read version 4.11.10 and
+  releasedVersion 1.59.11. A live module reload moves the module and
   deliberately leaves `Plugins/{id}` alone, so the record can be days behind: on 2026-12-08 a held
   AI ticket said 1.36.9, the record 4.5.2 and the loaded module 4.5.4 (Systemorph/Memex#1312). The
   deployment report's per-module `runningVersion` uses the same reading.
