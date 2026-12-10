@@ -1290,6 +1290,63 @@ public static class PackageInstaller
     /// </summary>
     private static IObservable<Unit> EnsureDeclaredAccessAsDeclared(
         IMessageHub hub, PackageManifest manifest, string partition, ILogger? logger,
+        IEnumerable<string>? installedPaths) =>
+        GatingReconcileOwns(hub, partition).SelectMany(owned =>
+        {
+            if (!owned)
+                return WriteDeclaredShape(hub, manifest, partition, logger, installedPaths);
+            logger?.LogDebug(
+                "[PackageInstaller] {Id}: {Partition} is a plugin root whose gating reconcile has "
+                + "already taken it over ({Policy} exists) — its access shape is that reconcile's, "
+                + "so the declared shape is not re-asserted over it (PartitionAccessOwnership)",
+                manifest.Id, partition, $"{partition}/{PartitionPolicyId}");
+            return Observable.Return(Unit.Default);
+        });
+
+    /// <summary>
+    /// Whether the Store's gating reconcile OWNS <paramref name="partition"/>'s access shape: its root
+    /// is a PLUGIN root (content a <c>PluginContent</c> — <see cref="PreInstalledOnRoot"/> answers for
+    /// it) AND its <c>{partition}/_Policy</c> already exists, i.e. the partition was published once and
+    /// the reconcile, which runs on every activation of that root, has had it since.
+    ///
+    /// <para>🚨 <b>Why the installer must then write NOTHING.</b> The reconcile decides the shape from
+    /// inputs this step cannot see — the INSTANCE's plan (<c>Store:InstancePlan</c>: a plan that covers
+    /// the package removes the child <c>Public</c> denies, because every signed-in member is licensed),
+    /// plan-gating (<c>planGated</c> keeps a pre-installed package gated), an audience. This step
+    /// decided from the manifest alone and wrote its own answer on every BOOT (the repair pass and the
+    /// default-install pass both re-assert): the scoped shape re-created every child <c>Public</c> deny
+    /// the plan had removed (create-only — so it wrote exactly the rows the reconcile had deleted), and
+    /// the pre-installed heal re-opened a plan-gated policy with <c>publicRead: true</c>. The reconcile
+    /// then undid both, reported, truthfully, "the gating shape is NOT STAYING", and between the two
+    /// writes every licensed member was refused the package's content. Measured on the company
+    /// instance on 2026-12-10: one flip per pod boot (00:15, 00:22, 00:28, 04:31, 04:38, 04:44, 13:47,
+    /// 13:55, 14:02), <c>DataModelling/_Policy</c> at version 2229 alternating
+    /// <c>publicRead: true</c> (written one second after the booting pod's PortalReady) with the gate's
+    /// shape, and the alarm 136 times in 24 h across TimeTracking, Google, DataModelling, FractalStars,
+    /// Chess, ThreeBody and AppleMaps.</para>
+    ///
+    /// <para>A partition the reconcile has not reached yet — no policy, the very first install, or a
+    /// root that is not a plugin root at all (the Agent / Skill catalogs, a Space) — is decided by the
+    /// declaration exactly as before, so a fresh install is still born in a safe shape and every
+    /// non-plugin partition keeps its self-heal. A read failure PROPAGATES, like every read here.</para>
+    /// </summary>
+    internal static IObservable<bool> GatingReconcileOwns(IMessageHub hub, string partition)
+    {
+        var persistence = hub.ServiceProvider.GetService<IStorageAdapter>();
+        if (persistence is null)
+            return Observable.Return(false);
+        return persistence.Read(partition, hub.JsonSerializerOptions)
+            .Take(1)
+            .DefaultIfEmpty(null)
+            .SelectMany(root => PreInstalledOnRoot(root, hub.JsonSerializerOptions) is null
+                ? Observable.Return(false)
+                : persistence.Exists($"{partition}/{PartitionPolicyId}").Take(1).DefaultIfEmpty(false));
+    }
+
+    /// <summary>The declared shape itself — <see cref="EnsureDeclaredAccessAsDeclared"/> once it has
+    /// established that no gating reconcile owns the partition.</summary>
+    private static IObservable<Unit> WriteDeclaredShape(
+        IMessageHub hub, PackageManifest manifest, string partition, ILogger? logger,
         IEnumerable<string>? installedPaths)
     {
         // A commercial package — priced (positive = purchasable, negative = coupon-only) or

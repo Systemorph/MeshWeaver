@@ -69,7 +69,8 @@ more than one way to loop, which is the reason to give them exactly one owner.
 heal it.**
 
 The installer still *creates* a fully-public `_Policy` where none exists — a create cannot loop —
-and still heals the legacy shape on **pre-installed** partitions, which is the case the #902
+and still heals the legacy shape on **pre-installed** partitions (since 2026-12-10 only those the
+gate does not own — see below), which is the case the #902
 incident was actually about ("its 8 pre-installed partitions carried 136 legacy denies, while the
 partitions installed after #902 were correct"). What it no longer does is tear down denies that a
 live component is writing on purpose.
@@ -106,6 +107,43 @@ carries: a delta re-asserts access before the root it is installing lands, so re
 there would decide on the previous declaration. A "NOT STAYING" line from the gate is therefore a
 statement worth believing: before chasing a stale read, look for a second writer in the node's
 version history.
+
+## Once the gate has a plugin partition, the installer writes NOTHING there
+
+The two rules above still let the installer write over a plugin partition on every boot, and the
+gate has since learned things the installer cannot see:
+
+- **The instance's plan** (`Store:InstancePlan`). A plan that covers a package is access: the gate
+  REMOVES the child `Public` denies (every signed-in member is licensed) and keeps the `Anonymous`
+  ones (`PlanAccess.ShapeOf` → `OpenToSignedIn`).
+- **Plan-gating** (`planGated`). A pre-installed package that opens by plan stays GATED.
+- **The blanket grant.** Every gating pass strips `publicRead: true` from a plugin root's policy
+  (`EnsureEntitlementRootPrivacy`) and publishes through the root Viewer grants instead.
+
+The installer decided from the manifest alone and re-asserted on every BOOT (the repair pass and the
+default-install pass both call it). For a package declaring `publicSegments` its scoped shape
+re-created, create-only, exactly the child `Public` denies the plan had removed. For a pre-installed
+package its legacy heal wrote `publicRead: true` over the gate's redirect. The gate undid both
+seconds later and said, truthfully, *the gating shape is NOT STAYING*. Between the two writes every
+licensed member was refused the package's content.
+
+Measured on the company instance, 2026-12-10:
+
+- one flip per pod boot (00:15, 00:22, 00:28, 04:31, 04:38, 04:44, 13:47, 13:55, 14:02 — each
+  within seconds of a `PortalReady`);
+- `DataModelling/_Policy` at **version 2229**, alternating `publicRead: true` (v2226, written one
+  second after the booting pod's `PortalReady`) with the gate's shape (v2227, two seconds later);
+- the alarm **136 times in 24 h** across TimeTracking, Google, DataModelling, FractalStars, Chess,
+  ThreeBody and AppleMaps.
+
+**The rule: a partition whose ROOT is a plugin root (`PluginContent`) and whose `_Policy` already
+exists belongs to the gate, and `EnsureDeclaredAccess` / `ReassertDeclaredAccess` write nothing
+there** (`PackageInstaller.GatingReconcileOwns`).
+
+A plugin partition the gate has not reached yet (no policy: the very first install) still gets the
+declared shape, so it is born safe. Every non-plugin partition (Agent / Skill catalogs, Spaces)
+keeps the installer's self-heal unchanged. Pinned by `TheBootReassertLeavesAGatedPluginToItsGateTest`
+(`test/MeshWeaver.Hosting.Test`), which reproduces both writes without the rule.
 
 ## The survey mistake, which generalises
 
