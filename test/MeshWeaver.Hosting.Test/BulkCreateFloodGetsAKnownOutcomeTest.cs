@@ -14,6 +14,7 @@ using MeshWeaver.Hosting.Persistence;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
+using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -58,12 +59,11 @@ internal sealed class SerialLatencyStorageAdapter(InMemoryStorageAdapter inner, 
                 if (Interlocked.Exchange(ref left, 1) == 0)
                     _atStore.AddOrUpdate(partition, 0, (_, n) => n - 1);
             }
-            // The leaf is the sanctioned async boundary: it runs on a slot of the budget pool.
-            return lane.Run(async ct =>
-                {
-                    await Task.Delay(perWrite, ct);
-                    return await inner.WriteIfVersion(node, expectedVersion, options).FirstAsync();
-                })
+            // The leaf runs on a slot of the budget pool: the insert's cost, then the insert itself,
+            // bridged to the lane's Task-shaped leaf through the sanctioned ObservableAwait.
+            return lane.Run(ct => Observable.Timer(perWrite)
+                    .SelectMany(_ => inner.WriteIfVersion(node, expectedVersion, options).Take(1))
+                    .Await(ct))
                 .Do(_ => Leave(), _ => Leave(), Leave)
                 .Finally(Leave);
         });
