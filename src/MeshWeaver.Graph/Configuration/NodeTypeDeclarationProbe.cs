@@ -70,4 +70,23 @@ internal sealed class NodeTypeDeclarationProbe(IMessageHub hub) : INodeTypeDecla
         !string.IsNullOrEmpty(candidate.NodeType)
         && !string.Equals(candidate.NodeType, MeshNode.NodeTypePath, StringComparison.OrdinalIgnoreCase)
         && candidate.ContentAs<NodeTypeDefinition>(options) is null;
+
+    /// <summary>
+    /// A STATIC node that is an INSTANCE rather than a type registration — <c>Role/Editor</c>
+    /// (a <c>Role</c> node), <c>Admin/UiContribution/About</c> (a <c>UiContribution</c> node).
+    /// Static providers serve both shapes side by side, so "a static node is at this path" is not
+    /// "a type is registered at this path" (Systemorph/MeshWeaver#8814).
+    ///
+    /// <para>The test is the activation boundary's own: <c>EnrichWithNodeType</c>'s static
+    /// fast-path binds any provider node that carries a <see cref="MeshNode.HubConfiguration"/>,
+    /// and everything else falls through to the collision probe, which convicts exactly what
+    /// <see cref="IsProvablyNotADeclaration"/> convicts. A static node with no hub configuration
+    /// that is provably not a declaration therefore can never be bound as a type, so nothing may
+    /// offer it as one or accept it as one.</para>
+    /// </summary>
+    /// <param name="staticNode">A node served by an <c>IStaticNodeProvider</c>.</param>
+    /// <param name="options">The hub's serializer options.</param>
+    /// <returns>True when the static node can never serve as a NodeType.</returns>
+    internal static bool IsStaticInstance(MeshNode staticNode, JsonSerializerOptions options) =>
+        staticNode.HubConfiguration is null && IsProvablyNotADeclaration(staticNode, options);
 }
