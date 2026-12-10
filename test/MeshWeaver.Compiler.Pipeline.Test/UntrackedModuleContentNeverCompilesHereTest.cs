@@ -268,4 +268,22 @@ public class UntrackedModuleContentDecisionTest
         absent.Should().Contain("no prebuilt bundle", "no bundle for this identity named the type — the bake has not landed")
             .And.NotContain("DECLINED");
     }
+
+    /// <summary>
+    /// Systemorph/Memex#1317 — "tracks no source" is the NORMAL state of a registry-installed
+    /// package, and its hold lifts by itself when the bundle for the current source lands. The text
+    /// said "an install's leftover copy" and led with "add a sync source", which sent triage to ask
+    /// an owner to provision or uninstall a partition that was only mid-update. Both shapes now say
+    /// it is held until that bundle arrives and is then adopted, and never call it a leftover.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheReason_SaysHeldUntilTheBundleArrives_NotALeftover(bool offered)
+        => PrebuiltAssemblySeeder.UntrackedPartitionParkReason("Feedback/Feedback/Source/FeedbackContent", offered)
+            .Should().Contain("the normal state of a package installed from the registry")
+            .And.Contain("held until the bundle built from its current source is published")
+            .And.Contain("adopted with no action needed")
+            .And.Contain("Only if it never arrives does this need a person")
+            .And.NotContain("leftover");
 }

@@ -1618,6 +1618,21 @@ change (the sync that was missing) re-drives it, and a release request after the
 adoption pass, which now adopts. `RequestedReleaseForce` does NOT bypass it: a force means "build
 the live source", and on such a partition the live source is the problem.
 
+**"Tracks no source" is the normal state of a registry-installed package, and the reason says so**
+(Systemorph/Memex#1317, 2026-12-10). A package that reaches an instance through the registry
+(install-defaults, auto-update) has no `_GitSync` by design, and its newer source routinely lands a
+few minutes before the bake for this identity — so the bundle on hand is declined on fingerprint and
+the type is HELD (it keeps serving its last build within the stale-adoption bound), until
+`HeldNodeTypeBundleRetry` adopts the next bundle with nobody acting. Measured on the public
+instance 2026-12-09: source 4.92 landed, the 4.91.0 bundle was declined at 23:01Z, the 4.92.0
+bundle was adopted at 23:05Z. The reason used to call this "an install's leftover copy" and lead
+with "add a sync source", and triage turned a hold that was simply mid-update into a request for an
+owner to provision or uninstall the partition. It now says what is true — held until the bundle
+built from the current source is published, then adopted with no action — and names a person's
+fixes (rebake and publish; a sync source only if this mesh should track that source itself) for the
+case where that bundle never arrives. The log LEVEL is unchanged. Pinned by
+`UntrackedModuleContentNeverCompilesHereTest.TheReason_SaysHeldUntilTheBundleArrives_NotALeftover`.
+
 **The gate judges after the boot bundle seeding, never during it** (#8440). On the build instance's
 platform-4 roll pod (2026-11-20 14:06:44.508) the watcher parked `Essentials/ActionLink` — "no prebuilt
 build for it landed" — and 78 ms later the registry pass logged `Prebuilt assembly ADOPTED` for it. The
