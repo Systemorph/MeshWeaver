@@ -3845,20 +3845,43 @@ public static class MeshNodeStreamExtensions
             // note above exists to prevent).
             var innerSubscription = new SerialDisposable();
 
+            // EVERY OUTCOME REACHES THE SUBSCRIBER UNDER THE READ'S IDENTITY (#8757).
+            // Pinning `caller` on the probes covers the POSTS only. The outcome is handed to the
+            // subscriber from wherever the answer lands: the NotFound / Unauthorized / recycling
+            // arms run in the OnError callback of hub.Observe, which restores the captured identity
+            // on OnNext only, so they run under whatever the NACK delivery carries (the Orleans
+            // router's NACK carries none); an elapsed budget lands on the CTS timer thread. This
+            // method's documented use is a WRITE on absence, so a create made on Absent ran with no
+            // identity and the never-null guard failed it closed - memex 2026-12-03: "[ROUTE]
+            // NotFound ... tt-probe-ws-070a688a/Exports" at 08:04:21.607Z, then "PostPipeline:
+            // AccessContext must never be null ... message=CreateNodeRequest" at .609Z, posted from
+            // MeshService.CreateNode inside this method's OnError callback. The outcome answers the
+            // caller's read, so it is delivered as the caller: the same value pinned on every probe,
+            // restored for the callback's duration only (AccessContextScope is thread-affine). A read
+            // issued with no identity passes through unchanged - nothing is invented, and an
+            // identity-less caller keeps failing closed at its post.
+            // Pinned by GetMeshNodeOutcomeAbsentRunsContinuationUnderCallerIdentityTest.
+            IDisposable? AsCaller() =>
+                caller is null || accessService is null ? null : accessService.SwitchAccessContext(caller);
+
             void EmitOnce(NodeReadOutcome outcome)
             {
                 if (Interlocked.Exchange(ref emitted, 1) != 0) return;
-                observer.OnNext(outcome);
-                observer.OnCompleted();
+                using (AsCaller())
+                {
+                    observer.OnNext(outcome);
+                    observer.OnCompleted();
+                }
             }
 
             // Surface a denial/validation error instead of collapsing it to a null the
             // caller can't tell apart from "node not found". Mutually exclusive with
-            // EmitOnce via the same `emitted` latch.
+            // EmitOnce via the same `emitted` latch. Delivered as the caller, like EmitOnce.
             void EmitError(Exception error)
             {
                 if (Interlocked.Exchange(ref emitted, 1) != 0) return;
-                observer.OnError(error);
+                using (AsCaller())
+                    observer.OnError(error);
             }
 
             // ♻️ The recycler outlasted the caller's whole budget. Truthful and typed — the
