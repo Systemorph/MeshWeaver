@@ -510,19 +510,8 @@ public sealed class DeploymentReportService : IHostedService, IDisposable
     }
 
     private static string? RunningVersionOf(
-        string module, ModuleActivationList activation, IReadOnlyDictionary<string, string> loadedGenerations)
-    {
-        if (!loadedGenerations.TryGetValue(module, out var leaf))
-            return null;
-        var entry = activation.Entries.FirstOrDefault(e => string.Equals(e.Name, module, StringComparison.OrdinalIgnoreCase));
-        if (entry is null)
-            return null;
-        if (string.Equals(entry.Directory, leaf, StringComparison.Ordinal))
-            return Blank(entry.Version);
-        if (string.Equals(entry.PreviousDirectory, leaf, StringComparison.Ordinal))
-            return Blank(entry.PreviousVersion);
-        return null;
-    }
+        string module, ModuleActivationList activation, IReadOnlyDictionary<string, string> loadedGenerations) =>
+        ModuleActivationStatus.RunningVersion(module, activation, loadedGenerations);
 
     /// <summary>The report with the target set and each module's served version applied (pure).</summary>
     /// <param name="report">The composed report.</param>

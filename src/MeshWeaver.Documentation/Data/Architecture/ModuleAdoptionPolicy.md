@@ -139,6 +139,16 @@ into the control inbox on the self-update announcement's own route (`Hosting:Con
 `Hosting:ControlInbox:Secret`). The event carries the package, the held version, the floor, the
 running version, the version that keeps running, and what unblocks it.
 
+- 🚨 **"The version that keeps running" is the LOADED module's version** whenever the package ships
+  a compiled module (`content.module`) that this process loaded from a landed generation:
+  `ModuleActivationStatus.RunningVersion` reads the activation record against the generation the
+  process loaded (the head's version when the head is loaded, the previous generation's when that
+  is). Only without such a reading does the ticket fall back to the install record
+  (`releasedVersion`, then `version`, then the content hash). A live module reload moves the module and
+  deliberately leaves `Plugins/{id}` alone, so the record can be days behind: on 2026-12-08 a held
+  AI ticket said 1.36.9, the record 4.5.2 and the loaded module 4.5.4 (Systemorph/Memex#1312). The
+  deployment report's per-module `runningVersion` uses the same reading.
+
 - **One ticket per held state.** The key is `heldUpdate`, which names the package, the version, the
   floor and the running platform. A ticket is re-sent only when that state changes, once a day while
   it lasts, or when the last attempt was not accepted (`heldUpdateDispatchedAt` stays unset). A
