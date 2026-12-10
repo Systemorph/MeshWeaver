@@ -374,8 +374,15 @@ internal sealed class CreatableTypesProvider(
         //    the same class of invisible failure as never reading CreatableTypes at all, so
         //    this bucket applies exactly the rule the form applied: everything the host
         //    registered, minus what opted out of `context:create`.
+        //
+        //    🚨 …but "everything the host registered" means every TYPE it registered. Static
+        //    providers serve INSTANCES too — the built-in roles (`Role/Editor`), the UI
+        //    contributions (`Admin/UiContribution/About`) — and offering one of those created a
+        //    node whose NodeType is a Role or a UiContribution: accepted by the write, then
+        //    refused on activation with the error overlay (Systemorph/MeshWeaver#8814).
         foreach (var typeNode in serviceProvider.EnumerateStaticNodes())
         {
+            if (NodeTypeDeclarationProbe.IsStaticInstance(typeNode, options)) continue;
             if (IsExcludedFromCreate(typeNode, meshConfiguration)) continue;
             if (!Allowed(typeNode.Path)) continue;
             if (!added.Add(typeNode.Path)) continue;
@@ -471,9 +478,11 @@ internal sealed class CreatableTypesProvider(
         System.Text.Json.JsonSerializerOptions options)
     {
         // 1. Static registration — resolved with no read at all.
+        //    A static INSTANCE named by a list is no type at all (#8814) — never offered.
         var staticNode = serviceProvider.FindStaticNode(typePath);
         if (staticNode is not null)
             return IsExcludedFromCreate(staticNode, meshConfiguration)
+                   || NodeTypeDeclarationProbe.IsStaticInstance(staticNode, options)
                 ? null
                 : BuildInfoFromMeshNode(staticNode, options);
 

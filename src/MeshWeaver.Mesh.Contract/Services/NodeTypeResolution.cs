@@ -147,8 +147,22 @@ public static class NodeTypeResolution
         // HubConfiguration BEFORE `ProbeCollision` ever runs. That test has shipped since #2245
         // against these same rows and has never once named `Agent` or `Skill` — only `Feedback`,
         // which no provider claims. Convicting here would refuse writes that activate perfectly.
-        if (hub.ServiceProvider.FindStaticNode(nodeType) is not null)
-            return Observable.Return(NodeTypeVerdict.Registered);
+        //
+        // 🚨 …a static claim BY A TYPE, that is. Static providers serve INSTANCES as well — the
+        // built-in roles (`Role/Editor`), the UI contributions (`Admin/UiContribution/About`) — and
+        // the activation boundary does NOT bind those: its fast-path needs a HubConfiguration, so
+        // an instance falls through to ProbeCollision and gets the error overlay. Accepting one
+        // here is the same write-accepts/activation-refuses split #5008 closed for persisted rows,
+        // reached through the static registry instead (Systemorph/MeshWeaver#8814: the Create
+        // form offered `Role/Editor` as a type and this boundary waved it through). So the STATIC
+        // node is judged by the same one-sided probe, and only when it carries no hub
+        // configuration — exactly the case activation would convict. The persisted row at the
+        // same path is still never consulted once a static node answers, which is what keeps
+        // `Agent` and `Skill` registered.
+        if (hub.ServiceProvider.FindStaticNode(nodeType) is { } staticNode)
+            return Observable.Return(staticNode.HubConfiguration is null
+                ? Judge(staticNode, probe)
+                : NodeTypeVerdict.Registered);
         var persistence = hub.ServiceProvider.GetService<IStorageAdapter>();
         if (persistence is null)
             return Observable.Return(NodeTypeVerdict.Absent);

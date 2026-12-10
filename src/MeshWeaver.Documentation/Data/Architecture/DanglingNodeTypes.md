@@ -387,6 +387,26 @@ self-describing refusal and never a silent stranding**: the write returns
 `is not registered:` with `is a 'Space' node`. A host missing the engine announces itself on the
 first such write, with the occupant named and the remedy in the message.
 
+### …a static claim BY A TYPE — static instances are not types (#8814)
+
+"A static provider serves a node at this path" was read as "a type is registered at this path", and
+the two diverge for the static **instances** providers serve beside the type registrations — the
+built-in roles (`Role/Editor`), the UI contributions (`Admin/UiContribution/About`). Measured on the
+public instance on 2026-12-09: the Create form offered both as types, a person picked one, the
+create was accepted, and the new node's activation logged *"path 'Role/Editor' is occupied by a node
+that is not a NodeType declaration … applying error overlay"* at Critical — the write-accepts /
+activation-refuses split of Hole C, reached through the static registry instead of persistence.
+
+The rule is the activation boundary's own: its static fast-path binds a provider node that carries a
+`HubConfiguration`, and everything else falls through to the collision probe. So a static node with
+**no** `HubConfiguration` that the one-sided predicate convicts is an instance
+(`NodeTypeDeclarationProbe.IsStaticInstance`), and three seams now say so: `NodeTypeResolution.Resolve`
+returns `Occupied` for it (create, bulk create and retype all refuse), and `CreatableTypesProvider`
+neither offers it from the static bucket nor resurrects it from a `CreatableTypes` / global list. The
+`Agent`/`Skill` argument above is untouched — their static entries are definition-only type
+registrations that DO carry a `HubConfiguration`, which is what the control now serves. Pinned by
+`StaticInstancesAreNotNodeTypesTest`.
+
 ### 🚨 The probe must not be able to WRITE
 
 `Resolve` reads the row to test its content, and the obvious call — `IStorageAdapter.Read` — is
