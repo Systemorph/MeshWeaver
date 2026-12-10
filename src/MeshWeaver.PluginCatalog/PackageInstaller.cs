@@ -1297,7 +1297,7 @@ public static class PackageInstaller
                 return WriteDeclaredShape(hub, manifest, partition, logger, installedPaths);
             logger?.LogDebug(
                 "[PackageInstaller] {Id}: {Partition} is a plugin root whose gating reconcile has "
-                + "already taken it over ({Policy} exists) — its access shape is that reconcile's, "
+                + "already taken it over ({Policy} withholds public read) — its access shape is that reconcile's, "
                 + "so the declared shape is not re-asserted over it (PartitionAccessOwnership)",
                 manifest.Id, partition, $"{partition}/{PartitionPolicyId}");
             return Observable.Return(Unit.Default);
@@ -1306,8 +1306,9 @@ public static class PackageInstaller
     /// <summary>
     /// Whether the Store's gating reconcile OWNS <paramref name="partition"/>'s access shape: its root
     /// is a PLUGIN root (content a <c>PluginContent</c> — <see cref="PreInstalledOnRoot"/> answers for
-    /// it) AND its <c>{partition}/_Policy</c> already exists, i.e. the partition was published once and
-    /// the reconcile, which runs on every activation of that root, has had it since.
+    /// it) AND its <c>{partition}/_Policy</c> carries the gate's fingerprint — it exists and withholds
+    /// public read (<see cref="IsGatePolicy"/>), i.e. the reconcile, which runs on every activation of
+    /// that root, has had the partition since.
     ///
     /// <para>🚨 <b>Why the installer must then write NOTHING.</b> The reconcile decides the shape from
     /// inputs this step cannot see — the INSTANCE's plan (<c>Store:InstancePlan</c>: a plan that covers
@@ -1325,8 +1326,10 @@ public static class PackageInstaller
     /// shape, and the alarm 136 times in 24 h across TimeTracking, Google, DataModelling, FractalStars,
     /// Chess, ThreeBody and AppleMaps.</para>
     ///
-    /// <para>A partition the reconcile has not reached yet — no policy, the very first install, or a
-    /// root that is not a plugin root at all (the Agent / Skill catalogs, a Space) — is decided by the
+    /// <para>A partition the reconcile has not reached yet — no policy, the very first install, a
+    /// policy still granting <c>publicRead: true</c> (the installer's own; the gate would have stripped
+    /// it, so an instance whose gate is off keeps the installer's self-heal), or a root that is not a
+    /// plugin root at all (the Agent / Skill catalogs, a Space) — is decided by the
     /// declaration exactly as before, so a fresh install is still born in a safe shape and every
     /// non-plugin partition keeps its self-heal. A read failure PROPAGATES, like every read here.</para>
     /// </summary>
@@ -1335,13 +1338,29 @@ public static class PackageInstaller
         var persistence = hub.ServiceProvider.GetService<IStorageAdapter>();
         if (persistence is null)
             return Observable.Return(false);
+        // PreInstalledOnRoot is null-safe: an absent root (DefaultIfEmpty) is "not a plugin root".
         return persistence.Read(partition, hub.JsonSerializerOptions)
             .Take(1)
             .DefaultIfEmpty(null)
             .SelectMany(root => PreInstalledOnRoot(root, hub.JsonSerializerOptions) is null
                 ? Observable.Return(false)
-                : persistence.Exists($"{partition}/{PartitionPolicyId}").Take(1).DefaultIfEmpty(false));
+                : persistence.Read($"{partition}/{PartitionPolicyId}", hub.JsonSerializerOptions)
+                    .Take(1)
+                    .DefaultIfEmpty(null)
+                    .Select(policy => IsGatePolicy(policy, hub)));
     }
+
+    /// <summary>
+    /// Whether <paramref name="policy"/> is evidence that the gate has the partition: it EXISTS and it
+    /// WITHHOLDS public read. The gate strips <c>publicRead: true</c> from every plugin root on every
+    /// pass (<c>PluginGate.EnsureEntitlementRootPrivacy</c>) and only ever writes a withholding policy;
+    /// the installer's own first-install policy is the fully-public one. So a withholding policy is the
+    /// gate's fingerprint, while a <c>publicRead: true</c> policy says the gate has not run here (it is
+    /// off, or has not reached the partition yet) — and the installer keeps the partition, self-heal
+    /// included. Pure apart from the content deserialization.
+    /// </summary>
+    private static bool IsGatePolicy(MeshNode? policy, IMessageHub hub) =>
+        policy?.ContentAs<PartitionAccessPolicy>(hub.JsonSerializerOptions) is { PublicRead: false };
 
     /// <summary>The declared shape itself — <see cref="EnsureDeclaredAccessAsDeclared"/> once it has
     /// established that no gating reconcile owns the partition.</summary>

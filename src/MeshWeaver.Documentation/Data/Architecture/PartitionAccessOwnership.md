@@ -136,12 +136,16 @@ Measured on the company instance, 2026-12-10:
 - the alarm **136 times in 24 h** across TimeTracking, Google, DataModelling, FractalStars, Chess,
   ThreeBody and AppleMaps.
 
-**The rule: a partition whose ROOT is a plugin root (`PluginContent`) and whose `_Policy` already
-exists belongs to the gate, and `EnsureDeclaredAccess` / `ReassertDeclaredAccess` write nothing
-there** (`PackageInstaller.GatingReconcileOwns`).
+**The rule: a partition whose ROOT is a plugin root (`PluginContent`) and whose `_Policy` carries
+the gate's fingerprint — it exists and WITHHOLDS public read — belongs to the gate, and
+`EnsureDeclaredAccess` / `ReassertDeclaredAccess` write nothing there**
+(`PackageInstaller.GatingReconcileOwns`).
 
-A plugin partition the gate has not reached yet (no policy: the very first install) still gets the
-declared shape, so it is born safe. Every non-plugin partition (Agent / Skill catalogs, Spaces)
+The fingerprint is the withholding policy, not mere existence, because the installer's own
+first-install policy is the fully-public one and the gate strips that on its first pass. A plugin
+partition the gate has not reached yet — no policy, or still the installer's `publicRead: true`
+(also the state of an instance whose gate is off) — keeps the declared shape and the self-heal, so
+it is born safe and is never left without a writer. Every non-plugin partition (Agent / Skill catalogs, Spaces)
 keeps the installer's self-heal unchanged. Pinned by `TheBootReassertLeavesAGatedPluginToItsGateTest`
 (`test/MeshWeaver.Hosting.Test`), which reproduces both writes without the rule.
 

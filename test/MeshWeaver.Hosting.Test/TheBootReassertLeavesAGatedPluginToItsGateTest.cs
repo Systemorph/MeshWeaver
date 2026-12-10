@@ -144,8 +144,7 @@ public class TheBootReassertLeavesAGatedPluginToItsGateTest(ITestOutputHelper ou
         await Reassert(Manifest(pkg, preInstalled: true), pkg, ct);
 
         var policy = (await Read($"{pkg}/_Policy", ct))?.ContentAs<PartitionAccessPolicy>(Mesh.JsonSerializerOptions);
-        policy.Should().NotBeNull();
-        policy!.PublicRead.Should().BeFalse(
+        (policy is { PublicRead: false }).Should().BeTrue(
             "the gate's policy withholds public read on purpose; the installer must not heal it open");
         (await Read(PublicDeny($"{pkg}/Work"), ct)).Should().NotBeNull(
             "the gate's child denies are not legacy damage to retire");
@@ -174,15 +173,59 @@ public class TheBootReassertLeavesAGatedPluginToItsGateTest(ITestOutputHelper ou
         (await Read(AnonymousDeny($"{pkg}/Work"), ct)).Should().NotBeNull();
         (await Read(PublicDeny($"{pkg}/Guide"), ct)).Should().BeNull("Guide is a declared public segment");
     }
+
+    /// <summary>
+    /// A plugin root whose policy is still the INSTALLER's (<c>publicRead: true</c>) is not the gate's —
+    /// the gate strips that grant on its first pass, so its presence says the gate has not run here (it
+    /// is off, or has not reached the partition). The installer keeps writing the declared shape there,
+    /// so an instance without a running gate is never left without a writer.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task TheInstallersOwnPolicy_IsNotEvidenceOfTheGate()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string pkg = "UngatedPkg";
+        await Seed(ct,
+            PluginRoot(pkg, preInstalled: false),
+            AssignmentNodeFactory.Policy(pkg, new PartitionAccessPolicy { PublicRead = true }),
+            new MeshNode("Work", pkg) { NodeType = "Markdown", Name = "Work" },
+            new MeshNode("Guide", pkg) { NodeType = "Markdown", Name = "Guide" });
+
+        await Reassert(Manifest(pkg, preInstalled: false), pkg, ct);
+
+        (await Read(PublicDeny($"{pkg}/Work"), ct)).Should().NotBeNull(
+            "a publicRead:true policy is the installer's, so the declared scoped shape is still written");
+    }
+
+    /// <summary>
+    /// No root at all (a partition whose content has not landed): the ownership probe answers "not a
+    /// plugin root" rather than faulting, and the declared shape is written as before.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task APartitionWithoutARoot_StillGetsTheDeclaredShape()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string pkg = "RootlessPkg";
+        await Seed(ct, new MeshNode("Work", pkg) { NodeType = "Markdown", Name = "Work" });
+
+        (await Access.RunAsSystem(() => PackageInstaller.GatingReconcileOwns(Mesh, pkg))
+                .Timeout(TestTimeouts.Convergence).Await(ct))
+            .Should().BeFalse("an absent root is not a plugin root");
+        await Reassert(Manifest(pkg, preInstalled: false), pkg, ct);
+        (await Read(PublicDeny($"{pkg}/Work"), ct)).Should().NotBeNull();
+    }
 }
 
 file static class JsonDiscriminator
 {
-    /// <summary>Renames the anonymous type's <c>_type</c> member to the <c>$type</c> discriminator.</summary>
+    /// <summary>Renames the anonymous type's <c>_type</c> member to the <c>$type</c> discriminator,
+    /// keeping it first. An element without <c>_type</c> is returned unchanged.</summary>
     public static JsonElement Rewrite(this JsonElement element)
     {
-        var node = System.Text.Json.Nodes.JsonNode.Parse(element.GetRawText())!.AsObject();
-        var type = node["_type"]!.GetValue<string>();
+        if (System.Text.Json.Nodes.JsonNode.Parse(element.GetRawText()) is not System.Text.Json.Nodes.JsonObject node
+            || node["_type"] is not System.Text.Json.Nodes.JsonValue typeValue
+            || !typeValue.TryGetValue<string>(out var type))
+            return element;
         node.Remove("_type");
         var rebuilt = new System.Text.Json.Nodes.JsonObject { ["$type"] = type };
         foreach (var (key, value) in node.ToList())
