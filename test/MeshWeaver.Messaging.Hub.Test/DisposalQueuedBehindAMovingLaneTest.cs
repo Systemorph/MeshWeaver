@@ -99,7 +99,10 @@ public class DisposalQueuedBehindAMovingLaneTest : HubTestBase
             "the Error names who asked for the teardown, and the Information line that carries it is not filed");
         verdict.Message.Should().Contain("PROCESS POOL: threads=",
             "the Error measures the process pool instead of asserting a starved one");
-        verdict.Message.Should().Contain("pendingWork=");
+        verdict.Message.Should().Contain("pendingWork=",
+            "the queued-work count is what tells a starved pool from a wedged activation, so the Error carries it");
+        verdict.Message.Should().Contain("completed=",
+            "the completed-work count shows whether the pool is still turning, beside the queued work");
         capture.Entries.Should().NotContain(e => e.Message.Contains("[DISPOSE-QUEUED]"),
             "nothing finished on the lane, so 'queued behind other teardowns' would be a guess");
     }
