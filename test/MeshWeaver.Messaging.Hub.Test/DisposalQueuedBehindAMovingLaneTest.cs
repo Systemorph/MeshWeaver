@@ -93,6 +93,13 @@ public class DisposalQueuedBehindAMovingLaneTest : HubTestBase
         verdict.EventId.Should().Be(7316, "negative control: a lane that finished no drain in the "
             + "whole budget is a stalled scheduler, and the pump verdict must still name it");
         verdict.Message.Should().Contain("drainsAwaitingScheduler=1");
+        // The pump verdict is the Error that files as the incident (#8828), so it carries who asked for the
+        // teardown and how the process pool stood: [QUIESCE-START] holds the first, at Information only.
+        verdict.Message.Should().Contain("TEARDOWN: requested by ",
+            "the Error names who asked for the teardown, and the Information line that carries it is not filed");
+        verdict.Message.Should().Contain("PROCESS POOL: threads=",
+            "the Error measures the process pool instead of asserting a starved one");
+        verdict.Message.Should().Contain("pendingWork=");
         capture.Entries.Should().NotContain(e => e.Message.Contains("[DISPOSE-QUEUED]"),
             "nothing finished on the lane, so 'queued behind other teardowns' would be a guess");
     }
