@@ -9,6 +9,7 @@ using MeshWeaver.Graph;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
+using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Messaging;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting;
@@ -507,9 +508,15 @@ public sealed class GitHubWebhookProcessor
                 .Select(node => (Node: node, Config: SyncedConfig(node)))
                 .ToList()))
             .SelectMany(read => GateInputs(read.Parsed.Select(p => p.Config)).Select(gate => (read.Match, read.Parsed, gate)))
+            // 🚨 The seal walk is BLOCKING file I/O on the bundle share (MeshWeaver#8791): it runs on a
+            // cancellable FileSystem leaf, never inline here. Inline, it ran on whichever thread
+            // delivered the config query — inside ANOTHER leaf's admission region, with no token —
+            // and a silo stop waited out its whole 30 s join on a File.ReadAllText stuck closing a
+            // handle on the share.
+            .SelectMany(read => ReadSeal().Select(seal => (read.Match, read.Parsed, read.gate, seal)))
             .Select(read =>
             {
-                var (match, parsed, gate) = read;
+                var (match, parsed, gate, seal) = read;
                 // 🚨 Classify EVERY candidate and say what happened to it. A fan-out that reports
                 // only its winners cannot be audited: "updated 34" and "updated 34 of 43" look
                 // identical in the log, which is how #1326 stayed invisible for days. One line per
@@ -526,11 +533,9 @@ public sealed class GitHubWebhookProcessor
                 // sealed for this instance; the green build alone proved the tree compiles
                 // somewhere, not here. Repositories the instance runs no publication of are
                 // unaffected (SealedSyncGate: no attributable seal ⇒ today's behaviour).
-                var identity = PrebuiltAssemblySeeder.LiveFrameworkMvid;
-                var publishedRoot = hub.ServiceProvider.GetService<IConfiguration>()
-                    ?[ShippedPrebuiltBundles.PublishedRootConfigKey];
-                var (sealedForThisIdentity, readOutcome) =
-                    SealedPublicationIndex.ReadingFor(publishedRoot, identity, logger);
+                var identity = seal.Identity;
+                var publishedRoot = seal.PublishedRoot;
+                var (sealedForThisIdentity, readOutcome) = seal.Reading;
                 // 🚨 An UNREADABLE index is stated, never read as "nothing sealed" (#3461) — but it
                 // no longer holds a single source (policy module-sync-per-manifest-hash): the seal
                 // decides ADOPTION only, and what cannot be read is whether bytes can be adopted.
@@ -545,7 +550,7 @@ public sealed class GitHubWebhookProcessor
                 // this instance" reads the same whether the lane stopped publishing or this image
                 // fell behind — opposite remedies, and the wrong one was chosen twice
                 // (MeshWeaver.Plugins#1823, #1798). Read once per delivery, beside the seals.
-                var newerLine = SealedPublicationIndex.NewerLineThan(publishedRoot, identity, logger);
+                var newerLine = seal.NewerLine;
                 var held = 0;
                 var landed = 0;
                 var gateEvaluated = 0;
@@ -787,6 +792,50 @@ public sealed class GitHubWebhookProcessor
     private sealed record FanOutGate(
         Func<string, GitHubSyncConfig?, RetiredSyncSource?> Retired,
         Func<IEnumerable<ModuleSyncOutcome>?, string?>? DeclineConditionNow);
+
+    /// <summary>What this instance's identity has sealed, and the newest line above it — read once per
+    /// delivery.</summary>
+    /// <param name="Identity">This process's framework identity.</param>
+    /// <param name="PublishedRoot">The published bundle root the reading was taken under, or null.</param>
+    /// <param name="Reading">The seal reading for <paramref name="Identity"/>.</param>
+    /// <param name="NewerLine">A newer sealed line this instance does not run, or null.</param>
+    private sealed record SealReading(
+        string Identity,
+        string? PublishedRoot,
+        (IReadOnlyList<SealedSource> Sources, SealedReadOutcome Outcome) Reading,
+        PublicationLine? NewerLine);
+
+    /// <summary>
+    /// The seal reading for this delivery, read on a cancellable <see cref="IoPoolNames.FileSystem"/>
+    /// leaf — the same shape <c>GitHubActivityExtensions.PlanRequestedImport</c> uses. The marker walk
+    /// touches the bundle share (a network file system on a cluster), so it must stay reachable by the
+    /// pool's cancel at a silo stop (MeshWeaver#8791). No configured root reads as
+    /// <see cref="SealedReadOutcome.NotConfigured"/> without touching any pool; a mesh with no
+    /// <see cref="IoPoolRegistry"/> reads as <see cref="SealedReadOutcome.Unreadable"/>, said once at
+    /// Warning, exactly as the activity path does.
+    /// </summary>
+    private IObservable<SealReading> ReadSeal()
+    {
+        var identity = PrebuiltAssemblySeeder.LiveFrameworkMvid;
+        var publishedRoot = hub.ServiceProvider.GetService<IConfiguration>()
+            ?[ShippedPrebuiltBundles.PublishedRootConfigKey];
+        if (string.IsNullOrWhiteSpace(publishedRoot))
+            return Observable.Return(new SealReading(identity, publishedRoot, ([], SealedReadOutcome.NotConfigured), null));
+        if (hub.ServiceProvider.GetService<IoPoolRegistry>() is not { } pools)
+        {
+            logger?.LogWarning(
+                "[SealedSync] no IoPoolRegistry is registered, so the seal under {Root} cannot be read on a "
+                + "drained pool — this delivery reads it as unreadable and adopts no prebuilt bytes.",
+                publishedRoot);
+            return Observable.Return(new SealReading(identity, publishedRoot, ([], SealedReadOutcome.Unreadable), null));
+        }
+        return pools.Get(IoPoolNames.FileSystem)
+            .InvokeBlocking(ct => new SealReading(
+                identity,
+                publishedRoot,
+                SealedPublicationIndex.ReadingFor(publishedRoot, identity, ct, logger),
+                SealedPublicationIndex.NewerLineThan(publishedRoot, identity, ct, logger)));
+    }
 
     private IObservable<FanOutGate> GateInputs(IEnumerable<GitHubSyncConfig?> configs)
     {

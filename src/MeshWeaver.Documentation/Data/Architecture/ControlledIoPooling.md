@@ -728,6 +728,18 @@ subscriber code. Pinned by
 `IoPoolSiloTeardownTest.WhenASubscriberBlocksOnAFinishedLeafsResult_TheReportNamesTheDelivery`, which
 reproduces the production report byte for byte without the fix.
 
+**The first subscriber that report named: blocking file I/O inline in a `Select` (#8791, 2026-12-09).**
+The next occurrence (public instance, 03:05Z, the full 30 s) named
+`ModuleLandingService.GetActivation → delivering its result or terminal to the subscriber`, and the
+dump's top frames were `File.ReadAllText` ← `SealedPublicationIndex.ReadMarker` ← `ReleasesOf` ←
+`NewerLineThan` ← `GitHubWebhookProcessor.MatchingSyncTargets`: the webhook fan-out read the
+publication seal — a marker walk on the bundle share — inline in a `Select`, on whichever thread
+delivered the config query, with no cancellation token. It now reads the seal on its own cancellable
+`FileSystem` leaf (`InvokeBlocking`), as the activity path already did. The lesson is general: **a
+`Select`/`Do`/`Subscribe` body never performs blocking I/O** — it runs on the delivering thread, which
+may be inside another leaf's admission region, where the pool's cancel cannot reach it. Pinned by
+`WebhookSealReadRunsOnThePoolTest`.
+
 **What parked a cancel — before #7968.** Cancelling the pool token runs, inline on the `IoPool-cancel`
 thread, one callback per live `SubscribeThroughPool` subscription. Until #7968 that callback was
 `inner.Dispose(); observer.OnCompleted();` — the subscription's whole downstream teardown — and the
