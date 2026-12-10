@@ -91,17 +91,93 @@ public static class PackagePlatformFloorGate
     /// <summary>The phrase every <see cref="HeldSentence"/> carries and no other hold does.</summary>
     internal const string FloorHoldMarker = "needs platform ≥";
 
-    /// <summary>The blocking ticket for one held update (pure).</summary>
+    /// <summary>The blocking ticket for one held update (pure), with no reading of the loaded module —
+    /// <see cref="Ticket(PackageManifest, PackageManifest, PlatformFloorVerdict, string?)"/> with none.</summary>
     /// <param name="candidate">The held candidate.</param>
-    /// <param name="record">The install record as read — the version that keeps running.</param>
+    /// <param name="record">The install record as read.</param>
     /// <param name="verdict">The <see cref="PlatformFloorKind.Held"/> verdict.</param>
     public static PackageHoldTicket Ticket(
         PackageManifest candidate, PackageManifest record, PlatformFloorVerdict verdict) =>
-        new(candidate.Id, VersionOf(candidate), verdict.Floor ?? "", verdict.Running ?? "",
-            record.ReleasedVersion ?? record.Version ?? record.ModuleVersion,
+        Ticket(candidate, record, verdict, loadedModuleVersion: null);
+
+    /// <summary>
+    /// The blocking ticket for one held update (pure). Its installed version — and the "keeps running"
+    /// clause of what unblocks it — is <see cref="InstalledVersionOf"/>: the LOADED module's version
+    /// when the package ships a compiled module this process loaded from a landed generation, else the
+    /// install record's.
+    /// </summary>
+    /// <param name="candidate">The held candidate.</param>
+    /// <param name="record">The install record as read.</param>
+    /// <param name="verdict">The <see cref="PlatformFloorKind.Held"/> verdict.</param>
+    /// <param name="loadedModuleVersion">The version of the package's compiled module this process
+    /// runs (<see cref="ModuleActivationStatus.RunningVersion"/>), or null when it has none or it is not known.</param>
+    public static PackageHoldTicket Ticket(
+        PackageManifest candidate, PackageManifest record, PlatformFloorVerdict verdict, string? loadedModuleVersion)
+    {
+        var installed = InstalledVersionOf(record, loadedModuleVersion);
+        return new(candidate.Id, VersionOf(candidate), verdict.Floor ?? "", verdict.Running ?? "",
+            installed,
             HeldSentence(candidate, verdict),
             $"unblocks when this instance rolls to a platform ≥ {verdict.Floor} (it runs {verdict.Running}); "
-            + $"until then {candidate.Id} {record.ReleasedVersion ?? record.Version ?? "(installed)"} keeps running");
+            + $"until then {candidate.Id} {installed ?? "(installed)"} keeps running");
+    }
+
+    /// <summary>
+    /// 🚨 The version that KEEPS RUNNING while an update is held (pure) — what a held ticket reports as
+    /// <c>installedVersion</c> (Systemorph/Memex#1312). The loaded module's version wins whenever it is
+    /// known: a live module reload moves the module and leaves the install record alone, so the
+    /// record's <see cref="PackageManifest.ReleasedVersion"/> can name a version days older than what
+    /// runs — measured on the public instance 2026-12-08: the ticket said AI 1.36.9, the record 4.5.2,
+    /// the loaded <c>MeshWeaver.AI</c> 4.5.4. Without a loaded reading (a content-only package, or a
+    /// module not loaded from a landed generation) the record is all there is:
+    /// <see cref="PackageManifest.ReleasedVersion"/>, then <see cref="PackageManifest.Version"/>, then
+    /// the content hash.
+    /// </summary>
+    /// <param name="record">The install record as read.</param>
+    /// <param name="loadedModuleVersion">The loaded module's version, or null.</param>
+    public static string? InstalledVersionOf(PackageManifest record, string? loadedModuleVersion)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        return string.IsNullOrWhiteSpace(loadedModuleVersion)
+            ? record.ReleasedVersion ?? record.Version ?? record.ModuleVersion
+            : loadedModuleVersion.Trim();
+    }
+
+    /// <summary>
+    /// The version of <paramref name="record"/>'s compiled module this process LOADED
+    /// (<see cref="ModuleActivationStatus.RunningVersion"/> over the activation record and the loaded
+    /// generations). Emits null when the package ships no module, the host has no landing service, or
+    /// the record cannot be read within a short budget — the ticket then falls back to the install
+    /// record, never waits on it. Cold; emits once; never faults.
+    /// </summary>
+    /// <param name="hub">The calling hub.</param>
+    /// <param name="record">The install record as read.</param>
+    /// <param name="logger">Diagnostics.</param>
+    public static IObservable<string?> LoadedModuleVersion(IMessageHub hub, PackageManifest record, ILogger? logger)
+    {
+        var module = record.Module;
+        var landing = string.IsNullOrWhiteSpace(module) ? null : hub.ServiceProvider.GetService<ModuleLandingService>();
+        if (landing is null)
+            return Observable.Return<string?>(null);
+        return landing.GetActivation()
+            .Take(1)
+            .Timeout(LoadedModuleReadBudget)
+            .Select(activation => ModuleActivationStatus.RunningVersion(
+                module, activation,
+                hub.ServiceProvider.GetService<ModuleReloadAgent>()?.LoadedGenerations()
+                ?? ModuleActivationStatus.LoadedModuleGenerations()))
+            .DefaultIfEmpty(null)
+            .Catch((Exception ex) =>
+            {
+                logger?.LogInformation(ex,
+                    "Package {Id}: the loaded version of module {Module} could not be read; the held "
+                    + "ticket names the install record's version.", record.Id, module);
+                return Observable.Return<string?>(null);
+            });
+    }
+
+    /// <summary>How long a hold waits for the activation record before it names the install record's version.</summary>
+    private static readonly TimeSpan LoadedModuleReadBudget = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// Whether this reconcile sends the blocking ticket (pure): when the held state changed (a new
@@ -140,8 +216,16 @@ public static class PackagePlatformFloorGate
         ILogger? logger)
     {
         var sentence = HeldSentence(candidate, verdict);
-        var installed = record.ReleasedVersion ?? record.ModuleVersion ?? "(unknown)";
         var now = DateTimeOffset.UtcNow;
+        return LoadedModuleVersion(hub, record, logger)
+            .SelectMany(loaded => RecordHold(hub, candidate, record, verdict, sentence, loaded, now, logger));
+    }
+
+    private static IObservable<Unit> RecordHold(
+        IMessageHub hub, PackageManifest candidate, PackageManifest record, PlatformFloorVerdict verdict,
+        string sentence, string? loadedModuleVersion, DateTimeOffset now, ILogger? logger)
+    {
+        var installed = InstalledVersionOf(record, loadedModuleVersion) ?? "(unknown)";
         if (!ShouldDispatch(record, sentence, now))
         {
             logger?.LogInformation(
@@ -162,7 +246,7 @@ public static class PackagePlatformFloorGate
             ? Observable.Return<(string Status, DateTimeOffset? At)>((
                 "NOT dispatched: no blocking-ticket dispatch (IPackageHoldDispatch) is registered on "
                 + "this host, so the control instance is not told", null))
-            : dispatch.Dispatch(hub, Ticket(candidate, record, verdict))
+            : dispatch.Dispatch(hub, Ticket(candidate, record, verdict, loadedModuleVersion))
                 .Take(1)
                 .Select(delivered => (Status: $"blocking ticket dispatched: {delivered}", At: (DateTimeOffset?)now))
                 .DefaultIfEmpty(("NOT dispatched: the dispatch completed without a delivery", null))

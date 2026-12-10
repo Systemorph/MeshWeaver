@@ -62,6 +62,42 @@ public sealed record PendingModuleActivation(string Name, string? PackagePath, s
 public static class ModuleActivationStatus
 {
     /// <summary>
+    /// The version of the generation THIS process has LOADED for <paramref name="module"/>, read
+    /// against the activation record (pure): the head's version when the head is loaded, the previous
+    /// generation's when that is, else null ("not known" — the module is not loaded from a landed
+    /// generation, e.g. the image's own copy, or the activation record does not name it).
+    ///
+    /// <para>🚨 The ONE reading of "which module version runs here". Never the install record's
+    /// <c>ReleasedVersion</c>/<c>Version</c>: a live module reload moves the activation record and the
+    /// loaded generation and deliberately leaves <c>Plugins/{id}</c> alone, so the record can name a
+    /// version days older than what runs (Systemorph/Memex#1312: a held ticket said 1.36.9, the record
+    /// 4.5.2, the loaded module 4.5.4). Never the head's version when the head is NOT what is loaded
+    /// either: a restart-path reload lands N+1 as head while this process still runs N.</para>
+    /// </summary>
+    /// <param name="module">The module's assembly simple name (the package's <c>Module</c>).</param>
+    /// <param name="activation">The activation record, or null when it could not be read.</param>
+    /// <param name="loadedGenerations">Module → the generation leaf this process loaded it from
+    /// (<see cref="LoadedModuleGenerations()"/>).</param>
+    public static string? RunningVersion(
+        string? module, ModuleActivationList? activation, IReadOnlyDictionary<string, string> loadedGenerations)
+    {
+        ArgumentNullException.ThrowIfNull(loadedGenerations);
+        if (string.IsNullOrWhiteSpace(module) || activation is null
+            || !loadedGenerations.TryGetValue(module.Trim(), out var leaf))
+            return null;
+        var entry = activation.Entries.FirstOrDefault(e => string.Equals(e.Name, module.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (entry is null)
+            return null;
+        if (string.Equals(entry.Directory, leaf, StringComparison.Ordinal))
+            return Blank(entry.Version);
+        if (string.Equals(entry.PreviousDirectory, leaf, StringComparison.Ordinal))
+            return Blank(entry.PreviousVersion);
+        return null;
+    }
+
+    private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    /// <summary>
     /// The enabled entries in <paramref name="activation"/> whose assembly is not among
     /// <paramref name="loadedAssemblyNames"/> — and which a restart would actually load.
     ///
