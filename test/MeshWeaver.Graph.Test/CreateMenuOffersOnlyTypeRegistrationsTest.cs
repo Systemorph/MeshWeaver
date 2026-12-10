@@ -18,7 +18,7 @@ namespace MeshWeaver.Graph.Test;
 /// <b>THE CREATE MENU OFFERS ONLY WHAT ACTIVATION CAN BIND AS A TYPE</b> - Systemorph/MeshWeaver#8814.
 ///
 /// <para><b>Measured in production</b> (memex-cloud, 2026-12-09T19:11:14Z): the Create form logged
-/// <c>Creating node at arodriguez/ImageEditor/Test1 with type Admin/UiContribution/About</c> and
+/// <c>Creating node at {user}/ImageEditor/Test1 with type Admin/UiContribution/About</c> and
 /// <c>Successfully created node</c>; the instance's activation then logged <c>path
 /// 'Admin/UiContribution/About' is occupied by a node that is not a NodeType declaration</c>.
 /// <c>Admin/UiContribution/About</c> is a seeded <c>UiContribution</c> INSTANCE. The type picker
@@ -65,7 +65,8 @@ public class CreateMenuOffersOnlyTypeRegistrationsTest(ITestOutputHelper output)
     [Fact(Timeout = 240000)] // literal: an attribute argument must be a constant.
     public async Task TheRootCreateMenu_OffersTheTypeRegistration_AndNotTheSeededInstance()
     {
-        var offered = await RootMenu();
+        var ct = TestContext.Current.CancellationToken;
+        var offered = await RootMenu(ct);
         Output.WriteLine($"root Create menu offers {offered.Count}: {string.Join(", ", offered.OrderBy(x => x))}");
 
         offered.Should().Contain(RegistrationPath,
@@ -105,6 +106,8 @@ public class CreateMenuOffersOnlyTypeRegistrationsTest(ITestOutputHelper output)
         refused.Should().NotContain(RegistrationPath, "a HubConfiguration is activation's static fast path");
         string[] platformTypes =
             ["Markdown", "Group", "Role", "Redirect", "UiContribution", "HomeTab", "License", "WhatsNew"];
+        Output.WriteLine("named platform types among the candidates: " + string.Join(", ", platformTypes
+            .Where(p => candidates.Any(n => string.Equals(n.Path, p, StringComparison.OrdinalIgnoreCase)))));
         platformTypes.Where(refused.Contains).OrderBy(x => x).Should().BeEmpty(
             "these are platform TYPE registrations a person creates from the menu; a rule that removed one "
             + "would shrink the menu, which is #4040 again");
@@ -116,11 +119,11 @@ public class CreateMenuOffersOnlyTypeRegistrationsTest(ITestOutputHelper output)
         && !string.Equals(node.NodeType, MeshNode.NodeTypePath, StringComparison.OrdinalIgnoreCase)
         && node.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions) is null;
 
-    private async Task<HashSet<string>> RootMenu()
+    private async Task<HashSet<string>> RootMenu(CancellationToken ct)
     {
         var types = await Mesh.ServiceProvider.GetRequiredService<ICreatableTypesProvider>()
             .GetCreatableTypes(null, null)
-            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
         return types.Select(t => t.NodeTypePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 }
