@@ -51,6 +51,10 @@
          root props, so it carries its own copy. Advisories and paths: Directory.Packages.props. -->
     <PackageReference Include="System.Security.Cryptography.Pkcs" PrivateAssets="all" />
     <PackageReference Include="System.Security.Cryptography.Xml" PrivateAssets="all" />
+    <!-- Microsoft.Bcl.Cryptography 10.0.2 (GHSA-jhxf-6qff-p2jg) reaches MeshWeaver.Plugins' *.Test
+         projects through Microsoft.IdentityModel.Tokens; they import THIS file, so the lift lives here.
+         Advisory and paths: Directory.Packages.props. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" PrivateAssets="all" />
   </ItemGroup>
   <PropertyGroup>
     <!-- Required so the global <Using> items below (incl. MeshWeaver.Reactive.Assertions)

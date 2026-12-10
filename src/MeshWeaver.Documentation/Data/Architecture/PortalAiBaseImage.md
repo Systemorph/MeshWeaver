@@ -30,6 +30,16 @@ the base CD layers on must be the one the tree being built describes.
    `ContainerBaseImage` that names the base by a literal tag. The check runs in the platform PR
    gate, and `ensure-portal-ai-base.sh` runs it again before it builds anything.
 
+4. **A runtime servicing release reaches the fleet only through an edit here.** `aspnet:11.0`
+   floats over patch releases, but the content tag does not, so an unchanged directory keeps the
+   runtime the base was LAST built with. The Dockerfile therefore carries
+   `ARG DOTNET_RUNTIME_FLOOR` and a `RUN` step that fails the base build when the resolved
+   `Microsoft.NETCore.App` is below it. Raising the floor is the edit that rebuilds the base, and
+   the assertion refuses a stale mirror or cached layer instead of shipping it. First use:
+   CVE-2026-128145 / GHSA-jhxf-6qff-p2jg (System.Text.Json and System.Formats.Cbor, which ship in
+   the shared framework, so no package pin fixes them) — runtime 11.0.0 affected, floor 11.0.1.
+   The base before that edit was built 2026-11-14 on 11.0.0.
+
 Each delivery line (policy `major-lines-run-separately`) therefore layers on exactly the base its
 own tree describes. Rebuilding the base for one line cannot change what another line's build
 layers on.
