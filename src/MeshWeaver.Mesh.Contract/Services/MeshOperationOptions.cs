@@ -120,6 +120,33 @@ public sealed record MeshOperationOptions
     } = 64;
 
     /// <summary>
+    /// How many creates of ONE partition the node-operations hub lets into the write stage at once
+    /// (MeshWeaver#7464). Defaults to 8. Must be at least 1.
+    ///
+    /// <para><b>Why the write stage needs a bound.</b> A store writes one partition through a serial
+    /// lane (the Postgres backend: one lane per partition schema). The create handler used to start
+    /// every create's write the moment its checks passed, so a flood of creates into one partition
+    /// all queued INSIDE the store, where nothing could tell a write that had not started from one
+    /// that was running: 7,875 of 9,400 part-creates of one bulk import were answered only by their
+    /// own deadline, at stage <c>write</c>, with the outcome unknown. With this bound the queue sits in
+    /// front of the store instead, a create that cannot be admitted in time is refused BEFORE its write
+    /// starts — <see cref="NodeCreationRejectionReason.Unavailable"/>, nothing written — and only a
+    /// handful of writes per partition are ever in the store's lane.</para>
+    ///
+    /// <para>This is a concurrency STOP, not a budget: it changes how many writes of one partition run
+    /// together, never how long one may take. Other partitions are not affected by it.</para>
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is below 1.</exception>
+    public int CreateWritesInFlightPerPartition
+    {
+        get;
+        init => field = value >= 1
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value,
+                "CreateWritesInFlightPerPartition must be at least 1 (MeshWeaver#7464).");
+    } = 8;
+
+    /// <summary>
     /// The satellite segments whose rows are RECORDS. A record needs no per-node hub to be deleted:
     /// no type-specific validator registered on its own hub, and no post-deletion handler. A
     /// recursive delete validates rows under these segments in-process and removes them in

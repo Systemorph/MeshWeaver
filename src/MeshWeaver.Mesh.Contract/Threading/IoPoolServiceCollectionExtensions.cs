@@ -27,6 +27,11 @@ public static class IoPoolServiceCollectionExtensions
         services.TryAddSingleton(_ =>
             configure is null ? new IoPoolOptions() : configure(new IoPoolOptions()));
         services.TryAddSingleton<IoPoolRegistry>();
+        // The create write stage's per-partition admission (MeshWeaver#7464): mesh-scoped, so every
+        // node-operations hub of this mesh shares one count per partition.
+        services.TryAddSingleton(sp => new CreateWriteAdmission(
+            (sp.GetService<MeshWeaver.Mesh.Services.MeshOperationOptions>()
+             ?? new MeshWeaver.Mesh.Services.MeshOperationOptions()).CreateWritesInFlightPerPartition));
         // The drainable-subscribe scheduler for layout-area renders. Lets LayoutAreaHost (which sits
         // BELOW this assembly and cannot reference IoPoolRegistry) route its render subscribes through
         // the drainable Layout pool via the IPooledSubscribeScheduler abstraction, so teardown's

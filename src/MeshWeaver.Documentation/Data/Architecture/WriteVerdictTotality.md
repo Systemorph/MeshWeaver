@@ -714,7 +714,7 @@ RequestTimeout").
 
 | Handler | Bound | What the stalled verdict says |
 |---|---|---|
-| Create | `Timeout` from handler entry, over the chain up to the written row | `Unavailable`, naming the stage: `authorship-source`, `existence-read`, `partition-bootstrap`, `write-guards`, `validators: <validator> (i/n)` (or `validators: resolving`), `nodetype-resolution`, `write` |
+| Create | `Timeout` from handler entry, over the chain up to the written row | `Unavailable`, naming the stage: `authorship-source`, `existence-read`, `partition-bootstrap`, `write-guards`, `validators: <validator> (i/n)` (or `validators: resolving`), `nodetype-resolution`, `write-admission`, `write` — though `write-admission` normally answers first, with a definite refusal (see *A flood into one partition* below) |
 | Create, after the write | the same deadline, as a VERDICT only — a post-creation handler still running is neither cancelled nor rolled back, because it may yet land its own writes | `Unavailable`: "written, a post-creation step had not finished, the outcome is unknown", naming what the leg was waiting at: `post-creation-handlers: resolving`, `… matching <handler> (i/n)`, `… <handler> (i/n)`, `… <handler> (i/n): discovering additional nodes` or `… <handler> (i/n): additional nodes` — a later completion or compensation is not answered twice |
 | Copy | `Timeout` from handler entry | `Unknown` with the `Copy reached no verdict:` prefix, naming the stage and, for the create leg, the TARGET paths still outstanding |
 | Move | ONE move-wide deadline, `Timeout` from entry; its delete pre-flight's ladder moved one rung inside it (`NestedTimeout` stage, then leg, then absence probe) so the pre-flight can still name the silent descendant first | `Unavailable` naming the stage (`delete-preflight`, `copy`) when nothing at the source was touched; `Unknown` with "the copy had already landed" when it stalls in `delete-source`; a copy that ANSWERED a failure carries the copy's own reason and transcript, never re-derived from the wording |
@@ -928,6 +928,42 @@ that never answers, armed for one path, for a direct create, a copy whose target
 move whose copy leg stalls — each answered inside the budget with the stage named, the move's source
 left in place — with an unarmed control for create and move. Before the fix the three stalled cases
 had no answer inside the window at all.
+
+### A flood into one partition: admitted, then written (#7464)
+
+**The incident.** One bulk import posted 9,400 part-creates into one partition at once; 7,875 of
+them (84 %) were answered by the create deadline at stage `write`, "outcome unknown — read the target
+before retrying", inside one 52 s window. The callers that issued that flood are bounded now
+(MeshWeaver.Plugins #4566 for the content indexer's part writer, #7568 for `NodeCopyHelper`), but the
+node-operations hub itself started every create's write the moment its checks passed. A store writes
+a partition through a serial lane (the Postgres backend: one `SerialWriteLane` per partition schema),
+so the flood queued INSIDE the store, where a write that has not started cannot be told from one that
+is running — the deadline could say nothing but "unknown". Any caller that floods reproduces it.
+
+**The rule.** Between `nodetype-resolution` and `write` a create now passes stage `write-admission`
+(`CreateWriteAdmission`, mesh-scoped, registered by `AddIoPools`): at most
+`MeshOperationOptions.CreateWritesInFlightPerPartition` (default 8) creates of one partition — its
+first path segment — write at once, the rest wait in FIFO order, and a slot passes on at the write's
+first answer (the committed row), so the post-creation leg never holds one. A create not admitted by
+its cutoff — one rung inside the deadline, `deadline − (Timeout − Nest(Timeout))`, i.e. 25 s into a
+30 s budget, which leaves an admitted write the last 5 s — is refused BEFORE anything of it reached
+the store: `Unavailable`, `activity.node.create.writeNotAdmitted`, "nothing was written. Retrying is
+safe." That answer is definite, so it is no timeout terminal and is logged at Warning, not as a stall.
+Other partitions never wait behind one partition's queue.
+
+**What it does not do.** It adds no throughput: a partition still commits at its store lane's rate,
+and a flood larger than `budget ÷ per-write cost` is still partly refused — now with a known outcome,
+promptly, instead of an unknown one at the deadline. It does not re-drive the refused creates; the
+caller decides whether to retry. And a write that was ADMITTED and then goes silent in the store is
+still answered by the deadline at stage `write`, as before.
+
+Pinned by `BulkCreateFloodGetsAKnownOutcomeTest` (MeshWeaver.Hosting.Test): 1,000 creates posted at
+once into one partition whose store commits one insert per 10 ms against a 3 s budget. Before the fix
+712 of 1,000 were answered "reached no verdict … stage 'write'" and the store held up to 971 of the
+partition's inserts at once; after it, none stalls, every refusal is `Unavailable` with "nothing was
+written", the store holds at most 8, every Ok row is stored and no refused one is, the partition still
+commits about 170 rows, and a create into another partition during the flood succeeds.
+`CreateWriteAdmissionTest` pins the gate itself on a virtual clock.
 
 ## What this is NOT
 

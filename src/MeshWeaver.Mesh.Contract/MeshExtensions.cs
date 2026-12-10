@@ -823,6 +823,12 @@ public static class MeshExtensions
     private const string CreateStalledKey = "activity.node.create.stalled";
 
     /// <summary>
+    /// The verdict a create gives when its write was not admitted to the write stage in time
+    /// (<see cref="CreateWriteNotAdmittedException"/>, MeshWeaver#7464): nothing was written.
+    /// </summary>
+    private const string CreateWriteNotAdmittedKey = "activity.node.create.writeNotAdmitted";
+
+    /// <summary>
     /// The refusal a create gives when one of its creation validators COMPLETED WITHOUT A VERDICT
     /// (#6391) — no verdict is not consent, so the create is refused <c>Unavailable</c>.
     /// </summary>
@@ -843,6 +849,7 @@ public static class MeshExtensions
     private const string CreateStageWriteGuards = "write-guards";
     private const string CreateStageValidators = "validators";
     private const string CreateStageNodeTypeResolution = "nodetype-resolution";
+    private const string CreateStageWriteAdmission = "write-admission";
     private const string CreateStageWrite = "write";
     private const string CreateStagePostCreationHandlers = "post-creation-handlers";
 
@@ -1251,7 +1258,8 @@ public static class MeshExtensions
         // as its CALLER bounds it", 30 s against the hub's 60 s request timeout — and the create
         // now does the same: the chain reaches a verdict by `deadline`, and the verdict NAMES the
         // stage that went silent, which is what the trail could not say.
-        var createBudget = (hub.ServiceProvider.GetService<MeshOperationOptions>() ?? new MeshOperationOptions()).Timeout;
+        var operationOptions = hub.ServiceProvider.GetService<MeshOperationOptions>() ?? new MeshOperationOptions();
+        var createBudget = operationOptions.Timeout;
         var deadline = DateTimeOffset.UtcNow + createBudget;
         var createProgress = new LifecycleStageProgress("CreateNode", node.Path, createBudget, CreateStageAuthorshipSource,
             hub.ServiceProvider.TimeoutTerminalReporter());
@@ -1557,7 +1565,19 @@ public static class MeshExtensions
                             //    SubscribeRequest → catalog and create a runtime activation
                             //    cycle. CreateNode emits the node as-stored; consumers that
                             //    need an enriched node ask the factory at activation time.
-                            return Observable.Defer(() =>
+                            //
+                            // 🚨 ADMITTED, then written (MeshWeaver#7464). A store writes a partition
+                            // through a serial lane, and this handler used to start every create's
+                            // write the moment its checks passed — so a flood into one partition
+                            // queued INSIDE the store, where a write that had not started looked like
+                            // one that was running, and the deadline could only answer "outcome
+                            // unknown" (7,875 of one import's 9,400 part-creates). The write now
+                            // waits for one of its partition's few slots HERE, and a create not
+                            // admitted by its cutoff is refused before anything reached the store:
+                            // a definite "nothing was written", Unavailable, safe to retry. The
+                            // cutoff is one rung inside the deadline (MeshOperationOptions.Nest),
+                            // which leaves an admitted write the rest of the budget to commit.
+                            IObservable<(string mode, MeshNode node)> Write() => Observable.Defer(() =>
                             {
                                 EnterCreateStage(CreateStageWrite);
                                 var enriched = newNode;
@@ -1599,6 +1619,29 @@ public static class MeshExtensions
                                     : Observable.Return(enriched);
                                 return saveObs.Select(saved => (mode: "create", node: saved));
                             });
+
+                            if (hub.ServiceProvider.GetService<CreateWriteAdmission>() is not { } admission)
+                                return Write();
+                            EnterCreateStage(CreateStageWriteAdmission);
+                            var partition = CreateWriteAdmission.PartitionOf(newNode.Path);
+                            var admitBy = deadline - (createBudget - operationOptions.Nest(createBudget));
+                            return admission.Run(partition, admitBy, Write)
+                                .Catch<(string mode, MeshNode node), CreateWriteNotAdmittedException>(notAdmitted =>
+                                {
+                                    hub.NoteRequestStage(request.Id, $"CREATE_STAGE {CreateStageWriteAdmission} refused");
+                                    logger.LogWarning(
+                                        "[CreateNode] REFUSED {Path}: {Reason} — nothing was written; the caller may retry",
+                                        newNode.Path, notAdmitted.Message);
+                                    Respond(CreateNodeResponse.FailWith(
+                                        LocalizableText.Keyed(
+                                            $"Creating '{newNode.Path}' did not start: the write stage of partition '{partition}' "
+                                            + "stayed saturated by earlier creates until this one's turn could no longer come in time, "
+                                            + "so nothing was written. Retrying is safe.",
+                                            CreateWriteNotAdmittedKey,
+                                            ("path", newNode.Path), ("partition", partition)),
+                                        NodeCreationRejectionReason.Unavailable));
+                                    return Observable.Empty<(string mode, MeshNode node)>();
+                                });
                         });
                     });
             })
