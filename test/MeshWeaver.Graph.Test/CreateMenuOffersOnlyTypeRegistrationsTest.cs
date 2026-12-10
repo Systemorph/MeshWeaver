@@ -7,7 +7,6 @@ using MeshWeaver.Fixture;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
-using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
@@ -39,25 +38,24 @@ public class CreateMenuOffersOnlyTypeRegistrationsTest(ITestOutputHelper output)
 
     /// <inheritdoc />
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
-    {
-        builder.AddMeshNodes(new MeshNode("About", SeedNamespace)
-        {
-            Name = "About",
-            NodeType = UiContributionNodeType.NodeType,
-            Content = new UiContribution
-            {
-                Context = UiContribution.SettingsContext,
-                Area = "Probe8814Settings",
-                Label = "About",
-            },
-        });
-        builder.AddMeshNodes(new MeshNode(RegistrationPath)
-        {
-            Name = "Probe 8814 type",
-            HubConfiguration = config => config,
-        });
-        return base.ConfigureMesh(builder);
-    }
+        => base.ConfigureMesh(builder)
+            .AddMeshNodes(
+                new MeshNode("About", SeedNamespace)
+                {
+                    Name = "About",
+                    NodeType = UiContributionNodeType.NodeType,
+                    Content = new UiContribution
+                    {
+                        Context = UiContribution.SettingsContext,
+                        Area = "Probe8814Settings",
+                        Label = "About",
+                    },
+                },
+                new MeshNode(RegistrationPath)
+                {
+                    Name = "Probe 8814 type",
+                    HubConfiguration = config => config,
+                });
 
     /// <summary>
     /// THE REPRODUCTION. The first assertion is the control: the type registration is offered. The
@@ -125,3 +123,4 @@ public class CreateMenuOffersOnlyTypeRegistrationsTest(ITestOutputHelper output)
             .FirstAsync().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
         return types.Select(t => t.NodeTypePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
+}
