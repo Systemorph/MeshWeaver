@@ -25,6 +25,7 @@ namespace MeshWeaver.Hosting.Orleans.Test;
 /// the ORDER is the one a silo stop runs: the routing hold (Active), then the owner's release
 /// (First + 1), then the pool drain (First, which stops last).</para>
 /// </summary>
+[Collection(nameof(ProcessDumping))]
 public class RoutingLegOwnershipTest
 {
     private static readonly TimeSpan Bound = TimeSpan.FromSeconds(10);

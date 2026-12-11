@@ -1601,6 +1601,17 @@ public static class EditorExtensions
             // path uses — until a real collection editor exists, so an edit can never destroy the list.
             editCtrl = new LabelControl(jsonPointer);
         }
+        else if (IsObjectValued(propType))
+        {
+            // #8831: a record / class value is a JSON OBJECT. The TextFieldControl fallthrough below is
+            // a string-typed box: TextFieldView deserialises the bound value to string, so an object
+            // throws JsonException (StartObject) on every bind, and with Immediate = true the first
+            // keystroke would overwrite the whole object with a string (the #777 corruption). Same
+            // defect class as #777 (collections) and #4284 (enums), one property type over. Render the
+            // value read-only — a LabelControl shows an object as its JSON text — until a real editor
+            // for it exists.
+            editCtrl = new LabelControl(jsonPointer);
+        }
         else
         {
             var textCtrl = new TextFieldControl(jsonPointer)
@@ -2231,6 +2242,27 @@ public static class EditorExtensions
     {
         var t = Nullable.GetUnderlyingType(propType) ?? propType;
         return t.IsEnum && !t.IsDefined(typeof(FlagsAttribute), inherit: false) ? t : null;
+    }
+
+    /// <summary>
+    /// True when a property type's JSON form is an OBJECT of its own members — a record, class or struct
+    /// (nullable-unwrapped) — so the generated edit form must not bind it to a string-typed free-text
+    /// box (#8831). False for: framework types (<c>string</c>, the numeric and date/time types,
+    /// <c>Guid</c>, <c>Uri</c>, <c>object</c>, <c>JsonElement</c>, <c>JsonNode</c> …), enums, and any
+    /// type that declares its own <c>[JsonConverter]</c> — their serialised form is not its
+    /// members, so they keep whatever control the caller renders for them today. An
+    /// interface-typed property keeps it too: the declared type does not tell the shape of its value.
+    /// </summary>
+    private static bool IsObjectValued(Type propType)
+    {
+        var t = Nullable.GetUnderlyingType(propType) ?? propType;
+        var isFrameworkType = t.Namespace is { } ns
+                              && (ns == "System" || ns.StartsWith("System.", StringComparison.Ordinal));
+        if (isFrameworkType
+            || t.IsEnum
+            || t.IsDefined(typeof(System.Text.Json.Serialization.JsonConverterAttribute), inherit: true))
+            return false;
+        return t.IsClass || t.IsValueType;
     }
 
     /// <summary>
