@@ -3160,6 +3160,17 @@ jobs:
     - name: "Reusable workflows pick runners through the caller's runner variables"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/check-reusable-workflow-runners.py --root .
+    # 🔒 A pull-request job never lands on a TRUSTED self-hosted runner set (Systemorph/Memex#1287 follow-up).
+    # The Docker sets run a privileged sidecar — root on the node — so pull-request work runs on its own
+    # sets, on its own tainted node pool, with no writable shared store; every runner expression in a
+    # pull-request-reachable workflow reads the untrusted variable first. node-repo-validate.yml runs the
+    # same script over every node repository's own workflows.
+    - name: "Pull-request jobs route to the untrusted runner sets — the gate can fail (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/check-untrusted-runner-routing.py --self-test
+    - name: "Pull-request jobs route to the untrusted runner sets"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/check-untrusted-runner-routing.py --root .
     # 🚨 THE SELF-TEST TAKES --root AND --fleet ON PURPOSE. Without them only the unit cases run,
     # and those pass against hand-written dicts while the real tree is broken — which is exactly
     # what happened: #3989's self-test asserted "the 2026-09-10 outage shape is caught" and was

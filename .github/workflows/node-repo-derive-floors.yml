@@ -79,7 +79,7 @@ permissions:
 jobs:
   derive:
     name: Derive and write the requires floors
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     timeout-minutes: 15
     steps:
       # The platform files this job reads come over git, not REST (Doc/Architecture/CiRestBudget).

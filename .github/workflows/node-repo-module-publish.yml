@@ -243,7 +243,7 @@ on:
 jobs:
   publish:
     name: Hand the validated bundles to the registry
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     # A LITERAL, never an input: the fleet cap is 45 minutes for every job in every workflow
     # (check-workflow-timeouts.py). This lane downloads a few megabytes and POSTs them.
     timeout-minutes: 20
@@ -251,7 +251,7 @@ jobs:
       # `publish-newest-only` installs an SDK, and the self-hosted runner is non-root: setup-dotnet
       # cannot write /usr/share/dotnet there (same posture as node-repo-module-pack.yml's `select`).
       # EMPTY on ubuntu-latest, which setup-dotnet reads as unset — the default path is unchanged.
-      DOTNET_INSTALL_DIR: ${{ (vars.MW_RUNNER || 'ubuntu-latest') != 'ubuntu-latest' && '/home/runner/.dotnet' || '' }}
+      DOTNET_INSTALL_DIR: ${{ (((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest')) != 'ubuntu-latest' && '/home/runner/.dotnet' || '' }}
     # 🚨 NO `if:` HERE, deliberately. The caller's job carries the trunk-only condition; this job
     # must run whenever that one does, so that a caller who weakened its own gate is CAUGHT by the
     # verdict step rather than quietly skipped past it.
