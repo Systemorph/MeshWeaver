@@ -546,10 +546,13 @@ class ArtifactTests(unittest.TestCase):
 
     def test_a_run_created_before_sealing_is_read_unsealed_once_and_said(self):
         self.publish("bundle")
-        out = io.StringIO()
-        with patch.dict(os.environ, GH_TOKEN="t"), contextlib.redirect_stdout(out):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, GH_TOKEN="t"), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self.assertIsNone(ART.resolve_seals(self.args_for(), rest=self.FakeRest("2026-12-01T00:00:00Z", [])))
-        self.assertIn("Unsealed source run", out.getvalue())
+        self.assertIn("Unsealed source run", err.getvalue())
+        # Said on STDERR: stdout carries `list`'s JSON answer, which a caller parses whole — a warning
+        # there made every main run's publication-base listing "invalid" (2026-12-11).
+        self.assertEqual("", out.getvalue())
         # A PULL REQUEST's run never seals, so a trusted read of one gets no allowance, however old.
         with patch.dict(os.environ, GH_TOKEN="t"):
             pr = ART.resolve_seals(self.args_for(), rest=self.FakeRest("2026-12-01T00:00:00Z", [], event="pull_request"))

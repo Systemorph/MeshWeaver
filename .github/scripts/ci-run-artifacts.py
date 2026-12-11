@@ -738,9 +738,12 @@ def resolve_seals(args, rest=None, now: "str | None" = None) -> "Seals | None":
     # The pre-sealing allowance is for a TRUSTED source run only: a pull request's run never seals,
     # so reading one from a trusted run is refused whenever it was created.
     if created and created < SEALED_SINCE and not seals.entries and run.get("event") not in UNSEALED_EVENTS:
+        # STDERR, never stdout: `list` answers its JSON on stdout, and a caller parses all of it
+        # (node-repo-publication-base.py store_listing). On stdout this line made every trusted
+        # cross-run listing of a pre-sealing run "an invalid listing" and reddened every main run.
         print(f"::warning title=Unsealed source run::run {args.run_id} was created {created}, before "
               f"producers sealed their uploads ({SEALED_SINCE}); its artifacts are read WITHOUT the seal "
-              "check (Systemorph/Memex#1287) — this ends as those runs expire")
+              "check (Systemorph/Memex#1287) — this ends as those runs expire", file=sys.stderr)
         return None
     return seals
 
