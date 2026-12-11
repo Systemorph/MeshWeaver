@@ -36,6 +36,11 @@ reusable workflow (`workflow_call` — its caller may be a pull request). In suc
      and a Docker-kind variable (`_DOCKER`, `_GATE`, `_CORE_GATE`, `_TRUNK_DOCKER`) pairs with
      `vars.MW_RUNNER_DOCKER_UNTRUSTED`, a plain one with `vars.MW_RUNNER_UNTRUSTED`.
 
+The check reads the PARSED workflow, so a body YAML folds across lines is judged whole, and it reads every string
+value, not only `runs-on:`: a trusted label as a whole value (a matrix entry, an env var, an input default) or
+quoted inside an expression outside the form is refused too, as are an index read `vars['MW_RUNNER']`, an
+undeclared `vars.MW_RUNNER_*`, and a negated form.
+
 The fallback chain is the switch-over: while `MW_RUNNER_UNTRUSTED` is unset, an untrusted job resolves
 exactly as before, so routing can land BEFORE the untrusted sets exist and no pull-request job is ever left
 without a runner. Setting the two org variables (after the sets are applied) moves pull-request work over.
@@ -55,7 +60,7 @@ USAGE
   check-untrusted-runner-routing.py [--root DIR]          gate the workflows under DIR/.github/workflows
   check-untrusted-runner-routing.py --fix [--root DIR]    rewrite to the canonical form, then gate
   check-untrusted-runner-routing.py --self-test           prove the gate fires and stays silent
-Exit 1 on any violation; each is a `::error` naming the file, line and job.
+Exit 1 on any violation; each is a `::error` naming the file and the YAML path of the value.
 """
 from __future__ import annotations
 
@@ -102,6 +107,11 @@ CANONICAL = re.compile(
 # What --fix rewrites: `vars.MW_RUNNER* || <fallback>` not already inside the canonical form.
 FIXABLE = re.compile(_VAR + r"\s*\|\|\s*(" + _FALLBACK + r")")
 EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}")
+# The check reads PARSED values, so a body YAML folded across lines (`>-`, `|`) is one string here.
+EXPRESSION_ANY = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+# `vars['MW_RUNNER']` is the same read as `vars.MW_RUNNER`; the routing form never uses it, so it is always refused.
+BRACKET_READ = re.compile(r"vars\s*\[\s*['\"](MW_RUNNER[A-Z_]*)['\"]\s*\]")
+QUOTED = re.compile(r"'([^']*)'")
 
 
 def canonical(var: str, fallback: str) -> str:
@@ -132,7 +142,13 @@ def pr_reachable(doc) -> bool:
 def expression_problems(expr: str) -> list[str]:
     """Why one `${{ … }}` body routes untrusted work to a trusted runner, or []."""
     problems = []
+    for m in BRACKET_READ.finditer(expr):
+        problems.append(f"reads `vars['{m.group(1)}']` by index — write the dot form inside the untrusted routing form")
     for m in CANONICAL.finditer(expr):
+        # A negated form is a boolean, never a label: refuse it rather than reason about what it feeds.
+        if expr[:m.start()].rstrip().endswith("!"):
+            problems.append(f"the routing form is negated (`!{m.group(0)[:60]}…`)")
+            continue
         untrusted, inner, fb1, outer, fb2 = m.groups()
         if inner not in TRUSTED_VARS or inner != outer or fb1 != fb2:
             problems.append(f"malformed routing form `{m.group(0)}` (inner and outer variable/fallback differ)")
@@ -143,9 +159,26 @@ def expression_problems(expr: str) -> list[str]:
         var = m.group(1)
         if var in (PLAIN_UNTRUSTED, DOCKER_UNTRUSTED):
             continue
+        how = (f"write {canonical(var, chr(39) + '<fallback>' + chr(39))}" if var in TRUSTED_VARS
+               else "it is not a declared runner variable; name a declared one in the routing form")
         problems.append(f"reads `vars.{var}` outside the untrusted routing form — a pull-request job would run on "
-                        f"the trusted set; write {canonical(var, chr(39) + '<fallback>' + chr(39))}")
+                        f"the trusted set; {how}")
+    for m in QUOTED.finditer(rest):
+        if m.group(1) in TRUSTED_LABELS:
+            problems.append(f"names the trusted label '{m.group(1)}' outside the untrusted routing form")
     return problems
+
+
+def walk(node, where: str = ""):
+    """Every string scalar of a parsed workflow, with a dotted path to it."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield from walk(v, f"{where}.{k}" if where else str(k))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from walk(v, f"{where}[{i}]")
+    elif isinstance(node, str):
+        yield where, node
 
 
 def literal_labels(runs_on) -> list[str]:
@@ -168,12 +201,15 @@ def check_file(path: Path, rel: str) -> list[str]:
     if not pr_reachable(doc):
         return []
     errors = []
-    for i, line in enumerate(text.splitlines(), 1):
-        if is_comment(line):
-            continue
-        for m in EXPRESSION.finditer(line):
+    for where, value in walk(doc):
+        # A trusted label as a whole value (a matrix entry, an env var, an input default, a step output) is how a
+        # job can be routed without naming it in `runs-on:` — refused wherever it appears.
+        if value.strip() in TRUSTED_LABELS:
+            errors.append(f"{rel}: `{where}` is the trusted label `{value.strip()}` and the workflow can be started "
+                          "by a pull request — route through the untrusted form instead")
+        for m in EXPRESSION_ANY.finditer(value):
             for p in expression_problems(m.group(1)):
-                errors.append(f"{rel}:{i}: {p}")
+                errors.append(f"{rel}: `{where}`: {p}")
     for job_id, job in (doc.get("jobs") or {}).items():
         if not isinstance(job, dict) or "runs-on" not in job:
             continue
@@ -324,6 +360,30 @@ def self_test() -> int:
     prt = "on:\n  pull_request_target:\njobs:\n  a:\n    runs-on: [self-hosted, aks-silos]\n    steps: [{run: echo}]\n"
     rc, out = run({"a.yml": prt})
     check("pull_request_target with a trusted label in a runs-on LIST is RED", rc == 1, out)
+    # Review of MeshWeaver#8840: the evasions and blind spots a reader found, each pinned.
+    inverted = ("${{ !(startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && "
+                "(vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'aks-silos') || vars.MW_RUNNER || 'aks-silos') }}")
+    rc, out = run({"a.yml": pr.format(r=inverted)})
+    check("an INVERTED untrusted test is RED (it is not the form, so its trusted reads are bare)", rc == 1, out)
+    rc, out = run({"a.yml": pr.format(r="${{ !" + canonical("MW_RUNNER", "'aks-silos'") + " }}")})
+    check("a NEGATED routing form is RED", rc == 1 and "negated" in out, out)
+    folded = pr.format(r=">-\n      ${{ vars.MW_RUNNER\n      || 'aks-silos' }}")
+    rc, out = run({"a.yml": folded})
+    check("a bare variable FOLDED across lines (`>-`) is RED", rc == 1 and "MW_RUNNER" in out, out)
+    rc, out = run({"a.yml": pr.format(r="${{ vars['MW_RUNNER'] || 'x-hosted' }}")})
+    check("a BRACKET read `vars['MW_RUNNER']` is RED", rc == 1 and "by index" in out, out)
+    rc, out = run({"a.yml": pr.format(r="${{ vars.MW_RUNNER_LEGACY || 'x-hosted' }}"),
+                   "b.yml": pr.format(r="aks-silos")})
+    check("an UNDECLARED runner variable is RED without aborting the scan of the other files",
+          rc == 1 and "MW_RUNNER_LEGACY" in out and "b.yml" in out and "Traceback" not in out, out)
+    matrix = ("on: [pull_request]\njobs:\n  a:\n    strategy:\n      matrix:\n        runner: [{l}]\n"
+              "    runs-on: ${{{{ matrix.runner }}}}\n    steps: [{{run: echo}}]\n")
+    rc, out = run({"a.yml": matrix.format(l="aks-silos-dind")})
+    check("a trusted label reached through a MATRIX is RED", rc == 1 and "matrix" in out, out)
+    rc, out = run({"a.yml": matrix.format(l="aks-silos-dind-pr")})
+    check("an untrusted label through a matrix passes", rc == 0, out)
+    rc, out = run({"a.yml": pr.format(r="${{ inputs.x || 'aks-silos' }}")})
+    check("a trusted label QUOTED in an expression outside the form is RED", rc == 1 and "'aks-silos'" in out, out)
     if failures:
         print(f"\n✗ check-untrusted-runner-routing self-test: {len(failures)} failure(s)")
         return 1
