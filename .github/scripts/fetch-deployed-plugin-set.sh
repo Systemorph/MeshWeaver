@@ -15,6 +15,16 @@
 # index, and check-ladder-coverage.py refuses a module the index lists but no downloaded bundle
 # provides.
 #
+# 🚨 TWO PRODUCERS, one set (2026-12-11). A line's own publishing run hands on
+# `published-module-set`; artifacts live SEVEN days, so a line that publishes less than weekly lost
+# its input — `main3` (last publish 2026-12-01) had none from 2026-12-09 and every pull request into
+# it went red over a sealed set that still existed. So the default line's hourly tick ALSO re-hands
+# on, per declared line, the set the line's floating label names (the newest PROMOTED set), read
+# from the same sealed publication, as `ladder-input-<line>` (main-cd.yml `ladder-input`). This
+# script takes the NEWEST of the two; a `ladder-input-<line>` counts only from a COMPLETED main-cd
+# run on the DEFAULT branch whose "Ladder input: re-hand on" job succeeded, and only if the
+# `ladder-input.json` it carries names this line.
+#
 # 🚨 Fails RED — never "nothing to check" — when no promoted run carries a set: a verdict over no
 # plugins is not a verdict, and a gate that passed on a missing input is the skip-trapdoor AGENTS.md
 # forbids. Needs GH_TOKEN with actions:read (the workflow's own token suffices; artifacts of this
@@ -128,17 +138,34 @@ main_runs_of() {
   jq -r --arg line "$line" '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == $line) | .workflow_run.id] | unique_by(.) | reverse | .[]' <<<"$listing"
 }
 
-runs=$(main_runs_of "$full_set")
+refresh_set="ladder-input-$line"
+# candidates_of <artifact-name> <branch> <kind> — "<created_at> <run id> <kind>" rows (newest first)
+# for the unexpired artifacts of that name uploaded by a run on <branch>.
+candidates_of() {
+  local listing rc=0
+  listing=$(api "repos/$repo/actions/artifacts?name=$1&per_page=100") || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    [ "$rc" -ne 4 ] || return 0
+    stop_unless_absent "$rc" "listing the $1 artifacts on $repo"
+  fi
+  jq -r --arg b "$2" --arg k "$3" '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == $b)
+      | {c: (if (.created_at // "") == "" then "-" else .created_at end), r: .workflow_run.id}] | unique_by(.r) | sort_by(.c) | reverse | .[] | "\(.c) \(.r) \($k)"' <<<"$listing"
+}
+
+# The line's own promoted sets AND the default line's re-handed-on copies of it, newest first.
+candidates=$( { candidates_of "$full_set" "$line" full; candidates_of "$refresh_set" "$default_line" refresh; } | sort -r )
 shape="full"
-if [ -z "$runs" ]; then
-  runs=$(main_runs_of "module-bundle-${legacy_modules[0]}")
+if [ -z "$candidates" ]; then
+  candidates=$(main_runs_of "module-bundle-${legacy_modules[0]}" | sed 's/^/- /; s/$/ legacy/')
   shape="legacy"
 fi
 
 chosen=""
 chosen_arts=""
 chosen_sha=""
-for run in $runs; do
+chosen_kind=""
+while read -r _created run kind; do
+  [ -n "${run:-}" ] || continue
   # The artifact must come from main-cd (any other workflow uploading the same name is not a set).
   run_json=$(api "repos/$repo/actions/runs/$run") || { stop_unless_absent $? "reading run $run"; continue; }
   wf=$(jq -r '[.path, .status] | join(" ")' <<<"$run_json")
@@ -146,8 +173,10 @@ for run in $runs; do
   arts=$(api "repos/$repo/actions/runs/$run/artifacts?per_page=100") || { stop_unless_absent $? "listing the artifacts of run $run"; continue; }
   names=$(jq -r '[.artifacts[] | select(.expired == false) | .name] | join(" ")' <<<"$arts")
   complete=1
-  if [ "$shape" = "full" ]; then
+  if [ "$kind" = "full" ]; then
     case " $names " in *" $full_set "*) ;; *) complete=0 ;; esac
+  elif [ "$kind" = "refresh" ]; then
+    case " $names " in *" $refresh_set "*) ;; *) complete=0 ;; esac
   else
     for m in "${legacy_modules[@]}"; do
       case " $names " in *" module-bundle-$m "*) ;; *) complete=0 ;; esac
@@ -155,13 +184,30 @@ for run in $runs; do
   fi
   [ "$complete" -eq 1 ] || continue
   jobs=$(api "repos/$repo/actions/runs/$run/jobs?per_page=100") || { stop_unless_absent $? "listing the jobs of run $run"; continue; }
-  promoted=$(jq -r '[.jobs[] | select(.name | startswith("Promote:")) | .conclusion] | first // empty' <<<"$jobs")
-  if [ "$promoted" = "success" ]; then chosen="$run"; chosen_arts="$arts"; chosen_sha=$(jq -r '.head_sha' <<<"$run_json"); break; fi
-done
+  # A promoted set: the run's `Promote:` job. A re-handed-on set: that line's "Ladder input: re-hand
+  # on" job (it read the set the line's label — moved only by promote — names).
+  if [ "$kind" = "refresh" ]; then
+    promoted=$(jq -r --arg l "$line" '[.jobs[] | select(.name | startswith("Ladder input: re-hand on \($l)\u0027s ")) | .conclusion] | first // empty' <<<"$jobs")
+  else
+    promoted=$(jq -r '[.jobs[] | select(.name | startswith("Promote:")) | .conclusion] | first // empty' <<<"$jobs")
+  fi
+  if [ "$promoted" = "success" ]; then chosen="$run"; chosen_arts="$arts"; chosen_kind="$kind"; chosen_sha=$(jq -r '.head_sha' <<<"$run_json"); break; fi
+done <<<"$candidates"
 
-[ -n "$chosen" ] || { echo "::error::no COMPLETED main-cd run on line '$line' that still holds an unexpired $full_set artifact (or, before the first one exists, all four legacy module-bundle-* artifacts) also PROMOTED its set — the deployed plugin set is not available, so no compatibility verdict can be given. A green main-cd run re-publishes it (published-modules reads the sealed plugins publication); do NOT waive this check."; exit 1; }
+[ -n "$chosen" ] || { echo "::error::no COMPLETED main-cd run on line '$line' that still holds an unexpired $full_set artifact and PROMOTED its set, and no main-cd run on '$default_line' that re-handed on line '$line''s promoted set as an unexpired $refresh_set (or, before either exists, all four legacy module-bundle-* artifacts) — the deployed plugin set is not available, so no compatibility verdict can be given. The default line's hourly tick re-hands it on (main-cd.yml job ladder-input, read its log); do NOT waive this check."; exit 1; }
 
-if [ "$shape" = "full" ]; then
+if [ "$chosen_kind" = "refresh" ]; then
+  shape="refresh"
+  download_artifact "$refresh_set" "$out"
+  # The copy must say it IS this line's set — a mislabelled upload is red, never linked.
+  [ -f "$out/ladder-input.json" ] || { echo "::error::$refresh_set of run $chosen carries no ladder-input.json — no verdict over a set that does not say whose it is." >&2; exit 1; }
+  got_line=$(jq -r '.line // empty' "$out/ladder-input.json")
+  [ "$got_line" = "$line" ] || { echo "::error::$refresh_set of run $chosen carries a ladder-input.json naming line '${got_line:-<none>}', not '$line' — no verdict over a set that does not say it is this line's." >&2; exit 1; }
+  echo "re-handed-on set: $(jq -c . "$out/ladder-input.json")"
+  # The platform commit of a re-handed-on set is not the run's (that is the default line's tip).
+  chosen_sha=$(jq -r '.tester // empty' "$out/ladder-input.json")
+  python3 "$coverage_check" --index "$out/$full_set.index" --bundles-dir "$out"
+elif [ "$shape" = "full" ]; then
   download_artifact "$full_set" "$out"
   # 🚨 Every module the publication's index lists must be on the ladder (#7409) — or RED.
   python3 "$coverage_check" --index "$out/$full_set.index" --bundles-dir "$out"
@@ -174,7 +220,7 @@ else
   echo "::warning::LADDER COVERAGE NOT MEASURED: no promoted main-cd run on line '$line' holds a $full_set yet, so this ladder links only the ${#legacy_modules[@]} legacy per-module bundles (${legacy_modules[*]}) — NOT every module the sealed plugins publication carries (#7409). The next promoted main-cd run hands on the whole publication."
 fi
 sha="$chosen_sha"
-echo "deployed plugin set: main-cd run $chosen on line $line (platform commit $sha, $shape set) — $(find "$out" -name '*.module.nupkg' -exec basename {} \; | sort | tr '\n' ' ')"
+echo "deployed plugin set: main-cd run $chosen on line $line (platform $sha, $shape set) — $(find "$out" -name '*.module.nupkg' -exec basename {} \; | sort | tr '\n' ' ')"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   { echo "run=$chosen"; echo "sha=$sha"; echo "shape=$shape"; echo "line=$line"; } >> "$GITHUB_OUTPUT"
 fi
