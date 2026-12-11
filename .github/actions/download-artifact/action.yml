@@ -55,7 +55,7 @@ runs:
     # another run's are read by ci-run-artifacts.py over REST with `github-token`.
     - name: Name the seals this read is held to
       id: seals
-      if: ${{ inputs.store != '' && inputs.store != 'gha' && github.event_name != 'pull_request' && inputs.repository == github.repository && inputs.run-id == github.run_id }}
+      if: ${{ inputs.store != '' && inputs.store != 'gha' && github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && inputs.repository == github.repository && inputs.run-id == github.run_id }}
       shell: bash
       env:
         CI_ARTIFACT_ACTION_PATH: ${{ github.action_path }}

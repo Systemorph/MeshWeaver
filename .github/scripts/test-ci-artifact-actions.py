@@ -15,14 +15,22 @@ STORE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(STORE)
 
 
-def action_shell(action, step='own'):
+def action_shell(action, step=None):
     text = (ROOT / '.github/actions' / action / 'action.yml').read_text()
-    # Each composite has one own-store shell step (`id: own`). Keep the test tied to that actual
-    # step, rather than a hand-copied command that can keep passing after the action changes.
-    marker = f'      id: {step}\n'
-    if text.count(marker) != 1:
-        raise AssertionError(f'expected exactly one step with id {step} in the composite')
-    body = text.split(marker)[1].split('\n    - ')[0]
+    # Keep the test tied to the action's actual shell, rather than a hand-copied command that can keep
+    # passing after the action changes. With no step named: the composite's only shell step if it has
+    # one (the resolver), else its own-store step (`id: own`).
+    if step is None:
+        step = 'own' if text.count('      run: |\n') != 1 else None
+    if step is None:
+        body = text
+        marker = None
+    else:
+        marker = f'      id: {step}\n'
+    if marker is not None:
+        if text.count(marker) != 1:
+            raise AssertionError(f'expected exactly one step with id {step} in the composite')
+        body = text.split(marker)[1].split('\n    - ')[0]
     if body.count('      run: |\n') != 1:
         raise AssertionError(f'expected one shell in step {step}')
     script = []
@@ -98,6 +106,11 @@ class CompositeTests(unittest.TestCase):
 
     def test_a_pull_request_upload_seals_nothing(self):
         self.run_action('upload-artifact', GITHUB_EVENT_NAME='pull_request')
+        self.assertNotIn('seal-name', self.outputs())
+
+    def test_a_pull_request_target_upload_seals_nothing(self):
+        # It may run the pull request's code: a seal would vouch for pull-request bytes.
+        self.run_action('upload-artifact', GITHUB_EVENT_NAME='pull_request_target')
         self.assertNotIn('seal-name', self.outputs())
 
     def test_the_seal_step_names_the_glob_for_this_runs_own_seals(self):

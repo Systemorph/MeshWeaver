@@ -83,7 +83,9 @@ SEAL_SCHEMA = "meshweaver.ci-run-artifact-seal/1"
 SEAL_PREFIX = "ci-seal-"
 SEAL_NAME_RE = re.compile(r"^ci-seal-(?P<name>.+)@a(?P<attempt>[1-9][0-9]{0,8})@(?P<digest>[a-f0-9]{64})$")
 # The event whose reads stay unsealed: a pull request's run is its author's to write anyway.
-UNSEALED_EVENTS = frozenset({"pull_request"})
+# pull_request_target too: such a run may execute the pull request's code, so its seals would vouch for
+# pull-request bytes. It seals nothing and its reads are held to nothing, like a pull request's.
+UNSEALED_EVENTS = frozenset({"pull_request", "pull_request_target"})
 # When sealing reached the producers (the upload action at Systemorph/MeshWeaver main). A run created
 # before it has no seals by construction; a CROSS-run read of one is allowed, loudly, until it expires
 # (named artifacts live 1..90 days). A same-run read is always strict.

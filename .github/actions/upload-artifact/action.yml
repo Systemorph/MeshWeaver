@@ -77,11 +77,14 @@ runs:
       run: |
         # 🔏 A trusted run SEALS what it uploads (Systemorph/Memex#1287): the share is writable by every
         # job, pull requests included, so its trusted readers accept only what the run's own GitHub
-        # artifact list vouches for — a list no other run can add to. A pull request seals nothing.
+        # artifact list vouches for — a list no other run can add to. A pull request seals nothing, and
+        # neither does a pull_request_target run: it may execute the pull request's code, so a seal of
+        # its would vouch for pull-request bytes (ci-run-artifacts.py UNSEALED_EVENTS).
         seal=()
-        if [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then
-          seal=(--seal-out "$(mktemp -d "${RUNNER_TEMP:-/tmp}/ci-artifact-seal-XXXXXX")")
-        fi
+        case "${GITHUB_EVENT_NAME:-}" in
+          pull_request|pull_request_target) ;;
+          *) seal=(--seal-out "$(mktemp -d "${RUNNER_TEMP:-/tmp}/ci-artifact-seal-XXXXXX")") ;;
+        esac
         python3 "$CI_ARTIFACT_ACTION_PATH/../../scripts/ci-run-artifacts.py" upload "${seal[@]}" \
           --store "$CI_ARTIFACT_STORE" --repository "$GITHUB_REPOSITORY" \
           --expect-store-id "$CI_ARTIFACT_EXPECT_STORE_ID" \

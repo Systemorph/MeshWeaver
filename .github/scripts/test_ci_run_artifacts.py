@@ -480,6 +480,7 @@ class ArtifactTests(unittest.TestCase):
         self.assertTrue(ART.seals_required("auto", "schedule"))
         self.assertTrue(ART.seals_required("auto", "merge_group"))
         self.assertFalse(ART.seals_required("auto", "pull_request"))
+        self.assertFalse(ART.seals_required("auto", "pull_request_target"))  # may run PR code: never trusted
         self.assertFalse(ART.seals_required("auto", ""))
         self.assertTrue(ART.seals_required("required", "pull_request"))
         self.assertFalse(ART.seals_required("off", "push"))
