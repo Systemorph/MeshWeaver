@@ -98,7 +98,7 @@ jobs:
     # conclude `failure` when an independent job (control-image, satellite-compat, …) fails; gating
     # on the conclusion skipped that set and read green. Whether a set was sealed is decided ONLY
     # by the Promote / Verify / Bake job results below (template-feed.py --self-test pins this).
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -249,7 +249,7 @@ jobs:
     name: "Pack the template's packages and push them to the private feed"
     needs: [preflight]
     if: needs.preflight.outputs.candidate == 'true'
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     # Measured locally: ~43 projects pack in well under the cap. Reaching 45 is STUCK, not slow.
     timeout-minutes: 45
     permissions:
@@ -512,7 +512,7 @@ jobs:
     name: "Template feed verdict"
     needs: [preflight, publish]
     if: always()
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     timeout-minutes: 5
     outputs:
       published: ${{ steps.v.outputs.published }}
@@ -568,7 +568,7 @@ jobs:
     if: >-
       always() && needs.verdict.result == 'success' && needs.preflight.outputs.publisher == 'private'
       && needs.verdict.outputs.published == 'true'
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     timeout-minutes: 5
     steps:
       - env:

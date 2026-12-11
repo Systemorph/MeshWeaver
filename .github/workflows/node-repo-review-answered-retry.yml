@@ -68,7 +68,7 @@ jobs:
   retry:
     name: Re-run a review-answered run that took no verdict (API outage)
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure'
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     # 45 = up to 35 minutes waiting for the primary limit to reset (RETRY_WAIT_SECONDS) + the 5-minute
     # outage budget of its own reads + headroom.
     timeout-minutes: 45

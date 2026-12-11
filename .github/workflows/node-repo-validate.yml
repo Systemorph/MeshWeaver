@@ -91,7 +91,7 @@ on:
 jobs:
   validate:
     name: Validate node repos
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -399,6 +399,9 @@ jobs:
           "$RUNNER_TEMP/mw-core-file" "${SCRIPTS_REF}" ".github/scripts/check-workflow-timeouts.py" > "$RUNNER_TEMP/check-workflow-timeouts.py" \
             || { echo "::error::could not fetch .github/scripts/check-workflow-timeouts.py at ${SCRIPTS_REF} from Systemorph/MeshWeaver — the reader's line above names the cause; only when it says the path does not exist at that ref is this a pin older than the guard needs the older lane"; exit 1; }
           head -c 400 "$RUNNER_TEMP/check-workflow-timeouts.py" | grep -q "check-workflow-timeouts" || { echo "::error::the fetched check-workflow-timeouts.py at ${SCRIPTS_REF} does not look like the guard"; exit 1; }
+          "$RUNNER_TEMP/mw-core-file" "${SCRIPTS_REF}" ".github/scripts/check-untrusted-runner-routing.py" > "$RUNNER_TEMP/check-untrusted-runner-routing.py" \
+            || { echo "::error::could not fetch .github/scripts/check-untrusted-runner-routing.py at ${SCRIPTS_REF} from Systemorph/MeshWeaver — the reader's line above names the cause"; exit 1; }
+          head -c 400 "$RUNNER_TEMP/check-untrusted-runner-routing.py" | grep -q "check-untrusted-runner-routing" || { echo "::error::the fetched check-untrusted-runner-routing.py at ${SCRIPTS_REF} does not look like the guard"; exit 1; }
           "$RUNNER_TEMP/mw-core-file" "${SCRIPTS_REF}" ".github/scripts/check-abbreviated-shas.py" > "$RUNNER_TEMP/check-abbreviated-shas.py" \
             || { echo "::error::could not fetch .github/scripts/check-abbreviated-shas.py at ${SCRIPTS_REF} from Systemorph/MeshWeaver — the reader's line above names the cause; only when it says the path does not exist at that ref is this a pin older than the guard needs the older lane"; exit 1; }
           head -c 400 "$RUNNER_TEMP/check-abbreviated-shas.py" | grep -q "check-abbreviated-shas" || { echo "::error::the fetched check-abbreviated-shas.py at ${SCRIPTS_REF} does not look like the guard"; exit 1; }
@@ -494,6 +497,16 @@ jobs:
       - name: "Every job in this repo's workflows is capped at 45 minutes"
         if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
         run: python3 "$RUNNER_TEMP/check-workflow-timeouts.py" --root .
+      # 🔒 Systemorph/Memex#1287 follow-up: a pull-request job never lands on a TRUSTED runner set. The Docker sets
+      # run a privileged sidecar (root on the node), so pull-request work runs on its own sets and node pool with
+      # no writable shared store. Every runner expression in a workflow a pull request can start reads
+      # vars.MW_RUNNER_UNTRUSTED / vars.MW_RUNNER_DOCKER_UNTRUSTED first; `--fix` rewrites a tree to that form.
+      - name: "Pull-request jobs route to the untrusted runner sets — the gate can fail (self-test)"
+        if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+        run: python3 "$RUNNER_TEMP/check-untrusted-runner-routing.py" --self-test
+      - name: "Every job a pull request can start in this repo routes to the untrusted runner sets"
+        if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+        run: python3 "$RUNNER_TEMP/check-untrusted-runner-routing.py" --root .
 
       # 🚨 A VENDORED RESOLVER MUST NOT DRIFT (MeshWeaver.Plugins#1565; the shape of MeshWeaver#4027).
       # Every satellite carries `scripts/resolve-platform.py` and runs it in its own `platform-ref`
