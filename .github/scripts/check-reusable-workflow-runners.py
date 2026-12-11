@@ -89,7 +89,7 @@ OPERAND_LITERAL = re.compile(r"^'[^']*'$")
 # The untrusted routing form (check-untrusted-runner-routing.py) of `vars.<V> || X`, judged as that chain.
 UNTRUSTED_ROUTE = re.compile(
     r"\(\s*\(startsWith\(github\.event_name, 'pull_request'\) \|\| github\.event_name == 'merge_group'\)\s*&&\s*"
-    r"\(\s*vars\.MW_RUNNER(?:_DOCKER)?_UNTRUSTED\s*\|\|\s*vars\.(MW_RUNNER(?:_DOCKER)?)\s*\|\|\s*"
+    r"\(\s*vars\.MW_RUNNER(?:_DOCKER)?_UNTRUSTED\s*\|\|\s*vars\.(MW_RUNNER(?:_[A-Z]+)*)\s*\|\|\s*"
     r"('[^']*'|inputs\.[A-Za-z0-9_-]+)\s*\)\s*\|\|\s*vars\.\1\s*\|\|\s*\2\s*\)")
 
 
@@ -267,6 +267,9 @@ def _unit_cases() -> list[tuple[str, bool]]:
         ("untrusted-route-light", wf("${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}"), False),
         ("untrusted-route-docker-input-default", wf("${{ inputs.runner }}", default="${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_DOCKER_UNTRUSTED || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') }}"), False),
         ("untrusted-route-self-hosted-fallback", wf("${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'aks-silos') || vars.MW_RUNNER || 'aks-silos') }}"), True),
+        # Every pairing the routing gate endorses unroutes to its `vars.<V> || X` chain, and the lane rule then judges
+        # that chain: a reusable lane may read only MW_RUNNER / MW_RUNNER_DOCKER, so a routed _GATE still fires.
+        ("untrusted-route-gate-unrouted", wf("${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_DOCKER_UNTRUSTED || vars.MW_RUNNER_GATE || 'ubuntu-latest') || vars.MW_RUNNER_GATE || 'ubuntu-latest') }}"), True),
         ("untrusted-route-torn", wf("${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') }}"), True),
         ("uses-exempt", head.replace("{default}", "''") + "  a:\n    uses: ./.github/workflows/x.yml\n", False),
         ("not-reusable-out-of-scope", "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps: [{run: echo}]\n", False),
