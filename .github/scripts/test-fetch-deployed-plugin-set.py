@@ -33,6 +33,9 @@ MODULES = ["MeshWeaver.AI", "MeshWeaver.Markdown.Collaboration", "MeshWeaver.Map
 PUBLICATION = ["AI.module.nupkg", "Essentials.module.nupkg", "Maps.module.nupkg", "Stripe.module.nupkg",
                "Mail.MicrosoftGraph.module.nupkg", "Teams.module.nupkg", "Mcp.module.nupkg"]
 FULL_SET = "published-module-set"
+# The default line's re-handed-on copy of a line's promoted set (main-cd.yml `ladder-input`).
+def refresh_set(line):
+    return f"ladder-input-{line}"
 RATE_LIMITED = (403, {"x-ratelimit-remaining": "0",
                       "x-ratelimit-reset": str(int(time.time()) + 3600)},
                 {"message": "API rate limit exceeded for installation ID 1."})
@@ -87,11 +90,17 @@ def promoted():
     return ok({"jobs": [{"name": "Promote: the set", "conclusion": "success"}]})
 
 
+def created(rid):
+    """A creation time that orders like the run id (a later run uploaded later)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_700_000_000 + rid * 60))
+
+
 def listing(*run_ids, branches=None):
     """`branches` maps a run id to the branch (core delivery line) it ran on; `main` otherwise."""
     branches = branches or {}
     return ok({"artifacts": [
-        {"expired": False, "workflow_run": {"id": rid, "head_branch": branches.get(rid, "main")}}
+        {"expired": False, "created_at": created(rid),
+         "workflow_run": {"id": rid, "head_branch": branches.get(rid, "main")}}
         for rid in run_ids]})
 
 
@@ -101,6 +110,9 @@ def routes_for(*run_ids, overrides=None, full=True, publication=None, delivered=
     routes = {
         f"/repos/{REPO}/actions/artifacts": listing(*run_ids),
         f"/repos/{REPO}/actions/artifacts?name={FULL_SET}": listing(*(run_ids if full else ())),
+        # No re-handed-on copy unless a test adds one (refresh_routes).
+        f"/repos/{REPO}/actions/artifacts?name={refresh_set('main')}": listing(),
+        f"/repos/{REPO}/actions/artifacts?name={refresh_set('main3')}": listing(),
     }
     publication = PUBLICATION if publication is None else publication
     delivered = publication if delivered is None else delivered
@@ -378,6 +390,91 @@ class FetchDeployedPluginSetTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertEqual(seen.get(f"/repos/{REPO}/actions/artifacts/{aid}/zip"), "Bearer fake-token")
         self.assertEqual(seen.get(f"/blob/{aid}"), "")
+
+    # ── 2026-12-11: a line that published less than weekly lost its input (7-day artifacts) ──
+    def _refresh(self, routes, rid, line="main3", job_line=None, job_conclusion="success",
+                 json_line=None, run_branch="main"):
+        """Run `rid` (on `run_branch`, the default line) re-handed on `line`'s promoted set."""
+        name = refresh_set(line)
+        aid = rid * 100 + 50
+        routes[f"/repos/{REPO}/actions/artifacts?name={name}"] = listing(rid, branches={rid: run_branch})
+        routes[f"/repos/{REPO}/actions/runs/{rid}"] = run_json(rid)
+        routes[f"/repos/{REPO}/actions/runs/{rid}/artifacts"] = ok({"artifacts": [
+            {"id": aid, "name": name, "expired": False}]})
+        routes[f"/repos/{REPO}/actions/runs/{rid}/jobs"] = ok({"jobs": [
+            {"name": "Promote: tag the full set (all-or-nothing)", "conclusion": "skipped"},
+            {"name": f"Ladder input: re-hand on {job_line or line}'s promoted module set",
+             "conclusion": job_conclusion}]})
+        files = {f"{FULL_SET}.index": "\n".join(PUBLICATION) + "\n", **{b: "" for b in PUBLICATION},
+                 "ladder-input.json": json.dumps({"line": json_line or line, "label": line,
+                                                  "tester": "meshweaver.azurecr.io/mw-plugin-test@sha256:ab",
+                                                  "identity": "3.1-x", "handedOnBy": str(rid)})}
+        routes[f"/repos/{REPO}/actions/artifacts/{aid}/zip"] = (302, {"Location": f"/blob/{aid}"}, None)
+        routes[f"/blob/{aid}"] = (200, {}, zip_of(files))
+        return routes
+
+    def _main3_expired(self):
+        # The measured state: `main` (v4) publishes daily, `main3` has no unexpired own set at all.
+        routes = routes_for(102)
+        routes[f"/repos/{REPO}/actions/artifacts?name={FULL_SET}"] = listing(102, branches={102: "main"})
+        return routes
+
+    def test_the_defect_a_quiet_line_with_no_own_set_and_no_copy_is_red(self):
+        # Reproduces #8841's red: nothing on main3 within 7 days. Still RED — never a skip — and the
+        # message names the lane that re-hands it on.
+        proc, _, _ = run_fetch(self._main3_expired(), extra_env={"GITHUB_BASE_REF": "main3"})
+        self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+        self.assertIn("ladder-input-main3", proc.stdout + proc.stderr)
+
+    def test_a_quiet_line_links_the_copy_the_default_line_re_handed_on(self):
+        proc, bundles, _ = run_fetch(self._refresh(self._main3_expired(), 300),
+                                     extra_env={"GITHUB_BASE_REF": "main3"})
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("deployed plugin set: main-cd run 300 on line main3", proc.stdout)
+        self.assertIn("refresh set", proc.stdout)
+        self.assertIn("mw-plugin-test@sha256:ab", proc.stdout)
+        self.assertEqual(bundles, sorted(PUBLICATION))
+
+    def test_a_newer_own_promoted_set_wins_over_an_older_copy(self):
+        routes = self._refresh(self._main3_expired(), 90)
+        routes[f"/repos/{REPO}/actions/artifacts?name={FULL_SET}"] = listing(101, 102, branches={101: "main3", 102: "main"})
+        routes.update({k: v for k, v in routes_for(101).items() if "/runs/101" in k or "/blob/" in k or "/artifacts/101" in k})
+        proc, _, _ = run_fetch(routes, extra_env={"GITHUB_BASE_REF": "main3"})
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("deployed plugin set: main-cd run 101 on line main3", proc.stdout)
+        self.assertIn("full set", proc.stdout)
+
+    def test_the_own_promoted_set_wins_even_over_a_newer_copy(self):
+        # A tick can read the label just BEFORE a promotion and upload just after it: its copy is
+        # newer than the promotion's own set but names the previous set. The own set must win.
+        routes = self._refresh(self._main3_expired(), 300)
+        routes[f"/repos/{REPO}/actions/artifacts?name={FULL_SET}"] = listing(101, 102, branches={101: "main3", 102: "main"})
+        routes.update({k: v for k, v in routes_for(101).items() if "/runs/101" in k or "/blob/" in k or "/artifacts/101" in k})
+        proc, _, _ = run_fetch(routes, extra_env={"GITHUB_BASE_REF": "main3"})
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("deployed plugin set: main-cd run 101 on line main3", proc.stdout)
+        self.assertIn("full set", proc.stdout)
+
+    def test_a_copy_from_a_run_off_the_default_line_is_never_linked(self):
+        proc, _, _ = run_fetch(self._refresh(self._main3_expired(), 300, run_branch="main3"),
+                               extra_env={"GITHUB_BASE_REF": "main3"})
+        self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+
+    def test_a_copy_whose_job_failed_is_never_linked(self):
+        proc, _, _ = run_fetch(self._refresh(self._main3_expired(), 300, job_conclusion="failure"),
+                               extra_env={"GITHUB_BASE_REF": "main3"})
+        self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+
+    def test_another_lines_refresh_job_does_not_vouch_for_this_copy(self):
+        proc, _, _ = run_fetch(self._refresh(self._main3_expired(), 300, job_line="main"),
+                               extra_env={"GITHUB_BASE_REF": "main3"})
+        self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+
+    def test_a_copy_that_names_another_line_is_red(self):
+        proc, _, _ = run_fetch(self._refresh(self._main3_expired(), 300, json_line="main"),
+                               extra_env={"GITHUB_BASE_REF": "main3"})
+        self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+        self.assertIn("naming line 'main', not 'main3'", proc.stderr)
 
     def test_no_promoted_set_is_still_red_as_before(self):
         proc, _, _ = run_fetch(routes_for(101, overrides={
