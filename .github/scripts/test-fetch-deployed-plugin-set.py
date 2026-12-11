@@ -444,6 +444,17 @@ class FetchDeployedPluginSetTest(unittest.TestCase):
         self.assertIn("deployed plugin set: main-cd run 101 on line main3", proc.stdout)
         self.assertIn("full set", proc.stdout)
 
+    def test_the_own_promoted_set_wins_even_over_a_newer_copy(self):
+        # A tick can read the label just BEFORE a promotion and upload just after it: its copy is
+        # newer than the promotion's own set but names the previous set. The own set must win.
+        routes = self._refresh(self._main3_expired(), 300)
+        routes[f"/repos/{REPO}/actions/artifacts?name={FULL_SET}"] = listing(101, 102, branches={101: "main3", 102: "main"})
+        routes.update({k: v for k, v in routes_for(101).items() if "/runs/101" in k or "/blob/" in k or "/artifacts/101" in k})
+        proc, _, _ = run_fetch(routes, extra_env={"GITHUB_BASE_REF": "main3"})
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("deployed plugin set: main-cd run 101 on line main3", proc.stdout)
+        self.assertIn("full set", proc.stdout)
+
     def test_a_copy_from_a_run_off_the_default_line_is_never_linked(self):
         proc, _, _ = run_fetch(self._refresh(self._main3_expired(), 300, run_branch="main3"),
                                extra_env={"GITHUB_BASE_REF": "main3"})
