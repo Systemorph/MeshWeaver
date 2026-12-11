@@ -35,6 +35,7 @@ namespace MeshWeaver.Hosting.Orleans.Test;
 /// the service scope threw in production. Every wait is bounded — the defect class
 /// here is shutdown HANGS, so an unbounded wait would fail the way the bug does.</para>
 /// </summary>
+[Collection(nameof(ProcessDumping))]
 public class IoPoolSiloTeardownTest
 {
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(10);
