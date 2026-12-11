@@ -267,7 +267,7 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
         {
             WriteDump(path);
             EnsureWritten(path);
-            using var target = DataTarget.LoadDump(path);
+            using var target = DataTarget.LoadDump(path, OwnDumpOptions());
             if (target.ClrVersions.Length == 0)
                 throw new InvalidOperationException($"the dump of process {Environment.ProcessId} carries no CLR runtime");
             // The PINNED DAC, by path — never ClrMD's own resolution, which may find another copy
@@ -282,6 +282,36 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
                 File.Delete(path);
         }
     }
+
+    /// <summary>
+    /// The most entries of any one kind this reader accepts from a dump of its OWN process — far above
+    /// anything a live process maps, so it is never the reason a capture fails.
+    /// </summary>
+    internal const int OwnDumpTableLimit = 4_000_000;
+
+    /// <summary>
+    /// 🚨 ClrMD's <see cref="DataTargetLimits"/> defaults are guards for UNTRUSTED dumps, and one of
+    /// them is smaller than a busy portal. A Linux core carries one ELF program header per memory
+    /// mapping, and ClrMD refuses more than 10,000: on memex-cloud 2026-12-10 18:29:59Z a 5 GiB
+    /// replica's dump (540 MB, 14,392 program headers) was written — suspending the process for
+    /// 6.7 s — and then refused unread (<c>InvalidDataException: … reports 14392 program headers, which
+    /// exceeds the maximum of 10000</c>), so the <c>[POOLSTALL]</c> line paid the whole cost of the
+    /// capture and could not name a single frame (#8827). This reader only ever opens the dump it has
+    /// just written of this very process, so the count-of-entries guards are raised to a bound no live
+    /// process reaches; the guards against a corrupt stack (<see cref="MaxStallFrames"/>) stay.
+    /// </summary>
+    /// <returns>The options this reader loads its own dumps with.</returns>
+    internal static DataTargetOptions OwnDumpOptions() => new()
+    {
+        Limits = new DataTargetLimits
+        {
+            MaxElfProgramHeaders = OwnDumpTableLimit,
+            MaxElfFileTableEntries = OwnDumpTableLimit,
+            MaxMinidumpStreams = OwnDumpTableLimit,
+            MaxThreads = OwnDumpTableLimit,
+            MaxModules = OwnDumpTableLimit,
+        },
+    };
 
     /// <summary>
     /// Writes the dump, taking it again when a thread exited during it (see the class remarks). Each
