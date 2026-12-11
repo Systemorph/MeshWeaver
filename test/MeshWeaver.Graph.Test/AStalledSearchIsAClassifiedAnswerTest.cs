@@ -29,12 +29,12 @@ public class AStalledSearchIsAClassifiedAnswerTest
             ?? throw new Xunit.Sdk.XunitException("a store stall must produce an answer");
 
         answer.Should().NotStartWith("Error:", "a store stall is not an error in the query");
-        var json = JsonNode.Parse(answer)!.AsObject();
-        json["status"]!.GetValue<string>().Should().Be("unavailable");
-        json["retryable"]!.GetValue<bool>().Should().BeTrue();
-        json["kind"]!.GetValue<string>().Should().Be(stall.ClassifiedKind);
-        json["layer"]!.GetValue<string>().Should().Be(stall.ClassifiedLayer);
-        json["hint"]!.GetValue<string>().Should().Contain("namespace:", "a slow fan-out is cured by anchoring it");
+        var json = Parse(answer);
+        Field(json, "status").GetValue<string>().Should().Be("unavailable");
+        Field(json, "retryable").GetValue<bool>().Should().BeTrue();
+        Field(json, "kind").GetValue<string>().Should().Be(stall.ClassifiedKind);
+        Field(json, "layer").GetValue<string>().Should().Be(stall.ClassifiedLayer);
+        Field(json, "hint").GetValue<string>().Should().Contain("namespace:", "a slow fan-out is cured by anchoring it");
         answer.Should().NotContain("user-1", "the answer names the stall, not who asked");
     }
 
@@ -45,13 +45,21 @@ public class AStalledSearchIsAClassifiedAnswerTest
             "PostgreSqlPartitionedMeshQuery", TimeSpan.FromSeconds(15), Query, "user-1",
             threadPoolPending: 7_923, threadPoolThreads: 78);
 
-        var json = JsonNode.Parse(MeshOperations.StalledSearchAnswer(stall)!)!.AsObject();
+        var json = Parse(MeshOperations.StalledSearchAnswer(stall)
+            ?? throw new Xunit.Sdk.XunitException("a store stall must produce an answer"));
 
-        json["status"]!.GetValue<string>().Should().Be("unavailable");
-        json["hint"]!.GetValue<string>().Should().Contain("retry");
-        json["hint"]!.GetValue<string>().Should().NotContain("namespace:",
+        Field(json, "status").GetValue<string>().Should().Be("unavailable");
+        Field(json, "hint").GetValue<string>().Should().Contain("retry");
+        Field(json, "hint").GetValue<string>().Should().NotContain("namespace:",
             "a backlogged replica is not cured by narrowing the query");
     }
+
+    private static JsonObject Parse(string answer) =>
+        JsonNode.Parse(answer) as JsonObject
+        ?? throw new Xunit.Sdk.XunitException($"the answer is not a JSON object: {answer}");
+
+    private static JsonNode Field(JsonObject json, string name) =>
+        json[name] ?? throw new Xunit.Sdk.XunitException($"the answer carries no '{name}': {json.ToJsonString()}");
 
     [Fact]
     public void AnyOtherFailure_IsNotReclassified()

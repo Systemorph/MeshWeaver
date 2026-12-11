@@ -23,8 +23,13 @@ public class OwnDumpProgramHeaderLimitTest
     /// <summary>The program-header count of the dump that was refused in production.</summary>
     private const ushort MeasuredProgramHeaders = 14_392;
 
+    /// <summary>
+    /// The synthetic core reproduces the refusal. Under the reader's options ClrMD reads past the 14,392-entry
+    /// header table and stops at the NEXT thing a real core carries and this minimal one does not (its auxiliary
+    /// vector) — so the refusal is gone, and the next failure is the file's own, not the guard's.
+    /// </summary>
     [Fact]
-    public void AnOwnDumpWithMoreMappingsThanClrMdsDefaultGuard_IsRead()
+    public void AnOwnDumpWithMoreMappingsThanClrMdsDefaultGuard_GetsPastTheHeaderTable()
     {
         var path = Path.Combine(Path.GetTempPath(), $"mw-elf-limit-{Guid.NewGuid():N}.core");
         try
@@ -32,15 +37,35 @@ public class OwnDumpProgramHeaderLimitTest
             WriteMinimalElfCore(path, MeasuredProgramHeaders);
 
             var withDefaults = Record.Exception(() => Load(path, options: null));
-            withDefaults.Should().BeOfType<InvalidDataException>(
-                "ClrMD's default guard refuses this many program headers — the production failure; it was: {0}",
-                withDefaults?.ToString() ?? "no exception");
-            withDefaults!.Message.Should().Contain("program headers");
+            (withDefaults is InvalidDataException { Message: var refused } && refused.Contains("program headers"))
+                .Should().BeTrue("ClrMD's default guard refuses this many program headers — the production failure; it was: {0}",
+                    withDefaults?.ToString() ?? "no exception");
 
             var withOwnOptions = Record.Exception(() => Load(path, BlockedThreadStacks.OwnDumpOptions()));
-            (withOwnOptions is InvalidDataException { Message: var m } && m.Contains("program headers"))
-                .Should().BeFalse("the reader's own-dump options must not refuse the measured mapping count; it threw: {0}",
-                    withOwnOptions?.ToString() ?? "nothing");
+            (withOwnOptions is BadImageFormatException { Message: var next } && next.Contains("auxv"))
+                .Should().BeTrue("under the reader's options the header table is read and parsing reaches the core's auxiliary "
+                    + "vector, which this minimal core omits; it threw: {0}", withOwnOptions?.ToString() ?? "nothing");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    /// <summary>
+    /// The positive half: a REAL dump of this process, written by the runtime's own dump writer exactly as a
+    /// capture writes it, loads under the reader's options and carries the CLR runtime the stacks are read from.
+    /// </summary>
+    [Fact]
+    public void ARealDumpOfThisProcess_LoadsUnderTheOwnDumpOptions()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "the capture's dumps are the Unix dump writer's ELF / Mach-O cores");
+        var path = Path.Combine(Path.GetTempPath(), $"mw-own-dump-{Guid.NewGuid():N}.dmp");
+        try
+        {
+            BlockedThreadStacks.WriteDumpOfThisProcess(path);
+            using var target = DataTarget.LoadDump(path, BlockedThreadStacks.OwnDumpOptions());
+            target.ClrVersions.Length.Should().BeGreaterThan(0, "the dump of this process carries its CLR runtime");
         }
         finally
         {

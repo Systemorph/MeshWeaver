@@ -85,6 +85,26 @@ public class DisposalWatchdogRegistryTest
     }
 
     [Fact]
+    public void AnIdleRegistryStopsTicking_AndTheNextArmStartsItAgain()
+    {
+        var clock = new TestScheduler();
+        var registry = new DisposalWatchdogRegistry(Resolution, Budget, clock);
+        var first = registry.Arm(_ => { }, "first");
+        registry.TimerRunning.Should().BeTrue();
+
+        first.Dispose();
+        clock.AdvanceBy(Resolution.Ticks);
+        registry.TimerRunning.Should().BeFalse("an idle process pays no tick once the last watch is gone");
+
+        var judged = 0;
+        registry.Arm(_ => judged++, "second");
+        registry.TimerRunning.Should().BeTrue("arming again starts the ticker again");
+        clock.AdvanceBy(Budget.Ticks);
+        judged.Should().Be(1, "a watch armed after an idle stop is still judged");
+        registry.TimersStarted.Should().Be(2);
+    }
+
+    [Fact]
     public void AFailingVerdictDoesNotStopTheOthers()
     {
         var clock = new TestScheduler();

@@ -69,8 +69,9 @@ public sealed class DisposalWatchdogRegistry
     /// <summary>How long a watch may see no progress before its verdict runs.</summary>
     public TimeSpan Budget { get; }
 
-    /// <summary>How many timers this registry has started: 1 once anything armed, however many did.
-    /// The number the one-timer invariant is pinned on.</summary>
+    /// <summary>How many timers this registry has started: one per busy period (the ticker stops when the
+    /// last watch is disposed), however many watches were armed in it. The number the one-timer invariant
+    /// is pinned on.</summary>
     public int TimersStarted => Volatile.Read(ref timersStarted);
 
     /// <summary>The live (armed, not yet disposed) watches.</summary>
@@ -94,15 +95,39 @@ public sealed class DisposalWatchdogRegistry
         return watch;
     }
 
+    /// <summary>
+    /// Starts the ticker unless it runs. Always under the gate, and always AFTER the watch was added: the
+    /// idle stop in <see cref="StopIfIdle"/> checks emptiness under the same gate, so a watch is never left
+    /// armed with no ticker.
+    /// </summary>
     private void EnsureTimer()
     {
-        if (timer is not null) return;
         lock (timerGate)
         {
             if (timer is not null) return;
             Interlocked.Increment(ref timersStarted);
             timer = Observable.Interval(Resolution, scheduler).Subscribe(_ => Tick());
         }
+    }
+
+    /// <summary>
+    /// Stops the ticker once nothing is armed, so an idle process pays no tick; the next
+    /// <see cref="Arm"/> starts it again.
+    /// </summary>
+    private void StopIfIdle()
+    {
+        lock (timerGate)
+        {
+            if (!watches.IsEmpty || timer is null) return;
+            timer.Dispose();
+            timer = null;
+        }
+    }
+
+    /// <summary>Whether the ticker is running now.</summary>
+    public bool TimerRunning
+    {
+        get { lock (timerGate) return timer is not null; }
     }
 
     /// <summary>One walk over the armed watches. Internal so a test can drive it without a clock.</summary>
@@ -121,6 +146,7 @@ public sealed class DisposalWatchdogRegistry
         {
             Volatile.Write(ref ticking, 0);
         }
+        StopIfIdle();
     }
 
     internal sealed record WatchState(string LastProgress, DateTimeOffset Deadline);
@@ -155,9 +181,15 @@ public sealed class DisposalWatchdogRegistry
             if (Volatile.Read(ref disposed) != 0) return;
             var seen = Volatile.Read(ref state);
             if (now < seen.Deadline) return;
-            // The next verdict is one budget later — unless progress lands in between, which the
-            // compare-exchange keeps: a Progress that raced this check wins, and no verdict runs.
-            if (!ReferenceEquals(Interlocked.CompareExchange(ref state, seen with { Deadline = now + owner.Budget }, seen), seen))
+            // The next verdict is one budget later. A Progress that lands before the compare-exchange
+            // wins (the exchange fails, no verdict). One that lands after it replaced the state the
+            // exchange wrote, so it is read again right before the verdict and still wins. Only a
+            // Progress inside the few instructions between that re-read and the call can no longer stop
+            // the verdict — which then reports the stall that was true when it was decided.
+            var next = seen with { Deadline = now + owner.Budget };
+            if (!ReferenceEquals(Interlocked.CompareExchange(ref state, next, seen), seen))
+                return;
+            if (!ReferenceEquals(Volatile.Read(ref state), next) || Volatile.Read(ref disposed) != 0)
                 return;
             try { onStall(seen.LastProgress); }
             catch { /* a diagnostic: one hub's failed verdict must not stop the others */ }
