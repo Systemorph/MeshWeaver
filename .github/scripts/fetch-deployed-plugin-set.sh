@@ -200,7 +200,8 @@ if [ "$chosen_kind" = "refresh" ]; then
   shape="refresh"
   download_artifact "$refresh_set" "$out"
   # The copy must say it IS this line's set — a mislabelled upload is red, never linked.
-  got_line=$(jq -r '.line // empty' "$out/ladder-input.json" 2>/dev/null || true)
+  [ -f "$out/ladder-input.json" ] || { echo "::error::$refresh_set of run $chosen carries no ladder-input.json — no verdict over a set that does not say whose it is." >&2; exit 1; }
+  got_line=$(jq -r '.line // empty' "$out/ladder-input.json")
   [ "$got_line" = "$line" ] || { echo "::error::$refresh_set of run $chosen carries a ladder-input.json naming line '${got_line:-<none>}', not '$line' — no verdict over a set that does not say it is this line's." >&2; exit 1; }
   echo "re-handed-on set: $(jq -c . "$out/ladder-input.json")"
   # The platform commit of a re-handed-on set is not the run's (that is the default line's tip).
