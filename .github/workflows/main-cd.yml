@@ -507,6 +507,130 @@ jobs:
           done <<< "$lines"
           exit "$bad"
 
+  # ─────────── THE LADDER'S INPUT, KEPT READABLE FOR EVERY LINE (7-day artifacts) ───────────
+  # Every core pull request's ladder (`dotnet-test.yml` → `platform-compat`) links the plugin
+  # bytes its line's fleet runs, and reads them as a GitHub ARTIFACT — secret-free, so fork pull
+  # requests run it too (fetch-deployed-plugin-set.sh). The only producer used to be a line's own
+  # publishing run (`published-modules`), and this repository's artifacts live SEVEN days (the
+  # repository's maximum). A line that publishes less often than weekly therefore lost its input:
+  # `main3` last published on 2026-12-01, its `published-module-set` expired on 2026-12-08/09, and
+  # from then on every pull request into `main3` was RED ("no promoted published-module set") over
+  # a set that still existed, sealed, in the plugins publication — nothing had been purged.
+  #
+  # So the default line's hourly tick re-hands-on, for EVERY declared line, the set the line's
+  # floating label names (the newest PROMOTED set — promote moves the label), read from the SAME
+  # sealed `plugins` publication `published-modules` reads, whenever the line's newest
+  # `ladder-input-<line>` artifact is absent or expires within two days. It never builds, never
+  # promotes, never arms: it re-reads a sealed publication and hands it on. A line whose label or
+  # publication cannot be read is RED, by name — never a stale or a foreign set.
+  ladder-input-lines:
+    name: "Ladder input: which lines' promoted module set needs re-handing on"
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      lines: ${{ steps.due.outputs.lines }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github/delivery-lines.json
+          sparse-checkout-cone-mode: false
+      - name: "Every declared line whose ladder input is absent or expires within two days"
+        id: due
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          lines_file=.github/delivery-lines.json
+          default_line=$(jq -er '.defaultBranch' "$lines_file")
+          [ "$RUN_BRANCH" = "$default_line" ] || { echo "::error::this job refreshes every line's ladder input from the DEFAULT line's run ('$default_line'); it ran on '$RUN_BRANCH'."; exit 1; }
+          horizon=$(( $(date -u +%s) + 2 * 24 * 3600 ))
+          due='[]'
+          while IFS=$'\t' read -r branch label; do
+            [ -n "$branch" ] || continue
+            [ -n "$label" ] || { echo "::error::line '$branch' declares no label in $lines_file — the set its fleet runs cannot be named."; exit 1; }
+            listing=$(gh api "repos/$REPO/actions/artifacts?name=ladder-input-$branch&per_page=100")
+            newest=$(jq -r --arg b "$default_line" '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == $b) | .expires_at] | sort | last // empty' <<<"$listing")
+            if [ -n "$newest" ] && [ "$(date -u -d "$newest" +%s)" -gt "$horizon" ]; then
+              echo "line $branch: ladder input fresh (newest expires $newest) — nothing to hand on."
+              continue
+            fi
+            echo "line $branch: ladder input ${newest:+expires $newest}${newest:-absent} — re-handing on the set mw-plugin-test:$label names."
+            due=$(jq -c --arg b "$branch" --arg l "$label" '. + [{branch: $b, label: $l}]' <<<"$due")
+          done < <(jq -r '.lines[] | [.branch, (.label // "")] | @tsv' "$lines_file")
+          echo "lines=$due" >> "$GITHUB_OUTPUT"
+          echo "### Ladder input: lines due — \`$due\`" >> "$GITHUB_STEP_SUMMARY"
+
+  ladder-input:
+    # 🚨 fetch-deployed-plugin-set.sh accepts a `ladder-input-<line>` artifact only from a run in
+    # which a job whose name starts with "Ladder input: re-hand on" SUCCEEDED. Renaming this job
+    # is renaming that contract — change both together.
+    name: "Ladder input: re-hand on ${{ matrix.line.branch }}'s promoted module set"
+    needs: [ladder-input-lines]
+    if: needs.ladder-input-lines.result == 'success' && needs.ladder-input-lines.outputs.lines != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        line: ${{ fromJSON(needs.ladder-input-lines.outputs.lines) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+      - name: Ensure Azure CLI
+        run: command -v az >/dev/null || curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+      - name: Azure login (OIDC)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: ACR login
+        run: bash .github/scripts/acr-login.sh
+      - name: "Read EVERY module bundle the sealed `plugins` publication carries for the line's promoted set"
+        env:
+          LINE: ${{ matrix.line.branch }}
+          LABEL: ${{ matrix.line.label }}
+          BAKE_PUBLISH_TARGETS: ${{ vars.BAKE_PUBLISH_TARGETS }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ref="meshweaver.azurecr.io/mw-plugin-test:$LABEL"
+          digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          case "$digest" in sha256:*) ;; *) echo "::error::could not resolve a digest for $ref (got '$digest') — line '$LINE' has no readable promoted set, so its ladder input cannot be handed on."; exit 1 ;; esac
+          tester="meshweaver.azurecr.io/mw-plugin-test@$digest"
+          line_out=$(docker run --rm --init --entrypoint /app/mw-plugin-test "$tester" --print-framework-identity)
+          identity="${line_out#*identity=}"; identity="${identity%% *}"
+          [ -n "$identity" ] || { echo "::error::could not resolve a framework identity from $tester (got: '$line_out')"; exit 1; }
+          target="${BAKE_PUBLISH_TARGETS%% *}"
+          [ -n "$target" ] || { echo "::error::vars.BAKE_PUBLISH_TARGETS is empty — the sealed publications cannot be read."; exit 1; }
+          out="$RUNNER_TEMP/published"; rm -rf "$out"; mkdir -p "$out"
+          index="$RUNNER_TEMP/published-module-set.index"; rm -f "$index"
+          bash .github/scripts/compose-sealed-modules.sh --identity "$identity" \
+            --packages '*' --upstreams plugins --out "$out" --storage-target "$target" --index-out "$index"
+          python3 .github/scripts/check-ladder-coverage.py --index "$index" --bundles-dir "$out"
+          set_dir="$RUNNER_TEMP/ladder-input"; rm -rf "$set_dir"; mkdir -p "$set_dir"
+          cp "$out"/*.module.nupkg "$set_dir/" && cp "$index" "$set_dir/published-module-set.index"
+          jq -n --arg line "$LINE" --arg label "$LABEL" --arg tester "$tester" --arg identity "$identity" --arg run "$RUN_ID" \
+            '{line: $line, label: $label, tester: $tester, identity: $identity, handedOnBy: $run}' > "$set_dir/ladder-input.json"
+          echo "line $LINE: $(find "$set_dir" -name '*.module.nupkg' | wc -l | tr -d ' ') bundle(s) of the sealed plugins publication for $identity (mw-plugin-test:$LABEL = $digest) handed on as ladder-input-$LINE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: "Hand on: ladder-input-${{ matrix.line.branch }}"
+        uses: actions/upload-artifact@v7
+        with:
+          name: ladder-input-${{ matrix.line.branch }}
+          path: ${{ runner.temp }}/ladder-input/
+          if-no-files-found: error
+
   # ─────────────────────────── THE DELIVERY LINE, DERIVED ONCE ───────────────────────────
   # 🚨 Policy `major-lines-run-separately`: which line this run delivers (`main`, `main3`, …), its
   # Plugins / satellite branches, its floating label, whether it moves `latest`, and its platform
