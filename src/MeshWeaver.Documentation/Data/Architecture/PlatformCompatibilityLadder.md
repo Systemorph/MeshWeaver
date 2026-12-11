@@ -97,6 +97,22 @@ exemption is the already-green-tree reuse path, as for every gate on that check)
   `published-module-set` — **every module bundle the sealed `plugins` publication carries**, plus that
   publication's own `modules/_index` — `.github/scripts/fetch-deployed-plugin-set.sh`. Those are the
   bytes the fleet self-rolled to. No such run ⇒ **red**, never "nothing to check".
+- **A quiet line keeps its input** (2026-12-11). This repository's artifacts live seven days, the
+  repository's maximum, so a line that publishes less than weekly lost its input: `main3` last
+  published on 2026-12-01, its `published-module-set` expired on 2026-12-09, and every pull request
+  into `main3` was red (`no COMPLETED main-cd run on line 'main3' … PROMOTED its set`) over a set that
+  was still sealed in the `plugins` publication. Nothing had been purged; only the seven-day copy was
+  gone. So the default line's hourly tick (`main-cd.yml` jobs `ladder-input-lines` and
+  `ladder-input`) re-hands on, for every declared line, the set the line's floating label names
+  (`mw-plugin-test:<label>`, the newest promoted set, since only promote moves the label). It reads
+  that set from the same sealed publication `published-modules` reads, and uploads it as
+  `ladder-input-<line>` whenever the line's newest copy is absent or expires within two days. It never
+  builds, promotes or arms anything. The fetch takes the newer of the line's own promoted
+  `published-module-set` and that copy. It accepts the copy only from a completed `main-cd` run on the
+  default branch whose `Ladder input: re-hand on <line>'s promoted module set` job succeeded, and only
+  if its `ladder-input.json` names the line. Any other copy is red. With neither present the fetch is
+  still **red** and names the lane. A red ladder is never waived: an unreadable label or publication
+  turns the `ladder-input` leg red, by name.
 - **The plugin set is the LINE's** (policy `major-lines-run-separately`, [Major Lines Run
   Separately](../MajorLinesRunSeparately)). Every core delivery line (`main` = v4, `main3` = v3)
   publishes its own `published-module-set` from its own `main-cd` runs, and all of them share one
