@@ -26,6 +26,19 @@ namespace MeshWeaver.Hosting.Orleans.Test;
 /// calls through any helper, base class or closure inside this assembly — and reds one left outside the
 /// collection. What it cannot see is a writer reached only through an object handed in from outside the
 /// test's own call graph (a DI-resolved service, a fixture's injected instance).</para>
+///
+/// <para><b>The DI-resolved writers, and why a fixture's silo stop does not dump.</b> Every Orleans
+/// fixture's silo resolves two product types that hold the dump writer:
+/// <see cref="IoPoolSiloTeardown"/>, which dumps only when its join EXPIRED over a synchronous leaf (a leaf
+/// that ignored its token — a defect, and its stack is that defect's attribution), never on an orderly
+/// stop (pinned by <c>IoPoolSiloTeardownTest.AnOrderlyStop_WritesNoDumpOfTheProcess</c> and its positive
+/// control); and <see cref="ThreadPoolWorkerStacks"/>, read only by the process-liveness heartbeat, which
+/// the HOST arms and no test host does. <see cref="ProcessDumpingTestsRunAlone.EveryProductHolderOfTheDumpWriter_IsAccountedFor"/>
+/// reds a third holder until its shutdown behaviour is pinned the same way. Measured before this
+/// collection existed (core runs 47903177969, 48647709753, 48686235435): every one of the 13–15
+/// <c>mw-stacks-*</c> dumps per Orleans shard fell inside a test of a class now in this collection, none
+/// inside a fixture's teardown; after it (#8837's run 48724832960, shard 0): 14 dumps, all inside this
+/// collection, with no parallel test running.</para>
 /// </summary>
 [CollectionDefinition(nameof(ProcessDumping), DisableParallelization = true)]
 public sealed class ProcessDumping;
@@ -82,6 +95,38 @@ public class ProcessDumpingTestsRunAlone
             "this guard names the dumping types only by typeof/nameof and constructs none of them");
         dumping.Should().NotContain(typeof(StreamReattachHoldsAChangeMidAttachTest),
             "a class whose call graph reaches no dump writer must not be flagged, or the scan flags everything");
+    }
+
+    /// <summary>
+    /// The writers this IL scan cannot see: a PRODUCT type holding the dump writer, resolved from DI inside a
+    /// fixture's silo. Each one is accounted for here only once what makes it dump is pinned — so an orderly
+    /// silo stop, which every fixture runs beside the parallel collections, never dumps the process.
+    /// </summary>
+    [Fact]
+    public void EveryProductHolderOfTheDumpWriter_IsAccountedFor()
+    {
+        string[] accountedFor =
+        [
+            // Dumps only on an EXPIRED join (a defect); an orderly stop does not —
+            // IoPoolSiloTeardownTest.AnOrderlyStop_WritesNoDumpOfTheProcess + its positive control.
+            nameof(IoPoolSiloTeardown),
+            // Read only by the process-liveness heartbeat, which the host arms (AddProcessLivenessHeartbeat)
+            // and no test host does.
+            nameof(ThreadPoolWorkerStacks),
+        ];
+        var holders = typeof(BlockedThreadStacks).Assembly.GetTypes()
+            .Where(type => type != typeof(BlockedThreadStacks)
+                           && type.GetFields(Declared).Any(field => field.FieldType == typeof(BlockedThreadStacks)))
+            .Select(type => Outermost(type).Name)
+            .Distinct()
+            .ToArray();
+
+        holders.Should().Contain(nameof(IoPoolSiloTeardown),
+            "the scan must find the holder every fixture silo resolves, or it proves nothing about a new one");
+        holders.Except(accountedFor).Should().BeEmpty(
+            "a product type holding the dump writer is resolved inside every fixture's silo, where the IL scan "
+            + "above cannot see it; pin that an orderly stop does not make it dump, then account for it here: {0}",
+            string.Join(", ", holders.Except(accountedFor)));
     }
 
     /// <summary>
