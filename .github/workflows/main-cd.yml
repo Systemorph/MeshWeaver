@@ -610,6 +610,7 @@ jobs:
           case "$digest" in sha256:*) ;; *) echo "::error::could not resolve a digest for $ref (got '$digest') — line '$LINE' has no readable promoted set, so its ladder input cannot be handed on."; exit 1 ;; esac
           tester="meshweaver.azurecr.io/mw-plugin-test@$digest"
           line_out=$(docker run --rm --init --entrypoint /app/mw-plugin-test "$tester" --print-framework-identity)
+          case "$line_out" in *identity=*) ;; *) echo "::error::$tester printed no identity= token (got: '$line_out') — the framework identity of line '$LINE' is unknown."; exit 1 ;; esac
           identity="${line_out#*identity=}"; identity="${identity%% *}"
           [ -n "$identity" ] || { echo "::error::could not resolve a framework identity from $tester (got: '$line_out')"; exit 1; }
           target="${BAKE_PUBLISH_TARGETS%% *}"
