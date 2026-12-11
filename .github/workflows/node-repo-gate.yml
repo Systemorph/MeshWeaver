@@ -2946,6 +2946,11 @@ jobs:
           CACHE_ARGS=()
           if [ "${COMPILE_CACHE:-true}" != "true" ]; then
             echo "compile cache: OFF (compile-cache: false) — every NodeType compiles"
+          elif [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then
+            # 🔏 The cache directory is on the shared store every job writes, pull requests included,
+            # and an entry vouches for itself (its own entry.json) — so a trusted run would bake what a
+            # pull request planted under its key (Systemorph/Memex#1287). Only pull requests use it.
+            echo "::notice title=Compile cache not used::a ${GITHUB_EVENT_NAME:-trusted} run compiles every NodeType itself — the shared compile cache is writable by pull requests (Systemorph/Memex#1287)"
           elif [ "${ARTIFACT_STORE#file:}" = "${ARTIFACT_STORE:-}" ] || [ ! -d "${ARTIFACT_STORE#file:}" ]; then
             echo "::notice title=Compile cache not used::the run's artifact store ('${ARTIFACT_STORE:-<none>}') is not a mounted file store, so there is no shared directory to reuse compiles from — every NodeType compiles"
           else

@@ -15,14 +15,22 @@ STORE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(STORE)
 
 
-def action_shell(action):
+def action_shell(action, step='own'):
     text = (ROOT / '.github/actions' / action / 'action.yml').read_text()
-    # Each composite has one own-store shell step. Keep the test tied to that actual step,
-    # rather than a hand-copied command that can keep passing after the action changes.
-    marker = '      run: |\n'
+    # Each composite has one own-store shell step (`id: own`). Keep the test tied to that actual
+    # step, rather than a hand-copied command that can keep passing after the action changes.
+    marker = f'      id: {step}\n'
     if text.count(marker) != 1:
-        raise AssertionError('expected exactly one shell step in the composite')
-    return '\n'.join(line[8:] for line in text.split(marker)[1].splitlines())
+        raise AssertionError(f'expected exactly one step with id {step} in the composite')
+    body = text.split(marker)[1].split('\n    - ')[0]
+    if body.count('      run: |\n') != 1:
+        raise AssertionError(f'expected one shell in step {step}')
+    script = []
+    for line in body.split('      run: |\n')[1].splitlines():
+        if line.strip() and not line.startswith(' ' * 8):
+            break  # the block scalar ends at the first less-indented line (a comment, the next step)
+        script.append(line[8:])
+    return '\n'.join(script)
 
 
 class CompositeTests(unittest.TestCase):
@@ -36,7 +44,7 @@ class CompositeTests(unittest.TestCase):
         self.source.mkdir()
         (self.source / 'payload.txt').write_text('from our runner\n')
 
-    def run_action(self, action, expected_code=0, **env):
+    def run_action(self, action, expected_code=0, step='own', **env):
         inputs = {
             'GITHUB_REPOSITORY': 'Systemorph/Plugins', 'GITHUB_RUN_ID': '123',
             'GITHUB_RUN_ATTEMPT': '1',
@@ -50,8 +58,10 @@ class CompositeTests(unittest.TestCase):
             'CI_ARTIFACT_REPOSITORY': 'Systemorph/Plugins', 'CI_ARTIFACT_RUN_ID': '123',
             'CI_ARTIFACT_PATTERN': '', 'CI_ARTIFACT_MERGE': 'false',
         }
-        result = subprocess.run(['bash', '-euo', 'pipefail', '-c', action_shell(action)],
-                                env={**os.environ, **inputs, **env}, cwd=self.root,
+        base = {k: v for k, v in os.environ.items()
+                if k not in ('GITHUB_EVENT_NAME', 'CI_ARTIFACT_SEALS', 'GH_TOKEN', 'GITHUB_TOKEN')}
+        result = subprocess.run(['bash', '-euo', 'pipefail', '-c', action_shell(action, step)],
+                                env={**base, 'RUNNER_TEMP': str(self.root), **inputs, **env}, cwd=self.root,
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(expected_code, result.returncode, result.stdout + result.stderr)
         return result
@@ -65,6 +75,36 @@ class CompositeTests(unittest.TestCase):
                 self.assertIn('value: ${{ steps.own.outputs.store-id }}', text)
                 github_step = text.split('      id: github\n')[1].split('    - name:')[0]
                 self.assertNotIn('expected-store-id', github_step)
+
+    def outputs(self):
+        return dict(line.split('=', 1) for line in (self.root / 'outputs').read_text().splitlines() if '=' in line)
+
+    def test_a_trusted_run_seals_its_upload_and_reads_only_what_it_sealed(self):
+        """Systemorph/Memex#1287: the real action shells, end to end, on a push."""
+        self.run_action('upload-artifact', GITHUB_EVENT_NAME='push')
+        seal = self.outputs()['seal-name']
+        self.assertTrue(seal.startswith('ci-seal-test-receipt@a1@'), seal)
+        seals_dir = Path(self.outputs()['seal-path']).parent
+        # A pull-request job plants attempt 2 under this run's name (no seal: it cannot add one).
+        (self.source / 'payload.txt').write_text('planted\n')
+        self.run_action('upload-artifact', GITHUB_EVENT_NAME='pull_request', GITHUB_RUN_ATTEMPT='2')
+        self.run_action('download-artifact', GITHUB_EVENT_NAME='push', GITHUB_RUN_ATTEMPT='2',
+                        CI_ARTIFACT_SEALS_DIR=str(seals_dir), CI_ARTIFACT_PATH=str(self.root / 'out'))
+        self.assertEqual('from our runner\n', (self.root / 'out' / 'payload.txt').read_text())
+        # Without the seals a trusted read is refused, not served unchecked.
+        result = self.run_action('download-artifact', expected_code=1, GITHUB_EVENT_NAME='push',
+                                 CI_ARTIFACT_SEALS_DIR=str(self.root / 'none'), CI_ARTIFACT_PATH=str(self.root / 'x'))
+        self.assertIn('sealed no attempt', result.stderr)
+
+    def test_a_pull_request_upload_seals_nothing(self):
+        self.run_action('upload-artifact', GITHUB_EVENT_NAME='pull_request')
+        self.assertNotIn('seal-name', self.outputs())
+
+    def test_the_seal_step_names_the_glob_for_this_runs_own_seals(self):
+        self.run_action('download-artifact', step='seals', GITHUB_EVENT_NAME='push',
+                        CI_ARTIFACT_NAME='module-bundle-A', CI_ARTIFACT_PATTERN='')
+        self.assertEqual('ci-seal-module-bundle-A@*', self.outputs()['glob'])
+        self.assertTrue(Path(self.outputs()['dir']).is_dir())
 
     def test_default_retention_and_failed_job_rerun_use_real_action_shell(self):
         self.run_action('upload-artifact')

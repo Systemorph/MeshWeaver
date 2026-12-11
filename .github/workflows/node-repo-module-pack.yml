@@ -1968,6 +1968,15 @@ jobs:
           fi
           echo "key=$key" >> "$GITHUB_OUTPUT"
           tool="$RUNNER_TEMP/pack-tool"
+          # 🔏 A TRUSTED run never EXECUTES a tool it read back from the share (Systemorph/Memex#1287):
+          # every job writes the share, pull requests included, and `<key>.sha256` sits beside the
+          # archive it vouches for, so a pull request could plant a packer under the key this run
+          # computes and have it build the bundles this run publishes. Publish it fresh; keep it for PRs.
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+            echo "module-pack tool: a $GITHUB_EVENT_NAME run never reads the shared cache (Systemorph/Memex#1287) — publishing it, then keeping it under $key"
+            exit 0
+          fi
           # The archive is read ONLY against the digest `put` recorded beside it (`<key>.sha256`): a
           # missing record, an unreadable one or a mismatch is a miss — never a damaged tool reused.
           sha=""

@@ -50,6 +50,32 @@ runs:
         github-token: ${{ inputs.github-token }}
         repository: ${{ inputs.repository }}
         run-id: ${{ inputs.run-id }}
+    # 🔏 A trusted read is held to what the source run SEALED (Systemorph/Memex#1287). For THIS run the
+    # seals come from its own GitHub artifact list through the runtime token (no permission needed);
+    # another run's are read by ci-run-artifacts.py over REST with `github-token`.
+    - name: Name the seals this read is held to
+      id: seals
+      if: ${{ inputs.store != '' && inputs.store != 'gha' && github.event_name != 'pull_request' && inputs.repository == github.repository && inputs.run-id == github.run_id }}
+      shell: bash
+      env:
+        CI_ARTIFACT_ACTION_PATH: ${{ github.action_path }}
+        CI_ARTIFACT_NAME: ${{ inputs.name }}
+        CI_ARTIFACT_PATTERN: ${{ inputs.pattern }}
+      run: |
+        dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/ci-artifact-seals-XXXXXX")"
+        glob="$(python3 -c 'import importlib.util,os,sys;s=importlib.util.spec_from_file_location("a",sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);print(m.seal_glob(os.environ.get("CI_ARTIFACT_NAME",""),os.environ.get("CI_ARTIFACT_PATTERN","")))' "$CI_ARTIFACT_ACTION_PATH/../../scripts/ci-run-artifacts.py")"
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+        echo "glob=$glob" >> "$GITHUB_OUTPUT"
+        echo "seals: this read is held to run $GITHUB_RUN_ID's seals matching '$glob'"
+    # A failed or empty seal download is NOT a pass: the reader then finds no seal and refuses the read.
+    - name: Download this run's seals
+      if: ${{ steps.seals.outputs.glob != '' }}
+      continue-on-error: true
+      uses: actions/download-artifact@v8
+      with:
+        pattern: ${{ steps.seals.outputs.glob }}
+        path: ${{ steps.seals.outputs.dir }}
+        merge-multiple: true
     - name: Download from our shared artifact store
       id: own
       if: ${{ inputs.store != '' && inputs.store != 'gha' }}
@@ -64,6 +90,8 @@ runs:
         CI_ARTIFACT_MERGE: ${{ inputs.merge-multiple }}
         CI_ARTIFACT_REPOSITORY: ${{ inputs.repository }}
         CI_ARTIFACT_RUN_ID: ${{ inputs.run-id }}
+        CI_ARTIFACT_SEALS_DIR: ${{ steps.seals.outputs.dir }}
+        CI_ARTIFACT_GITHUB_TOKEN: ${{ inputs.github-token || github.token }}
       run: |
         args=(--store "$CI_ARTIFACT_STORE" --repository "$CI_ARTIFACT_REPOSITORY"
           --expect-store-id "$CI_ARTIFACT_EXPECT_STORE_ID"
@@ -74,6 +102,7 @@ runs:
         if [ "$CI_ARTIFACT_REPOSITORY" = "$GITHUB_REPOSITORY" ] && [ "$CI_ARTIFACT_RUN_ID" = "$GITHUB_RUN_ID" ]; then
           args+=(--attempt "$GITHUB_RUN_ATTEMPT")
         fi
+        [ -z "${CI_ARTIFACT_SEALS_DIR:-}" ] || args+=(--seals-dir "$CI_ARTIFACT_SEALS_DIR")
         [ -z "$CI_ARTIFACT_NAME" ] || args+=(--name "$CI_ARTIFACT_NAME")
         [ -z "$CI_ARTIFACT_PATTERN" ] || args+=(--pattern "$CI_ARTIFACT_PATTERN")
         python3 "$CI_ARTIFACT_ACTION_PATH/../../scripts/ci-run-artifacts.py" download "${args[@]}"
