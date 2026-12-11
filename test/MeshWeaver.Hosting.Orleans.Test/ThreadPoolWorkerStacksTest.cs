@@ -16,6 +16,7 @@ namespace MeshWeaver.Hosting.Orleans.Test;
 /// nothing parked and must not find the method at all, so the positive reading cannot be an artefact of
 /// the reader.
 /// </summary>
+[Collection(nameof(ProcessDumping))]
 public class ThreadPoolWorkerStacksTest
 {
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(20);

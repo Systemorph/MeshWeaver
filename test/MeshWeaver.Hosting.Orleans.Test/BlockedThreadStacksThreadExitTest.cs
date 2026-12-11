@@ -20,6 +20,7 @@ namespace MeshWeaver.Hosting.Orleans.Test;
 /// every later dump is a real dump of this process. The parked thread is real, and its stack is read by
 /// ClrMD from the real dump. Before the fix the first failure was the capture's answer.</para>
 /// </summary>
+[Collection(nameof(ProcessDumping))]
 public class BlockedThreadStacksThreadExitTest
 {
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(20);
