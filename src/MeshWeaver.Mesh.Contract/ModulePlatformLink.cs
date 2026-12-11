@@ -394,6 +394,32 @@ public sealed class ModulePlatformSurface
         OfProcessAssemblies(AppDomain.CurrentDomain.GetAssemblies(), probeDirectories);
 
     /// <summary>
+    /// 🚨 The surface the NEXT BOOT binds — what a module LANDING (restart-as-activation) is
+    /// measured against: <see cref="OfRunningProcess"/>, except that a copy this process loaded
+    /// from a module's own directory (one that is NOT platform-bound, <see cref="IsPlatformBound"/>)
+    /// gives way to a same-named file in <paramref name="probeDirectories"/> — the ACTIVE landed
+    /// generation of that sibling module, which is what the next boot loads in its place.
+    ///
+    /// <para>Measured on the company instance 2026-12-11: <c>MeshWeaver.AI</c> 4.6.1 landed at
+    /// 05:40:55Z beside the running 4.5.10, and <c>MeshWeaver.AI.OpenAI</c> 4.1.1 — built against
+    /// 4.6 — was REFUSED at 05:43:28Z for lacking <c>MeshWeaver.AI.ModelPublishedPricing</c>, the
+    /// verdict naming the running 4.5.10 copy as where the type was looked up. The landed 4.6.1
+    /// file was in the surface, but the loaded copy of the same name won the lookup, so a
+    /// provider and the engine it needs could not land in ONE wave and the provider waited for a
+    /// second restart cycle. Platform-bound copies (trusted platform assemblies, the application
+    /// directory) are unaffected: the loader binds those ahead of any module copy, at this boot
+    /// and the next.</para>
+    ///
+    /// <para>Only for landing. A probe for something loaded INTO this process now — a live swap, a
+    /// shipped NodeType build — binds the copies loaded now and keeps
+    /// <see cref="OfRunningProcess"/>.</para>
+    /// </summary>
+    /// <param name="probeDirectories">The application base directory and the active generation
+    /// directory of every landed module. Missing directories are skipped.</param>
+    public static ModulePlatformSurface OfNextBoot(params string[] probeDirectories) =>
+        OfProcessAssemblies(AppDomain.CurrentDomain.GetAssemblies(), probeDirectories, nextBoot: true);
+
+    /// <summary>
     /// 🚨 The surface of the PLATFORM this process runs: <see cref="OfRunningProcess"/> over the
     /// assemblies the DEFAULT load context holds, and nothing a secondary load context brought in.
     /// The shape a tool that measures its own process AS the platform host needs (the bake writes
@@ -427,7 +453,7 @@ public sealed class ModulePlatformSurface
 
     private static ModulePlatformSurface OfProcessAssemblies(
         IEnumerable<Assembly> processAssemblies, string[]? probeDirectories,
-        ImmutableArray<string> platformFiles = default)
+        ImmutableArray<string> platformFiles = default, bool nextBoot = false)
     {
         // 🚨 What binds AHEAD of a module's own copy on this process (#4083): the trusted platform
         // assemblies (the application's closure plus the shared frameworks — the TPA binder is
@@ -458,7 +484,32 @@ public sealed class ModulePlatformSurface
             foreach (var file in Directory.EnumerateFiles(directory, "*.dll"))
                 platformBound.Add(Path.GetFileNameWithoutExtension(file));
         }
-        return Of(loadedAssemblies, platformBound.ToImmutable(), probeDirectories, platformFiles);
+        var bound = platformBound.ToImmutable();
+        if (nextBoot)
+        {
+            // A module copy loaded now is what a SUPERSEDED generation brought; when a probe
+            // directory carries a file of that name (the active landed generation), that file is
+            // what the next boot binds — so the loaded copy steps aside (see OfNextBoot).
+            var probed = ProbedAssemblyNames(probeDirectories);
+            loadedAssemblies = [.. loadedAssemblies.Where(assembly =>
+                assembly.GetName().Name is not { Length: > 0 } name
+                || bound.Contains(name)
+                || !probed.Contains(name))];
+        }
+        return Of(loadedAssemblies, bound, probeDirectories, platformFiles);
+    }
+
+    private static ImmutableHashSet<string> ProbedAssemblyNames(string[]? probeDirectories)
+    {
+        var names = ImmutableHashSet.CreateBuilder<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var directory in probeDirectories ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+                continue;
+            foreach (var file in Directory.EnumerateFiles(directory, "*.dll"))
+                names.Add(Path.GetFileNameWithoutExtension(file));
+        }
+        return names.ToImmutable();
     }
 
     /// <summary>
