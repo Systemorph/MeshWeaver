@@ -791,6 +791,61 @@ where the cause is.
 queued items at the first tick read, 14:28Z. Whether the 1,000-item threshold is the right line: it
 separates every reading above, but it is not calibrated against a larger sample.
 
+## The flood was the teardown watchdog (2026-12-10, #8827, #8828)
+
+Two shapes on the public instance on one day. One was a flood that the platform caused itself. The
+other was a slow provider, and its stall reached the caller unclassified.
+
+**18:29Z, one replica, a mass teardown.** A wave of grain deactivations started at 18:29:35, with
+hundreds of `Hub … is shutting down (RunLevel=DisposeHostedHubs)` rejections in two seconds. The
+heartbeat read `poolPending=0` at 18:29:34 and 2,587 at 18:29:44. The queue census at 18:29:45.741
+named the producer:
+
+| queued items | what each one runs |
+|---|---|
+| 3,793 of 5,499 | `PeriodicTimer → MessageHub.<Dispose>` — each disposing hub's own 8 s stall-detector timer |
+| 851 | Orleans `GrainTimer` |
+| 181 | `MessageService.ScheduleDrainOne` |
+
+That reading came eight seconds after the wave began, which is the detector's budget. Every hub armed
+its own `Observable.Timer(8 s, 8 s)` at `Dispose()`. Hubs that arm in the same second also fire in the
+same second, so the detector that exists to explain a stall flooded the pool with thousands of work
+items. The queue-delay capture then took its dump, which suspended the 5 GiB process for 6.7 s
+(`.NET Runtime Platform stalled for 00:00:06.707`, with GC pause 0). The queue grew to 7,923. Every query
+fan-in on the replica missed its 15 s Initial gate. A layout area reported the stall at Error (#8827).
+42 hubs' detectors then read the starved pool as `THE PUMP IS NOT TURNING` (7316, #8828).
+
+**What changed.** Disposing hubs now share ONE timer, `DisposalWatchdogRegistry`, the same fix #5388
+made for the stale-callback scan. A hub arms a watch at `Dispose()`. A progress signal moves the
+watch's deadline out by the budget, without a lock or a verdict. One tick per second walks the watches
+on one pool item and runs each overdue verdict serially. N disposing hubs cost one work item per
+second, not 2N in the same instant. A verdict now fires 8–9 s after the last progress instead of at
+exactly 8 s. Pinned by `DisposalWatchdogRegistryTest`: 4,000 armed watches start one timer, and their
+verdicts run on one thread.
+
+**The capture could not read its own dump.** The `[POOLSTALL]` line said only that the workers'
+stacks could not be read: `ELF file … reports 14392 program headers, which exceeds the maximum of
+10000`. A Linux core has one program header per memory mapping. ClrMD's default `DataTargetLimits` are
+guards for untrusted dumps. `BlockedThreadStacks` only opens the dump it has just written of its own
+process, so it now loads that dump with raised count limits (`OwnDumpOptions`). Pinned by
+`OwnDumpProgramHeaderLimitTest`, which writes a synthetic core with the measured 14,392 headers. The
+6.7 s suspension is still the cost of a capture on a large process.
+
+**12:22Z, another replica, a slow provider.** A `partitions:all` free-text search hit the 15 s bound
+with `0 queued` work items, so the replica was not backlogged. `[CrossSchema] SLOW mesh_nodes: 10543ms`
+across 149 of 368 partition schemas finished 167 ms after the bound. The fan-in classified the stall
+correctly as transient, store stall and retryable. The `search` tool then answered `"Error: …"`, the
+same shape as a malformed query. It now answers a JSON envelope with `status: unavailable` and
+`retryable: true`, the fault's kind and layer, and the remedy that fits the reading: retry for a
+backlogged replica, or anchor the query with `namespace:`/`path:` for a slow provider. The fan-in
+already logs the stall at Warning, so the tool logs it at Information. Pinned by
+`AStalledSearchIsAClassifiedAnswerTest`.
+
+**Not established.** What started the 18:29:35 deactivation wave. Its shape matches an activation
+collection sweep, but no line names the trigger. What the 78 workers were running while the queue
+built: the dump that would have named them was refused unread. Whether the 18:29 queries would have
+met the bound without the 6.7 s capture suspension.
+
 ## See also
 
 - [Access Control](../AccessControl) → "The fold can produce NO answer, and that is a third outcome",

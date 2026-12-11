@@ -3268,20 +3268,19 @@ public sealed class MessageHub : IMessageHub
 
         // The disposal STALL DETECTOR. It watches the teardown; it never performs it.
         //
-        // 🚨 Reactive, NOT a Task.Delay. `Observable.Timer` schedules on the DefaultScheduler
-        // (OFF the action block), and `TakeUntil(disposalCompleted)` cancels the timer the
-        // instant disposal finishes — so a normal fast disposal releases the TimerQueue entry
-        // immediately. (The original uncancelled `Task.Delay(25s)` rooted the ENTIRE hub graph
+        // 🚨 Reactive, NOT a Task.Delay. The watch is ticked by the shared registry (OFF the
+        // action block), and disposalCompleted disposes it the instant disposal finishes — so a
+        // normal fast disposal releases its registration immediately. (The original uncancelled `Task.Delay(25s)` rooted the ENTIRE hub graph
         // — cache, data sources, action block, subscriptions — for 25 s after EVERY dispose,
         // even a fast one: TimerQueue → TimerQueueTimer → DelayPromise → state machine → hub.)
         //
         // 🚨 It measures a STALL, not a DURATION (#1701). A fixed-duration watchdog on an owner
         // OUT-RUNS the very mechanism that answers it: the owner arms at its own Dispose(), a
         // child arms strictly later — in the owner's DisposeHostedHubs phase — for the same 8 s.
-        // Switch() over the progress stream re-arms the timer on every sign of life anywhere in
-        // the subtree, so a healthy nested teardown never trips however deep it is, and a hub that
-        // genuinely stops moving is looked at 8 s later — and again every 8 s while it stays
-        // still, because the periodic Timer keeps ticking until progress resumes or disposal ends.
+        // Every sign of life anywhere in the subtree moves the watch's deadline out by the budget,
+        // so a healthy nested teardown never trips however deep it is, and a hub that genuinely
+        // stops moving is looked at 8 s later (within one tick) — and again every 8 s while it
+        // stays still, until progress resumes or disposal ends.
         //
         // 🚨 It FORCES NOTHING. The predecessor ran an out-of-band teardown from this thread —
         // hosted hubs, callbacks, dispose actions, message service — while the wedged turn was
@@ -3293,25 +3292,24 @@ public sealed class MessageHub : IMessageHub
         // Pending: the outer bounds — the test base's dispose deadline, the host's teardown
         // budget — report a hang with these diagnostics attached instead of a lie about
         // completion. See OnDisposalStall for the verdicts, one of which is an explicit unknown.
-        watchdogSubscription = DisposalProgress
-            .StartWithInline($"{Address} Dispose() called")
-            .Select(reason => Observable.Timer(DisposalWatchdogTimeout, DisposalWatchdogTimeout).Select(_ => reason))
-            .Switch()
-            .TakeUntil(disposalCompleted)
-            // 🚨 OFF the progress path. Switch serialises its downstream delivery under its own
-            // gate, and a progress signal originates INSIDE the emitting hub's `locker` (the
-            // RunLevel setter runs under it in HandleShutdownCore). Running the verdict inline
-            // would therefore hold Switch's gate while taking a child's `locker`, while that
-            // child holds its `locker` and wants Switch's gate — a lock-order inversion that
-            // wedges the child's action block on its own ShutdownRequest (measured: the child
-            // sitting at Executing(ShutdownRequest, 8000ms) with the drain latched — printed at the
-            // time as deliveryActionCompleted=False, which is `draining=True` in today's snapshot).
-            .ObserveOn(System.Reactive.Concurrency.DefaultScheduler.Instance)
-            .Subscribe(
-                OnDisposalStall,
-                // disposalCompleted faulting (SignalDisposalFaulted) propagates through TakeUntil;
-                // the watchdog is no longer needed — swallow so it isn't an unobserved error.
-                _ => { });
+        //
+        // 🚨 ONE TIMER FOR EVERY DISPOSING HUB (#8827, #8828). This used to be a per-hub
+        // `Observable.Timer(budget, budget)` behind a Switch. A wave of grain deactivations arms
+        // thousands of them in the same second, so their first ticks land in the same second too:
+        // on memex-cloud 2026-12-10 18:29:45Z the queue census read 3,793 of 5,499 queued items as
+        // this timer, eight seconds after the wave began, and the starved pool then failed every
+        // query fan-in on the replica. The shared registry walks every armed watch on ONE pool item
+        // per tick; progress only moves a deadline (lock-free, no verdict inline — so the
+        // lock-order inversion the former ObserveOn guarded against cannot arise), and the verdict
+        // runs on the tick, serially per hub, exactly as often as before.
+        var watch = DisposalWatchdogRegistry.Shared.Arm(OnDisposalStall, $"{Address} Dispose() called");
+        var stopWatching = new System.Reactive.Disposables.CompositeDisposable(watch);
+        watchdogSubscription = stopWatching;
+        stopWatching.Add(DisposalProgress.Subscribe(watch.Progress, _ => { }));
+        // disposalCompleted completing OR faulting (SignalDisposalFaulted) ends the watch; the
+        // fault itself is reported by whoever faulted it, so it is not re-raised here.
+        stopWatching.Add(disposalCompleted.Subscribe(
+            _ => stopWatching.Dispose(), _ => stopWatching.Dispose(), stopWatching.Dispose));
     }
 
     /// <summary>
