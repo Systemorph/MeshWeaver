@@ -21,7 +21,11 @@
 # it went red over a sealed set that still existed. So the default line's hourly tick ALSO re-hands
 # on, per declared line, the set the line's floating label names (the newest PROMOTED set), read
 # from the same sealed publication, as `ladder-input-<line>` (main-cd.yml `ladder-input`). This
-# script takes the NEWEST of the two; a `ladder-input-<line>` counts only from a COMPLETED main-cd
+# script takes the line's OWN promoted set whenever one is unexpired, and the copy only when none
+# is: every promotion hands on its own set, so while one is readable it is the newest promoted set,
+# and a copy (which may have read the label just before a promotion) can never outrank it. Once the
+# own set has aged out, the label has not moved for seven days and any copy younger than that names
+# it. A `ladder-input-<line>` counts only from a COMPLETED main-cd
 # run on the DEFAULT branch whose "Ladder input: re-hand on" job succeeded, and only if the
 # `ladder-input.json` it carries names this line.
 #
@@ -152,8 +156,13 @@ candidates_of() {
       | {c: (if (.created_at // "") == "" then "-" else .created_at end), r: .workflow_run.id}] | unique_by(.r) | sort_by(.c) | reverse | .[] | "\(.c) \(.r) \($k)"' <<<"$listing"
 }
 
-# The line's own promoted sets AND the default line's re-handed-on copies of it, newest first.
-candidates=$( { candidates_of "$full_set" "$line" full; candidates_of "$refresh_set" "$default_line" refresh; } | sort -r )
+# The line's own promoted sets first (newest first), then the default line's re-handed-on copies.
+# Two plain assignments, never a pipeline: an `exit 3` (NO VERDICT) inside candidates_of must end the
+# script, which it does only from a command substitution that `set -e` sees fail. candidates_of
+# already orders each list newest first.
+own_sets=$(candidates_of "$full_set" "$line" full)
+copies=$(candidates_of "$refresh_set" "$default_line" refresh)
+candidates=$(printf '%s\n%s\n' "$own_sets" "$copies" | sed '/^$/d')
 shape="full"
 if [ -z "$candidates" ]; then
   candidates=$(main_runs_of "module-bundle-${legacy_modules[0]}" | sed 's/^/- /; s/$/ legacy/')
