@@ -47,7 +47,10 @@ class PublicationArtifactStoreTests(unittest.TestCase):
         # GITHUB_EVENT_NAME pinned to a PUBLISHING event: the suite runs inside pull_request CI,
         # whose own event would otherwise switch every case below to the reuse-only path.
         env = patch.dict(os.environ, GITHUB_RUN_ID="20", GITHUB_RUN_ATTEMPT="1",
-                         GITHUB_REPOSITORY=self.repo, GITHUB_EVENT_NAME="push")
+                         GITHUB_REPOSITORY=self.repo, GITHUB_EVENT_NAME="push",
+                         # The publication logic under test, not the seal check (test_ci_run_artifacts.py
+                         # holds that): these fixtures publish through Artifacts.upload, which seals nothing.
+                         CI_ARTIFACT_SEALS="off")
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("GITHUB_OUTPUT", None)

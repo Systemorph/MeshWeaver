@@ -3265,6 +3265,13 @@ jobs:
     - name: "Own-store named artifacts preserve rerun inputs and reject corrupt archives"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/test_ci_run_artifacts.py
+    # Systemorph/Memex#1287: the shared store is writable by pull-request jobs, so a trusted run reads only
+    # what a source run SEALED or the trunk SIGNED — and a new cache family must say which, here.
+    - name: "A trusted run reads nothing from the shared store a pull request could have written"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: |
+        python3 .github/scripts/check-store-trust.py --self-test
+        python3 .github/scripts/check-store-trust.py
     # read-store-artifact.yml runs only on the runner pool with the share mounted, never on a PR, so
     # this executes its embedded printer verbatim over fixtures: a cut run's live results, the
     # current report embedding, and whole-run log coverage under the line cap (#7035).

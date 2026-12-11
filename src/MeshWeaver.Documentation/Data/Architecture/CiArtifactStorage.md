@@ -599,6 +599,40 @@ first, then whichever handoff this run used, and a refusal that now names both.
 `--retention-days` the ledger record states were two independent literals until 2026-09-17. They now
 read one expression, so **a record can never outlive the artifact it names**.
 
+### 🔏 The share is not a trust boundary — a run's SEALS are (Systemorph/Memex#1287)
+
+**Every job mounts `/ci-artifacts` read-write, pull requests included, and no mount can tell them
+apart.** A runner pod exists before GitHub hands it a job, the runner user holds `sudo`, and the
+Docker set's privileged `dind` sidecar is root on the node — so "a read-only mount for pull
+requests" is not something a runner scale set can express, and would not hold if it could. A
+`pull_request` job of a same-repository branch controls its own workflow file, so it can write any
+path on the share: a complete, self-consistent manifest plus archive under a **trunk** run's name, a
+planted attempt `999/` that "newest attempt wins" would choose, an extra name that joins a trunk
+consumer's `module-bundle-*` pattern, or an entry under the cache key a `push` run computes a moment
+later. A digest read back from the share proves only that the share agrees with itself.
+
+What a pull request **cannot** do is add an artifact to **another run's GitHub artifact list**: the
+runtime token that uploads one is scoped to its own run. That list is the trusted channel:
+
+| on a trusted event (every event but `pull_request`) | the rule |
+|---|---|
+| **upload** (`upload-artifact` action) | also publishes a SEAL — a GitHub artifact of a few hundred bytes named `ci-seal-<name>@a<attempt>@<sha256>`, the digest the producing job computed from its own local archive, never one read back from the share |
+| **read** (`download-artifact` action, `ci-run-artifacts.py download/list/probe`, `--seals auto`) | only SEALED names are selected (a planted name never joins a pattern), the newest SEALED attempt at or below the read's is taken (a planted later attempt is never chosen), and its manifest must carry a digest the seal names — a mismatch is RED, never a fall-back. An exact name with bytes but no seal is RED (`Unsealed CI artifact`), not a store miss |
+| **`cache/<family>/`** | either verified against a TRUNK SIGNATURE (`workspace-compile`, `compile-check-verdicts` — an Ed25519 key in a `main`-only environment, `ci_cache_signature.py`) or never READ on a trusted event (`nodetype-compile`, `module-pack-tool`: a trusted run compiles / publishes itself). `check-store-trust.py` reds a new family that declares neither |
+
+The action reads THIS run's seals through the runtime token (no permission); another run's — and a
+direct CLI caller's — come from the REST listing with `actions: read` (`CI_ARTIFACT_GITHUB_TOKEN`,
+`GH_TOKEN` or `GITHUB_TOKEN`). A pull request's own reads stay unsealed: its run is its author's to
+write anyway. Runs created before `SEALED_SINCE` carry no seals by construction; a cross-run read
+of one is allowed with an `Unsealed source run` warning until those runs expire (named artifacts
+live 1–90 days). A same-run read is always strict, so a run whose producers started before the
+upload action began sealing is red once and needs a FULL re-run (re-running only the failed jobs
+reads the same unsealed producers).
+
+**Not covered here:** reads between two pull-request runs (one pull request can still feed another
+its bytes through the share, e.g. `cache/abi-syntax`), the `/nuget-shelf` share, and the build
+ledger's reuse path (dormant: no caller sets `ledger: required`).
+
 ### Reading a run's artifacts when you are not on the runner pool
 
 A `file:` store is a share mounted only on the in-cluster runner pods. A workstation, a

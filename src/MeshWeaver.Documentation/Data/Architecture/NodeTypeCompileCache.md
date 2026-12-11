@@ -130,11 +130,14 @@ is a miss that recompiles.
 
 ## What this does not establish
 
-- **A share writer is trusted.** An entry is checked against the sha256 in its own `entry.json`,
-  which catches damage, not forgery: a job that can write `/ci-artifacts` can plant an entry for
-  any key. That is the trust boundary the share already has — the same job can overwrite the run
-  artifacts, prepared bakes and gate logs the lanes read from it, and the ABI probe's
-  `cache/abi-syntax` that narrows test selection. The cache adds no writer the share did not have.
+- **A share writer is trusted — so only a pull request uses the cache.** An entry is checked
+  against the sha256 in its own `entry.json`, which catches damage, not forgery: a job that can
+  write `/ci-artifacts` — every job, pull requests included — can plant an entry for any key. Since
+  Systemorph/Memex#1287 a trusted run (any event but `pull_request`) does not pass
+  `--compile-cache` at all and compiles every NodeType itself, so what it bakes never came from a
+  pull request; `check-store-trust.py` reds the gate if that test is removed. The share's named
+  artifacts are held to their run's SEALS instead (`CiArtifactStorage` → "The share is not a trust
+  boundary").
 
 - **The CI hit rate.** It depends on how often the platform set or a composed module changes its
   public surface between two gated heads; that was not measured. A change to the platform's public
