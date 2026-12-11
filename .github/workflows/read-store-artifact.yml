@@ -97,7 +97,7 @@ on:
 jobs:
   read:
     name: Read store artifacts
-    runs-on: ${{ vars.MW_RUNNER_DOCKER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_DOCKER_UNTRUSTED || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') }}
     timeout-minutes: 15
     steps:
       - name: Resolve the store this runner mounts

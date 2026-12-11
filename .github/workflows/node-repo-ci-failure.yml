@@ -273,7 +273,7 @@ on:
 jobs:
   report:
     name: "The red has an audience: one issue, one signed event"
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     # 30, not 10: a rate-limited GitHub API is WAITED OUT to its reset (MW_API_OUTAGE_WAIT_MINUTES on
     # the ledger step, 22), because a reporter that gives up files nothing — the empty room again
     # (MeshWeaver#7416). Only an outage spends that time; past it the step exits 3, NO VERDICT.

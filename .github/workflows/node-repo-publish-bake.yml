@@ -666,7 +666,7 @@ jobs:
   # here by name, and `publish-bake` does not run. An unreadable version or major is RED.
   epoch-leg:
     name: "Which live framework identity this call bakes for"
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -755,7 +755,7 @@ jobs:
     # summary. That is a decision about whether there is anything to bake, read from the
     # declaration — never a skip on a missing input (those stay RED in the preflight below).
     if: needs.epoch-leg.outputs.run == 'true'
-    runs-on: ${{ vars.MW_RUNNER_DOCKER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_DOCKER_UNTRUSTED || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') }}
     # 🚨 A LITERAL, never an input: the fleet cap is 45 minutes for every job (check-workflow-timeouts.py
     # refuses an expression here because a caller-supplied bound cannot be proven by reading the file).
     # Measured 2026-09-02 the bake runs ~20 min; past 45 it is stuck, not slow.
@@ -2813,7 +2813,7 @@ jobs:
     name: Register the publication with memex
     needs: publish-bake
     if: needs.publish-bake.result == 'success' && needs.publish-bake.outputs.published == 'true'
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     timeout-minutes: 10
     permissions:
       contents: read

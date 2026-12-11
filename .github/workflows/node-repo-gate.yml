@@ -698,7 +698,7 @@ on:
         # 🚨 An expression in a workflow_call input default may read `github`, `inputs` and `vars`
         # — and `vars` is the CALLER's. The resolved label is what every `inputs.runner` below sees
         # (runs-on, DOTNET_INSTALL_DIR, RUNNER_LABEL), so the default needs no second resolution.
-        default: ${{ vars.MW_RUNNER_DOCKER || 'ubuntu-latest' }}
+        default: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_DOCKER_UNTRUSTED || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') }}
     secrets:
       acr-username:
         description: Registry user able to pull the test image.
@@ -745,7 +745,7 @@ jobs:
     # caller follows it; `verify` below carries that verdict. Not a skip-trapdoor — `verify` runs
     # always and is RED unless the followed verdict is `success`.
     if: inputs.executor != 'host'
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     timeout-minutes: 10
     outputs:
       artifact-store: ${{ steps.store.outputs.store }}
@@ -3238,7 +3238,7 @@ jobs:
     # always(): a red or CANCELLED shard must still be folded and NAMED here, never leave this
     # context skipped — a skipped required check reads as satisfied (ReadingCiSignals).
     if: always()
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     timeout-minutes: 15
     outputs:
       gate-log-artifact: ${{ steps.fold.outputs.artifact }}

@@ -105,7 +105,7 @@ jobs:
     # PrBabysitter.StageGateJob). Renamed from "Stage 1: review landed and answered" (it also answers for
     # the opt-out, where the review is not awaited); the event half recognises both names.
     name: "Stage gate: may the suites start"
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     # 15 = the reads + the predicate's 5-minute API outage budget (MeshWeaver#7187): an outage is retried,
     # then reported as INFRA (exit 3), and the stage advance's sweep re-runs the failed gate.
     timeout-minutes: 15

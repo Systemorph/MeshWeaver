@@ -263,6 +263,44 @@ selected-visibility variable, a fallback other than `'ubuntu-latest'`, and an in
 does not reach `MW_RUNNER`/`MW_RUNNER_DOCKER`. Its self-test takes `--root` and mutates every real
 runner expression back to `ubuntu-latest`, demanding a fire for each.
 
+### 🔒 Pull-request work runs on its own sets, on its own nodes (Systemorph/Memex#1287 follow-up)
+
+The Docker sets run a **privileged** `dind` sidecar, so a job on them is root on its node, and until
+this change pull-request jobs shared those nodes and the writable shared stores (`/ci-artifacts`,
+`/nuget-shelf`) with the trusted runs that publish bundles and write the trunk caches. The read-side
+seals (MeshWeaver#8838) hold what a trusted run READS to something a pull request cannot write; they
+cannot defend a trusted job from a co-tenant that is root on the node beneath it.
+
+So untrusted work — every `pull_request*` and `merge_group` event — runs on two separate sets,
+`aks-silos-pr` and `aks-silos-dind-pr` (Memex `deployments/aks/ci-runners/`, design in Memex
+`docs/ci-runner-trust.md`). Their pods schedule only onto a separate, tainted spot node pool that no
+trusted set tolerates; they mount the NuGet shelf read-only and a pull-request scratch share in place of
+`/ci-artifacts`, on a storage account of its own.
+
+**Routing.** Every runner expression in a workflow a pull request can start (its `on:` names
+`pull_request*` or `merge_group`, or it is a `workflow_call` lane) reads the untrusted variable first:
+
+```
+runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'aks-silos') || vars.MW_RUNNER || 'aks-silos') }}
+```
+
+Docker-kind variables (`MW_RUNNER_DOCKER`, `MW_RUNNER_GATE`) pair with `MW_RUNNER_DOCKER_UNTRUSTED`.
+While the two untrusted variables are unset the expression resolves exactly as before, so the routing
+lands first and the switch-over is two org-variable writes once the sets are applied — no pull-request
+job is ever left without a runner. Rolling back is deleting the two variables.
+
+**The gate.** `.github/scripts/check-untrusted-runner-routing.py` refuses a trusted label named
+literally, and any trusted variable read outside that form, in a pull-request-reachable workflow. It
+runs on core in `CI's own shell` and on every node repository in `node-repo-validate.yml`; `--fix`
+rewrites a tree into the form. `check-reusable-workflow-runners.py` judges the form as the
+`vars.<V> || X` chain it resolves to.
+
+**What routing does not do.** A same-repository pull request controls its own workflow files, so a
+malicious author can name a trusted label and the job runs before the gate reds. The boundary for that
+author is the runner GROUP: the trusted sets in a group restricted to default-branch workflows (Memex
+`docs/ci-runner-trust.md`, step 4 of the rollout). Routing keeps every honest pull-request job off the
+trusted pool and makes a dishonest one visible in review.
+
 ### 🚨 FORK pull requests, and which setting actually holds the line
 
 Core is **public**, so it is the one repository in the fleet that can receive a pull request carrying a
