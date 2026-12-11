@@ -113,9 +113,27 @@ public class DisposalQueuedBehindAMovingLaneTest : HubTestBase
                 .Should().Within(TestTimeouts.Quick)
                 .Emit("the hub must be Started before its teardown is put on the lane", cancellationToken: ct);
 
+            // 🚨 The Pong reaches the caller BEFORE the drain that sent it has left its loop. A
+            // ShutdownRequest posted while that drain still runs is dequeued by it, on the hub's
+            // ordinary scheduler, and never reaches the lane: the teardown then runs to the end
+            // without a stall, no verdict is ever written, and the wait below times out (measured
+            // under load: [QUIESCE-START] 6 ms after the test began, no verdict in 30 s). So the
+            // pump must be IDLE — nothing queued, no drain running — before the lane takes over.
+            await Observable.Interval(TimeSpan.FromMilliseconds(10)).StartWith(0L)
+                .Select(_ => victim.GetDisposalDiagnostics())
+                .Should().Within(TestTimeouts.Quick)
+                .Match(d => d.Contains("Queue(buffer=0,", StringComparison.Ordinal)
+                            && d.Contains(",drainsInFlight=0,", StringComparison.Ordinal)
+                            && d.Contains(",draining=False,", StringComparison.Ordinal)
+                            && !d.Contains(" Executing(", StringComparison.Ordinal),
+                    "precondition: the drain that answered the Ping has finished, so the teardown's "
+                    + "first drain is the lane's to hold", ct);
+
             // From Dispose() on, the hub's drains go to the lane — which holds them.
             lane.Hold();
             victim.Dispose();
+            victim.RunLevel.Should().Be(MessageHubRunLevel.Started,
+                "precondition: the lane holds the ShutdownRequest's drain, so no phase has run yet");
 
             var verdict = await Observable.Interval(TimeSpan.FromMilliseconds(100)).StartWith(0L)
                 .Select(_ => capture.Entries.FirstOrDefault(e => e.Message.Contains(victim.Address.ToString()) && match(e)))
