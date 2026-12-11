@@ -255,6 +255,11 @@ public class NodeTypePathOccupancyTest(ITestOutputHelper output) : MonolithMeshT
                     Name = claimed,
                     NodeType = "Space",
                     Content = new MarkdownContent { Content = "# looks like an occupant" },
+                    // What makes it a TYPE claim: like the AI engine's definition-only Agent /
+                    // Skill entries, it supplies the HubConfiguration BY NAME — the activation
+                    // fast-path binds exactly that. A static node WITHOUT one is an instance
+                    // (Role/Editor), which StaticInstancesAreNotNodeTypesTest convicts (#8814).
+                    HubConfiguration = config => config,
                 }))));
 
         var verdict = await NodeTypeResolution.Resolve(hub, claimed)

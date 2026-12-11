@@ -134,6 +134,7 @@ The editor chooses a control for each property based on its declared type:
 | `int`, `double`, `decimal` | Number field | `public decimal Price { get; init; }` |
 | `bool` | Checkbox | `public bool Enabled { get; init; }` |
 | `DateTime` | Date/time picker | `public DateTime BirthDate { get; init; }` |
+| a record, class or struct (an object value) | Read-only label showing its JSON — a text box would overwrite the object with a string. Properties declared as `object`, `JsonElement` or an interface keep their current control: the declared type does not tell the shape of the value | `public Address? Home { get; init; }` |
 
 These defaults apply **only when no override attribute is present** — `[UiControl<T>]`, `[Dimension<T>]`, `[MeshNode]`, `[MeshNodeCollection]`, `[Markdown]`, and `[ContentItem]` each substitute their own control. See [Property Attributes](../Attributes) for the full catalogue.
 

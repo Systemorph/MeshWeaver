@@ -485,6 +485,43 @@ public class ProjectBuildTest : IDisposable
         report.Activity.Errors().Should().Contain(m => m.Message.Contains("ClosedXML"));
     }
 
+    /// <summary>
+    /// 🚨 The contract MeshWeaver.Plugins' src/Directory.Build.props relies on for its NuGet-audit
+    /// lift of Microsoft.Bcl.Cryptography (GHSA-jhxf-6qff-p2jg): a PackageReference guarded by
+    /// <c>'$(MSBuildVersion)' != ''</c> exists for MSBuild/NuGet and is invisible to this evaluator,
+    /// which is not MSBuild and runs no restore. Unguarded, the same reference — a package neither the
+    /// image nor the shelf carries — refused every module of that tree by name and its main published
+    /// nothing (Plugins run 48628404981). Seeding MSBuildVersion here would bring that outage back.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnMsBuildOnlyAuditLiftIsInvisibleHere_AnUnguardedOneIsRefused(bool guarded)
+    {
+        var condition = guarded ? " Condition=\"'$(MSBuildVersion)' != ''\"" : "";
+        Write("Directory.Build.props", $"""
+            <Project>
+              <ItemGroup>
+                <PackageReference Include="Audit.Only.Lift" PrivateAssets="all"{condition} />
+              </ItemGroup>
+            </Project>
+            """);
+        var project = Write("Lib/Lib.csproj", LibraryProject);
+        Write("Lib/One.cs", "namespace Lib;\n/// <summary>One.</summary>\npublic class One;\n");
+
+        var report = await Build(OptionsFor(project));
+
+        if (guarded)
+        {
+            report.ExitCode.Should().Be(0);
+        }
+        else
+        {
+            report.ExitCode.Should().Be(1);
+            report.Projects.Single().Result!.UnresolvedPackages.Should().Equal("Audit.Only.Lift");
+        }
+    }
+
     [Fact]
     public async Task AnAdditionalLibrarySuppliedWithExtraRefsSatisfiesThePackage()
     {
