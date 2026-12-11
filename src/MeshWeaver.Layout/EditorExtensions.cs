@@ -2245,12 +2245,13 @@ public static class EditorExtensions
     }
 
     /// <summary>
-    /// True when a property type's JSON form is an OBJECT of its own members — a record or class
+    /// True when a property type's JSON form is an OBJECT of its own members — a record, class or struct
     /// (nullable-unwrapped) — so the generated edit form must not bind it to a string-typed free-text
     /// box (#8831). False for: framework types (<c>string</c>, the numeric and date/time types,
     /// <c>Guid</c>, <c>Uri</c>, <c>object</c>, <c>JsonElement</c>, <c>JsonNode</c> …), enums, and any
     /// type that declares its own <c>[JsonConverter]</c> — their serialised form is not its
-    /// members, so they keep whatever control the caller renders for them today.
+    /// members, so they keep whatever control the caller renders for them today. An
+    /// interface-typed property keeps it too: the declared type does not tell the shape of its value.
     /// </summary>
     private static bool IsObjectValued(Type propType)
     {

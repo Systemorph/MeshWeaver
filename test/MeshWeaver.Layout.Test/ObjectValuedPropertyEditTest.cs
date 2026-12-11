@@ -61,7 +61,7 @@ public class ObjectValuedPropertyEditTest(ITestOutputHelper output) : HubTestBas
     private const string DataId = "object_valued_property_test";
     private const string FormView = nameof(FormView);
 
-    private static readonly string[] FormProperties =
+    private static readonly IReadOnlyList<string> FormProperties =
     [
         nameof(ThreadLikeEntity.Title),
         nameof(ThreadLikeEntity.Composer),
@@ -74,7 +74,8 @@ public class ObjectValuedPropertyEditTest(ITestOutputHelper output) : HubTestBas
         var form = Controls.Stack.WithWidth("100%");
         foreach (var name in FormProperties)
         {
-            var property = typeof(ThreadLikeEntity).GetProperty(name)!;
+            var property = typeof(ThreadLikeEntity).GetProperty(name)
+                ?? throw new InvalidOperationException($"{nameof(ThreadLikeEntity)} has no property {name}");
             // isToggleable: false — the form stays in edit mode, as the node Edit page's property grid does.
             form = form.WithView(host.Hub.ServiceProvider.MapToToggleableControl(
                 property, DataId, canEdit: true, host, isToggleable: false));
@@ -100,7 +101,7 @@ public class ObjectValuedPropertyEditTest(ITestOutputHelper output) : HubTestBas
     /// </summary>
     private async Task<UiControl?> EditControlOf(string propertyName)
     {
-        var cellIndex = Array.IndexOf(FormProperties, propertyName);
+        var cellIndex = FormProperties.ToList().IndexOf(propertyName);
         cellIndex.Should().BeGreaterThanOrEqualTo(0);
 
         var client = GetClient();
@@ -110,12 +111,14 @@ public class ObjectValuedPropertyEditTest(ITestOutputHelper output) : HubTestBas
         var form = await stream.GetControlStream(FormView)
             .Should().Within(10.Seconds()).Match(x => x is not null);
         var cellAreaId = form.Should().BeOfType<StackControl>().Subject
-            .Areas.Skip(cellIndex).First().Area.ToString()!;
+            .Areas.Skip(cellIndex).First().Area.ToString()
+            ?? throw new InvalidOperationException($"Cell {cellIndex} of the form has no area id");
 
         var cell = await stream.GetControlStream(cellAreaId)
             .Should().Within(5.Seconds()).Match(x => x is not null);
         var reactiveAreaId = cell.Should().BeOfType<StackControl>().Subject
-            .Areas.Skip(1).First().Area.ToString()!;
+            .Areas.Skip(1).First().Area.ToString()
+            ?? throw new InvalidOperationException("The reactive view of the cell has no area id");
 
         return await stream.GetControlStream(reactiveAreaId)
             .Should().Within(5.Seconds()).Match(x => x is not null);
