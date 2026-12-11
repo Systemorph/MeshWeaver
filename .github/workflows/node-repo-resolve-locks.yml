@@ -62,7 +62,7 @@ concurrency:
 jobs:
   resolve:
     name: Merge main into lock-only-conflicting PRs
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     timeout-minutes: 20
     permissions:
       contents: write

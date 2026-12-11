@@ -908,7 +908,7 @@ on:
         type: string
         # An expression in a workflow_call input default may read `github`, `inputs` and `vars` —
         # and `vars` is the CALLER's, so every `inputs.runner` below sees the resolved label.
-        default: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+        default: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
       workspace-runner:
         description: >-
           The `runs-on` label for `build-workspace` — the ONE global build of every selected
@@ -922,7 +922,7 @@ on:
           in ~2.5 min. `prepare`, `select` and `verify` ignore it.
         required: false
         type: string
-        default: ${{ vars.MW_RUNNER_DOCKER || 'ubuntu-latest' }}
+        default: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_DOCKER_UNTRUSTED || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') }}
       batch-size:
         description: >-
           How many modules ONE `pack` leg (and one `tests` leg) carries — see "Batched legs" at
@@ -1075,12 +1075,12 @@ jobs:
   # "pack everything", and it takes the second whenever it cannot be sure of the first.
   select:
     name: Select the affected bundles
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     timeout-minutes: 45
     env:
       # The self-hosted runner is non-root: setup-dotnet cannot write /usr/share/dotnet there.
       # EMPTY on ubuntu-latest, which setup-dotnet reads as unset — the default path is unchanged.
-      DOTNET_INSTALL_DIR: ${{ (vars.MW_RUNNER || 'ubuntu-latest') != 'ubuntu-latest' && '/home/runner/.dotnet' || '' }}
+      DOTNET_INSTALL_DIR: ${{ (((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest')) != 'ubuntu-latest' && '/home/runner/.dotnet' || '' }}
       # The helper is lane orchestration, while the workflow below is the exact definition GitHub
       # loaded for this job. Keep both absolute so a later `cd` cannot silently change either.
       MODULE_PACK_BATCH: ${{ github.workspace }}/build-logic/.github/scripts/module-pack-batch.py
@@ -1882,7 +1882,7 @@ jobs:
     # 🏗️ `executor != 'host'`: on a build host this warm-up is the host's (H7, header). `verify` refuses
     # a run in which this job ran anyway, so the skip is asserted, never assumed.
     if: needs.select.result == 'success' && needs.select.outputs.count != '0' && inputs.executor != 'host'
-    runs-on: ${{ vars.MW_RUNNER_DOCKER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_DOCKER_UNTRUSTED || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') }}
     timeout-minutes: 45
     # Deliberately inherit the caller's token permissions. `basic` callers grant only the reads
     # they use; the platform CD's `oidc` caller additionally grants `id-token: write`. A called
@@ -1904,7 +1904,7 @@ jobs:
     env:
       # The self-hosted runner is non-root: setup-dotnet cannot write /usr/share/dotnet there.
       # EMPTY on ubuntu-latest, which setup-dotnet reads as unset — the default path is unchanged.
-      DOTNET_INSTALL_DIR: ${{ (vars.MW_RUNNER_DOCKER || 'ubuntu-latest') != 'ubuntu-latest' && '/home/runner/.dotnet' || '' }}
+      DOTNET_INSTALL_DIR: ${{ (((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_DOCKER_UNTRUSTED || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') || vars.MW_RUNNER_DOCKER || 'ubuntu-latest')) != 'ubuntu-latest' && '/home/runner/.dotnet' || '' }}
     steps:
       - name: Check out Systemorph/MeshWeaver at the pinned ref
         uses: actions/checkout@v7
@@ -6078,7 +6078,7 @@ jobs:
     # they did not run (a skip asserted, never assumed). The Actions arm reads them through `pack`.
     needs: [select, prepare, build-workspace, pack, tests-build, tests]
     if: always()
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     timeout-minutes: 45
     outputs:
       bundles-built: ${{ steps.host.outputs.bundles_built || steps.verify.outputs.bundles_built }}

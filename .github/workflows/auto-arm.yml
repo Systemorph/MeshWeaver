@@ -81,7 +81,7 @@ permissions:
 jobs:
   arm:
     name: Disarm auto-merge on an unreviewed push
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     # Job-level, not workflow-level: a CALLER run and the job it dispatches into this workflow are
     # two holders of a per-repository group, and a workflow-level group would deadlock the inner
     # job behind its own caller. Callers must NOT add a `concurrency:` block of their own.
@@ -171,7 +171,7 @@ jobs:
   arm-generated:
     name: Arm a generated-only pull request (no review owed)
     needs: arm
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     concurrency:
       group: auto-arm-generated-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
