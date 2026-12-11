@@ -613,7 +613,77 @@ public class IoPoolSiloTeardownTest
         }
     }
 
-    private static async Task<(IReadOnlyList<string> Messages, Action Release)> StopWithAFailingCapture(bool releaseAtExpiry, CancellationToken ct)
+    /// <summary>
+    /// 🚨 An ORDERLY silo stop takes no dump of the process. Every Orleans test fixture's silo runs this
+    /// observer — DI-resolved, so <see cref="ProcessDumpingTestsRunAlone"/>'s IL scan cannot see it — and
+    /// a stop that wrote a dump would freeze every test running beside that fixture for as long as the
+    /// dump takes. The capture is reached ONLY from a join that EXPIRED over a synchronous leaf (a leaf
+    /// that ignored its token: a defect, whose stack is the attribution), never from a clean join.
+    /// The writer here only counts, so the assertion reads the decision, not a file.
+    /// </summary>
+    [Fact(Timeout = 30000)]
+    public async Task AnOrderlyStop_WritesNoDumpOfTheProcess()
+    {
+        var (registry, provider) = NewContainer();
+        await using var _provider = provider;
+        var logger = new CapturingLogger();
+        var dumps = 0;
+        var observer = (ILifecycleObserver)new IoPoolSiloTeardown(provider, logger)
+        {
+            Stacks = new BlockedThreadStacks(writeDump: _ => Interlocked.Increment(ref dumps)),
+        };
+        await observer.OnStart(TestContext.Current.CancellationToken);
+
+        // A synchronous leaf in flight at the stop, holding its pool thread — the shape a dump would
+        // be taken for — but one that honours its token, as every leaf of an orderly shutdown does.
+        var entered = new AsyncSubject<Unit>();
+        using var leaf = registry.Get(IoPoolNames.FileSystem)
+            .InvokeBlocking(ct =>
+            {
+                entered.OnNext(Unit.Default);
+                entered.OnCompleted();
+                ct.WaitHandle.WaitOne(Budget);
+                return 0;
+            })
+            .Subscribe(_ => { }, _ => { });
+        await entered.Should().Within(Budget).Emit(
+            "precondition: the stop must face a leaf holding a pool thread, or there is nothing it could dump for");
+
+        await observer.OnStop(TestContext.Current.CancellationToken);
+
+        logger.Entries.Should().Contain(
+            e => e.Message.Contains("pooled I/O joined", StringComparison.Ordinal),
+            "precondition: this stop must be the orderly one — a clean join");
+        Volatile.Read(ref dumps).Should().Be(0,
+            "an orderly silo stop must never dump its own process: every Orleans fixture's silo stops this "
+            + "way, beside the tests running in parallel with it");
+    }
+
+    /// <summary>
+    /// POSITIVE CONTROL for <see cref="AnOrderlyStop_WritesNoDumpOfTheProcess"/>: the same counting writer
+    /// IS asked for a dump when the join expires over a leaf still holding its thread — so the zero above
+    /// is the stop deciding not to dump, not a writer that is never wired.
+    /// </summary>
+    [Fact(Timeout = 30000)]
+    public async Task AJoinThatExpiresOverAParkedLeaf_DoesAskForADump()
+    {
+        var dumps = 0;
+        var (_, release) = await StopWithAFailingCapture(
+            releaseAtExpiry: false, TestContext.Current.CancellationToken,
+            new BlockedThreadStacks(writeDump: _ => Interlocked.Increment(ref dumps)));
+        try
+        {
+            Volatile.Read(ref dumps).Should().BeGreaterThan(0,
+                "a join that expired over a parked synchronous leaf reads that leaf's stack from a dump");
+        }
+        finally
+        {
+            release();
+        }
+    }
+
+    private static async Task<(IReadOnlyList<string> Messages, Action Release)> StopWithAFailingCapture(
+        bool releaseAtExpiry, CancellationToken ct, BlockedThreadStacks? stacks = null)
     {
         var registry = new IoPoolRegistry(new IoPoolOptions { SiloJoinBudget = TimeSpan.FromMilliseconds(300) });
         var services = new ServiceCollection();
@@ -621,7 +691,7 @@ public class IoPoolSiloTeardownTest
         var provider = services.BuildServiceProvider();
         var logger = new CapturingLogger();
         var noDac = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"no-dac-{Guid.NewGuid():N}", "libmscordaccore.so");
-        var observer = (ILifecycleObserver)new IoPoolSiloTeardown(provider, logger) { Stacks = new BlockedThreadStacks(noDac) };
+        var observer = (ILifecycleObserver)new IoPoolSiloTeardown(provider, logger) { Stacks = stacks ?? new BlockedThreadStacks(noDac) };
         await observer.OnStart(ct);
 
         var entered = new AsyncSubject<Unit>();
