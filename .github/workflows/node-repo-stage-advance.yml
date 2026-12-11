@@ -78,7 +78,7 @@ on:
 jobs:
   advance:
     name: Start stage 2 when stage 1 is green
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     # 30 = the predicate's 20-minute bounded wait for an in-flight held run to finish + its 5-minute API
     # outage budget (MeshWeaver#7187 — an outage is retried, then INFRA, exit 3; the sweep retries) + reads.
     timeout-minutes: 30

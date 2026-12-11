@@ -195,7 +195,7 @@ jobs:
     # opted in (`verdict-check-run`) and judging a same-repository, non-Dependabot pull request or the sweep,
     # this job is the verdict WRITER and its own check-run must not carry the required name.
     name: ${{ (inputs.verdict-check-run != '' && (github.event_name == 'schedule' || (github.event_name != 'merge_group' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'))) && 'Review answered — verdict writer' || 'Automatic review answered' }}
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     # 30 = the 15-minute bounded wait for the review + the 3-minute settle cap + the 5-minute API outage
     # budget (MW_API_OUTAGE_WAIT_MINUTES, MeshWeaver#7187) + headroom for the fetch and the reads.
     timeout-minutes: 30
@@ -329,7 +329,7 @@ jobs:
   refresh:
     name: Refresh the verdict branch protection reads
     needs: answered
-    runs-on: ${{ vars.MW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     # 45 = up to 30 minutes letting an in-flight read run finish (REFRESH_WAIT_SECONDS — a run still in
     # flight may already have published a red its gate job read before this verdict, #7187) + the
     # 5-minute API outage budget + headroom. Typically seconds: the read run is past its review wait.

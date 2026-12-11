@@ -39,6 +39,12 @@ In every workflow under `.github/workflows/` that is triggered by `workflow_call
         in a `workflow_call` input default may read `vars`, and it reads the caller's). A bare
         `inputs.runner` whose default is `ubuntu-latest` is exactly the bill this exists to stop.
 
+THE UNTRUSTED ROUTE (Systemorph/Memex#1287 follow-up): a variable operand may be written in the routing form
+`((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.<V>_UNTRUSTED ||
+vars.<V> || X) || vars.<V> || X)`, which sends a pull-request job to the untrusted runner sets and resolves exactly
+like `vars.<V> || X` otherwise. This gate judges it AS `vars.<V> || X`; the pairing and the rule that a
+pull-request-reachable lane uses it everywhere are check-untrusted-runner-routing.py's.
+
 A literal label (`ubuntu-latest`, `ubuntu-24.04`, `aks-silos`, a list, a group mapping), a matrix- or
 needs-derived label, and a selected-visibility variable (`MW_RUNNER_HEAVY`, `MW_RUNNER_GATE` — a
 repository added to their selection would silently change where THIS repository's own runs go) are
@@ -79,6 +85,18 @@ EXPR = re.compile(r"^\$\{\{(.*)\}\}$", re.S)
 OPERAND_VAR = re.compile(r"^vars\.([A-Za-z0-9_]+)$")
 OPERAND_INPUT = re.compile(r"^inputs\.([A-Za-z0-9_-]+)$")
 OPERAND_LITERAL = re.compile(r"^'[^']*'$")
+
+# The untrusted routing form (check-untrusted-runner-routing.py) of `vars.<V> || X`, judged as that chain.
+UNTRUSTED_ROUTE = re.compile(
+    r"\(\s*\(startsWith\(github\.event_name, 'pull_request'\) \|\| github\.event_name == 'merge_group'\)\s*&&\s*"
+    r"\(\s*vars\.MW_RUNNER(?:_DOCKER)?_UNTRUSTED\s*\|\|\s*vars\.(MW_RUNNER(?:_DOCKER)?)\s*\|\|\s*"
+    r"('[^']*'|inputs\.[A-Za-z0-9_-]+)\s*\)\s*\|\|\s*vars\.\1\s*\|\|\s*\2\s*\)")
+
+
+def unroute(value: object) -> object:
+    """`(UNTRUSTED && (vars.U || vars.V || X) || vars.V || X)` → `vars.V || X`; anything else unchanged."""
+    return UNTRUSTED_ROUTE.sub(r"vars.\1 || \2", value) if isinstance(value, str) else value
+
 
 LIGHT = "${{ vars.MW_RUNNER || 'ubuntu-latest' }}"
 DOCKER = "${{ vars.MW_RUNNER_DOCKER || 'ubuntu-latest' }}"
@@ -121,6 +139,7 @@ def declared_inputs(doc: dict) -> dict:
 
 def judge(value: object, inputs: dict, where: str, allow_inputs: bool = True) -> str | None:
     """None when `value` obeys the rule; otherwise the reason it does not."""
+    value = unroute(value)
     if not isinstance(value, str):
         return (f"{where} is {value!r} — a literal list or group mapping names a runner the caller "
                 f"pays for; {HOW}")
@@ -245,6 +264,10 @@ def _unit_cases() -> list[tuple[str, bool]]:
         ("input-default-var", wf("${{ inputs.runner }}", default=DOCKER), False),
         ("input-then-var", wf("${{ inputs.runner || vars.MW_RUNNER_DOCKER || 'ubuntu-latest' }}"), False),
         ("var-then-input-default-var", wf("${{ vars.MW_RUNNER_DOCKER || inputs.runner }}", default=LIGHT), False),
+        ("untrusted-route-light", wf("${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}"), False),
+        ("untrusted-route-docker-input-default", wf("${{ inputs.runner }}", default="${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_DOCKER_UNTRUSTED || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') }}"), False),
+        ("untrusted-route-self-hosted-fallback", wf("${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'aks-silos') || vars.MW_RUNNER || 'aks-silos') }}"), True),
+        ("untrusted-route-torn", wf("${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') }}"), True),
         ("uses-exempt", head.replace("{default}", "''") + "  a:\n    uses: ./.github/workflows/x.yml\n", False),
         ("not-reusable-out-of-scope", "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps: [{run: echo}]\n", False),
         # 🚨 THE REGRESSION this gate exists for — a bare hosted label inside a lane a private repo calls.
