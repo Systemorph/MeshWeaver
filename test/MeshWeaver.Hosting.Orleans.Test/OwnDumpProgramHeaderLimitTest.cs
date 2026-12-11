@@ -18,6 +18,7 @@ namespace MeshWeaver.Hosting.Orleans.Test;
 /// headers, the count measured in production — so the test needs no 5 GiB process to reproduce the limit.
 /// The negative control loads the same file with ClrMD's defaults and must hit the production error.</para>
 /// </summary>
+[Collection(nameof(ProcessDumping))]
 public class OwnDumpProgramHeaderLimitTest
 {
     /// <summary>The program-header count of the dump that was refused in production.</summary>
