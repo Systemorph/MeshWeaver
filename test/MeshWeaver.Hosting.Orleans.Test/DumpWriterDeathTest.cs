@@ -20,6 +20,7 @@ namespace MeshWeaver.Hosting.Orleans.Test;
 /// SIGTERM/SIGCONT (core #8356, shard 1). The outcomes the runtime can hand back — no file, a file cut short
 /// — are injected through the writer seam instead, over a real dump where one is needed.</para>
 /// </summary>
+[Collection(nameof(ProcessDumping))]
 public class DumpWriterDeathTest
 {
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(20);
