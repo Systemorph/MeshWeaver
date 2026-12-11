@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import multiprocessing
+import os
 from pathlib import Path
 import sys
 import tarfile
@@ -46,6 +47,13 @@ class ArtifactTests(unittest.TestCase):
         patcher = patch.object(ART, "MISS_RECHECK_SECONDS", 0)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Outside a trusted event unless a case says otherwise: CI runs this suite on push too, and
+        # `--seals auto` would hold every unsealed fixture read below to seals it never wrote.
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for variable in ("GITHUB_EVENT_NAME", "CI_ARTIFACT_SEALS", "CI_ARTIFACT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+            os.environ.pop(variable, None)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -381,6 +389,177 @@ class ArtifactTests(unittest.TestCase):
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(0, ART.main(args))
         self.assertIn(f"download-path={(self.root / 'cli').resolve()}", output.getvalue())
+
+    # ── 🔏 Seals (Systemorph/Memex#1287): a trusted read takes only what the source run sealed ──
+    def sealed_upload(self, name, content, seals_dir, attempt=1, run="12"):
+        """Upload through the CLI exactly as the action does on a trusted event, seal file included."""
+        path = self.file(f"{name}-{attempt}-{len(content)}.txt", content)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(0, ART.main(["upload", "--store", self.store, "--repository", "Systemorph/Plugins",
+                                          "--run-id", run, "--attempt", str(attempt), "--name", name,
+                                          "--path", str(path), "--seal-out", str(seals_dir)]))
+        values = dict(line.split("=", 1) for line in output.getvalue().splitlines() if "=" in line and not line.startswith("store:"))
+        return values
+
+    def trusted_download(self, seals_dir, out, *selection, attempt="1"):
+        err = io.StringIO()
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="push"), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc = ART.main(["download", "--store", self.store, "--repository", "Systemorph/Plugins",
+                           "--run-id", "12", "--attempt", attempt, "--seals-dir", str(seals_dir),
+                           "--path", str(out), *selection])
+        return rc, err.getvalue()
+
+    def test_a_trusted_upload_writes_a_seal_naming_name_attempt_and_its_own_digest(self):
+        seals = self.root / "seals"
+        values = self.sealed_upload("bundle", "trunk bytes", seals)
+        digest = values["artifact-digest"]
+        self.assertEqual(f"ci-seal-bundle@a1@{digest}", values["seal-name"])
+        self.assertEqual(("bundle", 1, digest), ART.parse_seal_name(values["seal-name"]))
+        doc = json.loads(Path(values["seal-path"]).read_text())
+        self.assertEqual({"schema": ART.SEAL_SCHEMA, "repository": "Systemorph/Plugins", "runId": "12",
+                          "attempt": 1, "name": "bundle", "archiveSha256": digest}, doc)
+
+    def test_a_trusted_read_takes_what_was_sealed(self):
+        seals = self.root / "seals"
+        self.sealed_upload("bundle", "trunk bytes", seals)
+        rc, err = self.trusted_download(seals, self.root / "out", "--name", "bundle")
+        self.assertEqual(0, rc, err)
+        self.assertEqual("trunk bytes", next((self.root / "out").glob("*.txt")).read_text())
+
+    def test_a_planted_later_attempt_is_never_chosen_by_a_trusted_read(self):
+        seals = self.root / "seals"
+        self.sealed_upload("bundle", "trunk bytes", seals)
+        # A pull-request job writes attempt 2 under the trunk run's name: a complete, self-consistent
+        # manifest and archive on the share — but no seal, because it cannot add to run 12's artifacts.
+        self.publish("bundle", "planted", self.client(2))
+        rc, err = self.trusted_download(seals, self.root / "out", "--name", "bundle", attempt="2")
+        self.assertEqual(0, rc, err)
+        self.assertEqual("trunk bytes", next((self.root / "out").glob("*.txt")).read_text())
+        # …while an unsealed reader (a pull request's own read) still sees the newest attempt.
+        self.assertEqual(2, self.client(2).list("bundle")[0]["attempt"])
+
+    def test_a_planted_extra_name_never_joins_a_trusted_pattern(self):
+        seals = self.root / "seals"
+        self.sealed_upload("module-bundle-A", "trunk A", seals)
+        self.publish("module-bundle-Evil", "planted")
+        rc, err = self.trusted_download(seals, self.root / "out", "--pattern", "module-bundle-*")
+        self.assertEqual(0, rc, err)
+        self.assertEqual(["module-bundle-A"], sorted(p.name for p in (self.root / "out").iterdir()))
+
+    def test_bytes_replaced_under_a_sealed_attempt_are_red_not_a_fallback(self):
+        seals = self.root / "seals"
+        self.sealed_upload("bundle", "trunk bytes", seals)
+        # Overwrite the sealed attempt's manifest with a self-consistent forgery (a planted archive).
+        forged = self.client(1)
+        with self.assertRaises(ART.Red):
+            self.publish("bundle", "forged", forged)  # an honest writer cannot silently replace it…
+        forged.upload("bundle", {"payload.txt": self.file("forged.txt", "forged")}, overwrite=True)  # …an attacker can
+        rc, err = self.trusted_download(seals, self.root / "out", "--name", "bundle")
+        self.assertEqual(1, rc)
+        self.assertIn("Unsealed CI artifact", err)
+        self.assertFalse((self.root / "out").exists())
+
+    def test_an_unsealed_exact_name_is_refused_on_a_trusted_read(self):
+        self.publish("bundle", "planted or pre-seal")
+        rc, err = self.trusted_download(self.root / "no-seals", self.root / "out", "--name", "bundle")
+        self.assertEqual(1, rc)
+        self.assertIn("sealed no attempt", err)
+        self.assertNotIn("NOT MEASURED", err)
+
+    def test_seals_of_another_run_or_repository_vouch_for_nothing(self):
+        seals = self.root / "seals"
+        self.sealed_upload("bundle", "other run's", seals, run="13")
+        self.publish("bundle", "planted")
+        rc, _ = self.trusted_download(seals, self.root / "out", "--name", "bundle")
+        self.assertEqual(1, rc)
+
+    def test_the_event_decides_whether_a_read_is_sealed(self):
+        self.assertTrue(ART.seals_required("auto", "push"))
+        self.assertTrue(ART.seals_required("auto", "schedule"))
+        self.assertTrue(ART.seals_required("auto", "merge_group"))
+        self.assertFalse(ART.seals_required("auto", "pull_request"))
+        self.assertFalse(ART.seals_required("auto", "pull_request_target"))  # may run PR code: never trusted
+        self.assertFalse(ART.seals_required("auto", ""))
+        self.assertTrue(ART.seals_required("required", "pull_request"))
+        self.assertFalse(ART.seals_required("off", "push"))
+
+    def test_a_trusted_read_without_seals_or_a_token_is_red_never_unchecked(self):
+        self.publish("bundle")
+        err = io.StringIO()
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="push"), contextlib.redirect_stderr(err):
+            rc = ART.main(["download", "--store", self.store, "--repository", "Systemorph/Plugins",
+                           "--run-id", "12", "--name", "bundle", "--path", str(self.root / "out")])
+        self.assertEqual(1, rc)
+        self.assertIn("no GitHub token", err.getvalue())
+
+    def test_seal_globs_fetch_only_the_seals_a_read_needs(self):
+        self.assertEqual("ci-seal-bundle@*", ART.seal_glob(name="bundle"))
+        self.assertEqual("ci-seal-x \\(1\\)@*", ART.seal_glob(name="x (1)"))
+        self.assertEqual("ci-seal-module-bundle-*@*", ART.seal_glob(pattern="module-bundle-*"))
+        self.assertEqual("ci-seal-*", ART.seal_glob())
+        self.assertIsNone(ART.parse_seal_name("ci-seal-bundle@a0@" + "a" * 64))
+        self.assertIsNone(ART.parse_seal_name("ci-seal-../x@a1@" + "a" * 64))
+        self.assertIsNone(ART.parse_seal_name("ci-seal-a@b@a2@" + "f" * 64))  # `@` is never in a name
+
+    class FakeRest:
+        """GitHub's REST answers for one run: its created_at and its artifact list, paged."""
+
+        def __init__(self, created, names, run="12", event="push"):
+            self.created, self.names, self.run, self.event = created, names, run, event
+
+        def get(self, path, token):
+            return {"id": int(self.run), "created_at": self.created, "event": self.event}
+
+        def request(self, url, token):
+            items = [{"name": n, "expired": False, "workflow_run": {"id": int(self.run)}} for n in self.names]
+            body = json.dumps({"total_count": len(items), "artifacts": items}).encode()
+
+            class Response(io.BytesIO):
+                headers = {}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+            return Response(body)
+
+        @staticmethod
+        def next_link(header):
+            return None
+
+    def args_for(self, run="12"):
+        return ART.parser().parse_args(["download", "--store", self.store, "--repository", "Systemorph/Plugins",
+                                        "--run-id", run, "--seals", "required"])
+
+    def test_a_cross_run_read_takes_seals_from_the_source_runs_artifact_list(self):
+        seals = self.root / "seals"
+        digest = self.sealed_upload("bundle", "trunk bytes", seals)["artifact-digest"]
+        self.publish("bundle", "planted", self.client(2))
+        rest = self.FakeRest("2027-01-01T00:00:00Z", [f"ci-seal-bundle@a1@{digest}", "module-bundle-x"])
+        with patch.dict(os.environ, GH_TOKEN="t"):
+            resolved = ART.resolve_seals(self.args_for(), rest=rest)
+        reader = ART.Artifacts(self.store, "Systemorph/Plugins", "12", 2**31, seals=resolved)
+        self.assertEqual([1], [d["attempt"] for d in reader.list("bundle")])
+
+    def test_a_run_created_before_sealing_is_read_unsealed_once_and_said(self):
+        self.publish("bundle")
+        out = io.StringIO()
+        with patch.dict(os.environ, GH_TOKEN="t"), contextlib.redirect_stdout(out):
+            self.assertIsNone(ART.resolve_seals(self.args_for(), rest=self.FakeRest("2026-12-01T00:00:00Z", [])))
+        self.assertIn("Unsealed source run", out.getvalue())
+        # A PULL REQUEST's run never seals, so a trusted read of one gets no allowance, however old.
+        with patch.dict(os.environ, GH_TOKEN="t"):
+            pr = ART.resolve_seals(self.args_for(), rest=self.FakeRest("2026-12-01T00:00:00Z", [], event="pull_request"))
+        self.assertEqual({}, pr.entries)
+        # A run created AFTER sealing existed that sealed nothing is not given that allowance.
+        with patch.dict(os.environ, GH_TOKEN="t"):
+            late = ART.resolve_seals(self.args_for(), rest=self.FakeRest("2027-01-01T00:00:00Z", []))
+        self.assertEqual({}, late.entries)
+        with self.assertRaises(ART.Unsealed):
+            ART.Artifacts(self.store, "Systemorph/Plugins", "12", 1, seals=late).download(self.root / "o", name="bundle")
 
     # ── An exact-name miss is INFRA (NOT MEASURED), says what the store holds, and re-reads ONCE ──
     def miss(self, name="build", client=None):
