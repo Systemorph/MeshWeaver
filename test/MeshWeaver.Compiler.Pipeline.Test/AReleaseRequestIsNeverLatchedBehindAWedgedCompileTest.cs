@@ -63,8 +63,7 @@ public class AReleaseRequestIsNeverLatchedBehindAWedgedCompileTest(ITestOutputHe
     public async Task ARequestAfterAWedgedInFlightStatus_IsHandledAndBuilds(CompilationStatus wedge)
     {
         var ct = TestContext.Current.CancellationToken;
-        await CreateType();
-        var first = await Settled(d => d.LatestAssemblyPath is not null && d.LastCompileStartedAt is not null);
+        var first = await CreateTypeAndSettle();
         // The first compile's own activity must have FINISHED: a Running, just-written activity is a
         // live owner by definition, and the wedge below is the one whose owner is gone.
         if (first.LastCompilationActivityPath is { } firstActivity)
@@ -98,8 +97,7 @@ public class AReleaseRequestIsNeverLatchedBehindAWedgedCompileTest(ITestOutputHe
     public async Task ARequestWhileARecentCompileIsInFlight_StillWaitsForIt()
     {
         var ct = TestContext.Current.CancellationToken;
-        await CreateType();
-        await Settled(d => d.LatestAssemblyPath is not null && d.LastCompileStartedAt is not null);
+        await CreateTypeAndSettle();
 
         await Mesh.GetMeshNodeStream(TypePath)
             .Update<NodeTypeDefinition>(d => d with
@@ -129,8 +127,7 @@ public class AReleaseRequestIsNeverLatchedBehindAWedgedCompileTest(ITestOutputHe
     public async Task ALongCompileWithALiveOwnerPastTheFloor_IsNotSettled()
     {
         var ct = TestContext.Current.CancellationToken;
-        await CreateType();
-        await Settled(d => d.LatestAssemblyPath is not null && d.LastCompileStartedAt is not null);
+        await CreateTypeAndSettle();
 
         var activityId = "live" + Guid.NewGuid().ToString("N")[..8];
         var activityPath = $"{TypePath}/_Activity/{activityId}";
@@ -173,7 +170,24 @@ public class AReleaseRequestIsNeverLatchedBehindAWedgedCompileTest(ITestOutputHe
                 cancellationToken: ct);
     }
 
-    private async Task CreateType()
+    /// <summary>
+    /// Creates the type, requests its release, and waits until THAT request is handled and the type
+    /// is settled at <c>Ok</c> with a build. The creation itself kicks off a compile, so an <c>Ok</c>
+    /// with a build can be read while the request is still queued in the release watcher
+    /// (<c>LastReleaseRequestHandledAt</c> still null); that request is then dispatched in the
+    /// middle of the test's own wedge and its compile writes a settled status over it — the flake of
+    /// MeshWeaver#8832. Every scenario below starts from a type with nothing left in flight.
+    /// </summary>
+    private async Task<NodeTypeDefinition> CreateTypeAndSettle()
+    {
+        var requestedAt = await CreateType();
+        return await Settled(d => d.LatestAssemblyPath is not null
+                && d.LastCompileStartedAt is not null
+                && d.LastReleaseRequestHandledAt >= requestedAt,
+            "the creation's own release request must be handled before the scenario starts");
+    }
+
+    private async Task<DateTimeOffset> CreateType()
     {
         await MeshService.CreateNode(MeshNode.FromPath(TypePath) with
             {
@@ -197,9 +211,11 @@ public class AReleaseRequestIsNeverLatchedBehindAWedgedCompileTest(ITestOutputHe
                 },
             }))
             .Should().Within(60.Seconds()).Emit(cancellationToken: TestContext.Current.CancellationToken);
+        var requestedAt = DateTimeOffset.UtcNow;
         await Mesh.GetMeshNodeStream(TypePath)
-            .Update<NodeTypeDefinition>(d => d with { RequestedReleaseAt = DateTimeOffset.UtcNow, RequestedReleaseBy = "test" })
+            .Update<NodeTypeDefinition>(d => d with { RequestedReleaseAt = requestedAt, RequestedReleaseBy = "test" })
             .Should().Within(60.Seconds()).Emit(cancellationToken: TestContext.Current.CancellationToken);
+        return requestedAt;
     }
 
     private async Task<NodeTypeDefinition> Settled(Func<NodeTypeDefinition, bool> predicate, string because = "")
