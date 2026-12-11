@@ -552,9 +552,10 @@ jobs:
           [ "$RUN_BRANCH" = "$default_line" ] || { echo "::error::this job refreshes every line's ladder input from the DEFAULT line's run ('$default_line'); it ran on '$RUN_BRANCH'."; exit 1; }
           horizon=$(( $(date -u +%s) + 2 * 24 * 3600 ))
           due='[]'
+          bad=0
           while IFS=$'\t' read -r branch label; do
             [ -n "$branch" ] || continue
-            [ -n "$label" ] || { echo "::error::line '$branch' declares no label in $lines_file — the set its fleet runs cannot be named."; exit 1; }
+            [ -n "$label" ] || { echo "::error::line '$branch' declares no label in $lines_file — the set its fleet runs cannot be named; the other lines are still handed on."; bad=1; continue; }
             listing=$(gh api "repos/$REPO/actions/artifacts?name=ladder-input-$branch&per_page=100")
             newest=$(jq -r --arg b "$default_line" '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == $b) | .expires_at] | sort | last // empty' <<<"$listing")
             if [ -n "$newest" ] && [ "$(date -u -d "$newest" +%s)" -gt "$horizon" ]; then
@@ -566,6 +567,7 @@ jobs:
           done < <(jq -r '.lines[] | [.branch, (.label // "")] | @tsv' "$lines_file")
           echo "lines=$due" >> "$GITHUB_OUTPUT"
           echo "### Ladder input: lines due — \`$due\`" >> "$GITHUB_STEP_SUMMARY"
+          exit "$bad"
 
   ladder-input:
     # 🚨 fetch-deployed-plugin-set.sh accepts a `ladder-input-<line>` artifact only from a run in
@@ -573,7 +575,9 @@ jobs:
     # is renaming that contract — change both together.
     name: "Ladder input: re-hand on ${{ matrix.line.branch }}'s promoted module set"
     needs: [ladder-input-lines]
-    if: needs.ladder-input-lines.result == 'success' && needs.ladder-input-lines.outputs.lines != '[]'
+    # `!cancelled()`: a line with a broken declaration reds the decision job but must not starve the
+    # others — the lines it did resolve are in its output.
+    if: ${{ !cancelled() && needs.ladder-input-lines.outputs.lines != '' && needs.ladder-input-lines.outputs.lines != '[]' }}
     strategy:
       fail-fast: false
       matrix:
