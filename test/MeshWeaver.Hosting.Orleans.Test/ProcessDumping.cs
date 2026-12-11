@@ -22,8 +22,10 @@ namespace MeshWeaver.Hosting.Orleans.Test;
 ///
 /// <para>So every class whose tests can dump the process belongs to this collection, which xunit
 /// runs after the parallel collections and with nothing else alongside it.
-/// <see cref="ProcessDumpingTestsRunAlone"/> finds those classes from the test assembly's IL, so a new
-/// one cannot be added outside the collection unnoticed.</para>
+/// <see cref="ProcessDumpingTestsRunAlone"/> finds those classes from the test assembly's IL — following
+/// calls through any helper, base class or closure inside this assembly — and reds one left outside the
+/// collection. What it cannot see is a writer reached only through an object handed in from outside the
+/// test's own call graph (a DI-resolved service, a fixture's injected instance).</para>
 /// </summary>
 [CollectionDefinition(nameof(ProcessDumping), DisableParallelization = true)]
 public sealed class ProcessDumping;
@@ -48,10 +50,11 @@ public class ProcessDumpingTestsRunAlone
     [Fact]
     public void TheCollection_DisablesParallelization()
     {
-        var definition = typeof(ProcessDumping).GetCustomAttribute<CollectionDefinitionAttribute>();
-        definition.Should().NotBeNull("the collection must be declared in this assembly");
-        definition!.DisableParallelization.Should().BeTrue(
-            "a dump suspends every thread of the process, so nothing may run beside the test that takes it");
+        var disabled = typeof(ProcessDumping).GetCustomAttribute<CollectionDefinitionAttribute>()
+            is { DisableParallelization: true };
+        disabled.Should().BeTrue(
+            "the collection must be declared here and must disable parallelization: a dump suspends every "
+            + "thread of the process, so nothing may run beside the test that takes it");
     }
 
     [Fact]
@@ -74,18 +77,23 @@ public class ProcessDumpingTestsRunAlone
     [Fact]
     public void ATestClassThatDumpsNothing_IsNotFlagged()
     {
-        DumpingTestClasses().Should().NotContain(typeof(ProcessDumpingTestsRunAlone),
-            "the scan must not flag a class whose IL names no dump writer, or it would flag everything");
+        var dumping = DumpingTestClasses().ToArray();
+        dumping.Should().NotContain(typeof(ProcessDumpingTestsRunAlone),
+            "this guard names the dumping types only by typeof/nameof and constructs none of them");
+        dumping.Should().NotContain(typeof(StreamReattachHoldsAChangeMidAttachTest),
+            "a class whose call graph reaches no dump writer must not be flagged, or the scan flags everything");
     }
 
-    /// <summary>The top-level test classes whose IL (their own or a nested closure's) constructs a dumping type or calls its dump writer.</summary>
+    /// <summary>
+    /// The top-level test classes whose IL — their own, a nested closure's, or that of any method in this
+    /// assembly they call, transitively — constructs a dumping type or calls its dump writer.
+    /// </summary>
     private static IEnumerable<Type> DumpingTestClasses()
     {
         var assembly = typeof(ProcessDumpingTestsRunAlone).Assembly;
         return assembly.GetTypes()
             .Where(type => Reaches(type))
             .Select(Outermost)
-            .Where(type => type != typeof(ProcessDumpingTestsRunAlone))
             .Distinct();
     }
 
@@ -99,10 +107,36 @@ public class ProcessDumpingTestsRunAlone
     private const BindingFlags Declared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance
                                           | BindingFlags.Static | BindingFlags.DeclaredOnly;
 
-    private static bool Reaches(Type type) =>
-        type.GetMethods(Declared).Cast<MethodBase>()
+    private static bool Reaches(Type type)
+    {
+        var verdicts = new Dictionary<MethodBase, bool>();
+        return type.GetMethods(Declared).Cast<MethodBase>()
             .Concat(type.GetConstructors(Declared))
-            .Any(method => CalledMembers(method).Any(IsDumpWriter));
+            .Any(method => Reaches(method, verdicts));
+    }
+
+    /// <summary>
+    /// Whether <paramref name="method"/> reaches a dump writer, following calls into methods of this test
+    /// assembly. A method on the current path counts as not reaching (a cycle adds nothing new).
+    /// </summary>
+    private static bool Reaches(MethodBase method, Dictionary<MethodBase, bool> verdicts)
+    {
+        if (verdicts.TryGetValue(method, out var known))
+            return known;
+        verdicts[method] = false;
+        var testModule = typeof(ProcessDumpingTestsRunAlone).Module;
+        var reaches = CalledMembers(method).Any(called =>
+            IsDumpWriter(called)
+            || (called.Module == testModule && Reaches(Definition(called), verdicts)));
+        verdicts[method] = reaches;
+        return reaches;
+    }
+
+    /// <summary>The generic definition a constructed method's IL is read from.</summary>
+    private static MethodBase Definition(MethodBase method) =>
+        method is MethodInfo { IsGenericMethod: true, IsGenericMethodDefinition: false } info
+            ? info.GetGenericMethodDefinition()
+            : method;
 
     private static bool IsDumpWriter(MethodBase member) =>
         member.DeclaringType is { } declaring
@@ -111,7 +145,8 @@ public class ProcessDumpingTestsRunAlone
 
     private static readonly Dictionary<short, OpCode> OpCodesByValue = typeof(OpCodes)
         .GetFields(BindingFlags.Public | BindingFlags.Static)
-        .Select(field => (OpCode)field.GetValue(null)!)
+        .Select(field => field.GetValue(null))
+        .OfType<OpCode>()
         .ToDictionary(code => code.Value);
 
     /// <summary>Every method or constructor <paramref name="method"/>'s IL calls, constructs or loads (ldftn).</summary>
