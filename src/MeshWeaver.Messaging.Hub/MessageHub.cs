@@ -3089,6 +3089,26 @@ public sealed class MessageHub : IMessageHub
     /// <see cref="OnDisposalStall"/> for the verdicts it can reach.
     /// </summary>
     internal static readonly TimeSpan DisposalWatchdogTimeout = TimeSpan.FromSeconds(8);
+
+    /// <summary>
+    /// Who asked for this hub's teardown, and what the process thread pool looked like when the pump
+    /// verdict (7316) was logged (#8828). Diagnostics only: it is appended to that verdict's MECHANISM
+    /// sentence and changes no level, event id, bound or control flow.
+    ///
+    /// <para>The attribution is on <c>[QUIESCE-START]</c> too, but that line is Information and the red-log
+    /// pipeline files Errors, so the incident this verdict becomes could not say which teardown it was. The
+    /// pool numbers are the ones <c>[STALE-CALLBACK]</c> prints: a pending-work count in the thousands over a
+    /// thread count near the minimum is a starved pool, which is a different finding from a wedged
+    /// activation, and the MECHANISM sentence names either one without measuring it.</para>
+    ///
+    /// <para>Never throws; it runs inside the stall watchdog's callback.</para>
+    /// </summary>
+    /// <returns>A sentence fragment that begins with a full stop, for the end of the MECHANISM text.</returns>
+    private string DescribeTeardownAndPool() =>
+        $". TEARDOWN: {DisposalAttribution}. PROCESS POOL: threads={System.Threading.ThreadPool.ThreadCount} "
+        + $"pendingWork={System.Threading.ThreadPool.PendingWorkItemCount} "
+        + $"completed={System.Threading.ThreadPool.CompletedWorkItemCount}";
+
     // Stall-detector state (see OnDisposalStall). `stallTurnsSeen` is the pump's completed-turn
     // count at the last stall verdict; `wedgedTurnCancelled` records that the in-flight turn has
     // already been handed its cancellation, so the next stall verdict on the same turn is the
@@ -3624,6 +3644,7 @@ public sealed class MessageHub : IMessageHub
                       + "latched flag must mean a drain is running or queued — so this is a defect "
                       + "in MessageService.ScheduleDrainOne, NOT in any scheduler";
 
+            mechanism += DescribeTeardownAndPool();
             logger.LogError(DisposalPumpNeverDequeued,
                 "DISPOSAL DEADLOCK DETECTED: Hub {Address} made no teardown progress for {Timeout} "
                 + "(last progress: {LastProgress}). RunLevel={RunLevel}, queue depth {Depth}. "
