@@ -274,6 +274,19 @@ superseded generation is still on the volume until the GC reclaims it and can le
 type its successor has, so listing directories would make the verdict depend on the filesystem's
 ordering.
 
+🚨 **The ACTIVE generation wins over a LOADED copy of the same module (2026-12-11).** The landing
+surface is `ModulePlatformSurface.OfNextBoot`: what the NEXT boot binds. A sibling module this
+process has loaded (in its own module context, so not platform-bound) gives way to the active
+landed generation of the same name. Measured on the company instance: `MeshWeaver.AI` 4.6.1 landed at
+05:40:55Z beside the running 4.5.10, and `MeshWeaver.AI.OpenAI` 4.1.1 (built against 4.6) was
+refused at 05:43:28Z for lacking `MeshWeaver.AI.ModelPublishedPricing`. The verdict named the
+loaded 4.5.10 copy as where it looked: the landed file was in the surface, but the loaded copy won
+the lookup. So the provider could not join the engine's wave and owed a second restart cycle, which
+on a line follower means a second promotion. Platform-bound copies (trusted platform assemblies,
+the application directory) are unaffected. A live swap and a shipped NodeType build bind what is
+loaded NOW and keep `OfRunningProcess`. Pinned by
+`ALandingIsMeasuredAgainstTheLandedSiblingNotTheLoadedOneTest` (mutation-checked).
+
 ### At boot — the generation is parked, not the portal
 
 `MeshBuilder.InstallAssemblies` probes each module **before** `Assembly.LoadFrom`. A refusal is

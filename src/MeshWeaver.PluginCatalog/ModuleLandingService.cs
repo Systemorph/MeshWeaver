@@ -633,9 +633,12 @@ public sealed class ModuleLandingService : IDisposable
     /// </summary>
     private readonly Func<string?> platform = ModuleActivationSidecar.LivePlatform;
 
-    /// <summary>The running process in production — see the internal constructor.</summary>
+    /// <summary>The running process in production — see the internal constructor — measured as
+    /// the NEXT boot binds it (<see cref="ModulePlatformSurface.OfNextBoot"/>): a landed module
+    /// activates at a restart, beside the active generation of every sibling, not beside the copy
+    /// of a sibling this process happens to have loaded.</summary>
     private readonly Func<string[], ModulePlatformSurface> platformSurface =
-        directories => ModulePlatformSurface.OfRunningProcess(directories);
+        directories => ModulePlatformSurface.OfNextBoot(directories);
 
     /// <summary>The deployment root the <c>modules/</c> tree lives under — exposed so the serving
     /// side (<see cref="ModuleBundleSource"/> callers) reads the SAME tree this service writes,
@@ -2231,7 +2234,8 @@ public sealed class ModuleLandingService : IDisposable
     /// <summary>
     /// The surface a landing module is measured against (#3538): the application closure, this
     /// process's loaded assemblies, and the ACTIVE generation of every module this deployment has
-    /// landed.
+    /// landed — which supersedes a loaded copy of the same module (a provider that needs the engine
+    /// generation landed beside it lands in the same wave).
     ///
     /// <para>🚨 <b><c>AppContext.BaseDirectory</c>, never <c>baseDirectory</c>, for the platform
     /// half.</b> The platform is the APP closure; this service's root is the (possibly separate,
