@@ -1,0 +1,173 @@
+using System.Collections.Concurrent;
+using System.Reactive.Concurrency;
+using System.Reactive.Linq;
+
+namespace MeshWeaver.Messaging;
+
+/// <summary>
+/// The ONE process-wide ticker behind every hub's disposal stall detector (Systemorph/MeshWeaver#8827,
+/// #8828) — the same consolidation #5388 made for the stale-callback scan
+/// (<see cref="StaleCallbackScanRegistry"/>), applied to the teardown side.
+///
+/// <para><b>The shape this removes.</b> Each disposing hub used to arm its own
+/// <c>Observable.Timer(8 s, 8 s)</c> at <c>Dispose()</c>. That is one <c>System.Threading.Timer</c> per
+/// hub, and every firing is a ThreadPool work item — plus a second one for the verdict's
+/// <c>ObserveOn</c>. Hubs torn down in one wave (an Orleans activation-collection sweep deactivates
+/// thousands of grains in the same second) armed in the same second, so their first ticks landed in
+/// the same second too. Measured on memex-cloud 2026-12-10 18:29Z: a wave of grain deactivations began
+/// at 18:29:35, and the queue census at 18:29:45.741 read <b>3,793 of 5,499</b> queued items as
+/// <c>PeriodicTimer → MessageHub.&lt;Dispose&gt;</c> — eight seconds after the wave, exactly the watchdog's
+/// budget. The pool went from 0 to 2,587 pending in one heartbeat, then to 7,923; every query fan-in
+/// on the replica missed its 15 s Initial bound (#8827) and 42 hubs' own watchdogs then read the
+/// starved pool as "THE PUMP IS NOT TURNING" (#8828). The detector built to explain a stall was the
+/// flood that caused it.</para>
+///
+/// <para><b>The fix is one timer.</b> A disposing hub ARMS a watch here; every progress signal moves the
+/// watch's deadline out by the budget; ONE tick every <see cref="Resolution"/> walks the watches on ONE
+/// pool item and runs the verdict for each watch whose deadline has passed, sequentially. N disposing
+/// hubs cost one timer and one work item per tick instead of 2N work items in the same instant. The
+/// verdicts themselves are unchanged; a verdict fires between <c>budget</c> and
+/// <c>budget + resolution</c> after the last progress (it was exactly <c>budget</c>), and repeats every
+/// budget while the stall persists, as before.</para>
+///
+/// <para><b>Off the progress path.</b> <see cref="Watch.Progress"/> is a lock-free swap of an immutable
+/// state — no verdict, no lock, no scheduling runs on the thread that reported progress (which holds the
+/// emitting hub's own <c>locker</c>), so the lock-order inversion the previous <c>ObserveOn</c> guarded
+/// against cannot arise.</para>
+/// </summary>
+public sealed class DisposalWatchdogRegistry
+{
+    /// <summary>How often the shared ticker looks: the granularity of a verdict's lateness.</summary>
+    public static readonly TimeSpan DefaultResolution = TimeSpan.FromSeconds(1);
+
+    /// <summary>The process-wide registry every hub's teardown arms its watch with.</summary>
+    public static DisposalWatchdogRegistry Shared { get; } =
+        new(DefaultResolution, MessageHub.DisposalWatchdogTimeout);
+
+    private readonly IScheduler scheduler;
+    private readonly ConcurrentDictionary<long, Watch> watches = new();
+    private readonly object timerGate = new();
+    private IDisposable? timer;
+    private long nextId;
+    private int timersStarted;
+    private int ticking;
+
+    /// <summary>Creates a registry. Applications use <see cref="Shared"/>; the scheduler is for tests.</summary>
+    /// <param name="resolution">How often the ticker walks the watches.</param>
+    /// <param name="budget">How long a watch may see no progress before its verdict runs.</param>
+    /// <param name="scheduler">The clock and timer; <see cref="DefaultScheduler"/> when null.</param>
+    public DisposalWatchdogRegistry(TimeSpan resolution, TimeSpan budget, IScheduler? scheduler = null)
+    {
+        Resolution = resolution;
+        Budget = budget;
+        this.scheduler = scheduler ?? DefaultScheduler.Instance;
+    }
+
+    /// <summary>How often the ticker walks the watches.</summary>
+    public TimeSpan Resolution { get; }
+
+    /// <summary>How long a watch may see no progress before its verdict runs.</summary>
+    public TimeSpan Budget { get; }
+
+    /// <summary>How many timers this registry has started: 1 once anything armed, however many did.
+    /// The number the one-timer invariant is pinned on.</summary>
+    public int TimersStarted => Volatile.Read(ref timersStarted);
+
+    /// <summary>The live (armed, not yet disposed) watches.</summary>
+    public int Count => watches.Count;
+
+    /// <summary>
+    /// Arms a watch: <paramref name="onStall"/> runs, with the last progress description, once no
+    /// progress has been reported for <see cref="Budget"/> — and again every budget while that stays
+    /// so. Dispose the watch when the teardown completes. The registry holds the watch (and so the
+    /// callback) strongly until then.
+    /// </summary>
+    /// <param name="onStall">The verdict; must not block for long — it runs on the shared tick.</param>
+    /// <param name="initialProgress">The progress description the watch starts from.</param>
+    /// <returns>The watch: report progress on it, dispose it to stop watching.</returns>
+    public Watch Arm(Action<string> onStall, string initialProgress)
+    {
+        var id = Interlocked.Increment(ref nextId);
+        var watch = new Watch(this, id, onStall, new WatchState(initialProgress, scheduler.Now + Budget));
+        watches[id] = watch;
+        EnsureTimer();
+        return watch;
+    }
+
+    private void EnsureTimer()
+    {
+        if (timer is not null) return;
+        lock (timerGate)
+        {
+            if (timer is not null) return;
+            Interlocked.Increment(ref timersStarted);
+            timer = Observable.Interval(Resolution, scheduler).Subscribe(_ => Tick());
+        }
+    }
+
+    /// <summary>One walk over the armed watches. Internal so a test can drive it without a clock.</summary>
+    internal void Tick()
+    {
+        // An overlapping tick (a walk that outlasted the resolution) is skipped, never run beside the
+        // first: every watch's verdicts stay serial, as they were under the per-hub ObserveOn.
+        if (Interlocked.CompareExchange(ref ticking, 1, 0) != 0) return;
+        try
+        {
+            var now = scheduler.Now;
+            foreach (var watch in watches.Values)
+                watch.CheckAt(now);
+        }
+        finally
+        {
+            Volatile.Write(ref ticking, 0);
+        }
+    }
+
+    internal sealed record WatchState(string LastProgress, DateTimeOffset Deadline);
+
+    /// <summary>One hub's armed stall detector.</summary>
+    public sealed class Watch : IDisposable
+    {
+        private readonly DisposalWatchdogRegistry owner;
+        private readonly long id;
+        private readonly Action<string> onStall;
+        private WatchState state;
+        private int disposed;
+
+        internal Watch(DisposalWatchdogRegistry owner, long id, Action<string> onStall, WatchState state)
+        {
+            this.owner = owner;
+            this.id = id;
+            this.onStall = onStall;
+            this.state = state;
+        }
+
+        /// <summary>Reports progress: the stall budget restarts from now. Lock-free; runs no verdict.</summary>
+        /// <param name="description">What moved.</param>
+        public void Progress(string description)
+        {
+            if (Volatile.Read(ref disposed) != 0) return;
+            Volatile.Write(ref state, new WatchState(description, owner.scheduler.Now + owner.Budget));
+        }
+
+        internal void CheckAt(DateTimeOffset now)
+        {
+            if (Volatile.Read(ref disposed) != 0) return;
+            var seen = Volatile.Read(ref state);
+            if (now < seen.Deadline) return;
+            // The next verdict is one budget later — unless progress lands in between, which the
+            // compare-exchange keeps: a Progress that raced this check wins, and no verdict runs.
+            if (!ReferenceEquals(Interlocked.CompareExchange(ref state, seen with { Deadline = now + owner.Budget }, seen), seen))
+                return;
+            try { onStall(seen.LastProgress); }
+            catch { /* a diagnostic: one hub's failed verdict must not stop the others */ }
+        }
+
+        /// <summary>Stops watching. Idempotent.</summary>
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            owner.watches.TryRemove(id, out _);
+        }
+    }
+}

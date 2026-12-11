@@ -1624,9 +1624,56 @@ public partial class MeshOperations
             })
             .Catch((Exception ex) =>
             {
+                if (StalledSearchAnswer(ex) is { } unavailable)
+                {
+                    // Classified and ANSWERED (#8827): the fan-in already logged this terminal at
+                    // Warning with its pool reading (MeshQuery), so a second Warning here is the
+                    // same event twice; the caller gets the classification, not an unclassified Error.
+                    logger.LogInformation(
+                        "Search unavailable (store stall, retryable) for query {Query}: {Reason}", query, ex.Message);
+                    return Observable.Return(unavailable);
+                }
                 logger.LogWarning(ex, "Error searching with query {Query}", query);
                 return Observable.Return($"Error: {ex.Message}");
             });
+    }
+
+    /// <summary>
+    /// The search tool's answer when the query fan-in gave up waiting for a store provider's Initial
+    /// (<see cref="QueryProviderStalledException"/>), or <c>null</c> for any other failure.
+    ///
+    /// <para>🚨 <b>A stall is an availability verdict, not an error in the query</b> (#8827). On
+    /// memex-cloud 2026-12-10 12:22:30Z a <c>partitions:all</c> free-text search fanned out over 149
+    /// of 368 partition schemas and the cross-schema read took 10,543 ms; it finished 167 ms AFTER the
+    /// fan-in's 15 s bound, and the tool answered <c>"Error: Query provider(s) … did not emit an
+    /// Initial …"</c> — the same shape as a malformed query, with nothing telling the caller that a
+    /// retry, or the same search anchored to one partition, would answer. This envelope says what
+    /// happened in fields a caller can act on: <c>status: unavailable</c>, <c>retryable: true</c>, the
+    /// fault's own classification, and the remedy that fits the measured cause — a backlogged replica
+    /// (retry) or a slow provider (anchor the query, then retry).</para>
+    /// </summary>
+    /// <param name="error">What the search pipeline failed with.</param>
+    /// <returns>The JSON answer, or <c>null</c> when <paramref name="error"/> is not a store stall.</returns>
+    internal static string? StalledSearchAnswer(Exception error)
+    {
+        if (error is not QueryProviderStalledException stall)
+            return null;
+        var backlogged = stall.ThreadPoolPending is { } pending
+            && pending >= QueryProviderStalledException.BackloggedPendingThreshold;
+        var payload = new JsonObject
+        {
+            ["status"] = "unavailable",
+            ["retryable"] = true,
+            ["kind"] = stall.ClassifiedKind,
+            ["layer"] = stall.ClassifiedLayer,
+            ["reason"] = FormattableString.Invariant(
+                $"The store did not answer this search within {stall.Budget.TotalSeconds:0.###} s ({stall.Providers}), so there is no result to report — not an empty one."),
+            ["hint"] = backlogged
+                ? "The server was momentarily overloaded; retry the same search in a few seconds."
+                : "The store was slow to answer. A free-text search over partitions:all reads every partition; "
+                  + "anchor it with namespace:/path: to read one partition, or retry in a few seconds.",
+        };
+        return ToolAnswerJson.Write(payload);
     }
 
     /// <summary>A partition list as a JSON array, or JSON null when the list is unknown.</summary>
