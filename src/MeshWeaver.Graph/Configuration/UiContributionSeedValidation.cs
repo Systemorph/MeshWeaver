@@ -59,6 +59,7 @@ public static class UiContributionSeedValidation
         UiContribution.InboxContext,
         UiContribution.HomeContext,
         UiContribution.AppTabContext,
+        UiContribution.FileContext,
         NodeMenuItemsExtensions.AiMenuContext,
         NodeMenuItemsExtensions.GitHubMenuContext,
     ];
@@ -116,7 +117,13 @@ public static class UiContributionSeedValidation
             if (!known.Contains(context))
                 problems.Add($"{path}: Context '{context}' is declared by nobody — the entry renders NOWHERE, silently. Known: {string.Join(", ", known.OrderBy(c => c, StringComparer.Ordinal))}");
 
-            if (content.Area is not { Length: > 0 } area)
+            // A FILE action is a link, not an area: it needs an Href, and Area is not used.
+            if (context == UiContribution.FileContext)
+            {
+                if (content.Href is not { Length: > 0 })
+                    problems.Add($"{path}: Context 'File' without an Href — a file action is a link and the projection drops it");
+            }
+            else if (content.Area is not { Length: > 0 } area)
             {
                 problems.Add($"{path}: Area is empty — both projections drop the entry before any gate runs");
             }
@@ -156,8 +163,14 @@ public static class UiContributionSeedValidation
             // and the gate the author meant to narrow with is inert.
             if (content.Gates?.RequireAddressAccess == true && content.Address is not { Length: > 0 })
                 problems.Add($"{path}: Gates.RequireAddressAccess without an Address — nothing to probe, so the gate is inert");
-            else if (content.Gates?.RequireAddressAccess == true && context != UiContribution.PersonAppContext)
-                problems.Add($"{path}: Gates.RequireAddressAccess on context '{context}' — only the PersonApp lane folds it, so the gate is inert here");
+            else if (content.Gates?.RequireAddressAccess == true
+                     && context is not (UiContribution.PersonAppContext or UiContribution.FileContext))
+                problems.Add($"{path}: Gates.RequireAddressAccess on context '{context}' — only the PersonApp and File lanes fold it, so the gate is inert here");
+            if (context == UiContribution.FileContext && content.Address is { Length: > 0 } fileAddress
+                && !UiContributionProjection.IsInContributorsPartition(fileAddress.Trim('/'), path))
+                problems.Add($"{path}: Address '{fileAddress}' lies outside the contribution's own partition — the File lane drops the entry, silently");
+            if (content.Gates?.FileExtensions is { Count: > 0 } && context != UiContribution.FileContext)
+                problems.Add($"{path}: Gates.FileExtensions on context '{context}' — only the File lane reads it, so the gate is inert here");
 
             if (content.Label is { Length: > 0 } && content.LabelKey is not { Length: > 0 })
                 problems.Add($"{path}: Label '{content.Label}' has no LabelKey — it ships English to every non-English viewer");

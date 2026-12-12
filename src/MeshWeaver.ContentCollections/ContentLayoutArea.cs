@@ -342,8 +342,11 @@ public static class ContentLayoutArea
         var extension = Path.GetExtension(filePath).ToLowerInvariant();
 
         // For images, get the raw content and render appropriately
+        // A picture carries the actions packages declare for it (an image editor's "Edit picture"),
+        // above the image; a file without any shows the image alone.
         if (IsImageFile(extension))
-            return RenderImageContent(ioPool, collection, filePath, extension);
+            return WithFileActions(host, collectionName, filePath,
+                RenderImageContent(ioPool, collection, filePath, extension));
 
         // For binary document formats, convert to markdown via IContentTransformer
         if (IsDocumentFile(extension))
@@ -361,6 +364,24 @@ public static class ContentLayoutArea
         return contentStream.Select(content => (UiControl?)(content is null
             ? new MarkdownControl($"File '{filePath}' not found in collection '{collectionName}'")
             : RenderContent(filePath, content, false)));
+    }
+
+    /// <summary>
+    /// <paramref name="view"/> under the row of <see cref="FileAction"/>s the viewer may use on the
+    /// file (<see cref="IFileActionSource"/>), live: an action that appears or goes (a package
+    /// acquired, a grant revoked) redraws the row. With no source registered, or no action, the view
+    /// is returned as it is.
+    /// </summary>
+    internal static IObservable<UiControl?> WithFileActions(
+        LayoutAreaHost host, string collectionName, string filePath, IObservable<UiControl?> view)
+    {
+        if (host.Hub.ServiceProvider.GetService<IFileActionSource>() is not { } source)
+            return view;
+        var actions = source.For(host, host.Hub.Address.ToString()!, collectionName, filePath)
+            .StartWith((IReadOnlyList<FileAction>)[]);
+        return view.CombineLatest(actions, (content, list) => FileActionControls.Row(list) is { } row
+            ? (UiControl?)Controls.Stack.WithWidth("100%").WithVerticalGap(8).WithView(row).WithView(content)
+            : content);
     }
 
     /// <summary>The PDF reader's frame height: viewport-relative, so it fits any screen.</summary>

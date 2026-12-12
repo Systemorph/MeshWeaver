@@ -199,6 +199,27 @@ public record UiContribution
     public const string AppTabContext = "AppTab";
 
     /// <summary>
+    /// The FILE context (<c>File</c>): a contribution here adds an ACTION to a content FILE — "Edit
+    /// picture" on a photo — drawn where the platform shows that file (its own page, the profile
+    /// picture). It is how a package that WORKS ON files (an image editor, a PDF signer) is offered on
+    /// every file it can handle without the platform naming the package (<c>Doc/GUI/FileActions</c>).
+    ///
+    /// <para>The entry is a LINK: <see cref="Href"/> is required and may carry the token
+    /// <c>{file}</c>, replaced by the file's reference <c>{node}/{collection}/{path}</c>, URL-escaped
+    /// (and <c>{node}</c>, the node holding the collection). The resolved href must be portal-internal,
+    /// like every contributed href; <see cref="Area"/> is not used. Gated by
+    /// <see cref="UiContributionGates.FileExtensions"/> on the file's extension, by
+    /// <see cref="RequiredPermission"/> on the node that holds the file (floored at Read — an editor
+    /// declares <c>Update</c>), by <c>AdminOnly</c> and <c>ExcludeViewerHome</c>, and — live, as on the
+    /// <see cref="PersonAppContext"/> lane — by <see cref="UiContributionGates.RequireAddressAccess"/>,
+    /// which shows the action only to a viewer who can read the package at <see cref="Address"/> (inside
+    /// the contribution's own partition). A gate that needs the holding node's SHAPE
+    /// (<c>ExcludePartitionRoot</c>, <c>SyncedOnly</c>, <c>NodeTypes</c>) hides the entry: the lane does
+    /// not read that node, so it narrows. Projected by <c>UiContributionProjection.ProjectFileActions</c>.</para>
+    /// </summary>
+    public const string FileContext = "File";
+
+    /// <summary>
     /// Which menu the entry contributes to: <c>Node</c>, <c>Mesh</c>, <c>Settings</c> (the GLOBAL
     /// settings page), <c>NodeSettings</c> (the PER-NODE settings page), <c>TopBar</c>, <c>AI</c>,
     /// <c>Profile</c>, <c>PersonApp</c>, <c>AppSettings</c> or <c>AppTab</c> (with <see cref="Host"/>) or any key a
@@ -368,8 +389,8 @@ public record UiContributionGates
     /// once the viewer holds it: a Store package is gated (an un-entitled viewer cannot read below
     /// its root), so "may read the embedded address" IS "has acquired the extension", and the answer
     /// follows the viewer's live effective permissions — acquiring the package shows the tab with no
-    /// reload, and a revoked grant hides it again. Consumed ONLY by
-    /// <see cref="UiContribution.PersonAppContext"/> today; on any other context — a
+    /// reload, and a revoked grant hides it again. Consumed by the
+    /// <see cref="UiContribution.PersonAppContext"/> and <see cref="UiContribution.FileContext"/> lanes; on any other context — a
     /// <see cref="UiContribution.ProfileContext"/> section included, although it embeds an Address too
     /// — the gate is inert, and <c>UiContributionSeedValidation</c> reports that, as it reports the
     /// gate on an entry without an Address (nothing to probe).
@@ -379,4 +400,10 @@ public record UiContributionGates
     /// checks for the viewer.</para>
     /// </summary>
     public bool RequireAddressAccess { get; init; }
+
+    /// <summary>
+    /// Only on files with one of these extensions (with the dot, case-insensitive: <c>[".jpg", ".png"]</c>).
+    /// Consumed by the <see cref="UiContribution.FileContext"/> lane; empty/null = every file.
+    /// </summary>
+    public ImmutableList<string>? FileExtensions { get; init; }
 }

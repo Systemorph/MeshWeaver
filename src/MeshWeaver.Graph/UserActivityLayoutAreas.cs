@@ -85,6 +85,14 @@ public static class UserActivityLayoutAreas
     /// </summary>
     public const string EditProfileArea = "EditProfile";
 
+    /// <summary>
+    /// The actions packages declare on the user's PICTURE file (<c>Doc/GUI/FileActions</c> — an image
+    /// editor's "Edit picture"), drawn under the picture on the profile page. Live: it follows the
+    /// node's icon, so a replaced picture gets its own actions, and an icon that is not a file in the
+    /// node's <c>content</c> collection shows none.
+    /// </summary>
+    public const string PictureActionsArea = "PictureActions";
+
     private const string ThinScrollbar = "scrollbar-width: thin; scrollbar-color: rgba(128,128,128,0.3) transparent;";
 
 
@@ -141,7 +149,8 @@ public static class UserActivityLayoutAreas
             .WithView(ResetHomeArea, ResetHome)
             // The polished public profile (read-only showcase) and its owner-only, node-bound editor.
             .WithView(ProfileArea, ProfileAreaView)
-            .WithView(EditProfileArea, EditProfile))
+            .WithView(EditProfileArea, EditProfile)
+            .WithView(PictureActionsArea, PictureActions))
             // Re-enable Edit on the user home (the default node menu HIDES generic Edit on a
             // protected partition root) and add a Reset-to-default item once the owner has
             // authored a Body override.
@@ -1497,6 +1506,25 @@ public static class UserActivityLayoutAreas
     }
 
     /// <summary>
+    /// The <see cref="PictureActionsArea"/>: the file actions on the node's current picture, as a row
+    /// of buttons, or nothing. Re-reads only when the icon changes.
+    /// </summary>
+    public static IObservable<UiControl?> PictureActions(LayoutAreaHost host, RenderingContext _)
+    {
+        if (host.Hub.ServiceProvider.GetService<MeshWeaver.ContentCollections.IFileActionSource>() is not { } source)
+            return Observable.Return<UiControl?>(null);
+        var nodePath = host.Hub.Address.ToString();
+        return host.Workspace.GetMeshNodeStream()
+            .Select(node => MeshNodeImageHelper.ContentFileOf(node?.Icon))
+            .DistinctUntilChanged()
+            .Select(file => file is null
+                ? Observable.Return<UiControl?>(null)
+                : source.For(host, nodePath, MeshWeaver.ContentCollections.ContentCollectionsExtensions.DefaultCollectionName, file)
+                    .Select(MeshWeaver.ContentCollections.FileActionControls.Row))
+            .Switch();
+    }
+
+    /// <summary>
     /// What makes the editor's control TREE differ: whether the node exists, and the pinned paths
     /// the showcase band queries. Every other field is node-bound inside the tree.
     /// </summary>
@@ -1597,16 +1625,20 @@ public static class UserActivityLayoutAreas
                 .WithStyle("color: var(--neutral-foreground-hint); font-size: 0.85rem;")));
 
         // Picture — upload / replace / remove, straight onto MeshNode.Icon.
+        // Under it, the actions packages declare on the picture file (an image editor's "Edit picture").
         container = container.WithView(BuildProfileSection(L("profile.picture"),
-            new NodeImageUploadControl(userPath)
-            {
-                CanEdit = true,
-                DisplayName = displayName,
-                UploadLabel = L("profile.pictureUpload"),
-                ReplaceLabel = L("profile.pictureReplace"),
-                RemoveLabel = L("profile.pictureRemove"),
-                HintText = L("profile.pictureHint", NodeImageUpload.MaxBytes / (1024 * 1024)),
-            }, PictureSectionId));
+            Controls.Stack.WithWidth("100%").WithVerticalGap(8)
+                .WithView(new NodeImageUploadControl(userPath)
+                {
+                    CanEdit = true,
+                    DisplayName = displayName,
+                    UploadLabel = L("profile.pictureUpload"),
+                    ReplaceLabel = L("profile.pictureReplace"),
+                    RemoveLabel = L("profile.pictureRemove"),
+                    HintText = L("profile.pictureHint", NodeImageUpload.MaxBytes / (1024 * 1024)),
+                })
+                .WithView(Controls.LayoutArea(new Address(userPath), PictureActionsArea).WithShowProgress(false)),
+            PictureSectionId));
 
         // Basics — display name (the node's own Name), sign-in email (read-only), language + zone.
         container = container.WithView(BuildProfileSection(L("profile.basics"),
