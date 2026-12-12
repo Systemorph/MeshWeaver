@@ -829,6 +829,13 @@ public static class MeshExtensions
     private const string CreateWriteNotAdmittedKey = "activity.node.create.writeNotAdmitted";
 
     /// <summary>
+    /// The verdict a create gives when its deadline passed while its write still WAITED in a store
+    /// write lane (<see cref="StoreWriteTurn"/>, MeshWeaver#7464): the write was withdrawn before it
+    /// started, so nothing was written.
+    /// </summary>
+    private const string CreateWriteWithdrawnKey = "activity.node.create.writeWithdrawn";
+
+    /// <summary>
     /// The refusal a create gives when one of its creation validators COMPLETED WITHOUT A VERDICT
     /// (#6391) — no verdict is not consent, so the create is refused <c>Unavailable</c>.
     /// </summary>
@@ -1268,6 +1275,10 @@ public static class MeshExtensions
             createProgress.Enter(stage);
             hub.NoteRequestStage(request.Id, $"CREATE_STAGE {stage}");
         }
+        // Whether the store has STARTED this create's write (MeshWeaver#7464). A write still queued
+        // in a store lane when the deadline passes is withdrawn there and answered "nothing was
+        // written" — only a STARTED write leaves the outcome unknown.
+        var writeTurn = new StoreWriteTurn();
 
         // The VERIFIED stored source this create relocates, or null — what the content guard may
         // compare a relocation against (NodeValidationContext.RelocatedFrom). Never the message's
@@ -1600,6 +1611,9 @@ public static class MeshExtensions
                                 // exactly what step 1 answers for a row it could see.
                                 var saveObs = persistence != null
                                     ? persistence.InsertAndPublishCreated(enriched, hub.JsonSerializerOptions, changeFeed)
+                                        // Subscribed under this create's turn, so a store lane it
+                                        // waits in reports queued/started (StoreWriteTurn).
+                                        .TrackStoreWriteTurn(writeTurn)
                                         .SelectMany(inserted =>
                                         {
                                             if (inserted is not false)
@@ -1666,6 +1680,7 @@ public static class MeshExtensions
                     var resultNode = tuple.node;
                     var mode = tuple.mode;
                     emitted = true;
+                    writeTurn.Close();
                     hub.NoteRequestStage(request.Id, $"CREATE_CHAIN_EMITTED mode={mode}");
 
                     // MeshChangeEvent.Created/Updated already published inside the
@@ -1895,8 +1910,36 @@ public static class MeshExtensions
                         return;
                     }
                     hub.NoteRequestStage(request.Id, $"CREATE_CHAIN_ERROR {ex.GetType().Name}");
+                    if (ex is LifecycleVerdictStalledException { Stage: CreateStageWrite } && writeTurn.TryWithdraw())
+                    {
+                        // 🚨 QUEUED, NOT RUNNING: THE OUTCOME IS KNOWN (MeshWeaver#7464). The deadline
+                        // passed while this create's write still waited in a store write lane — behind
+                        // another write of its subtree (a hot row whose statement runs into the
+                        // command timeout), or for a slot of the store's write budget. The lane had
+                        // not invoked it, and TryWithdraw has now made sure it never will (decided
+                        // under the turn's lock against the lane's start check). So nothing was
+                        // written, and "reached no verdict — read the target before retrying" would
+                        // be false modesty that makes every caller pay a read: the 12-08 stall's row
+                        // never landed. Unavailable, retry is safe — the admission refusal's answer.
+                        writeTurn.Close();
+                        hub.NoteRequestStage(request.Id, $"CREATE_STAGE {CreateStageWrite} withdrawn");
+                        logger.LogWarning(
+                            "[CreateNode] REFUSED {Path}: its write still waited in the store's write lane when the {Budget}s deadline passed — withdrawn before it started, nothing was written; the caller may retry",
+                            node.Path, createBudget.TotalSeconds);
+                        var seconds = createBudget.TotalSeconds.ToString("0", System.Globalization.CultureInfo.InvariantCulture);
+                        Respond(CreateNodeResponse.FailWith(
+                            LocalizableText.Keyed(
+                                $"Creating '{node.Path}' did not start: its write was still waiting for its turn in the store "
+                                + $"when the {seconds}s deadline passed, so it was withdrawn and nothing was written. Retrying is safe.",
+                                CreateWriteWithdrawnKey,
+                                ("path", node.Path), ("seconds", seconds)),
+                            NodeCreationRejectionReason.Unavailable));
+                        return;
+                    }
+                    writeTurn.Close();
                     if (ex is LifecycleVerdictStalledException stalled)
                     {
+                        hub.NoteRequestStage(request.Id, $"CREATE_STORE_WRITE {writeTurn.State}");
                         // 🚨 A LEG THAT WENT SILENT DECIDED NOTHING. Unavailable — "not evaluated,
                         // retry is meaningful" (#1446) — and never ValidationFailed, which would tell
                         // the caller their request was wrong because some read never answered. Error
