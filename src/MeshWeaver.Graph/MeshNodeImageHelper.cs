@@ -337,6 +337,23 @@ public static partial class MeshNodeImageHelper
     }
 
     /// <summary>
+    /// The file in the node's own <c>content</c> collection that <paramref name="icon"/> points at —
+    /// <c>picture/3f2a….png</c> for <c>content:picture/3f2a….png</c> (or the bare
+    /// <c>content/…</c> form) — or null when the icon is anything else (an emoji, a URL, inline SVG, a
+    /// Fluent icon name). The same two forms <see cref="ResolveContentPath"/> reads. Pure.
+    /// </summary>
+    /// <param name="icon">A node's <see cref="MeshNode.Icon"/>.</param>
+    public static string? ContentFileOf(string? icon)
+    {
+        if (string.IsNullOrEmpty(icon))
+            return null;
+        foreach (var prefix in new[] { "content:", "content/" })
+            if (icon.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return icon[prefix.Length..].Trim('/') is { Length: > 0 } file ? file : null;
+        return null;
+    }
+
+    /// <summary>
     /// A Fluent icon name is purely ASCII letters starting with uppercase (e.g., "Chat", "ArrowLeft").
     /// </summary>
     public static bool IsFluentIconName(string value)

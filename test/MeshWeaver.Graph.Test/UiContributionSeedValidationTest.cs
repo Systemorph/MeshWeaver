@@ -59,6 +59,8 @@ public class UiContributionSeedValidationTest
                     Context = context,
                     // An AppSettings or AppTab tab must name its host app (a hostless one renders nowhere).
                     Host = context is UiContribution.AppSettingsContext or UiContribution.AppTabContext ? "Admin" : null,
+                    // A File action is a link: it must carry an Href.
+                    Href = context == UiContribution.FileContext ? "/Admin/{file}" : null,
                 })])));
         Assert.Contains(UiContribution.SettingsContext, UiContributionSeedValidation.PlatformContexts);
         Assert.Contains(UiContribution.NodeSettingsContext, UiContributionSeedValidation.PlatformContexts);

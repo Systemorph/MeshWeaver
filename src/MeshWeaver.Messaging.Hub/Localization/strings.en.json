@@ -244,6 +244,7 @@
   "node.icon.none": "No icon",
   "node.icon.generating": "Generating…",
   "content.downloadPdf": "Download PDF",
+  "content.editPicture": "Edit picture",
   "content.insertedFrom": "This is text inserted from {0}",
   "content.navigateTo": "Navigate to {0}",
   "node.types.ownType": "Type of this node",
