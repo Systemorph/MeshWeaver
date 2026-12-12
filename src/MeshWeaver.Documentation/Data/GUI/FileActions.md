@@ -11,7 +11,7 @@ A **file action** is a button the platform draws next to a content file. It lead
 
 | Surface | What is shown |
 |---|---|
-| A file's own page (`/{node}/{collection}/{path}`, and the `$Content` area) | The actions above the picture. |
+| A file's own page (`/{node}/{collection}/{path}`, and the `$Content` area) | The actions above the file, for every kind (picture, PDF, document, text). |
 | The profile page (`/{user}/EditProfile`) | The actions for the current profile picture, under the upload control. The `PictureActions` area on the user node follows the node's icon live. |
 
 Each surface asks `IFileActionSource.For(host, nodePath, collection, filePath)` and draws the answer with `FileActionControls.Row`. The answer is live: acquiring the package, or losing a grant, redraws the row.

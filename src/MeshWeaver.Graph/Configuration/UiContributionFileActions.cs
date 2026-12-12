@@ -84,7 +84,7 @@ internal sealed class UiContributionFileActions : IFileActionSource
     }
 
     private static string Key(IReadOnlyList<UiContributionProjection.FileActionEntry> entries)
-        => string.Join('\n', entries.Select(e => $"{e.Id}|{e.Href}|{e.Label}|{e.LabelKey}|{e.Icon}|{e.AccessAddress}"));
+        => string.Join('\n', entries.Select(e => $"{e.Id}|{e.Href}|{e.Label}|{e.LabelKey}|{e.Icon}|{e.AccessAddress}|{e.Order}|{e.RequiredPermission}"));
 
     private static string Label(LayoutAreaHost host, UiContributionProjection.FileActionEntry entry)
         => entry.LabelKey is { Length: > 0 } key && LocalizationCatalog.ContainsKey(key) ? host.Localize(key) : entry.Label;

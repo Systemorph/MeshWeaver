@@ -337,16 +337,19 @@ public static class ContentLayoutArea
     /// </summary>
     internal static IObservable<UiControl?> RenderFile(
         LayoutAreaHost host, ContentCollection collection, string collectionName, string filePath)
+        // Every file carries the actions packages declare for its kind (an image editor's "Edit
+        // picture", a PDF signer), above the file; a file without any shows alone.
+        => WithFileActions(host, collectionName, filePath, RenderFileView(host, collection, collectionName, filePath));
+
+    private static IObservable<UiControl?> RenderFileView(
+        LayoutAreaHost host, ContentCollection collection, string collectionName, string filePath)
     {
         var ioPool = GetIoPool(host.Hub);
         var extension = Path.GetExtension(filePath).ToLowerInvariant();
 
         // For images, get the raw content and render appropriately
-        // A picture carries the actions packages declare for it (an image editor's "Edit picture"),
-        // above the image; a file without any shows the image alone.
         if (IsImageFile(extension))
-            return WithFileActions(host, collectionName, filePath,
-                RenderImageContent(ioPool, collection, filePath, extension));
+            return RenderImageContent(ioPool, collection, filePath, extension);
 
         // For binary document formats, convert to markdown via IContentTransformer
         if (IsDocumentFile(extension))
@@ -377,7 +380,7 @@ public static class ContentLayoutArea
     {
         if (host.Hub.ServiceProvider.GetService<IFileActionSource>() is not { } source)
             return view;
-        var actions = source.For(host, host.Hub.Address.ToString()!, collectionName, filePath)
+        var actions = source.For(host, host.Hub.Address.ToString(), collectionName, filePath)
             .StartWith((IReadOnlyList<FileAction>)[]);
         return view.CombineLatest(actions, (content, list) => FileActionControls.Row(list) is { } row
             ? (UiControl?)Controls.Stack.WithWidth("100%").WithVerticalGap(8).WithView(row).WithView(content)
