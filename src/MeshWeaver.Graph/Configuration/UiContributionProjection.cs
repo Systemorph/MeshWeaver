@@ -314,6 +314,110 @@ internal static class UiContributionProjection
         IReadOnlyList<(string Id, string? Address, string Area, int Order, Permission RequiredPermission)> areas, Permission permissions)
         => permissions.HasFlag(Permission.Read) ? FilterInboxAreas(areas, permissions) : [];
 
+    /// <summary>One projected <see cref="UiContribution.FileContext"/> entry, before the live gates.</summary>
+    /// <param name="Id">URL-safe id from the contribution's path.</param>
+    /// <param name="Label">The declared label (the caller localizes <paramref name="LabelKey"/>).</param>
+    /// <param name="LabelKey">The declared label key, or null.</param>
+    /// <param name="Icon">The declared icon, or null.</param>
+    /// <param name="Href">The resolved, portal-internal href.</param>
+    /// <param name="Order">The sort order.</param>
+    /// <param name="RequiredPermission">The floor on the node that holds the file.</param>
+    /// <param name="AccessAddress">The address the viewer must be able to read (RequireAddressAccess), or null.</param>
+    public sealed record FileActionEntry(
+        string Id, string Label, string? LabelKey, string? Icon, string Href, int Order,
+        Permission RequiredPermission, string? AccessAddress);
+
+    /// <summary>The token a File action's <see cref="UiContribution.Href"/> carries for the file's reference.</summary>
+    internal const string FileToken = "{file}";
+
+    /// <summary>
+    /// The reference a <see cref="FileToken"/> stands for — <c>{node}/{collection}/{path}</c>, slashes
+    /// trimmed — the shape the platform's content resolver reads. Pure.
+    /// </summary>
+    /// <param name="nodePath">The node that holds the collection.</param>
+    /// <param name="collection">The collection name.</param>
+    /// <param name="filePath">The file's path in the collection.</param>
+    public static string FileReference(string nodePath, string collection, string filePath)
+        => $"{nodePath.Trim('/')}/{collection.Trim('/')}/{filePath.Trim('/')}";
+
+    /// <summary>
+    /// Projects the catalog's <see cref="UiContribution.FileContext"/> entries into the actions offered
+    /// on ONE file. Gates, all enforced here: the context, a declared Href that resolves portal-internal
+    /// once <c>{file}</c> and <c>{node}</c> are substituted (both URL-escaped), the file's extension
+    /// against <see cref="UiContributionGates.FileExtensions"/>, <c>AdminOnly</c> and
+    /// <c>ExcludeViewerHome</c> against the holding node's path, and the partition rule on a declared
+    /// <see cref="UiContribution.Address"/>. 🚨 A gate that needs the holding node's SHAPE drops the
+    /// entry — this lane never reads that node, so missing evidence narrows. The permission floor and the
+    /// address probe are carried for the live fold. Pure.
+    /// </summary>
+    /// <param name="contributions">The catalog snapshot.</param>
+    /// <param name="nodePath">The node that holds the collection.</param>
+    /// <param name="collection">The collection name.</param>
+    /// <param name="filePath">The file's path in the collection.</param>
+    /// <param name="isAdmin">Whether the viewer is a platform admin.</param>
+    /// <param name="viewerId">The viewer's id, for the viewer-home gate.</param>
+    public static IReadOnlyList<FileActionEntry> ProjectFileActions(
+        IReadOnlyList<(MeshNode Node, UiContribution Content)> contributions,
+        string nodePath,
+        string collection,
+        string filePath,
+        bool isAdmin,
+        string? viewerId)
+    {
+        var extension = System.IO.Path.GetExtension(filePath);
+        var reference = Uri.EscapeDataString(FileReference(nodePath, collection, filePath));
+        var actions = new List<FileActionEntry>();
+        foreach (var (node, contribution) in contributions)
+        {
+            if (contribution.Context != UiContribution.FileContext)
+                continue;
+            if (contribution.Href is not { Length: > 0 } template)
+                continue;
+            var gates = contribution.Gates;
+            if (gates?.FileExtensions is { Count: > 0 } extensions
+                && !extensions.Any(e => string.Equals(NormalizeExtension(e), extension, StringComparison.OrdinalIgnoreCase)))
+                continue;
+            if (NeedsNodeShape(gates))
+                continue;
+            if (!PassesNodeGates(gates, nodePath, menuNode: null, isAdmin, viewerId))
+                continue;
+            var address = contribution.Address is { Length: > 0 } declared ? declared.Trim('/') : null;
+            if (address is not null && !IsInContributorsPartition(address, node.Path))
+                continue;
+            if (gates?.RequireAddressAccess == true && address is null)
+                continue;
+            var href = ResolveHref(template.Replace(FileToken, reference, StringComparison.Ordinal), nodePath);
+            if (href is null)
+                continue;
+            var id = System.Buffers.Text.Base64Url.EncodeToString(System.Text.Encoding.UTF8.GetBytes(node.Path ?? template));
+            actions.Add(new FileActionEntry(
+                id,
+                contribution.Label ?? node.Name ?? node.Id ?? template,
+                contribution.LabelKey,
+                contribution.Icon,
+                href,
+                contribution.Order,
+                RequiredPermissionFloor(contribution),
+                gates?.RequireAddressAccess == true ? address : null));
+        }
+        return [.. actions.OrderBy(a => a.Order).ThenBy(a => a.Id, StringComparer.Ordinal)];
+    }
+
+    /// <summary>
+    /// The File actions the viewer's LIVE permissions on the holding node allow: none without Read, else
+    /// those whose floor the viewer holds. Pure.
+    /// </summary>
+    /// <param name="actions">The projected actions.</param>
+    /// <param name="permissions">The viewer's effective permissions on the node that holds the file.</param>
+    public static IReadOnlyList<FileActionEntry> FilterFileActions(IReadOnlyList<FileActionEntry> actions, Permission permissions)
+        => permissions.HasFlag(Permission.Read) ? [.. actions.Where(a => permissions.HasFlag(a.RequiredPermission))] : [];
+
+    private static string NormalizeExtension(string extension)
+    {
+        var trimmed = extension.Trim();
+        return trimmed.StartsWith('.') ? trimmed : "." + trimmed;
+    }
+
     /// <summary>Whether <paramref name="gates"/> can only be decided on the anchoring node's SHAPE. Pure.</summary>
     private static bool NeedsNodeShape(UiContributionGates? gates)
         => gates is not null && (gates.ExcludePartitionRoot || gates.SyncedOnly || gates.NodeTypes is { Count: > 0 });

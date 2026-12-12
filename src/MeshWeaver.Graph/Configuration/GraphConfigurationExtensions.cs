@@ -142,6 +142,8 @@ public static class GraphConfigurationExtensions
             // Doc/Architecture/ActionLinkContracts.
             builder.AddActionHandlerRuleType();
             builder.ConfigureServices(s => s.AddSingleton<UiContributionCatalog>());
+            // Actions packages declare on content FILES (UiContribution, context File) — Doc/GUI/FileActions.
+            builder.ConfigureServices(s => s.AddSingleton<MeshWeaver.ContentCollections.IFileActionSource, UiContributionFileActions>());
             // Tabs one package contributes to another package's catalog app (UiContribution, context AppTab).
             builder.ConfigureServices(s => s.AddSingleton<ICatalogAppContributions, CatalogAppContributions>());
             // The inbox's own item handlers — what Delete and Undo mean for the two item types
