@@ -69,6 +69,10 @@ public sealed class StoreWriteTurn
     {
         lock (_gate)
         {
+            // 🚨 A WITHDRAWN turn still COUNTS a new entry, deliberately: only a counted entry asks
+            // TryStart, which refuses it. Refusing the entry here would let it run UNTRACKED — a write
+            // of an operation that already answered "nothing was written". Only CLOSE stops counting
+            // (the operation has its verdict and was not withdrawn).
             if (_closed)
                 return false;
             _queued++;
