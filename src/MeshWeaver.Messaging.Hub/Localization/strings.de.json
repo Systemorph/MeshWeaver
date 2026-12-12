@@ -244,6 +244,7 @@
   "node.icon.none": "Kein Symbol",
   "node.icon.generating": "Wird erzeugt…",
   "content.downloadPdf": "PDF herunterladen",
+  "content.editPicture": "Bild bearbeiten",
   "content.insertedFrom": "Dieser Text ist eingefügt aus {0}",
   "content.navigateTo": "Zu {0} wechseln",
   "node.types.ownType": "Typ dieses Knotens",

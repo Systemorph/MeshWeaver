@@ -30,7 +30,7 @@ An action is a `UiContribution` node with `context: "File"`, in the package's ow
     "$type": "UiContribution",
     "context": "File",
     "label": "Edit picture",
-    "labelKey": "imageEditor.editPicture",
+    "labelKey": "content.editPicture",
     "icon": "✏️",
     "href": "/ImageEditor/Home/Open/{file}",
     "address": "ImageEditor",
