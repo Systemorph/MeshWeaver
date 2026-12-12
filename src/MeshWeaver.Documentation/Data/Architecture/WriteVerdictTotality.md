@@ -955,7 +955,8 @@ Other partitions never wait behind one partition's queue.
 and a flood larger than `budget ÷ per-write cost` is still partly refused — now with a known outcome,
 promptly, instead of an unknown one at the deadline. It does not re-drive the refused creates; the
 caller decides whether to retry. And a write that was ADMITTED and then goes silent in the store is
-still answered by the deadline at stage `write`, as before.
+answered by the deadline at stage `write` — as "nothing was written" when it was still queued in the
+store's lane (next section), as "outcome unknown" when the store had started it.
 
 Pinned by `BulkCreateFloodGetsAKnownOutcomeTest` (MeshWeaver.Hosting.Test): 1,000 creates posted at
 once into one partition whose store commits one insert per 10 ms against a 3 s budget. Before the fix
@@ -964,6 +965,43 @@ partition's inserts at once; after it, none stalls, every refusal is `Unavailabl
 written", the store holds at most 8, every Ok row is stored and no refused one is, the partition still
 commits about 170 rows, and a create into another partition during the flood succeeds.
 `CreateWriteAdmissionTest` pins the gate itself on a virtual clock.
+
+### Queued in the store at the deadline: withdrawn, nothing written (#7464)
+
+**The residual.** After the flood fix, the creates that still ended "reached no verdict — stalled at
+stage `write`" were SINGLE ones (2026-12-08 … 12-11): a webhook inbox create on the control instance,
+a feedback event, a usage or budget record on a portal — admitted, then QUEUED in the store's write
+lane behind a hot row whose statement ran into the 30 s command timeout, or waiting for a slot of the
+store's write budget on a saturated process. When the deadline disposed the chain, the lane withdrew
+the write before it ran — on 12-08 the row never landed — but the handler could not tell a queued
+write from a running one and answered "outcome unknown, read the target before retrying".
+
+**The rule.** The create subscribes its insert under a `StoreWriteTurn`
+(`MeshWeaver.Mesh.Threading`), the ambient tracker a `SerialWriteLane` reports to: QUEUED when the
+write enters a lane, STARTED when the lane invokes its leaf. When the deadline fires at stage `write`
+and the turn is still QUEUED, `TryWithdraw` — decided under one lock against the lane's start check —
+guarantees the lane never runs it, and the create is answered `Unavailable`,
+`activity.node.create.writeWithdrawn`: "its write was still waiting for its turn in the store … it was
+withdrawn and nothing was written. Retrying is safe." Logged at Warning as `[CreateNode] REFUSED …
+withdrawn before it started`. Only a write the lane had STARTED (`CREATE_STORE_WRITE Started` on the
+fate trail) keeps the "reached no verdict" answer, because it may have committed — and a write that
+never reached a lane (a store with no lane, a write routed to another hub, so the ambient context did
+not travel) keeps it too (`CREATE_STORE_WRITE NotQueued`): the turn degrades to the old answer, never
+to a false "nothing was written".
+
+**What it does not do.** It does not make the hot row's write faster or the queue shorter — that is
+the store's own lane layout (one lane per top-level subtree in the Postgres backend) and the row's
+size. It turns the unknown outcome of a write that never started into a known one, so a caller can
+retry without a read, and the Error line `stalled at stage write` is left to writes that genuinely ran
+past their budget.
+
+Pinned by `QueuedCreateWriteIsWithdrawnTest` (MeshWeaver.Hosting.Test): a create queued behind a 6 s
+hot-row write against a 3 s budget is answered `Unavailable` "nothing was written" (before the fix:
+"reached no verdict … stage 'write'"), the path is absent after the hot write released the lane, the
+lane never invoked the withdrawn insert, and the retry commits; the control — a create whose own
+insert runs past the deadline — is still answered "reached no verdict" and its row lands.
+`StoreWriteTurnTest` pins the turn on a real lane: queued → withdrawn → never invoked; started →
+never withdrawn; never queued → never withdrawn; a closed turn tracks nothing.
 
 ## What this is NOT
 

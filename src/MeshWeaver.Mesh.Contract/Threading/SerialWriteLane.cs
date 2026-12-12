@@ -101,6 +101,11 @@ public sealed class SerialWriteLane : IDisposable
             // under whichever AccessContext that flow carried (none, or another caller's). The
             // AccessContext lives in AsyncLocals, which the ExecutionContext carries.
             var context = ExecutionContext.Capture();
+            // The operation this write belongs to, when it subscribed under one (StoreWriteTurn):
+            // told when the write is queued and asked before its leaf runs, so a caller whose
+            // deadline passed while the write still waited here can withdraw it with a TRUE
+            // "nothing was written" (MeshWeaver#7464).
+            var turn = StoreWriteTurn.Current is { } ambient && ambient.TryEnterQueue() ? ambient : null;
             var pending = new PendingWrite(isDelete);
             var cancel = new CancellationTokenSource();
             Interlocked.Increment(ref _waiting);
@@ -110,7 +115,7 @@ public sealed class SerialWriteLane : IDisposable
             var item = Observable.Create<Unit>(laneObserver =>
             {
                 IDisposable started = Disposable.Empty;
-                RunIn(context, () => started = Start(io, observer, pending, cancel, context).Subscribe(laneObserver));
+                RunIn(context, () => started = Start(io, observer, pending, cancel, context, turn).Subscribe(laneObserver));
                 return started;
             });
             lock (_publish)
@@ -160,7 +165,7 @@ public sealed class SerialWriteLane : IDisposable
     /// </summary>
     private IObservable<Unit> Start<T>(
         Func<CancellationToken, Task<T>> io, IObserver<T> observer, PendingWrite pending,
-        CancellationTokenSource cancel, ExecutionContext? context)
+        CancellationTokenSource cancel, ExecutionContext? context, StoreWriteTurn? turn)
     {
         // Given up while queued: it already left the counters, nothing runs, the lane moves on.
         if (!pending.TryLeaveQueue())
@@ -214,6 +219,12 @@ public sealed class SerialWriteLane : IDisposable
                 {
                     // The slot is granted. Claim the turn for EXECUTION — or, when the caller already
                     // abandoned it, do not invoke the delegate at all.
+                    // 🚨 Asked FIRST, under the turn's lock: an operation that withdrew this write
+                    // (its deadline passed while it waited here) has already answered "nothing was
+                    // written", so the leaf must not run — the caller is gone or going, and the
+                    // canceled outcome only ends the turn.
+                    if (turn is not null && !turn.TryStart())
+                        return Task.FromCanceled<T>(new CancellationToken(canceled: true));
                     if (!pending.TryExecute())
                         return Task.FromCanceled<T>(new CancellationToken(canceled: true));
                     Volatile.Write(ref _headIsDelete, pending.IsDelete ? 1 : 0);
