@@ -177,18 +177,30 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
         ImmutableDictionary<string, TrackedRegistry>.Empty.WithComparers(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// The ledger write channel: every state change signals it, and the writes run ONE AT A TIME
-    /// (<c>Concat</c>), each projecting the state as it stands when the write starts — so a drain
-    /// completing while a boot pass is still recording another registry can never land an older
-    /// snapshot over a newer one. Serialization through Rx, never a lock
-    /// (Doc/Architecture/RemovingHandWovenGates).
+    /// The ledger write channel: every mark signals it, and the writes run ONE AT A TIME, each
+    /// applying the marks queued when it starts to the ledger node's live entry
+    /// (<see cref="WriteLedger"/>) — so a drain completing while a boot pass is still recording
+    /// another registry can never land an older entry over a newer one. Serialization through Rx,
+    /// never a lock (Doc/Architecture/RemovingHandWovenGates).
     /// </summary>
     // Mark(...) is reached from the boot pass AND from a feed read on another thread; the helper
     // serialises those signals and owns the write queue. Coalesced (#7464): one write in flight and
-    // at most one owed behind it, because every write projects the WHOLE state — a burst of marks
-    // during a publish wave used to queue one identical write per mark into the install-records
-    // partition's write lane.
+    // at most one owed behind it, because one write applies EVERY queued mark — a burst of marks
+    // during a publish wave used to queue one write per mark into the install-records partition's
+    // write lane.
     private readonly CoalescedSnapshotWrites ledgerDirty;
+
+    /// <summary>The marks not yet written to the ledger node, oldest first (#7464). Each write
+    /// applies them to the node's live entry and removes them once written; a failed write keeps
+    /// them for the next one, so no mark is dropped by a failure.</summary>
+    private ImmutableList<LedgerMark> pendingMarks = ImmutableList<LedgerMark>.Empty;
+
+    /// <summary>Set once this process has seen the ledger node exist (it is never deleted), so the
+    /// existence read happens once per process.</summary>
+    private int ledgerExists;
+
+    private static readonly TimeSpan LedgerReadBudget = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan LedgerWriteBudget = TimeSpan.FromSeconds(60);
 
     private sealed record TrackedRegistry(PluginRegistryReference Registry, RegistryReconcileEntry Entry);
 
@@ -619,24 +631,42 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             // safety-net pass (or never comes, where that interval is disabled).
             reconcile = OnLane(() => ReconcileModule(registry, published.Package)
                 .LastOrDefaultAsync()
-                .SelectMany(_ => RetryHeldNodeTypes(registry, published.Package))
-                .Do(_ => Mark(registry, entry => entry with
+                .SelectMany(_ => RetryHeldNodeTypes(registry, published.Package)));
+        }
+
+        // 🚨 ONE replica records the broadcast on the ledger, not every replica (#7464). Every
+        // replica's inbox watch sees the same delivery and each reconciles it for its own process,
+        // so marking after the reconcile wrote the installation's one ledger node once PER REPLICA
+        // within seconds of each other — the cross-replica conflict and stale-write retries this
+        // issue counted. The delete's own verdict picks the writer: only the replica whose delete
+        // removed the delivery marks (DeleteNode answers false when it was already gone). A delete
+        // that FAILED marks too — this replica did reconcile, and the delivery stays for the next boot.
+        void MarkBroadcast()
+        {
+            if (registry is not null && published is not null)
+                Mark(registry, entry => entry with
                 {
                     LastReconciledAt = DateTimeOffset.UtcNow,
                     LastReconciledVia = RegistryReconcileEntry.ViaBroadcast,
-                })));
+                });
         }
 
         // The delete is the acknowledgement — after the reconcile, so a process dying mid-pass
         // leaves the delivery for the next boot rather than losing it. A failed delete costs one
         // repeated pass at the next boot (the decision is idempotent), never a lost event.
         return reconcile.SelectMany(_ => access.RunAsSystem(() => meshService.DeleteNode(node.Path))
+            .Do(removed =>
+            {
+                if (removed)
+                    MarkBroadcast();
+            })
             .Select(_ => Unit.Default)
             .Catch((Exception ex) =>
             {
                 logger.LogWarning(ex,
                     "[RegistryUpdate] could not delete the drained delivery {Path}; it is re-examined "
                     + "at the next boot.", node.Path);
+                MarkBroadcast();
                 return Observable.Return(Unit.Default);
             }));
     }
@@ -1099,37 +1129,99 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             .LastAsync();
     }
 
-    /// <summary>Applies <paramref name="mutate"/> to the registry's entry (creating it on first sight)
-    /// and signals the ledger channel.</summary>
-    private void Mark(PluginRegistryReference registry, Func<RegistryReconcileEntry, RegistryReconcileEntry> mutate)
+    /// <summary>Applies <paramref name="mutate"/> to the registry's entry in this process's state
+    /// (creating it on first sight), queues the same mutation for the ledger node, and signals the
+    /// ledger channel.</summary>
+    internal void Mark(PluginRegistryReference registry, Func<RegistryReconcileEntry, RegistryReconcileEntry> mutate)
     {
         var key = Key(registry.Url);
         ImmutableInterlocked.AddOrUpdate(
             ref tracked,
             key,
-            _ => new TrackedRegistry(registry, mutate(new RegistryReconcileEntry
-            {
-                Url = key,
-                Name = DisplayName(registry),
-                Ref = EffectiveRef(registry.Ref),
-            })),
+            _ => new TrackedRegistry(registry, mutate(SeedEntry(registry))),
             (_, current) => current with { Entry = mutate(current.Entry) });
-        if (!subscriptions.IsDisposed)
-            ledgerDirty.Signal();
+        if (subscriptions.IsDisposed)
+            return;
+        // Queued BEFORE the signal: the channel reads its count before it reads this list.
+        ImmutableInterlocked.Update(ref pendingMarks,
+            marks => marks.Add(new LedgerMark(key, DisplayName(registry), EffectiveRef(registry.Ref), mutate)));
+        ledgerDirty.Signal();
     }
 
-    /// <summary>Projects the in-memory state onto the ledger node — a full snapshot, written as
-    /// System (the install-records partition is System-owned), after making sure that partition is
-    /// provisioned, because a consumer can be configured with a registry before anything from it
-    /// is installed.</summary>
+    /// <summary>Ledger marks queued and not yet written. Diagnostic and test reading only.</summary>
+    internal int PendingLedgerMarks => Volatile.Read(ref pendingMarks).Count;
+
+    private static RegistryReconcileEntry SeedEntry(PluginRegistryReference registry) => new()
+    {
+        Url = Key(registry.Url),
+        Name = DisplayName(registry),
+        Ref = EffectiveRef(registry.Ref),
+    };
+
+    /// <summary>
+    /// Applies the queued marks to the ledger node AS IT STANDS ON ITS OWNER — through the node's
+    /// own stream (<c>GetMeshNodeStream(path).Update</c>), written as System (the install-records
+    /// partition is System-owned).
+    ///
+    /// <para>🚨 <b>Never a projection of this process's state (#7464).</b> This used to write a FULL
+    /// SNAPSHOT of <see cref="tracked"/> with <c>CreateOrUpdateNode</c>. Every replica of a portal
+    /// runs this service and holds its OWN <see cref="tracked"/>, seeded empty at its boot, so every
+    /// replica wrote its own whole view over the one node: the last writer's view won the entry, a
+    /// booting replica's first mark (the "attempted" mark of <see cref="ReconcileRegistry"/>) put
+    /// back a BARE entry — no <c>Served</c>, no <c>UndeliveredModules</c>, no
+    /// <c>LastReconciledAt</c> — until its pass ended, and two replicas writing within the mirror's
+    /// lag answered each other with a refused <c>updatedAt</c>, a Conflict NACK and a re-applied
+    /// snapshot. Now a write carries only what THIS process changed: each mark is re-applied to the
+    /// live entry, so a field another replica recorded survives, a mark that changes nothing writes
+    /// nothing, and a conflict re-runs the marks against the newer state instead of re-asserting an
+    /// older one.</para>
+    /// </summary>
     private IObservable<Unit> WriteLedger()
     {
-        var snapshot = tracked;
+        var marks = Volatile.Read(ref pendingMarks);
+        if (marks.IsEmpty)
+            return Observable.Return(Unit.Default);
         var meshService = hub.ServiceProvider.GetService<IMeshService>();
         if (meshService is null)
             return Observable.Return(Unit.Default);
         var access = hub.ServiceProvider.GetService<AccessService>();
 
+        return access.RunAsSystem(() => PackageInstaller
+                .EnsurePartitionsProvisioned(hub, PackageInstaller.InstalledPartition)
+                .SelectMany(_ => Volatile.Read(ref ledgerExists) != 0
+                    ? Observable.Return(true)
+                    : hub.GetMeshNode(LedgerPath, LedgerReadBudget).Take(1).Select(node => node is not null))
+                .SelectMany(exists => exists
+                    ? ApplyToLiveLedger(marks)
+                    : CreateLedger(meshService, marks)))
+            .Do(_ =>
+            {
+                Volatile.Write(ref ledgerExists, 1);
+                // Only this channel removes, one write at a time, and Mark only appends — so the
+                // first marks.Count entries are exactly the ones this write applied.
+                ImmutableInterlocked.Update(ref pendingMarks, queued => queued.RemoveRange(0, marks.Count));
+            });
+    }
+
+    private IObservable<Unit> ApplyToLiveLedger(ImmutableList<LedgerMark> marks) =>
+        hub.GetMeshNodeStream(LedgerPath)
+            .Update(node =>
+            {
+                var next = RegistryReconcileLedgerMarks.Apply(
+                    node.ContentAs<RegistryReconcileLedger>(hub.JsonSerializerOptions), marks, DateTimeOffset.UtcNow);
+                // Unchanged ⇒ the same node back, which the stream recognises as a no-op and does
+                // not post at all.
+                return next is null ? node : node with { Content = next };
+            })
+            .Take(1)
+            .DefaultIfEmpty()
+            .Timeout(LedgerWriteBudget)
+            .Select(_ => Unit.Default);
+
+    /// <summary>The first write on an installation that has no ledger yet (the existence read
+    /// answered none).</summary>
+    private IObservable<Unit> CreateLedger(IMeshService meshService, ImmutableList<LedgerMark> marks)
+    {
         // Satellite(): MainNode = the Plugins partition root, not the ledger's own path (#2383) —
         // bookkeeping that points at itself IS a main node by the catalog's definition and would be
         // listed as partition CONTENT and put in mesh-wide search.
@@ -1138,22 +1230,15 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             Name = "Registry reconcile ledger",
             NodeType = LedgerNodeType,
             State = MeshNodeState.Active,
-            Content = new RegistryReconcileLedger
-            {
-                Registries = snapshot.Values
-                    .Select(t => t.Entry)
-                    .OrderBy(e => e.Url, StringComparer.OrdinalIgnoreCase)
-                    .ToImmutableList(),
-                UpdatedAt = DateTimeOffset.UtcNow,
-            },
+            Content = RegistryReconcileLedgerMarks.Seed(marks, DateTimeOffset.UtcNow),
         };
-        return access.RunAsSystem(() => PackageInstaller
-            .EnsurePartitionsProvisioned(hub, PackageInstaller.InstalledPartition)
-            .SelectMany(_ => meshService.CreateOrUpdateNode(node))
-            .Select(_ => Unit.Default));
+        // CREATE, never upsert: a read that missed an existing ledger (a budget run out, a replica
+        // racing this one to the first write) must not put this replica's entries over it. The
+        // create is refused, the marks stay queued, and the next write reads again.
+        return meshService.CreateNode(node).Select(_ => Unit.Default);
     }
 
-    private static string Key(string? url) => (url ?? "").Trim().TrimEnd('/');
+    internal static string Key(string? url) => (url ?? "").Trim().TrimEnd('/');
 
     /// <summary>
     /// Whether a broadcast's <see cref="ModulePublished.Registry"/> names a configured registry:
