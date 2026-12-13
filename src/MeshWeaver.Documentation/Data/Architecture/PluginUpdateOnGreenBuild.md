@@ -301,7 +301,7 @@ Two things now happen instead, and neither is a clock:
    — the same surface `StartupErrorNotifier` uses for a degraded boot — naming the registry and
    pointing at that ledger.
 
-   🚨 **The ledger is written as a full snapshot, and the writes are COALESCED** (#7464): one
+   🚨 **The ledger's writes are COALESCED** (#7464): one
    write in flight and at most one owed behind it, however many marks arrive meanwhile
    (`CoalescedSnapshotWrites`). It used to be written once per mark through a `Concat`, and every
    write queued behind a running one projected the same state again. A publish wave marks the
@@ -311,6 +311,23 @@ Two things now happen instead, and neither is a clock:
    no verdict within 30 s and the next was withdrawn unwritten, while the ledger itself logged
    write-queue advances without hand-off and stale-write refusals. Pinned by
    `ABurstOfLedgerMarksWritesOneSnapshotTest`.
+   🚨 **Every replica writes the ONE ledger node, so a write carries MARKS, never a snapshot**
+   (#7464). Each replica of a portal runs its own reconciler with its own in-memory state, seeded
+   empty at its boot. When each wrote that state as a full snapshot (`CreateOrUpdateNode`), the last
+   replica's view won the entry; a booting replica's first mark (the "attempted" mark) put back a
+   bare entry with no `Served`, no `UndeliveredModules` and no `LastReconciledAt` until its pass
+   ended; and two replicas writing within the mirror's lag answered each other with
+   `[MergeGuard] … refused stale/reordered cross-hub write to 'updatedAt'` plus
+   `[UpdateRemote] OWNER_NACK_REENQUEUE … code=Conflict` (24 h on 2026-12-13: 36 such lines on the
+   cloud instance, 38 on the public instance). Now each mark is queued and the coalesced write
+   re-applies the queued marks to the LIVE entry through the node's own stream
+   (`GetMeshNodeStream(LedgerPath).Update`, `RegistryReconcileLedgerMarks.Apply`): a field another
+   replica recorded survives, a mark that changes nothing writes nothing, a conflict re-runs the
+   marks against the newer state, and a failed write keeps its marks for the next one. The
+   module-published broadcast is marked by ONE replica — the one whose delete of the delivery
+   removed it (`DeleteNode` answers `false` when another replica already had) — because every
+   replica drains every delivery for its own process. Pinned by
+   `TwoReplicasMarkingTheLedgerLoseNothingTest`.
 2. **The next successful feed read drains it.** Every contact this installation makes with a
    registry goes through one class, `RegistryPackageSource.ListPackages` — the catalog page, an
    install, the Store's package count, the boot reconcile itself. That method reports each
