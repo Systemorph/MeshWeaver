@@ -300,6 +300,17 @@ Two things now happen instead, and neither is a clock:
    registry's own last answer. Platform admins get **one** bell notification anchored under `Admin`
    — the same surface `StartupErrorNotifier` uses for a degraded boot — naming the registry and
    pointing at that ledger.
+
+   🚨 **The ledger is written as a full snapshot, and the writes are COALESCED** (#7464): one
+   write in flight and at most one owed behind it, however many marks arrive meanwhile
+   (`CoalescedSnapshotWrites`). It used to be written once per mark through a `Concat`, and every
+   write queued behind a running one projected the same state again. A publish wave marks the
+   ledger once per drained module-published delivery, so one wave queued about 45 identical writes
+   of one node into the `Plugins` partition's write lane, beside the same wave's inbox creates.
+   Measured on the public instance on 2026-12-12 at 22:12Z: an inbox create in that lane reached
+   no verdict within 30 s and the next was withdrawn unwritten, while the ledger itself logged
+   write-queue advances without hand-off and stale-write refusals. Pinned by
+   `ABurstOfLedgerMarksWritesOneSnapshotTest`.
 2. **The next successful feed read drains it.** Every contact this installation makes with a
    registry goes through one class, `RegistryPackageSource.ListPackages` — the catalog page, an
    install, the Store's package count, the boot reconcile itself. That method reports each
