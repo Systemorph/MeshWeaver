@@ -72,7 +72,9 @@ internal sealed class CoalescedSnapshotWrites : IDisposable
     {
         // Read the count BEFORE the write projects the state (see the type remarks).
         var covered = Volatile.Read(ref owed);
-        return write()
+        // Deferred so a write factory that throws synchronously is an ordinary write failure caught
+        // below, never a fault of the channel.
+        return Observable.Defer(write)
             .LastOrDefaultAsync()
             .Select(_ => Unit.Default)
             .Catch((Exception ex) =>

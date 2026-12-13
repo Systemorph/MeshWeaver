@@ -95,6 +95,27 @@ public class ABurstOfLedgerMarksWritesOneSnapshotTest
         Assert.Equal(1, Volatile.Read(ref failures));
     }
 
+    [Fact(Timeout = 30_000)]
+    public async Task AWriteThatThrowsSynchronouslyDoesNotStopTheChannel()
+    {
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
+        var writes = 0;
+        var failures = 0;
+        var faults = 0;
+        using var channel = new CoalescedSnapshotWrites(
+            () => Interlocked.Increment(ref writes) == 1
+                ? throw new InvalidOperationException("projection threw")
+                : Observable.Return(Unit.Default),
+            _ => Interlocked.Increment(ref failures),
+            _ => Interlocked.Increment(ref faults));
+
+        channel.Signal();
+        await WaitFor(() => Volatile.Read(ref failures) == 1 && channel.Owed == 0);
+        channel.Signal();
+        await WaitFor(() => Volatile.Read(ref writes) == 2 && channel.Owed == 0);
+        Assert.Equal(0, Volatile.Read(ref faults));
+    }
+
     [Fact(Timeout = 60_000)]
     public async Task NoMarkIsLostWhenItRacesTheEndOfAWrite()
     {

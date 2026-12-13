@@ -183,12 +183,11 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
     /// snapshot over a newer one. Serialization through Rx, never a lock
     /// (Doc/Architecture/RemovingHandWovenGates).
     /// </summary>
-    // Synchronized: Mark(...) is reached from the boot pass AND from a feed read on another thread;
-    // a bare Subject<T> does not serialise concurrent OnNext calls (Rx contract), so the producers are
-    // serialised here and the Concat below sees one well-formed sequence.
-    // Coalesced (#7464): one write in flight and at most one owed behind it, because every write
-    // projects the WHOLE state — a burst of marks during a publish wave used to queue one identical
-    // write per mark into the install-records partition's write lane.
+    // Mark(...) is reached from the boot pass AND from a feed read on another thread; the helper
+    // serialises those signals and owns the write queue. Coalesced (#7464): one write in flight and
+    // at most one owed behind it, because every write projects the WHOLE state — a burst of marks
+    // during a publish wave used to queue one identical write per mark into the install-records
+    // partition's write lane.
     private readonly CoalescedSnapshotWrites ledgerDirty;
 
     private sealed record TrackedRegistry(PluginRegistryReference Registry, RegistryReconcileEntry Entry);
