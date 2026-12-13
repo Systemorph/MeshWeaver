@@ -23,8 +23,9 @@ internal sealed record LedgerMark(
 /// <para><b>One entry per registry.</b> The ledger keeps its entries in a list, and a cross-hub
 /// write of a list merges by element: two replicas changing the same entry from a stale base can
 /// leave the old and the new element side by side until the refused <c>updatedAt</c> makes the
-/// writer re-apply. Re-applying collapses entries with the same key into the FIRST one (the owner's),
-/// then applies the marks to it.</para>
+/// writer re-apply. The framework's array merge (<c>MeshNodePatchMerge.MergeArray</c>) keeps the
+/// owner's live elements first and appends the writer's additions after them, so re-applying
+/// collapses entries with the same key into the FIRST one — the owner's — then applies the marks.</para>
 /// </summary>
 internal static class RegistryReconcileLedgerMarks
 {
@@ -37,6 +38,15 @@ internal static class RegistryReconcileLedgerMarks
     /// <param name="now">The <see cref="RegistryReconcileLedger.UpdatedAt"/> of a changed ledger.</param>
     public static RegistryReconcileLedger? Apply(
         RegistryReconcileLedger? live, IReadOnlyList<LedgerMark> marks, DateTimeOffset now)
+        => Fold(live, marks, now, out var changed) is var next && changed ? next : null;
+
+    /// <summary>A new ledger holding <paramref name="marks"/> applied to no entries — the content of
+    /// the first write on an installation that has none. Pure.</summary>
+    public static RegistryReconcileLedger Seed(IReadOnlyList<LedgerMark> marks, DateTimeOffset now)
+        => Fold(null, marks, now, out _);
+
+    private static RegistryReconcileLedger Fold(
+        RegistryReconcileLedger? live, IReadOnlyList<LedgerMark> marks, DateTimeOffset now, out bool changed)
     {
         var before = live?.Registries ?? ImmutableList<RegistryReconcileEntry>.Empty;
         var entries = new List<RegistryReconcileEntry>(before.Count);
@@ -67,7 +77,11 @@ internal static class RegistryReconcileLedgerMarks
         }
 
         if (live is not null && entries.SequenceEqual(before))
-            return null;
+        {
+            changed = false;
+            return live;
+        }
+        changed = true;
         return (live ?? new RegistryReconcileLedger()) with
         {
             Registries = entries

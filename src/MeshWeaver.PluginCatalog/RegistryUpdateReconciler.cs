@@ -1218,7 +1218,8 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             .Timeout(LedgerWriteBudget)
             .Select(_ => Unit.Default);
 
-    /// <summary>The first write on an installation that has no ledger yet.</summary>
+    /// <summary>The first write on an installation that has no ledger yet (the existence read
+    /// answered none).</summary>
     private IObservable<Unit> CreateLedger(IMeshService meshService, ImmutableList<LedgerMark> marks)
     {
         // Satellite(): MainNode = the Plugins partition root, not the ledger's own path (#2383) —
@@ -1229,10 +1230,12 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             Name = "Registry reconcile ledger",
             NodeType = LedgerNodeType,
             State = MeshNodeState.Active,
-            Content = RegistryReconcileLedgerMarks.Apply(null, marks, DateTimeOffset.UtcNow)
-                ?? new RegistryReconcileLedger { UpdatedAt = DateTimeOffset.UtcNow },
+            Content = RegistryReconcileLedgerMarks.Seed(marks, DateTimeOffset.UtcNow),
         };
-        return meshService.CreateOrUpdateNode(node).Select(_ => Unit.Default);
+        // CREATE, never upsert: a read that missed an existing ledger (a budget run out, a replica
+        // racing this one to the first write) must not put this replica's entries over it. The
+        // create is refused, the marks stay queued, and the next write reads again.
+        return meshService.CreateNode(node).Select(_ => Unit.Default);
     }
 
     internal static string Key(string? url) => (url ?? "").Trim().TrimEnd('/');
