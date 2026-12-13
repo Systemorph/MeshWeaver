@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Reactive.Linq;
-using System.Reactive.Threading.Tasks;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
@@ -206,9 +205,9 @@ public class TwoReplicasMarkingTheLedgerLoseNothingTest(ITestOutputHelper output
         }
     }
 
-    private Task<MeshNode?> ReadNode(System.Threading.CancellationToken ct) =>
-        Mesh.ServiceProvider.GetRequiredService<AccessService>().RunAsSystem(() => Mesh.GetMeshNode(RegistryUpdateReconciler.LedgerPath, TimeSpan.FromSeconds(10)))
-            .Take(1).Select(n => (MeshNode?)n).ToTask(ct);
+    private async Task<MeshNode?> ReadNode(System.Threading.CancellationToken ct) =>
+        await Mesh.ServiceProvider.GetRequiredService<AccessService>().RunAsSystem(() => Mesh.GetMeshNode(RegistryUpdateReconciler.LedgerPath, TimeSpan.FromSeconds(10)))
+            .Take(1).Select(n => (MeshNode?)n).Await(ct);
 
     private static async Task WaitFor(Func<bool> condition, System.Threading.CancellationToken ct)
     {
