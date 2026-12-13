@@ -186,7 +186,10 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
     // Synchronized: Mark(...) is reached from the boot pass AND from a feed read on another thread;
     // a bare Subject<T> does not serialise concurrent OnNext calls (Rx contract), so the producers are
     // serialised here and the Concat below sees one well-formed sequence.
-    private readonly ISubject<Unit> ledgerDirty = Subject.Synchronize(new Subject<Unit>());
+    // Coalesced (#7464): one write in flight and at most one owed behind it, because every write
+    // projects the WHOLE state — a burst of marks during a publish wave used to queue one identical
+    // write per mark into the install-records partition's write lane.
+    private readonly CoalescedSnapshotWrites ledgerDirty;
 
     private sealed record TrackedRegistry(PluginRegistryReference Registry, RegistryReconcileEntry Entry);
 
@@ -252,17 +255,13 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             .Subscribe(_ => { }, ex => logger.LogError(ex,
                 "[RegistryUpdate] the reconcile lane faulted — no further pass runs in this process; "
                 + "installed packages keep their current version until the next boot.")));
-        subscriptions.Add(ledgerDirty
-            .Select(_ => Observable.Defer(WriteLedger)
-                .Catch((Exception ex) =>
-                {
-                    // A ledger write failure must not stop the channel — the NEXT change re-projects
-                    // the whole state, so nothing is lost but this one snapshot.
-                    logger.LogWarning(ex, "[RegistryUpdate] could not write the reconcile ledger at {Path}", LedgerPath);
-                    return Observable.Return(Unit.Default);
-                }))
-            .Concat()
-            .Subscribe(_ => { }, ex => logger.LogWarning(ex, "[RegistryUpdate] the reconcile ledger channel faulted")));
+        // A ledger write failure must not stop the channel — the NEXT change re-projects the whole
+        // state, so nothing is lost but this one snapshot.
+        ledgerDirty = new CoalescedSnapshotWrites(
+            WriteLedger,
+            ex => logger.LogWarning(ex, "[RegistryUpdate] could not write the reconcile ledger at {Path}", LedgerPath),
+            ex => logger.LogWarning(ex, "[RegistryUpdate] the reconcile ledger channel faulted"));
+        subscriptions.Add(ledgerDirty);
     }
 
     /// <summary>
@@ -1117,7 +1116,7 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             })),
             (_, current) => current with { Entry = mutate(current.Entry) });
         if (!subscriptions.IsDisposed)
-            ledgerDirty.OnNext(Unit.Default);
+            ledgerDirty.Signal();
     }
 
     /// <summary>Projects the in-memory state onto the ledger node — a full snapshot, written as
