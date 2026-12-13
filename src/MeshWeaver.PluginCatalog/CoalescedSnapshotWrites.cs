@@ -26,7 +26,9 @@ namespace MeshWeaver.PluginCatalog;
 /// of times the state changed while no write was running, plus one.</para>
 ///
 /// <para>A failed write is reported to the failure callback and never stops the channel: the next
-/// change re-projects the whole state, so only that one snapshot is lost.</para>
+/// change writes again. What a write carries is the caller's: the registry reconcile ledger queues
+/// MARKS and re-applies them to the live node, keeping them across a failed write (#7464 — several
+/// replicas write that one node, so a projection of one replica's state is never written).</para>
 /// </summary>
 internal sealed class CoalescedSnapshotWrites : IDisposable
 {
