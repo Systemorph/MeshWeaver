@@ -1003,6 +1003,19 @@ insert runs past the deadline — is still answered "reached no verdict" and its
 `StoreWriteTurnTest` pins the turn on a real lane: queued → withdrawn → never invoked; started →
 never withdrawn; never queued → never withdrawn; a closed turn tracks nothing.
 
+**The state is on the Error line, not only on the trail (2026-12-14).** After this fix rolled, a
+single webhook-inbox create on a portal still logged `stalled at stage write` — on a build carrying
+the withdrawal, in the same 90 s as storage writes behind their flush bound on three pods of the
+namespace. The withdrawal had worked (a queued create in the same partition, two hours earlier, was
+refused "withdrawn before it started"), so the line meant STARTED or NOT QUEUED — but the fate trail,
+the only place that said which, is not in the log store. Those are different defects with different
+owners: a started insert that ran past 30 s points at the store or at the external embedding
+round-trip the Postgres backend makes INSIDE the lane leaf; a write that never reached a lane points
+at the path before the store. The Error line therefore carries it:
+`[CreateNode] {Path} reached no verdict within {Budget}s — stalled at stage write; store write: Started (…)`
+or `… store write: NotQueued (…)`. Pinned by the control case of `QueuedCreateWriteIsWithdrawnTest`,
+which reads the logged line; the queued case asserts no Error line at all.
+
 ## What this is NOT
 
 This section is about the STREAM-WRITE fix above (the base read that reached no terminal). The

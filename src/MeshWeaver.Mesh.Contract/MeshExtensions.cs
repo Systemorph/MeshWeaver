@@ -860,6 +860,26 @@ public static class MeshExtensions
     private const string CreateStageWrite = "write";
     private const string CreateStagePostCreationHandlers = "post-creation-handlers";
 
+    /// <summary>
+    /// What a stalled create's store-write state means, for its Error line (MeshWeaver#7464): at stage
+    /// <c>write</c>, whether the store lane had STARTED the insert (it may commit later) or the write
+    /// never reached a lane (it parked before the store); at any other stage the store was not reached.
+    /// </summary>
+    /// <param name="stage">The stage the create stalled at.</param>
+    /// <param name="state">Where the create's store write was when the deadline passed.</param>
+    /// <returns>A short explanation naming which leg was silent.</returns>
+    internal static string DescribeStoreWrite(string stage, StoreWriteTurnState state) =>
+        (stage, state) switch
+        {
+            (CreateStageWrite, StoreWriteTurnState.Started) =>
+                "the store lane had started the insert and it did not finish in time — it may still commit, so read the target before retrying",
+            (CreateStageWrite, StoreWriteTurnState.NotQueued) =>
+                "the write never reached a store write lane — it parked before the store, or the store has no lane",
+            (CreateStageWrite, _) =>
+                "the write was in the store lane but could not be withdrawn",
+            _ => "the create had not reached its store write",
+        };
+
     // Rx's LocalScheduler keeps a cancelled absolute-deadline WorkItem in its priority queue
     // until the deadline. The WorkItem retains Timeout.Absolute._, including its fallback
     // observable. Keep that fallback's closure separate from the lifecycle handler's closure:
@@ -1939,15 +1959,25 @@ public static class MeshExtensions
                     writeTurn.Close();
                     if (ex is LifecycleVerdictStalledException stalled)
                     {
-                        hub.NoteRequestStage(request.Id, $"CREATE_STORE_WRITE {writeTurn.State}");
+                        var storeWrite = writeTurn.State;
+                        hub.NoteRequestStage(request.Id, $"CREATE_STORE_WRITE {storeWrite}");
                         // 🚨 A LEG THAT WENT SILENT DECIDED NOTHING. Unavailable — "not evaluated,
                         // retry is meaningful" (#1446) — and never ValidationFailed, which would tell
                         // the caller their request was wrong because some read never answered. Error
                         // level: a stalled leg is an availability failure an operator must see, and
                         // the line names the stage so the next occurrence is attributable.
+                        //
+                        // 🚨 ...and, at stage write, WHERE THE STORE WRITE WAS (MeshWeaver#7464). Only
+                        // the request trail carried it, and the trail is not in the log store: the
+                        // 2026-12-14 stall of a single webhook-inbox create on a fixed build could not
+                        // be told apart as "the lane had STARTED the insert and the store (or the
+                        // embedding round-trip inside its leaf) did not finish in time" from "the write
+                        // never reached a lane at all" — two different defects with two different
+                        // owners. A queued write never reaches this line (it is withdrawn above).
                         logger.LogError(ex,
-                            "[CreateNode] {Path} reached no verdict within {Budget}s — stalled at stage {Stage}",
-                            node.Path, createBudget.TotalSeconds, stalled.Stage);
+                            "[CreateNode] {Path} reached no verdict within {Budget}s — stalled at stage {Stage}; store write: {StoreWrite} ({StoreWriteMeaning})",
+                            node.Path, createBudget.TotalSeconds, stalled.Stage, storeWrite,
+                            DescribeStoreWrite(stalled.Stage, storeWrite));
                         Respond(CreateNodeResponse.FailWith(
                             LocalizableText.Keyed(stalled.Message, CreateStalledKey,
                                 ("path", node.Path), ("stage", stalled.Stage),

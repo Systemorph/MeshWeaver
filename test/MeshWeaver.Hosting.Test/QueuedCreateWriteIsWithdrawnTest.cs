@@ -17,6 +17,7 @@ using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace MeshWeaver.Hosting.Test;
@@ -179,12 +180,35 @@ public class QueuedCreateWriteIsWithdrawnTest(ITestOutputHelper output) : Monoli
 
     private readonly HotRowLaneStorageAdapter _store = new(new InMemoryStorageAdapter());
 
+    private readonly ErrorCapture _errors = new();
+
+    /// <summary>Records every Error-or-above message the mesh logs — one per test instance.</summary>
+    private sealed class ErrorCapture : ILoggerProvider
+    {
+        public ConcurrentQueue<string> Errors { get; } = new();
+        public ILogger CreateLogger(string categoryName) => new Capture(Errors);
+        public void Dispose() { }
+
+        private sealed class Capture(ConcurrentQueue<string> sink) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Error;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                if (IsEnabled(logLevel))
+                    sink.Enqueue(formatter(state, exception));
+            }
+        }
+    }
+
     /// <inheritdoc />
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
         => base.ConfigureMesh(builder.ConfigureServices(services =>
             {
                 // Registered BEFORE the bootstrap's TryAddSingleton, so this IS the store of record.
                 services.AddSingleton<IStorageAdapter>(_store);
+                services.AddSingleton<ILoggerProvider>(_errors);
                 return services.AddSingleton(new MeshOperationOptions { Timeout = Budget });
             }));
 
@@ -212,6 +236,8 @@ public class QueuedCreateWriteIsWithdrawnTest(ITestOutputHelper output) : Monoli
         (answer.Error ?? "").Should().Contain("nothing was written",
             "the write still waited in the lane: the outcome is KNOWN, not 'read the target before retrying'");
         (answer.Error ?? "").Should().NotContain("reached no verdict");
+        _errors.Errors.Should().NotContain(e => e.Contains(path),
+            "a withdrawn write is a known refusal (Warning), never an Error 'reached no verdict' line");
 
         // The answer is the truth: once the hot row released the lane, the withdrawn insert never ran.
         await hot.Should().Within(TestTimeouts.Convergence).Emit("the hot-row write finishes", cancellationToken: ct);
@@ -242,6 +268,14 @@ public class QueuedCreateWriteIsWithdrawnTest(ITestOutputHelper output) : Monoli
         (answer.Error ?? "").Should().Contain("reached no verdict",
             "a write the store had STARTED may commit — claiming 'nothing was written' would be false");
         (answer.Error ?? "").Should().Contain("stage 'write'");
+
+        // 🚨 The Error line says WHERE the store write was (2026-12-14: a single inbox create stalled
+        // at stage write on a fixed build, and only the request trail — not in the log store — could
+        // tell "the lane had started the insert" from "the write never reached a lane").
+        _errors.Errors.Where(e => e.Contains(path) && e.Contains("reached no verdict"))
+            .Should().ContainSingle("the stalled create is logged once at Error")
+            .Which.Should().Contain("store write: Started",
+                "the operator must read from the log line that the store had started this insert");
 
         // The insert was running: it is not withdrawn, and it lands.
         var landed = await Observable.Interval(TimeSpan.FromMilliseconds(200))
