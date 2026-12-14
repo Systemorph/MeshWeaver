@@ -1581,11 +1581,12 @@ internal static partial class PermissionEvaluator
     /// silent: a truncated result reads exactly like "this grants nothing" (issue #2011).</para>
     /// </summary>
     private static IObservable<IEnumerable<MeshNode>> SecurityQuery(
-        IMeshNodeStreamCache cache, object queryId, JsonSerializerOptions options, string query)
+        IMeshNodeStreamCache cache, object queryId, JsonSerializerOptions options, params string[] queries)
         // The SHARED entry, never a person-reader view: the fold decides for the subject it is
         // handed, and restoring an ambient person around its emissions made the message gate's
-        // continuation act as that person (IMeshNodeStreamCache.GetSharedQuery).
-        => cache.GetSharedQuery(queryId, options, SecurityQueries.Enumeration(query));
+        // continuation act as that person (IMeshNodeStreamCache.GetSharedQuery). Several queries
+        // are answered as ONE live union by path.
+        => cache.GetSharedQuery(queryId, options, queries.Select(SecurityQueries.Enumeration).ToArray());
 
     // 🚨 Both global queries take the cache they read from rather than the hub they were asked on
     // (#2679): the fold resolves it ONCE at its entry point, so a later emission — after the hub's
@@ -1630,9 +1631,13 @@ internal static partial class PermissionEvaluator
     /// Every <c>GroupMembership</c> node in the mesh, cached process-wide and read as System (like
     /// the other <c>$security-*</c> queries), so group access resolves GLOBALLY — a group and its
     /// members can live in a different partition than the grant (cross-partition licensing).
+    /// <para>🚨 "Every" includes the SYSTEM partition's groups — the plan tiers
+    /// <c>Admin/Tiers/{tier}</c>. A declared fan-out never reaches a system partition, so the read
+    /// is the union of the fan-out and the anchored Admin read (<see cref="SecurityQueries.MembershipReads"/>);
+    /// with the fan-out alone every plan-tier grant matched nobody.</para>
     /// </summary>
     private static IObservable<IEnumerable<MeshNode>> ObserveAllMembershipNodes(IMeshNodeStreamCache cache, JsonSerializerOptions options)
-        => SecurityQuery(cache, MembershipQueryId, options, SecurityQueries.Memberships);
+        => SecurityQuery(cache, MembershipQueryId, options, [.. SecurityQueries.MembershipReads]);
 
     /// <summary>
     /// The groups <paramref name="userId"/> belongs to, transitively — the SAME membership query and
