@@ -103,7 +103,7 @@ public class PlanTierGroupGrantReachesChildrenTest(ITestOutputHelper output) : M
         {
             var fanOut = await meshService.Query<MeshNode>(new MeshQueryRequest { Query = SecurityQueries.Memberships })
                 .Take(1).Timeout(TestTimeouts.CrossSilo).FirstAsync().Await();
-            fanOut.Items.Should().NotContain(n => n.Path!.StartsWith("Admin/"),
+            fanOut.Items.Should().NotContain(n => n.Path is { } p && p.StartsWith("Admin/", StringComparison.Ordinal),
                 "a declared fan-out never enumerates a system partition");
 
             var anchored = await meshService.Query<MeshNode>(new MeshQueryRequest { Query = SecurityQueries.SystemPartitionMemberships })
@@ -155,7 +155,9 @@ internal sealed class SystemPartitionFanOutExclusion(IMeshQueryProvider inner) :
     private static IMeshQueryProvider Resolve(ServiceDescriptor d, IServiceProvider sp)
         => (IMeshQueryProvider)(d.ImplementationInstance
             ?? d.ImplementationFactory?.Invoke(sp)
-            ?? ActivatorUtilities.CreateInstance(sp, d.ImplementationType!));
+            ?? (d.ImplementationType is { } type
+                ? ActivatorUtilities.CreateInstance(sp, type)
+                : throw new InvalidOperationException("an IMeshQueryProvider registration with no implementation")));
 
     public string Name => inner.Name;
 
