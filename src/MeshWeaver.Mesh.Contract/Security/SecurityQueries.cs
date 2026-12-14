@@ -114,8 +114,45 @@ public static class SecurityQueries
     /// <summary>Every custom <c>Role</c> definition in the mesh (<c>$security-roles</c>).</summary>
     public static string Roles => Global(RoleNodeType);
 
-    /// <summary>Every <c>GroupMembership</c> record in the mesh (<c>$security-memberships</c>).</summary>
+    /// <summary>Every <c>GroupMembership</c> record in the mesh's CONTENT partitions — the
+    /// declared fan-out half of <c>$security-memberships</c>. It does NOT reach the system
+    /// partitions; <see cref="SystemPartitionMemberships"/> is the other half, and the fold reads
+    /// both (<see cref="MembershipReads"/>).</summary>
     public static string Memberships => Global(GroupMembershipNodeType);
+
+    /// <summary>
+    /// The system partition that holds groups of its own — the plan-tier groups
+    /// <c>Admin/Tiers/{tier}</c>, whose memberships the subscription control plane writes as
+    /// <c>Admin/Tiers/{tier}/{viewer}_Membership</c>.
+    /// </summary>
+    public const string AdminPartition = "Admin";
+
+    /// <summary>
+    /// Every <c>GroupMembership</c> under the <see cref="AdminPartition"/>, read on that partition's
+    /// OWN anchor.
+    ///
+    /// <para>🚨 <b>Why a declared fan-out is not enough</b> (SocialMedia paywall, memex-cloud
+    /// 2026-12-14). <c>partitions:all</c> spans the CONTENT partitions only: the partitioned
+    /// Postgres store never enumerates its system schemas (<c>admin</c>, <c>auth</c>, …) in a
+    /// fan-out (Doc/Architecture/SearchCoverageAndRefusal — "to reach a system partition the query
+    /// must anchor to it"). <see cref="Memberships"/> therefore returned every membership EXCEPT
+    /// the plan-tier ones, the fold resolved a Pro/Enterprise subscriber into no tier group at
+    /// all, and every <c>plantier-*</c> Viewer grant on a plan-gated package matched nobody: the
+    /// package root stayed readable through its Public grant, every child read as None, and the
+    /// paywall redirected paying users to Subscribe. Measured on the running portal: the fan-out
+    /// answered 37 memberships with 0 under <c>Admin/</c>, while
+    /// <c>namespace:Admin/Tiers scope:descendants</c> answered 7.</para>
+    /// </summary>
+    public static string SystemPartitionMemberships
+        => Scoped($"namespace:{AdminPartition} scope:descendants "
+            + $"nodeType:{GroupMembershipNodeType} {ContentProjection}");
+
+    /// <summary>
+    /// The reads whose UNION is the fold's membership set: the declared fan-out over the content
+    /// partitions plus the anchored read of the system partition that holds groups. One cache entry
+    /// (<c>$security-memberships</c>) answers the union by path.
+    /// </summary>
+    public static IReadOnlyList<string> MembershipReads => [Memberships, SystemPartitionMemberships];
 
     /// <summary>
     /// Every instance of a type-declared subtree GATE (<c>$security-gated:{nodeType}</c>) — the set a
@@ -429,6 +466,7 @@ public static class SecurityQueries
     [
         Roles,
         Memberships,
+        SystemPartitionMemberships,
         GatedNodes("Store/Plugin"),
         RootAssignments,
         RootPolicy,
