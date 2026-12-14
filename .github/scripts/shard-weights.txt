@@ -5,18 +5,18 @@
 #         `<seconds> <project>#<k>/<parts>` for one measured part of a split project.
 # A unit's weight is the MAX of its newest three exit=0 observations. Change a project's parts
 # count by hand (the SPLIT RULE in shard-assign.sh), then refresh once the new parts have run.
-# measured-at: 2026-12-14T16:30:38Z
-# source-runs (main): 49166966615 49131794633 49000271588 48951429802 48858261417 48759528591 48752244202 48747580482 48745319579 48743123850 48739730176 48736275208 48736250431 48729373336 48727604509 48726939952 48725808077 48725744951 48724832960 48723940786 48686235435 48653447316 48647709753 48640855506 48640528131 48594824133
-826 MeshWeaver.Hosting.Test 4
-250 MeshWeaver.Hosting.Test#1/4
-216 MeshWeaver.Hosting.Test#2/4
-179 MeshWeaver.Hosting.Test#3/4
-181 MeshWeaver.Hosting.Test#4/4
-812 MeshWeaver.Graph.Test 4
-183 MeshWeaver.Graph.Test#1/4
+# measured-at: 2026-12-14T17:10:44Z
+# source-runs (main): 49335762408 49166966615 49131794633 49000271588 48951429802 48858261417 48759528591 48752244202 48747580482 48745319579 48743123850 48739730176 48736275208 48736250431 48729373336 48727604509 48726939952 48725808077 48725744951 48724832960 48723940786 48686235435 48653447316 48647709753 48640855506 48640528131
+822 MeshWeaver.Graph.Test 4
+196 MeshWeaver.Graph.Test#1/4
 197 MeshWeaver.Graph.Test#2/4
-237 MeshWeaver.Graph.Test#3/4
-195 MeshWeaver.Graph.Test#4/4
+235 MeshWeaver.Graph.Test#3/4
+194 MeshWeaver.Graph.Test#4/4
+724 MeshWeaver.Hosting.Test 4
+219 MeshWeaver.Hosting.Test#1/4
+216 MeshWeaver.Hosting.Test#2/4
+181 MeshWeaver.Hosting.Test#3/4
+108 MeshWeaver.Hosting.Test#4/4
 371 MeshWeaver.Messaging.Hub.Test 3
 186 MeshWeaver.Messaging.Hub.Test#1/3
 121 MeshWeaver.Messaging.Hub.Test#2/3
@@ -25,13 +25,13 @@
 107 MeshWeaver.Compiler.Pipeline.Test#1/3
 117 MeshWeaver.Compiler.Pipeline.Test#2/3
 87 MeshWeaver.Compiler.Pipeline.Test#3/3
-159 MeshWeaver.FaultInjection.Test
+156 MeshWeaver.FaultInjection.Test
 116 MeshWeaver.Hosting.Orleans.Test
-95 MeshWeaver.Data.Test
+96 MeshWeaver.Data.Test
 87 MeshWeaver.PluginTester.Test
 81 MeshWeaver.Layout.Test
-73 MeshWeaver.Documentation.Test
-42 MeshWeaver.Updates.Test
+74 MeshWeaver.Documentation.Test
+44 MeshWeaver.Updates.Test
 12 MeshWeaver.Testing.InMesh.Test
 7 MeshWeaver.ContentCollections.Test
 2 MeshWeaver.ContentCollections.Indexing.Test
