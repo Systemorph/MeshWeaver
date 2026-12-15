@@ -148,6 +148,21 @@ public class ReplayOneSubjectTest
         seen.Should().Equal(1, 2);
     }
 
+    [Fact]
+    public void AThrowingObserver_DoesNotHoldTheEmissionBackFromTheOthers()
+    {
+        var subject = new ReplayOneSubject<int>();
+        using var thrower = subject.Subscribe(_ => throw new InvalidOperationException("observer fault"));
+        var seen = new List<int>();
+        using var bystander = subject.Subscribe(seen.Add);
+
+        var act = () => subject.OnNext(1);
+        act.Should().Throw<InvalidOperationException>("the caller still sees the observer's fault");
+
+        seen.Should().Equal([1], "an observer attached after the throwing one must receive the SAME emission, "
+            + "not wait for the next one");
+    }
+
     /// <summary>
     /// The defect itself: subscribe-and-dispose churn next to many standing observers. With Rx's
     /// <c>ReplaySubject</c> each cycle copies the observer array twice (16 bytes per standing observer on a

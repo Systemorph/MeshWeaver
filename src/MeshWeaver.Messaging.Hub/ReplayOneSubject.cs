@@ -34,8 +34,7 @@ public sealed class ReplayOneSubject<T> : ISubject<T>
     // Rebuilt only after membership changed, so a burst of subscribe/dispose between two emissions costs
     // one O(N) copy at the next emission instead of one per subscribe and one per dispose.
     private Subscription[]? snapshot;
-    private T latest = default!;
-    private bool hasLatest;
+    private Item.Next? latest;
     private Exception? error;
     private bool stopped;
 
@@ -57,26 +56,25 @@ public sealed class ReplayOneSubject<T> : ISubject<T>
         {
             if (stopped)
                 return;
-            latest = value;
-            hasLatest = true;
+            var next = new Item.Next(value);
+            latest = next;
             targets = Snapshot();
             foreach (var subscription in targets)
-                subscription.Enqueue(Item.Next(value));
+                subscription.Enqueue(next);
         }
 
-        foreach (var subscription in targets)
-            subscription.Drain();
+        DrainAll(targets);
     }
 
     /// <inheritdoc />
     public void OnError(Exception error)
     {
         ArgumentNullException.ThrowIfNull(error);
-        Stop(Item.Failed(error), error);
+        Stop(new Item.Failed(error), error);
     }
 
     /// <inheritdoc />
-    public void OnCompleted() => Stop(Item.Completed, null);
+    public void OnCompleted() => Stop(Item.Completed.Instance, null);
 
     /// <inheritdoc />
     public IDisposable Subscribe(IObserver<T> observer)
@@ -85,10 +83,10 @@ public sealed class ReplayOneSubject<T> : ISubject<T>
         var subscription = new Subscription(this, observer);
         lock (gate)
         {
-            if (hasLatest)
-                subscription.Enqueue(Item.Next(latest));
+            if (latest is not null)
+                subscription.Enqueue(latest);
             if (stopped)
-                subscription.Enqueue(error is null ? Item.Completed : Item.Failed(error));
+                subscription.Enqueue(error is null ? Item.Completed.Instance : new Item.Failed(error));
             else
             {
                 subscription.Node = subscriptions.AddLast(subscription);
@@ -120,8 +118,28 @@ public sealed class ReplayOneSubject<T> : ISubject<T>
             snapshot = null;
         }
 
+        DrainAll(targets);
+    }
+
+    // Every observer of an emission is drained even when one of them throws: the others must not be left
+    // holding this notification until the next emission. The first fault is rethrown afterwards, so the
+    // caller still sees it, as it would from Rx's subject.
+    private static void DrainAll(Subscription[] targets)
+    {
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? fault = null;
         foreach (var subscription in targets)
-            subscription.Drain();
+        {
+            try
+            {
+                subscription.Drain();
+            }
+            catch (Exception ex)
+            {
+                fault ??= System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+            }
+        }
+
+        fault?.Throw();
     }
 
     private Subscription[] Snapshot()
@@ -145,13 +163,27 @@ public sealed class ReplayOneSubject<T> : ISubject<T>
         }
     }
 
-    private readonly record struct Item(int Kind, T Value, Exception? Fault)
+    // One immutable notification, shared by every observer it is enqueued for.
+    private abstract class Item
     {
-        public static Item Next(T value) => new(0, value, null);
+        public abstract void Deliver(IObserver<T> observer);
 
-        public static Item Failed(Exception error) => new(1, default!, error);
+        public sealed class Next(T value) : Item
+        {
+            public override void Deliver(IObserver<T> observer) => observer.OnNext(value);
+        }
 
-        public static readonly Item Completed = new(2, default!, null);
+        public sealed class Failed(Exception error) : Item
+        {
+            public override void Deliver(IObserver<T> observer) => observer.OnError(error);
+        }
+
+        public sealed class Completed : Item
+        {
+            public static readonly Completed Instance = new();
+
+            public override void Deliver(IObserver<T> observer) => observer.OnCompleted();
+        }
     }
 
     private sealed class Subscription(ReplayOneSubject<T> owner, IObserver<T> observer) : IDisposable
@@ -196,18 +228,7 @@ public sealed class ReplayOneSubject<T> : ISubject<T>
 
                 try
                 {
-                    switch (item.Kind)
-                    {
-                        case 0:
-                            observer.OnNext(item.Value);
-                            break;
-                        case 1:
-                            observer.OnError(item.Fault!);
-                            break;
-                        default:
-                            observer.OnCompleted();
-                            break;
-                    }
+                    item.Deliver(observer);
                 }
                 catch
                 {
