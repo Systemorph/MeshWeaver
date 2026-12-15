@@ -93,8 +93,24 @@ public sealed class LatestValueSubject<T> : System.Reactive.Subjects.ISubject<T>
             }
         }
 
+        // Every slot is drained even when one observer throws: a terminal left queued in a slot the subject
+        // has already let go of would never be delivered, and its subscriber's teardown would never run. The
+        // first fault is rethrown to the emitter afterwards, as Rx does.
+        Exception? fault = null;
         foreach (var slot in targets)
-            slot.Drain();
+        {
+            try
+            {
+                slot.Drain();
+            }
+            catch (Exception ex)
+            {
+                fault ??= ex;
+            }
+        }
+
+        if (fault is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(fault);
     }
 
     /// <inheritdoc />
@@ -270,9 +286,24 @@ public sealed class OneShotSignal : IObservable<Unit>
             observers.Clear();
         }
 
-        // Outside the lock: the continuations run the subscribers' teardown.
+        // Outside the lock: the continuations run the subscribers' teardown. Every observer is told even when
+        // one throws — this signal's whole job is teardown, and an observer skipped here would keep its
+        // subscription for the life of the process. The first fault is rethrown afterwards.
+        Exception? fault = null;
         foreach (var observer in targets)
-            Deliver(observer, exception);
+        {
+            try
+            {
+                Deliver(observer, exception);
+            }
+            catch (Exception ex)
+            {
+                fault ??= ex;
+            }
+        }
+
+        if (fault is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(fault);
         return true;
     }
 

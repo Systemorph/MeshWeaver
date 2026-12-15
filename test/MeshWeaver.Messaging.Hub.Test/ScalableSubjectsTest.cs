@@ -272,4 +272,68 @@ public class ScalableSubjectsTest(ITestOutputHelper output)
         signal.Materialize().Subscribe(late.Add);
         late.Should().Equal(Notification.CreateOnError<Unit>(boom));
     }
+
+    [Fact]
+    public void LatestValueSubject_AnObserverThatThrows_DoesNotKeepTheTerminalFromTheOthers()
+    {
+        var subject = new LatestValueSubject<int>();
+        var boom = new InvalidOperationException("observer fault");
+        subject.Subscribe(_ => { }, _ => { }, () => throw boom);
+        var completed = 0;
+        subject.Subscribe(_ => { }, () => completed++);
+
+        var thrown = Record.Exception(subject.OnCompleted);
+
+        thrown.Should().BeSameAs(boom, "the first observer fault reaches the emitter, as in Rx");
+        completed.Should().Be(1, "the observer after the faulting one still receives the terminal");
+    }
+
+    [Fact]
+    public void OneShotSignal_AnObserverThatThrows_DoesNotKeepTheSignalFromTheOthers()
+    {
+        var signal = new OneShotSignal();
+        var boom = new InvalidOperationException("observer fault");
+        signal.Subscribe(_ => { }, _ => throw boom);
+        var released = 0;
+        signal.Subscribe(_ => { }, _ => released++);
+
+        var thrown = Record.Exception(() => signal.Fail(new ObjectDisposedException("owner")));
+
+        thrown.Should().BeSameAs(boom);
+        released.Should().Be(1, "every observer is told, so every TakeUntil tears down");
+    }
+
+    [Fact]
+    public void LatestValueSubject_AnEmissionAfterChurn_CopiesTheObserversAtMostOnce()
+    {
+        const int crowdSize = 20_000;
+        var subject = new LatestValueSubject<int>();
+        var crowd = Crowd(subject.Subscribe, crowdSize);
+        subject.OnNext(0); // every slot's queue has grown once; steady state from here
+        var observer = Observer.Create<int>(_ => { });
+
+        long ChurnThenEmit(int reads, int value)
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < reads; i++)
+                subject.Subscribe(observer).Dispose();
+            subject.OnNext(value);
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+
+        ChurnThenEmit(10, 1); // warm-up
+        var oneRead = ChurnThenEmit(1, 2);
+        var manyReads = ChurnThenEmit(1_000, 3);
+        var quiet = ChurnThenEmit(0, 4);
+        output.WriteLine($"emission at {crowdSize} observers: {quiet} B quiet, {oneRead} B after 1 read, {manyReads} B after 1,000 reads");
+
+        var oneSnapshot = crowdSize * IntPtr.Size;
+        oneRead.Should().BeLessThan(oneSnapshot * 2,
+            "an emission after churn rebuilds the observer snapshot once — Rx's ReplaySubject copied the list "
+            + "twice for EVERY read instead");
+        manyReads.Should().BeLessThan(oneSnapshot * 2 + 1_000 * 512,
+            "1,000 reads before an emission still cost one snapshot, not one per read");
+        quiet.Should().BeLessThan(4_096, "a quiet chain emits without copying its observers");
+        crowd.ForEach(d => d.Dispose());
+    }
 }
