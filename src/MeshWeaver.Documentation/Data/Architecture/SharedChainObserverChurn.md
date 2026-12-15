@@ -66,4 +66,4 @@ concentrated the load, but it is not the cause.
 - Measure with `GC.GetAllocatedBytesForCurrentThread` at two crowd sizes. Keep a negative control that shows
   the Rx subject growing, so the measurement cannot pass vacuously.
 
-Related: [QueryFanInStallTerminal](QueryFanInStallTerminal) · [LiveQueryRequeryCost](LiveQueryRequeryCost).
+Related: [QueryFanInStallTerminal](../QueryFanInStallTerminal) · [LiveQueryRequeryCost](../LiveQueryRequeryCost).
