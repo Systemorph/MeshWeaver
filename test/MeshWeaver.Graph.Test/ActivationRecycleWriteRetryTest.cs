@@ -67,8 +67,8 @@ public class ActivationRecycleWriteRetryTest
         var run = Run(() => Observable.Throw<string>(Refused(NodeCreationRejectionReason.Unavailable)));
 
         run.Calls.Should().Be(ActivationRecycle.WriteAttempts, "the store is asked at most WriteAttempts times");
-        run.Error.Should().NotBeNull("a store that stays unavailable still faults the request, loudly");
-        ActivationRecycle.IsRetryableWriteFailure(run.Error!).Should().BeTrue("the error that propagates is the store's own");
+        var error = run.Error.Should().BeOfType<InvalidOperationException>("a store that stays unavailable still faults the request, loudly").Subject;
+        ActivationRecycle.IsRetryableWriteFailure(error).Should().BeTrue("the error that propagates is the store's own");
     }
 
     [Theory]

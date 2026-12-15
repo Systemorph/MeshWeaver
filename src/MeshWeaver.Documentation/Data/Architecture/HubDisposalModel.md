@@ -895,7 +895,7 @@ The request row itself is a store write, and a congested write lane can withdraw
 deadline: `Creating 'Admin/_Recycle/…' did not start … withdrawn and nothing was written. Retrying is
 safe.` (`NodeCreationRejectionReason.Unavailable`). That answer used to fault the request, so the cascade
 logged "NOTHING in its dependency network was recycled", which happened twice on one portal pod on 2026-12-15.
-`ActivationRecycle.Request` now asks again, at most `WriteAttempts` (3) times, 5 s and then 15 s apart, and
+`ActivationRecycle.Request` now attempts the write at most `WriteAttempts` (3) times in total, 5 s and then 15 s apart, and
 logs each retry at `Warning`. Every attempt re-reads whether the request already exists at its id first, so a
 create that landed without a verdict is answered rather than written twice (an `already exists` on our own id
 is the same answer). A refusal of the request itself (validation, access, an unknown type) is never retried,

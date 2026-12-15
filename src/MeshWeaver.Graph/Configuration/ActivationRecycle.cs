@@ -122,9 +122,10 @@ public static class ActivationRecycle
 
     /// <summary>
     /// Whether writing a request failed in a way that says NOTHING about the request, so asking again is the right
-    /// answer: the store refused with <see cref="NodeCreationRejectionReason.Unavailable"/> — the write was withdrawn
-    /// from a congested write lane before it started, the store was unreachable, or the create reached no verdict. A
-    /// refusal of the request itself (validation, access) is never retried. Pure.
+    /// answer: the create surface typed it <see cref="NodeCreationRejectionReason.Unavailable"/> on
+    /// <see cref="Exception.Data"/> (the handler answers that for a write withdrawn from a congested write lane, an
+    /// unreachable store, and a create that reached no verdict). An error WITHOUT that typed reason is not retried, and
+    /// neither is a refusal of the request itself (validation, access). Pure.
     /// </summary>
     /// <param name="error">What the create surface threw.</param>
     public static bool IsRetryableWriteFailure(Exception error) =>
