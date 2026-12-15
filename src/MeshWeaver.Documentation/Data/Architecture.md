@@ -110,6 +110,7 @@ Each theme starts with its introductory page, followed by related architecture t
 - [Removing Hand-Woven Concurrency Gates](RemovingHandWovenGates)
 - [Removing Observable-to-Task Bridges](RemovingObservableToTaskBridges)
 - [Rx StartWith and Merge Take a Process-Wide Lock](RxStartWithProcessWideLock) — every `StartWith(value)` and `Merge` subscription registers an `AsyncLockScheduler` under one process-wide `Monitor` in Rx's `SystemClock`; a pool-stall capture caught 14 workers queued on it during a hub teardown burst, and the hub's hot paths use `StartWithInline` / `MergeInline` instead
+- [Rx Subjects Copy Their Observers on Every Subscribe](RxSubjectObserverArrayChurn) — Rx's `Subject`, `AsyncSubject` and `ReplaySubject` copy their observer array on every subscribe and dispose, so reader churn on a shared query chain allocated 14–21 GiB per 10 s and starved a portal pod until every permission check timed out; shared chains use `ReplayOneSubject` instead
 - [A Bounded Fan-Out Must Not Recurse](BoundedFanOutStackSafety) — Rx's `Merge(n)` subscribes the next queued inner inside the previous one's `OnCompleted`, so synchronously-completing inners (a request from a hub at `ShutDown`, a `.Catch(→ Return)`) grow the stack per queued item until the process dies of an uncatchable `StackOverflowException`; `MergeBounded(n)` starts the next inner from a drain loop instead
 - [JSON Serialization](Serialization)
 

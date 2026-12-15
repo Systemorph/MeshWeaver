@@ -152,7 +152,9 @@ public static class OwnedConnectionExtensions
     /// </summary>
     private sealed class ReleaseSignal(ReleaseLane lane, string ownerName)
     {
-        private readonly Subject<Unit> released = new();
+        // Every subscriber of the shared chain subscribes to this signal, so it must not be an Rx subject:
+        // those copy their observer array on each subscribe and dispose (MeshWeaver#8874/#8875).
+        private readonly ReplayOneSubject<Unit> released = new();
         private readonly object gate = new();
         private bool fired;
 

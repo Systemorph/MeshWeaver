@@ -842,7 +842,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// </summary>
     private sealed class FoldInputReplay<T>(FoldInputCounters counters, Action committed) : ISubject<T>
     {
-        private readonly ReplaySubject<T> buffer = new(1);
+        // O(1) subscribe/dispose — see ReplayOneSubject (MeshWeaver#8874/#8875).
+        private readonly ReplayOneSubject<T> buffer = new();
 
         public void OnNext(T value)
         {
@@ -3942,8 +3943,10 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     private sealed class QueryChain(System.Reactive.Disposables.CompositeDisposable connection)
     {
         // Fired (value + completion) when an eviction REPLACES this chain while the cache lives on —
-        // see Supersede. An AsyncSubject, so a follower that attaches after the fact is told at once.
-        private readonly AsyncSubject<System.Reactive.Unit> superseded = new();
+        // see Supersede. It replays, so a follower that attaches after the fact is told at once.
+        // A ReplayOneSubject, not an AsyncSubject: every follower subscribes to it, and Rx's subjects copy
+        // their observer array on each subscribe and dispose (MeshWeaver#8874/#8875, see ReplayOneSubject).
+        private readonly ReplayOneSubject<System.Reactive.Unit> superseded = new();
         private int isSuperseded;
 
         /// <summary>The shared, connected chain itself (Replay(1) + owned AutoConnect + evict-on-fault).
@@ -4249,7 +4252,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 // plain Replay(1).
                 .Multicast(SecurityQueries.IsFoldInput(id)
                     ? new FoldInputReplay<IEnumerable<MeshNode>>(FoldInputCountersFor(id), FoldInputCommitAnnouncer(id))
-                    : (ISubject<IEnumerable<MeshNode>>)new ReplaySubject<IEnumerable<MeshNode>>(1))
+                    : (ISubject<IEnumerable<MeshNode>>)new ReplayOneSubject<IEnumerable<MeshNode>>())
                 // AutoConnect(1): connect the upstream on the FIRST subscriber
                 // and keep it alive thereafter (AutoConnect doesn't track
                 // disconnect). Lazy connect matters under CAS contention —
