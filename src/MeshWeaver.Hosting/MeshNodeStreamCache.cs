@@ -842,7 +842,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// </summary>
     private sealed class FoldInputReplay<T>(FoldInputCounters counters, Action committed) : ISubject<T>
     {
-        private readonly ReplaySubject<T> buffer = new(1);
+        // O(1) subscribe and dispose — the global fold inputs are the most widely shared chains there are.
+        private readonly LatestValueSubject<T> buffer = new();
 
         public void OnNext(T value)
         {
@@ -3942,8 +3943,10 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     private sealed class QueryChain(System.Reactive.Disposables.CompositeDisposable connection)
     {
         // Fired (value + completion) when an eviction REPLACES this chain while the cache lives on —
-        // see Supersede. An AsyncSubject, so a follower that attaches after the fact is told at once.
-        private readonly AsyncSubject<System.Reactive.Unit> superseded = new();
+        // see Supersede. A follower that attaches after the fact is told at once. Every follower joins it
+        // through its TakeUntil, so attaching must not copy the other followers: an AsyncSubject did, on
+        // every subscribe and dispose (MeshWeaver#8869 — see LatestValueSubject).
+        private readonly MeshWeaver.Messaging.OneShotSignal superseded = new();
         private int isSuperseded;
 
         /// <summary>The shared, connected chain itself (Replay(1) + owned AutoConnect + evict-on-fault).
@@ -3970,8 +3973,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         {
             if (Interlocked.Exchange(ref isSuperseded, 1) != 0)
                 return;
-            superseded.OnNext(System.Reactive.Unit.Default);
-            superseded.OnCompleted();
+            superseded.Complete();
         }
     }
 
@@ -4249,7 +4251,10 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 // plain Replay(1).
                 .Multicast(SecurityQueries.IsFoldInput(id)
                     ? new FoldInputReplay<IEnumerable<MeshNode>>(FoldInputCountersFor(id), FoldInputCommitAnnouncer(id))
-                    : (ISubject<IEnumerable<MeshNode>>)new ReplaySubject<IEnumerable<MeshNode>>(1))
+                    // Replay(1) whose subscribe and dispose are O(1): every reader of this chain attaches
+                    // here, and Rx's ReplaySubject copied the whole reader list on each attach and detach —
+                    // quadratic on a chain thousands of permission folds share (MeshWeaver#8869).
+                    : (ISubject<IEnumerable<MeshNode>>)new LatestValueSubject<IEnumerable<MeshNode>>())
                 // AutoConnect(1): connect the upstream on the FIRST subscriber
                 // and keep it alive thereafter (AutoConnect doesn't track
                 // disconnect). Lazy connect matters under CAS contention —
@@ -4274,8 +4279,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 // arrives after the cache's Dispose() — the late-connect race resolved by
                 // construction — and refuses a subscriber that arrives after the release.
                 .AutoConnectOwnedBy(connectionOwner, _releaseLane, $"{nameof(MeshNodeStreamCache)} query '{id}'");
-                // ReplaySubject (backing Replay(1)) already serialises
-                // OnNext/Subscribe internally — no .Synchronize() needed.
+                // The multicast subject (LatestValueSubject, or FoldInputReplay over one) already
+                // serialises OnNext/Subscribe internally — no .Synchronize() needed.
                 // Adding it would route every emission through an additional
                 // gate lock, contending with concurrent subscribers under
                 // load.
