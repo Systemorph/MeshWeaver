@@ -69,19 +69,27 @@ it in, so the code starts at the left margin.
 ## Height
 
 **A read-only code view needs no height: it fits its content.** The renderer sizes the box from the
-editor's own rendered content height, which counts the rows of wrapped lines and the padding. Every
-view that fits its content is capped at 720px — read-only with no height, and `"auto"` on any view,
-editable included — and a longer excerpt scrolls inside that.
+editor's own rendered content height, which counts the rows of wrapped lines and the padding. A view
+that fits its content grows until it is as tall as the visible window, less the portal's top bar and
+a title line, and only a longer text scrolls inside it. That holds for a read-only view with no
+height and for `"auto"` on any view, editable included. The cap is the screen rather than a pixel
+number, so a large screen shows more code and a small one keeps the rest of the page in reach.
 
 | `WithHeight(…)` | read-only | editable |
 |---|---|---|
-| not set | fits its content (capped at 720px) | fixed default box (300px) |
-| `"auto"` | fits its content (capped at 720px) | fits its content, growing as the user types up to 720px |
+| not set | fits its content, up to the screen height | fixed default box (300px) |
+| `"auto"` | fits its content, up to the screen height | fits its content, growing as the user types up to the screen height |
 | a CSS height (`"220px"`, `"100%"`) | that height | that height |
+
+An editor embedded in a page — a code cell, a course exercise — declares `"auto"`. A page that IS the
+editor, such as a Code node's Edit page, makes the page a column as tall as the window and gives the
+editor `"100%"` with `flex: 1` in its style, so the editor takes whatever the other rows leave free.
 
 Never compute a height from the line count. A line that word-wraps takes a second visual row, and
 where it wraps depends on the rendered width and font, which only the editor knows. A 9-line excerpt
-whose fifth line wrapped needed 10 rows, and a box sized for 9 hid its last line behind a scroll.
+whose fifth line wrapped needed 10 rows, and a box sized for 9 hid its last line behind a scroll. And
+a fixed cap wastes the screen: code cells sized from the line count stopped at 480px, so a 47-line
+exercise showed 24 lines in a scrolling box with the rest of a large screen empty.
 Declare a fixed height only when the layout really needs one, such as a pane that fills its parent.
 
 ---
