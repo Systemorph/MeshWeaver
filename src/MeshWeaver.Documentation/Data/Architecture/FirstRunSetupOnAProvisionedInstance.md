@@ -10,7 +10,7 @@ Abstract: >
   `first-sign-in-becomes-admin`, MeshWeaver.Plugins#2421). The grant that blocked it was measured on
   2026-09-27: the image's own `Auth:GlobalAdmins: ["rbuergi"]`, seeded statically on every instance
   (MeshWeaver.Plugins#2430, #2431).
-Thumbnail: "sitemap"
+Icon: <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>
 ---
 
 # First-run setup on a PROVISIONED instance
