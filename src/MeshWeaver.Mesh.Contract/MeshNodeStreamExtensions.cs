@@ -2881,7 +2881,9 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                         _workspace.Hub.Address, _path, attempt + 1, corr,
                                         ShuttingDownRefusalDiagnostics.Describe(
                                             failure.Message,
-                                            LocalTeardownJoin.LocalInstanceOf(_workspace.Hub, new Address(_path!), diagLogger)));
+                                            _path is { } shuttingDownPathLate
+                                                ? LocalTeardownJoin.LocalInstanceOf(_workspace.Hub, new Address(shuttingDownPathLate), diagLogger)
+                                                : null));
                                     ChainTerminal(
                                         AfterTheRefusingOwnerIsGone(() => UpdateRemote(update, attempt + 1, 0,
                                             onLocalState: null,
@@ -3225,7 +3227,9 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                                 _workspace.Hub.Address, _path, attempt + 1, corr,
                                                 ShuttingDownRefusalDiagnostics.Describe(
                                                     (ex as DeliveryFailureException)?.Failure?.Message ?? ex.Message,
-                                                    LocalTeardownJoin.LocalInstanceOf(_workspace.Hub, new Address(_path!), diagLogger)));
+                                                    _path is { } shuttingDownPathEarly
+                                                        ? LocalTeardownJoin.LocalInstanceOf(_workspace.Hub, new Address(shuttingDownPathEarly), diagLogger)
+                                                        : null));
                                             ChainTerminal(
                                                 AfterTheRefusingOwnerIsGone(() => UpdateRemote(update, attempt + 1, 0,
                                                     onLocalState: onLocalState is null

@@ -22,6 +22,7 @@ public class AShuttingDownRefusalNamesItsActivationAndTheLocalInstanceTest(ITest
     [Fact(Timeout = 120_000)]
     public void WithNoLocalInstance_TheRefusingActivationIsNamedAndTheJoinHasNothingToWaitFor()
     {
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
         var text = Refusal(new Address("refusal-diag", "owner"), "RunLevel=DisposeHostedHubs, activation #006E1902");
 
         var described = ShuttingDownRefusalDiagnostics.Describe(text, localInstance: null);
@@ -34,6 +35,7 @@ public class AShuttingDownRefusalNamesItsActivationAndTheLocalInstanceTest(ITest
     [Fact(Timeout = 120_000)]
     public void ALiveLocalInstanceThatIsTheRefuser_IsNamedAsTheRefuser()
     {
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
         var address = new Address("refusal-diag", Guid.NewGuid().ToString("N")[..8]);
         Mesh.GetHostedHub(address, c => c);
         var local = LocalTeardownJoin.LocalInstanceOf(Mesh, address);
@@ -44,13 +46,14 @@ public class AShuttingDownRefusalNamesItsActivationAndTheLocalInstanceTest(ITest
         var described = ShuttingDownRefusalDiagnostics.Describe(text, local);
 
         Assert.Contains($"refusing activation: #{token}", described);
-        Assert.Contains("activation #{token} (it IS the refuser", described);
+        Assert.Contains($"activation #{token} (it IS the refuser", described);
         Assert.Contains("RunLevel=", described);
     }
 
     [Fact(Timeout = 120_000)]
     public void ALiveLocalInstanceThatIsAnotherActivation_IsNamedAsNotTheRefuser()
     {
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
         var address = new Address("refusal-diag", Guid.NewGuid().ToString("N")[..8]);
         Mesh.GetHostedHub(address, c => c);
         var local = LocalTeardownJoin.LocalInstanceOf(Mesh, address);
@@ -67,6 +70,7 @@ public class AShuttingDownRefusalNamesItsActivationAndTheLocalInstanceTest(ITest
     [Fact(Timeout = 120_000)]
     public void ARefusalWithoutAnActivationTag_SaysSo()
     {
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
         var described = ShuttingDownRefusalDiagnostics.Describe("Hub x is shutting down. Rejecting now.", localInstance: null);
 
         Assert.Contains("the refusal carries no activation tag", described);
