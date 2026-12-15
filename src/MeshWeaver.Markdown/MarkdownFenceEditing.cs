@@ -64,21 +64,6 @@ public static class MarkdownFenceEditing
     }
 
     /// <summary>
-    /// The inline editor's height for a markdown cell seeded with <paramref name="code"/>: Monaco's
-    /// 19px per line plus the frame chrome, clamped to [96, 480] px. Computed once from the SEED —
-    /// a height that followed the text would change the editor control on every keystroke and
-    /// re-mount Monaco under the viewer's cursor. Mirrors <c>CodeLayoutAreas.CellEditorHeight</c>
-    /// so the two cell shapes read identically; pure.
-    /// </summary>
-    /// <param name="code">The code the editor is seeded with.</param>
-    public static string CellEditorHeight(string? code)
-    {
-        var lines = string.IsNullOrEmpty(code) ? 1 : code!.Split('\n').Length;
-        var px = Math.Clamp(lines * 19 + 20, 96, 480);
-        return $"{px}px";
-    }
-
-    /// <summary>
     /// Drops the fence delimiter lines from <paramref name="text"/> — the leading
     /// <c>```lang --args</c> and the trailing <c>```</c>.
     ///
