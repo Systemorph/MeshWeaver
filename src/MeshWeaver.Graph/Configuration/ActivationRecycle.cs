@@ -111,6 +111,50 @@ public static class ActivationRecycle
     /// <summary>How long a process waits to read a request it heard about.</summary>
     public static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// How often <see cref="Request"/> writes a request before it gives up, when the store answered the write
+    /// <see cref="NodeCreationRejectionReason.Unavailable"/> (MeshWeaver#8868).
+    /// </summary>
+    public const int WriteAttempts = 3;
+
+    /// <summary>The pause before write attempt <c>n + 1</c> (n = 1, 2, …): 5 s, then 15 s.</summary>
+    public static TimeSpan WriteRetryDelay(int failedAttempts) => TimeSpan.FromSeconds(failedAttempts <= 1 ? 5 : 15);
+
+    /// <summary>
+    /// Whether writing a request failed in a way that says NOTHING about the request, so asking again is the right
+    /// answer: the create surface typed it <see cref="NodeCreationRejectionReason.Unavailable"/> on
+    /// <see cref="Exception.Data"/> (the handler answers that for a write withdrawn from a congested write lane, an
+    /// unreachable store, and a create that reached no verdict). An error WITHOUT that typed reason is not retried, and
+    /// neither is a refusal of the request itself (validation, access). Pure.
+    /// </summary>
+    /// <param name="error">What the create surface threw.</param>
+    public static bool IsRetryableWriteFailure(Exception error) =>
+        error.Data[NodeCreationFailure.RejectionReasonKey] is NodeCreationRejectionReason.Unavailable;
+
+    /// <summary>
+    /// Runs <paramref name="attempt"/> up to <paramref name="attempts"/> times while it fails with a
+    /// <see cref="IsRetryableWriteFailure">retryable</see> error, pausing <see cref="WriteRetryDelay"/> on
+    /// <paramref name="scheduler"/> between attempts, and reporting each retry through <paramref name="onRetry"/>. Any
+    /// other error, and the last retryable one, propagate unchanged. Cold.
+    ///
+    /// <para>🚨 Each attempt must be IDEMPOTENT. <see cref="Request"/>'s is: it re-reads whether the request already
+    /// exists at its id before it writes, so a create that DID land but reached no verdict in time is answered by the
+    /// next attempt's read instead of being written twice.</para>
+    /// </summary>
+    internal static IObservable<T> RetryingUnavailableWrites<T>(
+        Func<IObservable<T>> attempt, int attempts, IScheduler scheduler, Action<Exception, int>? onRetry = null)
+    {
+        IObservable<T> From(int number) =>
+            Observable.Defer(attempt).Catch<T, Exception>(error =>
+            {
+                if (number >= attempts || !IsRetryableWriteFailure(error))
+                    return Observable.Throw<T>(error);
+                onRetry?.Invoke(error, number);
+                return Observable.Timer(WriteRetryDelay(number), scheduler).SelectMany(_ => From(number + 1));
+            });
+        return From(1);
+    }
+
     /// <summary>Registers the request/report node types and the per-process agent.</summary>
     public static TBuilder AddActivationRecycle<TBuilder>(this TBuilder builder) where TBuilder : MeshBuilder
     {
@@ -222,11 +266,25 @@ public static class ActivationRecycle
                 // (ActivationRecycleRetention): the writer prunes, no timer does. The prune is its
                 // OWN subscription, started once the request is committed: the ticket is answered
                 // the moment the write lands and never waits for the listing or the deletes.
-                return Exists().SelectMany(there => there
-                    ? Observable.Return(new ActivationRecycleTicket(path, null))
-                    : access.RunAsSystem(() => mesh.CreateNode(node).Take(1))
-                        .Do(_ => StartPrune(hub, path))
-                        .Select(_ => new ActivationRecycleTicket(path, null)));
+                // 🚨 A congested store write lane WITHDRAWS a queued create at its deadline and answers Unavailable —
+                // "nothing was written, retrying is safe" (MeshWeaver#8868). That answer used to fault the request, so a
+                // recycle cascade recycled NOTHING and every live activation kept its old build. The write is asked
+                // again, a bounded number of times, each attempt re-reading whether the request already exists.
+                IObservable<ActivationRecycleTicket> WriteOnce() =>
+                    Exists().SelectMany(there => there
+                        ? Observable.Return(new ActivationRecycleTicket(path, null))
+                        : access.RunAsSystem(() => mesh.CreateNode(node).Take(1))
+                            .Do(_ => StartPrune(hub, path))
+                            .Select(_ => new ActivationRecycleTicket(path, null))
+                            // Our own id, taken: a previous attempt landed after all.
+                            .Catch<ActivationRecycleTicket, Exception>(error => error.IsNodeAlreadyExists()
+                                ? Observable.Return(new ActivationRecycleTicket(path, null))
+                                : Observable.Throw<ActivationRecycleTicket>(error)));
+                var logger = hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(ActivationRecycle));
+                return RetryingUnavailableWrites(WriteOnce, WriteAttempts, Scheduler.Default,
+                    (error, attempt) => logger?.LogWarning(
+                        "[ActivationRecycle] writing {Path} was refused as unavailable (attempt {Attempt} of {Attempts}: {Reason}) — asking again in {Delay}",
+                        path, attempt, WriteAttempts, error.Message, WriteRetryDelay(attempt)));
             })
             .Take(1);
     }
