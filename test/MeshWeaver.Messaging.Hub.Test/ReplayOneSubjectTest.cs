@@ -60,7 +60,7 @@ public class ReplayOneSubjectTest
         subject.OnNext(Unit.Default);
         subject.OnCompleted();
 
-        var seen = subject.Materialize().ToList().Wait();
+        var seen = Collect(subject);
 
         seen.Select(n => n.Kind).Should().Equal(NotificationKind.OnNext, NotificationKind.OnCompleted);
     }
@@ -73,7 +73,7 @@ public class ReplayOneSubjectTest
         subject.OnNext(4);
         subject.OnError(boom);
 
-        var seen = subject.Materialize().ToList().Wait();
+        var seen = Collect(subject);
 
         seen.Select(n => n.Kind).Should().Equal(NotificationKind.OnNext, NotificationKind.OnError);
         seen[0].Value.Should().Be(4);
@@ -183,6 +183,14 @@ public class ReplayOneSubjectTest
         ours.Should().BeLessThan(1_024,
             "a subscribe/dispose cycle must not copy the standing observers; it allocates the subscription, "
             + "its list node and its replay queue only");
+    }
+
+    // The subject delivers synchronously on Subscribe, so collecting needs no wait at all.
+    private static List<Notification<T>> Collect<T>(IObservable<T> source)
+    {
+        var seen = new List<Notification<T>>();
+        using var subscription = source.Materialize().Subscribe(seen.Add);
+        return seen;
     }
 
     private static double MeasureChurn(ISubject<int> subject, int standing, int cycles)
