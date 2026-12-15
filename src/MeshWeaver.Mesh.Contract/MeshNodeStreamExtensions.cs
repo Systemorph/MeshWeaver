@@ -2877,8 +2877,13 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                 {
                                     // The routed OwnerDisposing, late — see IsShuttingDownRefusal.
                                     diagLogger?.LogWarning(
-                                        "[UpdateRemote] LATE_SHUTTING_DOWN_REENQUEUE hub={Hub} target={Path} attempt={Attempt} corr={Corr} — the owner refused the patch before handling it; re-enqueueing against the next activation",
-                                        _workspace.Hub.Address, _path, attempt + 1, corr);
+                                        "[UpdateRemote] LATE_SHUTTING_DOWN_REENQUEUE hub={Hub} target={Path} attempt={Attempt} corr={Corr} — the owner refused the patch before handling it; re-enqueueing against the next activation. {RefusalDiagnostics}",
+                                        _workspace.Hub.Address, _path, attempt + 1, corr,
+                                        ShuttingDownRefusalDiagnostics.Describe(
+                                            failure.Message,
+                                            _path is { } shuttingDownPathLate
+                                                ? LocalTeardownJoin.LocalInstanceOf(_workspace.Hub, new Address(shuttingDownPathLate), diagLogger)
+                                                : null));
                                     ChainTerminal(
                                         AfterTheRefusingOwnerIsGone(() => UpdateRemote(update, attempt + 1, 0,
                                             onLocalState: null,
@@ -3218,8 +3223,13 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                             // re-enqueue, same never-applied base rule.
                                             lateRegistry?.Complete(requestId);
                                             diagLogger?.LogWarning(
-                                                "[UpdateRemote] OWNER_SHUTTING_DOWN_REENQUEUE hub={Hub} target={Path} attempt={Attempt} corr={Corr} — the owner refused the patch before handling it (ShuttingDown); re-enqueueing against the next activation",
-                                                _workspace.Hub.Address, _path, attempt + 1, corr);
+                                                "[UpdateRemote] OWNER_SHUTTING_DOWN_REENQUEUE hub={Hub} target={Path} attempt={Attempt} corr={Corr} — the owner refused the patch before handling it (ShuttingDown); re-enqueueing against the next activation. {RefusalDiagnostics}",
+                                                _workspace.Hub.Address, _path, attempt + 1, corr,
+                                                ShuttingDownRefusalDiagnostics.Describe(
+                                                    (ex as DeliveryFailureException)?.Failure?.Message ?? ex.Message,
+                                                    _path is { } shuttingDownPathEarly
+                                                        ? LocalTeardownJoin.LocalInstanceOf(_workspace.Hub, new Address(shuttingDownPathEarly), diagLogger)
+                                                        : null));
                                             ChainTerminal(
                                                 AfterTheRefusingOwnerIsGone(() => UpdateRemote(update, attempt + 1, 0,
                                                     onLocalState: onLocalState is null
