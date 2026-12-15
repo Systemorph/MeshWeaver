@@ -1208,7 +1208,8 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             .Update(node =>
             {
                 var next = RegistryReconcileLedgerMarks.Apply(
-                    node.ContentAs<RegistryReconcileLedger>(hub.JsonSerializerOptions), marks, DateTimeOffset.UtcNow);
+                    node.ContentAs<RegistryReconcileLedger>(hub.JsonSerializerOptions), marks, DateTimeOffset.UtcNow,
+                    LedgerLiveness());
                 // Unchanged ⇒ the same node back, which the stream recognises as a no-op and does
                 // not post at all.
                 return next is null ? node : node with { Content = next };
@@ -1217,6 +1218,20 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             .DefaultIfEmpty()
             .Timeout(LedgerWriteBudget)
             .Select(_ => Unit.Default);
+
+    /// <summary>
+    /// How far a safety-net pass must move <see cref="RegistryReconcileEntry.LastReconciledAt"/>
+    /// before it rewrites the ledger: half the safety-net interval (#7464 — the heartbeat writes of
+    /// every replica were what still met at the owner). Half, so a single-replica installation, whose
+    /// passes are at least one interval apart, still records every pass; with N replicas the ledger
+    /// records about two heartbeats per interval instead of N. Zero (record every move) when the
+    /// safety net is off.
+    /// </summary>
+    private TimeSpan LedgerLiveness() =>
+        (hub.ServiceProvider.GetService<PluginCatalogOptions>() ?? new PluginCatalogOptions())
+            .ReconcileSafetyNetInterval is var interval && interval > TimeSpan.Zero
+            ? interval / 2
+            : TimeSpan.Zero;
 
     /// <summary>The first write on an installation that has no ledger yet (the existence read
     /// answered none).</summary>
