@@ -328,6 +328,22 @@ Two things now happen instead, and neither is a clock:
    removed it (`DeleteNode` answers `false` when another replica already had) — because every
    replica drains every delivery for its own process. Pinned by
    `TwoReplicasMarkingTheLedgerLoseNothingTest`.
+   🚨 **A heartbeat is not a change** (#7464, third step). After the two fixes above the
+   seven-replica instance still logged 44 such lines a day (2026-12-14 → 12-15), against 6 on the
+   smaller instance. Every replica's safety-net pass, every `ReconcileSafetyNetInterval`, ends with a
+   mark that moves `LastReconciledAt` to its own clock and re-states an unchanged `Served` list, so
+   every pass of every replica rewrote the ledger and its root `updatedAt`: about 14 writes an hour,
+   and any two that met inside the owner's acknowledgement window, which reaches seconds when the
+   `Plugins` write lane is busy, refused each other. A mark whose only effect is to advance
+   `LastReconciledAt` by less than **half the safety-net interval** now keeps the live entry and
+   writes nothing (`RegistryReconcileLedgerMarks.KeepIfHeartbeat`, which compares the `Served` and
+   `UndeliveredModules` lists row by row). So an installation records "reconciled recently" about
+   twice per interval, by whichever replica gets there first, and a conflict's re-run finds the
+   winner's fresh timestamp and writes nothing. A single-replica installation, whose passes are one
+   interval apart, still records every pass. Any real change still writes at once: a version served,
+   an undelivered module, a fault, a pending flag, or the route a pass came by. Read
+   `LastReconciledAt` as "within half an interval of the last pass", never as the exact instant.
+   Pinned by `ReplicaHeartbeatsDoNotRewriteTheLedgerTest`.
 2. **The next successful feed read drains it.** Every contact this installation makes with a
    registry goes through one class, `RegistryPackageSource.ListPackages` — the catalog page, an
    install, the Store's package count, the boot reconcile itself. That method reports each
