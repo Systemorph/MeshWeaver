@@ -73,7 +73,10 @@ editor's own rendered content height, which counts the rows of wrapped lines and
 that fits its content grows until it is as tall as the visible window, less the portal's top bar and
 a title line, and only a longer text scrolls inside it. That holds for a read-only view with no
 height and for `"auto"` on any view, editable included. The cap is the screen rather than a pixel
-number, so a large screen shows more code and a small one keeps the rest of the page in reach.
+number, so a large screen shows more code and a small one keeps the rest of the page in reach. It
+never drops below 160px (eight rows): in a window shorter than the top bar and title allowance, such
+as an embedded frame or a small split pane, the box keeps eight rows and scrolls instead of
+collapsing to nothing. In CSS the cap is `max(160px, calc(100vh - 220px))`.
 
 | `WithHeight(…)` | read-only | editable |
 |---|---|---|
