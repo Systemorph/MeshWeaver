@@ -149,10 +149,11 @@ public class ReplicaHeartbeatsDoNotRewriteTheLedgerTest
 
         // Both replicas' passes end within the owner's acknowledgement window; each diffs against the
         // same mirror state, 20 minutes after the last recorded pass.
-        var a = RegistryReconcileLedgerMarks.Apply(l0, [SafetyNetPass(T0.AddMinutes(20))], T0.AddMinutes(20), liveness)!;
-        var b = RegistryReconcileLedgerMarks.Apply(l0, [SafetyNetPass(T0.AddMinutes(20).AddSeconds(2))], T0.AddMinutes(20).AddSeconds(2), liveness)!;
-        a.Should().NotBeNull("20 minutes since the last pass is past the granularity");
-        b.Should().NotBeNull();
+        var a = RegistryReconcileLedgerMarks.Apply(l0, [SafetyNetPass(T0.AddMinutes(20))], T0.AddMinutes(20), liveness);
+        var b = RegistryReconcileLedgerMarks.Apply(l0, [SafetyNetPass(T0.AddMinutes(20).AddSeconds(2))], T0.AddMinutes(20).AddSeconds(2), liveness);
+        // 20 minutes since the last recorded pass is past the granularity, so both replicas write.
+        Assert.NotNull(a);
+        Assert.NotNull(b);
 
         // A lands at the owner first.
         var live = baseJson.DeepClone().AsObject();
