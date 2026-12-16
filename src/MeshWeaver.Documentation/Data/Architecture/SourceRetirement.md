@@ -28,7 +28,7 @@ it had ever imported live for good.
 `Signature` (c3262d1e9). `DeepSign/_GitSync` kept following `subdirectory: DeepSign`, found nothing,
 and recorded `lastSyncOutcome: Refused` on every commit since — 1,442 versions of that node on
 memex.systemorph.com. Meanwhile `DeepSign/RequestSignatureMenu` and `DeepSign/SignaturesMenu` — two
-`UiContribution` nodes — stayed in the mesh-wide contribution catalog, so every node's **⋯ More**
+`UiContribution` nodes — stayed in the mesh-wide contribution catalog, so every node's **Actions**
 offered *Request Signature* twice and *Signatures* twice, the old pair pointing at `/DeepSign/…`
 URLs the package had retired. The earlier investigation of the same refusal (#4499) read it as a
 configuration fault ("the subdirectory was the wrong half"), which is what the refusal's own wording

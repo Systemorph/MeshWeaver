@@ -95,7 +95,7 @@ public class NodeHeaderMoreActionsTest
     [Fact]
     public void AnEmptyMenuRendersNoTrigger()
     {
-        var control = MeshNodeLayoutAreas.BuildMoreActions([Divider], Node, "More");
+        var control = MeshNodeLayoutAreas.BuildMoreActions([Divider], Node, "Actions");
         Assert.Empty(Assert.IsType<StackControl>(control).Areas);
     }
 
@@ -104,10 +104,10 @@ public class NodeHeaderMoreActionsTest
     public void TheTriggerIsALabelledPlatformMenu()
     {
         var control = MeshNodeLayoutAreas.BuildMoreActions(
-            MeshNodeLayoutAreas.ArrangeMoreActions(TypicalMenu, editShown: true), Node, "More");
+            MeshNodeLayoutAreas.ArrangeMoreActions(TypicalMenu, editShown: true), Node, "Actions");
 
         var menu = Assert.IsType<MenuItemControl>(control);
-        Assert.Equal("More", menu.Title);
+        Assert.Equal("Actions", menu.Title);
         Assert.Equal(MeshNodeLayoutAreas.MoreActionsClass, menu.Class);
         Assert.NotEmpty(menu.Areas);
     }
