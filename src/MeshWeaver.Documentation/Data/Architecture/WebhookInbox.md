@@ -290,6 +290,31 @@ Pinned by `test/Memex.Portal.Shared.Test/WebhookInboxStalledReadTest.cs`. It has
 stall answers 503, an answered read answers 200, and an ordinary fault still escapes. Without the
 mapping, the stall case fails with the production exception.
 
+## 🚨 A store that refuses the create answers 503 too (#8878)
+
+The mesh can refuse the inbox create itself with `NodeCreationRejectionReason.Unavailable`. It does this in two cases:
+
+- **The write never started.** It was still queued in the store's write lane when the 30 s create deadline passed. It is then withdrawn, and nothing is written.
+- **The insert started but reached no verdict in time.** The row may still land later.
+
+Both refusals say that retrying is meaningful. They used to escape `Deliver` exactly like the stalled read above did: ASP.NET answered a **bare 500** and logged an unhandled exception of the endpoint, although only the store was busy. This happened on memex-cloud on 2026-12-14 at 14:45Z, and on 2026-12-15 at 14:20Z and 16:51Z.
+
+The endpoint now reads the typed reason that `NodeCreationFailure.ToException` stamps on the exception, never its wording, and answers **503 + `Retry-After`**. Every other fault, including a refusal the mesh judged, still escapes.
+
+The 503 body does **not** claim that nothing was stored, because a started insert may still land. That has one consequence for a sender that delivers again:
+
+- A signed GitHub delivery is keyed by its delivery id, so it is never stored twice.
+- An unsigned delivery can leave two records. The 500 this replaces invited the same retry.
+
+Pinned by `src/Memex.Portal.Shared.Test/WebhookInboxCreateUnavailableTest.cs` in MeshWeaver.Plugins, the repository that holds the endpoint. It has four cases:
+
+- a create refused `Unavailable` answers 503;
+- an accepted create still answers 200;
+- a judged refusal still escapes;
+- the pure classifier gives the right answer.
+
+The slowness behind the refusal is a separate defect; see #8876.
+
 ## The answer is the commit, not the create's reply (#6039)
 
 One GitHub delivery was logged `Node created at Hosting/PlatformBuilds/_Inbox/…` about 200 ms after
