@@ -56,13 +56,13 @@ The portal's node context menu — the cube icon on every node — is fully data
 
 ---
 
-## Where the menu lives — beside the title, as ⋯ More
+## Where the menu lives — beside the title, as Actions
 
 🧭 **The node menu's primary entry point is the page header**, not the portal's top bar. Every node
 page built on `MeshNodeLayoutAreas.BuildHeader` carries its object actions to the right of the title:
 
 ```
- 📄  Quarterly Report                         [✏️ Edit] [⋯ More ▾]
+ 📄  Quarterly Report                         [✏️ Edit] [Actions ▾]
      Type: Markdown · Updated 2026-09-22            📌 Pin · ✍️ Request signature · …
                                                     ──────
                                                     🗑️ Delete   (red, always last)
@@ -78,19 +78,19 @@ is what the Mesh menu is for.
 | Piece | What it is |
 |---|---|
 | **Configuration** | Accent button, NodeType nodes only. |
-| **Edit** | The one primary button — shown when the viewer may edit AND the hub renders `Edit`. A Markdown page edits inline and passes `canEdit: false`, so it shows no Edit button and ⋯ keeps the Edit entry instead. |
-| **⋯ More** | A platform `MenuItemControl` in the named sub-area `NodeActions` (`MeshNodeLayoutAreas.NodeActionsArea`), trigger class `node-actions-more` (`MoreActionsClass`), word from the catalog key `node.actions.more`. Each entry is a stealth button with class `node-actions-item` (`MoreActionsItemClass`). Hidden when the list is empty. |
+| **Edit** | The one primary button — shown when the viewer may edit AND the hub renders `Edit`. A Markdown page edits inline and passes `canEdit: false`, so it shows no Edit button and Actions keeps the Edit entry instead. |
+| **Actions** | A platform `MenuItemControl` in the named sub-area `NodeActions` (`MeshNodeLayoutAreas.NodeActionsArea`), trigger class `node-actions-more` (`MoreActionsClass`), word from the catalog key `node.actions.more`. Each entry is a stealth button with class `node-actions-item` (`MoreActionsItemClass`). Hidden when the list is empty. |
 
-🚨 **⋯ renders the SAME `$Menu:Node` list the top bar reads** — it reads the finished `MenuControl`
+🚨 **Actions renders the SAME `$Menu:Node` list the top bar reads** — it reads the finished `MenuControl`
 the `RenderMenus` renderer writes on the SAME host, so permission filtering, the `MenuPresentation`
 overlay, localization, the unrenderable-area drop and the derived dividers all happen once, in one
 place. A data contribution (a `UiContribution` with `Context: "Node"`, e.g. the e-Signature package's
-*Request signature*) therefore appears in ⋯ with no header code. The only re-arrangement is the pure
+*Request signature*) therefore appears in Actions with no header code. The only re-arrangement is the pure
 `MeshNodeLayoutAreas.ArrangeMoreActions`: Edit is dropped when the header shows it as a button,
 Delete moves to the end behind its own divider, and no divider leads, trails or doubles.
 
 🚨 **An ACTION entry navigates; it never runs on the node's hub.** The dropdown is hosted on the
-node's own hub, and Recycle tears that hub down (#2202). Its ⋯ entry therefore navigates to
+node's own hub, and Recycle tears that hub down (#2202). Its Actions entry therefore navigates to
 `/{node}/Recycle`, which the portal intercepts and runs on the circuit — the same door the
 stale-build banner uses (`MoreActionHref`). An unknown action id follows its `Href`, its documented
 graceful degradation.
@@ -106,8 +106,8 @@ verdict, and the default carries the menu.**
 
 | Verdict | What the page gets |
 |---|---|
-| `NodePageMenu.FrameworkSupplied` | The framework composes the SAME Edit + ⋯ More row above the page, right-aligned, in the named sub-area `NodePageMenu` (`MeshNodeLayoutAreas.NodePageMenuArea`); the page itself renders in the sibling sub-area `NodePageBody` (`NodePageBodyArea`). Both sub-areas are stable, so the page's per-edit re-emissions never re-create the menu. |
-| `NodePageMenu.RenderedByThePage` | Nothing added — the page draws the row itself (the standard header, or the header actions slot). Two ⋯ menus on one page is a worse page than one. |
+| `NodePageMenu.FrameworkSupplied` | The framework composes the SAME Edit + Actions row above the page, right-aligned, in the named sub-area `NodePageMenu` (`MeshNodeLayoutAreas.NodePageMenuArea`); the page itself renders in the sibling sub-area `NodePageBody` (`NodePageBodyArea`). Both sub-areas are stable, so the page's per-edit re-emissions never re-create the menu. |
+| `NodePageMenu.RenderedByThePage` | Nothing added — the page draws the row itself (the standard header, or the header actions slot). Two **Actions** menus on one page is a worse page than one. |
 | `NodePageMenu.Declined("<why>")` | No row. The reason is mandatory and refused when blank. |
 
 **When a page states no menu verdict, it follows the provenance verdict** (`NodePageMenu.For`):
@@ -243,7 +243,7 @@ diagnostic page remains the outcome.
 **The node header's Edit button uses the same probe.** `MeshNodeLayoutAreas.BuildHeaderActionRow`
 renders Edit as a button carrying the identical `/{node}/{area}` href, gated on `CanRenderArea`, so
 hiding the menu entry alone would not leave a dead link one click away. Copy / Move / Delete used to
-be header buttons too; they are in the header's ⋯ More dropdown now, which reads the already-filtered
+be header buttons too; they are in the header's Actions dropdown now, which reads the already-filtered
 menu list (below).
 
 Contributed providers are not filtered — a provider owns the applicability of what it emits, which is

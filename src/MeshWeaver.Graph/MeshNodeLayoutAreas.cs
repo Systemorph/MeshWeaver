@@ -921,7 +921,7 @@ public static class MeshNodeLayoutAreas
             return Controls.Stack;
 
         return AddMenuEntries(
-            Controls.MenuItem(moreLabel, FluentIcons.MoreHorizontal()).WithClass(MoreActionsClass),
+            Controls.MenuItem(moreLabel, FluentIcons.ChevronDown()).WithClass(MoreActionsClass),
             items, nodePath);
     }
 
