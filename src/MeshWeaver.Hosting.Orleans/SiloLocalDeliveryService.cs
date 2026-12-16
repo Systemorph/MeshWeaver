@@ -43,9 +43,17 @@ internal sealed class SiloLocalDeliveryService : GrainService, ISiloLocalDeliver
     {
         localRoutes ??= services.GetService<IMessageHub>()?.ServiceProvider.GetService<IRoutingService>()
             as OrleansRoutingService;
-        if (delivery.Target is not { } target
-            || localRoutes?.TryGetLocalRoute(RoutingGrain.GetHostAddress(target)) is not { } route)
+        if (delivery.Target is not { } target)
             return Task.FromResult(false);
+        var host = RoutingGrain.GetHostAddress(target);
+        if (localRoutes?.TryGetLocalRoute(host) is not { } route)
+            return Task.FromResult(false);
+
+        // #8891: this carrier is called ONLY for a reply a router refused because the grain directory
+        // did not lead to this hub. So the claim of the address is not what the directory holds, and
+        // the owner re-asserts it now rather than at the next membership change (which, on
+        // 2026-12-16, came 1 h 52 min later). Bounded per address by the claim itself.
+        localRoutes.ReportRefusedReply(host);
 
         // HAND OFF, DO NOT AWAIT THE HUB — PodHubGrain.Deliver's rule and reasons. A faulted hand-off
         // is a lost message, so it is loud.

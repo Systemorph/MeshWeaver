@@ -96,6 +96,16 @@ public class OrleansRoutingService : IRoutingService, IDisposable
     private readonly ConcurrentDictionary<Address, AsyncSubject<Unit>> podHubOutboundReady = new();
 
     /// <summary>
+    /// Per-address REFUSED-REPLY reports (#8891): a router could not reach this process's claimed
+    /// address and told the asker through its silo's local-delivery carrier
+    /// (<c>SiloLocalDeliveryService</c>, #7842). That report is the OWNER learning that its claim is
+    /// not what the grain directory holds, so it re-asserts the claim (<see cref="ClaimTriggers"/>)
+    /// instead of waiting for the next membership change. Instance field; an entry lives exactly as
+    /// long as its registration's claim and is completed and removed with it.
+    /// </summary>
+    private readonly ConcurrentDictionary<Address, ISubject<Unit>> podHubClaimRefusals = new();
+
+    /// <summary>
     /// Per-address RELEASE IN FLIGHT (#7888): set by a registration's disposal BEFORE it removes its
     /// local route, and cleared once its pod-hub release (<c>IPodHubGrain.Detach</c>) has settled or
     /// was skipped. In between, the address has no local route and no Released tombstone yet. A
@@ -492,17 +502,93 @@ public class OrleansRoutingService : IRoutingService, IDisposable
     /// </summary>
     /// <param name="addressPath">The address being claimed — used only for the trace line.</param>
     /// <returns>The trigger sequence the claim subscribes to.</returns>
-    private IObservable<long> ClaimTriggers(string addressPath) =>
+    private IObservable<long> ClaimTriggers(string addressPath, IObservable<Unit> refusedReplies) =>
         Observable.Defer(() =>
             serviceProvider.GetRequiredService<OrleansStreamingReadiness>().Ready
                 .Take(1)
                 .ObserveOn(Scheduler.Default)
                 .SelectMany(_ => membershipFeed is null
-                    ? Observable.Return(InitialClaim)
+                    ? RefusedReplyClaims(addressPath, refusedReplies).Merge(Observable.Return(InitialClaim))
                     : membershipFeed.Changes
                         .Do(seq => OrleansRouteTrace.Write(
                             $"OrleansRoutingService.AttachPodHub REASSERT addr={addressPath} membershipChange={seq}"))
+                        .Merge(RefusedReplyClaims(addressPath, refusedReplies))
                         .Merge(Observable.Return(InitialClaim))));
+
+    /// <summary>
+    /// 🚨 <b>The second event that invalidates a claim: a router told the owner that it could not
+    /// reach it (#8891).</b> <see cref="ClaimTriggers"/> re-asserts on every membership change because
+    /// that is when Orleans' grain directory is re-partitioned. It is not the only time the mapping can
+    /// be wrong. On the public instance on 2026-12-16 an old pod finished its drain at 06:33Z. One live
+    /// pod's <c>cache/{meshId}</c> then had its directory entry held by a throw-away
+    /// <c>IPodHubGrain</c> activation on ANOTHER live pod for 1 h 52 min, until the next pod joined. The
+    /// throw-away was created by prefer-local placement and refused every delivery. Every reply to that
+    /// cache hub was refused on the way back, which is 6,427 instance-key resolutions answered
+    /// <c>503</c> by the plugin registry. The owner WAS told each time (the refused-reply carrier,
+    /// #7842), and did nothing with it, because the claim believed it had landed.
+    ///
+    /// <para>So a refused-reply report addressed to a hub this process claims re-runs the claim round.
+    /// The round needs nothing new: <c>Attach</c> reaches whatever activation the directory names. A
+    /// squatter answers <c>false</c> and steps aside (<c>MigrateOnIdle</c> to the owner's silo, which
+    /// the placement hint names). The round retries and lands on the owner.</para>
+    ///
+    /// <para><b>Bounded.</b> A refusal burst is many reports for one condition, and
+    /// the claim's <c>Switch</c> would restart the
+    /// in-flight round on each. So the reports open at most ONE round per
+    /// <see cref="RefusedReplyReclaimCooldown"/>: the first report triggers immediately, later reports
+    /// inside the cooldown are dropped, and the next report after it triggers again. Off the reporter's
+    /// thread: the carrier runs on an Orleans system-target turn, which must not run a grain call
+    /// inline.</para>
+    /// </summary>
+    /// <param name="addressPath">The address being claimed, for the trace and the log line.</param>
+    /// <param name="refusedReplies">This registration's refused-reply reports.</param>
+    /// <returns>One trigger per cooldown window in which a report arrived.</returns>
+    private IObservable<long> RefusedReplyClaims(string addressPath, IObservable<Unit> refusedReplies) =>
+        refusedReplies
+            .Take(1)
+            .Concat(Observable.Timer(RefusedReplyReclaimCooldown, Scheduler.Default)
+                .IgnoreElements()
+                .Select(_ => Unit.Default))
+            .Repeat()
+            .ObserveOn(Scheduler.Default)
+            .Select(_ =>
+            {
+                OrleansRouteTrace.Write($"OrleansRoutingService.AttachPodHub REASSERT addr={addressPath} refusedReply");
+                logger.LogInformation(
+                    "Pod-hub claim for {Address} re-asserted: a router reported that it could not deliver a reply "
+                    + "to this hub, so the grain directory does not lead here. Not waiting for the next cluster "
+                    + "membership change (#8891).",
+                    addressPath);
+                return RefusedReplyClaim;
+            });
+
+    /// <summary>
+    /// The shortest interval between two claim rounds opened by refused-reply reports for one address.
+    /// Long against a claim round (a few grain calls), short against what it repairs (a stranded
+    /// mapping refuses every reply until it is repaired).
+    /// </summary>
+    internal static readonly TimeSpan RefusedReplyReclaimCooldown = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The sequence number a refused-reply trigger carries. Negative, so it can never be read as the
+    /// initial claim (<see cref="InitialClaim"/>) or as a membership change (1-based).
+    /// </summary>
+    private const long RefusedReplyClaim = -1L;
+
+    /// <summary>
+    /// Reports that a router could not deliver a reply to <paramref name="address"/>, which this
+    /// process claims (#8891). Called by the silo's refused-reply carrier when it hands the asker its
+    /// failure. Re-asserts the claim through <see cref="RefusedReplyClaims"/>.
+    /// </summary>
+    /// <param name="address">The claimed address the refused reply was addressed to.</param>
+    /// <returns><c>true</c> when a live claim for the address took the report.</returns>
+    internal bool ReportRefusedReply(Address address)
+    {
+        if (!podHubClaimRefusals.TryGetValue(address, out var refusals))
+            return false;
+        refusals.OnNext(Unit.Default);
+        return true;
+    }
 
     /// <summary>
     /// The sequence number the INITIAL claim trigger carries. Membership changes carry the feed's
@@ -1908,6 +1994,9 @@ public class OrleansRoutingService : IRoutingService, IDisposable
         // terminate unobserved. AsyncSubject: it completes once and replays that completion to
         // whoever asks afterwards, so an observer arriving late still sees the terminal.
         var settled = podHubClaimSettled[address] = new AsyncSubject<Unit>();
+        // #8891: refused-reply reports for this registration. Synchronized: the carrier may report
+        // from several Orleans turns at once, and an Rx subject's observers need a serial sequence.
+        var refusedReplies = podHubClaimRefusals[address] = Subject.Synchronize(new Subject<Unit>());
         // The outbound gate (#4802) exists only where the claim is the address's sole inbound
         // transport; a host with a memory stream keeps gating on the stream attach. Armed before the
         // claim is subscribed for the same reason as `settled`.
@@ -2108,7 +2197,7 @@ public class OrleansRoutingService : IRoutingService, IDisposable
                 }));
         }
 
-        attach.Disposable = ClaimTriggers(addressPath)
+        attach.Disposable = ClaimTriggers(addressPath, refusedReplies)
             .Select(_ => ClaimOnce())
             // 🚨 SWITCH, not Concat or Merge. A membership change makes every placement decision the
             // in-flight round has already made stale — its next retry would be aimed at a cluster
@@ -2180,6 +2269,9 @@ public class OrleansRoutingService : IRoutingService, IDisposable
             // subject in this slot by now, and a predecessor's disposal must not take it out.
             podHubClaimSettled.TryRemove(new KeyValuePair<Address, AsyncSubject<Unit>>(address, settled));
             podHubOutboundReady.TryRemove(new KeyValuePair<Address, AsyncSubject<Unit>>(address, outboundReady));
+            podHubClaimRefusals.TryRemove(new KeyValuePair<Address, ISubject<Unit>>(address, refusedReplies));
+            // Not completed: the trigger chain is unsubscribed by attach.Dispose() just below, and a
+            // completed subject under Take(1)…Repeat() would re-arm a timer for ever.
             attach.Dispose();
             // A message still held for this claim is released, never stranded with its registration.
             ReleaseOutbound();

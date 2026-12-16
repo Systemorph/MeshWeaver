@@ -103,7 +103,7 @@ Creating a Space `Acme` (empty namespace, id `Acme`) automatically produces:
 ## Deleting a Space
 
 Deleting a Space removes the **entire partition** from the system — the exact inverse
-of creating one. Use the Space's node menu (top-right **⋯**) → **Delete** (type
+of creating one. Use the Space's **Actions** menu (top right) → **Delete** (type
 `DELETE` to confirm), or send a recursive `DeleteNodeRequest` at the Space's path.
 The operation:
 

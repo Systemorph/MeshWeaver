@@ -152,7 +152,9 @@ public static class OwnedConnectionExtensions
     /// </summary>
     private sealed class ReleaseSignal(ReleaseLane lane, string ownerName)
     {
-        private readonly Subject<Unit> released = new();
+        // O(1) attach and detach: every subscriber of a widely shared chain joins this signal through its
+        // TakeUntil, and a Subject<Unit> copied its whole observer array on each of them (LatestValueSubject).
+        private readonly OneShotSignal released = new();
         private readonly object gate = new();
         private bool fired;
 
@@ -162,7 +164,7 @@ public static class OwnedConnectionExtensions
             lock (gate)
                 fired = true;
             // Outside the lock: the error continuations run the subscribers' teardown.
-            released.OnError(Disposed(ownerName));
+            released.Fail(Disposed(ownerName));
         });
 
         /// <summary>The signal a subscriber takes its terminal from — never inline in its own subscribe call.</summary>

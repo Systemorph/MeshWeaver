@@ -1,7 +1,7 @@
 ---
 Name: Settings by Owner — the Instance, Person and Node Apps
 Category: Architecture
-Description: Every settings tab lives in the app of the thing it CHANGES. /Admin is the instance app, titled with the instance's name; /{user}/Settings is the person app, titled with the person's name; a node's settings open from its ⋯ menu. The ownership rule, the mapping of every tab, the gates, the redirects that keep old links working, the Inbox app, and how it reaches an instance.
+Description: Every settings tab lives in the app of the thing it CHANGES. /Admin is the instance app, titled with the instance's name; /{user}/Settings is the person app, titled with the person's name; a node's settings open from its **Actions** menu. The ownership rule, the mapping of every tab, the gates, the redirects that keep old links working, the Inbox app, and how it reaches an instance.
 Icon: <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><circle cx="12" cy="11" r="3"/></svg>
 ---
 
@@ -14,7 +14,7 @@ so three apps:
 |---|---|---|---|---|
 | **Instance app** | `/Admin` (node type `AdminApp`) | the instance's name — its public host, e.g. `portal.example.com` (`AdminAppNodeType.InstanceName`) | platform admins only | what changes the INSTANCE |
 | **Person app** | `/{user}/Settings` (the person's own partition root) | the person's name | the person only | what changes the PERSON |
-| **Node settings** | the node's ⋯ menu → **Settings…** (`/{node}/Settings`) | the node's name | anyone who may read the node; each tab under its own permission | what changes THAT node |
+| **Node settings** | the node's **Actions** menu → **Settings…** (`/{node}/Settings`) | the node's name | anyone who may read the node; each tab under its own permission | what changes THAT node |
 
 Two corollaries the old pages broke:
 
@@ -77,7 +77,7 @@ Versions, and every personal tab.
 The page opens **for its owner only**: a User node is public-read, so another signed-in viewer gets a
 refusal (`settings.ownSettingsOnly`), never the tabs that demand no permission of their own.
 
-### Node settings — ⋯ → Settings…
+### Node settings — Actions → Settings…
 
 | Tab | Where | Note |
 |---|---|---|
@@ -90,9 +90,9 @@ refusal (`settings.ownSettingsOnly`), never the tabs that demand no permission o
 | Content indexing | the Space ROOT only | Plugins (registers through the same call) |
 
 **Removed from node settings:** Appearance (the theme is the viewer's — person app, Preferences) and
-Files (the ⋯ menu's **Files** opens the same browser). Stop/Resume synchronization stays a ⋯ entry.
+Files (the **Actions** menu's **Files** opens the same browser). Stop/Resume synchronization stays an Actions entry.
 
-The ⋯ entry is `MeshNodeLayoutAreas.GetSettingsMenuItem` in the default `$Menu:Node` provider (order
+The Actions entry is `MeshNodeLayoutAreas.GetSettingsMenuItem` in the default `$Menu:Node` provider (order
 45, ⚙️, needs Read; on a person's root, the owner only), so every client that renders `$Menu:Node` —
 Blazor, portal-next, React Native — gets it without code of its own.
 
@@ -185,11 +185,11 @@ The same three doors in every client (Blazor, portal-next, React Native):
 
 - the avatar menu: **your name** → the person app; **the instance's name** → the instance app (platform
   admins only); What's New stays public;
-- the node's ⋯ menu: **Settings…** → that node's settings;
-- no top-bar settings gear — node settings live in ⋯.
+- the node's **Actions** menu: **Settings…** → that node's settings;
+- no top-bar settings gear — node settings live in Actions.
 
 The clients are MeshWeaver.Plugins code (`MeshWeaver.Blazor.Portal`, portal-next, `app/react-native`);
-core ships the three apps, the ⋯ entry and `AdminAppNodeType.InstanceName`, which they label the
+core ships the three apps, the Actions entry and `AdminAppNodeType.InstanceName`, which they label the
 instance entry with.
 
 ## Why `/Admin` is a type of its own

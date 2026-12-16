@@ -599,7 +599,7 @@ screen after the hub became current recycles nothing, and of two overlapping pre
 recycles. The answer goes out before the dispose, and the caller's follow-up read can only arrive
 after both, so the read is answered by the fresh activation. The `Reason` names the viewer, the page,
 *"pressed Update in the top bar"*, the NodeType and both builds. A press does not wait for a step in
-flight, the same as the node menu's Recycle: the viewer asked for it. The node menu's ⋯ Recycle entry stays
+flight, the same as the node menu's Recycle: the viewer asked for it. The node menu's Actions Recycle entry stays
 for the general case, and the banner stays for clients that have no top bar.
 
 **Why a reader may press Update but not Recycle.** In the stale state the recycle does nothing a
@@ -641,7 +641,7 @@ loaded set has three parts, and only one of them waits for anyone:
 |---|---|---|
 | A **module** (`content.module`) bound into the grain | `ModuleLiveUpdater`'s wave disposes every hub of this process bound to the swapped generation (or every per-node hub when the generation configures them all), deferred per step (#7324) | none: live module update is the platform default (`Doc/Architecture/LiveModuleUpdate`) |
 | The grain's **NodeType build**, including a rebuild forced by a shared-source or module dependency (the type's `LatestAssemblyPath` advances) | `ArmStaleAssemblySelfHeal` | **`Modules:AutoRecycleOnStaleBuild`**; off = the Update button is offered |
-| Anything else | nothing recycles; use the button or the ⋯ menu | |
+| Anything else | nothing recycles; use the button or the **Actions** menu | |
 
 So the setting already exists, per instance, on the deployment record: **`autoRecycleOnStaleBuild`**
 (`DeploymentContent.AutoRecycleOnStaleBuild`, *"Auto-recycle on a stale NodeType build"*), rendered
