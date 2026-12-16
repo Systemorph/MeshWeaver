@@ -492,14 +492,56 @@ predating the field)` for the pod.
 > per refused delivery, so a refusal burst costs one line per refusal. Never raise a level in code to
 > investigate; the configuration entry is the place, with its cost stated.
 
+## #8891: a mapping lost AFTER the membership change's re-assertion
+
+The membership-change trigger assumes the re-assertion it runs is the last word. On the public instance
+on 2026-12-16 it was not.
+
+| Time (UTC) | Reading |
+|---|---|
+| 06:30:13 | An old-replica-set pod logs `Application is shutting down...` after its preStop drain. |
+| 06:31–06:33 | It refuses work with `Host is shutting down`, and its silo leaves. |
+| 06:34 → 08:26 | Two live routers refuse replies to a THIRD live pod's `cache/{meshId}`: 57 two-minute bins on each router, about 11 refusals per 10 min each. Every refusal names the answering activation's silo. On one router it is the router's own silo, which means the directory had no entry and prefer-local placed a throw-away there. On the other router it is that same silo, which means the directory now names the throw-away. |
+| 06:34 → 08:28 | The cache hub's owner pod is told each time through the carrier (part 2). Its sync streams give up with `the ROUTE to it refused 17 re-subscribes as ShuttingDown`. The plugin registry on that pod answers instance-key resolution `503` 6,427 times. Every installation's registry calls fail (`Polly[3] … Result: '503' … Attempt: '3'`, `RegistryResponseException`), on all three namespaces. |
+| ~08:28 | A new pod joins. That membership change re-asserts the claim, and every refusal stops at once. |
+
+No `Pod-hub claim … did not land within its initial budget` Warning was logged in the window. So the
+owner's claim believed it had landed. The likely order, reasoned from the mechanism and not measured
+(no `Debug`/`Information` claim lines ship to Loki): the re-assertion fired on the membership
+notification and reached the claim activation before Orleans' `OnSiloStatusChange` sweep deactivated
+it (its directory partition was on the leaving silo). Routers then placed a throw-away activation that
+`DelayDeactivation(TimeSpan.Zero)` keeps alive for as long as deliveries keep arriving, and those
+deliveries were the refused replies themselves. The next membership change was nearly two hours away.
+
+**The fix uses the seam part 2 created.** The refused-reply carrier (`SiloLocalDeliveryService`) is
+called for exactly one thing: a reply a router refused because the grain directory did not lead to
+its target. When it hands the asker its failure, it now also calls
+`OrleansRoutingService.ReportRefusedReply(host)`. That opens a claim round (`RefusedReplyClaims`,
+merged into `ClaimTriggers` beside the membership feed). The round's `Attach` reaches whatever
+activation the directory names. A squatter answers `false` and steps aside (`MigrateOnIdle` to the
+owner silo named by the placement hint). The round retries and lands. Bounded: at most one round per
+address per `RefusedReplyReclaimCooldown` (5 s). Later reports inside that window are dropped, and the
+round runs off the carrier's Orleans system-target turn.
+
+**Pinned** by `AStrandedClaimIsReassertedOnARefusedReplyTest` (`MeshWeaver.FaultInjection.Test`, two
+silos, production's `LocalGrainDirectory`, no memory stream). The asker's claim lands. Its claim
+activation is then deactivated through Orleans' `IGrainManagementExtension.DeactivateOnIdle`, and
+membership does not change. Pings flow. The case first requires a refused reply, which proves the
+premise that the claim is stranded. Then it requires a later reply to reach the asker within 10 s.
+**Negative control, measured locally:** with the carrier's `ReportRefusedReply` call removed, the
+refusal is observed and no reply arrives in 10 s. With the call in place the case passed 5 of 5, and
+the whole fault-injection suite (76) passed.
+
+**Not established:** that the 2026-12-16 squatter came from the ordering above rather than some other
+path to the same state. The fix does not depend on the path. Any refused reply to a live, claimed hub
+re-asserts the claim.
+
 ## What this does not fix
 
-Re-assertion repairs a lost mapping at the next membership change. On a cluster that is completely
-static it would not fire — the mapping would also not be at risk there, since the directory is only
-re-partitioned when membership moves, but that is an argument from the mechanism rather than a
-measurement, and it is stated here rather than glossed. A stronger form (the owner detecting
-unreachability directly) has no seam today: the refusal is raised on a silo that does not know who
-the owner is.
+Re-assertion repairs a lost mapping at the next membership change, or at the first refused REPLY to
+the owner (#8891, above). A mapping that loses only uncorrelated pushes is still repaired at the next
+membership change. Nobody is waiting for a push, so the router tells only its sender, and the owner
+hears nothing.
 
 The claim's placement during **silo startup** is now ordered on the same
 `OrleansStreamingReadiness` signal as the stream subscription (lifecycle stage `Active`). Before
