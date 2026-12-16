@@ -759,6 +759,22 @@ So on `pull_request` / `merge_group`, `node-repo-publication-reuse.py`:
 A push, the publishing path, is unchanged: the floor only, on the full key. The exact-toolchain rule
 is unchanged too, so a PR on a newer platform set than the newest green main publication still builds.
 
+### A module reached only through its test project is not rebuilt for a suite another lane runs
+
+Measured on MeshWeaver.Plugins#6712 (run 49870849510): four files in `src/Memex.Portal.Shared` and its
+test project. The lane rebuilt the MeshWeaver.AI and MeshWeaver.Mcp bundles (an 11-minute workspace
+build) because their TEST projects reference `Memex.Portal.Shared`; neither module's own closure does.
+The sibling `.Test` hop is in the module's closure only because this lane runs that suite. When the
+caller runs it elsewhere, the hop selects a rebuild that nothing tests.
+
+So `node-repo-scope.py --test-modules` (the lane hands its `test-modules` input through) drops, on a
+validation run, an entry whose every compiled hit the caller's `project-closure.py --hits` reports in
+`testOnly` (reached only through the `.Test` closure) and whose module `test-modules` does not name.
+The published bundle stands. `*` (the default, and every trunk publish), a publication diff, or a
+caller whose `--hits` answer carries no `testOnly` keeps the old selection. A hit the module's own
+closure reaches always selects. MeshWeaver.Plugins runs such a suite once, in its portal-hosts network
+leg (`ci-tests.py` `runsIn`); its write-up is `Hosting/CiAffectedClosure` there.
+
 ### What a satellite passes
 
 ```yaml
