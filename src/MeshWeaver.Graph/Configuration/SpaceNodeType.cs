@@ -172,8 +172,8 @@ public static class SpaceNodeType
         ## Replace this page
 
         This welcome text is a placeholder shown until the Space has its own overview.
-        To make it your own, edit this Space's **Body**: open the Space's menu
-        (top-right **⋯**) → **Edit**, then write your overview in the **Body** field
+        To make it your own, edit this Space's **Body**: open the Space's
+        **Actions** menu (top right) → **Edit**, then write your overview in the **Body** field
         (plain markdown — headings, links, tables, and `@@`-embeds all work). Or simply
         ask the assistant in the chat below to draft it — it writes to the same Body field.
         See [Configurable Home & Space Pages](/Doc/GUI/ConfigurablePages) for the full guide.

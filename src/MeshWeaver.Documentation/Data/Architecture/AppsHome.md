@@ -94,7 +94,7 @@ user takes, each pointing at a real feature:
 1. **Ask the assistant** — the message box just above.
 2. **Open or create a space** — the **Spaces** app (and **My files** for your own home), or **+ New** in the header.
 3. **Install an app from the [Store](/Store)** — installed apps appear in the Apps grid.
-4. **Pin what you use** — **Pin** in any page's ⋯ menu.
+4. **Pin what you use** — **Pin** in any page's **Actions** menu.
 5. **Browse the [documentation](/Doc)**.
 
 Everyone sees it on the default home until they press **Hide**. The choice is stored per user on
