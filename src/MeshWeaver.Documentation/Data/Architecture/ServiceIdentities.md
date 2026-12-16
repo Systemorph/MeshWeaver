@@ -30,17 +30,37 @@ the identity — and the subject can never write its own record.
 ## Managing them — the Admin app
 
 **Admin app → People & sign-in → Service identities** (platform admins only; the area re-checks the
-gate for direct links). Create an identity, issue a token (shown once), rotate a token (a new token
-with the same label and term length is minted **first**, then the old one is revoked), revoke a token,
-grant access at a path with a role, revoke the identity.
+gate for direct links). The tab is **master–detail**:
 
-The tab is built from the standard controls only. **Create**, **Issue a token**, **Grant access**
-and **Revoke a service identity** are four separate, titled sections, each with its own form (the
-`Edit` macro; captions follow the viewer's language) and its own button. Revoking an identity is
-destructive and cannot be undone, so its button opens a confirmation dialog naming the identity, and
-nothing is revoked until **Revoke** is pressed there. Below the sections, the result line shows a new
-token once. The identity and token grids size every column to its content, so a label or a date is
-never cut; the token label takes the remaining width, and a narrow pane scrolls sideways instead.
+- **The list.** One grid of every identity — name, `svc-…` id, status (active / revoked), how many of
+  its tokens are active, and **last used**: the latest use of any of its tokens, or **never**. One
+  **New service identity** button opens the create form (name, description); a created identity
+  opens at once, so its first token is one click away.
+- **The identity's page.** **Open** on a row shows that identity alone, with **All service
+  identities** to go back:
+  - **Tokens** — label, status, **last used** (or **never**), issued, expires, the hash prefix, and
+    per row **Rotate** (a new token with the same label and term length is minted **first**, then the
+    old one is revoked) and **Revoke**. **Issue token** takes a label and a term. A new token is
+    shown **once**, in a success callout with the token in a fenced block to copy; leaving the page
+    forgets it, and only its hash is stored.
+  - **Access** — the identity's grants (path, role) and **Grant access** (path, role). The grants are
+    the `AccessAssignment`s whose subject is the `svc-…` id, read mesh-wide (a grant lives at its
+    path, in any partition) as the viewer: a global admin is not a data superuser, so a grant in a
+    partition the viewer cannot read is not listed. There is no un-grant verb on this page; remove a
+    grant on the node's Access Control tab.
+  - **Danger zone** — **Revoke identity**, which is destructive and cannot be undone, so it opens a
+    confirmation dialog naming the identity, and nothing is revoked until **Revoke** is pressed there.
+
+No action asks for the identity id: it is the one open. Every action reports its outcome in a
+message bar above the page — a refusal shows the verb's own error text, never nothing. **Last used**
+is the token's `LastUsedAt`, stamped by validation at most once every five minutes per token, so a
+token used a moment ago can read a few minutes old, and **never** means no request has authenticated
+with it since it was issued.
+
+The tab is built from the standard controls only: `Stack`, `Title`, `Markdown`, the `Edit` macro for
+the forms (captions follow the viewer's language), `Button`, `MessageBar`, `Dialog`, and bound data
+grids whose buttons are row-scoped (`Doc/GUI/DataBinding` → *Row-scoped actions*). Which page shows
+is UI state in the area's data, not mesh data.
 
 A grant **sets** the service's role at that scope — re-granting a different role replaces the
 previous one (one role per scope for a machine principal; compose several on the node's Access
