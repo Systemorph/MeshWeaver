@@ -1597,6 +1597,10 @@ jobs:
           # one ref). The caller caps the verdict at 60 kB (else `unavailable`), below the 128 KiB env limit.
           MW_ABI_VERDICT: ${{ inputs.abi-verdict }}
           MW_ABI_SCRIPT: ${{ github.workspace }}/build-logic/.github/scripts/abi-key.py
+          # An entry reached ONLY through its sibling .Test project whose suite the caller does not hand this
+          # lane is not rebuilt — the published bundle stands (node-repo-scope.py `test_only_filter_hits`,
+          # MeshWeaver.Plugins#6712). `*` (the default) keeps today's selection.
+          TEST_MODULES: ${{ inputs.test-modules }}
         run: |
           set -euo pipefail
           printf '%s' "$MODULES" > "$RUNNER_TEMP/matrix.json"
@@ -1624,6 +1628,7 @@ jobs:
           python3 build-logic/.github/scripts/node-repo-scope.py \
             --for modules --root repo --modules "@$RUNNER_TEMP/matrix.json" \
             --event "$EVENT" --base-ref "${BASE_REF:-}" --always "${ALWAYS:-}" \
+            --test-modules "$TEST_MODULES" \
             "${publication_args[@]}" "${shelf_args[@]}" > "$RUNNER_TEMP/scope.json"
       # ───────────── THE LEDGER: what of this selection is ALREADY BUILT, and who builds the rest ─────────────
       # 🚨 "we should not start the same build multiple times ⇒ coordinate which packages are in

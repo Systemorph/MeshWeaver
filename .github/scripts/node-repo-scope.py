@@ -230,6 +230,39 @@ def _invoke(root: Path, script: str, argv: list[str], say) -> dict | None:
         return None
 
 
+def test_only_filter_hits(entries: list[dict], hits: dict[str, list[str]], test_only, test_modules: str,
+                          say) -> dict[str, list[str]]:
+    """Drop the compiled hits of an entry reached ONLY through its sibling `.Test` project when the caller
+    does not hand that module's suite to this lane.
+
+    The `.Test` hop is in the closure for ONE reason (the caller's project-closure.py `entry_closure`): this
+    lane RUNS that suite, so a change confined to its inputs changes whether the job passes. It moves no byte
+    of the bundle. When the caller's `test-modules` does not name the module — its suite is not this lane's
+    on this change set (MeshWeaver.Plugins runs it in its portal-hosts leg, ci-tests.py `runsIn`) — the hop
+    selects a rebuild nobody tests: measured on MeshWeaver.Plugins#6712, four Memex.Portal.Shared files rebuilt
+    the MeshWeaver.AI and MeshWeaver.Mcp bundles (an 11-minute workspace build) because their TEST projects
+    reference it. The published bundle stands. Owner, 2026-12-04: "for one module we must NOT HAVE A SINGLE
+    BUILD — the container is there".
+
+    Fail-safe: `test_modules` `*` (the default, every trunk publish) or an answer without `testOnly` (a
+    project-closure.py that predates it) drops nothing; a hit the module's OWN closure reaches is never in
+    `testOnly`, so it always selects. Pure, apart from `say`."""
+    if test_modules.strip() == "*" or not isinstance(test_only, dict):
+        return hits
+    named = {n for n in re.split(r"[\s,]+", test_modules.strip()) if n}
+    out = dict(hits)
+    for e in entries:
+        project, module = e["project"], e["module"]
+        reached = hits.get(project) or []
+        only = test_only.get(project)
+        if not reached or module in named or not isinstance(only, list) or not set(reached) <= set(only):
+            continue
+        out[project] = []
+        say(f"  {module}: reached only through its .Test project ({', '.join(f'`{r}`' for r in reached)}) and its "
+            "suite is not this lane's on this change set (test-modules) — no rebuild; the published bundle stands")
+    return out
+
+
 def abi_filter_hits(root: Path, hits: dict[str, list[str]], src_files: list[str], say) -> dict[str, list[str]]:
     """Drop, per entry, the changed projects that reach it only through a PUBLIC SURFACE that did not move.
 
@@ -635,7 +668,7 @@ def decide(root: Path, lane: str, entries: list[dict], event: str, diff_range: s
            always: frozenset[str] = frozenset(), publication_base: str = "",
            publication_reach: bool = False, shelf_project: str = "",
            extensions_project: str = "", msbuild_evaluation=None,
-           carry: frozenset[str] = frozenset()) -> dict:
+           carry: frozenset[str] = frozenset(), test_modules: str = "*") -> dict:
     all_packages = sorted(node_packages(root))
     universe = [e["module"] for e in entries]
 
@@ -872,6 +905,7 @@ def decide(root: Path, lane: str, entries: list[dict], event: str, diff_range: s
         # because a reused dependent bundle beside a rebuilt dependency would ship old sibling bytes.
         if not publication_diff:
             hits = abi_filter_hits(root, hits, src_files, say)
+            hits = test_only_filter_hits(entries, hits, answer.get("testOnly"), test_modules, say)
 
     # 🚨 THE FLOOR IS NOT A SELECTION. The caller's gates COMPOSE a fixed set of module bundles
     # (the AI engine that registers Skill/Agent; the carved-out collaboration module) from THIS
@@ -960,8 +994,12 @@ _STUB_PROJECTS = (
     "own=lambda f: next((k for k in KNOWN if f==k or f.startswith(k+'/')), None)\n"
     "hit={own(f) for f in paths if own(f)}\n"
     "unc=sorted(f for f in paths if f.startswith('src/') and not own(f))\n"
+    # `testOnly` — the hits only the sibling .Test project's closure reaches (the caller's contract since
+    # MeshWeaver.Plugins' project-closure.py emits it); a stub WITHOUT it is the older caller below.
+    "TEST_ONLY={'src/Acme.Alpha/Acme.Alpha.csproj':{'src/Acme.Alpha.Test','src/Acme.Kit'}}\n"
     "json.dump({'projects':sorted(KNOWN),'changedProjects':sorted(hit),'unclassified':unc,"
-    "'entries':{e:sorted(CLOSURE.get(e,set())&hit) for e in entries}},sys.stdout)\n")
+    "'entries':{e:sorted(CLOSURE.get(e,set())&hit) for e in entries},"
+    "'testOnly':{e:sorted(TEST_ONLY.get(e,set())&hit) for e in entries}},sys.stdout)\n")
 
 # 🚨 The stub carries a NOOP_DIRS literal because the real selector does and this script now
 # READS it — a fixture without one would make every case take the drift fallback.
@@ -1223,6 +1261,36 @@ def self_test() -> int:
             got = _run(root, "modules", "pull_request", changed)
             check(f"[modules] {label}",
                   got["scope"] == "narrowed" and got["selected"] == expect, f"{got['selected']}")
+
+        print("a .Test-only reach the caller does not test in this lane is no rebuild (MeshWeaver.Plugins#6712):")
+        for label, changed, extra, expect in (
+                ("a project reached only THROUGH the .Test project, its suite not this lane's (test-modules empty) "
+                 "⇒ ZERO bundles", ["src/Acme.Kit/K.cs"], ["--test-modules", ""], []),
+                ("…the .Test project's OWN file, its suite not this lane's ⇒ ZERO bundles",
+                 ["src/Acme.Alpha.Test/T.cs"], ["--test-modules", "Acme.Beta"], []),
+                ("NEGATIVE CONTROL: test-modules NAMES the module ⇒ it is rebuilt to run its suite",
+                 ["src/Acme.Kit/K.cs"], ["--test-modules", "Acme.Alpha"], ["Acme.Alpha"]),
+                ("NEGATIVE CONTROL: test-modules `*` (the default, every trunk publish) keeps the .Test hop",
+                 ["src/Acme.Kit/K.cs"], ["--test-modules", "*"], ["Acme.Alpha"]),
+                ("NEGATIVE CONTROL: the module's OWN closure is reached ⇒ rebuilt whatever test-modules says",
+                 ["src/Acme.Shared/S.cs", "src/Acme.Kit/K.cs"], ["--test-modules", ""], ["Acme.Alpha"]),
+                ("NEGATIVE CONTROL: a module's own project still selects it with test-modules empty",
+                 ["src/Acme.Beta/T.cs"], ["--test-modules", ""], ["Acme.Beta"]),
+                ("NEGATIVE CONTROL: the floor still builds a .Test-only-reached module (untested)",
+                 ["src/Acme.Kit/K.cs"], ["--test-modules", "", "--always", "Acme.Alpha"], ["Acme.Alpha"])):
+            got = _run(root, "modules", "pull_request", changed, extra=extra)
+            check(f"[modules] {label}",
+                  got["scope"] == "narrowed" and got["selected"] == expect, f"{got['scope']} {got['selected']}")
+        got = _run(root, "modules", "pull_request", ["src/Acme.Kit/K.cs"], extra=["--test-modules", "", "--always", "Acme.Alpha"])
+        check("[modules] …and that floor entry is NOT tested (its suite is not this lane's)",
+              got["tested"] == [], f"{got['tested']}")
+        stub = (root / "scripts" / "project-closure.py").read_text(encoding="utf-8")
+        (root / "scripts" / "project-closure.py").write_text(
+            stub.replace(",'testOnly':{e:sorted(TEST_ONLY.get(e,set())&hit) for e in entries}", ""), encoding="utf-8")
+        got = _run(root, "modules", "pull_request", ["src/Acme.Kit/K.cs"], extra=["--test-modules", ""])
+        check("[modules] NEGATIVE CONTROL: a caller's project-closure.py WITHOUT `testOnly` narrows nothing (fail-safe)",
+              got["scope"] == "narrowed" and got["selected"] == ["Acme.Alpha"], f"{got['selected']}")
+        (root / "scripts" / "project-closure.py").write_text(stub, encoding="utf-8")
 
         print("the legitimate EMPTY answer — explicit, never a missing input:")
         for lane in ("modules",):
@@ -1819,6 +1887,11 @@ def main() -> int:
     p.add_argument("--always", default="",
                    help="comma-separated module names the caller's gates compose on EVERY run — "
                         "a floor the narrowing always keeps (--for modules)")
+    p.add_argument("--test-modules", default="*", dest="test_modules",
+                   help="the modules whose suite this lane runs on this change set (the caller's `test-modules`: "
+                        "`*` = every one). An entry reached ONLY through its sibling .Test project (the caller's "
+                        "project-closure.py `testOnly`) and not named here is not rebuilt (--for modules, validation "
+                        "runs only)")
     p.add_argument("--carry", default="",
                    help="packages (comma/space separated) the --publication-base run WITHHELD; on a push "
                         "narrowed by that baseline every matrix entry of these packages is selected "
@@ -1870,7 +1943,7 @@ def main() -> int:
                     publishing=args.publishing, always=always, publication_base=args.publication_base,
                     publication_reach=args.publication_reach, shelf_project=args.shelf_project,
                     extensions_project=args.extensions_project, msbuild_evaluation=evaluation,
-                    carry=carry)
+                    carry=carry, test_modules=args.test_modules)
 
     # 🚨 A refusal is a BROKEN INPUT, not a scope: exit non-zero so the step fails and the job
     # goes red. Emitting it as an answer is how "build everything, and everything is nothing"
