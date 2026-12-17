@@ -110,8 +110,9 @@ name: Node repo ci-failure ledger (reusable)
 # needs; a gate cut behind a verdict job (`gates-executed`, `mesh-gate`) reaches the ledger only because
 # that verdict job FAILS, and `failure()` is transitive. A verdict step that exits 0 on any `cancelled`
 # result ("the run was cancelled — the skips behind it are the cancellation") turned every timeout into
-# a green: it must read `JOB_STATUS: ${{ job.status }}` and pass only when that is `cancelled` (the RUN
-# was cancelled); otherwise a cancelled need is a gate cut at its timeout, and the verdict is RED.
+# a green. `job.status` cannot tell (measured: `success` on a cancelled run too); a companion job
+# `run-cancelled: {needs: <the verdict's needs>, if: cancelled()}` can — `success` iff the RUN was
+# cancelled. The verdict needs it and passes a cancelled need only then; otherwise it is RED.
 # `check-timeout-reported.py` (node-repo-validate.yml) refuses both pre-fix shapes in every caller.
 #
 # Two jobs at the END of the satellite's ci.yml. `needs:` must name EVERY gate job — a job missing

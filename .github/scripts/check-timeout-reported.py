@@ -24,9 +24,21 @@ into silence on `main`:
      transitive, a verdict job that reds is also what makes a timeout BEHIND it (a gate the reporter
      does not name directly) reach the ledger at all.
 
-The distinguishing fact is `job.status` inside the verdict job: `cancelled` when the RUN was cancelled
-(a newer push superseding it, a person pressing Cancel — not a red main), anything else when a need was
-cut at its own timeout while the run went on.
+WHAT TELLS THE TWO APART — MEASURED, NOT ASSUMED (2026-12-17, scratch probes on MeshWeaver.Plugins, runs
+50086877897 / 50086887541 / 50087568098 / 50087575968 / 50087583012):
+
+  * JOB-LEVEL `cancelled()` does. A job `if: !cancelled() && contains(needs.*.result, 'cancelled')`
+    RAN after a need was cut at `timeout-minutes: 1`, and was NOT run when the run was cancelled through
+    the API. A companion job `if: cancelled()` is the mirror: `skipped` on the timeout, `success` on
+    the cancelled run.
+  * `job.status` does NOT. Inside an `always()` verdict job it read `success` in BOTH runs, and its
+    implicit-success() step ran in both — so neither a step's status nor `job.status` can excuse a
+    cancelled need.
+  * `${{ cancelled() }}` outside an `if:` is a workflow error: the run failed with zero jobs.
+  * The RUN's conclusion is `cancelled` in both cases, so it tells nothing apart either.
+
+So a verdict job learns "the run was cancelled" from a companion job — `run-cancelled: {needs: <the
+verdict's needs>, if: cancelled()}` — whose result it reads: `success` means the run was cancelled.
 
 THE RULES (over every workflow under `.github/workflows/`)
 ----------------------------------------------------------
@@ -38,8 +50,9 @@ THE RULES (over every workflow under `.github/workflows/`)
      `github.event.*`) drawn from the literals the expression compares it with, on `push` and `schedule`.
 
   B. A step that ends a verdict early with success on a `cancelled` result (`exit 0` / `sys.exit(0)`
-     within four lines of a non-comment line naming `cancelled`) must read `job.status` in its `env:` —
-     the only thing that tells a cancelled RUN from a need cut at its timeout.
+     within four lines of a line that TESTS for `cancelled`) must read, in its `env:`, the result of a
+     job of the same workflow whose `if:` is exactly `cancelled()` — and that job must be one of its
+     job's direct needs. `job.status` does not count (measured above).
 
 USAGE
 -----
@@ -255,23 +268,36 @@ _EARLY_OK = re.compile(r"\bexit\s+0\b|sys\.exit\(\s*0\s*\)")
 _CANCELLED_TEST = re.compile(r"=cancelled|[\"']cancelled[\"']\s+in\b|[!=]=?\s*[\"']?cancelled\b")
 
 
-def verdict_step_problem(step: dict) -> str | None:
+def companion_jobs(jobs: dict) -> set[str]:
+    """Jobs whose `if:` is exactly `cancelled()`: they run iff the RUN was cancelled (measured)."""
+    out = set()
+    for jid, job in jobs.items():
+        if isinstance(job, dict) and re.sub(r"\s+", "", strip_braces(str(job.get("if", "")))) == "cancelled()":
+            out.add(jid)
+    return out
+
+
+def verdict_step_problem(step: dict, job: dict | None = None, jobs: dict | None = None) -> str | None:
     run = step.get("run")
     if not isinstance(run, str):
         return None
     lines = run.splitlines()
     env = step.get("env") or {}
     env_text = " ".join(str(v) for v in env.values()) if isinstance(env, dict) else str(env)
-    if "job.status" in env_text:
+    direct = set(needs_of(job or {}))
+    reads = {m.group(1) for m in re.finditer(r"needs\.([\w\-]+)\.result", env_text)}
+    if reads & direct & companion_jobs(jobs or {}):
         return None
     for i, line in enumerate(lines):
         code = line.strip()
         if not code or code.startswith("#") or code.startswith("echo") or not _CANCELLED_TEST.search(code):
             continue
         if any(_EARLY_OK.search(l.split("#", 1)[0]) for l in lines[i:i + 5]):
-            return (f"line {i + 1} (`{code[:80]}`) ends the verdict with success on a `cancelled` result, and the step "
-                    "does not read `job.status` — a need cut at its timeout-minutes is `cancelled` too, while the RUN "
-                    "is not. Pass `JOB_STATUS: ${{ job.status }}` and exit 0 only when it is `cancelled`")
+            return (f"line {i + 1} (`{code[:80]}`) ends the verdict with success on a `cancelled` result without "
+                    "knowing the RUN was cancelled — a need cut at its timeout-minutes is `cancelled` too while the "
+                    "run goes on (`job.status` reads `success` in both, measured). Add a companion job "
+                    "`run-cancelled: {needs: <these needs>, if: cancelled()}`, need it, and exit 0 only when "
+                    "`needs.run-cancelled.result == 'success'`")
     return None
 
 
@@ -301,7 +327,7 @@ def check_tree(root: Path) -> tuple[list[str], dict]:
             for k, step in enumerate(job.get("steps") or []):
                 if isinstance(step, dict) and isinstance(step.get("run"), str) and "cancelled" in step["run"]:
                     stats["verdict"] += 1
-                    p = verdict_step_problem(step)
+                    p = verdict_step_problem(step, job, jobs)
                     if p:
                         problems.append(f"{path.relative_to(root)}: job `{jid}` step "
                                         f"`{step.get('name') or k}`: {p}")
@@ -327,7 +353,7 @@ esac
 FIXED_VERDICT = """set -euo pipefail
 case " $RESULTS " in
   *=cancelled*)
-    if [ "$JOB_STATUS" = cancelled ]; then echo "the run was cancelled"; exit 0; fi
+    if [ "$RUN_CANCELLED" = success ]; then echo "the run was cancelled"; exit 0; fi
     echo "::error::cancelled while the run was not: cut at timeout-minutes"; exit 1 ;;
 esac
 """
@@ -342,20 +368,21 @@ V
 
 
 def _wf(fail_if: str, ok_if: str, verdict_run: str, verdict_env: dict | None = None,
-        needs=("gates-executed", "publish-bake"), extra_fail_if_free: bool = False) -> dict:
+        needs=("gates-executed", "publish-bake"), companion: str | None = "${{ cancelled() }}",
+        verdict_needs=("test-repos", "run-cancelled")) -> dict:
     lane = "Systemorph/MeshWeaver/.github/workflows/node-repo-ci-failure.yml@main"
-    return {
-        "on": {"push": {"branches": ["main"]}},
-        "jobs": {
-            "test-repos": {"runs-on": "x", "timeout-minutes": 45, "steps": [{"run": "true"}]},
-            "gates-executed": {"needs": ["test-repos"], "if": "${{ always() }}", "runs-on": "x",
-                               "steps": [{"name": "A skipped gate is not a passed gate",
-                                          "env": dict(verdict_env or {}, RESULTS="x"), "run": verdict_run}]},
-            "publish-bake": {"needs": ["gates-executed"], "runs-on": "x", "steps": [{"run": "true"}]},
-            "ci-failure": {"needs": list(needs), "if": fail_if, "uses": lane, "with": {"outcome": "failure"}},
-            "ci-green": {"needs": list(needs), "if": ok_if, "uses": lane, "with": {"outcome": "success"}},
-        },
+    jobs = {
+        "test-repos": {"runs-on": "x", "timeout-minutes": 45, "steps": [{"run": "true"}]},
+        "gates-executed": {"needs": list(verdict_needs), "if": "${{ always() }}", "runs-on": "x",
+                           "steps": [{"name": "A skipped gate is not a passed gate",
+                                      "env": dict(verdict_env or {}, RESULTS="x"), "run": verdict_run}]},
+        "publish-bake": {"needs": ["gates-executed"], "runs-on": "x", "steps": [{"run": "true"}]},
+        "ci-failure": {"needs": list(needs), "if": fail_if, "uses": lane, "with": {"outcome": "failure"}},
+        "ci-green": {"needs": list(needs), "if": ok_if, "uses": lane, "with": {"outcome": "success"}},
     }
+    if companion is not None:
+        jobs["run-cancelled"] = {"needs": ["test-repos"], "if": companion, "runs-on": "x", "steps": [{"run": "true"}]}
+    return {"on": {"push": {"branches": ["main"]}}, "jobs": jobs}
 
 
 def _run(doc: dict) -> list[str]:
@@ -374,9 +401,9 @@ def self_test() -> int:
         print(f"  {'ok  ' if cond else 'FAIL'} {name}" + ("" if cond else f"  ← {detail}"))
         failures += 0 if cond else 1
 
-    js = {"JOB_STATUS": "${{ job.status }}"}
+    js = {"RUN_CANCELLED": "${{ needs.run-cancelled.result }}"}
     good = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, FIXED_VERDICT, js))
-    check("the fixed template (ledger pair + verdict reading job.status) passes", good == [], good)
+    check("the fixed template (ledger pair + verdict reading a cancelled() companion) passes", good == [], good)
 
     # NEGATIVE CONTROLS — each the exact pre-fix shape the fleet ran on 2026-12-17.
     p = _run(_wf(PRE_FIX_FAILURE, FIXED_SUCCESS, FIXED_VERDICT, js))
@@ -386,12 +413,19 @@ def self_test() -> int:
     check("a success half that runs past a cancelled need is refused (it would close the ledger on a timeout)",
           len(p) == 1 and "ci-green" in p[0], p)
     p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT))
-    check("a verdict step that exits 0 on any cancelled result without job.status is refused",
-          len(p) == 1 and "gates-executed" in p[0] and "job.status" in p[0], p)
+    check("a verdict step that exits 0 on any cancelled result, knowing nothing of the run, is refused",
+          len(p) == 1 and "gates-executed" in p[0] and "run-cancelled" in p[0], p)
     p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_PY))
-    check("the same early success in a Python heredoc is refused", len(p) == 1 and "job.status" in p[0], p)
+    check("the same early success in a Python heredoc is refused", len(p) == 1 and "run-cancelled" in p[0], p)
     p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js))
-    check("the early exit is accepted once the step reads job.status", p == [], p)
+    check("the early exit is accepted once the step reads the companion's result", p == [], p)
+    # MEASURED (2026-12-17): job.status read `success` on a cancelled run too, so it excuses nothing.
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, {"JOB_STATUS": "${{ job.status }}"}))
+    check("job.status is NOT accepted as the discriminator (it reads `success` on a cancelled run)", len(p) == 1, p)
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js, companion="${{ always() }}"))
+    check("a 'companion' whose if is not exactly cancelled() does not count", len(p) == 1, p)
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js, verdict_needs=("test-repos",)))
+    check("a companion the verdict job does not NEED does not count (its result would read empty)", len(p) == 1, p)
 
     # A reporter that reads every direct need's result under always() fires on a timeout too.
     p = _run(_wf("${{ always() && (needs.gates-executed.result != 'success' || needs.publish-bake.result != 'success') }}",
