@@ -491,28 +491,7 @@ public static class AccessControlPipeline
                     // Refusal is unchanged: `next` is still never invoked, so nothing is granted.
                     if (IsHubGone(hub, ex))
                     {
-                        var recycling = RecyclingRefusal(hub.Address, delivery.Message.GetType().Name, ex);
-                        logger?.LogDebug(ex,
-                            "AccessControlPipeline: {MessageType} reached {Hub} after that hub was disposed — "
-                            + "NACKing as SHUTTING DOWN so the caller re-probes the fresh activation, "
-                            + "not as a permission verdict",
-                            delivery.Message.GetType().Name, hub.Address);
-                        // 🚨 Through the PARENT. This hub's own Post is gated closed once it is past
-                        // DisposeHostedHubs (PostImplGeneric refuses every non-shutdown message), so
-                        // posting the refusal here is how the caller ended up with silence instead of
-                        // a NACK. Same escape MessageService.NackThroughParent uses; correlation
-                        // rides ResponseFor's RequestId, never the posting hub's identity. During a
-                        // whole-mesh teardown the parent is itself past that point, the guard skips
-                        // the post, and nobody is waiting anyway.
-                        var parent = hub.Configuration.ParentHub;
-                        if (parent is not null && parent.RunLevel < MessageHubRunLevel.DisposeHostedHubs)
-                            parent.Post(
-                                new DeliveryFailure(delivery)
-                                {
-                                    ErrorType = ErrorType.ShuttingDown,
-                                    Message = recycling
-                                },
-                                o => o.ResponseFor(delivery));
+                        AnswerGoneHub(hub, delivery, ex, logger);
                         // 🚨 Forwarded, NOT Failed — the SAME shape both sibling branches use, and
                         // for the same reason. The authoritative typed DeliveryFailure has just been
                         // posted; returning a Failed delivery on top of it makes ReportFailure post a
@@ -843,6 +822,77 @@ public static class AccessControlPipeline
                 return Observable.Return(delivery.Forwarded());
             });
         });
+
+    /// <summary>
+    /// Answers a delivery whose access gate could not run because <paramref name="hub"/> is GONE
+    /// (<see cref="IsHubGone(IMessageHub, Exception)"/>): the recycling refusal,
+    /// <see cref="ErrorType.ShuttingDown"/>, so the caller re-probes the fresh activation.
+    ///
+    /// <para>🚨 Posted through this hub's own <c>Post</c>, UNCONDITIONALLY — the same carrier
+    /// <see cref="AnswerReleasedAtTeardown"/> uses, for the same reason (#8958). This used to post
+    /// through the PARENT and only while the parent was below
+    /// <see cref="MessageHubRunLevel.DisposeHostedHubs"/>, skipping the answer altogether during a
+    /// whole-tree teardown on the ground that "nobody is waiting anyway" — the #2778 assumption
+    /// #3303/#4023 removed elsewhere, and false here too: a sibling that is
+    /// <see cref="MessageHubRunLevel.Quiescing"/> waits for exactly this answer and pays its whole
+    /// quiesce budget without it. Past <c>DisposeHostedHubs</c> the post layer itself carries a
+    /// correlated answer — through a live parent, else in-process to a requester still Quiescing
+    /// (<c>MessageService.PostImplGeneric</c>, #4072) — so choosing a carrier here could only drop
+    /// one. Pinned by <c>GoneHubRefusalReachesAQuiescingRequesterTest</c>.</para>
+    /// </summary>
+    internal static void AnswerGoneHub(IMessageHub hub, IMessageDelivery delivery, Exception error, ILogger? logger)
+    {
+        var messageType = delivery.Message.GetType().Name;
+        logger?.LogDebug(error,
+            "AccessControlPipeline: {MessageType} reached {Hub} after that hub was disposed — "
+            + "NACKing as SHUTTING DOWN so the caller re-probes the fresh activation, "
+            + "not as a permission verdict",
+            messageType, hub.Address);
+        var failure = new DeliveryFailure(delivery)
+        {
+            ErrorType = ErrorType.ShuttingDown,
+            Message = RecyclingRefusal(hub.Address, messageType, error)
+        };
+        try
+        {
+            hub.Post(failure, o => o.ResponseFor(delivery));
+        }
+        catch (Exception postError)
+        {
+            // A hub whose scope closed BEFORE it reached DisposeHostedHubs still runs the post
+            // pipeline, which resolves from that scope and throws. Any throw here leaves the
+            // answer unposted, so the parent is the carrier left — the route this branch took
+            // before #8958, kept for exactly this window. Nothing propagates: this runs inside
+            // the gate's own failure branch, and a throw would only cost the caller its answer.
+            var parent = hub.Configuration.ParentHub;
+            if (parent is not null && parent.RunLevel < MessageHubRunLevel.DisposeHostedHubs)
+            {
+                logger?.LogDebug(postError,
+                    "AccessControlPipeline: {Hub} could not post its own refusal of {MessageType}; "
+                    + "answering through the parent {Parent}",
+                    hub.Address, messageType, parent.Address);
+                try
+                {
+                    parent.Post(failure, o => o.ResponseFor(delivery));
+                }
+                catch (Exception parentError)
+                {
+                    logger?.LogWarning(parentError,
+                        "AccessControlPipeline: the parent {Parent} of {Hub} could not carry the refusal of "
+                        + "{MessageType} (id={DeliveryId}) either — the refusal is DROPPED",
+                        parent.Address, hub.Address, messageType, delivery.Id);
+                }
+            }
+            else
+            {
+                logger?.LogWarning(postError,
+                    "AccessControlPipeline: {Hub} could not post its own refusal of {MessageType} "
+                    + "(id={DeliveryId}) and no live parent can carry it (parent={Parent} at {ParentRunLevel}) — "
+                    + "the refusal is DROPPED; the requester learns of it only from its own budget",
+                    hub.Address, messageType, delivery.Id, parent?.Address, parent?.RunLevel);
+            }
+        }
+    }
 
     /// <summary>
     /// Answers a gated delivery whose permission verdict this hub's disposal released before it was
