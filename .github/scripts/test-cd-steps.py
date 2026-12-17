@@ -1945,6 +1945,33 @@ def separation_problems(workflow_text: str) -> list[str]:
         if hand and not all("steps.control_line.outputs.line_announce == 'true'" in str(st.get("if", "")) for st in hand):
             problems.append("`control-first`'s handover is not conditioned on `steps.control_line.outputs.line_announce == 'true'` "
                             "— a build of another major would be announced to control")
+        # 8b. ...and the MIGRATION its roll runs exists first. A control Roll runs
+        #     `memex-migration:<imageTag>` before it moves the portal; `promote` (phase A) writes that tag
+        #     only for a WHOLE set, which control-first does not wait for — so a run whose core-tests leg
+        #     failed handed control 4.0.15726 / 4.0.15730 with no migration tag, and seven aks-ops runs
+        #     sat out an ImagePullBackOff to `DeadlineExceeded` (2026-12-16, MeshWeaver.Plugins#6769).
+        mig = [i for i, st in enumerate(steps)
+               if '--tag "${{ env.ACR }}/memex-migration:$V_CONTROL"' in str(st.get("run", ""))
+               and '"${{ env.REGISTRY }}/memex-migration:$V_CONTROL"' in str(st.get("run", ""))
+               and 'memex-migration:$STAGING' in str(st.get("run", ""))]
+        hand_at = [i for i, st in enumerate(steps) if st in hand]
+        if not mig:
+            problems.append("`control-first` hands control the build without tagging `memex-migration:$V_CONTROL` from this "
+                            "run's accepted migration image — control's roll would run a migration tag that only a "
+                            "WHOLE set's `promote` writes")
+        else:
+            if hand_at and min(mig) > min(hand_at):
+                problems.append("`control-first` tags memex-migration AFTER the handover — control could roll before its migration exists")
+            mst = steps[min(mig)]
+            if ("steps.control_line.outputs.line_announce == 'true'" not in str(mst.get("if", ""))
+                    or "steps.control_tags.outputs.announce == 'true'" not in str(mst.get("if", ""))):
+                problems.append("`control-first`'s memex-migration tag is not written on every handover "
+                                "(`announce == 'true' && line_announce == 'true'`) — a re-run would announce without it")
+            if "migration-image" not in needs:
+                problems.append("`control-first` does not need `migration-image` — it cannot name the migration version it tags")
+            elif "needs.migration-image.result == 'success'" not in " ".join(str(cf.get("if", "")).split()):
+                problems.append("`control-first`'s `if:` does not assert `needs.migration-image.result == 'success'` — under "
+                                "`always()` it would consume the version of a migration leg that failed")
     # 9. 🚨 THE LINE'S FIRST INSTANCE (policy `line-first-instance`, MeshWeaver#8365): a line that
     #    declares its own first instance is handed each PROMOTED set by `first-instance-first` — on that
     #    instance's OWN repository, before arming — or `arm` waits on an instance nothing ever hands a
@@ -2478,8 +2505,8 @@ def main() -> int:
          any("published-modules" in p and "arm" in p for p in separation_problems(module_gates_arm)),
          "the mutation passed with a module job in the arm's needs")
     control_last = workflow_text.replace(
-        "    needs: [preflight, gate, control-image, control-promote]",
-        "    needs: [preflight, gate, control-image, control-promote, arm]", 1)
+        "    needs: [preflight, gate, control-image, migration-image, control-promote]",
+        "    needs: [preflight, gate, control-image, migration-image, control-promote, arm]", 1)
     case("...and the guard catches control waiting for the fleet's arming (control LAST again)",
          control_last != workflow_text and any("FIRST" in p for p in separation_problems(control_last)),
          "the mutation passed (or could not apply) with control-first needing arm")
@@ -2487,12 +2514,39 @@ def main() -> int:
     case("...and the guard catches control-first TAGGING control without handing it the build (the 2026-10-06 outage)",
          undelivered != workflow_text and any("never hands the build" in p for p in separation_problems(undelivered)),
          "the mutation passed (or could not apply) with no handover step in control-first")
+    # The HANDOVER's own `if:` (the memex-migration tag above it carries the same condition).
+    handover_if = ("- name: \"Hand the build to control's roll lane (signed self-update-available)\"\n"
+                   "        if: steps.control_tags.outputs.announce == 'true' && steps.control_line.outputs.line_announce == 'true'")
     cross_line = workflow_text.replace(
-        "if: steps.control_tags.outputs.announce == 'true' && steps.control_line.outputs.line_announce == 'true'",
-        "if: steps.control_tags.outputs.announce == 'true'", 1)
+        handover_if,
+        "- name: \"Hand the build to control's roll lane (signed self-update-available)\"\n"
+        "        if: steps.control_tags.outputs.announce == 'true'", 1)
     case("...and the guard catches a handover NOT conditioned on control's line (the 2026-11-14 v4-to-v3 announcement)",
          cross_line != workflow_text and any("line_announce" in p for p in separation_problems(cross_line)),
          "the mutation passed (or could not apply) with an unconditioned handover")
+    # MeshWeaver.Plugins#6769: control was handed 4.0.15726 / 4.0.15730 whose memex-migration tag never existed.
+    no_migration = workflow_text.replace('"${{ env.ACR }}/memex-migration:$V_CONTROL"', '"${{ env.ACR }}/memex-migration:REMOVED"', 1) \
+        .replace('"${{ env.REGISTRY }}/memex-migration:$V_CONTROL"', '"${{ env.REGISTRY }}/memex-migration:REMOVED"', 1)
+    case("...and the guard catches control handed a build whose memex-migration tag nobody wrote (2026-12-16, Plugins#6769)",
+         no_migration != workflow_text and any("without tagging `memex-migration:$V_CONTROL`" in p for p in separation_problems(no_migration)),
+         "the mutation passed (or could not apply) with no migration tag in control-first")
+    migration_need = workflow_text.replace(
+        "    needs: [preflight, gate, control-image, migration-image, control-promote]",
+        "    needs: [preflight, gate, control-image, control-promote]", 1)
+    case("...and the guard catches control-first that cannot name the migration version (no `migration-image` need)",
+         migration_need != workflow_text and any("does not need `migration-image`" in p for p in separation_problems(migration_need)),
+         "the mutation passed (or could not apply) with migration-image dropped from control-first's needs")
+    mig_result = workflow_text.replace(" && needs.migration-image.result == 'success'", "", 1)
+    case("...and the guard catches control-first consuming migration-image's version without asserting its result",
+         mig_result != workflow_text and any("needs.migration-image.result == 'success'" in p for p in separation_problems(mig_result)),
+         "the mutation passed (or could not apply) with no migration-image result term")
+    mig_name = '- name: "Tag memex-migration:<version> — the migration control\'s roll runs (accepted with the control image)"'
+    mig_unconditioned = workflow_text.replace(
+        mig_name + "\n        if: steps.control_tags.outputs.announce == 'true' && steps.control_line.outputs.line_announce == 'true'",
+        mig_name + "\n        if: steps.control_tags.outputs.action == 'tag'", 1)
+    case("...and the guard catches a migration tag written only on a FIRST tag (a re-run would announce without it)",
+         mig_unconditioned != workflow_text and any("not written on every handover" in p for p in separation_problems(mig_unconditioned)),
+         "the mutation passed (or could not apply) with the migration tag conditioned on action == 'tag'")
     no_line_step = workflow_text.replace("arm-promoted-set.py control-line", "arm-promoted-set.py control-REMOVED", 1)
     case("...and the guard catches control-first with no control_line decision at all",
          no_line_step != workflow_text and any("no `control_line` step" in p for p in separation_problems(no_line_step)),
