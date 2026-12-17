@@ -22,6 +22,17 @@ counterpart of `MeshWeaver.Hosting.Monolith.TestBase`.
   referencing Orleans.
 - `OrleansTestCluster` / `OrleansTestClusterHost` / `OrleansTestBackingStore` — the cluster
   builder and the shared in-memory store every silo reads.
+
+  🚨 **More than one silo means ONE store and ONE change feed.** A `WithSilos(n > 1)` cluster over
+  the in-memory store gives every silo the same `OrleansTestBackingStore` with a shared change feed
+  (`SharedOrleansFixture.SilosShareOneStore`) — the shape production has over PostgreSQL, where
+  every replica reads one database and hears every commit through `LISTEN/NOTIFY`. Before that each
+  silo had a private store: a node created through silo 0 did not exist for a hub Orleans placed on
+  silo 1, a configuration production refuses at silo start (multi-silo is PostgreSQL-only, #4802),
+  and a test of a cross-silo live view went red whenever placement split it (Memex#1384: the
+  Service identities grid empty in 3 of 4 runs). `TwoSilosShareOneStoreTest` pins it. A
+  configurator that brings its own durable backend (FileSystem, PostgreSQL) shares rows through
+  that backend and is left alone.
 - `OrleansMeshPool` — a pool of RUNNING clusters, leased per test class and keyed on the whole
   `OrleansClusterShape` (never on the fixture type alone: a lease must not hand a suite a cluster
   built by someone else's silo configurator).
