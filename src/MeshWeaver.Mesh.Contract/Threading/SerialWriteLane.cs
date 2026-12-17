@@ -189,6 +189,10 @@ public sealed class SerialWriteLane : IDisposable
             CancellationTokenSource? linked = null;
             var budgetWait = new SingleAssignmentDisposable();
             var ended = 0;
+            // Diagnostics only (StoreWriteTurn): whether the turn started this entry's leaf, and
+            // whether its return has been noted - each at most once.
+            var leafStarted = 0;
+            var leafNoted = 0;
 
             // Ends this write's turn exactly once — after its leaf terminated, or when it was abandoned
             // while still waiting for a slot. The state is cleared BEFORE the completion is forwarded:
@@ -227,6 +231,13 @@ public sealed class SerialWriteLane : IDisposable
                         return Task.FromCanceled<T>(new CancellationToken(canceled: true));
                     if (!pending.TryExecute())
                         return Task.FromCanceled<T>(new CancellationToken(canceled: true));
+                    // Only a leaf that is actually about to be invoked counts as started for the
+                    // LeafReturned diagnosis: a grant that raced the caller's dispose fails
+                    // TryExecute above and its canceled outcome may arrive before the scheduled
+                    // cancel has run, so marking it earlier would report an insert that never ran
+                    // as one that returned.
+                    if (turn is not null)
+                        Volatile.Write(ref leafStarted, 1);
                     Volatile.Write(ref _headIsDelete, pending.IsDelete ? 1 : 0);
                     Volatile.Write(ref _inFlight, 1);
                     Volatile.Write(ref _awaitingBudget, 0);
@@ -239,6 +250,16 @@ public sealed class SerialWriteLane : IDisposable
                 .Materialize()
                 .Subscribe(notification =>
                 {
+                    // Diagnostics only: note that the leaf handed its outcome back BEFORE the caller's chain
+                    // runs on it (the change-feed publish and the rest of the create run inside that
+                    // delivery, while this lane is still held), so a stalled create can tell an insert
+                    // still running from one that has returned (StoreWriteTurnState.LeafReturned).
+                    // A return forced by the caller's own cancellation (its deadline disposed the write and the lane
+                    // cancelled the leaf) is the CANCEL taking effect, not the insert finishing on its own - it must
+                    // not turn a still-running insert into a returned one.
+                    if (Volatile.Read(ref leafStarted) == 1 && !cancel.IsCancellationRequested
+                        && Interlocked.Exchange(ref leafNoted, 1) == 0)
+                        turn?.NoteLeafReturned();
                     // Deliver the outcome to THIS write's caller (an abandoned one has no caller left),
                     // and end the turn only once the leaf has terminated.
                     if (!pending.IsAbandoned)

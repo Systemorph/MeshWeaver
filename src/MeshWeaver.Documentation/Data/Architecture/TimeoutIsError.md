@@ -64,6 +64,18 @@ providers' own bounds (`StaticNodeQueryProvider`, `StorageAdapterMeshQueryProvid
 read bound (`BaseStateSource`, which has no hub at hand), and the write's fast seam
 `UpdateResponseWaitBound`, which hands over to the late registry rather than terminating.
 
+### Reading a stalled create's `store write:` state
+
+A create that reaches no verdict at stage `write` logs `[CreateNode] {Path} reached no verdict within {Budget}s - stalled at stage write; store write: {StoreWrite} ({StoreWriteMeaning})` (terminal `LifecycleStalled`). `{StoreWrite}` is `StoreWriteTurn.State` and says where the store write stood when the deadline passed:
+
+| state | meaning |
+|---|---|
+| `NotQueued` | the write never reached a store write lane |
+| `Started` | the lane invoked the insert and the insert had NOT returned |
+| `LeafReturned` | the insert HAD returned (the row may be committed); what held the create past its deadline ran after it, inside the lane's turn - the change-feed publish and the rest of the create's chain |
+
+Before `LeafReturned` existed, `Started` covered both of the last two rows, because the lane delivers the insert's outcome to the create's chain (including the synchronous change-feed publish) before it releases its turn. A return forced by the caller's own cancellation (its deadline disposed the write) is not counted as a returned insert. This is a diagnostic: it changes no bound, retry or classification, and the log template - hence the error signature - is unchanged.
+
 ### A reply that ENDS an unbounded computation carries no silence bound
 
 `PostOptions.WithoutSilenceBound()` takes `RequestTimeout` off ONE awaited reply: the wait ends
