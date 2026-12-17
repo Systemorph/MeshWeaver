@@ -137,21 +137,34 @@ public record TowerControl(object Bands)
     }
 
     /// <summary>
-    /// The href a band navigates to, normalized to a site-root-relative path. A value that is
-    /// already absolute (a scheme, a protocol-relative or a root-relative path) is left alone; a
-    /// bare mesh path such as <c>Acme/Deal/Layer1</c> gains its leading slash. Null/blank stays
-    /// null so the view renders the band unlinked.
+    /// The href a band navigates to, or <c>null</c> when it must render unlinked. Only an href that
+    /// is SAFE to put on an anchor survives: a site path (a bare mesh path such as
+    /// <c>Acme/Deal/Layer1</c> gains its leading slash) or an absolute <c>http</c>/<c>https</c> URL.
+    /// Any other scheme (<c>javascript:</c>, <c>data:</c>, …), a protocol-relative <c>//host</c>,
+    /// and any href carrying a backslash or a control character (which browsers normalise into
+    /// <c>//host</c>) yield <c>null</c>: hrefs are authored content, and a bound href must never
+    /// become script or a jump to another host. This is the one validation every figure control
+    /// shares (<see cref="HierarchyControl.LinkOf"/>, <see cref="UmlClassDiagramControl.LinkOf"/>).
     /// </summary>
-    /// <param name="href">The band's raw href.</param>
+    /// <param name="href">The raw href.</param>
     /// <returns>The navigable href, or <c>null</c>.</returns>
     public static string? NavigableHref(string? href)
     {
         if (string.IsNullOrWhiteSpace(href))
             return null;
         var trimmed = href.Trim();
-        return trimmed.StartsWith('/') || trimmed.StartsWith("//", StringComparison.Ordinal)
-               || trimmed.Contains("://", StringComparison.Ordinal)
-            ? trimmed
-            : "/" + trimmed;
+        // Browsers normalise a backslash to a slash and strip tabs/newlines inside a URL, so
+        // `/\evil.example/x` or `/<newline>/evil.example/x` would become the protocol-relative
+        // `//evil.example/x` — another host. Neither has a place in a mesh path or a URL we link.
+        if (trimmed.Any(c => c == '\\' || char.IsControl(c)))
+            return null;
+        if (trimmed.StartsWith("//", StringComparison.Ordinal))
+            return null;
+        if (trimmed.StartsWith('/'))
+            return trimmed;
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            return uri.Scheme is "http" or "https" ? trimmed : null;
+        // A scheme-like prefix the Uri parser did not accept ("javascript:…") is never a path.
+        return trimmed.Contains(':') ? null : "/" + trimmed;
     }
 }
