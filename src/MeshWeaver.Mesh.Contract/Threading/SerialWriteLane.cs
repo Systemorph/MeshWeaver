@@ -249,7 +249,11 @@ public sealed class SerialWriteLane : IDisposable
                     // runs on it (the change-feed publish and the rest of the create run inside that
                     // delivery, while this lane is still held), so a stalled create can tell an insert
                     // still running from one that has returned (StoreWriteTurnState.LeafReturned).
-                    if (Volatile.Read(ref leafStarted) == 1 && Interlocked.Exchange(ref leafNoted, 1) == 0)
+                    // A return forced by the caller's own cancellation (its deadline disposed the write and the lane
+                    // cancelled the leaf) is the CANCEL taking effect, not the insert finishing on its own - it must
+                    // not turn a still-running insert into a returned one.
+                    if (Volatile.Read(ref leafStarted) == 1 && !cancel.IsCancellationRequested
+                        && Interlocked.Exchange(ref leafNoted, 1) == 0)
                         turn?.NoteLeafReturned();
                     // Deliver the outcome to THIS write's caller (an abandoned one has no caller left),
                     // and end the turn only once the leaf has terminated.

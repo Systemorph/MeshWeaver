@@ -155,6 +155,37 @@ public class StoreWriteTurnTest
     }
 
     [Fact]
+    public async Task ALeafThatReturnsOnlyBecauseItsCallerGaveUp_StillReadsStarted()
+    {
+        using var registry = new IoPoolRegistry();
+        var lane = registry.GetSerialLane("pg:Postgres:givenUp", registry.Get(IoPoolNames.PostgresWriteBudgetPrefix + "Postgres"));
+        var turn = new StoreWriteTurn();
+        var outcome = new ReplaySubject<int>();
+        try
+        {
+            var write = lane.Run(ParkedLeaf).TrackStoreWriteTurn(turn).Subscribe(outcome);
+            await LaneReading(lane, r => r.InFlight == 1)
+                .Should().Within(Bound).Emit("the tracked write's leaf is running");
+            turn.State.Should().Be(StoreWriteTurnState.Started);
+
+            // The deadline disposes the create's chain; the lane then CANCELS the still-running leaf, which
+            // unwinds on its own and releases the lane. That return is the cancel taking effect, not the
+            // insert finishing - the turn must keep reading Started, or a stalled insert would be reported
+            // as one that had returned.
+            write.Dispose();
+            await LaneReading(lane, r => r.InFlight == 0)
+                .Should().Within(Bound).Emit("the cancelled leaf has unwound and the lane is released");
+
+            turn.State.Should().Be(StoreWriteTurnState.Started,
+                "a leaf that returned only because its caller cancelled it is not an insert that returned");
+        }
+        finally
+        {
+            Volatile.Write(ref _release, 1);
+        }
+    }
+
+    [Fact]
     public void TheStallLine_SaysWhichSideHeldTheWrite()
     {
         global::MeshWeaver.Mesh.MeshExtensions.DescribeStoreWrite("write", StoreWriteTurnState.Started)
