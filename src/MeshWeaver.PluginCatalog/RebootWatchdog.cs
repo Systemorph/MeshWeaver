@@ -165,12 +165,12 @@ public sealed class RebootWatchdog
                         {
                             var waiting = $"rate-limited: this process filed a self-reboot at {firedAt:u} ({inFlight}) and it is still "
                                           + "in progress — waiting for it";
-                            Alarm(logger, verdict, $"WEDGED, self-reboot in progress — {waiting}", LogLevel.Warning);
+                            WedgeLine(logger, verdict, $"WEDGED, self-reboot in progress — {waiting}", LogLevel.Warning);
                             return new RebootWatchdogPass(RebootWatchdogDecision.Suppressed, $"{verdict.Evidence} — {waiting}");
                         }
                         var why = $"rate-limited: this process filed a self-reboot at {firedAt:u} — at most one per "
                                   + $"{options.WatchdogMinInterval.TotalHours:0.#} h; a person must act (reboot_instance or the Reboot button)";
-                        Alarm(logger, verdict, $"WEDGED, self-reboot NOT taken — {why}");
+                        WedgeLine(logger, verdict, $"WEDGED, self-reboot NOT taken — {why}");
                         return new RebootWatchdogPass(RebootWatchdogDecision.Suppressed, $"{verdict.Evidence} — {why}") { Alarm = true };
                     });
                 }
@@ -188,8 +188,10 @@ public sealed class RebootWatchdog
                         // A reboot READ as in progress (open, its state a reading rather than a fallback) is
                         // the remedy running: Warning. Anything else that holds the self-reboot back — a recent
                         // or repeated self-reboot, a request that could not be read — needs a person: Critical.
-                        var inFlight = previous.Any(r => !r.Terminal && !r.Unverified);
-                        Alarm(logger, verdict,
+                        // The SAME record Admit's first rule refused on (the first open one), so the label and
+                        // the reason it carries always agree.
+                        var inFlight = previous.FirstOrDefault(r => !r.Terminal) is { Unverified: false };
+                        WedgeLine(logger, verdict,
                             inFlight ? $"WEDGED, a reboot is in progress — {why}" : $"WEDGED, self-reboot NOT taken — {why}",
                             inFlight ? LogLevel.Warning : LogLevel.Critical);
                         return Observable.Return(new RebootWatchdogPass(RebootWatchdogDecision.Suppressed, $"{verdict.Evidence} — {why}")
@@ -211,7 +213,7 @@ public sealed class RebootWatchdog
                         {
                             if (!ticket.Accepted)
                             {
-                                Alarm(logger, verdict, $"WEDGED, and the self-reboot could not be filed — {ticket.Refusal}");
+                                WedgeLine(logger, verdict, $"WEDGED, and the self-reboot could not be filed — {ticket.Refusal}");
                                 return new RebootWatchdogPass(RebootWatchdogDecision.Refused, $"{verdict.Evidence} — {ticket.Refusal}")
                                 {
                                     EndedStalled = named,
@@ -249,7 +251,7 @@ public sealed class RebootWatchdog
 
     /// <summary>A wedge line — once per distinct (evidence, reason) per process, so a pass every minute does not
     /// flood. <c>Critical</c> when a person must act; <c>Warning</c> while a reboot is in progress.</summary>
-    private void Alarm(ILogger? logger, WedgeVerdict verdict, string sentence, LogLevel level = LogLevel.Critical)
+    private void WedgeLine(ILogger? logger, WedgeVerdict verdict, string sentence, LogLevel level = LogLevel.Critical)
     {
         var key = $"{verdict.Fingerprint}|{sentence}";
         if (string.Equals(Interlocked.Exchange(ref lastAlarm, key), key, StringComparison.Ordinal))
@@ -268,12 +270,16 @@ public sealed class RebootWatchdog
     {
         if (path is null)
             return Observable.Return<string?>(null);
-        var access = meshHub.ServiceProvider.GetService<AccessService>();
-        var retryUnit = RetryUnit(meshHub);
-        return access.RunAsSystem(() => meshHub.GetMeshNodeStream(path).FirstAsync().Timeout(ActivationRecycle.ReadBudget))
+        // Deferred, so a fault while composing the read (a resolve, the impersonation guard) reaches the
+        // Catch below and degrades to "not in flight" — the Critical side — like every other unreadable read.
+        return Observable.Defer(() =>
+            {
+                var access = meshHub.ServiceProvider.GetService<AccessService>();
+                return access.RunAsSystem(() => meshHub.GetMeshNodeStream(path).FirstAsync().Timeout(ActivationRecycle.ReadBudget));
+            })
             .Select(node => node.ContentAs<InstanceRebootRequest>(meshHub.JsonSerializerOptions) is { } request
                             && !InstanceRebootStatus.IsTerminal(request.Status)
-                            && InstanceReboot.Stalled(request, now, options.ExecutionWindow, retryUnit) is null
+                            && InstanceReboot.Stalled(request, now, options.ExecutionWindow, RetryUnit(meshHub)) is null
                 ? path
                 : null)
             .Catch((Exception _) => Observable.Return<string?>(null));
