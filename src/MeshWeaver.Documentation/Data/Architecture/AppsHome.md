@@ -445,6 +445,17 @@ arrangement and query split) and `AppDirectoryTest.HidingATile_…` (end to end,
 The seeders (`SeedDefaultAppsLogonAction`, `SeedInboxAppLogonAction`) still run; the directory does
 not depend on them. Pinned by `AppDirectoryTest` / `AppDirectoryPureTest` (MeshWeaver.Graph.Test).
 
+### Tile names are in the viewer's language (#9106)
+
+A built-in or declared app names itself by catalog key (`LabelKey` — `launcher.documentation`,
+`inbox.title`, `adminApp.title`). The Blazor launcher resolves that key at render
+(`MeshSearchView.TileLabel`), but a client that paints the row's `name` — the native launcher grid —
+showed the declared English text to every viewer ("Docs" where a German viewer reads "Doku").
+`AppDirectory.Compose` therefore names each keyed entry in the viewer's own profile language
+(`PersonTile.Locale`, which the directory already follows live), so the synthetic `{user}/_Apps` row
+carries the localized name and the key. A package app declares no key and keeps its own name; a
+viewer with no profile language, or a key the catalog does not know, keeps the declared name.
+
 ## The config — `Admin/HomeConfig`
 
 The admin-editable platform node (`HomeConfigNodeType`, public-read, live-reloading):
