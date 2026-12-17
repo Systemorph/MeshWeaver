@@ -272,6 +272,7 @@ public record NavGroupSkin(object Title) : Skin<NavGroupSkin>
     /// <param name="isActive">The active state value; a truthy value marks the heading as the current page.</param>
     /// <returns>A new <see cref="NavGroupSkin"/> with the updated active state.</returns>
     public NavGroupSkin WithIsActive(object isActive) => this with { IsActive = isActive };
+
     /// <summary>Optional icon identifier shown alongside the group heading.</summary>
     public object? Icon { get; init; }
     /// <summary>Returns a copy with <paramref name="icon"/> as its icon.</summary>

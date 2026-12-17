@@ -137,7 +137,9 @@ The group heading is a link to the entry's page (`NavGroupSkin.Url`), and the ch
 toggles the group without navigating. The heading carries the position marker itself
 (`RailGroup.IsCurrent` → `NavGroupSkin.IsActive`), so the entry needs no other line, and the group's
 items are its children only. Arriving on the page opens the group, because a group is open exactly
-when the reader stands at or below it; the Blazor heading also opens it on click. Only a heading
+when the reader stands at or below it. The Blazor and React headings also open the group on
+click and draw the active accent; those renderers ship in MeshWeaver.Plugins (#6726), so a portal
+whose renderers predate it shows the heading as a link without the accent. Only a heading
 with no page behind it — a section (§6) — stays a pure toggle.
 
 Until 2026-12-17 the heading only toggled and the entry was repeated as its own first child, the
