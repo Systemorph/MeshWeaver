@@ -456,6 +456,32 @@ public class LocalizationTest
         }
     }
 
+    /// <summary>
+    /// #8978 (review): a submission with NO summary is written with the separate
+    /// <c>….noSummary</c> body, which carries no placeholder. The producer must never pass an
+    /// English "your feedback" as <c>{summary}</c>, which would read "hat your feedback erhalten"
+    /// in German. Each no-summary body resolves in both languages, the German one is translated
+    /// and says "Feedback" in German grammar, and no body leaves an English fragment or an
+    /// unbound placeholder.
+    /// </summary>
+    [Theory]
+    [InlineData("received")]
+    [InlineData("held")]
+    [InlineData("triaged")]
+    [InlineData("implementing")]
+    [InlineData("implemented")]
+    public void FeedbackLifecycleNotice_WithoutASummary_ReadsInTheViewersLanguage(string state)
+    {
+        var key = $"feedback.lifecycle.notice.{state}.noSummary";
+        var en = LocalizationCatalog.GetNamed(key, "en", null, fallback: "FALLBACK");
+        var de = LocalizationCatalog.GetNamed(key, "de", null, fallback: "FALLBACK");
+
+        en.Should().NotBe("FALLBACK").And.Contain("your feedback").And.NotContain("{");
+        de.Should().NotBe("FALLBACK").And.NotContain("{");
+        de.Should().MatchRegex("(dein|deinem) Feedback", "the German body names the feedback in German");
+        de.Should().NotContain("your feedback", "no English fragment in the German notice");
+    }
+
     public static IEnumerable<object[]> NonDefaultLocales()
         => Locales.Supported
             .Where(l => l != Locales.Default)
