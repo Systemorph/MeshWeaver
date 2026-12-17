@@ -2,6 +2,7 @@ using System;
 using System.Reactive;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Data;
 using MeshWeaver.Fixture;
@@ -154,6 +155,70 @@ public class ARecreateRetiresTheReadOpenedOnTheDeletedNodeTest(ITestOutputHelper
 
         (await FirstAnswer(later, "the reader that asked after the recreate is answered"))
             .Should().Be("second", "the node exists; the deleted node's verdict is not this reader's answer");
+    }
+
+    /// <summary>
+    /// The same latch with the recreate landing while the background read's entry is still being BUILT
+    /// (#8957). Its factory read the tombstone and opened the upstream to the deleted incarnation; the
+    /// recreate committed and published its change event before the factory returned, so the event found
+    /// the entry's Lazy not yet created and retired nothing. The entry was then published flagged as opened
+    /// on the deleted address, unresolved and unfaulted, and when the deleted incarnation's "no node found"
+    /// landed it ended every reader attached to it — including the one that asked after the recreate.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ARecreateLandingWhileTheEntryIsBeingBuilt_NeverHandsTheDeletedNodesVerdictToAReader()
+    {
+        var path = NewPath();
+        await Create(path, "first");
+        await Delete(path);
+
+        var cache = (MeshNodeStreamCache)Mesh.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
+        using var factoryOpened = new SemaphoreSlim(0);
+        using var releaseFactory = new ManualResetEventSlim(false);
+        cache.EntryFactoryOpenedForTest = p =>
+        {
+            if (!string.Equals(p, path, StringComparison.OrdinalIgnoreCase))
+                return;
+            factoryOpened.Release();
+            releaseFactory.Wait(TestTimeouts.Convergence);
+        };
+
+        using var delay = Storage.DelayNextBatchReadAnswer(path);
+        IDisposable? backgroundSubscription = null;
+        ReplaySubject<Notification<MeshNode>>? background = null;
+        Task? backgroundOpen = null;
+        try
+        {
+            // The factory blocks on this thread-pool thread, inside the window the defect lives in.
+            backgroundOpen = Task.Run(() => background = Read(path, out backgroundSubscription),
+                TestContext.Current.CancellationToken);
+            (await factoryOpened.WaitAsync(TestTimeouts.Convergence, TestContext.Current.CancellationToken))
+                .Should().BeTrue("the background read's entry factory opened its upstream to the deleted node");
+            cache.EntryFactoryOpenedForTest = null;
+            await delay.Arrivals.Should().Within(TestTimeouts.Convergence)
+                .Emit("the background read's route was decided while the node was gone",
+                    TestContext.Current.CancellationToken);
+
+            // The recreate commits completely — every change event it publishes lands — while the
+            // factory is still running.
+            await Create(path, "second");
+        }
+        finally
+        {
+            releaseFactory.Set();
+        }
+        await backgroundOpen!;
+        using var _ = backgroundSubscription;
+
+        var later = Read(path, out var laterSubscription);
+        using var __ = laterSubscription;
+        // The "no node found" decided for the deleted incarnation is delivered only now.
+        delay.Release();
+
+        (await FirstAnswer(later, "the reader that asked after the recreate is answered"))
+            .Should().Be("second", "the node exists; the deleted node's verdict is not this reader's answer");
+        (await FirstAnswer(background!, "the background reader is answered"))
+            .Should().Be("second", "the reader whose entry was built across the recreate is moved, not ended");
     }
 
     /// <summary>
