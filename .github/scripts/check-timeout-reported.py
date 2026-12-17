@@ -212,12 +212,32 @@ def free_identifiers(toks: list[str]) -> dict[str, set]:
     return free
 
 
-def scenarios(toks: list[str], needs: dict[str, str], status: dict[str, bool]):
+MAIN_EVENTS = ("push", "schedule", "workflow_dispatch", "repository_dispatch", "workflow_call")
+
+
+def main_events(doc: dict) -> tuple[str, ...]:
+    """The events this workflow can start on that can carry a red main (review on #9007: enumerate only
+    what the workflow's own `on:` admits). PyYAML reads a bare `on:` key as True."""
+    on = doc.get("on", doc.get(True)) if isinstance(doc, dict) else None
+    if isinstance(on, str):
+        names = [on]
+    elif isinstance(on, list):
+        names = [str(x) for x in on]
+    elif isinstance(on, dict):
+        names = [str(k) for k in on]
+    else:
+        names = []
+    picked = tuple(e for e in MAIN_EVENTS if e in names)
+    return picked or ("push", "schedule")   # unreadable triggers: the two that matter, never none
+
+
+def scenarios(toks: list[str], needs: dict[str, str], status: dict[str, bool],
+              events: tuple[str, ...] = ("push", "schedule")):
     free = free_identifiers(toks)
     if len(free) > MAX_FREE:
         raise Unreadable(f"{len(free)} free identifiers — more than the {MAX_FREE} this guard enumerates")
     keys = sorted(free)
-    for event in ("push", "schedule"):
+    for event in events:
         for combo in itertools.product(*(sorted(free[k]) for k in keys)):
             vars_ = {"github.event_name": event, "github.ref": "refs/heads/main"}
             vars_.update(dict(zip(keys, combo)))
@@ -233,7 +253,7 @@ def needs_of(job: dict) -> list[str]:
 TIMEOUT_STATUS = {"success": False, "failure": False, "cancelled": False, "always": True}
 
 
-def ledger_problem(job: dict) -> str | None:
+def ledger_problem(job: dict, events: tuple[str, ...] = ("push", "schedule")) -> str | None:
     outcome = str((job.get("with") or {}).get("outcome", "")).strip()
     if outcome not in ("failure", "success"):
         return None
@@ -248,7 +268,7 @@ def ledger_problem(job: dict) -> str | None:
             if not toks:
                 fires_all = [False]   # implicit success(): false when a need is cancelled
             else:
-                fires_all = [evaluate(toks, ctx) for _, _, ctx in scenarios(toks, needs, TIMEOUT_STATUS)]
+                fires_all = [evaluate(toks, ctx) for _, _, ctx in scenarios(toks, needs, TIMEOUT_STATUS, events)]
             if outcome == "failure" and not all(fires_all):
                 return (f"its `if:` stays false on a run on main where needs.{cut}.result == 'cancelled' (cut at its "
                         "timeout-minutes) and the run was not cancelled — that red never reaches the ledger. Add "
@@ -265,21 +285,40 @@ _EARLY_OK = re.compile(r"\bexit\s+0\b|sys\.exit\(\s*0\s*\)")
 # A line that TESTS a need's result for `cancelled` — a shell case glob (`*=cancelled*)`), a membership
 # test (`"cancelled" in …`) or a comparison (`== cancelled`, `= 'cancelled'`). A message that merely says
 # "cancelled" (main-cd's superseded notice) is not a test.
-_CANCELLED_TEST = re.compile(r"=cancelled|[\"']cancelled[\"']\s+in\b|[!=]=?\s*[\"']?cancelled\b")
+_CANCELLED_TEST = re.compile(r"=cancelled|\*cancelled|[\"']cancelled[\"']\s+in\b|[!=]=?\s*[\"']?cancelled\b")
+
+
+def _top_level(toks: list[str], op: str) -> list[list[str]]:
+    parts: list[list[str]] = [[]]
+    depth = 0
+    for t in toks:
+        depth += t == "("
+        depth -= t == ")"
+        if t == op and depth == 0:
+            parts.append([])
+        else:
+            parts[-1].append(t)
+    return parts
 
 
 def companion_jobs(jobs: dict) -> set[str]:
-    """Jobs whose `if:` REQUIRES `cancelled()`: it is `cancelled()` or a top-level `&&` of it with
-    narrowing conjuncts (a caller's own skip-while-waiting clause), never under `||` or `!`. Such a job
-    runs only when the RUN was cancelled (measured)."""
+    """Jobs whose `if:` REQUIRES `cancelled()`: a top-level `&&` conjunct exactly `cancelled()` and no
+    top-level `||` (a parenthesised narrowing conjunct is fine). Such a job runs only when the RUN was
+    cancelled (measured)."""
     out = set()
     for jid, job in jobs.items():
         if not isinstance(job, dict):
             continue
-        cond = re.sub(r"\s+", "", strip_braces(str(job.get("if", ""))))
-        if "||" in cond or "(" in cond.replace("cancelled()", ""):
+        try:
+            toks = tokens(strip_braces(str(job.get("if", ""))))
+        except Unreadable:
             continue
-        if "cancelled()" in cond.split("&&"):
+        while len(toks) > 2 and toks[0] == "(" and toks[-1] == ")" and len(_top_level(toks[1:-1], "||")) == 1 \
+                and all(p for p in _top_level(toks[1:-1], "&&")):
+            toks = toks[1:-1]
+        if len(_top_level(toks, "||")) != 1:
+            continue
+        if ["cancelled", "(", ")"] in _top_level(toks, "&&"):
             out.add(jid)
     return out
 
@@ -290,21 +329,28 @@ def verdict_step_problem(step: dict, job: dict | None = None, jobs: dict | None 
         return None
     lines = run.splitlines()
     env = step.get("env") or {}
-    env_text = " ".join(str(v) for v in env.values()) if isinstance(env, dict) else str(env)
     direct = set(needs_of(job or {}))
-    reads = {m.group(1) for m in re.finditer(r"needs\.([\w\-]+)\.result", env_text)}
-    if reads & direct & companion_jobs(jobs or {}):
-        return None
+    companions = direct & companion_jobs(jobs or {})
+    # Env names bound to a companion's result: the early exit must CONSULT one of them (review on #9007 —
+    # naming it in `env:` while the exit ignores it proves nothing).
+    bound = {str(k) for k, v in (env.items() if isinstance(env, dict) else [])
+             if any(f"needs.{c}.result" in re.sub(r"\s+", "", str(v)) for c in companions)}
     for i, line in enumerate(lines):
         code = line.strip()
         if not code or code.startswith("#") or code.startswith("echo") or not _CANCELLED_TEST.search(code):
             continue
-        if any(_EARLY_OK.search(l.split("#", 1)[0]) for l in lines[i:i + 5]):
-            return (f"line {i + 1} (`{code[:80]}`) ends the verdict with success on a `cancelled` result without "
-                    "knowing the RUN was cancelled — a need cut at its timeout-minutes is `cancelled` too while the "
-                    "run goes on (`job.status` reads `success` in both, measured). Add a companion job "
-                    "`run-cancelled: {needs: <these needs>, if: cancelled()}`, need it, and exit 0 only when "
-                    "`needs.run-cancelled.result == 'success'`")
+        block = lines[i:i + 5]
+        exit_at = next((k for k, l in enumerate(block) if _EARLY_OK.search(l.split("#", 1)[0])), None)
+        if exit_at is None:
+            continue
+        guard = "\n".join(block[:exit_at + 1])
+        if any(re.search(rf"\b{re.escape(name)}\b", guard) for name in bound):
+            continue
+        return (f"line {i + 1} (`{code[:80]}`) ends the verdict with success on a `cancelled` result without "
+                "consulting whether the RUN was cancelled — a need cut at its timeout-minutes is `cancelled` too "
+                "while the run goes on (`job.status` reads `success` in both, measured). Add a companion job "
+                "`run-cancelled: {needs: <these needs>, if: cancelled()}`, need it, bind its result in `env:` and "
+                "exit 0 only when it is `success`")
     return None
 
 
@@ -327,7 +373,7 @@ def check_tree(root: Path) -> tuple[list[str], dict]:
                 continue
             if LEDGER_LANE.search(str(job.get("uses", ""))):
                 stats["ledger"] += 1
-                p = ledger_problem(job)
+                p = ledger_problem(job, main_events(doc))
                 if p:
                     problems.append(f"{path.relative_to(root)}: job `{jid}` (ledger outcome "
                                     f"{(job.get('with') or {}).get('outcome')}): {p}")
@@ -424,20 +470,20 @@ def self_test() -> int:
           len(p) == 1 and "gates-executed" in p[0] and "run-cancelled" in p[0], p)
     p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_PY))
     check("the same early success in a Python heredoc is refused", len(p) == 1 and "run-cancelled" in p[0], p)
-    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js))
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, FIXED_VERDICT, js))
     check("the early exit is accepted once the step reads the companion's result", p == [], p)
     # MEASURED (2026-12-17): job.status read `success` on a cancelled run too, so it excuses nothing.
     p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, {"JOB_STATUS": "${{ job.status }}"}))
     check("job.status is NOT accepted as the discriminator (it reads `success` on a cancelled run)", len(p) == 1, p)
-    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js, companion="${{ always() }}"))
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, FIXED_VERDICT, js, companion="${{ always() }}"))
     check("a 'companion' whose if is not exactly cancelled() does not count", len(p) == 1, p)
-    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js,
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, FIXED_VERDICT, js,
                  companion="${{ cancelled() && needs.platform-ref.outputs.wait-pending != 'true' }}"))
     check("a companion narrowed by a top-level && conjunct still counts", p == [], p)
     for bad in ("${{ cancelled() || failure() }}", "${{ !cancelled() }}", "${{ always() && (cancelled() || true) }}"):
-        p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js, companion=bad))
+        p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, FIXED_VERDICT, js, companion=bad))
         check(f"a companion `if: {bad}` does not count (it can run on a run that was not cancelled)", len(p) == 1, p)
-    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js, verdict_needs=("test-repos",)))
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, FIXED_VERDICT, js, verdict_needs=("test-repos",)))
     check("a companion the verdict job does not NEED does not count (its result would read empty)", len(p) == 1, p)
 
     # A reporter that reads every direct need's result under always() fires on a timeout too.
@@ -466,6 +512,24 @@ def self_test() -> int:
     p = _run(_wf("${{ fromJSON(needs.x.outputs.y) }}", FIXED_SUCCESS, FIXED_VERDICT, js))
     check("an unreadable `if:` is a problem, never a pass", len(p) == 1 and "not an expression" in p[0], p)
 
+    # Review on #9007: the bash `[[ … == *cancelled* ]]` test is a cancelled test too.
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, 'if [[ " $RESULTS " == *cancelled* ]]; then\n  exit 0\nfi\n'))
+    check("a `[[ … == *cancelled* ]]` early exit is refused", len(p) == 1, p)
+    # …and binding the companion while the exit ignores it proves nothing.
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js))
+    check("a step that binds the companion but exits 0 without consulting it is refused", len(p) == 1, p)
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, FIXED_VERDICT, js,
+                 companion="${{ cancelled() && (github.event_name == 'schedule' || github.event_name == 'push') }}"))
+    check("a companion narrowed by a parenthesised conjunct still counts", p == [], p)
+    # Only the events the workflow can start on are enumerated.
+    sched_only = "github.event_name == 'schedule' && (failure() || (!cancelled() && contains(needs.*.result, 'cancelled')))"
+    d = _wf(sched_only, FIXED_SUCCESS, FIXED_VERDICT, js)
+    d["on"] = {"schedule": [{"cron": "0 3 * * *"}]}
+    p = _run(d)
+    check("a schedule-only workflow's reporter guarded on the schedule event passes", p == [], p)
+    d["on"] = {"schedule": [{"cron": "0 3 * * *"}], "push": {"branches": ["main"]}}
+    p = _run(d)
+    check("…and is refused once the workflow also runs on push (silent on a push-run timeout)", len(p) == 1, p)
     # A comment that mentions cancelled next to an exit 0 is not code.
     commented = ("# the run was cancelled — not a finding\necho \"superseded: its check was cancelled, not red\"\n"
                  "exit 0\n")
