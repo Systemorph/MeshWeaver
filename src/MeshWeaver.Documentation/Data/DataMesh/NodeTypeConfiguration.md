@@ -135,6 +135,15 @@ config.WithContentType<Organization>()
   .MapContentCollection("logos", "storage", $"logos/{config.Address.Segments.Last()}")
 ```
 
+### Validators: not set here
+
+A node type does **not** declare its validators on its configuration. Every create, update and delete
+route runs the `INodeValidator`s registered in dependency injection, so a compiled module registers one
+with `services.AddSingleton<INodeValidator, TValidator>()` and matches the node's `NodeType` inside
+`Validate`. `NodeTypeConfiguration.ValidatorTypes` and `WithValidator<T>()` were never read by any route,
+so a validator added there never ran; both are `[Obsolete]` (a warning) and kept only so existing callers
+still compile (MeshWeaver#8932). A node type compiled in the mesh has no way to add a validator yet.
+
 ---
 
 ## Defining the Content Record
