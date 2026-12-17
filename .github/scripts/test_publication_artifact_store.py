@@ -178,10 +178,21 @@ class PublicationArtifactStoreTests(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertEqual("", result["sha"])
 
-    def test_an_in_flight_run_is_never_asked_and_still_forces_full_without_attestation(self):
+    # The queued next push (MeshWeaver.Plugins 49794598004, 2026-12-16): a run waiting in the
+    # shared main-push concurrency group has no job, published nothing, and must not force a full build.
+    def test_a_queued_run_with_no_job_leaves_the_walk(self):
+        self.publish()
+        for status in ("queued", "pending", "in_progress"):
+            with self.subTest(status=status):
+                queued = {**self.run, "id": 11, "head_sha": "b" * 40, "status": status, "conclusion": None}
+                code, result = self.invoke_base([queued, self.run], jobs={11: 0})
+                self.assertEqual(0, code)
+                self.assertEqual(("a" * 40, "10"), (result["sha"], str(result["run"])))
+
+    def test_negative_control_an_in_flight_run_that_started_still_forces_full_without_attestation(self):
         self.publish()
         flight = {**self.run, "id": 11, "head_sha": "b" * 40, "status": "in_progress", "conclusion": None}
-        code, result = self.invoke_base([flight, self.run], jobs={11: 0})
+        code, result = self.invoke_base([flight, self.run], jobs={11: 3})
         self.assertEqual(0, code)
         self.assertEqual("", result["sha"])
 
