@@ -244,6 +244,17 @@ once the fence — parent past `DisposeHostedHubs`, victim at `DisposeHostedHubs
 time out with the requester unanswered, and the whole-tree cases hold the mesh teardown open on
 the pending callback for the requester's entire quiesce budget.
 
+**The access gate's "this hub is gone" answer takes the same seam (#8958).** When
+`AccessControlPipeline` cannot evaluate a delivery because its hub is gone, it answers the
+recycling refusal (`ShuttingDown`). That answer used to be posted through the PARENT, and only
+while the parent was below `DisposeHostedHubs` — during a whole-tree teardown nothing was posted,
+"nobody is waiting anyway". A Quiescing sibling was waiting. `AccessControlPipeline.AnswerGoneHub`
+now posts through the hub's own `Post`, exactly like `AnswerReleasedAtTeardown`, so the post seam
+picks the carrier: a live parent (`REPLY_FORWARDED_THROUGH_PARENT`), else the requester in-process
+(`NACK_DELIVERED_IN_PROCESS`). Pinned by
+`MeshWeaver.Hosting.Test.GoneHubRefusalReachesAQuiescingRequesterTest`; falsified by restoring the
+parent-guarded post, after which the whole-tree case times out with the requester unanswered.
+
 **Reading a trail after this change.** The verdict is decided by the LAST post-seam stage, not by
 `RESPONSE_POSTED` alone: `NACK_DELIVERED_IN_PROCESS` / `REPLY_FORWARDED_THROUGH_PARENT` mean a
 carrier accepted it (chase the requester's side); `REPLY_REFUSED_SHUTTING_DOWN` means the seam
