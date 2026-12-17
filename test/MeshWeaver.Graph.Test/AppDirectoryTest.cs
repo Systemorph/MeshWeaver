@@ -190,6 +190,35 @@ public class AppDirectoryPureTest
         LauncherGroup = "",
     };
 
+    /// <summary>
+    /// #9106: a tile that names itself by catalog key carried the declared ENGLISH name on its row,
+    /// and the native launcher grid paints the row's name — a German viewer saw "Docs", not "Doku".
+    /// The name is resolved in the viewer's profile language; a package app (no key) and a viewer
+    /// with no language keep the declared name. Negative control: before the fix the German Docs
+    /// tile was named "Documentation".
+    /// </summary>
+    [Fact]
+    public void ATileWithACatalogKey_IsNamedInTheViewersLanguage()
+    {
+        var german = new PersonTile("Max Muster", null, "de");
+        var roots = new[] { new AppRoot("Chess", "Chess", "k.svg", null, "Games", null) };
+
+        var list = AppDirectory.Compose("max", roots, isGlobalAdmin: true, german, [Docs]);
+
+        list.Single(e => e.Id == "Doc").Name.Should().Be(LocalizationCatalog.Get("launcher.documentation", "de"))
+            .And.Be("Doku");
+        list.Single(e => e.Id == AppDirectory.InboxId).Name.Should().Be(LocalizationCatalog.Get("inbox.title", "de"))
+            .And.NotBe("Inbox");
+        list.Single(e => e.Id == AppDirectory.AdminId).Name.Should().Be(LocalizationCatalog.Get("adminApp.title", "de"));
+        list.Single(e => e.Id == "Chess").Name.Should().Be("Chess", "a package app declares no key — its own name stands");
+        list.Single(e => e.Id == AppDirectory.SettingsId).Name.Should().Be("Max Muster", "the person tile keeps the person's name");
+        list.Single(e => e.Id == "Doc").LabelKey.Should().Be("launcher.documentation", "the key still rides for clients that resolve it");
+
+        var noLanguage = AppDirectory.Compose("max", roots, isGlobalAdmin: false, german with { Locale = null }, [Docs]);
+        noLanguage.Single(e => e.Id == "Doc").Name.Should().Be("Documentation", "no language: the declared name");
+        AppDirectory.LabelIn("Declared", "no.such.catalog.key", "de").Should().Be("Declared");
+    }
+
     [Fact]
     public void DeclaredApps_AreTilesAmongTheApps_ByName_TopLevel_WithTheViewersOwnTarget()
     {

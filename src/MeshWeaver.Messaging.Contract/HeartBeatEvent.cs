@@ -39,6 +39,22 @@ public record GrainKeepAliveCallback(Action KeepAlive);
 public record GrainLongRunningOperationCallback(Func<IDisposable> BeginOperation);
 
 /// <summary>
+/// 🚨 <b>A long-running operation that DECLARES its own bound (#9159).</b> Registered by the Orleans
+/// grain beside <see cref="GrainLongRunningOperationCallback"/>; <c>BeginBoundedAsyncOperation</c>
+/// calls it with the longest the operation can legitimately run. The grain's keep-alive cap
+/// (<c>MaxLongRunningOperationDuration</c>, 30 minutes, #147) exists to tear down a HUNG operation
+/// with no bound of its own — an AI stream with no timeout. Applied to a control-plane wait that is
+/// bounded by design (a roll's post-run verify waits up to the deployment's rollout budget, three
+/// hours for one instance), it tore the activation down every ~31 minutes and a replacement re-adopted
+/// the wait. A declared bound lets the run of operations it belongs to last that long, and no longer:
+/// the grain still deactivates a run that outlives every bound it was given, and clamps a declared
+/// bound to its own ceiling. A separate record, never a new parameter on the existing one — that would
+/// replace its constructor and break every module compiled against it.
+/// </summary>
+/// <param name="BeginOperation">Starts one hold whose run may last up to the given bound; dispose to end it.</param>
+public record GrainBoundedOperationCallback(Func<TimeSpan, IDisposable> BeginOperation);
+
+/// <summary>
 /// Registered on the hub configuration by the Orleans grain during activation. Every server-side
 /// stream a hub of that activation serves to a subscriber holds one lease, taken when the stream is
 /// registered and released when it is disposed, so the grain knows the moment its LAST subscriber
