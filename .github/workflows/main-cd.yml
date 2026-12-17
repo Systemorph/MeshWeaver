@@ -2813,8 +2813,10 @@ jobs:
   # within the bound, so a failure here cannot go unseen.
   control-first:
     name: "Deploy control first: memex-control:<version> for every accepted platform build"
-    needs: [preflight, gate, control-image, control-promote]
-    if: always() && needs.preflight.result == 'success' && needs.gate.outputs.publish == 'true' && needs.control-promote.result == 'success'
+    needs: [preflight, gate, control-image, migration-image, control-promote]
+    # `always()` pays for every output it consumes: migration-image's version is read below, so its result is
+    # asserted here too (it is also implied — control-promote needs control-acceptance, which needs it).
+    if: always() && needs.preflight.result == 'success' && needs.gate.outputs.publish == 'true' && needs.control-promote.result == 'success' && needs.migration-image.result == 'success'
     runs-on: ubuntu-latest
     # ~3× the measured cr copy of a portal-sized manifest, as control-promote.
     timeout-minutes: 25
@@ -2828,6 +2830,7 @@ jobs:
     env:
       STAGING: ${{ needs.gate.outputs.staging_tag }}
       V_CONTROL: ${{ needs.control-image.outputs.version }}
+      V_MIGRATION: ${{ needs.migration-image.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -2880,10 +2883,10 @@ jobs:
         if: steps.control_tags.outputs.action == 'done'
         run: echo "- memex-control already carries \`$V_CONTROL\` — nothing to write" >> "$GITHUB_STEP_SUMMARY"
       - name: ACR login
-        if: steps.control_tags.outputs.action == 'tag'
+        if: steps.control_tags.outputs.action == 'tag' || (steps.control_tags.outputs.announce == 'true' && steps.control_line.outputs.line_announce == 'true')
         run: bash .github/scripts/acr-login.sh
       - name: Log in to the fleet registry (publisher)
-        if: steps.control_tags.outputs.action == 'tag'
+        if: steps.control_tags.outputs.action == 'tag' || (steps.control_tags.outputs.announce == 'true' && steps.control_line.outputs.line_announce == 'true')
         env:
           REGISTRY_PASSWORD: ${{ secrets.MW_REGISTRY_PUBLISHER_PASSWORD }}
         run: bash .github/scripts/registry-login.sh "${{ env.REGISTRY }}" "${{ env.REGISTRY_PUBLISHER }}"
@@ -2912,6 +2915,32 @@ jobs:
           .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/memex-control:$STAGING" "${margs[@]}"
           docker buildx imagetools create "${args[@]}" "${{ env.ACR }}/memex-control:$STAGING"
           echo "- memex-control DEPLOYED FIRST: \`$V_CONTROL\`${MOVE:+ (line pointers: $MOVE)} (ACR + ${{ env.REGISTRY }}) — control rolls to it now; the fleet is offered it once control runs it" >> "$GITHUB_STEP_SUMMARY"
+      # 🚨 THE MIGRATION CONTROL'S ROLL RUNS MUST EXIST BEFORE CONTROL IS TOLD TO ROLL. A Roll of the
+      # control record runs `<migrationImageRepository>:<imageTag>` (= `memex-migration:$V_CONTROL`)
+      # before it moves the portal image, and that version tag used to be written ONLY by `promote`'s
+      # phase A — which waits for the WHOLE set (the tester, the core-tests image, the mirrors).
+      # control-first waits for none of that by policy, so a run whose core-tests leg failed handed
+      # control a build whose migration tag never existed: CD 15726 and 15730 (2026-12-16), seven
+      # aks-ops runs on control, each one an ImagePullBackOff that hosting-migrate could only report
+      # 11 minutes later as `DeadlineExceeded` (MeshWeaver.Plugins#6769). The migration image here is
+      # the one `control-acceptance` already ran against an empty DB, a broken NodeType row and N−1 —
+      # the same staging manifest phase A tags later, so phase A's write is a no-op re-tag of the same
+      # digest. cr first and ACR LAST, as the control tag above; written on every handover (a re-run
+      # included), because a version tag that is missing is exactly what this step exists to repair.
+      - name: "Tag memex-migration:<version> — the migration control's roll runs (accepted with the control image)"
+        if: steps.control_tags.outputs.announce == 'true' && steps.control_line.outputs.line_announce == 'true'
+        env:
+          CONTROL_WEBHOOK_SECRET: ${{ secrets.CONTROL_WEBHOOK_SECRET }}   # MeshWeaver#7530: the mirror is admitted on control (registry-maintenance lease) before it writes the fleet registry
+        run: |
+          set -euo pipefail
+          [ -n "${V_MIGRATION:-}" ] || { echo "::error::migration-image produced no version — refusing to hand control a build whose migration cannot be named"; exit 1; }
+          # One workflow run computes both versions from one GITHUB_RUN_NUMBER; a difference means the
+          # roll would run a migration of another build than the portal it migrates for (#2555).
+          [ "$V_MIGRATION" = "$V_CONTROL" ] \
+            || { echo "::error::memex-migration carries version '$V_MIGRATION' but memex-control '$V_CONTROL' — control's roll runs memex-migration:$V_CONTROL, which this run did not build; refusing to announce"; exit 1; }
+          .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/memex-migration:$STAGING" "${{ env.REGISTRY }}/memex-migration:$V_CONTROL"
+          docker buildx imagetools create --tag "${{ env.ACR }}/memex-migration:$V_CONTROL" "${{ env.ACR }}/memex-migration:$STAGING"
+          echo "- memex-migration \`$V_CONTROL\` tagged from this run's accepted migration image — control's roll runs it before the portal moves" >> "$GITHUB_STEP_SUMMARY"
       # 🚨 THE DELIVERY. Tagging alone gives control nothing: this POST is what makes the build
       # control's next image. The inbox stores it, the control plane verifies the HMAC, resolves
       # `deployment` to its record (the lookup IS the authorization) and opens
