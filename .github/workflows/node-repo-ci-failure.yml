@@ -467,9 +467,9 @@ jobs:
               # reader to provision a secret that is already there.
               if [ -z "$(tr -d '[:space:]' < "$RUNNER_TEMP/resp" 2>/dev/null)" ]; then
                 echo "::error::the inbox declares a SecretConfigKey that is EMPTY on the control instance (bodyless HTTP 500), so it can verify nothing and refuses every delivery. Provision Hosting:PlatformWebhookSecret on that instance. The issue is written; the control portal was NOT told."
-              else
-                echo "::error::the control portal's inbox FAULTED while receiving the event (HTTP 500 with a body — an unhandled exception or the portal's error page, NOT an empty secret). Read the control instance's log for this delivery. The issue is written; the control portal was NOT told."
+                exit 1
               fi
+              echo "::error::the control portal's inbox FAULTED while receiving the event (HTTP 500 with a body — an unhandled exception or the portal's error page, NOT an empty secret). Read the control instance's log for this delivery. The issue is written; the control portal was NOT told."
               exit 1
               ;;
             *)

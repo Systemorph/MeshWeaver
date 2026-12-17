@@ -2380,9 +2380,9 @@ jobs:
               # #9067: only a BODYLESS 500 is SecretUnavailable; a 500 with a body is a receiver fault.
               if [ -z "$(tr -d '[:space:]' < "$RUNNER_TEMP/closure-resp" 2>/dev/null)" ]; then
                 echo "::error::the control instance declares a SecretConfigKey for Admin/ImageClosures that resolves to nothing (bodyless 500, SecretUnavailable) — provision Hosting:PlatformWebhookSecret there"
-              else
-                echo "::error::the control instance FAULTED while receiving the closure record (HTTP 500 with a body — an unhandled exception or its error page, NOT an empty secret) — read its log for this delivery"
+                exit 1
               fi
+              echo "::error::the control instance FAULTED while receiving the closure record (HTTP 500 with a body — an unhandled exception or its error page, NOT an empty secret) — read its log for this delivery"
               exit 1 ;;
             *)   echo "::error::the control instance refused the closure record (HTTP $code)"; exit 1 ;;
           esac
@@ -4991,9 +4991,9 @@ jobs:
               # #9067: only a BODYLESS 500 is SecretUnavailable; a 500 with a body is a receiver fault.
               if [ -z "$(tr -d '[:space:]' < /tmp/resp 2>/dev/null)" ]; then
                 echo "::error::the platform-update inbox declares a SecretConfigKey that is empty on the instance (bodyless HTTP 500), so it can verify nothing and refuses every delivery. Provision the key WebhookInbox__Targets__N__SecretConfigKey names (MeshWeaver.Deploy deploy/aks/values.aks.yaml: Hosting:PlatformWebhookSecret) on the target instance. No release event was delivered."
-              else
-                echo "::error::the platform-update inbox FAULTED while receiving the release event (HTTP 500 with a body — an unhandled exception or the portal's error page, NOT an empty secret). Read the instance's log for this delivery. No release event was delivered."
+                exit 1
               fi
+              echo "::error::the platform-update inbox FAULTED while receiving the release event (HTTP 500 with a body — an unhandled exception or the portal's error page, NOT an empty secret). Read the instance's log for this delivery. No release event was delivered."
               exit 1
               ;;
             *)
