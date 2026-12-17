@@ -592,6 +592,43 @@ note, and an availability failure never reaches the caller as a permission denia
 `PartialDeleteIsReportedAsRetriableTest` holds the lane after 40 of 160 removals and pins both the
 sentence and the retry: once the lane serves again, a second delete removes everything left.
 
+### Every torn failure says so, and carries its resumable state (#8993)
+
+The rule above covered only the timeout arm and a leaf that answered `Unavailable`. Every other
+failure after removals — a leaf whose store refused the delete (`[DeleteNode] unexpected …
+partial-deleted=N` with an `InvalidOperationException`), a drain that never emptied, a leaf found
+missing mid-cascade — answered with the last fault alone. Worse, an `InvalidOperationException`
+classified as `ValidationFailed`, and `IMeshService.DeleteNode` turns that reason into an
+`UnauthorizedAccessException`: a refused store reached the caller as "access denied", with nothing
+saying half the subtree was already gone.
+
+A torn subtree is now never silent, whatever ended the delete:
+
+- The response carries **`DeleteNodeResponse.RemovedBeforeFailure`** — how many nodes left storage
+  before the failure. Zero means untouched; more than zero is a torn subtree.
+- The response text and the activity log carry the partial-and-retriable sentence
+  (`activity.delete.partialRetriable`), and `Log.AffectedPaths` names the removed paths.
+- An unclassified or validation reason becomes **`ChildDeletionFailed`** once nodes were removed: part
+  of the subtree could not be deleted, so the parent was kept. A denial, an availability failure, a
+  mid-cascade not-found and a version conflict keep their own reason.
+- `IMeshService.DeleteNode` keeps the torn sentence on the mid-cascade not-found exception, which used
+  to replace it with the bare `Node not found: {path}`.
+
+This is the resumable state, and it needs no new store. A bottom-up delete removes the root LAST, so
+a torn subtree still has its root, and the delete is idempotent: asking again removes what is left.
+Neither completing it in place nor rolling it back is available. A refused or stalled store would
+refuse the in-place retry too, and removed rows are not restorable from inside the operation.
+
+The one exception is still a permission denial. It is a decision, so it gets no retry advice. Its
+count is still on the response, and it is logged as `permission-denied MID-COMMIT`. Since the commit
+runs under the system identity, that branch is a canary.
+
+`TornDeleteIsNeverSilentTest` has the store refuse every delete after 40 of 160 removals. It pins
+the count, the reason, the sentence and the activity record. It also checks that the
+`IMeshService` caller does not see a permission denial, and that a retry once the store serves
+again removes everything. Without the fix it fails: `reason=ValidationFailed removed=0`, and an
+`UnauthorizedAccessException`.
+
 ## 5. Record satellites leave in batches, not one leaf round-trip each
 
 Every planned descendant used to cost two activations of its own per-node hub: one to answer the
