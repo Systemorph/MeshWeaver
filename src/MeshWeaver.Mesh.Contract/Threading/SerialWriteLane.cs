@@ -189,6 +189,10 @@ public sealed class SerialWriteLane : IDisposable
             CancellationTokenSource? linked = null;
             var budgetWait = new SingleAssignmentDisposable();
             var ended = 0;
+            // Diagnostics only (StoreWriteTurn): whether the turn started this entry's leaf, and
+            // whether its return has been noted - each at most once.
+            var leafStarted = 0;
+            var leafNoted = 0;
 
             // Ends this write's turn exactly once — after its leaf terminated, or when it was abandoned
             // while still waiting for a slot. The state is cleared BEFORE the completion is forwarded:
@@ -225,6 +229,8 @@ public sealed class SerialWriteLane : IDisposable
                     // canceled outcome only ends the turn.
                     if (turn is not null && !turn.TryStart())
                         return Task.FromCanceled<T>(new CancellationToken(canceled: true));
+                    if (turn is not null)
+                        Volatile.Write(ref leafStarted, 1);
                     if (!pending.TryExecute())
                         return Task.FromCanceled<T>(new CancellationToken(canceled: true));
                     Volatile.Write(ref _headIsDelete, pending.IsDelete ? 1 : 0);
@@ -239,6 +245,12 @@ public sealed class SerialWriteLane : IDisposable
                 .Materialize()
                 .Subscribe(notification =>
                 {
+                    // Diagnostics only: note that the leaf handed its outcome back BEFORE the caller's chain
+                    // runs on it (the change-feed publish and the rest of the create run inside that
+                    // delivery, while this lane is still held), so a stalled create can tell an insert
+                    // still running from one that has returned (StoreWriteTurnState.LeafReturned).
+                    if (Volatile.Read(ref leafStarted) == 1 && Interlocked.Exchange(ref leafNoted, 1) == 0)
+                        turn?.NoteLeafReturned();
                     // Deliver the outcome to THIS write's caller (an abandoned one has no caller left),
                     // and end the turn only once the leaf has terminated.
                     if (!pending.IsAbandoned)

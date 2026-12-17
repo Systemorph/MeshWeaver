@@ -22,6 +22,8 @@ public class StoreWriteTurnTest
     private static readonly TimeSpan Bound = TimeSpan.FromSeconds(30);
 
     private int _release;
+    private int _inDelivery;
+    private int _releaseDelivery;
 
     private Task<int> ParkedLeaf(CancellationToken ct) => Task.Run(() =>
     {
@@ -115,6 +117,52 @@ public class StoreWriteTurnTest
         turn.State.Should().Be(StoreWriteTurnState.NotQueued);
         turn.TryWithdraw().Should().BeFalse(
             "where a write that never reached a lane is, is unknown — 'nothing was written' cannot be claimed");
+    }
+
+    [Fact]
+    public async Task AWriteWhoseLeafReturned_ButWhoseOutcomeIsStillBeingReceived_ReadsLeafReturned_WhileTheLaneIsHeld()
+    {
+        using var registry = new IoPoolRegistry();
+        var lane = registry.GetSerialLane("pg:Postgres:leafReturned", registry.Get(IoPoolNames.PostgresWriteBudgetPrefix + "Postgres"));
+        var turn = new StoreWriteTurn();
+        IDisposable? write = null;
+        try
+        {
+            // The leaf returns at once; the caller's continuation of its outcome parks - which is where a
+            // create's change-feed publish runs, inside the lane's held turn.
+            write = lane.Run(_ => Task.FromResult(5))
+                .TrackStoreWriteTurn(turn)
+                .Do(_ =>
+                {
+                    Volatile.Write(ref _inDelivery, 1);
+                    SpinWait.SpinUntil(() => Volatile.Read(ref _releaseDelivery) == 1, Bound);
+                })
+                .Subscribe(_ => { });
+
+            await TurnState(turn, StoreWriteTurnState.LeafReturned)
+                .Should().Within(Bound).Emit("the leaf has returned while the caller's continuation of its outcome is still running");
+
+            SpinWait.SpinUntil(() => Volatile.Read(ref _inDelivery) == 1, Bound).Should().BeTrue(
+                "the continuation of the leaf's outcome is what is running");
+            lane.Read().InFlight.Should().Be(1, "the lane is still held until that continuation returns");
+            turn.TryWithdraw().Should().BeFalse("a write whose leaf returned may be committed - it cannot be withdrawn");
+        }
+        finally
+        {
+            Volatile.Write(ref _releaseDelivery, 1);
+            write?.Dispose();
+        }
+    }
+
+    [Fact]
+    public void TheStallLine_SaysWhichSideHeldTheWrite()
+    {
+        global::MeshWeaver.Mesh.MeshExtensions.DescribeStoreWrite("write", StoreWriteTurnState.Started)
+            .Should().Contain("started the insert");
+
+        var returned = global::MeshWeaver.Mesh.MeshExtensions.DescribeStoreWrite("write", StoreWriteTurnState.LeafReturned);
+        returned.Should().Contain("RETURNED").And.Contain("change-feed publish");
+        returned.Should().NotContain("did not finish in time", "a returned insert is not an insert that did not finish");
     }
 
     [Fact]
