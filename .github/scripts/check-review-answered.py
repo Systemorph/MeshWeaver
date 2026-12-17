@@ -1501,6 +1501,60 @@ def run_arm_generated(repo: str, number: int) -> int:
     return 0
 
 
+# 🚨 DISARMING ON A PUSH (`--disarm-decision`, called by auto-arm.yml's disarm job — MeshWeaver#9181).
+# A push invalidates the review, so an arm taken on the PREVIOUS head must come off. But the lane runs
+# a minute or so after the push, and an arm taken AFTER the push (an author re-arming the head they
+# just pushed) is not a carry-over: it is a decision about THIS head. Taking it off undid deliberate
+# re-arms and left green pull requests unmerged (measured on two satellite repositories, 2026-11-12).
+# So the lane keeps an arm whose latest `auto_merge_enabled` event is strictly LATER than the push it
+# is reacting to, on the head that push produced. Every doubt — no event found, an unreadable stamp,
+# an equal second, a head that moved — resolves to the SAFE side for that doubt: disarm, except a
+# moved head, whose own push run decides (the per-PR concurrency group keeps the newest run).
+def disarm_decision(pr: dict, events: list | None, pushed_at: str | None,
+                    event_head: str | None) -> tuple[bool, str]:
+    """(disarm, why) for a pull request whose `synchronize` happened at `pushed_at` (the event
+    payload's pull_request.updated_at) and produced `event_head`. Pure."""
+    if not (pr or {}).get("auto_merge"):
+        return False, "not armed — nothing to take off"
+    head = str(((pr.get("head") or {}).get("sha")) or "")
+    if event_head and head and head != event_head:
+        return False, f"the head moved on to {head[:10]} since this push ({event_head[:10]}) — that push's own run decides"
+    pushed = parse_stamp(pushed_at)
+    if pushed is None:
+        return True, f"the push time {pushed_at!r} is unreadable — an arm of unknown age is taken off"
+    armed = [e for e in (events or []) if isinstance(e, dict) and e.get("event") == "auto_merge_enabled"]
+    if not armed:
+        return True, "armed, but no auto_merge_enabled event was read — an arm of unknown age is taken off"
+    last = armed[-1]
+    at = parse_stamp(last.get("created_at"))
+    if at is None:
+        return True, f"the arm's time {last.get('created_at')!r} is unreadable — taken off"
+    if at > pushed:
+        who = ((last.get("actor") or {}).get("login")) or "unknown"
+        return False, (f"armed at {last.get('created_at')} by {who}, after the push at {pushed_at} — "
+                       f"a decision about this head, not a carry-over; kept")
+    return True, f"armed at {last.get('created_at')}, before the push at {pushed_at} — the review it rode on no longer covers the head"
+
+
+def run_disarm_decision(repo: str, number: int, pushed_at: str | None, event_head: str | None) -> int:
+    """Exit 0 with `disarm=true|false` on $GITHUB_OUTPUT. A failed read decides `disarm=true`: the
+    safe side of a disarm is taking the arm off."""
+    try:
+        gh = Gh(repo)
+        pr = gh.api(f"pulls/{number}")
+        if not isinstance(pr, dict) or pr.get("number") != number:
+            raise ReadError(f"pulls/{number} did not return pull request #{number}")
+        events = gh.api(f"issues/{number}/events?per_page=100", paginate=True) if pr.get("auto_merge") else []
+        disarm, why = disarm_decision(pr, events if isinstance(events, list) else None, pushed_at, event_head)
+    except (ReadError, ApiOutage, KeyError, TypeError, ValueError) as e:
+        disarm, why = True, f"cannot read #{number} ({e}) — taking any arm off"
+        print(f"::warning::{why}")
+    print(f"{'DISARM' if disarm else 'keep'} #{number}: {why}")
+    _append("GITHUB_OUTPUT", f"disarm={'true' if disarm else 'false'}\n")
+    _append("GITHUB_STEP_SUMMARY", f"{'🔓 disarming' if disarm else 'ℹ️ keeping the arm on'} #{number}: {why}\n")
+    return 0
+
+
 def stage_readiness(pr: dict, comments: list, check_runs, now: str, since: str,
                     fallback_minutes: int = STAGE_FALLBACK_MINUTES,
                     files: list | None = None, commits: list | None = None, carry: Carry | None = None,
@@ -4966,6 +5020,28 @@ def self_test() -> int:
              LOCKS, BOT_COMMITS)
     arm_case("head moved while the files were read -> never", False, apr(), LOCKS, BOT_COMMITS, head_after="b" * 40)
     arm_case("head unread after the files -> never", False, apr(), LOCKS, BOT_COMMITS, head_after=None)
+    # ── disarming on a push (`--disarm-decision`, #9181): an arm taken AFTER the push is kept.
+    def dpr(armed=True, head=SHA):
+        return {"number": 9, "head": {"sha": head}, "auto_merge": {"merge_method": "merge"} if armed else None}
+    def ev(at, kind="auto_merge_enabled"):
+        return {"event": kind, "created_at": at, "actor": {"login": "someone"}}
+    PUSH = "2026-11-12T20:48:30Z"
+    def dis_case(name, expect, pr, events, pushed_at=PUSH, event_head=SHA):
+        nonlocal failures
+        got, why = disarm_decision(pr, events, pushed_at, event_head)
+        ok = got is expect
+        failures += 0 if ok else 1
+        print(f"self-test {'ok' if ok else 'FAIL':4} disarm: {name:52} expected={expect} got={got} ({why})")
+    dis_case("arm taken before the push -> DISARM", True, dpr(), [ev("2026-11-12T20:41:58Z")])
+    dis_case("re-armed after the push (#9181) -> keep", False, dpr(),
+             [ev("2026-11-12T20:41:58Z"), ev("2026-11-12T20:41:59Z", "auto_merge_disabled"), ev("2026-11-12T20:48:40Z")])
+    dis_case("armed in the push's own second -> DISARM", True, dpr(), [ev(PUSH)])
+    dis_case("armed, but no enable event read -> DISARM", True, dpr(), [])
+    dis_case("armed, events unread -> DISARM", True, dpr(), None)
+    dis_case("push time unreadable -> DISARM", True, dpr(), [ev("2026-11-12T20:48:40Z")], pushed_at="")
+    dis_case("arm time unreadable -> DISARM", True, dpr(), [ev("yesterday")])
+    dis_case("not armed -> nothing to do", False, dpr(armed=False), [ev("2026-11-12T20:41:58Z")])
+    dis_case("head moved on -> the newer push decides", False, dpr(head="b" * 40), [ev("2026-11-12T20:41:58Z")])
     # ── the REQUIRED verdict (`evaluate`) agrees with the stage gate on generated-only App PRs (Plugins #3044):
     # the reviewer refuses a lock-only pull request, and without this the settle/stamp PRs sat red until a
     # person waived them — main published nothing in between. NEGATIVE CONTROLS: the same refusal on a
@@ -6942,6 +7018,9 @@ def _main(argv=None) -> int:
                     help="while the ONLY thing missing is the reviewer's review, re-read for up to this "
                          "many minutes (its own event cannot start a run here — see waiting_would_help), "
                          "then answer RED")
+    ap.add_argument("--disarm-decision", action="store_true",
+                    help="auto-arm.yml: should a push take this pull request's arm off? (an arm taken after the push is kept)")
+    ap.add_argument("--pushed-at", help="--disarm-decision: when the push happened (the synchronize payload's pull_request.updated_at)")
     ap.add_argument("--arm-generated", action="store_true",
                     help="decide whether --pr is a generated-only App pull request that may be armed with no review; "
                          "writes arm=true|false and head=<sha> to $GITHUB_OUTPUT")
@@ -7076,6 +7155,11 @@ def _main(argv=None) -> int:
         return run_stage_advance(args.repo, args.workflow, pr=int(args.pr) if args.pr else None, head_sha=args.head_sha,
                                  sweep=args.sweep, fallback_minutes=args.fallback_minutes,
                                  wait_minutes=max(0, min(args.wait_minutes, 30)))
+    if args.disarm_decision:
+        if not args.pr or args.merge_group_ref or not re.fullmatch(r"[1-9]\d*", args.pr):
+            print("::error::--disarm-decision takes --repo, --pr <number>, --pushed-at and --head-sha")
+            return 2
+        return run_disarm_decision(args.repo, int(args.pr), args.pushed_at, args.head_sha)
     if args.arm_generated:
         if not args.pr or args.merge_group_ref or not re.fullmatch(r"[1-9]\d*", args.pr):
             print("::error::--arm-generated takes --repo and --pr <number> only")
