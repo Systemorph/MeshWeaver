@@ -226,6 +226,125 @@ public class ARecreateRetiresTheReadOpenedOnTheDeletedNodeTest(ITestOutputHelper
     }
 
     /// <summary>
+    /// The deleted node's "no node found" landing INSIDE the retirement (#8962): after the recreate's
+    /// change event found the entry eligible (opened on the deleted address, neither resolved nor faulted)
+    /// and before it tore the entry down. The verdict ended the readers there and then, and the retirement
+    /// that followed signalled an already-terminated subject, so the background reader stayed ended on
+    /// the delete instead of moving to the recreated node. The retirement now CLAIMS the entry together
+    /// with the eligibility check, and a hydration terminal arriving under the claim is withheld.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ANotFoundLandingInsideTheRetirement_NeverEndsTheRetiredReader()
+    {
+        var path = NewPath();
+        await Create(path, "first");
+        await Delete(path);
+
+        var cache = (MeshNodeStreamCache)Mesh.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
+        using var delay = Storage.DelayNextBatchReadAnswer(path);
+        var terminalArrived = 0;
+        var landedInsideTheRetirement = 0;
+        cache.HydrationTerminalForTest = p =>
+        {
+            if (string.Equals(p, path, StringComparison.OrdinalIgnoreCase))
+                Volatile.Write(ref terminalArrived, 1);
+        };
+        // Runs on the recreate's change-feed turn, between the eligibility claim and the teardown: the
+        // deleted node's verdict is released and must reach the entry's hydration before the turn goes on.
+        cache.RetirementClaimedForTest = p =>
+        {
+            if (!string.Equals(p, path, StringComparison.OrdinalIgnoreCase))
+                return;
+            delay.Release();
+            if (SpinWait.SpinUntil(() => Volatile.Read(ref terminalArrived) != 0, TestTimeouts.Convergence))
+                Volatile.Write(ref landedInsideTheRetirement, 1);
+        };
+        try
+        {
+            var background = Read(path, out var backgroundSubscription);
+            using var _ = backgroundSubscription;
+            await delay.Arrivals.Should().Within(TestTimeouts.Convergence)
+                .Emit("the background read's route was decided while the node was gone",
+                    TestContext.Current.CancellationToken);
+
+            await Create(path, "second");
+            Volatile.Read(ref landedInsideTheRetirement).Should().Be(1,
+                "the premise: the deleted node's 'no node found' reached the entry inside the retirement window");
+
+            (await FirstAnswer(background, "the background reader is answered"))
+                .Should().Be("second", "a reader the cache retired is moved to the node that exists, not ended");
+        }
+        finally
+        {
+            cache.RetirementClaimedForTest = null;
+            cache.HydrationTerminalForTest = null;
+        }
+    }
+
+    /// <summary>
+    /// A retired reader re-attaching after the cache was DISPOSED (#8962): mesh teardown racing a
+    /// recreate. The reader is moved on its own pool lane, and its re-attachment finds the cache gone.
+    /// That forced end used to be delivered inline, on the reader's lane — several retired readers then
+    /// took their terminals concurrently, the lock-order deadlock shape the release lane exists to
+    /// prevent. The terminal now travels the release lane: never inside the re-attachment, and still
+    /// delivered (the reader is never stranded).
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AReaderRetiredAcrossTheCachesDisposal_IsToldOnTheReleaseLane()
+    {
+        var path = NewPath();
+        await Create(path, "first");
+        await Delete(path);
+
+        var cache = (MeshNodeStreamCache)Mesh.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
+        using var delay = Storage.DelayNextBatchReadAnswer(path);
+        using var insideReattach = new ThreadLocal<bool>();
+        var reattached = new AsyncSubject<Unit>();
+        cache.ReattachStartingForTest = p =>
+        {
+            if (!string.Equals(p, path, StringComparison.OrdinalIgnoreCase))
+                return;
+            insideReattach.Value = true;
+            // The mesh tears down between the retirement and the reader's re-attachment.
+            cache.Dispose();
+        };
+        cache.ReattachDoneForTest = p =>
+        {
+            if (!string.Equals(p, path, StringComparison.OrdinalIgnoreCase))
+                return;
+            insideReattach.Value = false;
+            reattached.OnNext(Unit.Default);
+            reattached.OnCompleted();
+        };
+        var toldInsideReattach = -1;
+        var seen = new ReplaySubject<Notification<MeshNode>>();
+        using var subscription = Access.RunAsSystem(() => Mesh.GetMeshNodeStream(path)).Materialize()
+            .Do(n =>
+            {
+                if (n.Kind == NotificationKind.OnError)
+                    Volatile.Write(ref toldInsideReattach, insideReattach.Value ? 1 : 0);
+            })
+            .Subscribe(seen);
+        await delay.Arrivals.Should().Within(TestTimeouts.Convergence)
+            .Emit("the background read's route was decided while the node was gone",
+                TestContext.Current.CancellationToken);
+
+        // The recreate's own outcome is not this test's subject: the cache disposes under it.
+        using var recreate = Access.RunAsSystem(() => NodeFactory.CreateNode(MeshNode.FromPath(path) with
+            {
+                NodeType = "Markdown", Name = "second", State = MeshNodeState.Active,
+            }))
+            .Subscribe(_ => { }, ex => Output.WriteLine($"recreate ended: {ex.Message}"));
+
+        await reattached.Should().Within(TestTimeouts.Convergence)
+            .Emit("the retired reader re-attached after the cache was disposed", TestContext.Current.CancellationToken);
+        var answer = await FirstAnswer(seen, "the retired reader is told the cache is gone");
+        answer.Should().StartWith("FAILED:", "a disposed cache has no current entry to move the reader to");
+        Volatile.Read(ref toldInsideReattach).Should().Be(0,
+            "the forced end travels the release lane, never inline inside the reader's re-attachment");
+    }
+
+    /// <summary>
     /// The same latch opened by a background WRITE — the inbox's own shape: every write pins the path's
     /// read entry, so a write to the deleted path opens the entry whose verdict arrives late.
     /// </summary>
