@@ -3,6 +3,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
 using MeshWeaver.Mesh;
+using MeshWeaver.Mesh.Services;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace MeshWeaver.Graph.Test;
@@ -113,4 +115,53 @@ public class TornDeleteIsNeverSilentTest(ITestOutputHelper output)
     public void TheTornReason_ReplacesOnlyAnUnclassifiedOrValidationVerdict(
         NodeDeletionRejectionReason classified, int removed, NodeDeletionRejectionReason expected)
         => MeshExtensions.TornDeleteRejectionReason(classified, removed).Should().Be(expected);
+}
+
+/// <summary>
+/// The other side of #8993: a descendant whose validator refuses its delete. That refusal is a
+/// decision, and it is taken by the subtree-wide PRE-VALIDATION before anything is removed - so it
+/// never tears the subtree, never reaches the torn reclassification, keeps its ValidationFailed and
+/// carries no retry advice. (A leaf that answers ValidationFailed DURING the commit is the leaf's own
+/// exception-type fallback for a store that refused the delete - the torn case the test above pins.)
+/// </summary>
+public class TornDeleteByALeafsOwnRefusalTest(ITestOutputHelper output)
+    : WideDeleteOnASerialisedWriteLaneTestBase(output)
+{
+    /// <inheritdoc />
+    protected override int FanOutConcurrency => 8;
+
+    private const string RefusalReason = "this leaf is spoken for";
+    private const string RootId = "torn-by-validator";
+
+    private readonly RefuseOneDeletionValidator refusing =
+        new($"{TestPartition}/{RootId}/leaf120", RefusalReason);
+
+    /// <inheritdoc />
+    protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
+        => base.ConfigureMesh(builder).ConfigureServices(services => services
+            .AddSingleton<INodeValidator>(refusing));
+
+    [Fact(Timeout = 120000)]
+    public async Task ADescendantsValidatorRefusal_RemovesNothing_KeepsItsReason_AndCarriesNoRetryAdvice()
+    {
+        var rootPath = await SeedWideTree(RootId);
+        refusing.Armed = true;
+
+        var response = (await ObserveNodeOperation(new DeleteNodeRequest(rootPath) { Recursive = true })
+            .Should().Within(90.Seconds()).Emit("a delete always answers", TestContext.Current.CancellationToken)).Message;
+        Output.WriteLine(
+            $"[delete] success={response.Success} reason={response.RejectionReason} "
+            + $"removed={response.RemovedBeforeFailure} error={response.Error}");
+
+        response.Success.Should().BeFalse("one leaf's validator refused its delete");
+        response.RemovedBeforeFailure.Should().Be(0,
+            "the refusal is decided by the pre-validation, before the commit removes anything");
+        response.RejectionReason.Should().Be(NodeDeletionRejectionReason.ValidationFailed,
+            "a leaf's own refusal is a decision about the node, not a child that could not be deleted for now");
+        response.Error.Should().Contain(RefusalReason, "the refusing validator's own sentence reaches the caller");
+        response.Error.Should().NotContain("retrying",
+            "a retry meets the same validator and removes nothing more, so it must not be advised");
+        (await Storage.Inner.ListDescendantPaths(rootPath).Should().Within(10.Seconds()).Emit())
+            .Count.Should().Be(Leaves, "nothing under the root left the store of record");
+    }
 }
