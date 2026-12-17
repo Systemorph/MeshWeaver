@@ -51,7 +51,7 @@ THE RULES (over every workflow under `.github/workflows/`)
 
   B. A step that ends a verdict early with success on a `cancelled` result (`exit 0` / `sys.exit(0)`
      within four lines of a line that TESTS for `cancelled`) must read, in its `env:`, the result of a
-     job of the same workflow whose `if:` is exactly `cancelled()` — and that job must be one of its
+     job of the same workflow whose `if:` REQUIRES `cancelled()` (alone, or `&&`-narrowed) — and that job must be one of its
      job's direct needs. `job.status` does not count (measured above).
 
 USAGE
@@ -269,10 +269,17 @@ _CANCELLED_TEST = re.compile(r"=cancelled|[\"']cancelled[\"']\s+in\b|[!=]=?\s*[\
 
 
 def companion_jobs(jobs: dict) -> set[str]:
-    """Jobs whose `if:` is exactly `cancelled()`: they run iff the RUN was cancelled (measured)."""
+    """Jobs whose `if:` REQUIRES `cancelled()`: it is `cancelled()` or a top-level `&&` of it with
+    narrowing conjuncts (a caller's own skip-while-waiting clause), never under `||` or `!`. Such a job
+    runs only when the RUN was cancelled (measured)."""
     out = set()
     for jid, job in jobs.items():
-        if isinstance(job, dict) and re.sub(r"\s+", "", strip_braces(str(job.get("if", "")))) == "cancelled()":
+        if not isinstance(job, dict):
+            continue
+        cond = re.sub(r"\s+", "", strip_braces(str(job.get("if", ""))))
+        if "||" in cond or "(" in cond.replace("cancelled()", ""):
+            continue
+        if "cancelled()" in cond.split("&&"):
             out.add(jid)
     return out
 
@@ -424,6 +431,12 @@ def self_test() -> int:
     check("job.status is NOT accepted as the discriminator (it reads `success` on a cancelled run)", len(p) == 1, p)
     p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js, companion="${{ always() }}"))
     check("a 'companion' whose if is not exactly cancelled() does not count", len(p) == 1, p)
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js,
+                 companion="${{ cancelled() && needs.platform-ref.outputs.wait-pending != 'true' }}"))
+    check("a companion narrowed by a top-level && conjunct still counts", p == [], p)
+    for bad in ("${{ cancelled() || failure() }}", "${{ !cancelled() }}", "${{ always() && (cancelled() || true) }}"):
+        p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js, companion=bad))
+        check(f"a companion `if: {bad}` does not count (it can run on a run that was not cancelled)", len(p) == 1, p)
     p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, js, verdict_needs=("test-repos",)))
     check("a companion the verdict job does not NEED does not count (its result would read empty)", len(p) == 1, p)
 
