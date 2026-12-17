@@ -101,6 +101,12 @@ public sealed record RebootRecord(string Path, string Trigger, DateTimeOffset Re
     /// <see cref="InstanceReboot.EndIfStalled"/>): why, as one sentence — what the watchdog alarms on. Null
     /// otherwise. An open request holds the self-reboot back whatever this says (MeshWeaver#6625).</summary>
     public string? Stalled { get; init; }
+
+    /// <summary>True when this record's OPEN state is an assumption rather than a reading — the request
+    /// namespace or the request's own node could not be read, or its owner did not answer whether it had
+    /// stalled. Still open for the rate limit (the safe side refuses the firing), but never read as "a
+    /// reboot is in progress": the watchdog alarms on it (MeshWeaver#8970).</summary>
+    public bool Unverified { get; init; }
 }
 
 /// <summary>

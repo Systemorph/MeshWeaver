@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reactive.Linq;
+using System.Reactive.Threading.Tasks;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -95,7 +96,7 @@ public abstract class PullRequestDraftPageTestBase(ITestOutputHelper output) : M
             Content = content,
         };
         await Mesh.ServiceProvider.GetRequiredService<IMeshService>()
-            .CreateNode(node).Should().Within(Budget).Emit("the draft node is created", ct);
+            .CreateNode(node).Take(1).Timeout(Budget).Await(ct);
     }
 
     /// <summary>Opens the draft node's <c>Overview</c> area as the Space's Admin.</summary>

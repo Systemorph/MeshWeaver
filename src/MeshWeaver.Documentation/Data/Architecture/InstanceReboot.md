@@ -268,8 +268,16 @@ The rate limit is `RebootWatchdogRules.Admit`. It refuses to fire in three cases
   `WatchdogRepeatWindow` (default 24 hours). A reboot that did not clear it will not clear it
   twice; a person must act.
 
-Every firing and every refused firing logs a `Critical` line, `[RebootWatchdog] …`, naming the
-evidence. Refused firings are logged once for each distinct evidence and reason per process.
+Every firing, and every refused firing that leaves the wedge to a person, logs a `Critical` line,
+`[RebootWatchdog] …`, naming the evidence. A firing refused because a reboot is RUNNING is not one
+of those: the reboot is the remedy, and the evidence it was filed on is expected to hold until it
+ends. That pass logs a `Warning` (`WEDGED, self-reboot in progress` for the reboot this process
+filed, read from its own node — open and not stalled; `WEDGED, a reboot is in progress` for any
+other open request whose state was read rather than assumed). Once that reboot has ended, or cannot
+be read, and the evidence still holds, the pass is `Critical` again. Until MeshWeaver#8970 the pass
+a minute after every self-reboot said `Critical … NOT taken … a person must act` about the reboot it
+had just filed, which instance telemetry reported as an error of its own. Each line is logged once
+for each distinct evidence and reason per process.
 Setting `Reboot:WatchdogEnabled` to `false` turns the self-trigger off.
 
 ## Configuration (`InstanceRebootOptions`)
