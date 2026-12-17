@@ -2814,7 +2814,9 @@ jobs:
   control-first:
     name: "Deploy control first: memex-control:<version> for every accepted platform build"
     needs: [preflight, gate, control-image, migration-image, control-promote]
-    if: always() && needs.preflight.result == 'success' && needs.gate.outputs.publish == 'true' && needs.control-promote.result == 'success'
+    # `always()` pays for every output it consumes: migration-image's version is read below, so its result is
+    # asserted here too (it is also implied — control-promote needs control-acceptance, which needs it).
+    if: always() && needs.preflight.result == 'success' && needs.gate.outputs.publish == 'true' && needs.control-promote.result == 'success' && needs.migration-image.result == 'success'
     runs-on: ubuntu-latest
     # ~3× the measured cr copy of a portal-sized manifest, as control-promote.
     timeout-minutes: 25

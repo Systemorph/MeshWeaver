@@ -1969,6 +1969,9 @@ def separation_problems(workflow_text: str) -> list[str]:
                                 "(`announce == 'true' && line_announce == 'true'`) — a re-run would announce without it")
             if "migration-image" not in needs:
                 problems.append("`control-first` does not need `migration-image` — it cannot name the migration version it tags")
+            elif "needs.migration-image.result == 'success'" not in " ".join(str(cf.get("if", "")).split()):
+                problems.append("`control-first`'s `if:` does not assert `needs.migration-image.result == 'success'` — under "
+                                "`always()` it would consume the version of a migration leg that failed")
     # 9. 🚨 THE LINE'S FIRST INSTANCE (policy `line-first-instance`, MeshWeaver#8365): a line that
     #    declares its own first instance is handed each PROMOTED set by `first-instance-first` — on that
     #    instance's OWN repository, before arming — or `arm` waits on an instance nothing ever hands a
@@ -2533,6 +2536,10 @@ def main() -> int:
     case("...and the guard catches control-first that cannot name the migration version (no `migration-image` need)",
          migration_need != workflow_text and any("does not need `migration-image`" in p for p in separation_problems(migration_need)),
          "the mutation passed (or could not apply) with migration-image dropped from control-first's needs")
+    mig_result = workflow_text.replace(" && needs.migration-image.result == 'success'", "", 1)
+    case("...and the guard catches control-first consuming migration-image's version without asserting its result",
+         mig_result != workflow_text and any("needs.migration-image.result == 'success'" in p for p in separation_problems(mig_result)),
+         "the mutation passed (or could not apply) with no migration-image result term")
     mig_name = '- name: "Tag memex-migration:<version> — the migration control\'s roll runs (accepted with the control image)"'
     mig_unconditioned = workflow_text.replace(
         mig_name + "\n        if: steps.control_tags.outputs.announce == 'true' && steps.control_line.outputs.line_announce == 'true'",
