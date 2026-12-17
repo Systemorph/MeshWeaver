@@ -5213,6 +5213,15 @@ public static class MeshExtensions
                                                         SnapshotProgress().Contains(path, StringComparer.OrdinalIgnoreCase),
                                                         request.AccessContext, budget, logger, recentlyDeleted)
                                                     .Select(_ => deletedPaths))
+                                            // 🚨 LAST, after the seal release (whose Committed outcome
+                                            // tombstones the root once more): a path the delete marked that
+                                            // a read-only provider still serves keeps no tombstone (#9095).
+                                            .SelectMany(deletedPaths => WithdrawTombstonesStillServed(
+                                                    storage, recentlyDeleted,
+                                                    collected.ToDelete.Concat(deletedPaths).Append(path)
+                                                        .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase),
+                                                    meshHub.JsonSerializerOptions, logger)
+                                                .Select(_ => deletedPaths))
                                             .Do(deletedPaths =>
                                             {
                                                 var messages = collectedMessages.ToImmutable();
@@ -6090,6 +6099,47 @@ public static class MeshExtensions
                     });
             });
     }
+
+    /// <summary>
+    /// 🚨 The delete's counterpart of <see cref="TombstoneWhatNoProviderServes"/> (#9095). The delete pass
+    /// tombstones every planned path BEFORE its fan-out — on purpose: the fan-out activates each leaf's hub,
+    /// and that activation's save would otherwise resurrect the row. But "its writable copies were removed"
+    /// is not "it is gone": <c>PersistenceService.FindDeleteBlockingProvider</c> allows deleting a writable
+    /// OVERRIDE of read-only content (a db-synced copy of a shipped node), and the read-only original goes on
+    /// being served at the same path. Once the delete is VERIFIED drained, the marks on the paths some
+    /// provider still serves are withdrawn — asked in ONE batched read (<see cref="IStorageAdapter.ReadMany"/>,
+    /// every provider that serves reads) — so the served original is not hidden as <c>DeleteInProgress</c>
+    /// for the tombstone's lifetime. Only a LIVE mark is withdrawn
+    /// (<see cref="RecentlyDeletedRegistry.Withdraw"/>); a re-create's supersede stands. When the read fails,
+    /// the marks stand and the failure is named at Warning — the state before this withdrawal existed.
+    /// </summary>
+    internal static IObservable<System.Reactive.Unit> WithdrawTombstonesStillServed(
+        IStorageAdapter storage,
+        RecentlyDeletedRegistry? registry,
+        IReadOnlyCollection<string> marked,
+        JsonSerializerOptions options,
+        ILogger logger)
+        => registry is null || marked.Count == 0
+            ? Observable.Return(System.Reactive.Unit.Default)
+            : Observable.Defer(() => storage.ReadMany(marked, options))
+                .Select(node => node.Path)
+                .ToList()
+                .Select(served =>
+                {
+                    var withdrawn = served.Count(registry.Withdraw);
+                    if (withdrawn > 0)
+                        logger.LogInformation(
+                            "[DeleteNode] {Count} deleted path(s) are still served by a read-only provider "
+                            + "(e.g. '{Path}'); their delete tombstones are withdrawn", withdrawn, served[0]);
+                    return System.Reactive.Unit.Default;
+                })
+                .Catch((Exception ex) =>
+                {
+                    logger.LogWarning(ex,
+                        "[DeleteNode] whether the {Count} deleted path(s) are still served could not be "
+                        + "established; their delete tombstones stand until they expire", marked.Count);
+                    return Observable.Return(System.Reactive.Unit.Default);
+                });
 
     /// <summary>
     /// Bottom-up traversal of the path set via <see cref="HierarchicalPathDeletion"/>.
