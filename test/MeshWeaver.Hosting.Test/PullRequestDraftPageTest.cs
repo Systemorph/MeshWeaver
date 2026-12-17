@@ -177,13 +177,31 @@ public class PullRequestDraftWithoutPageTest(ITestOutputHelper output) : PullReq
         var ct = TestContext.Current.CancellationToken;
         await CreateDraft(ct);
 
+        // The control proves ABSENCE, so it must first prove the stream ANSWERED: a stream fault fails the test,
+        // and so does a stream that never delivers a frame with a rendered area inside the budget — neither may
+        // satisfy "no Submit button" vacuously.
+        var firstRenderedFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var sawSubmit = new ConcurrentQueue<bool>();
+        var faults = new ConcurrentQueue<Exception>();
         using var subscription = OpenOverview().Select(c => c.Value)
             .Subscribe(
-                f => sawSubmit.Enqueue(f.ValueKind == JsonValueKind.Object && ButtonArea(f, SubmitText) is not null),
-                _ => { });
-        await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                f =>
+                {
+                    sawSubmit.Enqueue(ButtonArea(f, SubmitText) is not null);
+                    if (Areas(f).Any())
+                        firstRenderedFrame.TrySetResult();
+                },
+                ex =>
+                {
+                    faults.Enqueue(ex);
+                    firstRenderedFrame.TrySetException(ex);
+                });
 
+        await firstRenderedFrame.Task.WaitAsync(Budget, ct);
+        // Settle: a Submit button that arrives in a later frame would show up here.
+        await Task.Delay(TimeSpan.FromSeconds(5), ct);
+
+        faults.Should().BeEmpty("an erroring stream cannot satisfy a negative control");
         sawSubmit.Should().NotContain(true,
             "a PullRequest node type registered without AddPullRequestViews() has no page, so no Submit button");
     }
