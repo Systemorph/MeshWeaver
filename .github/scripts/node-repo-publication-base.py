@@ -183,7 +183,7 @@ def baseline(runs, branch, ancestor, current_run="", withheld=lambda run: False,
                     and all(isinstance(p, str) and re.fullmatch(r"[\w.-]+", p) for p in held)):
                 return {"sha": sha, "run": run["id"], "url": run["html_url"], "between": between,
                         "carry": sorted(set(held))}
-        elif not started(run):
+        elif run.get("conclusion") != "success" and not started(run):
             continue
         between.append(run["id"])
     return {"sha": "", "run": "", "url": "", "between": between, "carry": []}
@@ -356,6 +356,11 @@ def self_test():
     asked = []
     got = baseline([newer(id=3), good], "main", yes, started=lambda run: asked.append(run["id"]) or False)
     check(got["run"] == 3 and asked == [], f"NEGATIVE CONTROL: a success is never asked whether it started: {got} {asked}")
+    asked = []
+    got = baseline([newer(event="schedule"), newer(id=3, head_sha="short"), good], "main", yes,
+                   started=lambda run: asked.append(run["id"]) or False)
+    check(got["run"] == 1 and got["between"] == [2, 3] and asked == [],
+          f"NEGATIVE CONTROL: a success that is no baseline (a schedule run, a short sha) is never asked either: {got} {asked}")
     # QUEUED / IN FLIGHT: the next merge's run pending in the shared concurrency group has no job —
     # it published nothing and must not force a full build (Plugins 49794598004, 2026-12-16).
     for change in [dict(status="queued", conclusion=None), dict(status="pending", conclusion=None),
