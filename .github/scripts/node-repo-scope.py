@@ -147,8 +147,11 @@ NOOP_FILES = {
 # 🎯 CI PATHS OWE NO MODULE LEG — policy `ci-paths-owe-no-module-leg` (Doc/Architecture/
 # BuildScopeNarrowing → "CI paths owe no module leg"). A pull request whose diff is limited to
 # `.github/` and `scripts/` runs the CI checks and their self-tests; it owes no module compile-check,
-# no bundle and no realm-gate leg, because main's push run (full, or narrowed only by its own
-# publication — where a CI path stays EVERYTHING) and the daily full run cover those. Until this rule these paths took the global branch below BEFORE the caller's selector
+# no bundle and no realm-gate leg. Since 2026-12-17 (owner, change 1 of MeshWeaver.Plugins'
+# Hosting/CiOverBuildAudit-2026-12) a main push narrowed by its own publication defers a CI path to
+# the caller's selector TOO: the daily full `schedule` run, which rebuilds and republishes every
+# module anyway, is where a CI-path change is verified against every module — measured, the push
+# that went FULL for a CI path cost 260–304 runner-minutes each, 1,107 in 24 h. Until this rule these paths took the global branch below BEFORE the caller's selector
 # was asked, so no caller could narrow them: MeshWeaver.Plugins#4187 taught its selector the policy
 # and this lane still packed every module (review thread 4370061382).
 #
@@ -798,18 +801,20 @@ def decide(root: Path, lane: str, entries: list[dict], event: str, diff_range: s
         elif "/" not in f and f in NOOP_FILES:
             report.append(f"  {f}  → (reaches nothing any lane builds — a repo-root no-op file)")
         # 🎯 policy `ci-paths-owe-no-module-leg`: a CI path is the CALLER's call (see
-        # CI_PATH_PREFIXES) — deferred to its selector, never ruled inert here.
-        # 🚨 ONLY on a pull request / merge group. A main push narrowed by `--publication-base`
-        # IS "main's push run" the policy relies on to cover the modules: the caller's workflow
-        # carries the platform pin and the image digests, so there a CI path stays EVERYTHING.
-        # 🚨 And NEVER for a PUBLICATION-REACH question (`--publication-reach`): the
+        # CI_PATH_PREFIXES) — deferred to its selector, never ruled inert here. On a pull request
+        # AND on a main push narrowed by `--publication-base` (owner, 2026-12-17: the daily full
+        # run verifies a CI path, the push narrows by the rest of its diff). A platform move is
+        # not hidden by this: it is the publication TOOLCHAIN check, upstream of this branch.
+        # 🚨 But NEVER for a PUBLICATION-REACH question (`--publication-reach`): the
         # newest-wins supersession check asks whether a newer trunk commit reaches a module, and
         # a newer CI-only commit changes the workflow and build inputs that commit's own run packs
         # with. Answering "nothing" there lets an older, slower run publish over the newer one.
-        elif f.startswith(CI_PATH_PREFIXES) and not publication_diff and not publication_reach:
+        elif f.startswith(CI_PATH_PREFIXES) and not publication_reach:
             ci_files.append(f)
             report.append(f"  {f}  → a CI path — the caller's selector decides "
-                          "(policy ci-paths-owe-no-module-leg)")
+                          "(policy ci-paths-owe-no-module-leg)"
+                          + ("; CI path changed — verified by the daily full run, not forcing full"
+                             if publication_diff else ""))
         # 🎯 OWNED ELSEWHERE (see NOT_OWNABLE_TOPS): the caller's selector decides — on a pull
         # request AND on a main push narrowed by its publication (`--publication-base`), never on a
         # publication REACH question. Unlike a CI path, an owned-elsewhere path is no build input by
@@ -967,7 +972,10 @@ def decide(root: Path, lane: str, entries: list[dict], event: str, diff_range: s
     tested = sorted(e["module"] for e in selected if e.get("test") is not False)
     return {"lane": lane, "scope": "narrowed",
             "reason": f"{len(selected)} of {len(entries)} module bundle(s) are reachable from this "
-                      f"diff ({len(files)} file(s)); {len(tested)} of those owe a test run.",
+                      f"diff ({len(files)} file(s)); {len(tested)} of those owe a test run."
+                      + (f" CI path changed ({len(ci_files)}, first: {ci_files[0]}) — verified by the daily "
+                         "full run, not forcing full (policy ci-paths-owe-no-module-leg)."
+                         if publication_diff and ci_files else ""),
             "modules": selected, "count": len(selected),
             "selected": sorted(chosen), "skipped": sorted(set(universe) - chosen), "why": why,
             "tested": tested, "divergence": divergence}
@@ -1156,20 +1164,33 @@ def self_test() -> int:
                    extra=["--publication-base", base, "--publishing", "--carry", "Be;ta"])
         check("a carry that is not a package id is refused (non-zero), never ignored",
               bad.returncode != 0, f"exit {bad.returncode}")
-        # 🚨 policy ci-paths-owe-no-module-leg lets a PULL REQUEST skip module legs for a CI path
-        # because main's push run covers them — so that push run must never take the same shortcut.
-        # The history also carries the Alpha change above, so deferring the CI path to the selector
-        # would answer `narrowed [Acme.Alpha]` here, not `full`.
+        # 🎯 A CI path on a main push narrowed by its publication is the CALLER's call, as on a
+        # pull request (owner, 2026-12-17, change 1 of the CI over-build audit): the daily full run
+        # verifies it. The history also carries the Alpha change above, so the push narrows to
+        # exactly that — and a selector that predates the policy keeps it FULL (negative control).
         wf = root / ".github" / "workflows" / "ci.yml"
         wf.parent.mkdir(parents=True, exist_ok=True)
         wf.write_text("on: push\n", encoding="utf-8")
         git("add", ".")
-        git("commit", "-qm", "move the platform pin")
+        git("commit", "-qm", "a workflow change")
         result = _run(root, "modules", "push", None,
                       extra=["--publication-base", base, "--publishing"])
-        check("a CI path on a main push narrowed by its publication is still FULL",
-              result["scope"] == "full" and result["count"] == 2,
-              f"scope={result['scope']} selected={result['selected']}")
+        check("a CI path on a main push narrowed by its publication defers to the selector: only the "
+              "history's own package (Plugins 49905604114: a CI path made the push FULL, 304 min)",
+              result["scope"] == "narrowed" and result["selected"] == ["Acme.Alpha"]
+              and "verified by the daily full run" in result["reason"],
+              f"scope={result['scope']} selected={result['selected']} — {result['reason'][:120]}")
+        sel_path = root / "scripts" / "affected-modules.py"
+        sel_path.write_text(_STUB_SELECTOR_PRE_POLICY, encoding="utf-8")
+        try:
+            result = _run(root, "modules", "push", None,
+                          extra=["--publication-base", base, "--publishing"])
+            check("NEGATIVE CONTROL: the same push with a selector that predates the policy is FULL",
+                  result["scope"] == "full" and result["count"] == 2
+                  and "ci-paths-owe-no-module-leg" in result["reason"],
+                  f"scope={result['scope']} — {result['reason'][:120]}")
+        finally:
+            sel_path.write_text(_STUB_SELECTOR, encoding="utf-8")
         # OWNED ELSEWHERE on the same publication-narrowed push: the selector's answer stands —
         # `clients/` (a leg owns it) packs nothing beyond the history's own packages, `deploy/`
         # (claimed by no lane in this fixture) is still ALL. The CI path above is reverted first.
@@ -1367,7 +1388,7 @@ def self_test() -> int:
               got["scope"] == "full" and got["count"] == 2 and "tools/x/y.json" in got["reason"],
               f"scope={got['scope']} — {got['reason'][:90]}")
         got = _run(root, "modules", "push", ci_only)
-        check("[modules] a CI-only PUSH is still FULL (main's push run covers the modules)",
+        check("[modules] a CI-only PUSH with no publication baseline is FULL (a push publishes)",
               got["scope"] == "full" and got["count"] == 2, f"scope={got['scope']}")
         # 🚨 The newest-wins supersession check (node-repo-module-pack.yml, `publish-newest-only`)
         # calls this script with `--event pull_request` over the trunk tip's diff. A newer CI-only
@@ -1926,8 +1947,9 @@ def main() -> int:
                         "misses a unit means that unit silently never ships.")
     p.add_argument("--publication-reach", action="store_true", dest="publication_reach",
                    help="the question is PUBLICATION reachability (does a newer trunk commit reach "
-                        "this module?), not a pull request's build selection: a CI path stays "
-                        "EVERYTHING (policy ci-paths-owe-no-module-leg covers PR selection only)")
+                        "this module?), not a build selection: a CI path stays EVERYTHING (policy "
+                        "ci-paths-owe-no-module-leg covers the pull request's and the narrowed main "
+                        "push's build selection only)")
     p.add_argument("--always", default="",
                    help="comma-separated module names the caller's gates compose on EVERY run — "
                         "a floor the narrowing always keeps (--for modules)")

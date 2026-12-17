@@ -34,6 +34,17 @@ STUB = (
     "a = sys.argv\n"
     "pathlib.Path('stub-called.txt').write_text(a[a.index('--range') + 1])\n"
     "json.dump({'mount': ['Alpha'], 'runAll': False}, sys.stdout)\n")
+# A selector that PREDATES policy ci-paths-owe-no-module-leg: a CI path in the range it is handed is
+# ALL to it. With the push no longer forcing a CI path full (owner, 2026-12-17), this is what keeps
+# such a caller's main push gating every package — the step must ASK it, never decide for it.
+STUB_PRE_POLICY = (
+    "import json, subprocess, sys, pathlib\n"
+    "a = sys.argv\n"
+    "rng = a[a.index('--range') + 1]\n"
+    "pathlib.Path('stub-called.txt').write_text(rng)\n"
+    "files = subprocess.run(['git', 'diff', '--name-only', rng], capture_output=True, text=True).stdout.split()\n"
+    "ci = any(f.startswith(('.github/', 'scripts/')) for f in files)\n"
+    "json.dump({'mount': [] if ci else ['Alpha'], 'runAll': ci}, sys.stdout)\n")
 
 
 def git(root: Path, *args: str) -> str:
@@ -80,8 +91,12 @@ def fixture(root: Path) -> dict[str, str]:
     return {"base": base, "side": side, "content": content, "head": head, "wide": wide}
 
 
-def run(root: Path, body: str, head: str, **env: str) -> tuple[int, dict[str, str], str, str | None]:
-    git(root, "checkout", "-q", head)
+def run(root: Path, body: str, head: str, stub_text: str | None = None,
+        **env: str) -> tuple[int, dict[str, str], str, str | None]:
+    git(root, "checkout", "-q", "-f", head)
+    if stub_text is not None:
+        # Uncommitted, so the range the step diffs (commit to commit) is unchanged by the swap.
+        (root / "scripts" / "affected-modules.py").write_text(stub_text, encoding="utf-8")
     called = root / "stub-called.txt"
     called.unlink(missing_ok=True)
     (root / "affected.json").unlink(missing_ok=True)
@@ -148,12 +163,22 @@ def main() -> int:
         case("a push-base equal to HEAD ⇒ full (an empty range is a broken input)",
              run(root, body, c["content"], PUSH_BASE=c["content"]),
              run_all="true", stub=False, says="IS HEAD")
-        case("a range touching scripts/ ⇒ full (policy ci-paths-owe-no-module-leg)",
+        print("a CI path in the range is the CALLER's call, never a forced full run "
+              "(owner, 2026-12-17, change 1 of the CI over-build audit):")
+        case("a range touching scripts/ hands `<push-base>..HEAD` to the caller's selector, saying the "
+             "daily full run verifies the CI path",
              run(root, body, c["head"], PUSH_BASE=c["base"]),
-             run_all="true", stub=False, says="touches the CI path scripts/gate.py")
-        case("a range with MORE CI paths than a pipe holds ⇒ full, never a SIGPIPE abort under pipefail",
+             run_all="false", stub=f"{c['base']}..HEAD",
+             says="CI path changed (scripts/gate.py) — verified by the daily full run, not forcing full")
+        case("a range with MORE CI paths than a pipe holds reaches the selector, never a SIGPIPE abort under pipefail",
              run(root, body, c["wide"], PUSH_BASE=c["base"]),
-             run_all="true", stub=False, says="touches the CI path .github/many/")
+             run_all="false", stub=f"{c['base']}..HEAD", says="CI path changed (.github/many/")
+        case("NEGATIVE CONTROL: a selector that predates the policy answers ALL for the CI path ⇒ full",
+             run(root, body, c["head"], stub_text=STUB_PRE_POLICY, PUSH_BASE=c["base"]),
+             run_all="true", stub=f"{c['base']}..HEAD", says="CI path changed (scripts/gate.py)")
+        case("NEGATIVE CONTROL: …and that selector still narrows a range with no CI path",
+             run(root, body, c["content"], stub_text=STUB_PRE_POLICY, PUSH_BASE=c["base"]),
+             run_all="false", stub=f"{c['base']}..HEAD")
         sigpipe = body.replace("| sed -n '1p')", "| head -n1)")
         if sigpipe == body:
             FAILURES.append("non-vacuity: the step no longer reads its CI path with `| sed -n '1p'`")
@@ -179,7 +204,8 @@ def main() -> int:
     if FAILURES:
         print(f"\n::error title=gate affected-closure step::{len(FAILURES)} case(s) failed: {', '.join(FAILURES)}")
         return 1
-    print("\nok: the gate's affected-closure step narrows a push only by a valid push-base, and every doubt is full")
+    print("\nok: the gate's affected-closure step narrows a push only by a valid push-base, every doubt is full, "
+          "and a CI path in the range is the caller's selector's call")
     return 0
 
 
