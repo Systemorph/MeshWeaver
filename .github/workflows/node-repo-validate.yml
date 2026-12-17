@@ -408,6 +408,9 @@ jobs:
           "$RUNNER_TEMP/mw-core-file" "${SCRIPTS_REF}" ".github/scripts/check-workflow-permission-pairing.py" > "$RUNNER_TEMP/check-workflow-permission-pairing.py" \
             || { echo "::error::could not fetch .github/scripts/check-workflow-permission-pairing.py at ${SCRIPTS_REF} from Systemorph/MeshWeaver — the reader's line above names the cause; only when it says the path does not exist at that ref is this a pin older than the guard needs the older lane"; exit 1; }
           head -c 400 "$RUNNER_TEMP/check-workflow-permission-pairing.py" | grep -q "check-workflow-permission-pairing" || { echo "::error::the fetched check-workflow-permission-pairing.py at ${SCRIPTS_REF} does not look like the guard"; exit 1; }
+          "$RUNNER_TEMP/mw-core-file" "${SCRIPTS_REF}" ".github/scripts/check-timeout-reported.py" > "$RUNNER_TEMP/check-timeout-reported.py" \
+            || { echo "::error::could not fetch .github/scripts/check-timeout-reported.py at ${SCRIPTS_REF} from Systemorph/MeshWeaver — the reader's line above names the cause; only when it says the path does not exist at that ref is this a pin older than the guard needs the older lane"; exit 1; }
+          head -c 400 "$RUNNER_TEMP/check-timeout-reported.py" | grep -q "check-timeout-reported" || { echo "::error::the fetched check-timeout-reported.py at ${SCRIPTS_REF} does not look like the guard"; exit 1; }
           # MeshWeaver#3878: the module publication gate. Its caller-graph check used to run only INSIDE
           # the publication lane — on trunk, after the merge that broke it — so it is fetched here too
           # and run against this repository's callers on every pull request (step further down).
@@ -497,6 +500,15 @@ jobs:
       - name: "Every job in this repo's workflows is capped at 45 minutes"
         if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
         run: python3 "$RUNNER_TEMP/check-workflow-timeouts.py" --root .
+      # ⏱️ MeshWeaver#8994: the cap above ends a stuck job `cancelled`, never `failure`. A `ci-failure`
+      # reporter gated on `failure()` alone, or a verdict job that reads any `cancelled` result as "the
+      # run was cancelled", turns that red into silence on main. Both shapes are refused here.
+      - name: "A job cut at its timeout is reported — the gate can fail (self-test)"
+        if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+        run: python3 "$RUNNER_TEMP/check-timeout-reported.py" --self-test
+      - name: "A job cut at its timeout in this repo's workflows reaches the ledger"
+        if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+        run: python3 "$RUNNER_TEMP/check-timeout-reported.py" --root .
       # 🔒 Systemorph/Memex#1287 follow-up: a pull-request job never lands on a TRUSTED runner set. The Docker sets
       # run a privileged sidecar (root on the node), so pull-request work runs on its own sets and node pool with
       # no writable shared store. Every runner expression in a workflow a pull request can start reads
