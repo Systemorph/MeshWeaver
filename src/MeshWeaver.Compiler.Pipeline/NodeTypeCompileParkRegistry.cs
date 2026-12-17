@@ -322,7 +322,14 @@ public sealed class NodeTypeCompileParkRegistry
             return; // …and never re-notify: a broken type yields exactly one notification.
         }
 
-        logger?.LogError(
+        // 🚨 #8904 — Warning, by the same owner decision (2026-11-30) that moved the compile-failure
+        // report itself to Warning (CompileDiagnostics.ReportCompileFailure): a parked type is ONE
+        // type whose Source/ did not compile, its source owner's to fix (the package's repository or
+        // the space that authored it), never the platform's. This line follows that report by
+        // milliseconds; at Error it kept a core-grade telemetry signature alive for every space's own
+        // broken source, which the triage then filed on the core repository. The durable per-type
+        // signal is the type's CompilationStatus/CompilationError record and the notification below.
+        logger?.LogWarning(
             "NodeType '{NodeTypePath}' PARKED after compile failure — further activations serve the " +
             "cached error without recompiling (failure contained, no retry storm). Error: {Error}",
             nodeTypePath, error);
