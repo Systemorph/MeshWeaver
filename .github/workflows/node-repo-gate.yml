@@ -915,9 +915,12 @@ jobs:
             # an ancestor of HEAD). The tree at that commit passed every gate it owed, so the
             # closure of `<push-base>..HEAD` is what this push still owes — the same answer, from
             # the same script, as the pull-request path above. Every doubt about the base is a FULL
-            # run that says why; a CI path in the range is FULL too (policy
-            # ci-paths-owe-no-module-leg: a pull request skips module legs for it BECAUSE the push
-            # run covers them, so the push run cannot take that shortcut itself).
+            # run that says why. A CI path in the range is NOT (owner, 2026-12-17, change 1 of the
+            # CI over-build audit; policy ci-paths-owe-no-module-leg): the caller's selector answers
+            # for it exactly as on a pull request — no module for a selector that knows the policy,
+            # ALL for one that predates it — and the daily full `schedule` run, which gates every
+            # package anyway, is where a CI-path change is verified against every module. The path
+            # is still read and NAMED, so the log says where the push used to go full.
             why=''
             if ! [[ "$PUSH_BASE" =~ ^[0-9a-f]{40}$ ]]; then
               why="push-base '$PUSH_BASE' is not a full commit sha"
@@ -930,9 +933,9 @@ jobs:
             else
               # `sed -n '1p'`, never `head -n1`: head closes the pipe after one line, and a range
               # with enough CI paths to fill it SIGPIPEs `git diff` — under pipefail that aborts the
-              # plan instead of taking the full run below.
+              # plan instead of handing the range to the caller's selector.
               ci_path="$(git diff --name-only "$PUSH_BASE" HEAD -- .github scripts | sed -n '1p')"
-              [ -z "$ci_path" ] || why="the range touches the CI path $ci_path — a main push covers module legs for CI paths, so it runs them all"
+              [ -z "$ci_path" ] || echo "push on $REF_NAME — CI path changed ($ci_path) — verified by the daily full run, not forcing full; the caller's selector decides what it reaches"
             fi
             if [ -n "$why" ]; then
               echo "push on $REF_NAME — full run: $why"

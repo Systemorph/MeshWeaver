@@ -29,7 +29,7 @@ Every changed path lands in exactly one bucket:
 | `src/<project>/…` | the COMPILED half — the caller's `project-closure.py` answers the closure |
 | a top-level dir in **`NOOP_DIRS`** | reaches nothing this lane builds |
 | a repo-root file in **`NOOP_FILES`** | reaches nothing any lane builds |
-| a CI path — under **`.github/`** or **`scripts/`** (`CI_PATH_PREFIXES`) | the CALLER's selector decides, on a pull request only — see [CI paths owe no module leg](#ci-paths-owe-no-module-leg) |
+| a CI path — under **`.github/`** or **`scripts/`** (`CI_PATH_PREFIXES`) | the CALLER's selector decides, on a pull request and on a publication-narrowed main push — see [CI paths owe no module leg](#ci-paths-owe-no-module-leg) |
 | **anything else** | EVERYTHING — the full set, naming the file |
 
 The last row is the safety net, and every entry above it is a claim that a class of path cannot
@@ -156,18 +156,29 @@ bucket after `.github/`: measured over 120 first-parent merges to MeshWeaver.Plu
 took the full-set fallback, and the first global path was `.github/` in 25 of them and `clients/`
 in 11.
 
-**`.github/workflows/ci.yml` stays on the loud path of every main push**, and on a pull request it
-is now the caller's call (policy `ci-paths-owe-no-module-leg`, below). The caller's workflow file
-carries the module matrix, the platform pin and both image digests, and a pin move genuinely
-invalidates every bundle in the repository — which is exactly why the main push, always full or
-narrowed only by its own publication, keeps treating it as EVERYTHING.
+**`.github/workflows/ci.yml` is the caller's call on a pull request AND on a main push** (policy
+`ci-paths-owe-no-module-leg`, below). It once stayed on the loud path of every main push because it
+carried the platform pin and both image digests. Nothing is pinned any more: every run RESOLVES the
+platform, and a platform move since the publication baseline is caught by the publication TOOLCHAIN
+check, which rebuilds every module whatever the diff says. Since 2026-12-17 a CI-path change is
+verified against every module by the daily full `schedule` run (below).
 
 ## CI paths owe no module leg
 
 Policy [`ci-paths-owe-no-module-leg`](../PolicyNotProse): in a node repo, **a pull request whose diff
 is limited to CI and script paths (`.github/`, `scripts/`) runs only the CI checks and their
-self-tests.** It owes no module compile-check, no bundle and no realm-gate leg; main's push run and
-the daily full run cover those.
+self-tests.** It owes no module compile-check, no bundle and no realm-gate leg; the daily full run
+covers those.
+
+**A main push is narrowed the same way (owner, 2026-12-17, change 1 of MeshWeaver.Plugins'
+`Hosting/CiOverBuildAudit-2026-12`).** Until then a CI path in a main push's diff since its baseline
+made the whole push FULL — change set, module lane and every portal-host and gate leg — because the
+pull request had skipped the modules *for* it. Measured over 24 h on MeshWeaver.Plugins: 1,107
+runner-minutes, 260–304 per occurrence. The daily `schedule` run rebuilds, retests and republishes
+every module anyway, so it now does that job: a main push narrows by the rest of its diff, hands the
+CI path to the caller's selector exactly as a pull request does, and its log says `CI path changed
+— verified by the daily full run, not forcing full` where it used to go full. The cost is latency: a
+CI-path change that breaks a module surfaces on the next daily run instead of the next push.
 
 Before this rule `node-repo-scope.py` classified both prefixes as EVERYTHING *before* it asked the
 caller's selector, so no caller could narrow them: MeshWeaver.Plugins#4187 taught its
@@ -187,14 +198,12 @@ and the caller answers whether it reaches a module:
 So no satellite has to change in step with core, and a caller that wants `ci.yml` kept loud says so
 in its own selector. A CI path beside a module path adds nothing to that module's selection.
 
-Four things stay EVERYTHING whatever any selector answers:
+Three things stay EVERYTHING whatever any selector answers:
 
 - **`tools/`** — not a CI path. MeshWeaver.Plugins' `src/Directory.Build.targets` and two test
   projects read it, so it is build input.
 - **any other path the build reads** — an unnamed repo-root file, a top-level dir that does not
   EXIST at the tree (a deleted package), a file directly under `src/` — the classifier's catch-all.
-- **a main push narrowed by `--publication-base`** — that run IS the "main's push run" the policy
-  relies on, so there a CI path is still the full set.
 - **a publication-reach question (`--publication-reach`)** — the newest-wins check of
   `node-repo-module-pack.yml` (`publish-newest-only`) asks whether a NEWER trunk commit reaches a
   module before publishing it, and it calls the script with `--event pull_request`. The policy
@@ -247,8 +256,9 @@ The load-bearing ones for this change:
 - a RENAMED `NOOP_DIRS` literal still refuses to narrow at all;
 - a CI-only diff packs zero bundles, a CI path beside a module path selects exactly that module,
   `tools/` (alone or beside a CI path) still selects everything, and a selector that predates
-  `ci-paths-owe-no-module-leg`, a missing selector, a publication-narrowed main push and a
-  `--publication-reach` question each keep a CI path on the full set.
+  `ci-paths-owe-no-module-leg`, a missing selector and a `--publication-reach` question each keep a
+  CI path on the full set, while a publication-narrowed main push defers it to the selector (and its
+  pre-policy negative control stays full).
 
 **`check-noop-scope-parity.py`** runs in `node-repo-validate.yml`, so it reaches every satellite at
 that satellite's `platform-ref`. It imports the platform's sets from `node-repo-scope.py` rather
@@ -278,7 +288,8 @@ Each mechanism was reverted and the suite observed to go red before being restor
 | the CI-path branch deleted (CI paths EVERYTHING again) | 6 |
 | `tools/` added to `CI_PATH_PREFIXES` | 3 |
 | CI paths declared inert outright, the caller's selector not asked | 1 — the pre-policy selector case |
-| the publication-narrowed main push deferring CI paths too | 1 |
+| the publication-narrowed main push NOT deferring CI paths (the rule before 2026-12-17) | 2 — the push case and its pre-policy control |
+| the gate lane's push forcing a CI path full again (`test-gate-affected-closure.py`) | 3 |
 | the publication-reach question deferring CI paths too | 1 |
 
 ## Measured effect
