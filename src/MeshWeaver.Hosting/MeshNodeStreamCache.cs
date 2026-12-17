@@ -4380,8 +4380,13 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                     if (System.Threading.Volatile.Read(ref _disposed) != 0)
                         return _releaseLane.Refuse<IEnumerable<MeshNode>>(
                             () => new ObjectDisposedException(nameof(MeshNodeStreamCache)));
+                    // A platform register (the account-lock register) is read from the platform's own
+                    // providers only — no module provider is leased by, or can answer for, its read
+                    // (SecurityQueries.IsPlatformProvidersOnly). Decided by the id, so every chain of
+                    // one id has one membership.
                     var typeSource = new global::MeshWeaver.Graph.SyncedQueryMeshNodes(
-                        cacheHub.GetWorkspace(), id, queries);
+                        cacheHub.GetWorkspace(), id, queries, WellKnownUsers.System,
+                        platformProvidersOnly: SecurityQueries.IsPlatformProvidersOnly(id));
                     // 🚨 A FRAME NOBODY ANSWERED IS NOT AN ANSWER, SO IT MUST NOT BE THE CACHED ONE
                     // (MeshWeaver#4557). `MeshQuery` counts a provider that completes without an
                     // Initial as an EMPTY Initial — deliberately, because the alternative starved
