@@ -1930,6 +1930,13 @@ that push produced, is a decision about that head and is kept. Every doubt (no e
 unreadable stamp, the same second, a failed read) decides disarm; a head that moved on is left to its
 own push's run.
 
+🚨 **Re-arming a pull request that is still armed records nothing.** GitHub writes no
+`auto_merge_enabled` event for `gh pr merge --auto` on a pull request whose arm is still on, so the lane
+cannot tell that re-arm from a carry-over and takes it off. That is what happened in every measured case
+of #9181: the only enable event predated the push. To arm the head you have just pushed before the lane
+has run, take the arm off and put it on again (`gh pr merge N --disable-auto`, then `gh pr merge N --auto
+--merge --match-head-commit <sha>`), or arm after the lane's own `auto_merge_disabled` event.
+
 **In this public repository the lane triggers on `pull_request`, not `pull_request_target`.** GitHub
 restricts `pull_request_target` on public repositories by default, and from 2026-12-10 every run here
 ended `startup_failure`, which posts no check, so nothing in core was disarmed for a week. The lane
