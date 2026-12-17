@@ -71,6 +71,9 @@ public static class AnswerOnceExtensions
                             o => o.ResponseFor(request));
                 });
 
+        // The registration comes after Subscribe, and a hub disposed in between is still answered:
+        // a hub already disposing disposes a late registrant on Add (MessageHub.RegisterForDisposalDetachable),
+        // so the arm below runs at once and NACKs. Pinned by AnswerOnceTest.OwnerDisposedDuringSubscribe_AnswersShuttingDown.
         detach.Disposable = hub.RegisterForDisposalDetachable(Disposable.Create(() =>
         {
             subscription.Dispose();
