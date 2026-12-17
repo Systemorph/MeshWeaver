@@ -274,6 +274,13 @@ for example). A package type's failure is routed to the repository the deploymen
 package. Any other failure stays private on its incident node and is never filed as a public issue.
 Pinned by `ACompileFailureIsTheSourceOwnersTest`.
 
+The **PARKED** line follows the same rule (#8904). `NodeTypeCompileParkRegistry` writes *"NodeType … PARKED
+after compile failure"* under `MeshWeaver.Graph.CompileWatcher` milliseconds after the report, once per
+park. That line had stayed at `Error`, so a space's own broken source still produced a core-grade
+instance-telemetry signature, and triage filed it on the core repository. It is a `Warning` now, and a
+re-failure of a parked type refreshes the park without writing the line again. Pinned by
+`AParkedCompileFailureIsAWarningTest`.
+
 ## Hole C — occupancy is not registration
 
 The predicate above asked `IStorageAdapter.Exists`. That answers *"is a node there"*, and the two
