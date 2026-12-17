@@ -233,7 +233,14 @@ pointed at control's own inbox, defect 3 became the whole outage.
   that upgrade replaces then boot with the identity and the repository.
 
 The job that tags the control image is the one place that knows, deterministically, that control
-has a new build. So that job hands the build over. The record still decides everything that matters:
+has a new build. So that job hands the build over. 🚨 **It also tags the MIGRATION that roll runs.** A control
+`Roll` runs `memex-migration:<version>` before it moves the portal image, and that version tag used
+to be written only by `promote`'s phase A, which waits for the whole image set. `control-first`
+waits for none of that, so on 2026-12-16 two CD runs whose core-tests image failed (15726, 15730)
+still handed control their build, and seven `aks-ops` rolls of it sat in `ImagePullBackOff` until
+the migration Job's deadline (Systemorph/MeshWeaver.Plugins#6769). `control-first` now tags
+`memex-migration:<version>` from the staging image `control-acceptance` ran, on every handover,
+before the announcement; phase A later re-tags the same digest. The record still decides everything that matters:
 which record is named, whether the instance takes rolls, the image repository, the line, the gate,
 and never-backwards.
 - **The minimum governance that remains:** a roll **along the record's own Continuous line** is
