@@ -4831,7 +4831,8 @@ jobs:
       # must never publish as "nothing newer".
       # 🚨 `--publication-reach`: this is a PUBLICATION question, not a pull request's build
       # selection, so a newer CI-only commit (`.github/`, `scripts/`) REACHES the module — policy
-      # ci-paths-owe-no-module-leg narrows PR selection only, and a newer workflow is a newer packing.
+      # ci-paths-owe-no-module-leg narrows BUILD selection only (a pull request's, and since 2026-12-17 a
+      # publication-narrowed main push's), and a newer workflow is a newer packing.
       # The supersession check below evaluates the newer trunk tip with the SDK select keyed.
       - uses: actions/setup-dotnet@v6
         if: ${{ inputs.publish && inputs.publish-newest-only && inputs.publish-mode == 'direct' && steps.plan.outputs.need_publish == 'true' && (inputs.build-extensions-project != '' || inputs.module-libraries-project != '') }}

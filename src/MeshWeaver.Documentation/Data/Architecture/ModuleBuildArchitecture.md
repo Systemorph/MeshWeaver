@@ -836,6 +836,13 @@ keeps the supersede model in the next section.
    when an attestation lacks `recipe` — the lane's `module-build-key.py` RECIPE_VERSION, which is
    bumped on every byte-changing lane edit (`node-repo-publication-base.py --print-recipe`).
    Unrelated modules are not rebuilt, not retested, not republished.
+   **A CI path does not reset to the full set** (owner, 2026-12-17, change 1 of MeshWeaver.Plugins'
+   `Hosting/CiOverBuildAudit-2026-12`): a `.github/` or `scripts/` path in the union is handed to the
+   caller's selector exactly as on a pull request (policy `ci-paths-owe-no-module-leg`,
+   `BuildScopeNarrowing`), the push narrows by the rest of its diff, and the log says `CI path
+   changed — verified by the daily full run, not forcing full`. The daily `schedule` run rebuilds
+   every module anyway, so that is where a CI-path change meets every module; before this a push
+   carrying one went FULL (260–304 runner-minutes each on MeshWeaver.Plugins).
    **A partial publication is a baseline that CARRIES what it withheld** (`--carry-withheld`). A
    successful run whose withheld marker names the packages it held back (rule 4) is the baseline,
    and those packages come back as `publication-carry`; the caller passes them to the lane, which
