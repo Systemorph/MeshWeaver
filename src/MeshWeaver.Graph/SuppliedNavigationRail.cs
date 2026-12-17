@@ -26,9 +26,15 @@ namespace MeshWeaver.Graph;
 ///   <see cref="NavGroupControl"/> made its heading both a link and a toggle, so clicking the
 ///   course name collapsed the entire index. Groups toggle, links navigate — never both on one
 ///   control.</item>
-///   <item><b>An entry with children is a group AND its own first link.</b> The heading expands; the
-///   link beneath it opens the page and is what carries the position marker, because a group
-///   heading has no active state to carry one.</item>
+///   <item><b>An entry with children appears ONCE: its group heading is the link to its page.</b>
+///   It used to be a heading that only toggled plus a copy of itself as its own first link, so every
+///   parent showed twice and clicking the name expanded the index without opening the page
+///   (owner, 2026-12-17: "the item repeats in the tree"; "menu item should not duplicate"). The
+///   heading now carries the page's <see cref="RailGroup.Href"/> and its position marker
+///   (<see cref="RailGroup.IsCurrent"/> → <see cref="NavGroupSkin.IsActive"/>); the chevron beside
+///   it toggles without navigating. Navigating to it opens the group, because a group is open
+///   exactly when the reader stands at or below it. Only a heading with no page behind it — a
+///   section (<see cref="NodeNavigationEntry.IsSection"/>) — stays a pure toggle.</item>
 ///   <item><b>The current entry stays IN the tree, as an active link.</b> It used to be swapped for
 ///   a bare <c>Controls.Body</c> — no icon, no indentation — so the line the reader was standing on
 ///   jumped to the far-left margin and read as belonging to nothing.
@@ -78,19 +84,30 @@ public static class SuppliedNavigationRail
     public sealed record RailLink(string Label, string Path, string? Href, bool IsCurrent, string? Icon) : RailItem;
 
     /// <summary>A collapsible group of the rail — one supplied entry that has children.</summary>
-    /// <param name="Label">The group heading (never a link — it toggles).</param>
+    /// <param name="Label">The group heading — a link to <see cref="Href"/> when the entry has a
+    /// page, a plain toggle when it does not (a section).</param>
     /// <param name="Path">The node the group stands for.</param>
     /// <param name="Expanded">Open only when the reader is at or below <paramref name="Path"/> — a
     /// section heading (<see cref="NodeNavigationEntry.IsSection"/>) is always open.</param>
-    /// <param name="Items">The entry's own link first, then its children IN THE SUPPLIED ORDER —
-    /// a childless child as a <see cref="RailLink"/>, one with children as a nested
-    /// <see cref="RailGroup"/> (defect 5 in the class remarks).</param>
+    /// <param name="Items">The entry's children IN THE SUPPLIED ORDER — a childless child as a
+    /// <see cref="RailLink"/>, one with children as a nested <see cref="RailGroup"/> (defect 5 in
+    /// the class remarks). Never the entry itself: its heading is its one line (defect 2).</param>
     /// <param name="Icon">The entry's icon, if it has one — the heading shows it, so a group reads
     /// like the links beside it instead of losing its icon by having children.</param>
     public sealed record RailGroup(string Label, string Path, bool Expanded, IReadOnlyList<RailItem> Items, string? Icon = null) : RailItem
     {
         /// <summary>
-        /// The group's direct links, in order — its own link first, then its childless children.
+        /// Where the heading navigates — the entry's own page — or null for a heading with no page
+        /// behind it (a section), which only toggles.
+        /// </summary>
+        public string? Href { get; init; }
+
+        /// <summary>Whether the entry's own page is where the reader stands — the heading carries
+        /// the position marker, since the entry has no other line (defect 2).</summary>
+        public bool IsCurrent { get; init; }
+
+        /// <summary>
+        /// The group's direct links, in order — its childless children.
         /// <b>A filter over <see cref="Items"/>, never the render order</b>: a nested group's lines
         /// are not in it. Walk <see cref="Items"/> for the whole subtree.
         /// </summary>
@@ -102,7 +119,7 @@ public static class SuppliedNavigationRail
         /// <summary>
         /// Where the group's children load from when they are not in <see cref="Items"/> — a folder
         /// off the reader's path (<see cref="NodeNavigationEntry.HasUnloadedChildren"/>). The group
-        /// renders this area after its own link; the renderers draw a group's items only while it is
+        /// renders this area as its body; the renderers draw a group's items only while it is
         /// open, so the folder is read when the reader opens it, never before. Null for a group
         /// whose children are all in <see cref="Items"/>.
         /// </summary>
@@ -175,7 +192,7 @@ public static class SuppliedNavigationRail
 
     /// <summary>
     /// One entry as a rail item, recursively: a childless entry is a link; one with children is a
-    /// group whose items are its own link followed by each child projected the same way — so a
+    /// group whose heading links its page and whose items are each child projected the same way — so a
     /// child with children becomes a group inside the group, however deep the tree goes (defect 5).
     /// </summary>
     private static RailItem Project(NodeNavigationEntry entry, string currentPath)
@@ -188,8 +205,10 @@ public static class SuppliedNavigationRail
             ? entry.HasUnloadedChildren
                 // A folder whose children are not loaded is STILL a group: it shows its chevron,
                 // and its children load from the page's own hub when the reader opens it.
-                ? new RailGroup(entry.Label, entry.Path, false, [Link(entry)], entry.Icon)
+                ? new RailGroup(entry.Label, entry.Path, false, [], entry.Icon)
                 {
+                    Href = Link(entry).Href,
+                    IsCurrent = entry.IsCurrent,
                     SortOptions = entry.SortOptions,
                     Folder = new RailFolder(currentPath, FolderReference(entry.Path)),
                 }
@@ -198,10 +217,11 @@ public static class SuppliedNavigationRail
                 entry.Label,
                 entry.Path,
                 IsAtOrBelow(currentPath, entry.Path),
-                // The entry's own link first, then its children.
-                [Link(entry), .. entry.Children.Select(child => Project(child, currentPath))],
+                // Only the children: the heading IS the entry's line (defect 2) — a self-link
+                // here repeated every parent in the tree.
+                [.. entry.Children.Select(child => Project(child, currentPath))],
                 entry.Icon)
-            { SortOptions = entry.SortOptions };
+            { Href = Link(entry).Href, IsCurrent = entry.IsCurrent, SortOptions = entry.SortOptions };
 
     /// <summary>
     /// Renders a plan as the nav menu: the heading link, then every supplied entry in the order the
@@ -242,9 +262,9 @@ public static class SuppliedNavigationRail
         foreach (var item in rail.Items)
             menu = item switch
             {
-                // NO url on the heading: it toggles, and a control that both navigates and toggles
-                // is how clicking the index title used to collapse the whole index. The group's own
-                // page is the first LINK inside it.
+                // The heading links the group's own page and the chevron beside it toggles — two
+                // controls, so clicking a title never collapses the index (defect 1) and the entry
+                // is not repeated as its own first child (defect 2).
                 RailGroup group => menu.WithNavGroup(RenderGroup(group)),
                 RailLink link => menu.WithNavLink(RenderLink(link)),
                 // Unreachable: RailItem's constructor is private protected, so RailLink and
@@ -257,12 +277,14 @@ public static class SuppliedNavigationRail
         return menu;
     }
 
-    private static NavGroupControl RenderGroup(RailGroup group)
+    internal static NavGroupControl RenderGroup(RailGroup group)
     {
         var rendered = new NavGroupControl(group.Label)
             .WithSkin(s => s.WithExpanded(group.Expanded).WithSortOptions(group.SortOptions));
         if (group.Icon is not null)
             rendered = rendered.WithIcon(group.Icon);
+        if (group.Href is not null)
+            rendered = rendered.WithSkin(s => s.WithUrl(group.Href).WithIsActive(group.IsCurrent));
         // The same one walk as the rail's own: a nested group renders as a group INSIDE this one
         // (NavGroupView indents and guides its items, whatever they are), a link as a link.
         foreach (var item in group.Items)

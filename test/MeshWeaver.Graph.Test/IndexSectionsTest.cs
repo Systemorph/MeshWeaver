@@ -84,6 +84,7 @@ public class IndexSectionsTest
         var contacts = rail.Items[1].Should().BeOfType<SuppliedNavigationRail.RailGroup>().Subject;
         contacts.Label.Should().Be("Contacts");
         contacts.Expanded.Should().BeTrue("a section organises the level, it does not hide it");
+        contacts.Href.Should().BeNull("a section heading has no page behind it, so it only toggles");
         contacts.Items.OfType<SuppliedNavigationRail.RailLink>().Select(l => l.Path)
             .Should().Equal([Client + "/JaneRoe", Client + "/MaxMuster"],
                 "a section holds only its members — no link of its own, there is no page behind it");

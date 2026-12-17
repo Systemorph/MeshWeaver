@@ -1,7 +1,7 @@
 ---
 Name: The Supplied Navigation Rail
 Category: Architecture
-Description: A module that owns a family of pages supplies its own left-hand index through INodeNavigationProvider. What core promises about that index — above all that the supplier's ORDER is the rendered order — and the four defects that shaped the rail.
+Description: A module that owns a family of pages supplies its own left-hand index through INodeNavigationProvider. What core promises about that index — above all that the supplier's ORDER is the rendered order and that every node is ONE line — and the defects that shaped the rail.
 Icon: <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="18" rx="1"/><line x1="5" y1="7" x2="8" y2="7"/><line x1="5" y1="11" x2="8" y2="11"/><line x1="5" y1="15" x2="8" y2="15"/><line x1="14" y1="8" x2="21" y2="8"/><line x1="14" y1="16" x2="21" y2="16"/></svg>
 ---
 
@@ -131,10 +131,20 @@ not exist. Linking a node that is not there does not render "not found" — path
 longest existing prefix and reads the trailing segment as an AREA, so the reader gets *"no renderer
 is registered for area {Root}"*, a rendering error for what is really a missing node.
 
-### 2 · An entry with children is a group AND its own first link
+### 2 · An entry with children is ONE line — its heading opens its page
 
-The heading expands; the link directly beneath it opens the page. The self-link is what carries the
-position marker, because a group heading has no active state to carry one.
+The group heading is a link to the entry's page (`NavGroupSkin.Url`), and the chevron beside it
+toggles the group without navigating. The heading carries the position marker itself
+(`RailGroup.IsCurrent` → `NavGroupSkin.IsActive`), so the entry needs no other line, and the group's
+items are its children only. Arriving on the page opens the group, because a group is open exactly
+when the reader stands at or below it; the Blazor heading also opens it on click. Only a heading
+with no page behind it — a section (§6) — stays a pure toggle.
+
+Until 2026-12-17 the heading only toggled and the entry was repeated as its own first child, the
+link that opened the page. The owner reported it: *"when clicking on an item in the tree with
+children, it just expands the side menu and navigation does not change. the item repeats in the
+tree"* — and *"menu item should not duplicate"*. Pinned by
+`SuppliedNavigationRailTest.NoLineRepeatsAnywhereInTheTree`.
 
 ### 3 · The current entry stays in the tree, as an active link
 
@@ -185,13 +195,13 @@ lessons, which is the thing that makes a long index scannable at all.
 ### 5 · A group nests
 
 An entry's child that has children of its own is a group *inside* the group. `RailGroup` carries
-`Items` — the same ordered sequence of `RailLink | RailGroup` as the rail itself, its own link first —
+`Items` — the same ordered sequence of `RailLink | RailGroup` as the rail itself —
 and `Render` walks it recursively. The plan used to flatten a group to its links, so a page three
 levels down a documentation tree had no line to stand on and the page above it showed a link where
 a folder was. It surfaced the day the default index became a tree (2026-09-14): a two-level rail was
 enough for a course (module → lesson pages) and not for a document tree of any depth. Only the groups
 on the reader's path are open, at every level. `RailGroup.Links` remains as a filter — the group's
-direct links — never the render order.
+direct childless children — never the render order.
 
 ### 6 · A level that mixes kinds reads as sections
 

@@ -259,6 +259,19 @@ public record NavGroupSkin(object Title) : Skin<NavGroupSkin>
 
     /// <summary>Optional URL the group heading itself links to. Null means the heading is not a hyperlink.</summary>
     public object? Url { get; init; }
+
+    /// <summary>
+    /// Whether the page the heading links to (<see cref="Url"/>) is where the reader stands. A group
+    /// whose heading is a link is its node's ONLY line in a tree, so the heading carries the
+    /// position marker a <see cref="NavLinkControl.IsActive"/> link would. Null (the default) and
+    /// false both mean not current.
+    /// </summary>
+    public object? IsActive { get; init; }
+
+    /// <summary>Returns a copy with <paramref name="isActive"/> as the heading's active state.</summary>
+    /// <param name="isActive">The active state value; a truthy value marks the heading as the current page.</param>
+    /// <returns>A new <see cref="NavGroupSkin"/> with the updated active state.</returns>
+    public NavGroupSkin WithIsActive(object isActive) => this with { IsActive = isActive };
     /// <summary>Optional icon identifier shown alongside the group heading.</summary>
     public object? Icon { get; init; }
     /// <summary>Returns a copy with <paramref name="icon"/> as its icon.</summary>
