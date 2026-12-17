@@ -60,6 +60,9 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
     private UiControl? NodeReferenceEditor(LayoutAreaHost host, RenderingContext ctx) =>
         host.Hub.Edit(new QuoteRequest(), q => Controls.Markdown(q.Menu ?? "none"));
 
+    private UiControl? NodeReferenceToolbar(LayoutAreaHost host, RenderingContext ctx) =>
+        host.Toolbar(new QuoteRequest(), q => Controls.Markdown(q.Menu ?? "none"));
+
     private record MyDimension([property: Key] int Code, string DisplayName) : INamed;
     private UiControl? EditorWithoutResult(LayoutAreaHost host, RenderingContext ctx) =>
         host.Hub.Edit(new Calculator(), "calc");
@@ -206,6 +209,32 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
         var result = await area.GetControlStream(stack.Areas.Last().Area.ToString()!)
             .Should().Within(10.Seconds()).Match(x => x is MarkdownControl { Markdown: "Demo/Menus/WinterFeast" });
         result.Should().BeOfType<MarkdownControl>();
+    }
+
+    /// <summary>
+    /// The UNSKINNED dispatch (the toolbar) has no <see cref="PropertySkin"/> to paint the caption, so
+    /// the picker carries its own visible label there — the same split <c>RenderControl</c> makes for
+    /// every other field. Without it the toolbar's node picker had neither a caption nor a name.
+    /// </summary>
+    [Fact]
+    public async Task MeshNodeReferenceProperty_InTheToolbar_IsALabelledPicker()
+    {
+        var client = GetClient();
+        var area = client.GetWorkspace().GetRemoteStream<JsonElement, LayoutAreaReference>(
+            CreateHostAddress(), new LayoutAreaReference(nameof(NodeReferenceToolbar)));
+
+        var stack = (await area.GetControlStream(nameof(NodeReferenceToolbar))
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<StackControl>().Subject;
+        var toolbar = (await area.GetControlStream(stack.Areas.First().Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<ToolbarControl>().Subject;
+
+        var fields = await Task.WhenAll(toolbar.Areas
+            .Select(a => area.GetControlStream(a.Area.ToString()!).Should().Within(10.Seconds()).Match(x => x is not null)));
+        var picker = fields.OfType<MeshNodePickerControl>().Should().ContainSingle(
+            "the [MeshNode] string renders the node picker on the unskinned path too").Subject;
+        picker.Label.Should().Be("Menu", "with no PropertySkin around it, the picker paints its own caption");
+        picker.Queries.Should().Contain("nodeType:Demo/Menu sort:name");
+        picker.DefaultToFirst.Should().BeTrue();
     }
 
     /// <summary>
@@ -500,6 +529,7 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
             .WithView(nameof(EditorWithListFormProperties), EditorWithListFormProperties)
             .WithView(nameof(AssessmentEditor), AssessmentEditor)
             .WithView(nameof(NodeReferenceEditor), NodeReferenceEditor)
+            .WithView(nameof(NodeReferenceToolbar), NodeReferenceToolbar)
         ).AddData(data => data
             .AddSource(source =>
                 source.WithType<MyDimension>(type => type.WithInitialData(Dimensions))));

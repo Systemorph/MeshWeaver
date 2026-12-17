@@ -574,7 +574,7 @@ public static class EditorExtensions
         // handed a learner a text field, the typed display name ("Winter Feast") was stored as the
         // reference, and the dependent read rendered "Missing reference" (Plugins#7064).
         if (MeshNodeReferenceAttribute(propertyInfo) is { } meshNodeAttribute)
-            return editor.WithView((host, _) => RenderMeshNodePicker(host, meshNodeAttribute, jsonPointerReference, label is null ? propertyInfo.GetEditorLabel(ViewerLocaleOf(host)) : null));
+            return editor.WithView((host, _) => RenderMeshNodePicker(host, meshNodeAttribute, jsonPointerReference, label: label, accessibleName: null));
         if (propertyInfo.PropertyType.IsNumber() && propertyInfo.GetCustomAttribute<SliderAttribute>() is not null)
             return editor.WithView((host, _) => RenderControl(host, typeof(SliderControl), propertyInfo, label, jsonPointerReference));
         if (propertyInfo.PropertyType.IsNumber())
@@ -706,7 +706,7 @@ public static class EditorExtensions
             }), skinConfiguration);
         // #7064 (Plugins): a [MeshNode] reference renders the node picker — same rule as the unskinned dispatch.
         if (MeshNodeReferenceAttribute(propertyInfo) is { } meshNodeAttribute)
-            return editor.WithView(Described((host, _) => RenderMeshNodePicker(host, meshNodeAttribute, jsonPointerReference, propertySkinLabel)), skinConfiguration);
+            return editor.WithView(Described((host, _) => RenderMeshNodePicker(host, meshNodeAttribute, jsonPointerReference, label: null, accessibleName: propertySkinLabel)), skinConfiguration);
         if (propertyInfo.PropertyType.IsNumber() && propertyInfo.GetCustomAttribute<SliderAttribute>() is not null)
             return editor.WithView(Described((host, _) => RenderControl(host, typeof(SliderControl), propertyInfo, label, jsonPointerReference)), skinConfiguration);
         if (propertyInfo.PropertyType.IsNumber())
@@ -832,12 +832,15 @@ public static class EditorExtensions
     /// <summary>
     /// The node picker for a <see cref="MeshNodeAttribute"/> property — the same control, queries
     /// and options the content editor's <c>BuildEditControl</c> renders, so the Edit macro and the
-    /// node editor agree on what a node reference looks like.
+    /// node editor agree on what a node reference looks like. The caption follows the same split as
+    /// <see cref="RenderControl"/>: the unskinned dispatch paints it on the control (<paramref name="label"/>),
+    /// the skinned one leaves it to the <see cref="PropertySkin"/> and sets only the accessible name (#3863).
     /// </summary>
     private static UiControl RenderMeshNodePicker(
         LayoutAreaHost host,
         MeshNodeAttribute attribute,
         JsonPointerReference reference,
+        string? label,
         string? accessibleName)
     {
         var nodeNamespace = host.Hub.Address.ToString();
@@ -848,6 +851,8 @@ public static class EditorExtensions
             Open = attribute.Open,
             DefaultToFirst = attribute.DefaultToFirst
         };
+        if (label is not null)
+            picker = picker.WithLabel(label);
         return accessibleName is null ? picker : picker.WithAriaLabel(accessibleName);
     }
 
