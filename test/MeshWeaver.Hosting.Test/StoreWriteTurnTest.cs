@@ -161,9 +161,10 @@ public class StoreWriteTurnTest
         var lane = registry.GetSerialLane("pg:Postgres:givenUp", registry.Get(IoPoolNames.PostgresWriteBudgetPrefix + "Postgres"));
         var turn = new StoreWriteTurn();
         var outcome = new ReplaySubject<int>();
+        IDisposable? write = null;
         try
         {
-            var write = lane.Run(ParkedLeaf).TrackStoreWriteTurn(turn).Subscribe(outcome);
+            write = lane.Run(ParkedLeaf).TrackStoreWriteTurn(turn).Subscribe(outcome);
             await LaneReading(lane, r => r.InFlight == 1)
                 .Should().Within(Bound).Emit("the tracked write's leaf is running");
             turn.State.Should().Be(StoreWriteTurnState.Started);
@@ -182,6 +183,111 @@ public class StoreWriteTurnTest
         finally
         {
             Volatile.Write(ref _release, 1);
+            write?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A budget whose grant of the tracked write races the caller's dispose: when the lane asks it for
+    /// the write's slot, it first disposes the caller's subscription (the write is abandoned while it
+    /// waits for the slot) and then runs the grant at once and delivers its outcome synchronously -
+    /// before the lane's scheduled cancel can have run. Every other call goes to an unbounded pool.
+    /// </summary>
+    private sealed class RacingGrantBudget : IIoPool
+    {
+        public Func<IDisposable?>? DisposeCallerOnNextGrant;
+        public int CurrentInFlight => 0;
+
+        public IObservable<T> Invoke<T>(Func<CancellationToken, Task<T>> io)
+        {
+            var dispose = Interlocked.Exchange(ref DisposeCallerOnNextGrant, null);
+            if (dispose is null)
+                return IoPool.Unbounded.Invoke(io);
+            return Observable.Create<T>(observer =>
+            {
+                // Hold every other pool worker until the outcome is delivered, so the cancel the dispose
+                // schedules on the task pool cannot run first: the delivery below is exactly the window in
+                // which a grant that lost the race reaches the lane before the caller's cancel does.
+                var delivered = 0;
+                var holding = 0;
+                var holders = Math.Max(1, Environment.ProcessorCount);
+                for (var i = 0; i < holders; i++)
+                    ThreadPool.UnsafeQueueUserWorkItem(_ =>
+                    {
+                        Interlocked.Increment(ref holding);
+                        SpinWait.SpinUntil(() => Volatile.Read(ref delivered) == 1, TimeSpan.FromSeconds(5));
+                    }, null);
+                SpinWait.SpinUntil(() => Volatile.Read(ref holding) >= holders - 1, TimeSpan.FromSeconds(5));
+                try
+                {
+                    Deliver(observer, dispose, io);
+                }
+                finally
+                {
+                    Volatile.Write(ref delivered, 1);
+                }
+                return System.Reactive.Disposables.Disposable.Empty;
+            });
+        }
+
+        private static void Deliver<T>(IObserver<T> observer, Func<IDisposable?> dispose, Func<CancellationToken, Task<T>> io)
+        {
+            dispose()?.Dispose();
+            var outcome = io(CancellationToken.None);
+            if (outcome.IsCanceled)
+                observer.OnError(new OperationCanceledException());
+            else if (outcome.Exception is { } fault)
+                observer.OnError(fault.GetBaseException());
+            else
+            {
+                observer.OnNext(outcome.Result);
+                observer.OnCompleted();
+            }
+        }
+
+        public IObservable<T> InvokeBlocking<T>(Func<CancellationToken, T> work) => IoPool.Unbounded.InvokeBlocking(work);
+        public IObservable<T> InvokeStream<T>(Func<CancellationToken, IAsyncEnumerable<T>> source) => IoPool.Unbounded.InvokeStream(source);
+        public IObservable<T> SubscribeThroughPool<T>(IObservable<T> source) => IoPool.Unbounded.SubscribeThroughPool(source);
+    }
+
+    [Fact]
+    public async Task AGrantThatRacesTheCallersDispose_NeverReadsLeafReturned()
+    {
+        using var registry = new IoPoolRegistry();
+        var budget = new RacingGrantBudget();
+        var lane = registry.GetSerialLane("pg:Postgres:racingGrant", budget);
+        var turn = new StoreWriteTurn();
+        var invoked = 0;
+        var head = new ReplaySubject<int>();
+        IDisposable? headWrite = null, write = null;
+        try
+        {
+            headWrite = lane.Run(ParkedLeaf).Subscribe(head);
+            write = lane.Run(_ =>
+                {
+                    Interlocked.Increment(ref invoked);
+                    return Task.FromResult(2);
+                })
+                .TrackStoreWriteTurn(turn)
+                .Subscribe(_ => { }, _ => { });
+            await LaneReading(lane, r => r.InFlight == 1 && r.Waiting == 1)
+                .Should().Within(Bound).Emit("the head runs and the tracked write waits behind it");
+            budget.DisposeCallerOnNextGrant = () => write;
+            Volatile.Write(ref _release, 1);
+
+            (await head.Should().Within(Bound).Emit("the head finishes")).Should().Be(1);
+            await LaneReading(lane, r => r.InFlight == 0 && r.Waiting == 0)
+                .Should().Within(Bound).Emit("the abandoned write's turn ended");
+
+            Volatile.Read(ref invoked).Should().Be(0, "an abandoned write's leaf is never invoked");
+            turn.State.Should().NotBe(StoreWriteTurnState.LeafReturned,
+                "🚨 an insert that was never invoked must not read as one that returned");
+        }
+        finally
+        {
+            Volatile.Write(ref _release, 1);
+            write?.Dispose();
+            headWrite?.Dispose();
         }
     }
 

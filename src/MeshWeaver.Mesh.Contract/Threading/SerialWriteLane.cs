@@ -229,10 +229,15 @@ public sealed class SerialWriteLane : IDisposable
                     // canceled outcome only ends the turn.
                     if (turn is not null && !turn.TryStart())
                         return Task.FromCanceled<T>(new CancellationToken(canceled: true));
-                    if (turn is not null)
-                        Volatile.Write(ref leafStarted, 1);
                     if (!pending.TryExecute())
                         return Task.FromCanceled<T>(new CancellationToken(canceled: true));
+                    // Only a leaf that is actually about to be invoked counts as started for the
+                    // LeafReturned diagnosis: a grant that raced the caller's dispose fails
+                    // TryExecute above and its canceled outcome may arrive before the scheduled
+                    // cancel has run, so marking it earlier would report an insert that never ran
+                    // as one that returned.
+                    if (turn is not null)
+                        Volatile.Write(ref leafStarted, 1);
                     Volatile.Write(ref _headIsDelete, pending.IsDelete ? 1 : 0);
                     Volatile.Write(ref _inFlight, 1);
                     Volatile.Write(ref _awaitingBudget, 0);
