@@ -44,21 +44,37 @@ public record NodeTypeConfiguration
     public string? Description { get; init; }
 
     /// <summary>
-    /// Validator types for this NodeType.
-    /// These validators run in addition to any globally registered validators.
-    /// Validators are resolved via DI and can handle specific operations via SupportedOperations.
+    /// The message every retired validator member carries. Kept in one place so the property and both
+    /// <c>WithValidator</c> overloads say the same thing.
     /// </summary>
+    internal const string ValidatorTypesRetired =
+        "Never read: no create/update/delete pipeline consults NodeTypeConfiguration.ValidatorTypes, so a "
+        + "validator added here does not run (MeshWeaver#8932). Register the validator in DI instead "
+        + "(services.AddSingleton<INodeValidator, TValidator>()) and match the node's NodeType inside Validate.";
+
+    /// <summary>
+    /// RETIRED — nothing reads it. Validators run from DI (<c>GetServices&lt;INodeValidator&gt;()</c>) on every
+    /// node-operation route; no route consults this list, so a type listed here was silently ignored
+    /// (MeshWeaver#8932). Kept, and still recorded, only so code compiled against it keeps compiling:
+    /// <see cref="NodeTypeConfiguration"/> is reachable from runtime-compiled cells, and a public symbol
+    /// such a cell may call is retired as a warning, never deleted.
+    /// </summary>
+    [Obsolete(ValidatorTypesRetired, error: false)]
     public IReadOnlyCollection<Type> ValidatorTypes { get; init; } = [];
 
     /// <summary>
-    /// Adds a validator type to this configuration.
+    /// RETIRED — the validator is recorded on <see cref="ValidatorTypes"/>, which nothing reads, so it never
+    /// runs. Register an <see cref="INodeValidator"/> in DI instead.
     /// </summary>
+    [Obsolete(ValidatorTypesRetired, error: false)]
     public NodeTypeConfiguration WithValidator<T>() where T : INodeValidator
         => this with { ValidatorTypes = [.. ValidatorTypes, typeof(T)] };
 
     /// <summary>
-    /// Adds a validator type to this configuration.
+    /// RETIRED — the validator is recorded on <see cref="ValidatorTypes"/>, which nothing reads, so it never
+    /// runs. Register an <see cref="INodeValidator"/> in DI instead.
     /// </summary>
+    [Obsolete(ValidatorTypesRetired, error: false)]
     public NodeTypeConfiguration WithValidator(Type validatorType)
     {
         if (!typeof(INodeValidator).IsAssignableFrom(validatorType))
