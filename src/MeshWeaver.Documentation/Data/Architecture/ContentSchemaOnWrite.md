@@ -77,6 +77,21 @@ were never the problem:
   what it drops. Measured over this repository's 544 seeded node-content objects: exactly one shape
   carries no `$type` at all (`Systemorph/Marketing/Post`), and every one of its members is declared.
 
+### A round-trip buffer exempts the total case only while the content still binds (#9252)
+
+A content type with a `[JsonExtensionData]` buffer preserves the members it does not declare, so
+all-unknown content round-trips instead of being dropped, and the total-case rule used to skip such a
+type outright. `MarkdownContent` has that buffer **and** refuses its own bind in `OnDeserialized` when
+the payload has no `content` but carries a stray member (#4600/#5736). So `{"markdown":"…"}` on a
+`Markdown` node was admitted, stored, and read as a node with no body from version 1 — measured as an
+agent-created page exported to a PDF whose only text was the page number (MeshWeaver.Plugins#5646).
+
+On **Create**, a buffered type no longer exempts the total case when the bind failed as a whole for a
+reason other than a missing `required` member — that is the type itself refusing the payload. Update
+keeps the exemption: the partial-content update shape #4648 admits on existing nodes is a separate
+decision. Pinned by `ContentSchemaValidationTest.Create_OnABufferedTypeThatRefusesItsOwnBind_*` and
+`Create_OfAMarkdownNode_WithItsTextUnderMarkdown_IsRefused`.
+
 ## 🚨 A `when` filter on a catch does not mean "say nothing" — it means "escape"
 
 **A guard that declines to judge a case must still CATCH it.**
