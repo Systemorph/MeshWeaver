@@ -69,11 +69,26 @@ public class SuppliedNavigationRailTest
     private static IEnumerable<SuppliedNavigationRail.RailLink> AllLinks(SuppliedNavigationRail.Rail rail)
         => new[] { rail.Home }.Concat(rail.Items.SelectMany(Links));
 
+    /// <summary>One line of the rendered tree: a link, or a group heading.</summary>
+    private sealed record Line(string Label, string Path, string? Href, bool IsCurrent);
+
+    /// <summary>Every line the reader sees, depth first — the heading link, each group HEADING (the
+    /// group's one line since 2026-12-17) and each link.</summary>
+    private static IEnumerable<Line> Lines(SuppliedNavigationRail.Rail rail)
+        => new[] { ToLine(rail.Home) }.Concat(rail.Items.SelectMany(LinesOf));
+
+    private static IEnumerable<Line> LinesOf(SuppliedNavigationRail.RailItem item)
+        => item is SuppliedNavigationRail.RailGroup group
+            ? new[] { new Line(group.Label, group.Path, group.Href, group.IsCurrent) }.Concat(group.Items.SelectMany(LinesOf))
+            : [ToLine((SuppliedNavigationRail.RailLink)item)];
+
+    private static Line ToLine(SuppliedNavigationRail.RailLink link) => new(link.Label, link.Path, link.Href, link.IsCurrent);
+
     [Fact]
     public void TheIndexIsTheSameWhereverTheReaderStands()
     {
         var seen = new[] { Course, "Course/L1", "Course/L1/Quiz", "Course/L2", "Course/Exercises" }
-            .Select(p => AllLinks(SuppliedNavigationRail.Plan(Supplied(), p))
+            .Select(p => Lines(SuppliedNavigationRail.Plan(Supplied(), p))
                 .Select(l => $"{l.Label}→{l.Path}")
                 .ToList())
             .ToList();
@@ -122,16 +137,87 @@ public class SuppliedNavigationRailTest
             "and it sits inside its own group, in the same slot as when it was not current");
     }
 
+    /// <summary>
+    /// Owner, 2026-12-17: "when clicking on an item in the tree with children, it just expands the
+    /// side menu and navigation does not change. the item repeats in the tree" — and "menu item
+    /// should not duplicate". A parent is ONE line: its heading links its page.
+    /// </summary>
     [Fact]
-    public void AnEntryWithChildrenIsAGroupAndItsOwnFirstLink()
+    public void AnEntryWithChildrenIsOneLineWhoseHeadingLinksItsPage()
     {
         var rail = SuppliedNavigationRail.Plan(Supplied(), "Course/L1");
         var lesson = Groups(rail).Single(g => g.Path == "Course/L1");
 
-        lesson.Links.Select(l => l.Path).Should().Equal(
-            "Course/L1", "Course/L1/Quiz", "Course/L1/Solution");
-        lesson.Links[0].Href.Should().Be("/Course/L1",
-            "a group HEADING has no active state to carry the position — the self-link does");
+        lesson.Href.Should().Be("/Course/L1", "clicking the heading opens the lesson's page");
+        lesson.Items.Select(Path).Should().Equal(
+            new[] { "Course/L1/Quiz", "Course/L1/Solution" },
+            "the group holds its children only — never a copy of itself");
+        lesson.Expanded.Should().BeTrue("the reader stands on it, so its children show");
+    }
+
+    [Fact]
+    public void NoLineRepeatsAnywhereInTheTree()
+    {
+        foreach (var standing in new[] { Course, "Course/L1", "Course/L1/Quiz", "Course/L2" })
+            Lines(SuppliedNavigationRail.Plan(Supplied(), standing)).Select(l => l.Path)
+                .Should().OnlyHaveUniqueItems("every node is one line, wherever the reader stands ({0})", standing);
+        Lines(SuppliedNavigationRail.Plan(ThreeLevels(), "Docs/Chapter/Section/Detail")).Select(l => l.Path)
+            .Should().OnlyHaveUniqueItems("a nested group is not repeated either");
+    }
+
+    /// <summary>Navigating to a parent opens it: a group is open exactly when the reader stands at
+    /// or below it, so the page the heading linked renders with the group expanded.</summary>
+    [Fact]
+    public void ArrivingOnAParentExpandsIt()
+    {
+        var current = Supplied() with
+        {
+            Entries = [.. Supplied().Entries.Select(e => e.Path == "Course/L2" ? e with { IsCurrent = true } : e)],
+        };
+        var rail = SuppliedNavigationRail.Plan(current, "Course/L2");
+        var lesson = Groups(rail).Single(g => g.Path == "Course/L2");
+
+        lesson.Expanded.Should().BeTrue();
+        lesson.IsCurrent.Should().BeTrue();
+        Lines(rail).Should().ContainSingle(l => l.IsCurrent).Which.Path.Should().Be("Course/L2");
+    }
+
+    [Fact]
+    public void AGroupHeadingRendersAsALinkWithItsActiveState()
+    {
+        var current = Supplied() with
+        {
+            Entries = [.. Supplied().Entries.Select(e => e.Path == "Course/L1" ? e with { IsCurrent = true } : e)],
+        };
+        var rail = SuppliedNavigationRail.Plan(current, "Course/L1");
+
+        var l1 = SuppliedNavigationRail.RenderGroup(Groups(rail).Single(g => g.Path == "Course/L1"));
+        l1.Skin.Url.Should().Be("/Course/L1", "the heading navigates");
+        l1.Skin.IsActive.Should().Be(true, "and marks where the reader stands");
+        l1.Areas.Should().HaveCount(2, "the two children — no self-link");
+
+        var l2 = SuppliedNavigationRail.RenderGroup(Groups(rail).Single(g => g.Path == "Course/L2"));
+        l2.Skin.IsActive.Should().Be(false);
+    }
+
+    /// <summary>A section heading has no page behind it: it stays a pure toggle, holding only its
+    /// children.</summary>
+    [Fact]
+    public void ASectionHeadingOnlyToggles()
+    {
+        var supplied = new NodeNavigation("Client",
+        [
+            new NodeNavigationEntry("Contacts", "Client/#Contacts")
+            {
+                IsSection = true,
+                Children = [new NodeNavigationEntry("Max Muster", "Client/MaxMuster")],
+            },
+        ]) { TitlePath = "Client" };
+
+        var section = Groups(SuppliedNavigationRail.Plan(supplied, "Client")).Single();
+        section.Href.Should().BeNull("there is no page to open");
+        section.Items.Select(Path).Should().Equal("Client/MaxMuster");
+        SuppliedNavigationRail.RenderGroup(section).Skin.Url.Should().BeNull("a heading without a page only expands");
     }
 
     [Fact]
@@ -154,7 +240,7 @@ public class SuppliedNavigationRailTest
 
         Pages(rail).Select(p => p.Path).Should().Equal("Course/Exercises");
         rail.Home.IsCurrent.Should().BeTrue("the reader is standing on the index root");
-        AllLinks(rail).Count(l => l.IsCurrent).Should().Be(1, "exactly one line is ever current");
+        Lines(rail).Count(l => l.IsCurrent).Should().Be(1, "exactly one line is ever current");
     }
 
     [Fact]
@@ -268,8 +354,8 @@ public class SuppliedNavigationRailTest
         Pages(rail).Select(p => p.Path).Should().Equal(
             "Course/Readme", "Course/Interlude", "Course/Wrap");
         Groups(rail).Select(g => g.Path).Should().Equal("Course/L1", "Course/L2");
-        Groups(rail).Should().OnlyContain(g => g.Links.Count == 2,
-            "a folder still carries its own link first, then its children");
+        Groups(rail).Should().OnlyContain(g => g.Links.Count == 1 && g.Href != null,
+            "a folder is its heading link plus its children — never its own first child");
     }
 
     // ── 2026-09-14: a group nests ────────────────────────────────────────────────────────────────
@@ -303,10 +389,10 @@ public class SuppliedNavigationRailTest
         var chapter = Groups(rail).Single();
 
         chapter.Items.Select(Path).Should().Equal(
-            new[] { "Docs/Chapter", "Docs/Chapter/Section", "Docs/Chapter/Page" },
-            "own link first, then the children in the supplied order — the folder is not moved");
+            new[] { "Docs/Chapter/Section", "Docs/Chapter/Page" },
+            "the children in the supplied order — the folder is not moved, the chapter not repeated");
         var section = chapter.Items.OfType<SuppliedNavigationRail.RailGroup>().Single();
-        section.Items.Select(Path).Should().Equal("Docs/Chapter/Section", "Docs/Chapter/Section/Detail");
+        section.Items.Select(Path).Should().Equal("Docs/Chapter/Section/Detail");
         section.Expanded.Should().BeTrue("the reader is inside it");
         chapter.Expanded.Should().BeTrue("…and inside its parent");
         AllLinks(rail).Single(l => l.IsCurrent).Path.Should().Be("Docs/Chapter/Section/Detail",
@@ -323,7 +409,7 @@ public class SuppliedNavigationRailTest
         chapter.Items.OfType<SuppliedNavigationRail.RailGroup>().Single().Expanded.Should().BeFalse(
             "the sibling section stays a closed chevron");
         chapter.Links.Select(l => l.Path).Should().Equal(
-            new[] { "Docs/Chapter", "Docs/Chapter/Page" },
+            new[] { "Docs/Chapter/Page" },
             "Links is the group's DIRECT links — the nested group's are not in it");
     }
 
@@ -365,6 +451,8 @@ public class SuppliedNavigationRailTest
         rail.Items[1].Should().BeOfType<SuppliedNavigationRail.RailLink>();
         var group = (SuppliedNavigationRail.RailGroup)rail.Items[0];
         group.Folder.Should().NotBeNull();
+        group.Href.Should().Be("/Docs/Chapter", "the folder's heading still opens its page");
+        group.Items.Should().BeEmpty("its children load on demand — and it is never its own child");
 
         var rendered = SuppliedNavigationRail.Render(rail);
         rendered.Areas.Should().HaveCount(3, "the heading link plus one area per entry");

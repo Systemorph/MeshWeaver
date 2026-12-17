@@ -575,7 +575,8 @@ public class DefaultNodeNavigationTest
         var rail = SuppliedNavigationRail.Plan(nav, Root + "/Consumption");
         var group = rail.Items.OfType<SuppliedNavigationRail.RailGroup>().Single(g => g.Path == Root + "/HardwareOptions");
         group.Expanded.Should().BeFalse("only the groups on the reader's path are open");
-        group.Links.Select(l => l.Path).Should().Equal([Root + "/HardwareOptions"], "the folder's own page is its first line");
+        group.Href.Should().Be("/" + Root + "/HardwareOptions", "the folder's heading opens its own page");
+        group.Links.Should().BeEmpty("the folder is never its own first child — its children load on demand");
         group.Folder.Should().NotBeNull("its children load when the reader opens it");
         group.Folder!.Address.Should().Be(Root + "/Consumption", "the page being read serves the folder area");
         group.Folder.Reference.Area.Should().Be(SuppliedNavigationRail.FolderArea);
