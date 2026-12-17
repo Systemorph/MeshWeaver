@@ -581,7 +581,9 @@ jobs:
   feed-red:
     name: "Template feed red: file it"
     needs: [preflight, publish, verdict]
-    if: always() && needs.verdict.result != 'success'
+    # A need cut at its timeout-minutes ends `cancelled` (#8994, check-timeout-reported.py): when the
+    # verdict itself still answered, the cut need is red all the same.
+    if: always() && (needs.verdict.result != 'success' || (!cancelled() && contains(needs.*.result, 'cancelled')))
     permissions:
       contents: read
       issues: write
