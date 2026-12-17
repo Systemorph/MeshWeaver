@@ -2343,6 +2343,13 @@ public static class StaticRepoImporter
                     // policy just kept (they are no longer in toPrune). Deterministic repros:
                     // AnIgnorePatternRetiresWhatTheSyncImportedTest.RetiringAnImportedParent_NeverDeletesAPolicyProtectedChildEdit
                     // and …RetiringAnEditedParent_CountsItsServerEditAsPreserved.
+                    // 🚨 #8960 — a NodeType definition the POLICY kept (a server edit) keeps its own
+                    // Source/ and Test/ too. The ancestor guard below only sees retired nodes that are
+                    // still candidates, so an edited definition (no longer a candidate) never reaches
+                    // it, and its unchanged sources were deleted while it stayed — a type with nothing
+                    // to compile against. Preserved accounting is unchanged: only the definition was
+                    // protected, its sources merely ride along.
+                    toPrune = WithoutSourcesOfKeptNodeTypes(toPrune, keptFromPrune);
                     toPrune = WithoutRetiredAncestorsOfSurvivors(
                         toPrune, existing.Values.Concat(nodes), source.IsRetiredFromMirror);
 
@@ -3181,6 +3188,31 @@ public static class StaticRepoImporter
         return NodeTypeInstanceProbe.WithoutHeld(
                 toPrune.Where(n => !keptPaths.Contains(n.Path)),
                 NodeTypeInstanceProbe.NodeTypePathsAmong(keptAncestors))
+            .ToImmutableList();
+    }
+
+    /// <summary>
+    /// Drops from <paramref name="toPrune"/> every node at or under the <c>Source/</c> and
+    /// <c>Test/</c> folders of a NodeType definition in <paramref name="kept"/> — the nodes the
+    /// conflict policy protected from the prune (#8960). Those folders are the type's default
+    /// sources; deleting them while the definition stays leaves a type with nothing to compile
+    /// against. Pure, so the rule is unit-testable without a mesh.
+    /// </summary>
+    /// <param name="toPrune">The prune candidates (the kept nodes already removed).</param>
+    /// <param name="kept">The nodes the policy kept from the prune.</param>
+    /// <returns>The candidates that do not belong to a kept definition's sources or tests.</returns>
+    internal static IReadOnlyList<MeshNode> WithoutSourcesOfKeptNodeTypes(
+        IReadOnlyList<MeshNode> toPrune, IReadOnlyCollection<MeshNode> kept)
+    {
+        if (toPrune.Count == 0 || kept.Count == 0)
+            return toPrune;
+        var roots = NodeTypeInstanceProbe.NodeTypePathsAmong(kept)
+            .SelectMany(type => new[] { type + "/Source", type + "/Test" })
+            .ToArray();
+        if (roots.Length == 0)
+            return toPrune;
+        return toPrune
+            .Where(n => !roots.Any(root => IsAtOrUnder(n.Path, root)))
             .ToImmutableList();
     }
 
