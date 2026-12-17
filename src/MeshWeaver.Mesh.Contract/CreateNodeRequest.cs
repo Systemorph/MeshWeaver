@@ -602,6 +602,18 @@ public record DeleteNodeResponse
     public bool AlreadyAbsent { get; init; }
 
     /// <summary>
+    /// On a FAILED recursive delete: how many nodes this operation had already removed when it failed.
+    /// Zero means the subtree is untouched.
+    ///
+    /// <para>🚨 Greater than zero is a TORN subtree, and this is its resumable state (#8993). The
+    /// delete is bottom-up, so the root — removed last — is still there, and the delete is
+    /// idempotent: issuing it again removes what is left. <see cref="Error"/> says so in words and
+    /// <see cref="Log"/> carries the <c>activity.delete.partialRetriable</c> record with the removed
+    /// paths in <c>AffectedPaths</c>; this count is the same fact for a caller that branches on it.</para>
+    /// </summary>
+    public int RemovedBeforeFailure { get; init; }
+
+    /// <summary>
     /// Creates a successful deletion response.
     /// </summary>
     public static DeleteNodeResponse Ok() => new();

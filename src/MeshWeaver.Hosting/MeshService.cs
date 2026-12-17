@@ -314,8 +314,13 @@ internal sealed class MeshService(
                         // Still a failure, and deliberately so: reaching this now means the absence
                         // was discovered MID-CASCADE, on a subtree that may be partially removed —
                         // not the "there was nothing to do" case above.
+                        // 🚨 And when it WAS partially removed, the response's own text is the only
+                        // place that says so (#8993) — replacing it with the bare sentence dropped the
+                        // torn-subtree statement on the floor.
                         NodeDeletionRejectionReason.NodeNotFound =>
-                            new InvalidOperationException($"Node not found: {path}"),
+                            new InvalidOperationException(r.RemovedBeforeFailure > 0 && r.Error is { Length: > 0 } torn
+                                ? $"Node not found: {path}. {torn}"
+                                : $"Node not found: {path}"),
                         _ => new InvalidOperationException(r.Error ?? "Node deletion failed")
                     });
                 });
