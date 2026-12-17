@@ -51,14 +51,18 @@ public class TornDeleteIsNeverSilentTest(ITestOutputHelper output)
             "nodes were removed before the failure, so the caller has to be told the subtree is torn");
         response.Error.Should().Contain("retrying",
             "the delete is idempotent, so the caller is told that asking again is meaningful");
-        response.Log!.Messages.Should().Contain(m => m.MessageKey == "activity.delete.partialRetriable",
+        Assert.NotNull(response.Log);
+        response.Log.Messages.Should().Contain(m => m.MessageKey == "activity.delete.partialRetriable",
             "the activity must record the torn state, not only the last fault");
-        response.Log.AffectedPaths.Count.Should().Be(response.RemovedBeforeFailure,
-            "the activity names exactly the paths that left storage");
 
         var left = await Storage.Inner.ListDescendantPaths(rootPath).Should().Within(10.Seconds()).Emit();
         left.Should().NotBeEmpty("the statement is only true if something really is left");
         left.Count.Should().BeLessThan(Leaves, "the statement is only true if something really was removed");
+        // Against the store of record, not against the response's own bookkeeping: every path the
+        // activity names as removed is really gone.
+        response.Log.AffectedPaths.Should().NotBeEmpty("the activity names what left storage");
+        response.Log.AffectedPaths.Should().NotContain(left,
+            "a path the activity reports as removed must be absent from the store");
         (await Storage.Inner.Exists(rootPath).Should().Within(10.Seconds()).Emit())
             .Should().BeTrue("a bottom-up delete keeps the root until last, which is what makes the state resumable");
     }
