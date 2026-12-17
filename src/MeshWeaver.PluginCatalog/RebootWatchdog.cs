@@ -38,6 +38,15 @@ public sealed record RebootWatchdogPass(string Decision, string Detail, string? 
     /// <summary>The reboot requests this pass found ENDED as stalled (recently) — each one also a
     /// <c>Critical</c> line, once per request per process. Empty when none (MeshWeaver#6625).</summary>
     public ImmutableList<string> EndedStalled { get; init; } = ImmutableList<string>.Empty;
+
+    /// <summary>
+    /// 🚨 Whether this pass's decision is an ALARM — said at <c>Critical</c> (once per distinct evidence and
+    /// sentence per process): a self-reboot was filed, or one is needed and none is running, so a person must
+    /// look. A wedge whose reboot is already IN FLIGHT is not one — the remedy is running — and is said once
+    /// at <c>Warning</c> (MeshWeaver#8970: the pass a minute after every self-reboot alarmed "NOT taken — a
+    /// person must act" about the reboot it had just filed).
+    /// </summary>
+    public bool Alarm { get; init; }
 }
 
 /// <summary>
@@ -56,6 +65,7 @@ public sealed class RebootWatchdog
     private ImmutableDictionary<string, DateTimeOffset> compileErrorSince = ImmutableDictionary<string, DateTimeOffset>.Empty;
     private string? lastAlarm;
     private long lastFiredTicks;
+    private string? lastFiredPath;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> stalledAlarmed = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The clock. Production reads UTC now; a test moves it.</summary>
@@ -143,10 +153,26 @@ public sealed class RebootWatchdog
                 var firedHere = Interlocked.Read(ref lastFiredTicks);
                 if (firedHere != 0 && now - new DateTimeOffset(firedHere, TimeSpan.Zero) < options.WatchdogMinInterval)
                 {
-                    var why = $"rate-limited: this process filed a self-reboot at {new DateTimeOffset(firedHere, TimeSpan.Zero):u} — at most one per "
-                              + $"{options.WatchdogMinInterval.TotalHours:0.#} h; a person must act (reboot_instance or the Reboot button)";
-                    Alarm(logger, verdict, $"WEDGED, self-reboot NOT taken — {why}");
-                    return Observable.Return(new RebootWatchdogPass(RebootWatchdogDecision.Suppressed, $"{verdict.Evidence} — {why}"));
+                    var firedAt = new DateTimeOffset(firedHere, TimeSpan.Zero);
+                    // 🚨 The reboot this process filed is the remedy. While it is still running (open, and
+                    // not stalled by its declared window) the evidence it was filed on is EXPECTED to hold,
+                    // so the pass waits for it — said at Warning, never the Critical "a person must act"
+                    // (MeshWeaver#8970). Once it has ended, or cannot be read, and the evidence still holds,
+                    // a person must act: Critical, as before.
+                    return OwnRebootInFlight(meshHub, Volatile.Read(ref lastFiredPath), now, options).Select(inFlight =>
+                    {
+                        if (inFlight is not null)
+                        {
+                            var waiting = $"rate-limited: this process filed a self-reboot at {firedAt:u} ({inFlight}) and it is still "
+                                          + "in progress — waiting for it";
+                            WedgeLine(logger, verdict, $"WEDGED, self-reboot in progress — {waiting}", LogLevel.Warning);
+                            return new RebootWatchdogPass(RebootWatchdogDecision.Suppressed, $"{verdict.Evidence} — {waiting}");
+                        }
+                        var why = $"rate-limited: this process filed a self-reboot at {firedAt:u} — at most one per "
+                                  + $"{options.WatchdogMinInterval.TotalHours:0.#} h; a person must act (reboot_instance or the Reboot button)";
+                        WedgeLine(logger, verdict, $"WEDGED, self-reboot NOT taken — {why}");
+                        return new RebootWatchdogPass(RebootWatchdogDecision.Suppressed, $"{verdict.Evidence} — {why}") { Alarm = true };
+                    });
                 }
                 return PreviousReboots(meshHub, now, options).SelectMany(previous =>
                 {
@@ -159,10 +185,19 @@ public sealed class RebootWatchdog
                     var (fire, why) = RebootWatchdogRules.Admit(verdict, previous, now, options);
                     if (!fire)
                     {
-                        Alarm(logger, verdict, $"WEDGED, self-reboot NOT taken — {why}");
+                        // A reboot READ as in progress (open, its state a reading rather than a fallback) is
+                        // the remedy running: Warning. Anything else that holds the self-reboot back — a recent
+                        // or repeated self-reboot, a request that could not be read — needs a person: Critical.
+                        // The SAME record Admit's first rule refused on (the first open one), so the label and
+                        // the reason it carries always agree.
+                        var inFlight = previous.FirstOrDefault(r => !r.Terminal) is { Unverified: false };
+                        WedgeLine(logger, verdict,
+                            inFlight ? $"WEDGED, a reboot is in progress — {why}" : $"WEDGED, self-reboot NOT taken — {why}",
+                            inFlight ? LogLevel.Warning : LogLevel.Critical);
                         return Observable.Return(new RebootWatchdogPass(RebootWatchdogDecision.Suppressed, $"{verdict.Evidence} — {why}")
                         {
                             EndedStalled = named,
+                            Alarm = !inFlight,
                         });
                     }
                     return InstanceReboot.Request(meshHub, new InstanceRebootRequest
@@ -178,12 +213,14 @@ public sealed class RebootWatchdog
                         {
                             if (!ticket.Accepted)
                             {
-                                Alarm(logger, verdict, $"WEDGED, and the self-reboot could not be filed — {ticket.Refusal}");
+                                WedgeLine(logger, verdict, $"WEDGED, and the self-reboot could not be filed — {ticket.Refusal}");
                                 return new RebootWatchdogPass(RebootWatchdogDecision.Refused, $"{verdict.Evidence} — {ticket.Refusal}")
                                 {
                                     EndedStalled = named,
+                                    Alarm = true,
                                 };
                             }
+                            Volatile.Write(ref lastFiredPath, ticket.Path);
                             Interlocked.Exchange(ref lastFiredTicks, now.UtcTicks);
                             // Always said, never deduplicated: a self-reboot is the event an operator must see.
                             logger?.LogCritical(
@@ -193,6 +230,7 @@ public sealed class RebootWatchdog
                             return new RebootWatchdogPass(RebootWatchdogDecision.Fired, verdict.Evidence, ticket.Path)
                             {
                                 EndedStalled = named,
+                                Alarm = true,
                             };
                         });
                 });
@@ -211,14 +249,47 @@ public sealed class RebootWatchdog
             stalled.Path, stalled.Trigger, stalled.RequestedAt, stalled.Stalled);
     }
 
-    /// <summary>A Critical alarm — once per distinct (evidence, reason) per process, so a pass every minute does not flood.</summary>
-    private void Alarm(ILogger? logger, WedgeVerdict verdict, string sentence)
+    /// <summary>A wedge line — once per distinct (evidence, reason) per process, so a pass every minute does not
+    /// flood. <c>Critical</c> when a person must act; <c>Warning</c> while a reboot is in progress.</summary>
+    private void WedgeLine(ILogger? logger, WedgeVerdict verdict, string sentence, LogLevel level = LogLevel.Critical)
     {
         var key = $"{verdict.Fingerprint}|{sentence}";
         if (string.Equals(Interlocked.Exchange(ref lastAlarm, key), key, StringComparison.Ordinal))
             return;
-        logger?.LogCritical("[RebootWatchdog] {Sentence}. Evidence: {Evidence} (fingerprint {Fingerprint})",
+        logger?.Log(level, "[RebootWatchdog] {Sentence}. Evidence: {Evidence} (fingerprint {Fingerprint})",
             sentence, verdict.Evidence, verdict.Fingerprint);
+    }
+
+    /// <summary>
+    /// The path of the self-reboot this process filed when it is still IN FLIGHT — read from its own node
+    /// stream (authoritative, never a listing): open, and not stalled by its declared execution window
+    /// (<see cref="InstanceReboot.Stalled"/>). Null when it has ended, has stalled, or cannot be read —
+    /// each of which leaves the wedge to a person, so the pass alarms.
+    /// </summary>
+    private static IObservable<string?> OwnRebootInFlight(IMessageHub meshHub, string? path, DateTimeOffset now, InstanceRebootOptions options)
+    {
+        if (path is null)
+            return Observable.Return<string?>(null);
+        // Deferred, so a fault while composing the read (a resolve, the impersonation guard) reaches the
+        // Catch below and degrades to "not in flight" — the Critical side — like every other unreadable read.
+        return Observable.Defer(() =>
+            {
+                var access = meshHub.ServiceProvider.GetService<AccessService>();
+                return access.RunAsSystem(() => meshHub.GetMeshNodeStream(path).FirstAsync().Timeout(ActivationRecycle.ReadBudget));
+            })
+            .Select(node => node.ContentAs<InstanceRebootRequest>(meshHub.JsonSerializerOptions) is { } request
+                            && !InstanceRebootStatus.IsTerminal(request.Status)
+                            && InstanceReboot.Stalled(request, now, options.ExecutionWindow, RetryUnit(meshHub)) is null
+                ? path
+                : null)
+            .Catch((Exception _) => Observable.Return<string?>(null));
+    }
+
+    /// <summary>The retry unit a request's stall is judged with — the catalog's reconcile safety net.</summary>
+    private static TimeSpan RetryUnit(IMessageHub meshHub)
+    {
+        var catalog = meshHub.ServiceProvider.GetService<PluginCatalogOptions>() ?? new PluginCatalogOptions();
+        return catalog.ReconcileSafetyNetInterval > TimeSpan.Zero ? catalog.ReconcileSafetyNetInterval : TimeSpan.Zero;
     }
 
     /// <summary>The critical NodeTypes in compile Error now, or null when the reading could not be made
@@ -270,14 +341,13 @@ public sealed class RebootWatchdog
             .Select(answered => InstanceRebootStatus.IsTerminal(answered!.Status)
                 ? record(path, answered)
                 : record(path, answered) with { Stalled = null })
-            .Catch((Exception _) => Observable.Return(stalled with { Stalled = null }));
+            .Catch((Exception _) => Observable.Return(stalled with { Stalled = null, Unverified = true }));
 
     private static IObservable<ImmutableList<RebootRecord>> PreviousReboots(IMessageHub meshHub, DateTimeOffset now, InstanceRebootOptions options)
     {
         var mesh = meshHub.ServiceProvider.GetRequiredService<IMeshService>();
         var access = meshHub.ServiceProvider.GetService<AccessService>();
-        var catalog = meshHub.ServiceProvider.GetService<PluginCatalogOptions>() ?? new PluginCatalogOptions();
-        var retryUnit = catalog.ReconcileSafetyNetInterval > TimeSpan.Zero ? catalog.ReconcileSafetyNetInterval : TimeSpan.Zero;
+        var retryUnit = RetryUnit(meshHub);
         RebootRecord Record(string path, InstanceRebootRequest request) =>
             new(path, request.Trigger, request.RequestedAt, request.WedgeFingerprint, InstanceRebootStatus.IsTerminal(request.Status))
             {
@@ -310,13 +380,13 @@ public sealed class RebootWatchdog
                             ? Record(x.Path, live) is { Terminal: false, Stalled: not null } stalled
                                 ? OwnerConfirmed(meshHub, access, x.Path, stalled, now, Record)
                                 : Observable.Return(Record(x.Path, live))
-                            : Observable.Return(Record(x.Path, x.Request) with { Stalled = null }))
-                        .Catch((Exception _) => Observable.Return(Record(x.Path, x.Request) with { Stalled = null })))
+                            : Observable.Return(Record(x.Path, x.Request) with { Stalled = null, Unverified = true }))
+                        .Catch((Exception _) => Observable.Return(Record(x.Path, x.Request) with { Stalled = null, Unverified = true })))
                 .Concat()
                 .ToList()
                 .Select(records => records.ToImmutableList()))
             .Catch((Exception ex) => Observable.Return(ImmutableList.Create(new RebootRecord(
-                InstanceRebootRequest.Namespace, "unknown", DateTimeOffset.MinValue, null, false))
+                InstanceRebootRequest.Namespace, "unknown", DateTimeOffset.MinValue, null, false) { Unverified = true })
                 .Select(r => r with { Path = $"{InstanceRebootRequest.Namespace} (unreadable: {ex.GetType().Name})" })
                 .ToImmutableList()));
     }
