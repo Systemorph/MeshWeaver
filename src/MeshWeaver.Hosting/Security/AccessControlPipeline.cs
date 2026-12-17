@@ -857,18 +857,40 @@ public static class AccessControlPipeline
         {
             hub.Post(failure, o => o.ResponseFor(delivery));
         }
-        catch (ObjectDisposedException postError)
+        catch (Exception postError)
         {
             // A hub whose scope closed BEFORE it reached DisposeHostedHubs still runs the post
-            // pipeline, which resolves from that scope. The parent is then the carrier left —
-            // the route this branch took before #8958, kept for exactly this window.
+            // pipeline, which resolves from that scope and throws. Any throw here leaves the
+            // answer unposted, so the parent is the carrier left — the route this branch took
+            // before #8958, kept for exactly this window. Nothing propagates: this runs inside
+            // the gate's own failure branch, and a throw would only cost the caller its answer.
             var parent = hub.Configuration.ParentHub;
-            logger?.LogDebug(postError,
-                "AccessControlPipeline: {Hub} could not post its own refusal of {MessageType}; "
-                + "answering through the parent {Parent}",
-                hub.Address, messageType, parent?.Address);
             if (parent is not null && parent.RunLevel < MessageHubRunLevel.DisposeHostedHubs)
-                parent.Post(failure, o => o.ResponseFor(delivery));
+            {
+                logger?.LogDebug(postError,
+                    "AccessControlPipeline: {Hub} could not post its own refusal of {MessageType}; "
+                    + "answering through the parent {Parent}",
+                    hub.Address, messageType, parent.Address);
+                try
+                {
+                    parent.Post(failure, o => o.ResponseFor(delivery));
+                }
+                catch (Exception parentError)
+                {
+                    logger?.LogWarning(parentError,
+                        "AccessControlPipeline: the parent {Parent} of {Hub} could not carry the refusal of "
+                        + "{MessageType} (id={DeliveryId}) either — the refusal is DROPPED",
+                        parent.Address, hub.Address, messageType, delivery.Id);
+                }
+            }
+            else
+            {
+                logger?.LogWarning(postError,
+                    "AccessControlPipeline: {Hub} could not post its own refusal of {MessageType} "
+                    + "(id={DeliveryId}) and no live parent can carry it (parent={Parent} at {ParentRunLevel}) — "
+                    + "the refusal is DROPPED; the requester learns of it only from its own budget",
+                    hub.Address, messageType, delivery.Id, parent?.Address, parent?.RunLevel);
+            }
         }
     }
 
