@@ -126,6 +126,26 @@ public class SharedOrleansFixture : IAsyncLifetime, MeshWeaver.Fixture.ITimeoutT
     protected virtual bool ClientSharesSiloStore => shape?.ShareSiloStore ?? true;
 
     /// <summary>
+    /// Whether the SILOS share one in-memory node store and one change feed — the shape a multi-silo
+    /// production host has, where every replica reads the same PostgreSQL database and hears every
+    /// commit through <c>LISTEN/NOTIFY</c>. On by default whenever the cluster has more than one silo
+    /// over the in-memory store (<see cref="ClientSharesSiloStore"/>); a configurator that brings its
+    /// own durable backend (FileSystem, PostgreSQL) already shares rows through it.
+    ///
+    /// <para>🚨 Without it each silo's <see cref="InMemoryStorageAdapter"/> is a private DI singleton:
+    /// a node created through silo 0 exists ONLY in silo 0's store, and a hub that Orleans places on
+    /// silo 1 queries an empty store and hears no commit — a configuration production refuses at silo
+    /// start (multi-silo is PostgreSQL-only, #4802). Measured on Memex#1384: the Service identities
+    /// tab rendered on silo 1 listed nothing in 3 of 4 runs while silo 0's store held the identity
+    /// and its token; the "flaky cross-silo feed" was the rig, not the query.</para>
+    /// </summary>
+    protected virtual bool SilosShareOneStore => InitialSilosCount > 1 && ClientSharesSiloStore;
+
+    /// <summary>The store the silos share when <see cref="SilosShareOneStore"/> — per cluster, dies
+    /// with it (never a static, see <see cref="OrleansTestBackingStore"/>).</summary>
+    private readonly OrleansTestBackingStore siloStore = new();
+
+    /// <summary>
     /// What makes two clusters INTERCHANGEABLE, and therefore what <see cref="OrleansMeshPool"/>
     /// leases on. 🚨 The fixture TYPE alone is not enough any more: since the shape can be
     /// described rather than subclassed, two suites can both want a plain
@@ -168,6 +188,19 @@ public class SharedOrleansFixture : IAsyncLifetime, MeshWeaver.Fixture.ITimeoutT
                     SiloConfiguratorType.AssemblyQualifiedName!);
                 builder.Options.ClientBuilderConfiguratorTypes.Add(
                     ClientConfiguratorType.AssemblyQualifiedName!);
+                // Several silos: ONE store and ONE change feed for all of them (the PostgreSQL
+                // LISTEN/NOTIFY model). TestCluster's only silo-host hook is CreateSiloAsync — the
+                // same seam TwoSiloCacheUpdateFixture uses; DeployAsync already declares TCP.
+                if (SilosShareOneStore)
+                {
+                    siloStore.ShareChanges();
+                    builder.CreateSiloAsync = async (siloName, configuration) =>
+                        await InProcessSiloHandle.CreateAsync(
+                            siloName,
+                            configuration,
+                            hostBuilder => hostBuilder.ConfigureServices(
+                                services => siloStore.Register(services)));
+                }
             },
             // The Orleans client borrows the silo's InMemoryStorageAdapter so the two hosts are
             // one logical store — the shape prod gets for free from a shared PG database. A
