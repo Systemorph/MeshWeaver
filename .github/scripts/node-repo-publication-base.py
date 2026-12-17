@@ -151,9 +151,20 @@ def baseline(runs, branch, ancestor, current_run="", withheld=lambda run: False,
     carries its changes into the next run that does publish. Counting it as a baseline with no carry
     would narrow that next run to the lock-only settle diff and publish none of the merge's modules.
 
-    `started(run)` is asked only of a COMPLETED run that did not succeed: False (it never ran a job)
-    drops it from the walk entirely — it published nothing, so it is neither a baseline nor a run
-    whose toolchain must be checked."""
+    `started(run)` is asked of every run that is not a success — a COMPLETED non-success and a run
+    still QUEUED or IN FLIGHT: False (it has run no job in any attempt) drops it from the walk
+    entirely — it published nothing, so it is neither a baseline nor a run whose toolchain must be
+    checked. A success is never asked.
+
+    🚨 THE QUEUED NEWER PUSH (MeshWeaver.Plugins, measured 2026-12-16). Main pushes share one
+    concurrency group, so while a run executes, the NEXT merge's run sits pending in the listing with
+    no job and no attestation. Before this was asked of in-flight runs too, that pending run was
+    "a later publishing run" whose attestation the caller could not read, and the module lane fell
+    back to a FULL build: run 49794598004 (81 generated lock and floor files since a green baseline)
+    packed and tested 45 of 45 bundles, 154 bundle-minutes, while the same shape with a baseline
+    (49935576278, 49813881709) took 4. A run that has not started cannot have published; once it
+    starts, its own walk takes this run's publication as the baseline, and `publish-newest-only`
+    keeps an older leg from publishing over it."""
     publishing = {"push", "repository_dispatch", "schedule"}
     between = []
     for run in runs:
@@ -172,8 +183,7 @@ def baseline(runs, branch, ancestor, current_run="", withheld=lambda run: False,
                     and all(isinstance(p, str) and re.fullmatch(r"[\w.-]+", p) for p in held)):
                 return {"sha": sha, "run": run["id"], "url": run["html_url"], "between": between,
                         "carry": sorted(set(held))}
-        elif (run.get("status") == "completed" and run.get("conclusion") != "success"
-              and not started(run)):
+        elif not started(run):
             continue
         between.append(run["id"])
     return {"sha": "", "run": "", "url": "", "between": between, "carry": []}
@@ -344,10 +354,17 @@ def self_test():
         got = baseline([newer(**change), good], "main", yes, started=idle)
         check(got["run"] == 1 and got["between"] == [], f"a never-started {change} is not 'between': {got}")
     asked = []
-    got = baseline([newer(status="in_progress", conclusion=None), newer(id=3), good], "main", yes,
-                   started=lambda run: asked.append(run["id"]) or False)
-    check(got["run"] == 3 and got["between"] == [2] and asked == [],
-          f"NEGATIVE CONTROL: an in-flight run and a success are never asked whether they started: {got} {asked}")
+    got = baseline([newer(id=3), good], "main", yes, started=lambda run: asked.append(run["id"]) or False)
+    check(got["run"] == 3 and asked == [], f"NEGATIVE CONTROL: a success is never asked whether it started: {got} {asked}")
+    # QUEUED / IN FLIGHT: the next merge's run pending in the shared concurrency group has no job —
+    # it published nothing and must not force a full build (Plugins 49794598004, 2026-12-16).
+    for change in [dict(status="queued", conclusion=None), dict(status="pending", conclusion=None),
+                   dict(status="waiting", conclusion=None), dict(status="in_progress", conclusion=None)]:
+        got = baseline([newer(**change), good], "main", yes, started=idle)
+        check(got["run"] == 1 and got["between"] == [], f"a {change['status']} run with no job is not 'between': {got}")
+    got = baseline([newer(status="in_progress", conclusion=None), good], "main", yes, started=lambda run: True)
+    check(got["run"] == 1 and got["between"] == [2],
+          "NEGATIVE CONTROL: an in-flight run that HAS started stays between (its toolchain is checked)")
     got = baseline([newer(conclusion="cancelled"), good], "main", yes, started=lambda run: True)
     check(got["between"] == [2], "NEGATIVE CONTROL: a cancelled run that DID start stays between")
 

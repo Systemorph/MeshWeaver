@@ -166,7 +166,8 @@ CI_PATH_PREFIXES = (".github/", "scripts/")
 # 🎯 OWNED ELSEWHERE — the CALLER's call, the same shape as a CI path (MeshWeaver.Plugins
 # Hosting/CiAffectedClosure.md → "Owned elsewhere"). A path in an EXISTING top-level dir that is no
 # node package, no no-op dir and none of these (they change how every build or gate RUNS, or are the
-# compiled half itself) is deferred to the caller's selector on a pull request: MeshWeaver.Plugins'
+# compiled half itself) is deferred to the caller's selector on a pull request and on a main push
+# narrowed by its publication (never on a publication-reach question): MeshWeaver.Plugins'
 # answers `[]` for `clients/` (ci.yml's `rn-app` leg) and for a dir another workflow's `paths` filter
 # claims, and ALL the moment any MSBuild file references the path; a selector that predates the rule
 # answers ALL for it, which is a FULL run here. Measured 2026-11-08 on MeshWeaver.Plugins #5177 (the
@@ -809,10 +810,17 @@ def decide(root: Path, lane: str, entries: list[dict], event: str, diff_range: s
             ci_files.append(f)
             report.append(f"  {f}  → a CI path — the caller's selector decides "
                           "(policy ci-paths-owe-no-module-leg)")
-        # 🎯 OWNED ELSEWHERE (see NOT_OWNABLE_TOPS): the caller's selector decides, on the same
-        # events as a CI path and never on a publication question.
+        # 🎯 OWNED ELSEWHERE (see NOT_OWNABLE_TOPS): the caller's selector decides — on a pull
+        # request AND on a main push narrowed by its publication (`--publication-base`), never on a
+        # publication REACH question. Unlike a CI path, an owned-elsewhere path is no build input by
+        # the selector's own test (no MSBuild file references it; it answers ALL the moment one
+        # does), so it cannot change a bundle's bytes and the push has nothing to cover for it.
+        # Measured 2026-12-16 on MeshWeaver.Plugins: push 49837432332 (five src/ files, an i18n
+        # catalog under clients/react, a script) packed and tested 45 of 45 bundles twice because
+        # `clients/react/src/i18n/*.json` was EVERYTHING here, while the change set narrowed the
+        # same push to 8 builds and the pull requests that carried the same i18n files packed 1.
         elif ("/" in f and top not in NOT_OWNABLE_TOPS and top not in packages
-              and (root / top).is_dir() and not publication_diff and not publication_reach):
+              and (root / top).is_dir() and not publication_reach):
             owned_files.append(f)
             report.append(f"  {f}  → {top}/ is no package — the caller's selector decides "
                           "(owned elsewhere)")
@@ -1162,6 +1170,42 @@ def self_test() -> int:
         check("a CI path on a main push narrowed by its publication is still FULL",
               result["scope"] == "full" and result["count"] == 2,
               f"scope={result['scope']} selected={result['selected']}")
+        # OWNED ELSEWHERE on the same publication-narrowed push: the selector's answer stands —
+        # `clients/` (a leg owns it) packs nothing beyond the history's own packages, `deploy/`
+        # (claimed by no lane in this fixture) is still ALL. The CI path above is reverted first.
+        git("rm", "-q", str(wf.relative_to(root)))
+        git("commit", "-qm", "drop the CI path again")
+        # A fresh baseline: the publication diff is the HISTORY union, so the CI-path commit above
+        # would keep any range from `base` full whatever this case is about.
+        base2 = git("rev-parse", "HEAD")
+        git("commit", "-q", "--allow-empty", "-m", "Alpha moves after the new baseline")
+        (root / "Alpha" / "index.json").write_text((root / "Alpha" / "index.json").read_text() + " ", encoding="utf-8")
+        git("commit", "-qam", "an Alpha change")
+        rx_file = root / "clients" / "react" / "src" / "i18n" / "strings.en.json"
+        rx_file.parent.mkdir(parents=True, exist_ok=True)
+        rx_file.write_text("{}\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "an i18n catalog under clients/")
+        result = _run(root, "modules", "push", None,
+                      extra=["--publication-base", base2, "--publishing"])
+        check("an owned-elsewhere path on a main push narrowed by its publication defers to the selector "
+              "(Plugins 49837432332: clients/ i18n packed 45 of 45)",
+              result["scope"] == "narrowed" and result["selected"] == ["Acme.Alpha"],
+              f"scope={result['scope']} selected={result['selected']} — {result['reason'][:120]}")
+        dep = root / "deploy" / "op" / "Dockerfile"
+        dep.parent.mkdir(parents=True, exist_ok=True)
+        dep.write_text("FROM scratch\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "a path no lane claims")
+        result = _run(root, "modules", "push", None,
+                      extra=["--publication-base", base2, "--publishing"])
+        check("NEGATIVE CONTROL: …a path the selector answers ALL for (deploy/, no lane claims it) keeps that push FULL",
+              result["scope"] == "full" and result["count"] == 2,
+              f"scope={result['scope']} — {result['reason'][:120]}")
+        git("rm", "-q", str(dep.relative_to(root)), str(rx_file.relative_to(root)))
+        git("commit", "-qm", "drop the owned-elsewhere paths again")
+        for owned in ("clients/react/src", "deploy/op"):   # `git rm` pruned the fixture's empty dirs
+            (root / owned).mkdir(parents=True, exist_ok=True)
         for event in ("schedule", "repository_dispatch", "workflow_dispatch"):
             result = _run(root, "modules", event, None, extra=["--publication-base", base])
             check(f"{event} ignores publication baseline", result["scope"] == "full")
