@@ -173,14 +173,17 @@ public class ARecreateRetiresTheReadOpenedOnTheDeletedNodeTest(ITestOutputHelper
         await Delete(path);
 
         var cache = (MeshNodeStreamCache)Mesh.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
-        using var factoryOpened = new SemaphoreSlim(0);
-        using var releaseFactory = new ManualResetEventSlim(false);
+        var factoryOpened = new AsyncSubject<Unit>();
+        // Polled by the parked factory under a bounded spin; set in the finally below so a failing
+        // assertion can never strand the worker.
+        var released = 0;
         cache.EntryFactoryOpenedForTest = p =>
         {
             if (!string.Equals(p, path, StringComparison.OrdinalIgnoreCase))
                 return;
-            factoryOpened.Release();
-            releaseFactory.Wait(TestTimeouts.Convergence);
+            factoryOpened.OnNext(Unit.Default);
+            factoryOpened.OnCompleted();
+            SpinWait.SpinUntil(() => Volatile.Read(ref released) != 0, TestTimeouts.Convergence);
         };
 
         using var delay = Storage.DelayNextBatchReadAnswer(path);
@@ -192,8 +195,9 @@ public class ARecreateRetiresTheReadOpenedOnTheDeletedNodeTest(ITestOutputHelper
             // The factory blocks on this thread-pool thread, inside the window the defect lives in.
             backgroundOpen = Task.Run(() => background = Read(path, out backgroundSubscription),
                 TestContext.Current.CancellationToken);
-            (await factoryOpened.WaitAsync(TestTimeouts.Convergence, TestContext.Current.CancellationToken))
-                .Should().BeTrue("the background read's entry factory opened its upstream to the deleted node");
+            await factoryOpened.Should().Within(TestTimeouts.Convergence)
+                .Emit("the background read's entry factory opened its upstream to the deleted node",
+                    TestContext.Current.CancellationToken);
             cache.EntryFactoryOpenedForTest = null;
             await delay.Arrivals.Should().Within(TestTimeouts.Convergence)
                 .Emit("the background read's route was decided while the node was gone",
@@ -205,7 +209,7 @@ public class ARecreateRetiresTheReadOpenedOnTheDeletedNodeTest(ITestOutputHelper
         }
         finally
         {
-            releaseFactory.Set();
+            Volatile.Write(ref released, 1);
         }
         await backgroundOpen!;
         using var _ = backgroundSubscription;
