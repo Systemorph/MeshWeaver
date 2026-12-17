@@ -1436,11 +1436,43 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 }
                 throw DisposedRead(path);
             }
+            // A recreate whose change event landed while this entry's factory was still running found
+            // the Lazy not yet created (RetireEntryOpenedOnDeletedAddress cannot block the change-feed
+            // publisher on lazy.Value) and left a mark on it instead (#8957). Without this check the
+            // entry would be published flagged OpenedOnDeletedAddress, unresolved and unfaulted, with
+            // nothing left to retire it, and the deleted incarnation's late "no node found" would end
+            // every reader attached to it. Every reader — the factory's own caller first — passes here.
+            if (_recreatedDuringConstruction.TryGetValue(lazy, out _) && IsStaleDeletedIncarnation(entry))
+            {
+                RetireStaleDeletedIncarnation(path, lazy);
+                continue;
+            }
             if (entry.TryTouch())
                 return entry;
             _streams.TryRemove(new KeyValuePair<string, Lazy<Entry>>(path, lazy));
         }
     }
+
+    /// <summary>
+    /// An entry opened on the path's deleted incarnation that has neither delivered a node nor received
+    /// its terminal — the only entry a recreate retires (see <see cref="RetireEntryOpenedOnDeletedAddress"/>).
+    /// </summary>
+    private static bool IsStaleDeletedIncarnation(Entry entry) =>
+        entry.OpenedOnDeletedAddress && !entry.IsResolved && !entry.IsFaulted;
+
+    /// <summary>
+    /// Read entries whose factory was still running when a non-delete change for their path was
+    /// published (#8957) — the recreate <see cref="RetireEntryOpenedOnDeletedAddress"/> could not apply
+    /// to an entry not yet built. Weakly keyed: a mark dies with its Lazy.
+    /// </summary>
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<Lazy<Entry>, object>
+        _recreatedDuringConstruction = new();
+
+    private static readonly object RecreateMark = new();
+
+    /// <summary>Test seam: runs inside <c>CreateEntry</c> after the upstream opened, before the
+    /// factory returns — the window in which a change event finds the entry's Lazy not yet created.</summary>
+    internal Action<string>? EntryFactoryOpenedForTest { get; set; }
 
     /// <summary>The terminal a read of <paramref name="path"/> receives once the cache is disposed.</summary>
     private static ObjectDisposedException DisposedRead(string path) =>
@@ -1622,6 +1654,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             disposal.Add(bookkeeping);
             disposal.Add(System.Reactive.Disposables.Disposable.Create(
                 () => CompleteNegativeProbeUnlessRetained(p, negativeClaim)));
+            EntryFactoryOpenedForTest?.Invoke(p);
             return entry;
         }
         catch
@@ -2077,10 +2110,33 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// <returns>True when this caller retired the entry.</returns>
     private bool RetireEntryOpenedOnDeletedAddress(string path)
     {
-        if (!_streams.TryGetValue(path, out var lazy) || !lazy.IsValueCreated)
+        // 🚨 A Lazy whose factory is still running reports !IsValueCreated, so a recreate landing in
+        // that window would be dropped here — blocking the change-feed publisher on lazy.Value is not an
+        // option. The Lazy is marked instead and GetEntry retires the entry once built (#8957).
+        if (!_streams.TryGetValue(path, out var lazy))
+            return false;
+        if (!lazy.IsValueCreated)
+        {
+            // Mark it for GetEntry, then look again: if the factory returned between the first look and
+            // the mark, its GetEntry may already have checked for the mark — retire it here instead.
+            _recreatedDuringConstruction.AddOrUpdate(lazy, RecreateMark);
+            if (!lazy.IsValueCreated)
+                return false;
+        }
+        return RetireStaleDeletedIncarnation(path, lazy);
+    }
+
+    /// <summary>
+    /// Retires <paramref name="lazy"/>'s entry when it is still the path's current one and was opened on
+    /// the deleted incarnation without resolving or faulting. Shared by the change-event path and the
+    /// read-side check in <see cref="GetEntry"/>.
+    /// </summary>
+    private bool RetireStaleDeletedIncarnation(string path, Lazy<Entry> lazy)
+    {
+        if (!lazy.IsValueCreated)
             return false;
         var stale = lazy.Value;
-        if (!stale.OpenedOnDeletedAddress || stale.IsResolved || stale.IsFaulted)
+        if (!IsStaleDeletedIncarnation(stale))
             return false;
 
         IReadOnlyList<ISynchronizationStream> detached;
