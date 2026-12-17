@@ -967,6 +967,53 @@ public static class PrebuiltAssemblySeeder
     }
 
     /// <summary>
+    /// 🚨 MeshWeaver#9045 — whether a fingerprint-mismatched bundle is merely SUPERSEDED: the
+    /// record already serves an adopted build verified on the live sources (its
+    /// <see cref="NodeTypeDefinition.AdoptedSourceFingerprint"/> equals
+    /// <paramref name="liveFingerprint"/>) and the offered bundle's module version is strictly
+    /// OLDER than that build's. Such a decline needs no action — the type already runs the newer,
+    /// matching build — so it is logged below Warning and without the rebake advice. Pure, so the
+    /// rule is pinned by a test rather than read out of an Rx pipeline. Anything it cannot decide
+    /// (an unparseable version, no adopted fingerprint) answers <c>false</c>: the Warning stays.
+    /// </summary>
+    /// <param name="observed">The owner's current definition.</param>
+    /// <param name="offeredModuleVersion">The bundle's recorded module version.</param>
+    /// <param name="liveFingerprint">The live source fingerprint.</param>
+    public static bool IsSupersededOffer(
+        NodeTypeDefinition observed, string? offeredModuleVersion, string? liveFingerprint)
+    {
+        ArgumentNullException.ThrowIfNull(observed);
+        if (string.IsNullOrEmpty(liveFingerprint)
+            || !string.Equals(observed.AdoptedSourceFingerprint, liveFingerprint, StringComparison.Ordinal))
+            return false;
+        return CompareVersionCore(offeredModuleVersion, observed.AdoptedModuleVersion) is < 0;
+    }
+
+    /// <summary>Compares the numeric MAJOR.MINOR.PATCH cores of two SemVer-ish strings; null when
+    /// either does not parse (a content hash, a word).</summary>
+    private static int? CompareVersionCore(string? left, string? right)
+    {
+        static Version? Core(string? v)
+        {
+            if (ModuleVersionCompatibility.MajorOf(v) is null)
+                return null;
+            var text = v!.Trim().TrimStart('v', 'V');
+            var end = text.IndexOfAny(['-', '+']);
+            if (end >= 0)
+                text = text[..end];
+            var parts = text.Split('.');
+            if (parts.Length > 3 || parts.Any(p => !int.TryParse(p, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out _)))
+                return null;
+            int Part(int i) => i < parts.Length ? int.Parse(parts[i], System.Globalization.CultureInfo.InvariantCulture) : 0;
+            return new Version(Part(0), Part(1), Part(2));
+        }
+        var l = Core(left);
+        var r = Core(right);
+        return l is null || r is null ? null : l.CompareTo(r);
+    }
+
+    /// <summary>
     /// 🚨 <b>How loudly the stale-adoption bound (Memex#668) is reported for one decline</b> — pure, so
     /// the level is pinned (<c>StaleBoundLogLevelTest</c>) rather than read out of an Rx pipeline.
     /// Called only for a bundle that is same-MAJOR but past the bound, i.e. one
@@ -1499,16 +1546,29 @@ public static class PrebuiltAssemblySeeder
                 moduleVersion, observed.CurrentModuleVersion, staleBound);
             var distance = StaleAdoptionBound.DescribeDistance(moduleVersion, observed.CurrentModuleVersion);
             var boundText = StaleAdoptionBound.DescribeBound(staleBound);
-            logger?.LogWarning(
-                "Prebuilt assembly for {NodeTypePath} DECLINED before writing (#2813): the bundle "
-                + "records source fingerprint {Producer} but the live sources are {Live} (bundle "
-                + "module version {Adopted}, current {Current}: {Verdict}; {Distance}, {Bound}) — the "
-                + "owner would not verify the adoption, so the live build's coordinates are left in "
-                + "place. Rebake this package to adopt again.",
-                nodeTypePath, producerFingerprint, liveFingerprint,
-                ModuleVersionCompatibility.Display(moduleVersion),
-                ModuleVersionCompatibility.Display(observed.CurrentModuleVersion), verdict,
-                distance, boundText);
+            // MeshWeaver#9045 — an offer OLDER than a build already verified on the live sources is
+            // superseded, not stale: nothing is wrong and nothing is to be done, so it is said at
+            // Debug and without the rebake advice (824 Warning lines in 6 h on the public
+            // instance, one per boot per type, each telling the reader to act).
+            if (IsSupersededOffer(observed, moduleVersion, liveFingerprint))
+                logger?.LogDebug(
+                    "Prebuilt assembly for {NodeTypePath} DECLINED before writing (#2813): the bundle "
+                    + "(module version {Offered}, source fingerprint {Producer}) is older than the build "
+                    + "already verified on the live sources ({Adopted}, {Live}) — superseded, nothing "
+                    + "to do.",
+                    nodeTypePath, ModuleVersionCompatibility.Display(moduleVersion), producerFingerprint,
+                    ModuleVersionCompatibility.Display(observed.AdoptedModuleVersion), liveFingerprint);
+            else
+                logger?.LogWarning(
+                    "Prebuilt assembly for {NodeTypePath} DECLINED before writing (#2813): the bundle "
+                    + "records source fingerprint {Producer} but the live sources are {Live} (bundle "
+                    + "module version {Adopted}, current {Current}: {Verdict}; {Distance}, {Bound}) — the "
+                    + "owner would not verify the adoption, so the live build's coordinates are left in "
+                    + "place. Rebake this package to adopt again.",
+                    nodeTypePath, producerFingerprint, liveFingerprint,
+                    ModuleVersionCompatibility.Display(moduleVersion),
+                    ModuleVersionCompatibility.Display(observed.CurrentModuleVersion), verdict,
+                    distance, boundText);
             // Memex#668 — a version-compatible bundle further behind the live source than the
             // stale-adoption bound is NOT adopted as the last build either: same MAJOR is not a
             // licence to serve an arbitrarily old program. The decline line above already names
