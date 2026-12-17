@@ -96,7 +96,7 @@ public abstract class PullRequestDraftPageTestBase(ITestOutputHelper output) : M
             Content = content,
         };
         await Mesh.ServiceProvider.GetRequiredService<IMeshService>()
-            .CreateNode(node).Take(1).Timeout(Budget).ToTask(ct);
+            .CreateNode(node).Take(1).Timeout(Budget).Await(ct);
     }
 
     /// <summary>Opens the draft node's <c>Overview</c> area as the Space's Admin.</summary>
