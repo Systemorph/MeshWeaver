@@ -2674,8 +2674,79 @@ public partial class MeshOperations
         MarkdownContent md => md.Content,
         CodeConfiguration code => code.Code,
         string s => s,
-        _ => null
+        _ => UntypedMarkdownSource(node)?.Text
     };
+
+    /// <summary>
+    /// The keys an untyped Markdown payload has been measured to carry its text under when it lacks
+    /// the declared <c>content</c> member. <see cref="MarkdownContent"/> refuses to bind such a payload
+    /// (Systemorph/MeshWeaver#4600), so the node stays an untyped <see cref="JsonElement"/> for good.
+    /// </summary>
+    private static readonly string[] LegacyMarkdownBodyKeys = ["body", "markdown", "text"];
+
+    /// <summary>
+    /// Reads the text of a Markdown node whose content arrived UNTYPED — a <see cref="JsonElement"/>
+    /// or <see cref="JsonObject"/> written without <c>$type</c> (Systemorph/MeshWeaver#9331). Such a
+    /// node read as "not editable text" and EditContent refused it, although its text was right there:
+    /// the stored <c>content</c> member, or — for a page created before create refused it — exactly one
+    /// of <see cref="LegacyMarkdownBodyKeys"/>. Answers null for any other node type, for a payload
+    /// that is not an object, and when no key or more than one legacy key carries a string (which one
+    /// is the body would be a guess).
+    /// </summary>
+    /// <param name="node">The node as read.</param>
+    /// <returns>The member that holds the text, the text, and the payload as a mutable object.</returns>
+    internal static (string Key, string Text, JsonObject Payload)? UntypedMarkdownSource(MeshNode node)
+    {
+        if (!string.Equals(node.NodeType, MarkdownNodeType.NodeType, StringComparison.OrdinalIgnoreCase))
+            return null;
+        var payload = node.Content switch
+        {
+            JsonElement { ValueKind: JsonValueKind.Object } element => JsonNode.Parse(element.GetRawText()) as JsonObject,
+            JsonObject obj => obj.DeepClone() as JsonObject,
+            _ => null
+        };
+        if (payload is null)
+            return null;
+        if (TextMember(payload, "content") is { } declared)
+            return ("content", declared, payload);
+        var legacy = LegacyMarkdownBodyKeys
+            .Select(key => (Key: key, Text: TextMember(payload, key)))
+            .Where(candidate => candidate.Text is not null)
+            .ToArray();
+        return legacy.Length == 1 ? (legacy[0].Key, legacy[0].Text!, payload) : null;
+
+        static string? TextMember(JsonObject obj, string key)
+            => obj.TryGetPropertyValue(key, out var value)
+               && value is JsonValue v && v.TryGetValue<string>(out var text)
+                ? text
+                : null;
+    }
+
+    /// <summary>
+    /// Types an untyped Markdown payload to <see cref="MarkdownContent"/> with <paramref name="text"/>
+    /// as its source: the member that held the text is replaced by the declared <c>content</c>, every
+    /// declared member the payload carried (authors, tags, abstract, …) is kept, and anything that
+    /// still does not bind falls back to a record holding only the text — the text is what the edit
+    /// is about, and it must never be lost to a stray member.
+    /// </summary>
+    private static MarkdownContent TypeUntypedMarkdown((string Key, string Text, JsonObject Payload) source, string text)
+    {
+        var payload = source.Payload;
+        payload.Remove(source.Key);
+        payload.Remove("$type");
+        payload["content"] = text;
+        try
+        {
+            return payload.Deserialize<MarkdownContent>(UntypedMarkdownReadOptions)
+                   ?? new MarkdownContent { Content = text };
+        }
+        catch (JsonException)
+        {
+            return new MarkdownContent { Content = text };
+        }
+    }
+
+    private static readonly JsonSerializerOptions UntypedMarkdownReadOptions = new(JsonSerializerDefaults.Web);
 
     /// <summary>
     /// The pure anchored-edit transition (#1716): extracts the text from the LIVE node, verifies
@@ -2704,6 +2775,10 @@ public partial class MeshOperations
         {
             MarkdownContent md => WithRerenderedMarkdown(live, md, newFull),
             CodeConfiguration code => live with { Content = code with { Code = newFull } },
+            // An untyped Markdown payload (#9331) is written back TYPED, its text under the declared
+            // member — so the edit also repairs the page the portal could not display.
+            _ when UntypedMarkdownSource(live) is { } untyped
+                => WithRerenderedMarkdown(live, TypeUntypedMarkdown(untyped, newFull), newFull),
             _ => live with { Content = newFull },
         };
     }
