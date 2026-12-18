@@ -4526,7 +4526,11 @@ public static class DataExtensions
 
         var slashIndex = remainingPath.IndexOf('/');
 
-        // Single segment: a file in the default "content" collection, or the name of a collection to list.
+        // Single segment: a file in the default "content" collection, the name of a collection to list,
+        // or a FOLDER at the root of the default collection (#9535). The folder arm comes LAST, so it
+        // only ever turns a former "not found" into a listing: it never shadows a file or a named
+        // collection. It accepts a NON-EMPTY listing only — a blob store has no folders, so an absent
+        // prefix lists empty, and that must still answer "not found" rather than an empty folder.
         if (slashIndex < 0)
         {
             var single = remainingPath;
@@ -4534,7 +4538,13 @@ public static class DataExtensions
                 .SelectMany(fileResult => fileResult.Error == null
                     ? Observable.Return(fileResult)
                     : ListCollectionItems(hub, single, "/")
-                        .Select(listResult => listResult.Error == null ? listResult : fileResult));
+                        .SelectMany(listResult => listResult.Error == null
+                            ? Observable.Return(listResult)
+                            : ListCollectionItems(hub, DefaultContentCollectionName, "/" + single)
+                                .Select(folderResult => folderResult.Error == null
+                                    && folderResult.Data is System.Collections.ICollection { Count: > 0 }
+                                        ? folderResult
+                                        : fileResult)));
         }
 
         var (namedCollection, namedFile) = SplitContentCollectionSegment(remainingPath, slashIndex);
