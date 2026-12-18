@@ -4539,7 +4539,7 @@ public static class MeshExtensions
                 : null
         };
 
-        void PostFailed(string error, NodeDeletionRejectionReason reason, ImmutableList<LogMessage> logMessages, ImmutableList<string>? affected = null)
+        void PostFailed(string error, NodeDeletionRejectionReason reason, ImmutableList<LogMessage> logMessages, ImmutableList<string>? affected = null, int removedBeforeFailure = 0)
         {
             var failLog = baseActivity with
             {
@@ -4549,7 +4549,11 @@ public static class MeshExtensions
                 Status = ActivityStatus.Failed
             };
             hub.Post(
-                DeleteNodeResponse.Fail(error, reason) with { Log = failLog },
+                DeleteNodeResponse.Fail(error, reason) with
+                {
+                    Log = failLog,
+                    RemovedBeforeFailure = removedBeforeFailure
+                },
                 o => o.ResponseFor(request));
         }
 
@@ -5209,6 +5213,15 @@ public static class MeshExtensions
                                                         SnapshotProgress().Contains(path, StringComparer.OrdinalIgnoreCase),
                                                         request.AccessContext, budget, logger, recentlyDeleted)
                                                     .Select(_ => deletedPaths))
+                                            // 🚨 LAST, after the seal release (whose Committed outcome
+                                            // tombstones the root once more): a path the delete marked that
+                                            // a read-only provider still serves keeps no tombstone (#9095).
+                                            .SelectMany(deletedPaths => WithdrawTombstonesStillServed(
+                                                    storage, recentlyDeleted,
+                                                    collected.ToDelete.Concat(deletedPaths).Append(path)
+                                                        .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase),
+                                                    meshHub.JsonSerializerOptions, logger)
+                                                .Select(_ => deletedPaths))
                                             .Do(deletedPaths =>
                                             {
                                                 var messages = collectedMessages.ToImmutable();
@@ -5401,7 +5414,8 @@ public static class MeshExtensions
                                     ("path", path), ("count", removedFirst.Count)));
                         PostFailed(tornNote is null ? conflictMsg : $"{conflictMsg} {tornNote}",
                             NodeDeletionRejectionReason.Conflict, conflictLog,
-                            removedFirst.IsEmpty ? ImmutableList.Create(path) : removedFirst);
+                            removedFirst.IsEmpty ? ImmutableList.Create(path) : removedFirst,
+                            removedFirst.Count);
                         return;
                     }
                     var stage = ex.Data[DeleteStageDataKey] as string ?? "unattributed";
@@ -5576,27 +5590,50 @@ public static class MeshExtensions
                     // A delete that failed AFTER removing nodes has left a torn subtree. The caller is told so
                     // in so many words, with the one fact it needs next: the delete is idempotent, so asking
                     // again is meaningful and removes the rest (#6351).
-                    var tornSubtreeNote = partial.Count > 0
+                    // A permission denial is a DECISION, and asking again changes nothing (#6351), so it
+                    // carries no retry advice; its torn state is still counted on the response
+                    // (RemovedBeforeFailure) and logged loudly above as MID-COMMIT.
+                    var tornSubtreeNote = partial.Count > 0 && !isUnauthorized
                         ? $" {partial.Count} node(s) under '{path}' were already removed before this failure, "
                           + "so the subtree is partially deleted; the delete is idempotent - retrying it is "
                           + "meaningful and removes what is left."
                         : string.Empty;
-                    var tornLeafNote = leafReason == NodeDeletionRejectionReason.Unavailable
-                        ? tornSubtreeNote
-                        : string.Empty;
-                    if ((isTimeout && tornSubtreeNote.Length > 0) || tornLeafNote.Length > 0)
+                    // 🚨 EVERY torn failure says so — not only a timeout and a leaf that answered
+                    // Unavailable (#8993). Until this, a failure classified `unexpected` (a leaf's own
+                    // refusal, a drain that never emptied), a mid-cascade not-found and a mid-commit
+                    // denial removed nodes and answered without a word about it: the activity carried
+                    // no partialRetriable record, the response text named only the last fault, and an
+                    // InvalidOperationException mapped to ValidationFailed — which IMeshService.DeleteNode
+                    // turns into an "access denied" exception. The subtree was left half-deleted with
+                    // nothing telling its caller to finish it. (A denial is the one exception, above.) A bottom-up delete removes the root
+                    // LAST, so a torn subtree always still has its root, and the delete is idempotent:
+                    // the record below plus RemovedBeforeFailure is the resumable state.
+                    if (tornSubtreeNote.Length > 0)
                         failMsgs = failMsgs.Add(
                             new LogMessage(tornSubtreeNote.Trim(), LogLevel.Warning)
                                 .WithKey("activity.delete.partialRetriable",
                                     ("path", path), ("count", partial.Count)));
+                    var classifiedReason = isTimeout || isCancelled
+                        // 🚨 A stage that ran out of time DECIDED nothing — it is an
+                        // availability failure, and Unknown said neither that nor anything
+                        // else (#1198). Same vocabulary as NodeRejectionReason.Unavailable and
+                        // CompilationStatus.Unavailable: fail-closed, but stop implying the
+                        // content was judged. A cancellation decided nothing either (#2182).
+                        ? NodeDeletionRejectionReason.Unavailable
+                        : (dfxReason
+                            ?? leafReason
+                            ?? (isNotFound
+                                ? NodeDeletionRejectionReason.NodeNotFound
+                                : (ex is InvalidOperationException
+                                    ? NodeDeletionRejectionReason.ValidationFailed
+                                    : NodeDeletionRejectionReason.Unknown)));
                     PostFailed(
-                        isTimeout
+                        (isTimeout
                             // The stage detail rides along so the CALLER sees it too — the response
                             // is what a user, an agent or a test reads, and "exceeded 30s" alone is
                             // exactly as unreadable there as it was in the log.
                             ? $"Delete of '{path}' exceeded {budget.TotalSeconds:0}s timeout "
                               + $"in stage '{stage}': {ex.Message}"
-                              + tornSubtreeNote
                             : (isCancelled
                                 ? cancelledMessage
                                 : (isNotFound
@@ -5607,23 +5644,11 @@ public static class MeshExtensions
                                         // leaf's own classified refusal) — no "Unexpected error:"
                                         // prefix, which would misdescribe a classified outcome.
                                         ? ex.Message
-                                        : $"Unexpected error: {ex.Message}"))) + tornLeafNote,
-                        isTimeout || isCancelled
-                            // 🚨 A stage that ran out of time DECIDED nothing — it is an
-                            // availability failure, and Unknown said neither that nor anything
-                            // else (#1198). Same vocabulary as NodeRejectionReason.Unavailable and
-                            // CompilationStatus.Unavailable: fail-closed, but stop implying the
-                            // content was judged. A cancellation decided nothing either (#2182).
-                            ? NodeDeletionRejectionReason.Unavailable
-                            : (dfxReason
-                                ?? leafReason
-                                ?? (isNotFound
-                                    ? NodeDeletionRejectionReason.NodeNotFound
-                                    : (ex is InvalidOperationException
-                                        ? NodeDeletionRejectionReason.ValidationFailed
-                                        : NodeDeletionRejectionReason.Unknown))),
+                                        : $"Unexpected error: {ex.Message}")))) + tornSubtreeNote,
+                        TornDeleteRejectionReason(classifiedReason, partial.Count),
                         failMsgs,
-                        partial.ToImmutableList());
+                        partial.ToImmutableList(),
+                        partial.Count);
                 });
 
         return request.Processed();
@@ -5703,6 +5728,26 @@ public static class MeshExtensions
                 $"the storage enumeration of the subtree under '{path}' did not answer within "
                 + $"{timeout.TotalSeconds:0}s"));
     }
+
+    /// <summary>
+    /// The rejection reason a failed delete answers once <paramref name="removedBeforeFailure"/> nodes
+    /// had already left storage (#8993). A torn subtree is not a validation verdict: an
+    /// <see cref="InvalidOperationException"/> that reached the error arm used to answer
+    /// <see cref="NodeDeletionRejectionReason.ValidationFailed"/>, which <c>IMeshService.DeleteNode</c>
+    /// surfaces as an access-denied exception, and <see cref="NodeDeletionRejectionReason.Unknown"/>
+    /// says nothing. Both become <see cref="NodeDeletionRejectionReason.ChildDeletionFailed"/> — part
+    /// of the subtree could not be deleted, so the parent (removed last) was kept. Every other
+    /// classified reason (a denial, an availability failure, a mid-cascade not-found, a leaf's own
+    /// verdict) is a fact about the cause and is kept as it is.
+    /// </summary>
+    /// <param name="classified">The reason the failure classified to on its own.</param>
+    /// <param name="removedBeforeFailure">How many nodes the operation removed before it failed.</param>
+    internal static NodeDeletionRejectionReason TornDeleteRejectionReason(
+        NodeDeletionRejectionReason classified, int removedBeforeFailure)
+        => removedBeforeFailure > 0
+           && classified is NodeDeletionRejectionReason.ValidationFailed or NodeDeletionRejectionReason.Unknown
+            ? NodeDeletionRejectionReason.ChildDeletionFailed
+            : classified;
 
     /// <summary>
     /// Why a row-only delete (<see cref="DeleteNodeRequest.KeepDescendants"/>) of
@@ -6054,6 +6099,47 @@ public static class MeshExtensions
                     });
             });
     }
+
+    /// <summary>
+    /// 🚨 The delete's counterpart of <see cref="TombstoneWhatNoProviderServes"/> (#9095). The delete pass
+    /// tombstones every planned path BEFORE its fan-out — on purpose: the fan-out activates each leaf's hub,
+    /// and that activation's save would otherwise resurrect the row. But "its writable copies were removed"
+    /// is not "it is gone": <c>PersistenceService.FindDeleteBlockingProvider</c> allows deleting a writable
+    /// OVERRIDE of read-only content (a db-synced copy of a shipped node), and the read-only original goes on
+    /// being served at the same path. Once the delete is VERIFIED drained, the marks on the paths some
+    /// provider still serves are withdrawn — asked in ONE batched read (<see cref="IStorageAdapter.ReadMany"/>,
+    /// every provider that serves reads) — so the served original is not hidden as <c>DeleteInProgress</c>
+    /// for the tombstone's lifetime. Only a LIVE mark is withdrawn
+    /// (<see cref="RecentlyDeletedRegistry.Withdraw"/>); a re-create's supersede stands. When the read fails,
+    /// the marks stand and the failure is named at Warning — the state before this withdrawal existed.
+    /// </summary>
+    internal static IObservable<System.Reactive.Unit> WithdrawTombstonesStillServed(
+        IStorageAdapter storage,
+        RecentlyDeletedRegistry? registry,
+        IReadOnlyCollection<string> marked,
+        JsonSerializerOptions options,
+        ILogger logger)
+        => registry is null || marked.Count == 0
+            ? Observable.Return(System.Reactive.Unit.Default)
+            : Observable.Defer(() => storage.ReadMany(marked, options))
+                .Select(node => node.Path)
+                .ToList()
+                .Select(served =>
+                {
+                    var withdrawn = served.Count(registry.Withdraw);
+                    if (withdrawn > 0)
+                        logger.LogInformation(
+                            "[DeleteNode] {Count} deleted path(s) are still served by a read-only provider "
+                            + "(e.g. '{Path}'); their delete tombstones are withdrawn", withdrawn, served[0]);
+                    return System.Reactive.Unit.Default;
+                })
+                .Catch((Exception ex) =>
+                {
+                    logger.LogWarning(ex,
+                        "[DeleteNode] whether the {Count} deleted path(s) are still served could not be "
+                        + "established; their delete tombstones stand until they expire", marked.Count);
+                    return Observable.Return(System.Reactive.Unit.Default);
+                });
 
     /// <summary>
     /// Bottom-up traversal of the path set via <see cref="HierarchicalPathDeletion"/>.

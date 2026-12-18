@@ -351,6 +351,37 @@ public class AnIgnorePatternRetiresWhatTheSyncImportedTest(ITestOutputHelper out
     }
 
     /// <summary>
+    /// #8960: an imported NodeType definition EDITED on the server and then put under an Ignore
+    /// pattern is kept by the conflict policy (a protected server edit), so it is no longer a prune
+    /// candidate — while its unchanged <c>Source/</c> and <c>Test/</c> still are. The retired-ancestor
+    /// guard never sees the definition, so without this step the sources were deleted and the kept
+    /// type had nothing to compile against. Negative controls: a kept NON-NodeType node protects no
+    /// subtree, a sibling folder of the type is not its sources, and an unrelated retired node leaves.
+    /// </summary>
+    [Fact]
+    public void AnEditedNodeTypeDefinitionKeptByThePolicy_KeepsItsSourcesAndTests()
+    {
+        var widget = new MeshNode("Widget", "Sp") { NodeType = MeshNode.NodeTypePath };
+        var body = new MeshNode("Body", "Sp/Widget/Source") { NodeType = "Code" };
+        var test = new MeshNode("Spec", "Sp/Widget/Test") { NodeType = "Code" };
+        var notes = new MeshNode("Notes", "Sp/Widget") { NodeType = "Markdown" };
+        var sourcesLookalike = new MeshNode("Body", "Sp/WidgetX/Source") { NodeType = "Code" };
+        var page = new MeshNode("Page", "Sp") { NodeType = "Markdown" };
+        var pageChild = new MeshNode("Child", "Sp/Page/Source") { NodeType = "Markdown" };
+        var plain = new MeshNode("Other", "Sp") { NodeType = "Markdown" };
+
+        var result = StaticRepoImporter.WithoutSourcesOfKeptNodeTypes(
+            [body, test, notes, sourcesLookalike, pageChild, plain], [widget, page]);
+
+        string.Join(", ", result.Select(n => n.Path)).Should().Be(
+            "Sp/Widget/Notes, Sp/WidgetX/Source/Body, Sp/Page/Source/Child, Sp/Other",
+            "only the kept DEFINITION's Source/ and Test/ stay with it; everything else is pruned as before");
+
+        StaticRepoImporter.WithoutSourcesOfKeptNodeTypes([body, test], [])
+            .Should().HaveCount(2, "nothing kept, nothing spared");
+    }
+
+    /// <summary>
     /// Review on #7641: the retired-ancestor guard must not run BEFORE the conflict policy. In a
     /// bidirectional Space an imported <c>Other</c> edited on the server, with a mesh-created
     /// <c>Other/Local</c> beneath it, is kept by the guard either way — but if the guard drops it from
