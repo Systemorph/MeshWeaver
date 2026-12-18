@@ -640,8 +640,10 @@ public static class MeshDataSourceExtensions
         // one (PendingOwnSave.Enqueue): an older write still in flight can never land AFTER a newer
         // one — or after the dispose flush, which joins the same queue — and roll the row back. The
         // outcome was handled above; the queue only carries the settle, so nothing is swallowed.
+        // A sampled write is a whole snapshot: when a newer one is already queued behind it, its turn
+        // is skipped (PendingOwnSave.Enqueue — MeshWeaver#9034).
         if (pending is not null)
-            pending.Enqueue(() => write);
+            pending.Enqueue(() => write, supersedableAtVersion: node.Version);
         else
             write.Subscribe(_ => { }, _ => { });
     }
@@ -1193,7 +1195,8 @@ public static class MeshDataSourceExtensions
         // to take by ref (CS0420).
         private MeshNode? requested;
         // The settle of the most recently QUEUED store write (one Unit once it terminates, either
-        // way). Swapped with Interlocked.Exchange, so concurrent enqueuers still form one chain.
+        // way). Swapped under queueGate together with the write's ticket, so concurrent enqueuers
+        // still form one chain and a later ticket is always a later turn.
         private IObservable<Unit> lastWrite = Observable.Return(Unit.Default);
 
         /// <summary>Latest own-node state that passed the sampler's gates (candidate for save).</summary>
@@ -1270,7 +1273,24 @@ public static class MeshDataSourceExtensions
         /// </summary>
         /// <param name="write">The cold write; invoked when its turn comes.</param>
         /// <returns>The write's outcome, replayed.</returns>
-        public IObservable<Unit> Enqueue(Func<IObservable<Unit>> write)
+        /// <remarks><para>When <paramref name="supersedableAtVersion"/> is given, the write is SKIPPED at
+        /// its turn if a later supersedable write of a state at least as new is queued behind it.</para>
+        /// <para>🚨 <b>Why.</b> The sampler enqueues one write per sampled state (every 200 ms while the
+        /// node changes), and the store runs one partition's writes one at a time on a serial lane. When
+        /// the lane is slower than the node changes — a hot agent thread on a loaded database — this
+        /// node's queue grows by one full-row write per sample, and every one of them ran, in order,
+        /// though each is a whole snapshot that the next one replaces. On control (MeshWeaver#9034)
+        /// thread nodes reached queue depths in the hundreds: the database spent its CPU writing states
+        /// nobody would read, and each pod shutdown failed the whole backlog — one Error line per queued
+        /// version, 94,042 of them in eight hours. A skipped write's state is covered by the write that
+        /// superseded it, and the dispose flush still writes whatever was not persisted.</para>
+        ///
+        /// <para>The condition is deliberately narrow: only a later write at the same or a higher
+        /// <see cref="MeshNode.Version"/> supersedes (a deferred re-post of an OLDER state never skips a
+        /// newer one), and the dispose flush is never supersedable.</para></remarks>
+        /// <param name="supersedableAtVersion">The version of the state this write persists, or null for
+        /// a write that must always run. A skipped write completes without a value.</param>
+        public IObservable<Unit> Enqueue(Func<IObservable<Unit>> write, long? supersedableAtVersion = null)
         {
             var outcome = new ReplaySubject<Unit>();
             var settled = outcome
@@ -1278,10 +1298,44 @@ public static class MeshDataSourceExtensions
                 .Where(n => n.Kind != NotificationKind.OnNext)
                 .Select(_ => Unit.Default)
                 .Take(1);
-            var previous = Interlocked.Exchange(ref lastWrite, settled);
-            previous.IgnoreElements().Concat(Observable.Defer(write)).Subscribe(outcome);
+            IObservable<Unit> previous;
+            long ticket;
+            // Ticket and chain position are taken together, so a later ticket is always a later turn.
+            lock (queueGate)
+            {
+                ticket = ++enqueued;
+                if (supersedableAtVersion is { } queuedVersion
+                    && (newestSupersedable is not { } newest || queuedVersion >= newest.Version))
+                    newestSupersedable = (ticket, queuedVersion);
+                previous = lastWrite;
+                lastWrite = settled;
+            }
+            var turn = Observable.Defer(() =>
+            {
+                if (supersedableAtVersion is { } version && IsSuperseded(ticket, version))
+                {
+                    Interlocked.Increment(ref skippedWrites);
+                    return Observable.Empty<Unit>();
+                }
+                return write();
+            });
+            previous.IgnoreElements().Concat(turn).Subscribe(outcome);
             return outcome;
         }
+
+        private bool IsSuperseded(long ticket, long version)
+        {
+            lock (queueGate)
+                return newestSupersedable is { } newest && newest.Ticket > ticket && newest.Version >= version;
+        }
+
+        private readonly object queueGate = new();
+        private long enqueued;
+        private (long Ticket, long Version)? newestSupersedable;
+        private long skippedWrites;
+
+        /// <summary>How many queued writes were skipped because a newer queued state superseded them.</summary>
+        public long SkippedWrites => Interlocked.Read(ref skippedWrites);
 
         /// <summary>The latest gated state whose save was never dispatched — or null when
         /// everything the sampler saw has a dispatched save. Reference identity is exact
