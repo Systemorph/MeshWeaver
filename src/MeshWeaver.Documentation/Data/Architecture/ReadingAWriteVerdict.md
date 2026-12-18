@@ -168,6 +168,28 @@ and replays the write's own outcome to its caller. The queue is a chain of eager
 `ReplaySubject`s — the `IoPoolExtensions.Run` shape — so no connection handle is left unowned, and the
 flush joins it simply by being the last entry. Pinned by `OwnWritesAreSerializedTest` (same file).
 
+**A queued sampled write that a newer queued state supersedes is skipped (#9034).** Serial order
+has a cost when the store is slower than the node changes. The sampler queues one whole-row write per
+sampled state, every 200 ms while the node changes, and the PostgreSQL adapter runs one partition's
+writes one at a time on a serial lane. Under that load the queue grew by one write per sample, and
+every write ran in order, although each is a whole snapshot that the next one replaces.
+
+On the control instance (2026-12-17, 11:00–15:15Z), agent thread nodes under one partition reached
+queue depths in the hundreds. The database spent its CPU on states nobody would read. Each pod
+shutdown then failed the whole backlog, each queued write with
+`ObjectDisposedException: Write lane … was disposed before this write's turn`. That produced one
+`[SaveMeshNode] … FAILED — … A newer save of this node already superseded it.` Error per queued
+version: 94,042 of 94,711 such lines in eight hours, in bursts that match the pod shutdowns.
+
+`PendingOwnSave.Enqueue` now takes the version a sampled write persists. At its turn, a write is
+skipped when a LATER queued write of a state at least as new exists. The skipped state is covered by
+that later write, and the dispose flush still writes whatever was not persisted. The rule is narrow on
+purpose:
+- a later re-post of an OLDER state never supersedes a newer one;
+- the dispose flush is never supersedable.
+
+Pinned by `SupersededOwnWritesAreSkippedTest` (same file).
+
 **The dispose flush reads the store, not only what the sampler saw.** The sampler tracks what the
 REDUCED own-node stream emits, and that stream lives on its own `sync/` hub, beside the MeshNode
 store's `sync/` hub. An own write is an `UpdateStreamRequest` queued on the store's hub, and the
