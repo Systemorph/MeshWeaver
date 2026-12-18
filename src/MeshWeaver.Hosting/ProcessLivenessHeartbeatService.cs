@@ -254,13 +254,15 @@ internal sealed class ProcessLivenessHeartbeatService(
     /// Runs on the capture's own dedicated thread — never a pool worker, which the stall holds — and
     /// never throws: a capture that fails is reported IN the line, so the stall is still named.
     /// </summary>
-    private static string DescribeStall(ProcessLivenessReading reading, IThreadPoolWorkerStacks? workerStacks)
+    internal static string DescribeStall(ProcessLivenessReading reading, IThreadPoolWorkerStacks? workerStacks)
     {
         // The queue is read BEFORE the dump: the dump suspends the process, and the backlog the census
         // names is the one the stall is measured against (MeshWeaver#5388).
         var census = ThreadPoolQueueCensus.Take();
         if (workerStacks is null)
             return ThreadPoolStall.Describe(reading, null, null, census: census);
+        if (ThreadPoolStall.StackCaptureRefusal(reading.Current.HeapBytes) is { } refusal)
+            return ThreadPoolStall.Describe(reading, null, refusal, census: census);
         try
         {
             var stacks = workerStacks.CaptureStacks();
@@ -273,12 +275,14 @@ internal sealed class ProcessLivenessHeartbeatService(
     }
 
     /// <summary>The queue-delay counterpart of <see cref="DescribeStall"/>; same thread, same never-throw rule.</summary>
-    private static string DescribeQueueDelay(
+    internal static string DescribeQueueDelay(
         ProcessLivenessSample sample, TimeSpan wait, IThreadPoolWorkerStacks? workerStacks)
     {
         var census = ThreadPoolQueueCensus.Take();
         if (workerStacks is null)
             return ThreadPoolStall.DescribeQueueDelay(sample, wait, null, null, census: census);
+        if (ThreadPoolStall.StackCaptureRefusal(sample.HeapBytes) is { } refusal)
+            return ThreadPoolStall.DescribeQueueDelay(sample, wait, null, refusal, census: census);
         try
         {
             var stacks = workerStacks.CaptureStacks();
