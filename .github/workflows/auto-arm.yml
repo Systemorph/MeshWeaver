@@ -22,14 +22,14 @@
 # arm racing a push is refused by GitHub rather than landing on the wrong head).
 #
 # 🚨 THIS FILE IS THE FLEET'S ONLY COPY OF THE LANE. It runs directly here on
-# `pull_request_target`, and every OTHER repo in the fleet reaches it through `workflow_call` with
+# `pull_request` (see the trigger below for why not `pull_request_target`), and every OTHER repo in the fleet reaches it through `workflow_call` with
 # a caller that forwards the App credential and nothing else. The callers did not change when the
 # arming moved: they still forward `[opened, reopened, ready_for_review, synchronize]`, and the job
 # below simply runs on `synchronize` only. (Deliberately no list of repo names here:
 # `gh search code --owner Systemorph "auto-arm.yml@"` answers who calls it.)
 #
 # 🚨 The `workflow_call` secrets are named `MESHWEAVER_APP_ID` / `MESHWEAVER_APP_PRIVATE_KEY` — the
-# SAME names as the repository secrets the direct `pull_request_target` trigger reads, so
+# SAME names as the repository secrets the direct `pull_request` trigger reads, so
 # `secrets.MESHWEAVER_APP_ID` resolves correctly in BOTH modes. A caller passes them explicitly —
 # never `secrets: inherit`, which would hand this lane every secret the calling repo owns.
 #
@@ -58,9 +58,20 @@
 name: Disarm auto-merge on push
 
 on:
-  pull_request_target:
+  # 🚨 `pull_request`, NOT `pull_request_target`, on THIS repository. GitHub restricts
+  # `pull_request_target` on PUBLIC repositories by default (https://gh.io/securely-using-pull_request_target),
+  # and this repository is public: every run of this lane here ended `startup_failure` with that
+  # annotation from 2026-12-10 16:31Z on (the last green run was 2026-10-30), so nothing in core
+  # was disarmed on a push for a week and nobody saw it, because a startup failure posts no check.
+  # The lane checks out no pull-request code and only reads and writes the pull request through an
+  # App token, so it never needed the base-trusted event: on `pull_request` a branch of this
+  # repository gets the repository secrets and the disarm runs. A FORK's push gets no secrets, so
+  # its run reds at the credential step — loudly, never silently — and an unreviewed fork head is
+  # still held by the required review-answered verdict, which is per head. The private satellites
+  # are unaffected (the restriction is for public repositories) and keep `pull_request_target`.
+  pull_request:
     types: [opened, reopened, ready_for_review, synchronize]
-  # The satellites' entry point. A caller keeps the SAME `pull_request_target` trigger and one job
+  # The satellites' entry point. A caller keeps its own `pull_request_target` trigger and one job
   # that `uses:` this file — so `github.event` inside is the caller's pull-request event, and
   # `github.repository` / `github.event.repository.name` are the CALLING repository.
   workflow_call:
@@ -91,8 +102,9 @@ jobs:
     timeout-minutes: 10
     # Only a PUSH invalidates a review, so only `synchronize` has anything to do; the other forwarded
     # actions skip. Forks are NOT skipped: a maintainer can arm a reviewed fork PR by hand, and
-    # GitHub keeps that arm across the contributor's next push. This `pull_request_target` job runs
-    # only the trusted base workflow and checks out no fork code, so disarming a fork PR is safe.
+    # GitHub keeps that arm across the contributor's next push. In a caller (`pull_request_target`)
+    # the job disarms a fork PR; here (`pull_request`) a fork's run has no App secret and reds at
+    # the credential step, which names what happened. The job checks out no pull-request code.
     if: github.event.action == 'synchronize'
     steps:
       - name: The App credential, or a red run naming what to provision
@@ -125,19 +137,49 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      # 🚨 A PUSH INVALIDATES THE REVIEW. Read with REST; `--disable-auto` is the GraphQL mutation,
-      # which has no REST form. Read back afterwards: an exit code is the command's opinion, the
-      # pull request's `auto_merge` field is the evidence.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # The decision is the platform's predicate, read from the platform's DEFAULT branch (no `ref:`),
+      # never from the pull request's tree — the same sparse checkout the arm job below uses.
+      - name: Check out the platform's review-answered predicate
+        uses: actions/checkout@v7
+        with:
+          repository: Systemorph/MeshWeaver
+          path: mw-core
+          persist-credentials: false
+          sparse-checkout: .github/scripts/check-review-answered.py
+          sparse-checkout-cone-mode: false
+
+      # 🚨 A PUSH INVALIDATES THE REVIEW — but only for an arm taken BEFORE the push. This job runs a
+      # minute or so after the push; an author who re-armed the head they just pushed in that minute
+      # made a decision about THIS head, and taking it off left green pull requests unmerged
+      # (MeshWeaver#9181). `--disarm-decision` keeps an arm whose latest `auto_merge_enabled` event is
+      # strictly later than this push (`pull_request.updated_at` of the synchronize payload) on the
+      # head this push produced; every doubt, and every failed read, decides DISARM.
+      # Read with REST; `--disable-auto` is the GraphQL mutation, which has no REST form. Read back
+      # afterwards: an exit code is the command's opinion, the pull request's `auto_merge` field is
+      # the evidence.
       - name: Disarm on a push the review has not seen yet
         env:
           GH_TOKEN: ${{ steps.arm-token.outputs.token }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
+          PUSHED_AT: ${{ github.event.pull_request.updated_at }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           armed=$(gh api "repos/$REPO/pulls/$PR" --jq '.auto_merge != null')
           if [ "$armed" != "true" ]; then
             echo "not armed — nothing to take off"
+            exit 0
+          fi
+          out="$RUNNER_TEMP/disarm-decision.out"
+          GITHUB_OUTPUT="$out" python3 mw-core/.github/scripts/check-review-answered.py \
+            --repo "$REPO" --pr "$PR" --disarm-decision --pushed-at "$PUSHED_AT" --head-sha "$HEAD_SHA"
+          if grep -qx 'disarm=false' "$out"; then
+            echo "kept: the arm was taken after this push, on this head"
             exit 0
           fi
           gh pr merge "$PR" --repo "$REPO" --disable-auto
