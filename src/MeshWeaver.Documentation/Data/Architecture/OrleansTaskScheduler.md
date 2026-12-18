@@ -302,6 +302,33 @@ rules came out of fixing it:
 > offload must `.ObserveOn(grainScheduler)` back onto the owning hub's turn — the CPU
 > runs off-grain, the state mutation runs on-grain.
 
+## A bounded operation declares its bound — `BeginBoundedAsyncOperation` (#9159)
+
+`hub.BeginAsyncOperation()` keeps a grain alive while a step runs, and the grain caps a run of such
+steps at **30 minutes** (`MaxLongRunningOperationDuration`, #147): past it the keep-alive stops
+re-arming `DelayDeactivation` and asks for deactivation, so a HUNG operation with no bound of its own
+(an AI stream without a timeout) is cancelled instead of pinning the grain forever.
+
+That cap is wrong for a wait that is bounded BY DESIGN. Measured on the control instance: 28
+`a long-running operation has been active for over 00:30:00` warnings in 72 h, every one on an
+`Ops/Actions/*` grain whose post-run verify waits up to the deployment's rollout budget (three hours
+for one instance). The activation was torn down every ~31 minutes and a replacement re-adopted the
+wait — the verdict was unchanged (the deadline is durable), but each cycle restarted the verify and
+wrote an "observer was lost" line that reads as an outage.
+
+Such an operation now says how long it may take:
+
+```csharp
+using var hold = hub.BeginBoundedAsyncOperation(rolloutBudget);
+```
+
+The grain's run bound becomes the longest of the default cap and every hold's own deadline — the
+moment it joined the run plus the bound it declared, clamped to `MaxDeclaredOperationBound` (24 h) —
+so a bounded hold that joins a run already in flight still gets its whole budget. A run that outlives every bound it was given
+is still torn down exactly as before, an undeclared hold keeps the 30-minute cap, and a grain that
+predates the bounded callback (`GrainBoundedOperationCallback`) falls back to the unbounded hold.
+In-process there is no grain, and the hold is the step marker alone.
+
 ## Cross-references
 
 - [Asynchronous Calls](/Doc/Architecture/AsynchronousCalls) — the actor-model rules this scheduling model implements.

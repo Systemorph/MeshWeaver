@@ -3010,6 +3010,9 @@ jobs:
     - name: "The arming selection stays inside the line's major (self-test)"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/arm-promoted-set.py --self-test
+    - name: "verify-images names a leg that did not succeed before the ACR answer (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/verify-images-upstream.py --self-test
 
     # The seal-time floor gate node-repo-publish-bake.yml runs before every publication
     # (MeshWeaver.Manufacturing#84): a bundle floor above the portal the set names is refused, and
@@ -3121,6 +3124,16 @@ jobs:
     - name: "A scheduled workflow's red has an audience"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/check-scheduled-lane-reporters.py --root .
+    # ⏱️ A job cut at its timeout-minutes ends `cancelled`, never `failure` (#8994): every ci-failure
+    # ledger reporter fires on a cancelled need while the run is not cancelled, its success twin never
+    # closes on one, and no verdict step reads a cancelled result as "the run was cancelled" without
+    # `job.status`. Self-test first (the pre-fix shapes are its negative controls).
+    - name: "A job cut at its timeout is reported — the gate can fail (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/check-timeout-reported.py --self-test
+    - name: "A job cut at its timeout is reported"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/check-timeout-reported.py --root .
     # 🚨 A FAILING GUARD MUST NOT SKIP THE GUARDS AFTER IT (#4784). `node-repo-validate.yml`'s
     # `validate` job is ~36 independent guards in one step list, and GitHub's implicit step condition
     # is `success()` — so measured on MeshWeaver.SocialMedia#210, one drift red skipped 16 later
@@ -5627,7 +5640,11 @@ jobs:
   ci-failure:
     name: "main is red: file it, tell the control portal"
     needs: [collect-results]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && failure()
+    # `failure()` never sees a need cut at its timeout-minutes — it ends `cancelled` (#8994,
+    # check-timeout-reported.py). A need cancelled while the RUN was not is red; a cancelled run is not.
+    if: >-
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      && (failure() || (!cancelled() && contains(needs.*.result, 'cancelled')))
     permissions:
       contents: read
       issues: write
