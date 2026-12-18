@@ -601,23 +601,44 @@ node. The mesh still held the older build's record for the type, and the node's 
 still bound to it, so the member's data was dropped twice on its way into storage while the upsert
 reported success, and a reader on the newer build then read the member as missing.
 
-Two seams, both now lossless (`ContentMemberCoverage`):
+**Only while a NEWER build is known.** A member the held type lacks is one of two things: a member
+a newer build ADDED (this incident), or one an older build had and the current build REMOVED. Only
+the first may keep the content as JSON. Refusing the second would leave that content untyped for
+ever, because no later build will carry the dropped member, and every write would persist it again.
+So the held type is marked SUPERSEDED the moment its NodeType publishes a newer build
+(`IMeshContentTypeRegistry.NoteNewerBuildPublished`, called by the instance's stale-build watcher
+before its settle window, for a path advance only, and only for a compiled, collectible build whose
+MVID differs from the published one). With the mark, the two seams below keep the JSON; without it,
+the content is typed and the drop is logged, as before (#1388).
 
-- **Recovery is refused when it would drop a member.** `IMeshContentTypeRegistry.TryRecover…`
-  answers null instead of the narrowed object and logs `Content NOT recovered into '{T}'` once per
-  member set. The content stays the JSON it is, still degraded, so the registration of a type that
-  carries every member (the newer build) types it, and `ContentAs<T>` types it for a reader that
-  names its own record. This reverses the earlier "reported, not refused" rule (#1388).
-- **A write's commit never narrows.** The owner's merge of a write (`HandlePatchDataRequest`, both
-  paths) and `PatchMeshNode` deserialise inside `ContentMemberCoverage.Lossless()`. In that scope the
-  object converter keeps a `$type` object as JSON whenever this hub's type lacks one of its members,
-  and logs `A write carries content of '{T}' with … member(s) this hub's build of the type does not
-  declare`. Ordinary reads on that hub keep typing as before.
+Two seams (`ContentMemberCoverage`):
 
-A type with a `[JsonExtensionData]` buffer loses nothing and is never refused. Pinned by
-`AnAddedContentMemberSurvivesTheUpdateTest` (the member stored when another member changes too, when
-it is the only change, read before any recycle, and read after the recycle binds the newer build) and
-`MeshContentTypeRegistryTest.ARecoveryThatDropsAuthoredMembers_IsRefusedAndReportedNamingThem`.
+- **Recovery is refused when it would drop a member of a superseded type.**
+  `IMeshContentTypeRegistry.TryRecover…` answers null instead of the narrowed object and logs
+  `Content NOT recovered into '{T}'` once per member set. The content stays the JSON it is, so the
+  registration of the newer build types it, and `ContentAs<T>` types it for a reader that names its
+  own record. With no newer build known it is recovered and `Content recovered into '{T}' DROPS …`
+  is logged.
+- **A write's commit never narrows through a superseded type.** The owner's merge of a write
+  (`HandlePatchDataRequest`, both paths) and `PatchMeshNode` deserialise inside
+  `ContentMemberCoverage.Lossless()`. In that scope the object converter keeps a `$type` object as
+  JSON when this hub's type is superseded and lacks one of its members, and logs `A write carries
+  content of '{T}' with … member(s) this hub's build of the type does not declare`. Ordinary reads on
+  that hub keep typing as before.
+
+Members are counted only against an OBJECT contract: a type serialised by its own `[JsonConverter]`,
+or a dictionary, declares no properties to System.Text.Json and carries its members its own way, so
+nothing is ever reported dropped for it. A type with a `[JsonExtensionData]` buffer loses nothing
+either. Pinned by `AnAddedContentMemberSurvivesTheUpdateTest` (the member stored when another member
+changes too, when it is the only change, read before any recycle, and read after the recycle binds
+the newer build), `MeshContentTypeRegistryTest` (`…WithNoNewerBuildKnown_IsTypedAndReported`,
+`…OnceANewerBuildIsPublished_IsRefusedAndReported`,
+`APublicationOfTheHeldBuild_OrOfANonBuildType_MarksNothing`) and `ContentMemberCoverageTest`
+(converter-backed and dictionary types drop nothing).
+
+**Not covered:** a mark lives in the process that saw the publication. A replica on which no
+activation of the type is live learns nothing, so a read there types with a warning; its next
+activation binds the newer build anyway. A restart clears the marks with the held types.
 
 ## What this does not establish
 

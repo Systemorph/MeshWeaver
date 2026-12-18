@@ -2865,7 +2865,12 @@ internal static class NodeTypeEnrichmentHelpers
                             // Deployment policy, resolved off the MESH hub's configuration: a
                             // production portal opts into convergence (auto-recycle), everything
                             // else keeps the offer. See AutoRecycleConfigKey.
-                            autoRecycle: AutoRecycleOnStaleBuild(meshHub)));
+                            autoRecycle: AutoRecycleOnStaleBuild(meshHub),
+                            // MeshWeaver#9604: the mesh learns that the bound record is superseded.
+                            onNewerBuildPublished: meshHub.ServiceProvider
+                                .GetService<MeshWeaver.Mesh.Services.IMeshContentTypeRegistry>() is { } contentTypes
+                                ? mvid => contentTypes.NoteNewerBuildPublished(nodeType, mvid)
+                                : null));
                     }
                     catch (Exception ex)
                     {
@@ -2900,7 +2905,8 @@ internal static class NodeTypeEnrichmentHelpers
         IScheduler? scheduler = null,
         NodeTypeCompilationHelpers.BuildGuards? guards = null,
         bool autoRecycle = false,
-        string? boundAssemblyMvid = null)
+        string? boundAssemblyMvid = null,
+        Action<string?>? onNewerBuildPublished = null)
         // 🚨 ContentAs, never `is NodeTypeDefinition` (#1669): the type node reaches this stream
         // in UN-MATERIALIZED JSON shape whenever the publication just crossed a sync stream — the
         // normal shape for exactly the emission this watcher exists to catch. A CLR type test is
@@ -2926,6 +2932,17 @@ internal static class NodeTypeEnrichmentHelpers
                 && (!string.Equals(d.LatestAssemblyPath, boundAssemblyPath, StringComparison.Ordinal)
                     || ServedBuildIdentity.Mismatch(
                         d.LatestAssemblyMvid, boundAssemblyMvid, nodeType) is not null))
+            // 🚨 Told AT ONCE, before the settle window (MeshWeaver#9604): from the moment a newer
+            // build is published, content carrying a member the bound build lacks is one that build
+            // ADDED, and the mesh must keep it rather than narrow it through the bound record — the
+            // installer writes the package's nodes inside the very window the throttle waits out.
+            // Only a PATH advance is a newer build; a same-path mismatch is a report, never one.
+            .Do(x =>
+            {
+                if (onNewerBuildPublished is not null
+                    && !string.Equals(x.Def!.LatestAssemblyPath, boundAssemblyPath, StringComparison.Ordinal))
+                    onNewerBuildPublished(x.Def.LatestAssemblyMvid);
+            })
             // 🚨 Wait for the type to stop publishing — see AssemblySettleWindow. An install
             // publishes twice (type, then its Source/) while instances are being read, and
             // recycling on each one disposes hubs mid-read.

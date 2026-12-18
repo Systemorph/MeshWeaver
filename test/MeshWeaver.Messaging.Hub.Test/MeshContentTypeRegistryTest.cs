@@ -369,21 +369,20 @@ public class MeshContentTypeRegistryTest
     }
 
     /// <summary>
-    /// 🚨 A recovery that cannot carry part of its input must SAY SO (issue #1388), and since
-    /// MeshWeaver#9604 it must also NOT ANSWER with the narrowed object.
+    /// 🚨 A recovery that cannot carry part of its input must SAY SO (issue #1388) — and, with no
+    /// newer build of the type known, it still ANSWERS (review of MeshWeaver#9632).
     ///
-    /// <para>This is the third way the exact route can land on a wrong target, and the only one it
-    /// cannot detect from types alone: the NodeType simply declares a content type its instances do
-    /// not use. The other two are refused outright — an ambiguous discriminator, and one that
-    /// contradicts the declaration — but a declaration nobody instantiates looks identical to a
-    /// correct one, and System.Text.Json makes the mismatch SUCCEED: it ignores whatever the target
-    /// does not declare, so the read returns a plausible object with authored values missing, no
-    /// exception, nothing to grep. Three sample Article NodeTypes were in exactly that state, and
-    /// every article created without an explicit <c>$type</c> lost its <c>abstract</c> — the one
-    /// field the declared type had no member for.</para>
+    /// <para>The extra members here are the REMOVED-member direction: content written against an
+    /// earlier build of the right type legitimately carries members that build had and the current
+    /// one dropped. Nothing newer will ever register a type that carries them, so refusing would
+    /// leave that content untyped forever and every write would persist the stale member. It is
+    /// typed, and the drop is reported.</para>
+    ///
+    /// <para><b>SHOULD-FAIL-IF</b> the registry refuses every recovery that drops a member, the
+    /// first round of #9632.</para>
     /// </summary>
     [Fact(Timeout = 30000)]
-    public void ARecoveryThatDropsAuthoredMembers_IsRefusedAndReportedNamingThem()
+    public void ARecoveryThatDropsMembers_WithNoNewerBuildKnown_IsTypedAndReported()
     {
         TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
         var logger = new CapturingLogger();
@@ -396,14 +395,64 @@ public class MeshContentTypeRegistryTest
             JsonSerializer.Deserialize<JsonElement>("""{"Title":"t","abstract":"a","authors":["x"]}"""),
             JsonSerializerOptions.Default);
 
-        recovered.Should().BeNull(
-            "REFUSED since MeshWeaver#9604: a member the registered type lacks may be one a NEWER build "
-            + "added, and the narrowed object dropped its data on every read and, through the write "
-            + "that followed, in storage. The content stays the JSON it is, every member intact");
+        recovered.Should().NotBeNull(
+            "no newer build is known, so the members may be ones this build REMOVED; refusing would "
+            + "leave the content untyped forever. This also pins that the REPORT cannot change the answer");
+        recovered!.GetType().Should().Be(article);
         logger.Warnings.Should().ContainSingle().Which
             .Should().Contain("Article")
             .And.Contain("abstract")
             .And.Contain("authors");
+    }
+
+    /// <summary>
+    /// MeshWeaver#9604: once the NodeType PUBLISHED a newer build, a member the held build lacks is
+    /// one that build ADDED, and narrowing into the held record would drop its data. The recovery is
+    /// refused, the JSON stays whole, and the refusal names the members.
+    /// <para><b>SHOULD-FAIL-IF</b> the newer-build mark is ignored (the content is typed and the
+    /// added member's data is gone).</para>
+    /// </summary>
+    [Fact(Timeout = 30000)]
+    public void ARecoveryThatDropsMembers_OnceANewerBuildIsPublished_IsRefusedAndReported()
+    {
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
+        var logger = new CapturingLogger();
+        var registry = new MeshContentTypeRegistry(logger);
+        var article = EmitTypeWithProperty("SST_Superseded", "Article", "Title");
+        registry.Register(article, "SST/Article");
+
+        registry.NoteNewerBuildPublished("SST/Article", "0123456789abcdef0123456789abcdef");
+        registry.IsSuperseded(article).Should().BeTrue();
+
+        var recovered = registry.TryRecoverForNodeType(
+            "SST/Article",
+            JsonSerializer.Deserialize<JsonElement>("""{"Title":"t","abstract":"a","authors":["x"]}"""),
+            JsonSerializerOptions.Default);
+
+        recovered.Should().BeNull("a newer build is known, so the members are ones it added");
+        logger.Warnings.Should().ContainSingle().Which
+            .Should().Contain("NOT recovered")
+            .And.Contain("abstract")
+            .And.Contain("authors");
+    }
+
+    /// <summary>
+    /// The mark is about a NEWER build: a publication whose identity is the held build's own, and a
+    /// held type that is no build at all (a framework type the NodeType merely names), mark nothing.
+    /// </summary>
+    [Fact(Timeout = 30000)]
+    public void APublicationOfTheHeldBuild_OrOfANonBuildType_MarksNothing()
+    {
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
+        var registry = new MeshContentTypeRegistry();
+        registry.Register(typeof(string), "SST/Framework");
+        registry.NoteNewerBuildPublished("SST/Framework", null);
+        registry.IsSuperseded(typeof(string)).Should().BeFalse("a framework type is not a build a publication replaces");
+
+        var article = EmitTypeWithProperty("SST_Held", "Article", "Title");
+        registry.Register(article, "SST/Held");
+        registry.NoteNewerBuildPublished("SST/Held", article.Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        registry.IsSuperseded(article).Should().BeFalse("the publication IS the held build");
     }
 
     /// <summary>

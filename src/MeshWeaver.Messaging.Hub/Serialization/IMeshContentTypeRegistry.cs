@@ -205,6 +205,28 @@ public interface IMeshContentTypeRegistry
     object? TryRecoverForNodeType(string? nodeTypePath, JsonElement content, JsonSerializerOptions options);
 
     /// <summary>
+    /// Records that <paramref name="nodeTypePath"/> PUBLISHED a build newer than the one this
+    /// registry holds for it (MeshWeaver#9604). From then on, content carrying a member the held
+    /// type does not declare is read as one the NEWER build added, so it is kept as the JSON it is
+    /// instead of being narrowed into the held record. Without this mark, a member the held type
+    /// lacks is as likely one an older build had and the current one REMOVED, and the content is
+    /// typed with a warning, as before. A no-op when the held type IS the published build
+    /// (<paramref name="publishedAssemblyMvid"/> equals its module version id) or nothing is held.
+    /// </summary>
+    /// <param name="nodeTypePath">The NodeType that published.</param>
+    /// <param name="publishedAssemblyMvid">The published build's MVID ("N" format), or null when unknown.</param>
+    void NoteNewerBuildPublished(string nodeTypePath, string? publishedAssemblyMvid) { }
+
+    /// <summary>
+    /// Whether <paramref name="contentType"/> is a build some NodeType has since superseded with a
+    /// published newer one (see <see cref="NoteNewerBuildPublished"/>). Only then may a member it
+    /// does not declare be treated as a member a newer build ADDED.
+    /// </summary>
+    /// <param name="contentType">A registered content type.</param>
+    /// <returns>true when a newer build of it is known.</returns>
+    bool IsSuperseded(Type contentType) => false;
+
+    /// <summary>
     /// 🚨 <b>Opens the boot registration window for the WIRE-LEVEL verdict (MeshWeaver#7318).</b>
     /// Until <see cref="SettleDeferredUnresolvedWarnings"/> runs, a deserializer that could not
     /// resolve a <c>$type</c> hands its "NOT registered in this (receiving) hub" warning to
@@ -689,6 +711,41 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
         return TryRecover(content, options);
     }
 
+    // Held builds a NodeType has superseded with a published newer one (MeshWeaver#9604). Keyed by
+    // the Type itself, weakly, so a superseded generation's collectible context can still unload.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<Type, object> _superseded = new();
+
+    /// <inheritdoc />
+    public void NoteNewerBuildPublished(string nodeTypePath, string? publishedAssemblyMvid)
+    {
+        if (string.IsNullOrEmpty(nodeTypePath) || !TryResolveByNodeType(nodeTypePath, out var held))
+            return;
+        // Only a BUILD can be superseded by a newer build: a framework or module type the NodeType
+        // merely names (not compiled from its Source/) is not what the publication replaced.
+        if (!held.Assembly.IsCollectible)
+            return;
+        // The held type already IS the published build: nothing newer is known.
+        if (publishedAssemblyMvid is not null
+            && string.Equals(MvidOf(held), publishedAssemblyMvid, StringComparison.OrdinalIgnoreCase))
+            return;
+        _superseded.AddOrUpdate(held, Tracked);
+    }
+
+    private static string? MvidOf(Type type)
+    {
+        try
+        {
+            return type.Assembly.ManifestModule.ModuleVersionId.ToString("N");
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /// <inheritdoc />
+    public bool IsSuperseded(Type contentType) => _superseded.TryGetValue(contentType, out _);
+
     private object? Materialize(JsonElement content, Type contentType, JsonSerializerOptions options)
     {
         object? recovered;
@@ -715,12 +772,13 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
         // is a primitive or an array, say — would be swallowed by the catch above and silently turn
         // a SUCCESSFUL recovery into null. That is the very failure mode this report exists to
         // expose, so it must not be reachable through the report itself (Copilot review, #1388).
-        // 🚨 A recovery that would DROP authored members is REFUSED (MeshWeaver#9604): the content
-        // stays the JSON it is, every member intact, and stays degraded, so the registration of a
-        // type that CAN carry it (the newer build) types it then. Answering with the narrowed object
-        // was a silent loss on every read and a permanent one on every write that followed it: a
-        // package update that added a member and wrote its data into an existing node had the data
-        // dropped on its way into storage, because the mesh still held the older build's record.
+        // 🚨 A recovery that would DROP authored members is REFUSED — but only while a NEWER build
+        // of the held type is known (MeshWeaver#9604): the content stays the JSON it is, every
+        // member intact, and the registration of that newer build types it. Answering with the
+        // narrowed object then was a silent loss on every read and a permanent one on every write
+        // that followed it. With no newer build known, a member the type lacks is as likely one the
+        // current build REMOVED, and refusing would leave that content untyped forever — so it is
+        // typed, with a warning naming what it drops, as before.
         if (recovered is not null && IsLossy(content, contentType, options))
             return null;
         return recovered;
@@ -739,11 +797,12 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
     /// declaration); the third — a declaration that simply names a type nothing instantiates —
     /// cannot be detected from types alone, so it is reported here instead.
     ///
-    /// <para>REFUSED since MeshWeaver#9604, no longer only reported. A member the registered type
-    /// lacks is, as often as not, one a NEWER build of that type added — a package update adds a
-    /// member and writes its data in the same release, while the mesh still holds the older build —
+    /// <para>REFUSED since MeshWeaver#9604 when a NEWER build of the type is known
+    /// (<see cref="IsSuperseded"/>): the member is then one that build added — a package update adds
+    /// a member and writes its data in the same release, while the mesh still holds the older build —
     /// and materialising into the older record dropped that data on every read and, through the
-    /// write that followed, in storage. Refused content stays an element: <c>ContentAs&lt;T&gt;</c>
+    /// write that followed, in storage. With no newer build known the member may be one the current
+    /// build REMOVED, so the content is typed and the drop reported, as before. Refused content stays an element: <c>ContentAs&lt;T&gt;</c>
     /// still types it for a reader that names its own type, and a registration of a type that carries
     /// every member types it. A target with a <see cref="JsonExtensionDataAttribute"/> buffer loses
     /// nothing, so it is never refused.</para>
@@ -762,6 +821,21 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
             return false;
 
         var members = string.Join(", ", dropped);
+        if (!IsSuperseded(contentType))
+        {
+            // No newer build is known: the extra members may be ones this build REMOVED. Type it
+            // and say what it drops — the pre-#9604 behaviour (#1388), never a permanent refusal.
+            if (logger is not null && _warnedLossy.TryAdd("typed|" + contentType.FullName + "|" + members, 0))
+                logger.LogWarning(
+                    "Content recovered into '{ContentType}' DROPS {Count} authored member(s) it does not "
+                    + "declare: {Members}. No newer build of the type is known, so these are read as "
+                    + "members a build removed; a write back through this record makes the loss "
+                    + "permanent. If the NodeType declares a content type its instances do not use, "
+                    + "declare the one they carry, or give '{ContentType}' a [JsonExtensionData] buffer.",
+                    contentType.Name, dropped.Count, members, contentType.Name);
+            return false;
+        }
+
         if (logger is not null && _warnedLossy.TryAdd(contentType.FullName + "|" + members, 0))
             logger.LogWarning(
                 "Content NOT recovered into '{ContentType}': it cannot carry {Count} authored member(s): "

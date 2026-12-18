@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 // Same namespace as IMeshContentTypeRegistry, for the same reason (see the note there).
 namespace MeshWeaver.Mesh.Services;
@@ -21,8 +22,9 @@ public static class ContentMemberCoverage
     /// The members of <paramref name="content"/> (other than <c>$type</c>) that
     /// <paramref name="contentType"/> does not declare, in ordinal order. Empty when the type
     /// carries every member, when it has a <see cref="JsonExtensionDataAttribute"/> buffer (which
-    /// round-trips what it does not declare), when the content is not an object, or when no
-    /// contract can be built for the type.
+    /// round-trips what it does not declare), when the content is not an object, when the type's
+    /// JSON shape is not an object (its own converter, a dictionary), or when no contract can be
+    /// built for the type.
     /// </summary>
     /// <param name="content">The authored content.</param>
     /// <param name="contentType">The CLR type it would be deserialised into.</param>
@@ -36,7 +38,14 @@ public static class ContentMemberCoverage
         HashSet<string> declared;
         try
         {
-            declared = options.GetTypeInfo(contentType).Properties
+            var typeInfo = options.GetTypeInfo(contentType);
+            // 🚨 Only an OBJECT contract declares members. A type serialised by its own
+            // [JsonConverter], or as a dictionary, reports NO properties — so every member would
+            // read as undeclared and its content would be kept as JSON forever (review of #9632).
+            // Such a type carries its members its own way; nothing here can say it drops one.
+            if (typeInfo.Kind != JsonTypeInfoKind.Object)
+                return [];
+            declared = typeInfo.Properties
                 .Select(p => p.Name)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
         }

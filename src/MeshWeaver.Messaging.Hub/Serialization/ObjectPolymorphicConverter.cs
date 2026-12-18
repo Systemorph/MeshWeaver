@@ -208,9 +208,13 @@ public class ObjectPolymorphicConverter(
             {
                 // 🚨 A write being committed must not narrow what it carries (MeshWeaver#9604): a
                 // member this hub's build of the type lacks — one a newer build added — would be
-                // dropped here and persisted without it. Keep the JSON whole instead.
+                // dropped here and persisted without it. Keep the JSON whole instead — but only while
+                // a newer build of the type is KNOWN. Otherwise the member may be one this build
+                // REMOVED, and keeping the JSON would persist the stale member forever and leave the
+                // owner's `Content is T` null after every write (review of #9632).
                 if (ContentMemberCoverage.IsLossless
-                    && ContentMemberCoverage.Undeclared(cleanedElement, typeInfo!.Type, options) is { Count: > 0 } dropped)
+                    && contentTypeRegistry?.IsSuperseded(typeInfo!.Type) == true
+                    && ContentMemberCoverage.Undeclared(cleanedElement, typeInfo.Type, options) is { Count: > 0 } dropped)
                 {
                     WarnNarrowingRefused(typeInfo.Type, dropped);
                     return cleanedElement.Clone();
@@ -271,7 +275,8 @@ public class ObjectPolymorphicConverter(
                     // A recovery refused because the type cannot carry every member (MeshWeaver#9604)
                     // is not a binding problem: the registry has named the members, and the JSON is
                     // kept whole below.
-                    if (ContentMemberCoverage.Undeclared(cleanedElement, meshWideType, options).Count == 0)
+                    if (!contentTypeRegistry.IsSuperseded(meshWideType)
+                        || ContentMemberCoverage.Undeclared(cleanedElement, meshWideType, options).Count == 0)
                         WarnUnbindableMeshWideType(typeName);
                 }
                 else
