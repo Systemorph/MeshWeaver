@@ -54,6 +54,17 @@ internal sealed class LatentDeleteStorageAdapter(InMemoryStorageAdapter inner) :
     /// </summary>
     public int? StallAfterDeletes { get; set; }
 
+    /// <summary>
+    /// After this many deletes under <see cref="LatencyRoot"/> have been SERVED, every further
+    /// delete under it is REFUSED with an <see cref="InvalidOperationException"/> — the store
+    /// answered, and the answer was a fault rather than silence. That is the production shape behind
+    /// <c>[DeleteNode] unexpected … partial-deleted=N</c> (#8993): not a watchdog, a refusal, after
+    /// part of the subtree was already gone. <c>null</c> ⇒ never refuse.
+    /// </summary>
+    public int? RefuseAfterDeletes { get; set; }
+
+    private int _deletesAdmittedBeforeRefusal;
+
     private readonly System.Reactive.Subjects.AsyncSubject<System.Reactive.Unit> _stalled = new();
 
     /// <summary>Completes when the store first went silent under <see cref="StallAfterDeletes"/>.</summary>
@@ -180,6 +191,11 @@ internal sealed class LatentDeleteStorageAdapter(InMemoryStorageAdapter inner) :
                 _stalled.OnCompleted();
                 return Observable.Never<T>();
             }
+
+            if (RefuseAfterDeletes is { } refuseAfter
+                && Interlocked.Increment(ref _deletesAdmittedBeforeRefusal) > refuseAfter)
+                return Observable.Throw<T>(new InvalidOperationException(
+                    $"the store refused the delete of '{path}'"));
 
             if (HangInsideLane && DeleteLane is not null)
                 return WithLane(Observable.Never<T>());
