@@ -2012,7 +2012,22 @@ jobs:
           READ_BASELINE: ${{ steps.scope-read.outputs.baseline }}
           READ_RANGE_BASE: ${{ steps.scope-read.outputs.range-base }}
           READ_MOUNT: ${{ steps.scope-read.outputs.mount }}
-        run: mw-platform-gate/.github/scripts/bake-scope.sh --seal-set-check
+        # 🚨 SCRIPTS-REF SKEW: this workflow floats on @main, but the script comes from
+        # `scripts-ref || platform-ref`. A caller on the resolved platform ref can fetch a
+        # bake-scope.sh older than the mode, which would fail on its required-env checks and turn the
+        # bake red. That window lasts until the sealed set carries the change. Such a script passes
+        # the first reading through unchanged, as before this step existed, and says so.
+        run: |
+          set -euo pipefail
+          SCRIPT=mw-platform-gate/.github/scripts/bake-scope.sh
+          [ -r "$SCRIPT" ] || { echo "::error::$SCRIPT is missing or unreadable — the scope cannot be completed"; exit 1; }
+          if grep -q -- '--seal-set-check' "$SCRIPT"; then
+            exec "$SCRIPT" --seal-set-check
+          fi
+          echo "::warning title=Composed module set not checked::bake-scope.sh at this lane's scripts ref predates --seal-set-check (MeshWeaver.Plugins#7502); the first reading's verdict passes through unchanged until the resolved set carries it."
+          for kv in "scope=${READ_SCOPE:-}" "reason=${READ_REASON:-}" "baseline=${READ_BASELINE:-}" "range-base=${READ_RANGE_BASE:-}" "mount=${READ_MOUNT:-}"; do
+            echo "$kv"; echo "$kv" >> "$GITHUB_OUTPUT"
+          done
       # 🚨 ONE publication for the staged definitions AND the composed module bytes. The stage step
       # read the publication the availability gate cleared; `ext-modules` composed module bytes in
       # a separate read (the registry's current module set). If the upstream republished in
