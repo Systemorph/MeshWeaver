@@ -211,6 +211,34 @@ a satellite can republish) and the verifier itself. The publications are only kn
 module fetch, and the instance offers no read of its landed verdicts to this run's identity, so
 the reuse is not built.
 
+### A Green landed today is re-landed, not re-verified (2026-12-18)
+
+CD runs one `main` head many times a day (reconciles, dispatches), and the lane ran after each of them.
+Measured over 24 hours to 2026-12-18 06:20Z: 53 of 104 runs were on a head an earlier run that day had
+already verified, at 1,722 runner-min ([CI profile, December 2026](../CiProfile2026-12)). Each asked
+the same question and landed the same verdict again.
+
+So each slot keeps a **ledger**: an encrypted per-slot actions cache (`combo-ledger-v1-slot-N-…`) of the
+Greens it landed today. The lander's section 2a computes a key from:
+
+- the instance's identity, the image repository and the candidate;
+- the verifier's commit (`GITHUB_SHA`);
+- the registry sources and the module publications (`BAKE_PUBLISH_TARGETS`);
+- the UTC date;
+- the combo the instance answered just now, minus only `readAt` and each git-synced module's
+  `lastSyncedAt`.
+
+When that key holds a remembered Green for the same candidate, the lander re-lands the remembered
+verdict through `land_verdict` and stops: no image pull, no gate. The instance still has to confirm
+`recorded == true`, so a ledger entry never stands in for a landing.
+
+- **Any change is a new key and a full verification.** That covers a module updated, held,
+  installed or removed, an incomplete combo, a new candidate, a new verifier commit, and a new day.
+- **Only a Green is remembered.** A Red or a NotVerifiable is always re-examined, because a re-run is
+  how a flaky gate recovers and the NotVerifiable streak must keep counting.
+- `check-combo-verify.py` executes the real section over ten scenarios. Its self-test shows that a
+  key without the combo, and a re-landing of any remembered kind, are each caught.
+
 ### The lane is red only when the CHECK broke, never for the verdict it landed (#4413)
 
 Under policy `platform-rolls-independently-of-packages` ([Policy Not Prose](../PolicyNotProse)) the

@@ -497,6 +497,45 @@ jobs:
           (cd "$dir" && find . -type f -printf '%P %s\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1) > "$RUNNER_TEMP/combo-compile-cache.before"
           echo "COMBO_COMPILE_CACHE=$dir" >> "$GITHUB_ENV"
 
+      # 💸 THE SLOT'S LEDGER (2026-12-18): the Greens this slot LANDED today, keyed by the exact question
+      # (instance, candidate, verifier commit, sources, publications, UTC date and the combo minus its read
+      # stamps — combo-verify-instance.sh section 2a). A re-run of the same question re-lands the
+      # remembered verdict through land_verdict (the instance still confirms `recorded`) and pulls no
+      # image. Encrypted like the compile cache, because a verdict names a private row's modules.
+      - name: "Restore the ledger of slot ${{ matrix.slot }}"
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/combo-ledger.enc
+          key: combo-ledger-v1-slot-${{ matrix.slot }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            combo-ledger-v1-slot-${{ matrix.slot }}-
+
+      - name: "Open the ledger of slot ${{ matrix.slot }}"
+        env:
+          MW_COMBO_DIGEST_KEY: ${{ secrets.FLEET_READER_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/combo-ledger"
+          enc="$RUNNER_TEMP/combo-ledger.enc"
+          mkdir -p "$dir"
+          if [ -s "$enc" ]; then
+            MW_COMBO_LEDGER_KEY=$(python3 -c 'import hmac,hashlib,os;print(hmac.new(os.environ["MW_COMBO_DIGEST_KEY"].encode(),b"combo-ledger-v1",hashlib.sha256).hexdigest())')
+            export MW_COMBO_LEDGER_KEY
+            if openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:MW_COMBO_LEDGER_KEY -in "$enc" | tar -xf - -C "$dir"; then
+              # A key carries its UTC date, so an entry from before yesterday can never match again.
+              find "$dir" -type f -name '*.json' -mtime +1 -delete
+              echo "ledger: $(find "$dir" -type f -name '*.json' | wc -l) remembered Green(s)"
+            else
+              rm -rf "$dir" && mkdir -p "$dir"
+              echo "::notice title=Ledger unreadable::the restored ledger of this slot could not be opened, so it is dropped — this slot verifies in full"
+            fi
+          else
+            echo "ledger: none restored for this slot — it verifies in full and remembers the Green it lands"
+          fi
+          rm -f "$enc"
+          (cd "$dir" && find . -type f -printf '%P %s\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1) > "$RUNNER_TEMP/combo-ledger.before"
+          echo "COMBO_LEDGER=$dir" >> "$GITHUB_ENV"
+
       - name: "Verify, and LAND the verdict on the installation at slot ${{ matrix.slot }}"
         env:
           # INSTANCE_NAME, BASE_URL and SOURCES come from $GITHUB_ENV — written by the slot step
@@ -582,6 +621,36 @@ jobs:
       # row the lander prints the verdict and counts only; the full verdict is on the instance.
       # 🚨 `!cancelled()`, not `failure()` (#4413): a landed Red or NotVerifiable leaves this job
       # GREEN (the verdict is advisory), and those are exactly the slots whose verdict a reader wants.
+      - name: "Seal the ledger of slot ${{ matrix.slot }}"
+        id: ledger-seal
+        if: ${{ !cancelled() }}
+        env:
+          MW_COMBO_DIGEST_KEY: ${{ secrets.FLEET_READER_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          dir="${COMBO_LEDGER:-}"
+          if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+            echo "ledger: none to save"; echo "save=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          after=$(cd "$dir" && find . -type f -printf '%P %s\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
+          if [ "$after" = "$(cat "$RUNNER_TEMP/combo-ledger.before" 2>/dev/null)" ]; then
+            echo "ledger: unchanged by this run — not saved again"; echo "save=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          MW_COMBO_LEDGER_KEY=$(python3 -c 'import hmac,hashlib,os;print(hmac.new(os.environ["MW_COMBO_DIGEST_KEY"].encode(),b"combo-ledger-v1",hashlib.sha256).hexdigest())')
+          export MW_COMBO_LEDGER_KEY
+          tar -cf - -C "$dir" . \
+            | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:MW_COMBO_LEDGER_KEY -out "$RUNNER_TEMP/combo-ledger.enc"
+          test -s "$RUNNER_TEMP/combo-ledger.enc"
+          echo "ledger: sealed $(find "$dir" -type f -name '*.json' | wc -l) remembered Green(s)"
+          echo "save=true" >> "$GITHUB_OUTPUT"
+
+      - name: "Save the ledger of slot ${{ matrix.slot }}"
+        if: ${{ !cancelled() && steps.ledger-seal.outputs.save == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/combo-ledger.enc
+          key: combo-ledger-v1-slot-${{ matrix.slot }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Keep the combo and verdict of a public slot
         if: ${{ !cancelled() && env.INSTANCE_PRIVATE == 'false' }}
         uses: actions/upload-artifact@v7
