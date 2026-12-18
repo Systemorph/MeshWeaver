@@ -393,7 +393,7 @@ public class PlatformBakeLaneGuard
     ///
     /// <para>So the register is asserted POSITIVELY below rather than the rule relaxed: exactly the
     /// satellites listed below, only inside that job, and OUTSIDE it the only repository is still Plugins.
-    /// A sixth repository, a satellite named by another job, or a matrix that lost one is a new
+    /// An added repository, a satellite named by another job, or a matrix that lost one is a new
     /// decision and fails here by name.</para>
     /// </summary>
     [Fact]
