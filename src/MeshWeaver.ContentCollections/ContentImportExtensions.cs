@@ -112,7 +112,8 @@ public static class ContentImportExtensions
         => config
             .WithHandler<ImportContentRequest>(HandleImportContent)
             .WithHandler<SyncContentFilesRequest>(HandleSyncContentFiles)
-            .WithHandler<SaveContentFileRequest>(HandleSaveContentFile);
+            .WithHandler<SaveContentFileRequest>(HandleSaveContentFile)
+            .WithHandler<DeleteContentRequest>(HandleDeleteContent);
 
     /// <summary>Begin a fluent single-file write (an upload) into <paramref name="nodePath"/>'s content.</summary>
     public static SaveContentFileBuilder SaveContentFile(this IMessageHub hub, string nodePath)
@@ -139,6 +140,86 @@ public static class ContentImportExtensions
                 count => hub.Post(ImportContentResponse.Ok(count), o => o.ResponseFor(delivery)),
                 ex => hub.Post(FailureFor(delivery, ex), o => o.ResponseFor(delivery)));
         return delivery.Processed();
+    }
+
+    /// <summary>
+    /// Deletes ONE file — or, when the path names a folder, that folder and everything under it — from
+    /// this node's own content collection.
+    ///
+    /// <para>🚨 <b>Reached only on a delivery the owner's gate admitted.</b>
+    /// <see cref="DeleteContentRequest"/> carries <c>[RequiresPermission(Delete)]</c>, so this hub
+    /// decided Delete for the delivery's identity before this handler ran. Until 2026-12 the request
+    /// had NO handler at all, so the MCP <c>Delete</c> on a content file answered "already absent"
+    /// for a file that was there (MeshWeaver#9394).</para>
+    ///
+    /// <para>The answer is <see cref="DeleteContentResponse.Ok"/> with the number of entries removed
+    /// (1 for a file or a folder), <c>Ok(0)</c> when this node has no such collection or no such
+    /// path — there was nothing to delete — and <see cref="DeleteContentResponse.Fail"/> for a delete
+    /// that was refused or failed (read-only, inherited, unsafe path, a store error). Both
+    /// <see cref="ContentCollection.DeleteFile"/> and <see cref="ContentCollection.DeleteFolder"/>
+    /// notify the content observers, so a file's index goes with it.</para>
+    /// </summary>
+    private static IMessageDelivery HandleDeleteContent(
+        IMessageHub hub, IMessageDelivery<DeleteContentRequest> delivery)
+    {
+        DeleteOne(hub, hub.ServiceProvider.GetService<IContentService>(), delivery.Message)
+            .Subscribe(
+                answer => hub.Post(answer, o => o.ResponseFor(delivery)),
+                ex => hub.Post(HubDisposingException.IsHubDisposal(ex)
+                        ? (object)new DeliveryFailure(delivery, ex.Message) { ErrorType = ErrorType.ShuttingDown }
+                        : DeleteContentResponse.Fail(ex.Message),
+                    o => o.ResponseFor(delivery)));
+        return delivery.Processed();
+    }
+
+    /// <summary>The delete of <see cref="HandleDeleteContent"/>, decided off this hub's own configuration.</summary>
+    internal static IObservable<DeleteContentResponse> DeleteOne(
+        IMessageHub hub, IContentService? contentService, DeleteContentRequest request)
+    {
+        if (contentService is null)
+            return Observable.Return(DeleteContentResponse.Ok(0));
+        var config = contentService.GetCollectionConfig(request.CollectionName);
+        if (config is null)
+            return Observable.Return(DeleteContentResponse.Ok(0));
+        // The same refusal the write makes: a collection inherited from the host is not this node's
+        // to delete from (see SaveOne).
+        if (!OwnsCollection(hub, contentService, config))
+            return Observable.Return(DeleteContentResponse.Fail(
+                $"collection '{request.CollectionName}' is not declared by this node (it is inherited from "
+                + $"'{config.Address?.ToString() ?? "its host"}'); a delete in it is not this node's to admit. "
+                + "Nothing was deleted."));
+        if (!config.IsEditable)
+            return Observable.Return(DeleteContentResponse.Fail(
+                $"collection '{request.CollectionName}' is read-only. Nothing was deleted."));
+
+        var path = NormalizePath(request.FolderPath ?? string.Empty).TrimEnd('/');
+        if (path.Length == 0 || !IsSafeCollectionPath(path) || ContentStaging.IsStagingPath(path))
+            return Observable.Return(DeleteContentResponse.Fail(
+                $"Unsafe content path '{request.FolderPath}' (empty, rooted, '.'/'..', or the reserved "
+                + $"'{ContentStaging.Folder}' folder). Nothing was deleted."));
+
+        return contentService.GetCollection(request.CollectionName)
+            .SelectMany(collection => collection is null
+                ? Observable.Return(DeleteContentResponse.Ok(0))
+                : collection.GetContentSize(path).SelectMany(size => size is not null
+                    ? collection.DeleteFile(path).Select(_ => DeleteContentResponse.Ok(1))
+                    : DeleteFolderIfPresent(collection, path)));
+    }
+
+    /// <summary>A folder at <paramref name="path"/> is deleted; no folder there is "nothing to delete".</summary>
+    private static IObservable<DeleteContentResponse> DeleteFolderIfPresent(ContentCollection collection, string path)
+    {
+        var slash = path.LastIndexOf('/');
+        var parent = slash < 0 ? "/" : path[..slash];
+        return collection.GetFolders(parent)
+            .Where(f => string.Equals(f.Path.Trim('/'), path, StringComparison.Ordinal))
+            .Take(1)
+            .ToList()
+            // No parent folder either: there is nothing at the path.
+            .Catch((DirectoryNotFoundException _) => Observable.Return<IList<FolderItem>>([]))
+            .SelectMany(found => found.Count == 0
+                ? Observable.Return(DeleteContentResponse.Ok(0))
+                : collection.DeleteFolder(path).Select(_ => DeleteContentResponse.Ok(1)));
     }
 
     /// <summary>
