@@ -1282,7 +1282,7 @@ public static class MeshDataSourceExtensions
         /// though each is a whole snapshot that the next one replaces. On control (MeshWeaver#9034)
         /// thread nodes reached queue depths in the hundreds: the database spent its CPU writing states
         /// nobody would read, and each pod shutdown failed the whole backlog — one Error line per queued
-        /// version, 94,042 of them in six hours. A skipped write's state is covered by the write that
+        /// version, 94,042 of them in eight hours. A skipped write's state is covered by the write that
         /// superseded it, and the dispose flush still writes whatever was not persisted.</para>
         ///
         /// <para>The condition is deliberately narrow: only a later write at the same or a higher
