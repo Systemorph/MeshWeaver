@@ -23,8 +23,8 @@ namespace MeshWeaver.Graph.Test;
 /// push that changed nothing in this partition used to add one more node to its <c>_Activity</c> —
 /// the same unbounded growth MeshWeaver#8020 removed from GitSync's own Activity.</para>
 ///
-/// <para>Negative control: without <c>ForgetNoOpAttempt</c> the first test goes red (three no-op
-/// runs leave three attempts), while the second — an attempt that DID write — must keep its log
+/// <para>Negative control: without <c>ForgetNoOpAttempt</c> the first test goes red at the first no-op run, read from the store (each no-op
+/// run leaves its attempt), while the second — an attempt that DID write — must keep its log
 /// either way.</para>
 /// </summary>
 public class NoOpImportAttemptLeavesNoTrailTest(ITestOutputHelper output) : MonolithMeshTestBase(output)
@@ -50,8 +50,10 @@ public class NoOpImportAttemptLeavesNoTrailTest(ITestOutputHelper output) : Mono
             .ImportSource(Mesh, source, null, null, new HashSet<string> { $"{partition}/A" })
             .FirstAsync().Timeout(120.Seconds()).Await(TestContext.Current.CancellationToken);
         changed.WrittenPaths.Should().Contain($"{partition}/A");
-        var baseline = await Attempts(partition, expected: 2);
+        var baseline = await Attempts(partition);
         Output.WriteLine($"attempts after the two writing imports: {baseline.Count}");
+        // Positive control for the read itself: the store shows the two attempts that wrote, so an
+        // empty or lagging read cannot pass the absence checks below.
         baseline.Should().HaveCount(2, "both imports wrote content, so each attempt is a log a person reads");
 
         for (var i = 0; i < 3; i++)
@@ -63,10 +65,14 @@ public class NoOpImportAttemptLeavesNoTrailTest(ITestOutputHelper output) : Mono
             noOp.Outcome.Should().Be("Imported", "no marker exists for this fingerprint, so the run is not short-circuited");
             StaticRepoImporter.AttemptChangedNothing(noOp).Should().BeTrue(
                 "a scoped run over unchanged content writes nothing — the shape this test is about");
+            // The run's observable completes only after the attempt was removed, so the store is read
+            // once, directly, with no polling: any attempt path not in the baseline is this run's trail.
+            var left = (await Attempts(partition)).Except(baseline, StringComparer.Ordinal).ToArray();
+            left.Should().BeEmpty(
+                $"no-op run {i} changed nothing, so its attempt node must not be in the store (MeshWeaver#9588)");
         }
 
-        var after = await Attempts(partition, expected: baseline.Count);
-        string.Join(",", after).Should().Be(string.Join(",", baseline),
+        string.Join(",", await Attempts(partition)).Should().Be(string.Join(",", baseline),
             "three runs that changed nothing must not leave three attempt nodes (MeshWeaver#9588)");
     }
 
@@ -91,8 +97,9 @@ public class NoOpImportAttemptLeavesNoTrailTest(ITestOutputHelper output) : Mono
         wrote.WrittenPaths.Should().Contain($"{partition}/A");
         StaticRepoImporter.AttemptChangedNothing(wrote).Should().BeFalse();
 
-        var after = await Attempts(partition, expected: baseline.Count + 1);
-        after.Should().HaveCount(baseline.Count + 1, "an attempt that changed something keeps its log");
+        var after = await Attempts(partition);
+        after.Except(baseline, StringComparer.Ordinal).Should().ContainSingle(
+            "an attempt that changed something keeps its log");
     }
 
     [Fact]
@@ -111,28 +118,23 @@ public class NoOpImportAttemptLeavesNoTrailTest(ITestOutputHelper output) : Mono
         StaticRepoImporter.AttemptChangedNothing(clean with { BlockedCreatePaths = ["P/y"] }).Should().BeFalse();
     }
 
-    /// <summary>The per-attempt nodes (<c>import-{fingerprint}-{ts}-{rand}</c>; the marker is
-    /// <c>import-{fingerprint}</c>) under the partition's <c>_Activity</c>. The query is eventually
-    /// consistent, so when an <paramref name="expected"/> count is given it waits (bounded) for it.</summary>
-    private async Task<IReadOnlyList<string>> Attempts(string partition, int? expected = null)
+    /// <summary>The per-attempt node paths (<c>import-{fingerprint}-{ts}-{rand}</c>; the marker is
+    /// <c>import-{fingerprint}</c>) under the partition's <c>_Activity</c>, read from the STORE itself
+    /// (<see cref="IStorageAdapter.ListChildPaths"/>) — not through the query index, whose lag would
+    /// let an absence check pass while the node still exists.</summary>
+    private async Task<IReadOnlyList<string>> Attempts(string partition)
     {
-        var meshService = Mesh.ServiceProvider.GetRequiredService<IMeshService>();
-        IReadOnlyList<string> last = [];
-        var deadline = DateTime.UtcNow + TestTimeouts.Convergence;
-        while (true)
-        {
-            var change = await meshService
-                .Query<MeshNode>(MeshQueryRequest.FromQuery($"namespace:{partition}/_Activity").Complete())
-                .Take(1).Timeout(30.Seconds()).Await(TestContext.Current.CancellationToken);
-            last = change.Items
-                .Select(n => n.Id)
-                .Where(id => id.StartsWith("import-", StringComparison.Ordinal) && id.Count(c => c == '-') >= 3)
-                .OrderBy(id => id, StringComparer.Ordinal)
-                .ToArray();
-            if (expected is null || last.Count == expected || DateTime.UtcNow > deadline)
-                return last;
-            await Task.Delay(250, TestContext.Current.CancellationToken);
-        }
+        var storage = Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>();
+        var (nodePaths, _) = await storage.ListChildPaths($"{partition}/_Activity").FirstAsync()
+            .Timeout(30.Seconds()).Await(TestContext.Current.CancellationToken);
+        return nodePaths
+            .Where(path =>
+            {
+                var id = path[(path.LastIndexOf('/') + 1)..];
+                return id.StartsWith("import-", StringComparison.Ordinal) && id.Count(c => c == '-') >= 3;
+            })
+            .OrderBy(path => path, StringComparer.Ordinal)
+            .ToArray();
     }
 
     private static MeshNode Space(string partition) => new(partition)
