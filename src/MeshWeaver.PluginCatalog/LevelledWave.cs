@@ -28,7 +28,7 @@ internal static class LevelledWave
         return items
             .GroupBy(levelOf)
             .OrderBy(level => level.Key)
-            .Select(level => level.Select(item => Observable.Defer(() => work(item))).MergeInline(degree))
+            .Select(level => level.Select(item => Observable.Defer(() => work(item))).MergeBounded(degree))
             .ToObservable()
             .Concat();
     }

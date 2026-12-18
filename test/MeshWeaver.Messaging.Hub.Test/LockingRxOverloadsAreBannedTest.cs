@@ -80,7 +80,7 @@ public class LockingRxOverloadsAreBannedTest(ITestOutputHelper output)
         ("a.MergeInline(b)", () => A.MergeInline(B).Subscribe()),
         ("InlineRxOperators.MergeInline(a, b, c)", () => InlineRxOperators.MergeInline(A, B, A).Subscribe()),
         ("sources.MergeInline()", () => new List<IObservable<int>> { A, B }.MergeInline().Subscribe()),
-        ("sources.MergeInline(maxConcurrent)", () => new List<IObservable<int>> { A, B }.MergeInline(1).Subscribe()),
+        ("sources.MergeBounded(maxConcurrent)", () => new List<IObservable<int>> { A, B }.MergeBounded(1).Subscribe()),
         ("Prepend(v)", () => A.Prepend(0).Subscribe()),
     ];
 
@@ -192,43 +192,43 @@ public class LockingRxOverloadsAreBannedTest(ITestOutputHelper output)
             subscribe().Dispose();
 
         var gate = SystemClockRegistrationLock();
-        var holding = new ManualResetEventSlim();
-        var release = new ManualResetEventSlim();
+        // Volatile flags polled under bounded SpinWaits, released in a `finally` (Doc/Architecture/RemovingHandWovenGates).
+        var holding = 0;
+        var release = 0;
         var holder = new Thread(() =>
         {
             lock (gate)
             {
-                holding.Set();
-                release.Wait(TimeSpan.FromSeconds(60));
+                Volatile.Write(ref holding, 1);
+                SpinWait.SpinUntil(() => Volatile.Read(ref release) == 1, TimeSpan.FromSeconds(60));
             }
         }) { IsBackground = true, Name = "rx-systemclock-holder" };
         holder.Start();
-        var done = cases.Select(_ => new ManualResetEventSlim()).ToImmutableArray();
+        var done = new int[cases.Length];
         try
         {
-            holding.Wait(TimeSpan.FromSeconds(20)).Should().BeTrue("the holder took the lock");
+            SpinWait.SpinUntil(() => Volatile.Read(ref holding) == 1, TimeSpan.FromSeconds(20)).Should().BeTrue("the holder took the lock");
             for (var i = 0; i < cases.Length; i++)
             {
                 var (_, subscribe) = cases[i];
-                var signal = done[i];
+                var slot = i;
                 new Thread(() =>
                 {
                     subscribe().Dispose();
-                    signal.Set();
+                    Volatile.Write(ref done[slot], 1);
                 }) { IsBackground = true, Name = "rx-overload-probe" }.Start();
             }
 
             // A scheduler-free subscription of Return sources completes in microseconds; five seconds is the
             // margin for a loaded runner, not an expected duration.
-            WaitHandle.WaitAll(done.Select(d => d.WaitHandle).ToArray(), TimeSpan.FromSeconds(5));
-            return cases.Where((_, i) => done[i].IsSet).Select(c => c.Name).ToImmutableHashSet();
+            SpinWait.SpinUntil(() => done.All(d => Volatile.Read(ref d) == 1), TimeSpan.FromSeconds(5));
+            return cases.Where((_, i) => Volatile.Read(ref done[i]) == 1).Select(c => c.Name).ToImmutableHashSet();
         }
         finally
         {
-            release.Set();
+            Volatile.Write(ref release, 1);
             holder.Join(TimeSpan.FromSeconds(20));
-            foreach (var d in done)
-                d.Wait(TimeSpan.FromSeconds(20));
+            SpinWait.SpinUntil(() => done.All(d => Volatile.Read(ref d) == 1), TimeSpan.FromSeconds(20));
             output.WriteLine($"{cases.Length} case(s) probed; every blocked one finished after the release");
         }
     }

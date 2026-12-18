@@ -127,8 +127,8 @@ MEASURING every overload that takes no scheduler, not by reading names:
 | `Merge(a, b)`, `Merge(params IObservable<T>[])` | `Merge(IObservable<Task<T>>)` |
 | `Merge(IEnumerable<IObservable<T>>)` and its `maxConcurrent` form | |
 
-`InlineRxOperators` gained `MergeInline(params IObservable<T>[])` and `MergeInline(sources, maxConcurrent)`
-for the shapes that needed them.
+`InlineRxOperators` gained `MergeInline(params IObservable<T>[])`. The bounded form's replacement is the existing
+`MergeBounded(n)`, which is also stack-safe.
 
 🚨 **The analyzer reads only files named `BannedSymbols.txt` or `BannedSymbols.*.txt`.** A file with any
 other name is still handed to the compiler as an additional file, and it enforces nothing. That is exactly

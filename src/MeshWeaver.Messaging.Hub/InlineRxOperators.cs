@@ -77,14 +77,4 @@ public static class InlineRxOperators
     public static IObservable<T> MergeInline<T>(params IObservable<T>[] sources) =>
         ((IEnumerable<IObservable<T>>)sources).MergeInline();
 
-    /// <summary>
-    /// Merges every sequence in <paramref name="sources"/>, at most <paramref name="maxConcurrent"/> at a time.
-    /// Equivalent to <c>sources.Merge(maxConcurrent)</c> without the process-wide lock (see the type remarks).
-    /// </summary>
-    /// <typeparam name="T">The element type.</typeparam>
-    /// <param name="sources">The sequences to merge.</param>
-    /// <param name="maxConcurrent">How many sources may be subscribed at once.</param>
-    /// <returns>The elements of all of them, as they arrive.</returns>
-    public static IObservable<T> MergeInline<T>(this IEnumerable<IObservable<T>> sources, int maxConcurrent) =>
-        sources.Select(source => Observable.Return(source)).Concat().Merge(maxConcurrent);
 }
