@@ -210,6 +210,17 @@ class _Parser:
             return True
         if tok in self.facts:
             return self.facts[tok]
+        if self.peek() == "(" and re.fullmatch(r"[A-Za-z_]\w*", tok):
+            # A call with arguments — `contains(needs.*.result, 'cancelled')` (#8994): its value is
+            # not a fact of the event, so it is UNKNOWN, but it is CONSUMED, so a provably-false
+            # conjunct beside it (`github.event_name != 'pull_request' && …`) still decides.
+            depth = 0
+            while self.peek() is not None:
+                t = self.next()
+                depth += t == "("
+                depth -= t == ")"
+                if depth == 0:
+                    break
         return UNKNOWN  # needs.*, inputs.*, steps.*, vars.*, env.*, success(), cancelled(), …
 
 
@@ -499,6 +510,23 @@ def self_test() -> int:
             _wf("  gate:\n    if: ${{ github.actor != 'dependabot[bot]' }}\n    runs-on: ubuntu-latest\n"
                 "    steps: [{run: 'echo ${{ secrets.APP_KEY }}'}]\n"),
             None, False,
+        ),
+        (
+            # #8994: a reporter that also fires on a need cut at its timeout carries a CALL with
+            # arguments; the event guard in front of it still proves the job unreachable on a PR.
+            "pr-excluded-beside-a-contains-call",
+            _wf("  ci-failure:\n"
+                "    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"
+                " && (failure() || (!cancelled() && contains(needs.*.result, 'cancelled')))\n"
+                "    runs-on: ubuntu-latest\n    steps: [{run: 'echo ${{ secrets.CONTROL_WEBHOOK_SECRET }}'}]\n"),
+            None, False,
+        ),
+        (
+            "contains-call-alone-is-not-proof",
+            _wf("  ci-failure:\n"
+                "    if: always() && contains(needs.*.result, 'cancelled')\n"
+                "    runs-on: ubuntu-latest\n    steps: [{run: 'echo ${{ secrets.CONTROL_WEBHOOK_SECRET }}'}]\n"),
+            None, True,
         ),
         (
             "bake-shape-ignored",

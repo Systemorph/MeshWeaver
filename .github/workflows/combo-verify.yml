@@ -792,7 +792,9 @@ jobs:
   combo-red:
     name: "The combo verdict has an audience: one issue, one signed event"
     needs: [verdict]
-    if: always() && needs.verdict.result == 'failure'
+    # A verdict cut at its timeout-minutes ends `cancelled`, not `failure` (#8994,
+    # check-timeout-reported.py): that red reports too, unless the run was cancelled as a whole.
+    if: always() && (needs.verdict.result == 'failure' || (!cancelled() && needs.verdict.result == 'cancelled'))
     permissions:
       contents: read
       issues: write
