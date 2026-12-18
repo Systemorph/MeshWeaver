@@ -52,7 +52,7 @@ public class MarkdownIndexScrollsOnItsOwnTest(ITestOutputHelper output) : HubTes
         var reference = new LayoutAreaReference(PageWithIndex);
         var stream = GetClient().GetWorkspace()
             .GetRemoteStream<JsonElement, LayoutAreaReference>(CreateHostAddress(), reference);
-        var control = await stream.GetControlStream(reference.Area!)
+        var control = await stream.GetControlStream(PageWithIndex)
             .Should().Within(10.Seconds()).Match(x => x is SplitterControl { Areas.Count: 2 },
                 "the page is the index beside the content",
                 cancellationToken: TestContext.Current.CancellationToken);
@@ -61,7 +61,8 @@ public class MarkdownIndexScrollsOnItsOwnTest(ITestOutputHelper output) : HubTes
         Output.WriteLine($"class={splitter.Class} style={splitter.Style}");
         splitter.Class.Should().Be("shell-splitter",
             "the shell's rule gives each pane a definite height and its own scroller (#7328)");
-        var skin = splitter.Skins!.OfType<SplitterSkin>().Single();
+        var skin = (splitter.Skins ?? []).OfType<SplitterSkin>().Should()
+            .ContainSingle("a splitter carries its orientation skin").Subject;
         skin.Height?.ToString().Should().Be("100%",
             "the splitter fills its container; at content height the whole page scrolled with the index");
         splitter.Areas[0].Class.Should().Be(MarkdownOverviewLayoutArea.NavigationPaneClass,

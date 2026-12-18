@@ -62,7 +62,9 @@ public record Icon(string Provider, string Id)
     /// Icon libraries and generated metadata spell names this way, and none of them is a glyph a
     /// reader is meant to see: parsed as TEXT, <c>sitemap</c> rendered as the word itself and ran out
     /// of the icon holder (MeshWeaver.Plugins#7070). Short codes (<c>v2</c>, <c>ok</c>) stay text.
-    /// The React client classifies a letters-only word the same way (<c>classifyIcon</c>).
+    /// The React client mirrors this rule in <c>isLowerCaseIconName</c> / <c>classifyIcon</c>
+    /// (MeshWeaver.Plugins, <c>clients/react/src/controls/iconValue.ts</c>); before that it already
+    /// treated any letters-only word as a name, but a hyphenated one printed as text.
     /// </summary>
     /// <param name="value">The candidate name.</param>
     public static bool IsLowerCaseIconName(string? value)
