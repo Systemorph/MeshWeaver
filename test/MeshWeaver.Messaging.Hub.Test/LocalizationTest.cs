@@ -461,7 +461,7 @@ public class LocalizationTest
     /// <c>….noSummary</c> body, which carries no placeholder. The producer must never pass an
     /// English "your feedback" as <c>{summary}</c>, which would read "hat your feedback erhalten"
     /// in German. Each no-summary body resolves in both languages, the German one is translated
-    /// and says "Feedback" in German grammar, and no body leaves an English fragment or an
+    /// and says "Ihr/Ihrem Feedback" in the catalog's formal register, and no body leaves an English fragment or an
     /// unbound placeholder.
     /// </summary>
     [Theory]
@@ -478,7 +478,13 @@ public class LocalizationTest
 
         en.Should().NotBe("FALLBACK").And.Contain("your feedback").And.NotContain("{");
         de.Should().NotBe("FALLBACK").And.NotContain("{");
-        de.Should().MatchRegex("(dein|deinem) Feedback", "the German body names the feedback in German");
+        de.Should().MatchRegex("(Ihr|Ihrem) Feedback",
+            "the German body names the feedback in German, in the catalog's formal register (Sie/Ihr)");
+        System.Text.RegularExpressions.Regex.IsMatch(de, @"\b(dein|deinem|du)\b").Should()
+            .BeFalse("the catalog addresses the reader formally");
+        System.Text.RegularExpressions.Regex.IsMatch(
+                LocalizationCatalog.Get("feedback.lifecycle.notice.title", "de"), @"\b(Dein|dein)\b").Should()
+            .BeFalse("the notice title uses the formal register too");
         de.Should().NotContain("your feedback", "no English fragment in the German notice");
     }
 
