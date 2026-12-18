@@ -34,7 +34,8 @@
 # head means nothing is requested, and requesting a review pushes nothing, so it raises no
 # `synchronize`.
 #
-# 🛡️ NO SKIP-TRAPDOOR: no job-level `if:`, no `continue-on-error`, no secret test. A fork pull
+# 🛡️ NO SKIP-TRAPDOOR: no `continue-on-error`, no secret test, and ONE job-level `if:` that skips only the
+# retired path (`copilot-fallback-minutes` exactly "0"; see the job). A fork pull
 # request is an EVENT property and is decided inside the script, printed as a ::warning:: naming the
 # manual step; every read or request that fails is RED, named.
 #
@@ -89,6 +90,16 @@ on:
 jobs:
   request:
     name: Request review on real change
+    # 💸 NO RUNNER FOR THE RETIRED PATH (2026-12-18, owner: "see again if we build excessively and reduce").
+    # With `copilot-fallback-minutes` at "0" — the default, and what every caller in the fleet passes — the
+    # predicate returns before its first read ("requests nothing, so it reads nothing", run_request_review /
+    # run_request_review_sweep), so each run held a runner to print one line. Measured 2026-12-17 06:20Z →
+    # 12-18 06:20Z: 95 schedule + 174 synchronize runs in MeshWeaver.Plugins, 94 + 46 here, 95 in each of
+    # Education, Reinsurance and Manufacturing — ~700 runner jobs a day, every one a no-op. This condition
+    # skips exactly that case and nothing else: a positive value, and a malformed one (which the script
+    # reds), still run. It is not a skip-trapdoor: this context is required nowhere, and what it skips
+    # is the case the script already answers with "nothing to do".
+    if: ${{ inputs.copilot-fallback-minutes != '0' }}
     runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
     # 15 = the reads and the one request + the predicate's 5-minute API outage budget (MeshWeaver#7187):
     # an outage is retried, then reported as INFRA (exit 3) — never a silent no-request — and the
