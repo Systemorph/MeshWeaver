@@ -70,6 +70,9 @@ public class CompileErrorPageTest
         var editor = (CodeEditorControl)views[1];
         editor.Readonly.Should().Be(true, "the compile-error editor is read-only");
         editor.Language.Should().Be("csharp");
+        editor.Height.Should().BeNull(
+            "a read-only excerpt declares no height, so the renderer fits it to its content up to the screen " +
+            "height — a fixed pixel box scrolls a long file and pads a short one (MeshWeaver#9345)");
         editor.Diagnostics.Should().NotBeNull();
         editor.Diagnostics!.Should().HaveCount(2, "both diagnostics for this file become markers");
         editor.Diagnostics.Should().Contain(m =>

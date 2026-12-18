@@ -382,7 +382,9 @@ public static class NodeTypeLayoutAreas
                 .WithReadonly(true)
                 .WithLineNumbers(true)
                 .WithMinimap(false)
-                .WithHeight("360px")
+                // No height: a read-only view fits its rendered content, capped at the screen
+                // (CodeEditorControl.Height). A fixed 360px cut a long file to a scrolling box and
+                // padded a short one with an empty band (MeshWeaver#9345).
                 .WithDiagnostics(markers) with
             {
                 // Node-bound: read the source straight from the Code node's content stream
@@ -1775,6 +1777,10 @@ public static class NodeTypeLayoutAreas
     public static UiControl HubConfigEdit(LayoutAreaHost host, RenderingContext ctx)
         => BuildHubConfigEditTemplate(host.Hub.Address.ToString(), host.ViewerLocale());
 
+    /// <summary>The Configuration lambda editor's declared height: <c>"auto"</c>, so it fits its content
+    /// up to the screen height (CodeEditorControl.Height) — never a fixed pixel box.</summary>
+    internal const string ConfigurationEditorHeight = "auto";
+
     /// <summary>
     /// The HubConfiguration edit view's template: Display Name, Icon and Display Order (node
     /// top-level fields), Children Query and Description (<see cref="NodeTypeDefinition"/> fields in
@@ -1834,7 +1840,10 @@ public static class NodeTypeLayoutAreas
 
         var editor = new CodeEditorControl()
             .WithLanguage("csharp")
-            .WithHeight("320px")
+            // "auto": the lambda editor grows with what is typed, up to the screen height, and only
+            // then scrolls inside. A fixed 320px showed ~15 lines of a long configuration in a
+            // scrolling box and left the rest of the screen empty (MeshWeaver#9345, #9510).
+            .WithHeight(ConfigurationEditorHeight)
             .WithLineNumbers(true)
             .WithMinimap(false)
             .WithWordWrap(true)
