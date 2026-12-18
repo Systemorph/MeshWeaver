@@ -426,6 +426,14 @@ behaves identically. `CodeQueryResolver` is the single expansion/grouping
 implementation, so the files shown in the GUI are exactly the files that
 compile.
 
+A group whose queries share one root OUTSIDE the type's own subtree — the
+`shared=@X/Source` case — gets a heading that LINKS to that root
+(`NodeTypeLayoutAreas.SharedGroupHref`), so the reader can open the shared
+source itself; the type's own groups stay plain toggles. Before
+[#9458](https://github.com/Systemorph/MeshWeaver/issues/9458) every group heading
+was a toggle only, and a reader clicking "shared" to reach the shared source got
+nowhere.
+
 #### 🚨 `@` is ABSOLUTE and never rebases — so a tree carrying one is not relocatable
 
 The grammar has both forms, and the difference is load-bearing:

@@ -1118,6 +1118,11 @@ public static class NodeTypeLayoutAreas
             var sub = new NavGroupControl(group.Name)
                 .WithIcon(FluentIcons.Folder())
                 .WithSkin(s => s.WithExpanded(true));
+            // A group of SHARED code (`shared=@X/Source`) names a place outside this type: its heading
+            // links there, the way a package folder's heading does. Without the link the heading was a
+            // bare toggle, and readers clicking "shared" to reach the shared source got nowhere (#9458).
+            if (SharedGroupHref(group, rootPath) is { } sharedHref)
+                sub = sub.WithUrl(sharedHref);
 
             if (nodes.Count == 0)
             {
@@ -1141,6 +1146,26 @@ public static class NodeTypeLayoutAreas
         }
 
         return root;
+    }
+
+    /// <summary>
+    /// Where a source/test group's heading links: the group's namespace root when that root lies
+    /// OUTSIDE the NodeType's own subtree (shared code a <c>name=@X/Source</c> entry pulls in), or
+    /// <c>null</c> for the type's own folders and for a group whose queries name no single root.
+    /// Pure, so <c>CodeTreeTest</c> pins it.
+    /// </summary>
+    /// <param name="group">The resolved group.</param>
+    /// <param name="rootPath">The NodeType's path.</param>
+    internal static string? SharedGroupHref(CodeQueryGroup group, string rootPath)
+    {
+        var baseNs = group.BaseNamespace?.Trim('/');
+        if (string.IsNullOrEmpty(baseNs))
+            return null;
+        var root = rootPath.Trim('/');
+        if (string.Equals(baseNs, root, StringComparison.Ordinal)
+            || baseNs.StartsWith(root + "/", StringComparison.Ordinal))
+            return null;
+        return "/" + baseNs;
     }
 
     /// <summary>
