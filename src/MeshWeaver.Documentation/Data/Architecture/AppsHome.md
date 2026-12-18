@@ -1,12 +1,11 @@
 # The Apps Home
 
 The default user home is, top to bottom: a heading welcoming the owner by first name
-("Welcome back, Jane"), the **message box** (the chat window — start a thread), the **Getting
-started** guide until the owner hides it, and the **Apps** grid — and nothing else (policies
-[`home-is-apps-and-chat`](../PolicyNotProse) and [`home-getting-started-guide`](../PolicyNotProse)).
-The welcome template is that heading, `@@("area/Composer")`, `@@("area/HomeGettingStarted")`, then
-`@@("area/Catalog")`; there is no contributed card, no content list, no type section and no footer
-note.
+("Welcome back, Jane"), the **message box** (the chat window — start a thread) and the **Apps**
+grid — and nothing else (policy [`home-is-apps-and-chat`](../PolicyNotProse)). The welcome template
+is that heading, `@@("area/Composer")`, then `@@("area/Catalog")`; there is no Getting started guide
+(removed 2026-12-17, see *Getting started* below), no contributed card, no content list, no type
+section and no footer note.
 
 | Band | Contents | Order |
 |---|---|---|
@@ -86,10 +85,19 @@ The first three are compositions of what exists (a row field, a badge, a query t
 already runs); none needs a new store. They are recorded here rather than built in this change
 because each touches all three renderers, and the parity ratchet holds them to land together.
 
-## Getting started
+## Getting started — retired from the default home 2026-12-17
 
-Below the message box the default home shows a short **Getting started** guide — five steps a new
-user takes, each pointing at a real feature:
+> **Removed from the default home** by the owner, 2026-12-17: *"take away the "first step" from home
+> page of user"* — the guide's German title is *Erste Schritte*. Policy `home-getting-started-guide`
+> is superseded; the default home is the heading, the message box and the Apps grid
+> (`UserActivityLayoutAreas.UserWelcomeMarkdown`, pinned by
+> `HomeGettingStartedTest.TheDefaultHome_CarriesNoGettingStartedGuide` and
+> `UserActivityHomeOverrideTest`). The `HomeGettingStarted` area stays REGISTERED on the user hub,
+> so an authored home `Body` that embeds `@@("area/HomeGettingStarted")` keeps rendering it, Hide
+> included. Setting up the assistant and connections stays where it was: **Settings → Setup**
+> (`/{user}/Settings/Setup`, the AI module's setup page). What follows describes the area itself.
+
+The **Getting started** guide is five steps a new user takes, each pointing at a real feature:
 
 1. **Ask the assistant** — the message box just above.
 2. **Open or create a space** — the **Spaces** app (and **My files** for your own home), or **+ New** in the header.
@@ -97,7 +105,7 @@ user takes, each pointing at a real feature:
 4. **Pin what you use** — **Pin** in any page's **Actions** menu.
 5. **Browse the [documentation](/Doc)**.
 
-Everyone sees it on the default home until they press **Hide**. The choice is stored per user on
+Where a page embeds it, the owner sees it until they press **Hide**. The choice is stored per user on
 the owner's own node, `User.HideGettingStarted`, written through
 `GetMeshNodeStream(userPath).Update` (never browser storage), so it holds on every device and in
 every tab. The guide is its own area on the user hub (`HomeGettingStarted`, area
@@ -108,10 +116,9 @@ written — a data change, never a rebuild. Only the home's owner sees it. A hom
 their own `Body` shows only what that page embeds, so the guide appears there only if the page
 embeds `@@("area/HomeGettingStarted")`.
 
-**Declared off per instance.** The guide is the fleet default. An instance whose deployment record
-declares `Home:GettingStarted:Enabled` as `false` (environment variable
-`Home__GettingStarted__Enabled=false`) leaves it out of the default home — heading, message box and
-Apps grid only — and the area renders nothing where an authored page embeds it. Absent, `true` or
+**Declared off per instance.** An instance whose deployment record declares
+`Home:GettingStarted:Enabled` as `false` (environment variable `Home__GettingStarted__Enabled=false`)
+renders nothing where an authored page embeds the area (the default home no longer embeds it at all). Absent, `true` or
 any other value keeps the guide (`HomeGettingStarted.IsEnabled`). It is deployment config, read on
 each render of the home, so a changed value reaches a home the next time it renders.
 
