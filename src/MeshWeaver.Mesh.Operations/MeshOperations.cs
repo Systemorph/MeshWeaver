@@ -2699,21 +2699,23 @@ public partial class MeshOperations
     {
         if (!string.Equals(node.NodeType, MarkdownNodeType.NodeType, StringComparison.OrdinalIgnoreCase))
             return null;
-        var payload = node.Content switch
+        // Case-insensitive, like the write-back's binding (UntypedMarkdownReadOptions): a member
+        // the binder would accept is found here too, and Remove drops it whatever its casing.
+        var raw = node.Content switch
         {
-            JsonElement { ValueKind: JsonValueKind.Object } element => JsonNode.Parse(element.GetRawText()) as JsonObject,
-            JsonObject obj => obj.DeepClone() as JsonObject,
+            JsonElement { ValueKind: JsonValueKind.Object } element => element.GetRawText(),
+            JsonObject obj => obj.ToJsonString(),
             _ => null
         };
-        if (payload is null)
+        if (raw is null
+            || JsonNode.Parse(raw, new JsonNodeOptions { PropertyNameCaseInsensitive = true }) is not JsonObject payload)
             return null;
         if (TextMember(payload, "content") is { } declared)
             return ("content", declared, payload);
         var legacy = LegacyMarkdownBodyKeys
-            .Select(key => (Key: key, Text: TextMember(payload, key)))
-            .Where(candidate => candidate.Text is not null)
+            .SelectMany(key => TextMember(payload, key) is { } text ? [(Key: key, Text: text)] : Array.Empty<(string Key, string Text)>())
             .ToArray();
-        return legacy.Length == 1 ? (legacy[0].Key, legacy[0].Text!, payload) : null;
+        return legacy is [var only] ? (only.Key, only.Text, payload) : null;
 
         static string? TextMember(JsonObject obj, string key)
             => obj.TryGetPropertyValue(key, out var value)

@@ -49,7 +49,11 @@ public class UntypedMarkdownEditContentTest(ITestOutputHelper output) : Monolith
     }
 
     private async Task<MeshNode> Read(string path)
-        => (await ReadNode(path).Timeout(Budget).Await(TestContext.Current.CancellationToken))!;
+    {
+        var node = await ReadNode(path).Timeout(Budget).Await(TestContext.Current.CancellationToken);
+        node.Should().NotBeNull($"the page at {path} was seeded");
+        return node ?? throw new InvalidOperationException($"no node at {path}");
+    }
 
     [Fact(Timeout = 180_000)]
     public async Task APageWithItsTextUnderBody_IsEdited_AndWrittenBackTyped()
@@ -67,8 +71,8 @@ public class UntypedMarkdownEditContentTest(ITestOutputHelper output) : Monolith
         md.Content.Should().Be("# Guide\n\nbeta and more");
         md.Tags.Should().Equal(["kept"], "declared members the payload carried survive the repair");
         md.Abstract.Should().Be("kept too");
-        JsonSerializer.SerializeToNode(after.Content, Mesh.JsonSerializerOptions)!.AsObject()
-            .ContainsKey("body").Should().BeFalse("the text moved to the declared member, not copied beside it");
+        JsonSerializer.SerializeToNode(after.Content, Mesh.JsonSerializerOptions).Should().BeOfType<JsonObject>()
+            .Which.ContainsKey("body").Should().BeFalse("the text moved to the declared member, not copied beside it");
     }
 
     [Fact(Timeout = 180_000)]
@@ -115,8 +119,8 @@ public class UntypedMarkdownEditContentTest(ITestOutputHelper output) : Monolith
         static MeshNode Node(string nodeType, string json)
             => new("p", "ns") { NodeType = nodeType, Content = JsonDocument.Parse(json).RootElement.Clone() };
 
-        MeshOperations.UntypedMarkdownSource(Node(MarkdownNodeType.NodeType, """{"body":"x"}"""))!.Value.Key.Should().Be("body");
-        MeshOperations.UntypedMarkdownSource(Node(MarkdownNodeType.NodeType, """{"content":"x","body":"y"}"""))!.Value.Text
+        MeshOperations.UntypedMarkdownSource(Node(MarkdownNodeType.NodeType, """{"body":"x"}"""))?.Key.Should().Be("body");
+        MeshOperations.UntypedMarkdownSource(Node(MarkdownNodeType.NodeType, """{"content":"x","body":"y"}"""))?.Text
             .Should().Be("x", "the declared member wins");
         MeshOperations.UntypedMarkdownSource(Node(MarkdownNodeType.NodeType, """{"body":"x","markdown":"y"}""")).Should().BeNull();
         MeshOperations.UntypedMarkdownSource(Node(MarkdownNodeType.NodeType, """{"body":3}""")).Should().BeNull();
@@ -124,7 +128,9 @@ public class UntypedMarkdownEditContentTest(ITestOutputHelper output) : Monolith
         MeshOperations.UntypedMarkdownSource(Node("Group", """{"body":"x"}""")).Should().BeNull(
             "only a Markdown page's body is known to be its text; structured content goes through Patch");
         MeshOperations.UntypedMarkdownSource(
-                new MeshNode("p", "ns") { NodeType = MarkdownNodeType.NodeType, Content = JsonNode.Parse("""{"text":"x"}""") })!
-            .Value.Key.Should().Be("text", "a JsonObject is read as well as a JsonElement");
+                new MeshNode("p", "ns") { NodeType = MarkdownNodeType.NodeType, Content = JsonNode.Parse("""{"text":"x"}""") })
+            ?.Key.Should().Be("text", "a JsonObject is read as well as a JsonElement");
+        MeshOperations.UntypedMarkdownSource(Node(MarkdownNodeType.NodeType, """{"Body":"x"}""")).Should().NotBeNull(
+            "member names are read case-insensitively, as the write-back binds them");
     }
 }
