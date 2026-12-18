@@ -387,6 +387,8 @@
   "chat.newTooltip": "New chat — start a fresh, empty composer (keeps your harness/agent/model)",
   "chat.resume": "Resume thread",
   "chat.openInMainPanel": "Open in main panel",
+  "chat.dockLeft": "Move the chat to the left",
+  "chat.dockRight": "Move the chat to the right",
   "chat.openFullScreen": "Open full screen",
   "chat.closeSidePanel": "Close side panel",
   "chat.showContext": "Show context",

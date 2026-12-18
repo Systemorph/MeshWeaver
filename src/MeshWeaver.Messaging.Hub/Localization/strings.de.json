@@ -387,6 +387,8 @@
   "chat.newTooltip": "Neuer Chat — startet eine leere Eingabe (Harness, Agent und Modell bleiben erhalten)",
   "chat.resume": "Thread fortsetzen",
   "chat.openInMainPanel": "Im Hauptbereich öffnen",
+  "chat.dockLeft": "Chat nach links verschieben",
+  "chat.dockRight": "Chat nach rechts verschieben",
   "chat.openFullScreen": "Im Vollbild öffnen",
   "chat.closeSidePanel": "Seitenbereich schließen",
   "chat.showContext": "Kontext anzeigen",

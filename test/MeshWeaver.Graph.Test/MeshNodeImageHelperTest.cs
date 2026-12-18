@@ -327,7 +327,7 @@ public class MeshNodeImageHelperTest
     /// otherwise run off the canvas, and a multi-codepoint emoji must stay ONE glyph.</summary>
     [Theory]
     [InlineData("R&D", "R")]
-    [InlineData("hello", "h")]
+    [InlineData("hello world", "h")] // a bare lower-case word is an icon NAME now (Plugins#7070), so text needs a space
     [InlineData("👨‍👩‍👧‍👦", "👨‍👩‍👧‍👦")]
     public void IconLinkFor_AGlyph_DrawsOneClusterAndEscapesIt(string glyph, string expected)
     {
@@ -367,5 +367,48 @@ public class MeshNodeImageHelperTest
         link.Type.Should().Be("image/svg+xml");
         link.Href.Should().StartWith("/api/content/").And.EndWith("logo.svg");
         link.Href.Should().NotContain("/static/storage");
+    }
+
+    /// <summary>
+    /// MeshWeaver.Plugins#7070: a node whose icon is a lower-case icon NAME ("sitemap") rendered the
+    /// word itself, overflowing the icon holder. A name is never a glyph: it resolves to the shipped
+    /// glyph of that name when there is one, and otherwise falls through to the fallback — never
+    /// to text. Negative control: with the name parsed as text, "sitemap" classifies as a Glyph and
+    /// the first assertion fails.
+    /// </summary>
+    [Theory]
+    [InlineData("sitemap")]
+    [InlineData("file-text")]
+    [InlineData("bar-chart2")]
+    public void ALowerCaseIconName_NeverRendersAsItsWord(string name)
+    {
+        var resolved = MeshNodeImageHelper.ResolveRenderable(name, "/static/NodeTypeIcons/document.svg");
+        resolved.Kind.Should().NotBe(IconRenderKind.Glyph, "an icon name is not text to print");
+        resolved.Value.Should().Be("/static/NodeTypeIcons/document.svg", "no shipped glyph has that name, so the fallback wins");
+        MeshNodeImageHelper.GetIconForRendering(name).Should().BeNull();
+        MeshNodeImageHelper.ResolveNodeIcon(new MeshNode("Page", "Doc") { Icon = name, NodeType = "Markdown" })
+            .Should().Be("/static/NodeTypeIcons/document.svg", "the node reads as its type instead of the word");
+    }
+
+    /// <summary>A lower-case name that IS shipped resolves to that glyph, hyphens dropped.</summary>
+    [Theory]
+    [InlineData("calendar", "/static/NodeTypeIcons/calendar.svg")]
+    [InlineData("book-open", "/static/NodeTypeIcons/bookopen.svg")]
+    public void AShippedLowerCaseIconName_ResolvesToItsGlyph(string name, string expected)
+    {
+        MeshNodeImageHelper.ShippedIconFor(name).Should().Be(expected);
+        MeshNodeImageHelper.ResolveRenderable(name).Should().Be(new RenderableIcon(IconRenderKind.Image, expected));
+    }
+
+    /// <summary>Text and emoji stay glyphs: short codes, words with spaces, punctuation, emoji.</summary>
+    [Theory]
+    [InlineData("v2")]
+    [InlineData("ok")]
+    [InlineData("🚀")]
+    [InlineData("hello world")]
+    [InlineData("R&D")]
+    public void TextAndEmoji_StayGlyphs(string text)
+    {
+        MeshNodeImageHelper.ResolveRenderable(text).Should().Be(new RenderableIcon(IconRenderKind.Glyph, text));
     }
 }
