@@ -3102,6 +3102,8 @@
   "compile.hold.tooFarBehind.unbounded": "Build too far behind its source, not run: the adopted build is module version {adoptedVersion} (source fingerprint {adoptedFingerprint}) and the current source is module version {currentVersion} (fingerprint {currentFingerprint}) — {behind} minor version(s) behind, past the stale-adoption the bound is DISABLED ({configKey} is negative). A build of the current source (a successful compile, or a bundle for framework {framework}) lifts it (Systemorph/Memex#668).",
   "compile.hold.tooFarBehind.unmeasuredUnbounded": "Build too far behind its source, not run: the adopted build is module version {adoptedVersion} (source fingerprint {adoptedFingerprint}) and the current source is module version {currentVersion} (fingerprint {currentFingerprint}) — distance not measurable (a version is unknown or unparseable), past the stale-adoption the bound is DISABLED ({configKey} is negative). A build of the current source (a successful compile, or a bundle for framework {framework}) lifts it (Systemorph/Memex#668).",
   "compile.hold.incompatible": "Incompatible build, awaiting bundle: the adopted build is module version {adoptedVersion} (source fingerprint {adoptedFingerprint}) and the current source is module version {currentVersion} (fingerprint {currentFingerprint}) — a MAJOR bump, so those bytes are not run. Nothing is known to be wrong with the source; a bundle for framework {framework} is awaited (MeshWeaver#3583).",
+  "compile.placeholder.unknown": "(unknown)",
+  "compile.placeholder.none": "(none)",
   "compile.hold.gate": "Gate:",
   "compile.refusal.verbatim": "{text}",
   "reboot.verbatim": "{text}",

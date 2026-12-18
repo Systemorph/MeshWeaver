@@ -292,10 +292,10 @@ public static class BuildDeliveryHold
             (true, true) => "compile.hold.tooFarBehind.unmeasuredUnbounded",
         };
         return [KeyedText.Of(key,
-            ("adoptedVersion", ModuleVersionCompatibility.Display(def.AdoptedModuleVersion)),
-            ("adoptedFingerprint", Short(def.AdoptedSourceFingerprint)),
-            ("currentVersion", ModuleVersionCompatibility.Display(def.CurrentModuleVersion)),
-            ("currentFingerprint", Short(def.CurrentSourceFingerprint)),
+            ("adoptedVersion", KeyedVersion(def.AdoptedModuleVersion)),
+            ("adoptedFingerprint", KeyedFingerprint(def.AdoptedSourceFingerprint)),
+            ("currentVersion", KeyedVersion(def.CurrentModuleVersion)),
+            ("currentFingerprint", KeyedFingerprint(def.CurrentSourceFingerprint)),
             ("behind", behind?.ToString(CultureInfo.InvariantCulture) ?? ""),
             ("maxBehind", maxMinorVersionsBehind.ToString(CultureInfo.InvariantCulture)),
             ("configKey", StaleAdoptionBound.ConfigKey),
@@ -306,10 +306,10 @@ public static class BuildDeliveryHold
     /// <param name="def">The record whose adopted build was refused.</param>
     public static ImmutableList<KeyedText> IncompatibleText(NodeTypeDefinition def)
         => [KeyedText.Of("compile.hold.incompatible",
-            ("adoptedVersion", ModuleVersionCompatibility.Display(def.AdoptedModuleVersion)),
-            ("adoptedFingerprint", Short(def.AdoptedSourceFingerprint)),
-            ("currentVersion", ModuleVersionCompatibility.Display(def.CurrentModuleVersion)),
-            ("currentFingerprint", Short(def.CurrentSourceFingerprint)),
+            ("adoptedVersion", KeyedVersion(def.AdoptedModuleVersion)),
+            ("adoptedFingerprint", KeyedFingerprint(def.AdoptedSourceFingerprint)),
+            ("currentVersion", KeyedVersion(def.CurrentModuleVersion)),
+            ("currentFingerprint", KeyedFingerprint(def.CurrentSourceFingerprint)),
             ("framework", NodeTypeCompilationHelpers.FrameworkVersion))];
 
     /// <summary>
@@ -543,6 +543,18 @@ public static class BuildDeliveryHold
                 ex => logger?.LogWarning(ex,
                     "Failed to emit delivery notification {Event} for {NodeTypePath}", evt, nodeTypePath));
     }
+
+    /// <summary>A module version as a keyed-sentence argument: missing → the localized "(unknown)" (#8936).</summary>
+    private static string KeyedVersion(string? version)
+        => string.IsNullOrWhiteSpace(version)
+            ? LocalizationCatalog.KeyedArgument("compile.placeholder.unknown")
+            : ModuleVersionCompatibility.Display(version);
+
+    /// <summary>A fingerprint as a keyed-sentence argument: missing → the localized "(none)" (#8936).</summary>
+    private static string KeyedFingerprint(string? fingerprint)
+        => fingerprint is null
+            ? LocalizationCatalog.KeyedArgument("compile.placeholder.none")
+            : Short(fingerprint);
 
     private static string Short(string? fingerprint)
         => fingerprint is { Length: > 12 } f ? f[..12] : fingerprint ?? "(none)";
