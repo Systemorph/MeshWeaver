@@ -2020,6 +2020,7 @@ jobs:
         run: |
           set -euo pipefail
           SCRIPT=mw-platform-gate/.github/scripts/bake-scope.sh
+          [ -r "$SCRIPT" ] || { echo "::error::$SCRIPT is missing or unreadable — the scope cannot be completed"; exit 1; }
           if grep -q -- '--seal-set-check' "$SCRIPT"; then
             exec "$SCRIPT" --seal-set-check
           fi
