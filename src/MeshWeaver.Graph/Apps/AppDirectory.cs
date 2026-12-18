@@ -562,12 +562,15 @@ public sealed class AppDirectory
         // The apps modules DECLARE (DeclaredApp — the platform documentation, the Threads fallback),
         // each behind its own read probe — re-read on every module swap, and the probes SWITCHED to
         // the fresh declarations, so an open launcher follows a live module replacement.
+        // The Admin tile carries the instance's name (#7550 in the plugins repository): an operator
+        // with several instances must see which one they are about to administer.
+        var instanceName = AdminAppNodeType.InstanceName(hub.ServiceProvider);
         var declared = Declarations()
             .Select(apps => VisibleDeclared(apps, viewer))
             .Switch();
         return visible
             .CombineLatest(admin, person, declared,
-                (apps, isAdmin, who, modules) => Compose(viewer, apps, isAdmin, who, modules))
+                (apps, isAdmin, who, modules) => WithInstanceLabel(Compose(viewer, apps, isAdmin, who, modules), instanceName))
             .DistinctUntilChanged(EntryListComparer.Instance);
     }
 
@@ -797,6 +800,26 @@ public sealed class AppDirectory
                 AdminAppNodeType.Path, LabelKey: "adminApp.title", BuiltIn: true)
             { GroupDeclared = true, GroupOrder = LastGroupOrder, GroupLabelKey = SettingsGroupLabelKey })
             : list;
+    }
+
+    /// <summary>
+    /// The list with the Administration built-in labelled by the instance's name
+    /// (<see cref="AdminAppNodeType.InstanceName(Microsoft.Extensions.Configuration.IConfiguration?)"/>)
+    /// rather than the generic catalog "Admin": the name is the operator's own, so it is shown as
+    /// written in every language. Unchanged when <paramref name="instanceName"/> is null or blank. Pure.
+    /// </summary>
+    /// <param name="entries">The composed directory.</param>
+    /// <param name="instanceName">The instance's name, or <c>null</c> when none is configured.</param>
+    public static ImmutableList<AppDirectoryEntry> WithInstanceLabel(
+        ImmutableList<AppDirectoryEntry> entries, string? instanceName)
+    {
+        if (string.IsNullOrWhiteSpace(instanceName))
+            return entries;
+        var name = instanceName.Trim();
+        return entries.Select(e => e.BuiltIn && string.Equals(e.Id, AdminId, StringComparison.Ordinal)
+                ? e with { Name = name, LabelKey = null }
+                : e)
+            .ToImmutableList();
     }
 
     /// <summary>

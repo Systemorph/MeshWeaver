@@ -111,6 +111,28 @@ public class AppDirectoryPureTest
     }
 
     [Fact]
+    public void TheAdminTile_CarriesTheInstanceName_WhenOneIsConfigured()
+    {
+        var german = new PersonTile("Max Muster", null, "de");
+        var list = AppDirectory.Compose("root", [], isGlobalAdmin: true, german);
+
+        var named = AppDirectory.WithInstanceLabel(list, "  acme-control ");
+        var admin = named.Single(e => e.Id == AppDirectory.AdminId);
+        admin.Name.Should().Be("acme-control", "an operator with several instances must see which one this is");
+        admin.LabelKey.Should().BeNull("a label key would repaint the tile as the catalog's generic label");
+        admin.OpenPath.Should().Be(AdminAppNodeType.Path, "only the label changes, never the target");
+        named.Where(e => e.Id != AppDirectory.AdminId).Should().Equal(list.Where(e => e.Id != AppDirectory.AdminId),
+            "no other tile is touched");
+
+        AppDirectory.WithInstanceLabel(list, null).Should().BeSameAs(list, "no configured name keeps the generic label");
+        AppDirectory.WithInstanceLabel(list, "  ").Should().BeSameAs(list);
+
+        // A package app that happens to be rooted at the same id is not the built-in and is never relabelled.
+        var notBuiltIn = ImmutableList.Create(new AppDirectoryEntry(AppDirectory.AdminId, "Package app", "a.svg", null, null, "Admin"));
+        AppDirectory.WithInstanceLabel(notBuiltIn, "acme-control")[0].Name.Should().Be("Package app");
+    }
+
+    [Fact]
     public void ThePersonTile_CarriesTheViewersName_PictureAndASettingsDescription_InTheirLanguage()
     {
         var person = new PersonTile("Roland Bürgi", "data:image/png;base64,AAAA", "de");
