@@ -42,3 +42,49 @@ public class MessageHubGrainKeepAliveTest
         => Assert.True(MessageHubGrain.LongRunningOperationCapExceeded(
             startedTicks: 1000, nowTicks: 1000 + TimeSpan.FromMinutes(31).Ticks, maxDurationTicks: Max));
 }
+
+/// <summary>
+/// #9159: an operation bounded by design declares its own bound. Measured on the control instance:
+/// 28 "#147" cap warnings in 72 h, every one on an <c>Ops/Actions/*</c> grain whose post-run verify
+/// waits up to the deployment's rollout budget (three hours for one instance) — the 30-minute cap tore
+/// the activation down every ~31 minutes and a replacement re-adopted the wait.
+/// <see cref="MessageHubGrain.RunBoundAfterJoin"/> is the pure rule the keep-alive timer's bound comes
+/// from: the longest of the run's bound, the default cap and the declared bound clamped to the
+/// ceiling. Negative control: before the fix every run was capped at 30 minutes whatever was declared.
+/// </summary>
+public class MessageHubGrainDeclaredBoundTest
+{
+    private static readonly long Default = TimeSpan.FromMinutes(30).Ticks;
+    private static readonly long Ceiling = MessageHubGrain.MaxDeclaredOperationBound.Ticks;
+
+    [Fact]
+    public void AnUndeclaredHold_KeepsTheDefaultCap()
+        => Assert.Equal(Default, MessageHubGrain.RunBoundAfterJoin(0, 0, Default, Ceiling));
+
+    [Fact]
+    public void ADeclaredBound_LongerThanTheCap_GovernsTheRun()
+    {
+        var rolloutBudget = TimeSpan.FromMinutes(181).Ticks;
+        var bound = MessageHubGrain.RunBoundAfterJoin(0, rolloutBudget, Default, Ceiling);
+        Assert.Equal(rolloutBudget, bound);
+        // The verify at 31 minutes — where the cap fired — is inside its own bound…
+        Assert.False(MessageHubGrain.LongRunningOperationCapExceeded(1000, 1000 + TimeSpan.FromMinutes(31).Ticks, bound));
+        // …and a run that outlives the bound it was given is still torn down (#147 holds).
+        Assert.True(MessageHubGrain.LongRunningOperationCapExceeded(1000, 1000 + TimeSpan.FromMinutes(182).Ticks, bound));
+    }
+
+    [Fact]
+    public void ADeclaredBound_ShorterThanTheCap_NeverShortensIt()
+        => Assert.Equal(Default, MessageHubGrain.RunBoundAfterJoin(0, TimeSpan.FromMinutes(5).Ticks, Default, Ceiling));
+
+    [Fact]
+    public void ADeclaredBound_IsClampedToTheCeiling()
+        => Assert.Equal(Ceiling, MessageHubGrain.RunBoundAfterJoin(0, TimeSpan.FromDays(30).Ticks, Default, Ceiling));
+
+    [Fact]
+    public void AnUndeclaredHold_JoiningABoundedRun_DoesNotShortenIt()
+    {
+        var bounded = MessageHubGrain.RunBoundAfterJoin(0, TimeSpan.FromHours(3).Ticks, Default, Ceiling);
+        Assert.Equal(bounded, MessageHubGrain.RunBoundAfterJoin(bounded, 0, Default, Ceiling));
+    }
+}

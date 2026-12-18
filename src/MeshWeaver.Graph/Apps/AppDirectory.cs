@@ -706,7 +706,10 @@ public sealed class AppDirectory
         string viewer, IEnumerable<AppRoot> visibleRoots, bool isGlobalAdmin, PersonTile? person,
         IEnumerable<DeclaredApp>? declared)
     {
-        var builtIns = BuiltIns(viewer, isGlobalAdmin, person);
+        var locale = person?.Locale;
+        var builtIns = BuiltIns(viewer, isGlobalAdmin, person)
+            .Select(b => b with { Name = LabelIn(b.Name, b.LabelKey, locale) })
+            .ToImmutableList();
         var builtInIds = builtIns.Select(b => b.Id).ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
         var roots = visibleRoots
             .Where(r => !builtInIds.Contains(r.Path))
@@ -733,7 +736,7 @@ public sealed class AppDirectory
             .Where(d => isGlobalAdmin || !d.AdminOnly)
             .Where(d => !coveredIds.Contains(d.Id) && !coveredTargets.Contains(d.OpenPathFor(viewer)))
             .Select(d => new AppDirectoryEntry(
-                d.Id, d.Name, d.Icon, d.Description, d.LauncherGroup, d.OpenPathFor(viewer),
+                d.Id, LabelIn(d.Name, d.LabelKey, locale), d.Icon, d.Description, d.LauncherGroup, d.OpenPathFor(viewer),
                 LabelKey: d.LabelKey, BuiltIn: true)
             {
                 GroupDeclared = d.LauncherGroup is not null,
@@ -744,6 +747,24 @@ public sealed class AppDirectory
             .ThenBy(e => e.Id, StringComparer.OrdinalIgnoreCase);
         return builtIns.AddRange(apps);
     }
+
+    /// <summary>
+    /// 🚨 <b>An entry's NAME in the viewer's language (#9106).</b> A built-in or declared app names
+    /// itself by catalog key (<see cref="AppDirectoryEntry.LabelKey"/>); the Blazor launcher resolves
+    /// that key at render (<c>MeshSearchView.TileLabel</c>), but the row's
+    /// <see cref="MeshNode.Name"/> carried the declared English text, and a client that paints the
+    /// name — the native launcher grid — showed "Docs" to a German viewer for "Doku". The name is
+    /// therefore resolved here, in the viewer's own profile language (<see cref="PersonTile.Locale"/>),
+    /// which the directory already follows live. No key, a key the catalog does not know, or no
+    /// language keeps the declared name. Pure.
+    /// </summary>
+    /// <param name="declared">The declared (English) name.</param>
+    /// <param name="labelKey">The entry's catalog key, or <c>null</c>.</param>
+    /// <param name="locale">The viewer's language, or <c>null</c>.</param>
+    internal static string LabelIn(string declared, string? labelKey, string? locale) =>
+        !string.IsNullOrWhiteSpace(locale) && labelKey is { Length: > 0 } key && LocalizationCatalog.ContainsKey(key)
+            ? LocalizationCatalog.Get(key, locale)
+            : declared;
 
     /// <summary>
     /// The platform entries every viewer has — not records, so nothing to seed: <b>Settings</b>

@@ -277,6 +277,31 @@ public sealed class ContentDegradationRegistry
     }
 
     /// <summary>
+    /// 🚨 <b>A read of the type that TYPED is the verdict that the type resolves now (#9141).</b>
+    /// Called by every read seam when a node's content deserialized to its CLR type on the reading
+    /// hub's own options. Before it existed, an entry was cleared only when the mesh-wide
+    /// content-type registry (dynamic types) recovered a later read. <see cref="Unresolved"/>
+    /// re-asks only that registry, so a STATIC platform type that could not be typed by one read
+    /// during the boot registration window (measured: <c>Space ×1</c> on one control replica,
+    /// 2026-11-09) stayed on <c>/health</c> for the life of the process. Every later read of it
+    /// typed cleanly and nothing listened.
+    ///
+    /// <para>Unlike <see cref="Clear"/> it KEEPS an entry that recorded a bind failure
+    /// (<see cref="ContentDegradation.UnboundContentType"/>): that is a fact about one node's stored
+    /// bytes, and another node of the same type typing cleanly does not make those bytes bind.</para>
+    ///
+    /// <para>Hot-path cheap: one emptiness test when nothing is degraded, which is the normal state.</para>
+    /// </summary>
+    /// <param name="nodeType">The NodeType of the node whose content typed.</param>
+    public void ClearAfterTypedRead(string? nodeType)
+    {
+        if (string.IsNullOrEmpty(nodeType) || byNodeType.IsEmpty)
+            return;
+        if (byNodeType.TryGetValue(nodeType, out var existing) && existing.UnboundContentType is null)
+            byNodeType.TryRemove(new KeyValuePair<string, ContentDegradation>(nodeType, existing));
+    }
+
+    /// <summary>
     /// 🚨 <b>The verdict, as opposed to the event (#3645).</b> The entries whose content type is
     /// STILL unresolvable — re-asked against <paramref name="contentTypes"/> at the moment of the
     /// call, rather than believed from when the read happened.
