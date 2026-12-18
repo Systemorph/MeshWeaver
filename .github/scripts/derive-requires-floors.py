@@ -852,10 +852,55 @@ def write_edits(root, edits):
     return written
 
 
+#: The App's lock settlement pull request (gen-manifests.py `SETTLEMENT_PR_BRANCH` / `SETTLEMENT_PR_AUTHOR`;
+#: `ci/settle-manifest-locks-<line>` for another delivery line).
+SETTLEMENT_BRANCH = "ci/settle-manifest-locks"
+SETTLEMENT_AUTHOR = "meshweaver-cloud[bot]"
+
+
+def settlement_reason(event) -> str | None:
+    """Why this pull_request event is the App's lock settlement, on which the lane derives and writes
+    NOTHING, or None for any other pull request.
+
+    The settle pull request may carry only locks and floor stamps (gen-manifests.py
+    `check_generated_lock_settlement` refuses every other path). Rule 1 derives a stale floor that
+    reached main on EVERY pull request, the settle PR included, and writing it there turned the settle
+    red ("found Mail/index.json"), which held every unsettled package out of publication
+    (MeshWeaver.Plugins#7622, 2026-12-18). The next ordinary pull request derives the same line.
+    All three facts are load-bearing: the reserved branch, the App as author, and the same repository.
+    A person's pull request on that branch name is derived as usual."""
+    pr = event.get("pull_request") if isinstance(event, dict) else None
+    if not isinstance(pr, dict):
+        return None
+    head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+    ref = str(head.get("ref") or "")
+    author = (pr.get("user") or {}).get("login") if isinstance(pr.get("user"), dict) else None
+    head_repo = str(((head.get("repo") or {}) if isinstance(head.get("repo"), dict) else {}).get("full_name") or "")
+    repo = str(((event.get("repository") or {}) if isinstance(event.get("repository"), dict) else {}).get("full_name") or "")
+    on_settle_branch = ref == SETTLEMENT_BRANCH or ref.startswith(SETTLEMENT_BRANCH + "-")
+    if on_settle_branch and author == SETTLEMENT_AUTHOR and repo and head_repo.casefold() == repo.casefold():
+        return (f"{ref} is the App's lock settlement: it may carry only locks and floor stamps, so no floor is "
+                "derived or written here (the next ordinary pull request derives any floor main owes)")
+    return None
+
+
 def main(argv):
     def opt(name):
         return argv[argv.index(name) + 1] if name in argv else None
 
+    if "--settlement-event" in argv:
+        # Prints `skip=true|false` (a GITHUB_OUTPUT line) and the reason; an unreadable event is NOT a
+        # settlement, so the lane derives as before rather than going quiet.
+        try:
+            event = json.loads(pathlib.Path(opt("--settlement-event")).read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as e:
+            print(f"::warning::the event payload could not be read ({e}) — treated as an ordinary pull request", file=sys.stderr)
+            event = None
+        why = settlement_reason(event)
+        if why:
+            print(f"::notice title=Lock settlement — no floor derived::{why}", file=sys.stderr)
+        print(f"skip={'true' if why else 'false'}")
+        return 0
     root = pathlib.Path(opt("--root") or ROOT).resolve()
     if "--apply" in argv:
         edits = [Edit(**e) for e in json.loads(pathlib.Path(opt("--apply")).read_text(encoding="utf-8"))]
@@ -908,6 +953,20 @@ def main(argv):
 
 
 def self_test():
+    # ── the lock settlement owes no floor (MeshWeaver.Plugins#7622): the App's settle PR is skipped, nothing else ──
+    def ev(ref="ci/settle-manifest-locks", author="meshweaver-cloud[bot]", head_repo="Systemorph/MeshWeaver.Plugins",
+           repo="Systemorph/MeshWeaver.Plugins"):
+        return {"repository": {"full_name": repo},
+                "pull_request": {"user": {"login": author}, "head": {"ref": ref, "repo": {"full_name": head_repo}}}}
+    assert settlement_reason(ev()), "the default line's settle PR is skipped"
+    assert settlement_reason(ev(ref="ci/settle-manifest-locks-main3")), "another line's settle PR is skipped"
+    assert not settlement_reason(ev(author="someone")), "a person's PR on the reserved branch is derived"
+    assert not settlement_reason(ev(ref="fix/settle-manifest-locks")), "an ordinary branch is derived"
+    assert not settlement_reason(ev(ref="ci/settle-manifest-locksmith")), "a prefix without the dash is not the settle branch"
+    assert not settlement_reason(ev(head_repo="fork/MeshWeaver.Plugins")), "a fork's branch is never the settlement"
+    assert not settlement_reason(ev(repo="")), "an event without its repository is no settlement"
+    assert not settlement_reason(None) and not settlement_reason({}) and not settlement_reason({"pull_request": "x"}), \
+        "an unreadable event is an ordinary pull request"
     # ── RULE 1, pure: a stale floor inside the window is DERIVED (the write is carried), never typed ──
     pk = {"AI": {"version": "1.21", "requires": [], "module": "MeshWeaver.AI"},
           "Hosting": {"version": "1.56", "requires": ["AI@^1.20.0"], "module": None}}
