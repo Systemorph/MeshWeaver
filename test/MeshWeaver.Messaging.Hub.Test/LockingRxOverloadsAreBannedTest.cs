@@ -37,6 +37,7 @@ namespace MeshWeaver.Messaging.Hub.Test;
 /// whose name has the <c>BannedSymbols.*.txt</c> shape; a differently named file is loaded as an additional file
 /// and enforces nothing, which <see cref="TheBanIsWiredForEverySrcProject"/> checks.</para>
 /// </summary>
+[Collection(nameof(RxSystemClockLockHolders))]
 public class LockingRxOverloadsAreBannedTest(ITestOutputHelper output)
 {
     private const string BannedFile = "BannedSymbols.RxProcessWideLock.txt";
@@ -103,10 +104,11 @@ public class LockingRxOverloadsAreBannedTest(ITestOutputHelper output)
     [Fact]
     public void EveryReplacement_CompletesWhileTheLockIsHeld()
     {
-        var completed = CompletedWhileTheLockWasHeld(Replacements);
-        // The control inside the same hold: the operator the replacements stand in for must block.
-        var control = CompletedWhileTheLockWasHeld([("StartWith(v)", () => A.StartWith(0).Subscribe())]);
-        control.Should().BeEmpty("Rx's StartWith needs the held lock; if it completed, the hold proves nothing");
+        // The control rides in the SAME hold: the operator the replacements stand in for must block.
+        const string control = "control: Rx StartWith(v)";
+        var completed = CompletedWhileTheLockWasHeld(
+            Replacements.Add((control, () => A.StartWith(0).Subscribe())));
+        completed.Should().NotContain(control, "Rx's StartWith needs the held lock; if it completed, the hold proves nothing");
         foreach (var (name, _) in Replacements)
             completed.Should().Contain(name, $"{name} replaces a banned overload and must not need Rx's process-wide lock");
     }
@@ -208,20 +210,34 @@ public class LockingRxOverloadsAreBannedTest(ITestOutputHelper output)
         try
         {
             SpinWait.SpinUntil(() => Volatile.Read(ref holding) == 1, TimeSpan.FromSeconds(20)).Should().BeTrue("the holder took the lock");
-            for (var i = 0; i < cases.Length; i++)
+            var probes = cases.Select((c, i) => new Thread(() =>
             {
-                var (_, subscribe) = cases[i];
-                var slot = i;
-                new Thread(() =>
-                {
-                    subscribe().Dispose();
-                    Volatile.Write(ref done[slot], 1);
-                }) { IsBackground = true, Name = "rx-overload-probe" }.Start();
-            }
+                c.Subscribe().Dispose();
+                Volatile.Write(ref done[i], 1);
+            }) { IsBackground = true, Name = "rx-overload-probe" }).ToImmutableArray();
+            foreach (var probe in probes)
+                probe.Start();
 
-            // A scheduler-free subscription of Return sources completes in microseconds; five seconds is the
-            // margin for a loaded runner, not an expected duration.
-            SpinWait.SpinUntil(() => done.All(d => Volatile.Read(ref d) == 1), TimeSpan.FromSeconds(5));
+            // End the hold as soon as the outcome is KNOWN, not after a fixed wait: every probe has either
+            // completed or is parked in WaitSleepJoin (on the held monitor — every case was warmed above, so no
+            // class initialiser or JIT is left to wait on), steadily for 100 ms. While the hold lasts, any other
+            // code in the process that builds a LocalScheduler stalls, so it must be as short as the answer allows.
+            // Five seconds is only the ceiling for a loaded runner.
+            var settledSince = (DateTime?)null;
+            SpinWait.SpinUntil(() =>
+            {
+                var settled = probes.Select((thread, i) => Volatile.Read(ref done[i]) == 1
+                        || (thread.ThreadState & ThreadState.WaitSleepJoin) != 0)
+                    .All(x => x);
+                if (!settled)
+                {
+                    settledSince = null;
+                    return false;
+                }
+
+                settledSince ??= DateTime.UtcNow;
+                return DateTime.UtcNow - settledSince.Value >= TimeSpan.FromMilliseconds(100);
+            }, TimeSpan.FromSeconds(5));
             return cases.Where((_, i) => Volatile.Read(ref done[i]) == 1).Select(c => c.Name).ToImmutableHashSet();
         }
         finally
@@ -243,3 +259,10 @@ public class LockingRxOverloadsAreBannedTest(ITestOutputHelper output)
         return set!;
     }
 }
+
+/// <summary>
+/// Tests that HOLD Rx's process-wide <c>SystemClock</c> registration lock. While a hold lasts, every other
+/// subscription in the process that builds a <c>LocalScheduler</c> stalls, so these never run beside other tests.
+/// </summary>
+[CollectionDefinition(nameof(RxSystemClockLockHolders), DisableParallelization = true)]
+public sealed class RxSystemClockLockHolders;
