@@ -394,6 +394,24 @@ recently written activity (or one that cannot be read) is left alone, with a War
 request is waiting for it. The settle re-emits the own node at a settled status, so the same
 watcher then dispatches the request. Pinned by `AReleaseRequestIsNeverLatchedBehindAWedgedCompileTest`.
 
+### 🚨 …and an abandoned in-flight status does not wait for a request to arrive (#9425)
+
+The settle above fired only when a release request ARRIVED, so with none arriving the lock held for
+good: measured on two instances over 72 hours, 96 such settles, median age 70 hours, the oldest 30
+days, each cleared only because an unrelated merge happened to raise a request — while the type
+served its previous build and a source fix could not reach it. `AbandonedInFlightWatchdog` is the
+missing clock, installed on every per-NodeType hub beside the release watcher: while the own record
+is `Pending`/`Compiling` it re-checks every `InFlightStaleAfter`, and when the status is past the
+floor and no live compile owns it (the same `CompileOwnerIsLive` read — a Running, recently written
+activity owns it however long it runs) it raises ONE release request on the own record (Warning
+`[AbandonedInFlightWatchdog]`). Everything after that is the path above: settle `Unavailable` with
+its reason, then dispatch through the one `Pending` door; the watchdog writes no status itself. It
+stops after three raises per activation without a settled status in between, at Error, so a compile
+that dies every time is not re-run every ten minutes forever. Pinned by
+`AnAbandonedInFlightCompileIsRedispatchedWithoutARequestTest` (negative control: without the
+watchdog the abandoned scenario times out at `Compiling`). Not established by that change: what
+abandons the compile in the first place.
+
 ### Source and test queries — and naming them
 
 Which Code nodes feed a compile is declared on `NodeTypeDefinition.Sources` /
