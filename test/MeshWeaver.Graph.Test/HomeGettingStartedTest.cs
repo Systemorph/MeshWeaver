@@ -20,8 +20,9 @@ using Xunit;
 namespace MeshWeaver.Graph.Test;
 
 /// <summary>
-/// The <b>Getting started</b> guide on the default home (policy <c>home-getting-started-guide</c>):
-/// it renders the five steps in the viewer's language, it is data-bound to the owner's node, and
+/// The <b>Getting started</b> guide area (<c>HomeGettingStarted</c>). Since 2026-12-17 the DEFAULT home
+/// no longer embeds it (owner: <i>"take away the first step from home page of user"</i>); the area
+/// stays registered for an authored home that embeds it. It renders the five steps in the viewer's language, it is data-bound to the owner's node, and
 /// <b>Hide</b> persists PER USER on <see cref="User.HideGettingStarted"/> — hiding it for one person
 /// leaves it on for another.
 /// </summary>
@@ -69,8 +70,7 @@ public class HomeGettingStartedTest(ITestOutputHelper output) : MonolithMeshTest
         // later registration wins, so a shared name made the home embed the full-height wizard screen
         // (and its "finish later" navigate to "/" was a no-op) on every instance that has the AI module.
         HomeGettingStarted.AreaName.Should().NotBe("GettingStarted");
-        UserActivityLayoutAreas.UserWelcomeMarkdown("Jane").Should()
-            .Contain($"area/{HomeGettingStarted.AreaName}").And.NotContain("area/GettingStarted\"");
+        UserActivityLayoutAreas.UserWelcomeMarkdown("Jane").Should().NotContain("area/GettingStarted\"");
     }
 
     [Fact]
@@ -111,21 +111,24 @@ public class HomeGettingStartedTest(ITestOutputHelper output) : MonolithMeshTest
         HomeGettingStarted.IsEnabled((IConfiguration?)null).Should().BeTrue("a hub without configuration keeps the guide");
     }
 
-    [Fact]
-    public void AnInstanceThatDeclaredTheGuideOff_HasAHomeOfMessageBoxAndApps()
+    [Theory]
+    [InlineData("en")]
+    [InlineData("de")]
+    public void TheDefaultHome_CarriesNoGettingStartedGuide(string locale)
     {
+        // Owner, 2026-12-17: "take away the \"first step\" from home page of user" — the guide
+        // ("Getting started" / "Erste Schritte") left the DEFAULT home on every instance. Red with the
+        // template that embedded it between the message box and the Apps grid.
         var home = UserActivityLayoutAreas.BuildOwnerHome(Alice, "Alice", MeshNode.FromPath(Alice) with
         {
             NodeType = UserNodeType.NodeType,
             Content = new User(),
-        }, Mesh.JsonSerializerOptions, "en", gettingStarted: false);
+        }, Mesh.JsonSerializerOptions, locale);
 
         var markdown = home.Should().BeOfType<MarkdownControl>().Which.Markdown?.ToString();
         markdown.Should().NotBeNull().And.NotContain($"area/{HomeGettingStarted.AreaName}",
-            "the instance declared the guide off");
+            "the default home is the heading, the message box and the Apps grid");
         markdown.Should().Contain("area/Composer").And.Contain("area/Catalog");
-        UserActivityLayoutAreas.UserWelcomeMarkdown("Jane", "en", gettingStarted: true)
-            .Should().Contain($"area/{HomeGettingStarted.AreaName}", "the fleet default keeps the guide");
     }
 
     // ── Mesh: renders, binds, and Hide persists per user ────────────────────────────────────────

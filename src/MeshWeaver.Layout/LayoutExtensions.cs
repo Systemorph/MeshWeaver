@@ -821,11 +821,10 @@ public static class LayoutExtensions
         var uiControlService = hub.ServiceProvider.GetRequiredService<IUiControlService>();
         // Answered once the area descriptions are in memory — their documentation files are read on
         // the I/O pool, never on this handler's turn (Doc/Architecture/XmlDocumentationReader).
-        hub.SubscribeHeldUntilTerminal(uiControlService.LayoutDefinition.ObserveVisibleAreaDefinitions(), areas => areas
-            .Subscribe(
-                list => hub.Post(new LayoutAreasResponse(list), o => o.ResponseFor(request)),
-                ex => hub.Post(DeliveryFailure.FromException(request, ex), o => o.ResponseFor(request))));
-        return request.Processed();
+        // The answer outlives the turn, so it is answered ONCE and NACKed ShuttingDown when the
+        // hub is disposed while the read is still queued — never left to the caller's timeout (#8979).
+        return hub.AnswerOnce(request, uiControlService.LayoutDefinition.ObserveVisibleAreaDefinitions(),
+            list => new LayoutAreasResponse(list), nameof(GetLayoutAreasRequest));
     }
 
     internal static bool IsVisible(this LayoutAreaDefinition l)
@@ -937,10 +936,8 @@ public static class LayoutExtensions
             return request.Processed();
         }
 
-        hub.SubscribeHeldUntilTerminal(uiControlService.LayoutDefinition.ObserveVisibleAreaDefinitions(), areas => areas
-            .Subscribe(
-                list => hub.Post(new GetDataResponse(list, hub.Version), o => o.ResponseFor(request)),
-                ex => hub.Post(DeliveryFailure.FromException(request, ex), o => o.ResponseFor(request))));
-        return request.Processed();
+        // Answered ONCE, and NACKed ShuttingDown when the hub is disposed mid-read (#8979).
+        return hub.AnswerOnce(request, uiControlService.LayoutDefinition.ObserveVisibleAreaDefinitions(),
+            list => new GetDataResponse(list, hub.Version), $"GetDataRequest({request.Message.Reference})");
     }
 }
