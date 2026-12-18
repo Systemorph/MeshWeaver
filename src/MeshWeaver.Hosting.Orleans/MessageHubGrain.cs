@@ -65,6 +65,13 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
     // where it is null and the build runs exactly as it always did — see IHubBuildSeam.
     private readonly IHubBuildSeam? buildSeam = meshHub.ServiceProvider.GetService<IHubBuildSeam>();
 
+    // The mesh's pool registry, captured at construction while the container is provably alive:
+    // OnDeactivateAsync hands it this hub's disposal so the silo's stop lets the dispose flush finish
+    // before it disposes the write lanes (MeshWeaver#9543). Never resolved at deactivation — on an
+    // aborted startup the container may already be gone by then (#1898).
+    private readonly MeshWeaver.Mesh.Threading.IoPoolRegistry? ioPools =
+        meshHub.ServiceProvider.GetService<MeshWeaver.Mesh.Threading.IoPoolRegistry>();
+
     /// <summary>
     /// Hub-ready signal — a <see cref="ReplaySubject{T}"/>(buffer=1) wrapped in
     /// <see cref="Observable.Synchronize{TSource}(IObservable{TSource})"/> so observer
@@ -1919,6 +1926,13 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
                 // a cancel that lands while IsShuttingDown is still false reaches a mid-init hub's
                 // HandleInitialize as an unexplained cancellation and latches it FAILED at Error.
                 hub.DisposeAbortingCurrentTurn();
+
+                // 🚨 The dispose FLUSH runs on the mesh's serial write lanes AFTER this returns. On a
+                // silo stop, IoPoolSiloTeardown disposes those lanes once the catalog reports every
+                // grain deactivated — which it does the moment this method returns — so without
+                // this the flush was refused and the hub's pending state lost (MeshWeaver#9543).
+                // Registering only records the signal; nothing here waits.
+                ioPools?.TrackDisposalBeforeRelease(hub.DisposalCompleted, grainId);
 
                 // 🚨 SUBSCRIBE — do not await. A grain turn is a single-threaded scheduler, so
                 // awaiting here parks it, and the disposal we are waiting for may itself need a

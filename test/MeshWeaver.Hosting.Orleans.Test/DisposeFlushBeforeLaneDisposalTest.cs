@@ -1,0 +1,169 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reactive;
+using System.Reactive.Linq;
+using System.Reactive.Subjects;
+using System.Threading;
+using System.Threading.Tasks;
+using MeshWeaver.Connection.Orleans;
+using MeshWeaver.Mesh.Threading;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Xunit;
+
+namespace MeshWeaver.Hosting.Orleans.Test;
+
+/// <summary>
+/// 🚨 MeshWeaver#9543: a grain's <c>OnDeactivateAsync</c> starts its hub's dispose and returns at
+/// once, so on a silo stop the hub's dispose FLUSH — the final save of pending state — is queued on a
+/// serial write lane only AFTER the catalog has reported every grain deactivated.
+/// <see cref="IoPoolSiloTeardown"/> then disposed the lanes under it, and every flush answered
+/// "Write lane … was disposed before this write's turn; the write did not run" (about 33,000 a day on
+/// the control instance). The stop now lets the disposals the grains registered settle first, bounded.
+/// </summary>
+[Collection(nameof(ProcessDumping))]
+public class DisposeFlushBeforeLaneDisposalTest
+{
+    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(10);
+
+    private sealed class CapturingLogger : ILogger<IoPoolSiloTeardown>
+    {
+        private readonly List<(LogLevel Level, string Message)> entries = [];
+
+        public IReadOnlyList<(LogLevel Level, string Message)> Entries
+        {
+            get { lock (entries) return entries.ToArray(); }
+        }
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            lock (entries) entries.Add((logLevel, formatter(state, exception)));
+        }
+    }
+
+    private static (IoPoolRegistry Registry, Microsoft.Extensions.DependencyInjection.ServiceProvider Provider) NewContainer()
+    {
+        var registry = new IoPoolRegistry();
+        var services = new ServiceCollection();
+        services.AddSingleton(registry);
+        return (registry, services.BuildServiceProvider());
+    }
+
+    /// <summary>
+    /// THE REGRESSION PIN. A hub disposal is registered (as the grain does) and its flush reaches the
+    /// lane 300 ms AFTER the stop began — the shape of a deactivation that returned before its flush
+    /// was queued. The flush must run; before the fix the stop disposed the lane at once and the flush
+    /// was refused with <see cref="ObjectDisposedException"/>.
+    /// </summary>
+    [Fact(Timeout = 30000)]
+    public async Task Stop_LetsATrackedDisposeFlushWriteBeforeTheLaneIsDisposed()
+    {
+        var (registry, provider) = NewContainer();
+        await using var _provider = provider;
+        var logger = new CapturingLogger();
+        var observer = (ILifecycleObserver)new IoPoolSiloTeardown(provider, logger);
+        await observer.OnStart(TestContext.Current.CancellationToken);
+
+        var lane = registry.GetSerialLane("pg:test:ops", registry.Get(IoPoolNames.FileSystem));
+        var wrote = 0;
+        Exception? flushError = null;
+        var disposal = new AsyncSubject<Unit>();
+        void Settle()
+        {
+            disposal.OnNext(Unit.Default);
+            disposal.OnCompleted();
+        }
+
+        using var flush = Observable.Timer(TimeSpan.FromMilliseconds(300))
+            .SelectMany(_ => lane.Run(_ =>
+            {
+                Volatile.Write(ref wrote, 1);
+                return Task.FromResult(Unit.Default);
+            }))
+            .Subscribe(_ => { }, ex => { flushError = ex; Settle(); }, Settle);
+        registry.TrackDisposalBeforeRelease(disposal, "Ops/Issue/sample");
+        registry.PendingDisposalCount.Should().Be(1);
+
+        await observer.OnStop(TestContext.Current.CancellationToken).WaitAsync(Budget, TestContext.Current.CancellationToken);
+
+        flushError.Should().BeNull(
+            "the dispose flush was queued while the stop was running and must still have its turn — "
+            + "a refusal here is the lost pending state of #9543");
+        Volatile.Read(ref wrote).Should().Be(1, "the flush's write must actually have run");
+        registry.PendingDisposalCount.Should().Be(0, "a settled disposal removes its own entry");
+        logger.Entries.Should().Contain(e => e.Message.Contains("pooled I/O joined", StringComparison.Ordinal),
+            "the pools are still cancelled and joined after the disposals settled");
+    }
+
+    /// <summary>
+    /// A disposal that never settles must not hold the silo stop: past the budget the stop goes on,
+    /// disposes the lanes and pools, and names the hub whose flush it could not wait for.
+    /// </summary>
+    [Fact(Timeout = 30000)]
+    public async Task Stop_ABoundedWaitForAHungDisposal_NamesItAndStillDrains()
+    {
+        var (registry, provider) = NewContainer();
+        await using var _provider = provider;
+        var logger = new CapturingLogger();
+        var observer = (ILifecycleObserver)new IoPoolSiloTeardown(provider, logger)
+        {
+            DisposalBudget = TimeSpan.FromMilliseconds(300),
+        };
+        await observer.OnStart(TestContext.Current.CancellationToken);
+
+        registry.TrackDisposalBeforeRelease(new Subject<Unit>(), "Ops/Issue/hung");
+
+        await observer.OnStop(TestContext.Current.CancellationToken).WaitAsync(Budget, TestContext.Current.CancellationToken);
+
+        logger.Entries.Should().Contain(
+            e => e.Level == LogLevel.Error
+                 && e.Message.Contains("did not finish within", StringComparison.Ordinal)
+                 && e.Message.Contains("Ops/Issue/hung", StringComparison.Ordinal),
+            "a flush the stop gave up on is lost state and must be reported by name");
+        logger.Entries.Should().Contain(e => e.Message.Contains("pooled I/O joined", StringComparison.Ordinal),
+            "the drain still runs after the bounded wait");
+    }
+
+    /// <summary>Control: with nothing tracked the stop does not wait at all.</summary>
+    [Fact(Timeout = 30000)]
+    public async Task WhenTrackedDisposalsSettled_WithNothingTracked_AnswersAtOnce()
+    {
+        using var registry = new IoPoolRegistry();
+        var stillRunning = await registry.WhenTrackedDisposalsSettled(TimeSpan.FromMinutes(5)).Timeout(Budget).RunAsync(TestContext.Current.CancellationToken);
+        stillRunning.Should().BeEmpty();
+    }
+
+    /// <summary>A FAULTED disposal is settled too: its entry is removed and nothing waits on it.</summary>
+    [Fact(Timeout = 30000)]
+    public async Task TrackDisposalBeforeRelease_AFaultedDisposalSettles()
+    {
+        using var registry = new IoPoolRegistry();
+        var disposal = new Subject<Unit>();
+        registry.TrackDisposalBeforeRelease(disposal, "Ops/Issue/faulted");
+        registry.PendingDisposalCount.Should().Be(1);
+
+        var settled = registry.WhenTrackedDisposalsSettled(TimeSpan.FromMinutes(5)).Timeout(Budget).Replay();
+        using var connection = settled.Connect();
+        disposal.OnError(new InvalidOperationException("disposal faulted"));
+
+        (await settled.RunAsync(TestContext.Current.CancellationToken)).Should().BeEmpty();
+        registry.PendingDisposalCount.Should().Be(0);
+    }
+
+    /// <summary>Registering after the registry is disposed records nothing: the lanes are already gone.</summary>
+    [Fact]
+    public void TrackDisposalBeforeRelease_AfterDispose_RecordsNothing()
+    {
+        var registry = new IoPoolRegistry();
+        registry.Dispose();
+        registry.TrackDisposalBeforeRelease(new Subject<Unit>(), "Ops/Issue/late");
+        registry.PendingDisposalCount.Should().Be(0);
+    }
+}

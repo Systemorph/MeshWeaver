@@ -36,6 +36,13 @@ public sealed class IoPoolRegistry : IDisposable
     private long _nextOwnedTicket;
     private int _ownersReleasing;
 
+    // Hub disposals the silo's stop must let finish BEFORE it disposes the lanes and pools
+    // (TrackDisposalBeforeRelease, MeshWeaver#9543): an Orleans deactivation starts its hub's
+    // dispose and returns at once, so the dispose flush is still queued when the catalog reports
+    // every grain deactivated. Keyed by ticket; an entry removes itself when its disposal settles.
+    private readonly ConcurrentDictionary<long, PendingDisposal> _pendingDisposals = new();
+    private long _nextDisposalTicket;
+
     // 🚨 THE POOLS Dispose() IS WAITING ON, kept so the TIMEOUT path can still name them — issue
     // #2480. Dispose() clears _pools (a handed-out pool after disposal would never be joined by
     // anyone), so by the time a caller's bounded wait expires there was nothing left to enumerate
@@ -295,6 +302,74 @@ public sealed class IoPoolRegistry : IDisposable
         }
         return owned;
     }
+
+    /// <summary>
+    /// Registers a hub disposal that is still running, so the silo's stop lets it finish before it
+    /// disposes the serial write lanes and the pools (MeshWeaver#9543).
+    ///
+    /// <para><b>Why.</b> <c>MessageHubGrain.OnDeactivateAsync</c> starts its hub's dispose and returns
+    /// at once (it must not park the grain turn). The hub's dispose flush — the final save of state
+    /// that a failed or sampled save left pending — runs on these lanes after that return. On a silo
+    /// stop the catalog therefore reported every grain deactivated while their flushes were still
+    /// queued, and <c>IoPoolSiloTeardown</c> disposed the lanes under them: every flush answered
+    /// <see cref="ObjectDisposedException"/> ("was disposed before this write's turn") and the pending
+    /// state was lost. Measured on the control instance: about 33,000 such refusals in 24 h, in one
+    /// burst per pod stop.</para>
+    ///
+    /// <para>The entry removes itself when <paramref name="disposalCompleted"/> emits, completes or
+    /// faults. Registering after <see cref="Dispose"/> has begun records nothing: the lanes are gone
+    /// and nothing can wait for them any more.</para>
+    /// </summary>
+    /// <param name="disposalCompleted">The hub's <c>DisposalCompleted</c>.</param>
+    /// <param name="owner">Who is disposing (the hub address), for the stop's report.</param>
+    public void TrackDisposalBeforeRelease(IObservable<Unit> disposalCompleted, string owner)
+    {
+        ArgumentNullException.ThrowIfNull(disposalCompleted);
+        if (Volatile.Read(ref _disposing) != 0)
+            return;
+        var ticket = Interlocked.Increment(ref _nextDisposalTicket);
+        var settled = new System.Reactive.Subjects.AsyncSubject<Unit>();
+        _pendingDisposals[ticket] = new PendingDisposal(owner, settled);
+        disposalCompleted
+            .Take(1)
+            .IgnoreElements()
+            .Catch<Unit, Exception>(_ => Observable.Empty<Unit>())
+            .Subscribe(_ => { }, () =>
+            {
+                _pendingDisposals.TryRemove(ticket, out _);
+                settled.OnNext(Unit.Default);
+                settled.OnCompleted();
+            });
+    }
+
+    /// <summary>How many tracked hub disposals are still running (<see cref="TrackDisposalBeforeRelease"/>).</summary>
+    public int PendingDisposalCount => _pendingDisposals.Count;
+
+    /// <summary>
+    /// Emits once every hub disposal tracked so far has settled — the owners still running when
+    /// <paramref name="budget"/> expired, or an empty list — and completes. Never faults: a disposal
+    /// that never finishes is REPORTED by the caller, it must not hold a silo stop forever.
+    /// </summary>
+    /// <param name="budget">How long to wait for the tracked disposals.</param>
+    public IObservable<IReadOnlyList<string>> WhenTrackedDisposalsSettled(TimeSpan budget)
+    {
+        var pending = _pendingDisposals.Values.ToArray();
+        if (pending.Length == 0)
+            return Observable.Return<IReadOnlyList<string>>([]);
+        return pending
+            .Select(p => p.Settled)
+            .Merge()
+            .IgnoreElements()
+            .Select(_ => (IReadOnlyList<string>)[])
+            .Concat(Observable.Return<IReadOnlyList<string>>([]))
+            .Timeout(budget)
+            .Catch<IReadOnlyList<string>, TimeoutException>(_ => Observable.Return<IReadOnlyList<string>>(
+                _pendingDisposals.Values.Select(p => p.Owner).ToArray()))
+            .Take(1);
+    }
+
+    /// <summary>One hub disposal the silo's stop waits for.</summary>
+    private sealed record PendingDisposal(string Owner, IObservable<Unit> Settled);
 
     /// <summary>How many subscriptions are owned until the drain right now (<see cref="OwnUntilDrain"/>).</summary>
     public int OwnedUntilDrainCount => _ownedUntilDrain.Count;
