@@ -625,7 +625,7 @@ public static class NodeMenuItemsExtensions
         if (catalog is null)
             return Observable.Return(EmptyItems);
 
-        var adminStream = host.Hub.IsGlobalAdmin().StartWith(false);
+        var adminStream = host.Hub.IsGlobalAdmin().StartWithInline(false);
         // The viewer's own partition key, for the ExcludeViewerHome gate. Captured on the render
         // turn — the same rule ViewerId() itself states, and the same value PinLayoutArea and
         // PresentationLayoutArea already read here.
@@ -662,7 +662,7 @@ public static class NodeMenuItemsExtensions
             return Observable.Return(EmptyItems);
 
         return providerStreams
-            .Select(s => s.StartWith(EmptyItems))
+            .Select(s => s.StartWithInline(EmptyItems))
             .CombineLatest(slices =>
             {
                 var builder = ImmutableSortedSet.CreateBuilder(MenuItemComparer);

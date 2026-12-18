@@ -57,7 +57,7 @@ internal sealed class CatalogAppContributions(UiContributionCatalog catalog) : I
             var hostNode = host.Workspace.GetMeshNodeStream()
                 .Select(node => (MeshNode?)node)
                 .Catch<MeshNode?, Exception>(_ => Observable.Return<MeshNode?>(null))
-                .StartWith((MeshNode?)null);
+                .StartWithInline((MeshNode?)null);
             return catalog.Contributions
                 .CombineLatest(adminVerdict, hostNode, host.Hub.GetEffectivePermissions(hostPath, viewerId),
                     (contributions, isAdmin, node, permissions) => UiContributionProjection.FilterAppTabs(
@@ -96,7 +96,7 @@ internal sealed class CatalogAppContributions(UiContributionCatalog catalog) : I
                             onUndetermined?.Invoke(tab.Address, reason);
                     })
                     .Select(outcome => outcome.IsGranted)
-                    .StartWith(false)
+                    .StartWithInline(false)
                     .DistinctUntilChanged())
             .ToList();
         return Observable.CombineLatest(verdicts)

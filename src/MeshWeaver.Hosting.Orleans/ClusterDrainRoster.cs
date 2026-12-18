@@ -4,6 +4,7 @@ using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using Microsoft.Extensions.Logging;
 using Orleans.Runtime;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Hosting.Orleans;
 
@@ -41,7 +42,7 @@ internal sealed class ClusterDrainRoster(ILogger<ClusterDrainRoster> logger) : I
     /// </summary>
     public IObservable<ImmutableHashSet<SiloAddress>> Changes =>
         Observable.Defer(() => changed
-            .Merge(Observable.Return(Unit.Default))
+            .MergeInline(Observable.Return(Unit.Default))
             .Synchronize()
             .Select(_ => Current));
 

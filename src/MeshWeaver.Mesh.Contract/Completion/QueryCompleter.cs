@@ -100,9 +100,9 @@ public sealed class QueryCompleter
 
         var contextTypes = ContextNodeTypes(request.HiddenQuery, request.Text);
         var today = DateOnly.FromDateTime(Clock().GetUtcNow().UtcDateTime);
-        var facts = FactsFor(token, contextTypes, request).StartWith(QueryCompletionFacts.None)
+        var facts = FactsFor(token, contextTypes, request).StartWithInline(QueryCompletionFacts.None)
             .Select(f => f with { Today = today });
-        var nodes = FreeTextNodes(token, request).StartWith(Array.Empty<QueryCompletionItem>());
+        var nodes = FreeTextNodes(token, request).StartWithInline(Array.Empty<QueryCompletionItem>());
 
         return facts.CombineLatest(nodes, (f, n) => Merge(token, f, n, request.Limit))
             .DistinctUntilChanged(ResultComparer.Instance);
@@ -185,7 +185,7 @@ public sealed class QueryCompleter
                         return Observable.Return(withProps);
                     return ReferenceValues(prop, token.Prefix, request)
                         .Select(members => withProps with { ReferenceValues = members })
-                        .StartWith(withProps);
+                        .StartWithInline(withProps);
                 });
             default:
                 return Observable.Empty<QueryCompletionFacts>();
@@ -237,7 +237,7 @@ public sealed class QueryCompleter
             .Concat(known);
 
         return known
-            .Concat(Observable.Defer(() => registered.Merge(activate)))
+            .Concat(Observable.Defer(() => registered.MergeInline(activate)))
             .Take(1)
             .Timeout(SourceBudget)
             // The generator reads the XML-doc summary of every property it walks, so it runs on the
@@ -283,7 +283,7 @@ public sealed class QueryCompleter
             // Each read inside is bounded on its own (hits, then names), so the chain completes.
             .Append(Guarded(CarriedValues(prop.Name, request.HiddenQuery), "values the catalog's hits carry"))
             .ToArray();
-        return sources.Merge()
+        return sources.MergeInline()
             .Scan((IReadOnlyList<QueryNodeFact>)[], (acc, next) => acc.Concat(next)
                 .GroupBy(n => n.Path, StringComparer.Ordinal)
                 .Select(g => g.FirstOrDefault(n => n.Name is { Length: > 0 }) ?? g.First())
@@ -344,7 +344,7 @@ public sealed class QueryCompleter
             return Bounded(Nodes($"{query}{anchor} select:path,content", HitScanLimit), "catalog hits");
         });
 
-        return hits.Merge()
+        return hits.MergeInline()
             .Aggregate(new List<string>(), (acc, nodes) =>
             {
                 foreach (var node in nodes)
@@ -448,8 +448,8 @@ public sealed class QueryCompleter
         var semantic = Bounded(Rows(SemanticQuery(request), SemanticTopK), "semantic matches")
             .Select(ns => NodeItems(ns, QueryGrammarCompleter.SemanticCategory, CompletionKind.Text, baseRank: 1000));
 
-        return byName.StartWith(Array.Empty<QueryCompletionItem>())
-            .CombineLatest(semantic.StartWith(Array.Empty<QueryCompletionItem>()),
+        return byName.StartWithInline(Array.Empty<QueryCompletionItem>())
+            .CombineLatest(semantic.StartWithInline(Array.Empty<QueryCompletionItem>()),
                 (a, b) => (IReadOnlyList<QueryCompletionItem>)a.Concat(b).ToArray())
             .Skip(1);
     }

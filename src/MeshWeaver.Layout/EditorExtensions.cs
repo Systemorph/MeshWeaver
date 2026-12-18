@@ -667,7 +667,7 @@ public static class EditorExtensions
                 {
                     host.RegisterForDisposal(ctx.Area,
                         host.FeedData(ctx.Area, descriptionDataId,
-                            host.Hub.ObserveXmlDocsSummary(propertyInfo).StartWith(string.Empty)));
+                            host.Hub.ObserveXmlDocsSummary(propertyInfo).StartWithInline(string.Empty)));
                     return view(host, ctx);
                 };
         var jsonPointerReference = GetJsonPointerReference(propertyInfo);
@@ -1110,7 +1110,7 @@ public static class EditorExtensions
         // and never completes — so `GetDataStream(id).Take(1)` blocks the FIRST run, not a duplicate.
         // Read the assertions there before removing this StartWith.
         var editStateStream = host.Stream.GetDataStream<bool>(editStateId)
-            .StartWith(!isToggleable) // matches the seed at line above; read-only when toggleable
+            .StartWithInline(!isToggleable) // matches the seed at line above; read-only when toggleable
             .DistinctUntilChanged();
 
         var isEditable = canEdit &&

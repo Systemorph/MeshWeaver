@@ -3,6 +3,7 @@ using MeshWeaver.Data;
 using MeshWeaver.Layout;
 using MeshWeaver.Layout.Composition;
 using MeshWeaver.Mesh;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Graph.Configuration;
 
@@ -107,7 +108,7 @@ public static class AppNodeType
             .Select(preferencePath => (UiControl?)NotificationPreferencesFor(appPath, preferencePath, locale))
             .Catch((Exception _) => Observable.Return<UiControl?>(
                 Controls.Markdown(host.Localize("ui.mdNotifPrefsUnavailable"))))
-            .StartWith((UiControl?)Controls.Markdown(host.Localize("ui.mdLoadingNotifPrefs")));
+            .StartWithInline((UiControl?)Controls.Markdown(host.Localize("ui.mdLoadingNotifPrefs")));
     }
 
     /// <summary>Registers the built-in installed-app node type + typed content on the mesh builder.</summary>
