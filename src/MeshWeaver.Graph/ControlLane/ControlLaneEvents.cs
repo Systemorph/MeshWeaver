@@ -208,11 +208,26 @@ public static class ControlLaneEvents
                     .Timeout(MeshReading.DefaultBudget)
                     .Select(_ => new ControlLaneReceipt(ControlLaneVerdict.Accepted, null, evt.EventId));
             })
-            .Catch((Exception ex) => Observable.Return(ex.IsNodeAlreadyExists()
-                ? new ControlLaneReceipt(ControlLaneVerdict.Replayed, $"event {evt.EventId} was already received — a forwarded event is single use", evt.EventId)
-                : new ControlLaneReceipt(ControlLaneVerdict.Refused,
-                    $"the event could not be stored ({ex.GetType().Name}: {ex.Message})", evt.EventId)));
+            .Catch((Exception ex) => Observable.Return(ReceiptForStoreFault(ex, evt.EventId)));
     }
+
+    /// <summary>
+    /// The receipt for a store that FAULTED: a replay for an inbox node that already exists; an
+    /// <see cref="ControlLaneVerdict.Unavailable"/> for a bound that fired (a create whose verdict
+    /// stalled is a <see cref="TimeoutException"/> by type) — nothing refused the event and whether it
+    /// lands later is unknown, so the sender retries rather than reading a 422 (#9540); a refusal
+    /// otherwise. Pure.
+    /// </summary>
+    /// <param name="ex">The fault.</param>
+    /// <param name="eventId">The event's id.</param>
+    public static ControlLaneReceipt ReceiptForStoreFault(Exception ex, string eventId) =>
+        ex.IsNodeAlreadyExists()
+            ? new ControlLaneReceipt(ControlLaneVerdict.Replayed, $"event {eventId} was already received — a forwarded event is single use", eventId)
+            : ex is TimeoutException
+                ? new ControlLaneReceipt(ControlLaneVerdict.Unavailable,
+                    $"the event's store reached no verdict in time ({ex.Message}); nothing refused it — retry", eventId)
+                : new ControlLaneReceipt(ControlLaneVerdict.Refused,
+                    $"the event could not be stored ({ex.GetType().Name}: {ex.Message})", eventId);
 
     /// <summary>
     /// The listing that establishes whether <paramref name="target"/> exists: its parent's
