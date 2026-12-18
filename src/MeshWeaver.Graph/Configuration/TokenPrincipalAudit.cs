@@ -257,6 +257,15 @@ public static class TokenPrincipalAuditing
                 .Take(1)
                 .Timeout(ReadBudget));
 
+        // 🛡️ An index row's target is read BY PATH, exactly as the verdict reads it (#8950). A listing
+        // never returns a node at a satellite path (_Comment, _Thread, _Access, …) to a query that does
+        // not target satellites, and on Postgres satellites live in tables of their own — so a target
+        // there authenticated while the listings could not see it, and the audit still said Complete.
+        var storage = hub.ServiceProvider.GetService<IStorageAdapter>();
+        IObservable<MeshNode?> ReadTarget(string path) => storage is not null
+            ? storage.Read(path, options)
+            : access.RunAsSystem(() => hub.GetMeshNode(path, ApiTokenVerdict.ReadBound));
+
         // The global index namespace is listed UNFILTERED by type (review of #7619): the verdict's
         // legacy branch authenticates whatever credential content sits at ApiToken/{hashPrefix},
         // whatever its node type, so the audit must read every row there too.
@@ -264,53 +273,83 @@ public static class TokenPrincipalAuditing
             .Zip(List($"namespace:Admin scope:descendants nodeType:{TokenRecordType}"),
                 List($"namespace:{ApiTokenVerdict.IndexNamespace} scope:children"),
                 (fanOut, admin, index) => (fanOut, admin, index))
-            .Select(read =>
+            .SelectMany(read =>
             {
                 var changes = new[] { read.fanOut, read.admin, read.index };
-                var nodes = changes.SelectMany(c => c.Items)
+                var listed = changes.SelectMany(c => c.Items)
                     .Where(n => n.Path is not null)
                     .GroupBy(n => n.Path!, StringComparer.OrdinalIgnoreCase)
                     .Select(g => g.First())
                     .ToImmutableList();
                 // Every path an index row points at: the verdict reads such a target as the
                 // credential, even when it sits in the index namespace itself (review of #7619).
-                var indexedTargets = nodes.Where(IsIndexRow)
+                var indexedTargets = listed.Where(IsIndexRow)
                     .Select(n => Read<ApiTokenIndex>(n, options)?.TokenPath)
                     .OfType<string>()
                     .Where(p => p.Length > 0)
                     .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
-                bool IsTarget(MeshNode n) => indexedTargets.Contains(n.Path!);
-                var tokens = nodes.Where(n => TokenOf(n, options, IsTarget(n)) is { TokenHash.Length: > 0 }).ToImmutableList();
-                var mismatches = tokens.Select(n => Judge(n, options, IsTarget(n))).OfType<TokenPrincipalMismatch>()
-                    .OrderBy(m => m.Path, StringComparer.Ordinal)
-                    .ToImmutableList();
-                var partitions = changes.All(c => c.Partitions is null)
-                    ? null
-                    : changes.SelectMany(c => c.Partitions ?? []).Distinct(StringComparer.OrdinalIgnoreCase)
-                        .OrderBy(p => p, StringComparer.Ordinal).ToImmutableList();
-                var gaps = ImmutableList<string>.Empty;
-                foreach (var c in changes)
-                {
-                    if (c.SilentProviders is { Count: > 0 } silent)
-                        gaps = gaps.Add($"provider(s) [{string.Join(", ", silent)}] did not answer");
-                    if (c.SnapshotIncomplete)
-                        gaps = gaps.Add("a provider dropped part of its read");
-                    if (c.PartiallyReadPartitions is { Count: > 0 } partial)
-                        gaps = gaps.Add($"partition(s) [{string.Join(", ", partial)}] were read only in part");
-                }
-                // EITHER read not reporting its partitions makes the denominator unknown for that
-                // read; the union of the others is kept as a partial denominator (review of #7619).
-                if (changes.Any(c => c.Partitions is null))
-                    gaps = gaps.Add("the store did not report which partitions one of the reads covered (denominator unknown)");
-                return new TokenPrincipalAudit
-                {
-                    PartitionsRead = partitions,
-                    TokensRead = tokens.Count,
-                    Mismatches = mismatches,
-                    Complete = gaps.IsEmpty,
-                    Incomplete = gaps.IsEmpty ? null : string.Join("; ", gaps),
-                };
+                var listedPaths = listed.Select(n => n.Path!).ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
+                var unlisted = indexedTargets.Where(p => !listedPaths.Contains(p))
+                    .OrderBy(p => p, StringComparer.Ordinal).ToImmutableList();
+                // An index row naming a record no listing returned: read it the way the verdict does.
+                // A read that faults or does not answer is a GAP, never a silent skip.
+                var targets = unlisted.IsEmpty
+                    ? Observable.Return(ImmutableList<(string Path, MeshNode? Node, bool Failed)>.Empty)
+                    : unlisted.Select(path => ReadTarget(path)
+                            .Take(1)
+                            .Timeout(ApiTokenVerdict.ReadBound)
+                            .Select(node => (Path: path, Node: node, Failed: false))
+                            .DefaultIfEmpty((Path: path, Node: null, Failed: false))
+                            .Catch((Exception _) => Observable.Return((Path: path, Node: (MeshNode?)null, Failed: true))))
+                        .Zip()
+                        .Select(r => r.ToImmutableList());
+                return targets.Select(read2 => Build(changes, listed, indexedTargets, read2));
             });
+
+        TokenPrincipalAudit Build(
+            QueryResultChange<MeshNode>[] changes,
+            ImmutableList<MeshNode> listed,
+            ImmutableHashSet<string> indexedTargets,
+            ImmutableList<(string Path, MeshNode? Node, bool Failed)> unlistedTargets)
+        {
+            var nodes = listed.AddRange(unlistedTargets.Select(t => t.Node)
+                .OfType<MeshNode>()
+                .Where(n => n.Path is not null));
+            bool IsTarget(MeshNode n) => indexedTargets.Contains(n.Path!);
+            var tokens = nodes.Where(n => TokenOf(n, options, IsTarget(n)) is { TokenHash.Length: > 0 }).ToImmutableList();
+            var mismatches = tokens.Select(n => Judge(n, options, IsTarget(n))).OfType<TokenPrincipalMismatch>()
+                .OrderBy(m => m.Path, StringComparer.Ordinal)
+                .ToImmutableList();
+            var partitions = changes.All(c => c.Partitions is null)
+                ? null
+                : changes.SelectMany(c => c.Partitions ?? []).Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(p => p, StringComparer.Ordinal).ToImmutableList();
+            var gaps = ImmutableList<string>.Empty;
+            foreach (var c in changes)
+            {
+                if (c.SilentProviders is { Count: > 0 } silent)
+                    gaps = gaps.Add($"provider(s) [{string.Join(", ", silent)}] did not answer");
+                if (c.SnapshotIncomplete)
+                    gaps = gaps.Add("a provider dropped part of its read");
+                if (c.PartiallyReadPartitions is { Count: > 0 } partial)
+                    gaps = gaps.Add($"partition(s) [{string.Join(", ", partial)}] were read only in part");
+            }
+            // EITHER read not reporting its partitions makes the denominator unknown for that
+            // read; the union of the others is kept as a partial denominator (review of #7619).
+            if (changes.Any(c => c.Partitions is null))
+                gaps = gaps.Add("the store did not report which partitions one of the reads covered (denominator unknown)");
+            var unread = unlistedTargets.Count(t => t.Failed);
+            if (unread > 0)
+                gaps = gaps.Add($"{unread} indexed token record(s) no listing returned could not be read by path");
+            return new TokenPrincipalAudit
+            {
+                PartitionsRead = partitions,
+                TokensRead = tokens.Count,
+                Mismatches = mismatches,
+                Complete = gaps.IsEmpty,
+                Incomplete = gaps.IsEmpty ? null : string.Join("; ", gaps),
+            };
+        }
     }
 
     /// <summary>

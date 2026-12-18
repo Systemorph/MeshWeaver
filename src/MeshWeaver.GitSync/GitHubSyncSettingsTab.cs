@@ -225,12 +225,16 @@ public static class GitHubSyncSettingsTab
         // before they click.
         foreach (var control in BuildDraftPullRequest(host, prService, spacePath))
             stack = stack.WithView(control);
+        // 🚨 The refusal is caught INSIDE the per-config Select, as ProviderLine does (#8952): a
+        // Catch on the stream completed it on an ambiguous URL, so a later config edit was never
+        // observed until the tab was reopened.
         stack = stack.WithView((h, _) => sync.WatchConfig(spacePath)
-            .Select(cfg => sync.HostingProviders.Refuse(cfg?.RepositoryUrl, GitHostingOperation.PullRequest) is not null
-                ? (UiControl?)Controls.Markdown(h.Localize("ui.gitSync.pullRequestsNotOffered"))
-                : (UiControl?)Controls.Stack.WithWidth("100%"))
-            .Catch<UiControl?, GitSyncRefusalException>(ambiguous =>
-                Observable.Return((UiControl?)Controls.Markdown(ambiguous.Refusal.Render(h.ViewerLocale()))))
+            .Select(cfg => PullRequestOffer(sync.HostingProviders, cfg?.RepositoryUrl) switch
+            {
+                { Ambiguous: { } ambiguous } => (UiControl?)Controls.Markdown(ambiguous.Render(h.ViewerLocale())),
+                { NotOffered: true } => (UiControl?)Controls.Markdown(h.Localize("ui.gitSync.pullRequestsNotOffered")),
+                _ => (UiControl?)Controls.Stack.WithWidth("100%"),
+            })
             .StartWith((UiControl?)Controls.Stack.WithWidth("100%")));
 
         // The PR editor + status, bound to the draft path the button stashes. Re-renders whenever
@@ -316,6 +320,27 @@ public static class GitHubSyncSettingsTab
     }
 
     // ── Provider (MeshWeaver#5248) ──
+
+    /// <summary>
+    /// Whether a source's hosting provider offers pull requests, for ONE config value: never throws,
+    /// so the notice stream that maps every config through it survives an ambiguous URL (#8952).
+    /// </summary>
+    /// <param name="providers">The registered hosting providers.</param>
+    /// <param name="repositoryUrl">The source's repository URL.</param>
+    /// <returns><c>NotOffered</c> when the claiming provider refuses pull requests; <c>Ambiguous</c>
+    /// carrying the refusal when two providers claim the URL.</returns>
+    internal static (bool NotOffered, GitSyncRefusal? Ambiguous) PullRequestOffer(
+        GitHostingProviders providers, string? repositoryUrl)
+    {
+        try
+        {
+            return (providers.Refuse(repositoryUrl, GitHostingOperation.PullRequest) is not null, null);
+        }
+        catch (GitSyncRefusalException ambiguous)
+        {
+            return (false, ambiguous.Refusal);
+        }
+    }
 
     /// <summary>
     /// One line naming the hosting service a source syncs with, derived from its repository URL

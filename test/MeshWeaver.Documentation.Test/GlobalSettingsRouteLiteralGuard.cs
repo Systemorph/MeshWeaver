@@ -36,9 +36,12 @@ namespace MeshWeaver.Documentation.Test;
 /// </summary>
 public class GlobalSettingsRouteLiteralGuard
 {
-    /// <summary>Repo-root directories that hold hand-authored source and mesh node content.</summary>
-    private static readonly string[] ScannedRoots =
-        ["src", "test", "samples", "content", "clients"];
+    /// <summary>Repo-root directories that hold hand-authored source and mesh node content. Each
+    /// MUST exist (#8954): a top-level <c>content</c> root listed here after the folder was gone was
+    /// filtered out in silence, so the guard reported green over a tree it never read. Mesh node
+    /// content of the platform lives under <c>src/*/Data</c> now, which <c>src</c> covers.</summary>
+    internal static readonly string[] ScannedRoots =
+        ["src", "test", "samples", "clients"];
 
     /// <summary>Extensions a human authors a navigation target in. An allow-list, as in the NUL guard.</summary>
     private static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -61,9 +64,13 @@ public class GlobalSettingsRouteLiteralGuard
         var root = RepoPaths.Root;
         var self = typeof(GlobalSettingsRouteLiteralGuard).Name + ".cs";
 
+        var missing = MissingRoots(root);
+        Assert.True(missing.Count == 0,
+            $"Scanned root(s) [{string.Join(", ", missing)}] do not exist under {root}. A root that is "
+            + "skipped in silence reports green over a tree nobody read (#8954): repoint or drop it.");
+
         var offenders = ScannedRoots
             .Select(r => Path.Combine(root, r))
-            .Where(Directory.Exists)
             .SelectMany(dir => Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
             .Where(f => TextExtensions.Contains(Path.GetExtension(f)))
             .Where(f => !IsExcluded(root, f))
@@ -79,6 +86,20 @@ public class GlobalSettingsRouteLiteralGuard
             + "sites because each one copied the literal. Build the link from "
             + "GlobalSettingsNodeType.SettingsHref / .TabHref(tabId) instead. Offending lines:\n"
             + string.Join("\n", offenders));
+    }
+
+    /// <summary>The <see cref="ScannedRoots"/> that are not directories under <paramref name="root"/>.</summary>
+    internal static IReadOnlyList<string> MissingRoots(string root, IEnumerable<string>? roots = null)
+        => (roots ?? ScannedRoots).Where(r => !Directory.Exists(Path.Combine(root, r))).ToList();
+
+    /// <summary>The negative control for #8954: a root that is not there is NAMED, never filtered.</summary>
+    [Fact]
+    public void AMissingScannedRoot_IsNamed_NotSkipped()
+    {
+        var root = RepoPaths.Root;
+        MissingRoots(root, [.. ScannedRoots, "content"]).Should().Equal(["content"],
+            "the retired top-level 'content' root must be reported, not silently filtered");
+        MissingRoots(root).Should().BeEmpty("every root the guard scans exists");
     }
 
     /// <summary>Every <c>root</c>-relative <c>file:line</c> in <paramref name="path"/> holding the needle.</summary>

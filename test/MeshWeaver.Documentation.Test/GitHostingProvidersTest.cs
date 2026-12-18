@@ -189,6 +189,41 @@ public class GitHostingProvidersTest
         GitHubRepoIdentityResolver.Parse("acme/content")!.ToString().Should().Be("acme/content");
     }
 
+    [Theory]
+    [InlineData("https://git.example/acme/content")]
+    [InlineData("http://gitea.internal/acme/content.git")]
+    [InlineData("https://github.com.evil.example/acme/content")]
+    public void ATwoSegmentUrlOffGitHub_HasNoGitHubIdentity(string url)
+    {
+        // #8952: read positionally the URL would be "acme/content", and a push to
+        // github.com/acme/content would import into this source. The GitHub client reaches
+        // github.com only, so another host has no GitHub identity — whatever its depth.
+        GitHubRepoIdentityResolver.Parse(url).Should().BeNull();
+        GitHubRepoIdentityResolver.Parse(GitHubUrl)!.ToString().Should().Be("acme/content",
+            "the negative control: a github.com URL keeps its identity");
+        GitHubRepoIdentityResolver.Parse("https://www.github.com/acme/content")!.ToString().Should().Be("acme/content");
+        GitHubRepoIdentityResolver.Parse("HTTPS://GitHub.com/acme/content")!.ToString().Should().Be("acme/content");
+        GitHubRepoIdentityResolver.Parse("acme/content")!.ToString().Should().Be("acme/content",
+            "the shorthand has no host and stays a GitHub identity");
+    }
+
+    [Fact]
+    public void ThePullRequestNotice_SurvivesAnAmbiguousUrl_AndSeesTheNextConfig()
+    {
+        // #8952: the notice maps EVERY config value; an ambiguous one must become a refusal VALUE,
+        // never an error that completes the stream (a Catch on the stream ended it there).
+        var registry = new GitHostingProviders([
+            new FakeProvider("First", "https://git.example/", GitHostingOperation.PullRequest),
+            new FakeProvider("Second", "https://git.example/acme/")]);
+        var seen = new[] { Claimed, GitHubUrl, "https://git.example/other/x" }.ToObservable()
+            .Select(url => GitHubSyncSettingsTab.PullRequestOffer(registry, url))
+            .ToList().Wait();
+        seen.Should().HaveCount(3, "an ambiguous URL ends nothing — every later config is still seen");
+        seen[0].Ambiguous!.Key.Should().Be("gitsync.provider.ambiguous");
+        seen[1].Should().Be((false, (GitSyncRefusal?)null), "the control: a GitHub URL is offered pull requests");
+        seen[2].NotOffered.Should().BeTrue("a URL only First claims is refused pull requests by it");
+    }
+
     [Fact]
     public void TheDirectionRules_KeepTheirShippedExceptionTypeAndMessage()
     {

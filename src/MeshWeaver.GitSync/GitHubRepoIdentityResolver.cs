@@ -181,12 +181,20 @@ public sealed class GitHubRepoIdentityResolver(
     /// as "no GitHub repository here": the webhook, the branch reconcile and the sealed-publication
     /// reconcile skip the source, and its inbound sync is on demand. The rule is structural, so it
     /// needs no knowledge of which hosting providers are registered.</para>
+    ///
+    /// <para>🚨 <b>…and only on GitHub's own host</b> (#8952). The GitHub client talks to
+    /// <c>api.github.com</c> and to nothing else, so an absolute url on any other host
+    /// (<c>https://git.example/acme/content</c>, a plain git remote or a URL a contributed hosting
+    /// provider claims) has no GitHub identity, even with exactly two path segments: read
+    /// positionally it would be <c>acme/content</c>, and a push to <c>github.com/acme/content</c>
+    /// would import into it. The <c>owner/repo</c> shorthand (no scheme) still parses.</para>
     /// </summary>
     /// <param name="repositoryUrl">The url to parse.</param>
     /// <returns>The identity, or null.</returns>
     public static RepoIdentity? Parse(string? repositoryUrl)
     {
-        if (string.IsNullOrWhiteSpace(repositoryUrl) || IsDeeperThanOwnerAndRepo(repositoryUrl))
+        if (string.IsNullOrWhiteSpace(repositoryUrl) || IsDeeperThanOwnerAndRepo(repositoryUrl)
+            || IsOffGitHub(repositoryUrl))
             return null;
         try
         {
@@ -203,6 +211,17 @@ public sealed class GitHubRepoIdentityResolver(
             return null;
         }
     }
+
+    /// <summary>The host the GitHub client reaches, in a repository url.</summary>
+    public const string GitHubHost = "github.com";
+
+    /// <summary>True for an absolute url whose host is not <see cref="GitHubHost"/> (or its
+    /// <c>www.</c> alias) — a repository the GitHub client never reaches.</summary>
+    private static bool IsOffGitHub(string repositoryUrl)
+        => repositoryUrl.Contains("://", StringComparison.Ordinal)
+           && (!Uri.TryCreate(repositoryUrl.Trim(), UriKind.Absolute, out var uri)
+               || !(string.Equals(uri.Host, GitHubHost, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(uri.Host, "www." + GitHubHost, StringComparison.OrdinalIgnoreCase)));
 
     /// <summary>True for an http(s) url whose path has more than the two segments
     /// <c>{owner}/{repo}</c> — a layout that is not a GitHub repository's.</summary>
