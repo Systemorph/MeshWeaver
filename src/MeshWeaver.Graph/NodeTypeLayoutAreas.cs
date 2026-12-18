@@ -1162,8 +1162,10 @@ public static class NodeTypeLayoutAreas
         if (string.IsNullOrEmpty(baseNs))
             return null;
         var root = rootPath.Trim('/');
-        if (string.Equals(baseNs, root, StringComparison.Ordinal)
-            || baseNs.StartsWith(root + "/", StringComparison.Ordinal))
+        // Mesh paths compare case-insensitively: a group inside the type's own subtree written with
+        // different casing is still the type's own, never "shared". The emitted href keeps its casing.
+        if (string.Equals(baseNs, root, StringComparison.OrdinalIgnoreCase)
+            || baseNs.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase))
             return null;
         return "/" + baseNs;
     }

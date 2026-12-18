@@ -46,6 +46,14 @@ public class SharedSourceGroupLinkTest
         Assert.Null(NodeTypeLayoutAreas.SharedGroupHref(own, TypePath));
     }
 
+    /// <summary>Mesh paths compare case-insensitively: the type's own subtree in other casing is still its own.</summary>
+    [Fact]
+    public void OwnGroupInOtherCasing_StaysAToggle()
+    {
+        var own = new CodeQueryGroup("src", [], [], "acme/timesheet/Source");
+        Assert.Null(NodeTypeLayoutAreas.SharedGroupHref(own, TypePath));
+    }
+
     [Fact]
     public void GroupWithoutASingleRoot_HasNoLink()
     {
@@ -69,12 +77,14 @@ public class SharedSourceGroupLinkTest
         Assert.Null(subGroups.Single(g => Equals(g.Title, CodeQueryResolver.DefaultSourceGroupName)).Skin.Url);
     }
 
-    /// <summary>The nested groups of a container — its views, which the control keeps non-public.</summary>
+    /// <summary>The nested groups of a container — its views, which the control keeps non-public.
+    /// Reflection because <c>NavGroupControl.Views</c> has no public accessor; switch to it once one
+    /// exists (a rename then fails here at run time, which the NotNull names).</summary>
     private static List<NavGroupControl> SubGroups(NavGroupControl group)
     {
-        var views = (IEnumerable<object?>)typeof(NavGroupControl)
-            .GetProperty("Views", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .GetValue(group)!;
+        var property = typeof(NavGroupControl).GetProperty("Views", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(property);
+        var views = Assert.IsAssignableFrom<IEnumerable<object?>>(property.GetValue(group));
         return views.OfType<NavGroupControl>().ToList();
     }
 }
