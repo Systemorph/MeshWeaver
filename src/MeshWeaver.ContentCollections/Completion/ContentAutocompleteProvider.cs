@@ -52,7 +52,7 @@ public class ContentAutocompleteProvider(IContentService contentService) : IAuto
             .SelectMany(folder => WalkCollection(collection, folder.Path, searchText, contextPath))
             .Catch<AutocompleteItem, Exception>(_ => Observable.Empty<AutocompleteItem>());
 
-        return files.Merge(folders);
+        return files.MergeInline(folders);
     }
 
     /// <summary>

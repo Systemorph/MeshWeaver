@@ -464,7 +464,7 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
             // Return emits synchronously), so a write settling between the check and the
             // subscription cannot be missed.
             : Observable.Defer(() => _admittedWriteSettled
-                .Merge(Observable.Return(System.Reactive.Unit.Default))
+                .MergeInline(Observable.Return(System.Reactive.Unit.Default))
                 .Where(_ => !HasAdmittedWriteUnder(rootPath, rowOnly))
                 .Take(1));
 
@@ -968,7 +968,7 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
     /// <returns>The outcome of the lift.</returns>
     public IObservable<string> VersionGuardLifted(string path)
         => VersionGuardReleases(path)
-            .Merge(Observable.Defer(() => IsVersionGuardedDeletionInFlight(path)
+            .MergeInline(Observable.Defer(() => IsVersionGuardedDeletionInFlight(path)
                 ? Observable.Never<string>()
                 : Observable.Return(DeleteSealOutcome.Lifted)))
             .Take(1);
@@ -1226,7 +1226,7 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
     public IObservable<System.Reactive.Unit> ActiveDeletionLifted(string path)
         => Observable.Defer(() => _deletionScopeEnded
             .Select(_ => System.Reactive.Unit.Default)
-            .Merge(Observable.Return(System.Reactive.Unit.Default))
+            .MergeInline(Observable.Return(System.Reactive.Unit.Default))
             .Where(_ => !IsUnderActiveDeletion(path, out string? _))
             .Take(1));
 
@@ -1270,7 +1270,7 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
             .Where(outcome => !string.Equals(outcome, DeleteSealOutcome.Committed, StringComparison.Ordinal)
                 && !string.Equals(outcome, DeleteSealOutcome.OwnerTeardown, StringComparison.Ordinal))
             .Select(_ => System.Reactive.Unit.Default)
-            .Merge(_deletionScopeEnded
+            .MergeInline(_deletionScopeEnded
                 .Where(end => end.RowOnly
                     ? string.Equals(path, end.Root, StringComparison.OrdinalIgnoreCase)
                     : IsAtOrUnder(path, end.Root))

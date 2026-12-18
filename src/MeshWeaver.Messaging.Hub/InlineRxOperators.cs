@@ -44,6 +44,7 @@ public static class InlineRxOperators
     public static IObservable<T> StartWithInline<T>(this IObservable<T> source, T first) =>
         Observable.Return(first).Concat(source);
 
+
     /// <summary>
     /// Merges two sequences. Equivalent to <c>first.Merge(second)</c> without the process-wide lock (see the
     /// type remarks). Both are subscribed synchronously, <paramref name="first"/> first.
@@ -65,4 +66,25 @@ public static class InlineRxOperators
     /// <returns>The elements of all of them, as they arrive.</returns>
     public static IObservable<T> MergeInline<T>(this IEnumerable<IObservable<T>> sources) =>
         sources.Select(source => Observable.Return(source)).Concat().Merge();
+
+    /// <summary>
+    /// Merges <paramref name="sources"/>. Equivalent to <c>Observable.Merge(a, b, …)</c> without the process-wide
+    /// lock (see the type remarks). The sources are subscribed synchronously, in order.
+    /// </summary>
+    /// <typeparam name="T">The element type.</typeparam>
+    /// <param name="sources">The sequences to merge.</param>
+    /// <returns>The elements of all of them, as they arrive.</returns>
+    public static IObservable<T> MergeInline<T>(params IObservable<T>[] sources) =>
+        ((IEnumerable<IObservable<T>>)sources).MergeInline();
+
+    /// <summary>
+    /// Merges every sequence in <paramref name="sources"/>, at most <paramref name="maxConcurrent"/> at a time.
+    /// Equivalent to <c>sources.Merge(maxConcurrent)</c> without the process-wide lock (see the type remarks).
+    /// </summary>
+    /// <typeparam name="T">The element type.</typeparam>
+    /// <param name="sources">The sequences to merge.</param>
+    /// <param name="maxConcurrent">How many sources may be subscribed at once.</param>
+    /// <returns>The elements of all of them, as they arrive.</returns>
+    public static IObservable<T> MergeInline<T>(this IEnumerable<IObservable<T>> sources, int maxConcurrent) =>
+        sources.Select(source => Observable.Return(source)).Concat().Merge(maxConcurrent);
 }

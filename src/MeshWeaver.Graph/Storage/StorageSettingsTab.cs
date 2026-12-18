@@ -127,7 +127,7 @@ public static class StorageSettingsTab
                 .WithColumn(Column(host, nameof(StoreRow.DefaultContainer), "settings.storageColDefaultContainer"))
                 .WithColumn(Column(host, nameof(StoreRow.Containers), "settings.storageColContainers"))
                 .Resizable())
-            .StartWith((UiControl?)Controls.Markdown(host.Localize("ui.mdLoading")));
+            .StartWithInline((UiControl?)Controls.Markdown(host.Localize("ui.mdLoading")));
     }
 
     private static PropertyColumnControl Column(LayoutAreaHost host, string property, string titleKey)

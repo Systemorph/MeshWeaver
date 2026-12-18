@@ -1,4 +1,5 @@
 using System.Reactive.Linq;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.PluginCatalog;
 
@@ -27,7 +28,7 @@ internal static class LevelledWave
         return items
             .GroupBy(levelOf)
             .OrderBy(level => level.Key)
-            .Select(level => level.Select(item => Observable.Defer(() => work(item))).Merge(degree))
+            .Select(level => level.Select(item => Observable.Defer(() => work(item))).MergeInline(degree))
             .ToObservable()
             .Concat();
     }

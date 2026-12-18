@@ -134,7 +134,7 @@ public static class MeshNodeExtensions
                 MeshWeaver.Layout.AreaErrorClassifier.IsExpectedUserActionFailure(ex)
                     ? Observable.Return<MeshNode?>(null)
                     : Observable.Throw<MeshNode?>(ex))
-            .StartWith((MeshNode?)null)
+            .StartWithInline((MeshNode?)null)
             // Only the two fields inheritance reads. The root node emits on every touch of it
             // (LastModified, content edits, children); without this every such emission would
             // re-render every page in the partition for an icon that did not change.

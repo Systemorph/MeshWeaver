@@ -107,11 +107,54 @@ Both now use `MergeInline`. The teardown of the `sync/*` hubs themselves already
 hold after #8140; the test keeps it pinned, and with the inline operators pointed back at Rx's own
 `StartWith`/`Merge` it parks `Dispose()` for as long as the lock is held.
 
-**Not migrated.** About 60 `StartWith` calls in layout areas, settings tabs and GitSync views, and
-about 130 `Merge` calls across `MeshWeaver.Hosting`, `MeshWeaver.Mesh.Contract`, `MeshWeaver.Data`,
-`MeshWeaver.Graph` and others. Each `Merge` call needs its overload checked: a `Merge` of an
-`IObservable<IObservable<T>>` takes no lock, and `Merge(maxConcurrent)` is a different operator. In-mesh
-NodeType sources are not covered by any `src/` change.
+### Every `src/` call, and a ban that keeps it that way (#9589)
+
+The first two migrations covered the hub's own paths. 242 calls elsewhere in `src/` still took the lock:
+layout areas, settings tabs and GitSync views, but also the per-read and per-delete paths of
+`MeshWeaver.Mesh.Contract`, `MeshWeaver.Hosting` and `MeshWeaver.Graph`. Every one of them now uses
+`InlineRxOperators` (`Prepend` in the two assemblies that cannot see it: `MeshWeaver.Data.Contract` and
+`MeshWeaver.Reactive.Assertions`).
+
+The population cannot grow back. `Microsoft.CodeAnalysis.BannedApiAnalyzers` runs on every `src/`
+project (root `Directory.Build.props`) against `BannedSymbols.RxProcessWideLock.txt`. A call to a banned
+overload is RS0030, and `TreatWarningsAsErrors` turns that into a build error. `test/` is deliberately not
+covered, because its negative controls call the locking operators on purpose. The list was found by
+MEASURING every overload that takes no scheduler, not by reading names:
+
+| blocks — banned | does not — allowed |
+|---|---|
+| `StartWith(params T[])`, `StartWith(IEnumerable<T>)` | `Merge(IObservable<IObservable<T>>)` and its `maxConcurrent` form |
+| `Merge(a, b)`, `Merge(params IObservable<T>[])` | `Merge(IObservable<Task<T>>)` |
+| `Merge(IEnumerable<IObservable<T>>)` and its `maxConcurrent` form | |
+
+`InlineRxOperators` gained `MergeInline(params IObservable<T>[])` and `MergeInline(sources, maxConcurrent)`
+for the shapes that needed them.
+
+🚨 **The analyzer reads only files named `BannedSymbols.txt` or `BannedSymbols.*.txt`.** A file with any
+other name is still handed to the compiler as an additional file, and it enforces nothing. That is exactly
+what happened while this change was being made: `RxProcessWideLock.BannedSymbols.txt` produced a clean
+build with every banned call still in place. A mistyped documentation id in the file fails just as
+silently. `LockingRxOverloadsAreBannedTest` (MeshWeaver.Messaging.Hub.Test) pins all of this:
+
+- it measures every scheduler-free `StartWith` and `Merge` overload of the Rx assembly under test while
+  the lock is held, and requires the banned list to EQUAL the set that blocked;
+- it resolves every banned id against that assembly;
+- it fails when an Rx upgrade adds an overload this table does not measure;
+- it checks the wiring and the file name.
+
+Every case is warmed once before the hold. A cold Rx type whose static constructor builds a
+`LocalScheduler` singleton registers under the same lock, so without the warm-up a cold run reports the
+scheduler-free `Merge` as blocking.
+
+**Three seeds that never seeded.** `.StartWith([])` binds the collection expression to Rx's `params T[]`
+ITSELF and so emits nothing. This was measured on an `IObservable<string[]>` and on an
+`IObservable<IReadOnlyList<T>>`. Three sites wrote it, each expecting an empty first value:
+`GitHubSyncMenuProvider`, `SettingsMenuItemsExtensions` (the person-app lane) and `CreateLayoutArea`
+(the partition-owning types). The migration removed them rather than turning them into real seeds, so
+nothing changes in behaviour. Whether those views should seed is a separate decision.
+
+In-mesh NodeType sources are not covered: they compile live against the portal image, not under this
+`Directory.Build.props`.
 
 **Test.** `HubPathsTakeNoProcessWideRxLockTest` holds Rx's `SystemClock` lock on a dedicated thread.
 While the lock is held, a request/response round trip and a hub's teardown must both complete; with
