@@ -426,6 +426,62 @@ public class LocalizationTest
         }
     }
 
+    /// <summary>
+    /// #8978: the feedback-lifecycle bell notice (MeshWeaver.Plugins Feedback/Feedback,
+    /// <c>FeedbackLifecycleRules.Notice</c>) is written with these keys and a named
+    /// <c>{summary}</c> argument. Without catalog entries every viewer read the stored English
+    /// fallback. Each key resolves in both languages, the German text is a translation, and the
+    /// named placeholder binds (a missing one would reach the reader as a literal or a gap).
+    /// </summary>
+    [Theory]
+    [InlineData("feedback.lifecycle.notice.title", false)]
+    [InlineData("feedback.lifecycle.notice.received", true)]
+    [InlineData("feedback.lifecycle.notice.held", true)]
+    [InlineData("feedback.lifecycle.notice.triaged", true)]
+    [InlineData("feedback.lifecycle.notice.implementing", true)]
+    [InlineData("feedback.lifecycle.notice.implemented", true)]
+    public void FeedbackLifecycleNotice_IsInBothLanguages_WithItsNamedSummary(string key, bool takesSummary)
+    {
+        var args = new Dictionary<string, object> { ["summary"] = "\"Export broken\"" };
+        var en = LocalizationCatalog.GetNamed(key, "en", args, fallback: "FALLBACK");
+        var de = LocalizationCatalog.GetNamed(key, "de", args, fallback: "FALLBACK");
+
+        en.Should().NotBe("FALLBACK", "the key must be in the English catalog");
+        de.Should().NotBe("FALLBACK", "the key must be in the German catalog");
+        de.Should().NotBe(en, "the German text must be translated, not copied");
+        if (takesSummary)
+        {
+            en.Should().Contain("\"Export broken\"").And.NotContain("{summary}");
+            de.Should().Contain("\"Export broken\"").And.NotContain("{summary}");
+        }
+    }
+
+    /// <summary>
+    /// #8978 (review): a submission with NO summary is written with the separate
+    /// <c>….noSummary</c> body, which carries no placeholder. The producer must never pass an
+    /// English "your feedback" as <c>{summary}</c>, which would read "hat your feedback erhalten"
+    /// in German. Each no-summary body resolves in both languages, the German one is translated
+    /// and says "Feedback" in German grammar, and no body leaves an English fragment or an
+    /// unbound placeholder.
+    /// </summary>
+    [Theory]
+    [InlineData("received")]
+    [InlineData("held")]
+    [InlineData("triaged")]
+    [InlineData("implementing")]
+    [InlineData("implemented")]
+    public void FeedbackLifecycleNotice_WithoutASummary_ReadsInTheViewersLanguage(string state)
+    {
+        var key = $"feedback.lifecycle.notice.{state}.noSummary";
+        var en = LocalizationCatalog.GetNamed(key, "en", null, fallback: "FALLBACK");
+        var de = LocalizationCatalog.GetNamed(key, "de", null, fallback: "FALLBACK");
+
+        en.Should().NotBe("FALLBACK").And.Contain("your feedback").And.NotContain("{");
+        de.Should().NotBe("FALLBACK").And.NotContain("{");
+        de.Should().MatchRegex("(dein|deinem) Feedback", "the German body names the feedback in German");
+        de.Should().NotContain("your feedback", "no English fragment in the German notice");
+    }
+
     public static IEnumerable<object[]> NonDefaultLocales()
         => Locales.Supported
             .Where(l => l != Locales.Default)
