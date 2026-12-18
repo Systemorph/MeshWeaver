@@ -821,6 +821,10 @@ internal static class NodeTypeContractHandler
                 : def.CompiledPlatformVersion,
             // Settled Ok: the failure verdict, and the build it was formed on, are gone.
             FailedPlatformVersion = null,
+            // …and so is the source-coverage finding that explained it (#3903): a standing
+            // "these declared queries matched nothing" under an Ok record describes a failure the
+            // record no longer holds (Systemorph/MeshWeaver.Plugins#7548).
+            FailedSourceQueries = null,
         };
 
     /// <summary>Whether <paramref name="resolved"/> names the bytes the record already names
