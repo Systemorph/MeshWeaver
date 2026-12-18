@@ -1283,6 +1283,18 @@ fleet REGISTRY: under the prefix lock it reads the identity tag and, when a fail
 it stale, delivers the live share publication itself — verified against its own stamps
 ([Sealed Publication Generations](../SealedPublicationGenerations), #7323).
 
+🚨 **A content-unchanged `none` also requires the COMPOSED module set to be sealed**
+(MeshWeaver.Plugins#7502). The module packages a publication seals (`modules/_index`) are chosen by
+the caller's `module-artifacts` input, so adding one is a `.github/` change, which owes no module
+leg under `ci-paths-owe-no-module-leg`. On Plugins #6306 the run composed `import.module.nupkg`, the
+content diff said `none`, and the live publication kept its old eight-module index while every
+downstream bake that needed `Import` stayed red. The lane therefore reads the scope twice: the step
+`scope-read` decides before staging (its selector must not see staged directories), and the step
+`scope` (`bake-scope.sh --seal-set-check`, after the external-modules step) turns that `none` into a
+named `full` when an own package in `SEAL_MODULES_DIR` is missing from the index the first reading
+recorded. Every later step reads `steps.scope`. The re-read under the publication lock applies the
+same check, because `SEAL_MODULES_DIR` is in the job's environment by then.
+
 A **missing** carried-forward bundle is fatal: the only alternatives are "publish less than is
 published today" and "stop", and shrinking is the one that fails silently. The job goes red with
 the bundle named, and the existing publication stays sealed and intact because nothing has been

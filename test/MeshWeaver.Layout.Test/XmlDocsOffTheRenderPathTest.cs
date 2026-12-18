@@ -109,6 +109,65 @@ public class XmlDocsOffTheRenderPathTest(ITestOutputHelper output) : HubTestBase
     }
 
     /// <summary>
+    /// #8979: a GetLayoutAreasRequest whose description read is still queued when the owning hub is
+    /// disposed is answered with a ShuttingDown failure — never left to the caller's timeout.
+    /// </summary>
+    [HubFact]
+    public async Task GetLayoutAreas_OwnerDisposedWhileReading_AnswersShuttingDown()
+    {
+        var host = GetHost();
+        var answer = GetClient().Observe(new GetLayoutAreasRequest(), o => o.WithTarget(CreateHostAddress()))
+            .Materialize()
+            .Should().Within(10.Seconds()).Match(n => n.Kind != NotificationKind.OnCompleted, "the caller is answered when the owner goes away mid-read");
+
+        await held.Requests.Should().Within(10.Seconds()).Emit("the description read is queued on the held edge");
+        host.Dispose();
+
+        await AssertShuttingDown(await answer);
+    }
+
+    /// <summary>
+    /// #8979, the second handler: the <c>layoutAreas:</c> GetDataRequest (the MCP listing's wire) is
+    /// answered ShuttingDown when the owner is disposed mid-read.
+    /// </summary>
+    [HubFact]
+    public async Task LayoutAreasGetData_OwnerDisposedWhileReading_AnswersShuttingDown()
+    {
+        var host = GetHost();
+        var answer = GetClient().Observe(new GetDataRequest(new UnifiedReference("layoutAreas:")), o => o.WithTarget(CreateHostAddress()))
+            .Materialize()
+            .Should().Within(10.Seconds()).Match(n => n.Kind != NotificationKind.OnCompleted, "the caller is answered when the owner goes away mid-read");
+
+        await held.Requests.Should().Within(10.Seconds()).Emit("the description read is queued on the held edge");
+        host.Dispose();
+
+        await AssertShuttingDown(await answer);
+    }
+
+    /// <summary>Positive control for the second handler: released, the <c>layoutAreas:</c> read answers with the listing.</summary>
+    [HubFact]
+    public async Task LayoutAreasGetData_Released_AnswersTheListing()
+    {
+        var host = GetHost();
+        var pending = GetClient().Observe(new GetDataRequest(new UnifiedReference("layoutAreas:")), o => o.WithTarget(CreateHostAddress()))
+            .Should().Within(10.Seconds()).Emit("the listing is answered once the edge has run");
+        await held.Requests.Should().Within(10.Seconds()).Emit("the description read is queued on the held edge");
+        held.Release();
+
+        var response = await pending;
+        response.Message.Error.Should().BeNull();
+        JsonSerializer.Serialize(response.Message.Data, host.JsonSerializerOptions).Should().Contain(ProbeArea);
+    }
+
+    private static Task AssertShuttingDown<T>(Notification<T> notification)
+    {
+        notification.Kind.Should().Be(NotificationKind.OnError, "the owner never produced the listing");
+        var failure = notification.Exception.Should().BeOfType<DeliveryFailureException>().Subject;
+        failure.Failure.ErrorType.Should().Be(ErrorType.ShuttingDown, "a recycle mid-read is a retryable shutdown, not a fault");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
     /// The host's blocking-read edge, held: each request is announced on <see cref="Requests"/> and its
     /// work runs only once <see cref="Release"/> is called (on the releasing thread).
     /// </summary>

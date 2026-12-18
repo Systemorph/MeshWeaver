@@ -53,6 +53,10 @@
 #                           the rest of what a per-package seal carries from (seal-packages.py)
 #   affected.json           the selector's full answer (scope=narrowed)
 #
+# OPTIONAL: SEAL_MODULES_DIR — the own module packages this run composed (the lane's external-modules
+# step). Set, a content-unchanged `none` also requires each of them in the publication's
+# modules/_index, or the answer is `full` (MeshWeaver.Plugins#7502). The lane's FIRST reading runs
+# before composition; its `--seal-set-check` step completes the decision (see that mode below).
 # OPTIONAL: WITHHOLD_PACKAGES — the packages this run must not seal fresh (node-repo-publish-bake.yml
 # `withhold-packages`); when set, the sealed publication is read up front whatever the scope.
 #
@@ -383,12 +387,136 @@ AZ
     FAILED=$((FAILED + 1))
   fi
 
+  # ── THE COMPOSED MODULE SET (MeshWeaver.Plugins#7502). A diff that reaches no module CONTENT is
+  # ── `none` only while the publication's modules/_index already holds every own module package the
+  # ── run composes. Plugins #6306 added Import to the composed set through .github/ alone, and the
+  # ── `none` that followed kept the old index live.
+  echo "the composed module set must be sealed before a content-unchanged run bakes nothing (#7502):"
+  NONE_JSON='{"runAll": false, "mount": [], "affected": [], "skipped": ["Store","Edu"], "support": []}'
+  rm -rf "$ST_TMP/state" "$ST_TMP/remote/mods"; write_selector 0 "$NONE_JSON"
+  seal mods/share "$BASE_SHA" Store.zip Edu.zip
+  mkdir -p "$ST_TMP/remote/mods/share/prebuilt-bundles/ID1/plugins/modules"
+  printf 'ai.module.nupkg\nstore.module.nupkg\n' > "$ST_TMP/remote/mods/share/prebuilt-bundles/ID1/plugins/modules/_index"
+  COVERED="$ST_TMP/seal-covered"; GAPPED="$ST_TMP/seal-gapped"; EMPTYSET="$ST_TMP/seal-empty"
+  mkdir -p "$COVERED" "$GAPPED" "$EMPTYSET"
+  : > "$COVERED/store.module.nupkg"; : > "$COVERED/ai.module.nupkg"
+  : > "$GAPPED/store.module.nupkg"; : > "$GAPPED/ai.module.nupkg"; : > "$GAPPED/import.module.nupkg"
+  check_case() {  # <read-scope> <read-mount> <seal-modules-dir or ''>
+    ( unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT
+      STATE_DIR="$ST_TMP/state" READ_SCOPE="$1" READ_REASON="first reading" READ_BASELINE="$BASE_SHA" \
+      READ_RANGE_BASE="$BASE_SHA" READ_MOUNT="$2" SEAL_MODULES_DIR="$3" bash "$ME" --seal-set-check 2>&1 )
+  }
+  # The lane's first reading runs before composition: no SEAL_MODULES_DIR, a content-unchanged none.
+  OUT=$(run_case push mods/share)
+  expect "the first reading (nothing composed yet) of a content-unchanged diff is none" none "$OUT"
+  if [ "$(cat "$ST_TMP/state/none-kind" 2>/dev/null)" = "content-unchanged" ]; then
+    printf '  OK   %s\n' "…and it marks the verdict content-unchanged for the --seal-set-check step"
+  else
+    printf '  FAIL %s\n' "none-kind is '$(cat "$ST_TMP/state/none-kind" 2>&1)'"; FAILED=$((FAILED + 1))
+  fi
+  OUT=$(check_case none "" "$GAPPED")
+  expect "--seal-set-check: a composed package the index lacks turns none into FULL" full "$OUT"
+  if printf '%s\n' "$OUT" | grep -q '^reason=.*import\.module\.nupkg'; then
+    printf '  OK   %s\n' "…and the reason names the missing package"
+  else
+    printf '  FAIL %s\n' "the reason does not name import.module.nupkg"; FAILED=$((FAILED + 1))
+  fi
+  expect_line "…with no mount (a full bake mounts everything)" mount "" "$OUT"
+  # NEGATIVE CONTROL, one variable apart: the same state with the composed set covered stays none.
+  OUT=$(check_case none "" "$COVERED")
+  expect "NEGATIVE CONTROL: --seal-set-check with every composed package sealed keeps none" none "$OUT"
+  expect_line "…and passes the first reading's reason through" reason "first reading" "$OUT"
+  OUT=$(check_case none "" "")
+  expect "--seal-set-check with nothing composed (no SEAL_MODULES_DIR) keeps none" none "$OUT"
+  OUT=$(check_case none "" "$EMPTYSET")
+  expect "--seal-set-check with an EMPTY own set (every module an upstream's) keeps none" none "$OUT"
+  OUT=$(check_case narrowed "Store Edu" "$GAPPED")
+  expect "--seal-set-check passes a narrowed verdict through untouched" narrowed "$OUT"
+  expect_line "…mount included" mount "Store Edu" "$OUT"
+  # The re-read under the publication lock runs AFTER composition, with SEAL_MODULES_DIR in the env:
+  # the main flow applies the same check itself.
+  rm -rf "$ST_TMP/state"
+  OUT=$(SEAL_MODULES_DIR="$GAPPED" run_case push mods/share)
+  expect "the re-read (set composed) of a content-unchanged diff with a missing package is FULL" full "$OUT"
+  rm -rf "$ST_TMP/state"
+  OUT=$(SEAL_MODULES_DIR="$COVERED" run_case push mods/share)
+  expect "NEGATIVE CONTROL: the re-read with the composed set covered stays none" none "$OUT"
+  # A publication that predates module sealing (no modules/_index) seals none of the composed set.
+  rm -rf "$ST_TMP/state" "$ST_TMP/remote/mods/share/prebuilt-bundles/ID1/plugins/modules"
+  OUT=$(run_case push mods/share); OUT=$(check_case none "" "$COVERED")
+  expect "--seal-set-check against a publication with NO module index is FULL" full "$OUT"
+  # A `none` of another kind is not this check's to overturn: content already sealed at HEAD.
+  rm -rf "$ST_TMP/state"; write_selector 0 "$OK_JSON"
+  OUT=$(run_case schedule head/share); OUT=$(check_case none "" "$GAPPED")
+  expect "--seal-set-check leaves an already-sealed-at-HEAD none alone (not content-unchanged)" none "$OUT"
+
   if [ "$FAILED" -gt 0 ]; then
     echo "::error title=bake-scope self-test failed::$FAILED case(s) — this script decides what is NOT rebuilt; a fallback that stops falling back is a silent under-build."
     exit 1
   fi
   echo ""
-  echo "bake-scope self-test: 12 full-bake fallbacks, 2 verified nothing-to-do verdicts, 4 pointer-resolution assertions, 5 narrowed assertions, 12 per-package-seal assertions — all green."
+  echo "bake-scope self-test: 12 full-bake fallbacks, 2 verified nothing-to-do verdicts, 4 pointer-resolution assertions, 5 narrowed assertions, 12 per-package-seal assertions, 15 composed-module-set assertions — all green."
+  exit 0
+fi
+
+# ══════════════ THE COMPOSED MODULE SET MUST BE SEALED (MeshWeaver.Plugins#7502) ══════════════
+#
+# "Nothing between the publication and HEAD reaches a module" compares CONTENT only. The module
+# packages a publication seals (modules/_index) are decided by the CALLER's workflow input
+# (`module-artifacts`), and a change to that input lives in .github/ — which the caller's selector
+# classifies as owing no module leg (policy ci-paths-owe-no-module-leg). Measured on Plugins #6306:
+# `MeshWeaver.Import` was added to the composed set, the run composed and staged
+# import.module.nupkg, the scope said `none`, and the live publication kept the OLD 8-module index
+# — every downstream bake that needed the package stayed red, reported as a VERIFIED outcome.
+#
+# So a content-unchanged `none` holds only when every own module package this run composed
+# (SEAL_MODULES_DIR, exported by the lane's external-modules step) is already in the module index
+# of the publication the scope read ($STATE_DIR/published-modules.txt). Otherwise the publication
+# is NOT exactly right and the answer is a FULL bake, named — the same bias as every fallback here.
+# Prints the missing package files, space-separated; nothing when the set is covered or this run
+# composed no own module.
+seal_set_gap() { # <state-dir>
+  local composed published
+  [ -n "${SEAL_MODULES_DIR:-}" ] && [ -d "$SEAL_MODULES_DIR" ] || return 0
+  composed=$(cd "$SEAL_MODULES_DIR" && find . -maxdepth 1 -type f -name '*.module.nupkg' | sed 's|^\./||' | sort -u)
+  [ -n "$composed" ] || return 0
+  published=""
+  if [ -f "$1/published-modules.txt" ]; then
+    published=$(sed -e 's/[[:space:]]*$//' -e '/^$/d' "$1/published-modules.txt" | sort -u)
+  fi
+  comm -23 <(printf '%s\n' "$composed") <(printf '%s\n' "$published") | sed '/^$/d' | tr '\n' ' ' | sed 's/ $//'
+}
+seal_set_reason() { # <gap>
+  printf '%s' "the publication's modules/_index lacks module package(s) this run composes ($1) — a change to the composed module set (module-artifacts) reaches no module CONTENT, so the content diff alone would call the publication exactly right while it still serves the old set (MeshWeaver.Plugins#7502). Baking every module so the seal carries the composed set."
+}
+
+# ── --seal-set-check: the scope decision, completed once the module set is COMPOSED ──────────────
+# The scope step runs BEFORE staging (its selector must not see staged cross-repo dirs) and so
+# before the external-modules step composes the set. This mode is the lane's second half: it takes
+# the first decision (READ_SCOPE … READ_MOUNT) and the state directory it wrote, and turns a
+# content-unchanged `none` into `full` when the composed set is not sealed. Every other verdict
+# passes through byte-identical. It runs no selector and reads no storage.
+if [ "${1:-}" = "--seal-set-check" ]; then
+  : "${STATE_DIR:?STATE_DIR is required (the directory the scope step wrote)}"
+  SCOPE="${READ_SCOPE:-}"; REASON="${READ_REASON:-}"; BASELINE="${READ_BASELINE:-}"
+  RANGE_BASE="${READ_RANGE_BASE:-}"; MOUNT="${READ_MOUNT:-}"
+  if [ "$SCOPE" = "none" ] && [ "$(cat "$STATE_DIR/none-kind" 2>/dev/null)" = "content-unchanged" ]; then
+    gap=$(seal_set_gap "$STATE_DIR")
+    if [ -n "$gap" ]; then
+      SCOPE="full"; MOUNT=""
+      REASON=$(seal_set_reason "$gap")
+      echo "::notice title=Full bake::$REASON"
+      if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        printf '### 🧱 Full bake — the composed module set is not sealed\n\n%s\n' "$REASON" >> "$GITHUB_STEP_SUMMARY"
+      fi
+    else
+      echo "the composed module set is sealed in the publication the scope read — the content-unchanged verdict stands."
+    fi
+  fi
+  for kv in "scope=$SCOPE" "reason=$REASON" "baseline=$BASELINE" "range-base=$RANGE_BASE" "mount=$MOUNT"; do
+    echo "$kv"
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "$kv" >> "$GITHUB_OUTPUT"; fi
+  done
   exit 0
 fi
 
@@ -456,6 +584,8 @@ resolve_publication_dir() { # <account> <share> <source-dir>
 }
 
 mkdir -p "$STATE_DIR"
+# Which kind of `none` this decision is — read by --seal-set-check; never left over from a reuse.
+rm -f "$STATE_DIR/none-kind"
 
 SCOPE="full"
 REASON=""
@@ -771,8 +901,9 @@ fi
 
 # ── 6. ask the selector ──────────────────────────────────────────────────────────────────────
 # It refuses an empty diff (a CI diff is never empty, so an empty answer is a WRONG answer), it
-# classifies scripts/ + .github/ + repo-root files + an unknown top-level dir (a DELETED module)
-# as ALL modules, and it closes over transitive DEPENDENTS with the runtime's own edge semantics.
+# classifies a repo-root file and an unknown top-level dir (a DELETED module) as ALL modules (a
+# caller under policy ci-paths-owe-no-module-leg classifies scripts/ + .github/ as NO module — which
+# is why an empty mount still checks the composed module set, MeshWeaver.Plugins#7502), and it closes over transitive DEPENDENTS with the runtime's own edge semantics.
 # Every one of those is load-bearing here; a non-zero exit is taken as "cannot narrow", never as
 # "nothing affected".
 if ! (cd "$REPO_DIR" && python3 "$SELECTOR" --range "${RANGE_BASE}...${HEAD_SHA}" --json) \
@@ -791,6 +922,13 @@ esac
 
 MOUNT=$(jq -r '.mount | join(" ")' "$STATE_DIR/affected.json")
 if [ -z "$MOUNT" ]; then
+  # The content is unchanged — but the module SET may not be (MeshWeaver.Plugins#7502). When the
+  # set is already composed (the re-read under the publication lock runs after composition, with
+  # SEAL_MODULES_DIR in the job's env) it is checked here; the first reading runs before composition
+  # and leaves the marker for the lane's --seal-set-check step.
+  gap=$(seal_set_gap "$STATE_DIR")
+  [ -z "$gap" ] || full "$(seal_set_reason "$gap")"
+  echo "content-unchanged" > "$STATE_DIR/none-kind"
   SCOPE="none"
   REASON="nothing between $RANGE_BASE and $HEAD_SHA reaches a module (docs/, e2e/, .claude/ …) — the published bundles are still exactly right, so nothing is rebuilt and nothing is republished."
   echo "::notice title=Nothing to bake::$REASON"

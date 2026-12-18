@@ -204,3 +204,76 @@ public class OwnWritesAreSerializedTest
             "the queued write's own outcome is replayed to its caller — a failed flush surfaces as a dispose fault");
     }
 }
+
+/// <summary>
+/// 🚨 <b>A QUEUED SAMPLED WRITE THAT A NEWER QUEUED STATE SUPERSEDES IS SKIPPED</b> (MeshWeaver#9034).
+/// While the store's serial lane is slower than the node changes, the sampler queues one whole-row
+/// write per sample; on control, thread nodes reached queue depths in the hundreds, every one of them
+/// ran, and each pod shutdown failed the whole backlog one Error line at a time. A sampled write now
+/// runs only if no later write of a state at least as new is queued behind it. The flush is never
+/// skipped, and an OLDER later write never supersedes a newer one.
+/// </summary>
+public class SupersededOwnWritesAreSkippedTest
+{
+    private sealed class Probe
+    {
+        public System.Collections.Immutable.ImmutableList<string> Started = System.Collections.Immutable.ImmutableList<string>.Empty;
+        public Func<IObservable<Unit>> Write(string name, IObservable<Unit> outcome)
+            => () => { Started = Started.Add(name); return outcome; };
+    }
+
+    [Fact]
+    public void ABacklogOfSampledWrites_RunsOnlyTheNewest_ThenTheFlush()
+    {
+        var pending = new MeshDataSourceExtensions.PendingOwnSave();
+        var probe = new Probe();
+        var inFlight = new Subject<Unit>();
+        var completedSkips = 0;
+
+        pending.Enqueue(probe.Write("v1", inFlight), supersedableAtVersion: 1);
+        for (var v = 2; v <= 5; v++)
+            pending.Enqueue(probe.Write($"v{v}", Observable.Return(Unit.Default)), supersedableAtVersion: v)
+                .Subscribe(_ => { }, _ => { }, () => completedSkips++);
+        pending.Enqueue(probe.Write("flush", Observable.Return(Unit.Default)));
+
+        probe.Started.Should().Equal(["v1"], "v1 was already running when the backlog queued up behind it");
+        inFlight.OnCompleted();
+
+        probe.Started.Should().Equal(["v1", "v5", "flush"],
+            "v2..v4 are whole snapshots that v5 replaces; the flush always runs");
+        completedSkips.Should().Be(4, "every queued write completes, a skipped one included, so nothing waiting on it hangs");
+        pending.SkippedWrites.Should().Be(3);
+    }
+
+    [Fact]
+    public void ALaterOlderState_NeverSupersedesANewerOne()
+    {
+        var pending = new MeshDataSourceExtensions.PendingOwnSave();
+        var probe = new Probe();
+        var inFlight = new Subject<Unit>();
+
+        pending.Enqueue(probe.Write("hold", inFlight), supersedableAtVersion: 1);
+        pending.Enqueue(probe.Write("v10", Observable.Return(Unit.Default)), supersedableAtVersion: 10);
+        pending.Enqueue(probe.Write("v9-repost", Observable.Return(Unit.Default)), supersedableAtVersion: 9);
+        inFlight.OnCompleted();
+
+        probe.Started.Should().Equal(["hold", "v10", "v9-repost"],
+            "only a later write of a state at least as new supersedes; an older re-post skips nothing");
+        pending.SkippedWrites.Should().Be(0);
+    }
+
+    [Fact]
+    public void AWriteWithoutAVersion_IsNeverSkipped()
+    {
+        var pending = new MeshDataSourceExtensions.PendingOwnSave();
+        var probe = new Probe();
+        var inFlight = new Subject<Unit>();
+
+        pending.Enqueue(probe.Write("hold", inFlight), supersedableAtVersion: 1);
+        pending.Enqueue(probe.Write("flush", Observable.Return(Unit.Default)));
+        pending.Enqueue(probe.Write("v7", Observable.Return(Unit.Default)), supersedableAtVersion: 7);
+        inFlight.OnCompleted();
+
+        probe.Started.Should().Equal(["hold", "flush", "v7"], "the flush is never supersedable");
+    }
+}
