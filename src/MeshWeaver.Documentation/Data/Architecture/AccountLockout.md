@@ -103,6 +103,16 @@ stops, so no update could retire one. It would also let module code contribute o
 security data. `ModuleLeasesAtMeshTeardownTest` pins the observable half: while a live autocomplete
 holds its lease, it is the module's ONLY lease.
 
+The other readers — the permission fold's lock leg, the node validators, the node-type rule gate, the
+declared reads, the hub-grant check and the administration view — read the SAME register through the
+node-stream cache (`AccountLocks.ObserveAll`, query id `$security-account-locks`), and the cache
+builds that read platform-only too: `SecurityQueries.IsPlatformProvidersOnly` names it, and the
+cache's synced query then carries `PlatformProvidersOnly`. So no lock reader, short- or long-lived,
+asks a module provider, leases a module generation, or sees a lock record a module answered. The list
+is ENUMERATED: another `$security-*` input may legitimately be answered by a module that owns its
+partition. `AccountLockRegisterIgnoresModuleProvidersTest` pins it, with a positive control (an
+ordinary query of the register reaches the test module) beside it.
+
 ## What a lock does not do
 
 - It deletes nothing and moves nothing. Data the person created anywhere stays, attributed to them.
