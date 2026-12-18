@@ -893,6 +893,117 @@ LANDING_SCENARIOS = [
 ]
 
 
+# ── The slot's ledger: a Green landed today is re-landed, never re-verified (2026-12-18) ────────
+# The REAL section 2a of the lander is executed with a stand-in `land_verdict`, over a combo and a
+# ledger written per scenario. It must re-land ONLY a remembered GREEN for THIS candidate under THIS
+# exact key, and every other case must fall through to the verification.
+LEDGER_START = "# ── 2a. ALREADY VERIFIED TODAY"
+LEDGER_END = "# ── 2b. DECIDE BEFORE PAYING"
+LEDGER_COMBO = {"readAt": "2026-12-18T01:00:00Z", "isComplete": True, "caveats": [], "notCarried": [],
+                "modules": [{"moduleId": "a", "gitSync": {"configPath": "a/_GitSync", "lastSyncCommitSha": "c1",
+                                                         "lastSyncedAt": "2026-12-18T00:59:00Z"}},
+                            {"moduleId": "b", "package": {"packageId": "B", "moduleVersion": "h1", "version": "1.2.3"}}]}
+
+
+def _ledger_variant(change: str) -> dict:
+    combo = json.loads(json.dumps(LEDGER_COMBO))
+    if change == "readAt":
+        combo["readAt"] = "2026-12-18T05:00:00Z"
+        combo["modules"][0]["gitSync"]["lastSyncedAt"] = "2026-12-18T04:59:00Z"
+    elif change == "module":
+        combo["modules"][1]["package"]["moduleVersion"] = "h2"
+    elif change == "synced":
+        combo["modules"][0]["gitSync"]["lastSyncCommitSha"] = "c2"
+    elif change == "incomplete":
+        combo["isComplete"] = False
+    return combo
+
+
+# (label, the combo the instance answers now, what the ledger remembers: (kind, candidate) or None,
+#  the candidate now, ledger configured, want re-landed)
+LEDGER_SCENARIOS = [
+    ("a Green landed today, same candidate and combo ⇒ re-landed, no gate", "same", ("Green", "9.9.9"), "9.9.9", True, True),
+    ("the same combo read later (only readAt / lastSyncedAt moved) ⇒ still re-landed", "readAt", ("Green", "9.9.9"), "9.9.9", True, True),
+    ("a package module moved since the Green ⇒ VERIFIED again (new key)", "module", ("Green", "9.9.9"), "9.9.9", True, False),
+    ("a git-synced module moved since the Green ⇒ VERIFIED again (new key)", "synced", ("Green", "9.9.9"), "9.9.9", True, False),
+    ("the combo became incomplete ⇒ VERIFIED again (new key)", "incomplete", ("Green", "9.9.9"), "9.9.9", True, False),
+    ("a new candidate ⇒ VERIFIED again (new key)", "same", ("Green", "9.9.9"), "9.9.10", True, False),
+    ("a remembered RED is never re-landed — a re-run is how a flaky gate recovers", "same", ("Red", "9.9.9"), "9.9.9", True, False),
+    ("a remembered NotVerifiable is never re-landed — the streak keeps counting", "same", ("NotVerifiable", "9.9.9"), "9.9.9", True, False),
+    ("an empty ledger ⇒ VERIFIED", "same", None, "9.9.9", True, False),
+    ("no ledger configured (COMBO_LEDGER unset) ⇒ VERIFIED, exactly as before", "same", ("Green", "9.9.9"), "9.9.9", False, False),
+]
+
+
+def read_ledger(text: str) -> str:
+    start = text.find(LEDGER_START)
+    end = text.find(LEDGER_END, start if start >= 0 else 0)
+    if start < 0 or end < 0:
+        raise SystemExit(f"::error::{LANDER}: the ledger section (from {LEDGER_START!r} to {LEDGER_END!r}) "
+                         "moved, and this guard did not follow — it would otherwise pass having checked nothing.")
+    return text[start:end]
+
+
+def check_ledger(block: str) -> int:
+    """Executes the lander's real section 2a per scenario: first to learn the key the ORIGINAL combo
+    gets (the block's own key, echoed by a probe copy), then against a ledger that remembers the
+    scenario's verdict under that key, with the combo and candidate the instance answers NOW."""
+    failures = 0
+    keyed = block.replace('if [ -s "$remembered" ]', 'echo "KEY=$combo_key"; if false && [ -s "$remembered" ]', 1)
+    if keyed == block:
+        print("::error::check_ledger: the ledger section no longer tests -s \"$remembered\", so the key probe "
+              "cannot be built — the guard did not follow the lander.")
+        return 1
+    for label, combo_now, remembered, candidate, enabled, want_relanded in LEDGER_SCENARIOS:
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(text: str, combo: dict, ledger: str | None, cand: str) -> subprocess.CompletedProcess:
+                Path(tmp, "combo.json").write_text(json.dumps(combo), encoding="utf-8")
+                prelude = f"""set -euo pipefail
+fail() {{ echo "FAIL: $*"; exit 1; }}
+note() {{ echo "NOTE: $*"; }}
+land_verdict() {{ echo "LANDED $KIND $(jq -r .candidateTag <"$verdict")"; exit 0; }}
+AUDIENCE=https://probe.example
+REPO=memex-portal-ai
+CANDIDATE={cand}
+tag=slot-0
+out_dir={tmp}
+combo={tmp}/combo.json
+SOURCES="plugins=https://example/plugins"
+"""
+                env = {k: v for k, v in os.environ.items() if k != "COMBO_LEDGER"}
+                env["GITHUB_SHA"] = "0" * 40
+                if ledger is not None:
+                    env["COMBO_LEDGER"] = ledger
+                return subprocess.run(["bash", "-c", prelude + text + '\necho "REACHED-THE-GATE"\n'],
+                                      env=env, capture_output=True, text=True, check=False)
+
+            probe = run(keyed, LEDGER_COMBO, str(Path(tmp, "probe")), "9.9.9")
+            km = re.search(r"KEY=([0-9a-f]{64})", probe.stdout)
+            if not km:
+                failures += 1
+                print(f"[FAIL] ledger: {label}: the block computed no key: {probe.stdout}{probe.stderr}")
+                continue
+            ledger = Path(tmp, "ledger")
+            ledger.mkdir()
+            if remembered is not None:
+                kind, cand = remembered
+                (ledger / f"{km.group(1)}.json").write_text(
+                    json.dumps({"verdict": kind, "candidateTag": cand, "modules": [], "caveats": []}),
+                    encoding="utf-8")
+            proc = run(block, _ledger_variant(combo_now), str(ledger) if enabled else None, candidate)
+        out = proc.stdout + proc.stderr
+        relanded = "LANDED Green" in out
+        reached = "REACHED-THE-GATE" in out
+        ok = proc.returncode == 0 and relanded == want_relanded and reached == (not want_relanded)
+        print(f"[{'PASS' if ok else 'FAIL'}] ledger: {label}: exit={proc.returncode}, "
+              f"{'re-landed' if relanded else 'verified'}")
+        if not ok:
+            failures += 1
+            print(f"::error::the lander's ledger section behaved wrongly for '{label}'")
+            print("  " + out.replace("\n", "\n  "))
+    return failures
+
+
 def read_landing(text: str) -> str:
     start = text.find(LANDING_START)
     end = text.find(LANDING_END, start if start >= 0 else 0)
@@ -1190,6 +1301,20 @@ def self_test(root: Path) -> int:
         return 1
     print("--self-test: a verdict that never counts the per-instance jobs fails its scenarios.")
 
+    # The ledger (2026-12-18): a key that forgets the combo, and a re-landing that forgets to ask for a
+    # GREEN, must each be caught — otherwise the ledger could re-land a verdict about another question.
+    ledger_block = read_ledger(read_lander(root))
+    for what, mutant in (
+            ("a key without the combo", re.sub(r"^    jq -S -c .*<\"\$combo\"\n", "", ledger_block, count=1, flags=re.M)),
+            ("a re-landing of any remembered kind", ledger_block.replace('.verdict == "Green" and ', "", 1))):
+        if mutant == ledger_block:
+            print(f"::error::--self-test: the ledger mutation '{what}' could not be applied — the guard did not follow the lander.")
+            return 1
+        if check_ledger(mutant) == 0:
+            print(f"::error::--self-test: {what} passed every ledger scenario, so the ledger check proves nothing.")
+            return 1
+        print(f"--self-test: {what} fails the ledger scenarios.")
+
     doc = yaml.safe_load((root / WORKFLOW).read_text(encoding="utf-8"))
     if handover_problems(doc):
         print("::error::--self-test: the shipped workflow fails the structural hand-over check; "
@@ -1370,14 +1495,15 @@ def main() -> int:
     failures = (check(scripts) + check_lander(read_lander(root))
                 + check_source_split(root) + check_verdict(scripts["verdict"])
                 + check_upfront(read_upfront(read_lander(root)))
-                + check_landing(read_landing(read_lander(root))))
+                + check_landing(read_landing(read_lander(root)))
+                + check_ledger(read_ledger(read_lander(root))))
     if failures:
         print(f"::error::{failures} combo-verify check(s) behaved wrongly.")
         return 1
     print(f"check-combo-verify: {len(SCENARIOS)} preflight scenario(s) over "
           f"{len(SENTINELS)} assertion step(s) + the lander's identity checks + "
           f"{len(VERDICT_SCENARIOS)} verdict scenario(s) + {len(UPFRONT_SCENARIOS)} up-front "
-          f"scenario(s) + {len(LANDING_SCENARIOS)} landing "
+          f"scenario(s) + {len(LANDING_SCENARIOS)} landing scenario(s) + {len(LEDGER_SCENARIOS)} ledger "
           "scenario(s) + the roster hand-over's and the one build's structure, "
           "0 violation(s).")
     # 🚨 WHAT THIS GREEN DOES NOT COVER, said by the gate rather than left to a reader.
