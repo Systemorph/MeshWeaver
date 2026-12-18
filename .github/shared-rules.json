@@ -319,7 +319,12 @@
       "id": "file-it-and-move-on",
       "hub": "Systemorph/MeshWeaver",
       "required-in": [
-        "Systemorph/MeshWeaver"
+        "Systemorph/MeshWeaver",
+        "Systemorph/MeshWeaver.Plugins",
+        "Systemorph/MeshWeaver.Education",
+        "Systemorph/MeshWeaver.Reinsurance",
+        "Systemorph/MeshWeaver.Manufacturing",
+        "Systemorph/Memex"
       ],
       "slots": [],
       "why": [
@@ -373,7 +378,10 @@
         "the company instance). The hub text now names `control` and says how an agent with no",
         "connection to it files (on its own instance; the Feedback app hands technical findings to the",
         "control instance's triage inbox). Same three steps: (1) this change, hub text + required-in",
-        "narrowed to the hub; (2) the eight spokes copy it; (3) required-in widened back the same day."
+        "narrowed to the hub; (2) the spokes copy it (Plugins#7807, Education#495, Reinsurance#434,",
+        "Manufacturing#167, Memex#1397); (3) this widening. SocialMedia, CreditReRate and DecisionModels",
+        "are ARCHIVED (read-only), so they cannot take the new text; they stay out of this block's",
+        "required-in rather than turning core's gate red on a copy nobody can change."
       ]
     },
     {
