@@ -522,6 +522,55 @@ def _code_without_literals(text: str) -> str:
     return "".join(out)
 
 
+def _strip_comments(text: str) -> str:
+    """`text` with every `//` and `/* */` comment removed — multi-line, and string/char-literal aware,
+    so a `//` inside `"http://x"` is kept. Newlines are kept (a removed block comment leaves as many as
+    it spanned) so line structure survives. Used for a record's positional parameter list (#8920)."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            end = text.find("\n", i)
+            i = n if end == -1 else end
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            stop = n if end == -1 else end + 2
+            out.append(" " + "\n" * text.count("\n", i, stop))
+            i = stop
+            continue
+        if ch in "\"'":
+            verbatim = False
+            k = i - 1
+            while k >= 0 and text[k] in "@$":
+                verbatim = verbatim or text[k] == "@"
+                k -= 1
+            j = i + 1
+            while j < n:
+                c = text[j]
+                if verbatim and ch == '"':
+                    if c == '"':
+                        if j + 1 < n and text[j + 1] == '"':
+                            j += 2
+                            continue
+                        break
+                    j += 1
+                    continue
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == ch or c == "\n":
+                    break
+                j += 1
+            out.append(text[i : j + 1])
+            i = j + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _brace_delta(text: str) -> int:
     return text.count("{") - text.count("}")
 
@@ -866,7 +915,11 @@ def parse_members(path: str, text: str) -> FileSurface:
             # entry is "scanned and has none", which is what makes the denominator meaningful.
             bases[key] = _base_list(statement, m.group("name"))
         if kind == "record":
-            members.update(_positional_parameters(statement))
+            # 🚨 Comments are not parameters (#8920): the lines are joined with spaces, so a `//`
+            # comment between two parameters would otherwise end up inside the next one, and the
+            # last word before a comma in it (`// Structured, per-source-file …`) read as a member.
+            members.update(_positional_parameters(
+                " ".join(s.strip() for s in _strip_comments("\n".join(statement_lines)).split("\n"))))
         if body_open is None:
             continue
         member_indent = type_indent + 4
@@ -2564,6 +2617,37 @@ SURFACE_TESTS += [
     ),
 ]
 
+
+# ─────────────── #8920: a comment inside a positional parameter list is not a parameter ───────────────
+#
+# 🚨 Measured on core main: `NodeCompilationResult` was indexed with the phantom members `Structured`
+# and `table` — the last word before a comma in its parameter-list `//` comments — so rewording such a
+# comment read as a public member leaving src/. The negative control is the base→head pair below:
+# without the comment strip it reports `A:N.Res::Structured` / `::table` removed and `::Shaped` added.
+RECORD_COMMENTED = (
+    "namespace N;\npublic record Res(\n    string? Location,\n"
+    "    // Structured, per-file diagnostics, kept in their native\n"
+    "    // form (id, severity) so the GUI can mark each error at its table, row.\n"
+    "    int Count = 0,\n    /* block, comment, Phantom */ string Url = \"http://x/y, z\", // tail, Trailer\n"
+    "    long? Version = null);\n"
+)
+RECORD_COMMENTED_REWORDED = RECORD_COMMENTED.replace("// Structured,", "// Shaped,").replace("its table, row", "its spot")
+SURFACE_TESTS += [
+    (
+        "#8920: rewording a comment inside a positional record's parameter list removes no member",
+        {"src/A/Res.cs": RECORD_COMMENTED},
+        {"src/A/Res.cs": RECORD_COMMENTED_REWORDED},
+        {},
+        {},
+    ),
+    (
+        "#8920 control: a real positional parameter renamed beside the comments is still a removal",
+        {"src/A/Res.cs": RECORD_COMMENTED},
+        {"src/A/Res.cs": RECORD_COMMENTED.replace("int Count = 0", "int Total = 0")},
+        {"A:N.Res::Count": "member-removed"},
+        {"A:N.Res::Total": "member-added"},
+    ),
+]
 
 # ─────────────── #3489: the two shapes measured blind against the #3465 detector ───────────────
 #
