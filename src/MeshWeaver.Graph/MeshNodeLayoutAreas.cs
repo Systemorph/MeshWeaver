@@ -2387,7 +2387,7 @@ public static class MeshNodeLayoutAreas
         var backHref = BuildUrl(hubPath, OverviewArea);
 
         var contentService = host.Hub.ServiceProvider.GetService<IContentService>();
-        var collections = contentService?.GetAllCollectionConfigs()?.Where(c => c.IsEditable).ToList();
+        var collections = FilesCollections(contentService?.GetAllCollectionConfigs(), host.Hub.Address);
 
         var stack = Controls.Stack
             .WithView(Controls.Button(host.Localize("common.back"))
@@ -2395,7 +2395,7 @@ public static class MeshNodeLayoutAreas
                 .WithIconStart(FluentIcons.ArrowLeft())
                 .WithNavigateToHref(backHref));
 
-        if (collections is not { Count: > 0 })
+        if (collections.Count == 0)
             return stack;
 
         foreach (var col in collections)
@@ -2418,6 +2418,29 @@ public static class MeshNodeLayoutAreas
 
         return stack;
     }
+
+    /// <summary>
+    /// The collections the Files page lists for the node at <paramref name="owner"/>: the editable
+    /// collections the node DECLARES, the default collection (<c>content</c>, what <c>/{node}/content</c>
+    /// shows) first, the rest in their declared order.
+    ///
+    /// <para>🚨 A hub's content service also holds configs it only BORROWED — registered under a
+    /// qualified name with another node's address by an upload, a listing or a file browser that ran
+    /// on it (<see cref="ContentCollectionConfig.Borrowed"/>). Those are another node's files; listed
+    /// here they turned a node's Files page into a browser over other nodes (MeshWeaver#9397). Pure.</para>
+    /// </summary>
+    internal static IReadOnlyList<ContentCollectionConfig> FilesCollections(
+        IEnumerable<ContentCollectionConfig>? configs, Address owner)
+        => (configs ?? [])
+            .Where(c => c.IsEditable)
+            .Where(c => c.Address is null
+                        || string.Equals(c.Address.ToString(), owner.ToString(), StringComparison.OrdinalIgnoreCase))
+            .Where(c => !c.Name.Contains('/'))
+            .Select((c, i) => (Config: c, Index: i))
+            .OrderBy(x => x.Config.Name == ContentCollectionsExtensions.DefaultCollectionName ? 0 : 1)
+            .ThenBy(x => x.Index)
+            .Select(x => x.Config)
+            .ToList();
 
     private static UiControl BuildFilesView(LayoutAreaHost host, string hubPath, bool readOnly)
     {

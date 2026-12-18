@@ -3368,6 +3368,9 @@ public partial class MeshOperations
             if (pathList == null || pathList.Count == 0)
                 return Observable.Return("No paths provided.");
 
+            // Captured HERE, on the caller's thread: the content-file fallback posts from a
+            // continuation, where the ambient identity is the delivering thread's (MeshWeaver#6570).
+            var caller = CaptureCaller();
             var perPath = ImmutableList<IObservable<string>>.Empty;
             foreach (var rawPath in pathList)
             {
@@ -3396,9 +3399,15 @@ public partial class MeshOperations
                         // verb's postcondition holds either way), but reporting it as "Deleted:" would
                         // tell an agent that a path it mistyped had been cleaned up. The honest line
                         // is what lets the caller tell a completed delete from a no-op.
-                        .Select(removed => removed
-                            ? $"Deleted: {capturedPath}"
-                            : $"Nothing to delete at {capturedPath}: it was already absent.")
+                        // 🚨 No node is not yet "absent": the path may name a FILE of a node's content
+                        // collection ({node}/{collection}/{file}), which is not a node. Until
+                        // MeshWeaver#9394 such a file was reported "already absent" while it stayed,
+                        // so an agent's clean-up left duplicates behind and believed it had removed them.
+                        .SelectMany(removed => removed
+                            ? Observable.Return($"Deleted: {capturedPath}")
+                            : DeleteContentPath(capturedPath, caller)
+                                .Select(answer => answer
+                                    ?? $"Nothing to delete at {capturedPath}: it was already absent."))
                         .Catch((Exception ex) =>
                         {
                             logger.LogWarning(ex, "Error deleting {Path}", capturedPath);
@@ -3412,6 +3421,82 @@ public partial class MeshOperations
                 .ToList()
                 .Select(lines => string.Join("\n", lines));
         });
+    }
+
+    /// <summary>
+    /// The content-file half of <see cref="Delete(string)"/>, asked only once no NODE was at
+    /// <paramref name="path"/>: when the path resolves to <c>{node}/{collection}/{file-or-folder}</c>,
+    /// the delete is posted to the OWNING node as <see cref="DeleteContentRequest"/>, whose gate decides
+    /// Delete for <paramref name="caller"/>. Emits the answer line, or <c>null</c> when there was
+    /// nothing there either (the caller then reports the path absent).
+    /// </summary>
+    private IObservable<string?> DeleteContentPath(string path, AccessContext caller)
+    {
+        var pathResolver = hub.ServiceProvider.GetService<IPathResolver>();
+        if (pathResolver is null)
+            return Observable.Return<string?>(null);
+        return pathResolver.ResolvePath(path.TrimStart('/')).SelectMany(resolution =>
+        {
+            var parts = ContentDeleteTarget(resolution?.Remainder);
+            if (resolution is null || parts is null)
+                return Observable.Return<string?>(null);
+            var (collection, filePath) = parts.Value;
+            var target = $"{resolution.Prefix}/{collection}/{filePath}";
+            // 🚨 Issued OFF THE ROUTER, as the caller, like Upload's write (#1140, #6585). The timeout
+            // is mandatory: a node hub without content collections never answers.
+            return hub.NodeOperationIssuingHub()
+                .Observe(new DeleteContentRequest(collection, filePath),
+                    o => o.WithTarget((Address)resolution.Prefix).WithAccessContext(caller))
+                .Select(d => d.Message)
+                .Take(1)
+                .Timeout(ContentDeleteTimeout)
+                .Select(answer => answer switch
+                {
+                    DeleteContentResponse { Success: true, ItemsDeleted: > 0 } => $"Deleted content: {target}",
+                    DeleteContentResponse { Success: true } => null,
+                    DeleteContentResponse failed => $"Error: deleting '{target}': {failed.Error}",
+                    _ => null,
+                })
+                .Catch((Exception ex) => ex switch
+                {
+                    // No content collections on that node: no handler answers, so nothing was there.
+                    DeliveryFailureException { Failure.ErrorType: not ErrorType.Unauthorized } => Observable.Return<string?>(null),
+                    // An owner without content collections never answers a content request: there is
+                    // no file there to delete, so the path reads as absent — and the wait is logged.
+                    TimeoutException => Observable.Return<string?>(null)
+                        .Do(_ => logger.LogInformation(
+                            "Delete: {Prefix} did not answer a content delete of {Target} in time; reported absent",
+                            resolution.Prefix, target)),
+                    // 🚨 A refusal names the node only to a caller who may READ it; to anyone else
+                    // the path answers exactly as an absent one does (as Upload's refusal does).
+                    _ when IsAccessDenial(ex) => hub.CheckPermissionOutcome(resolution.Prefix, UserIdOf(caller), MeshWeaver.Mesh.Security.Permission.Read)
+                        .Take(1)
+                        .Timeout(TimeSpan.FromSeconds(10))
+                        .Catch((Exception _) => Observable.Return(MeshWeaver.Mesh.Security.PermissionCheckOutcome.Denied))
+                        .Select(read => read.IsGranted
+                            ? DeleteErrorLine(target, ex as UnauthorizedAccessException
+                                ?? new UnauthorizedAccessException($"user '{UserIdOf(caller)}' lacks Delete permission on '{resolution.Prefix}'", ex))
+                            : null),
+                    _ => Observable.Return<string?>($"Error: deleting '{target}': {ex.Message}"),
+                });
+        });
+    }
+
+    /// <summary>How long the owner of a non-node path gets to answer a content delete.</summary>
+    private static readonly TimeSpan ContentDeleteTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// The collection and the path within it that a resolution remainder names for a content
+    /// delete — <c>{collection}/{path}</c> with a non-empty path — or <c>null</c>. Pure.
+    /// </summary>
+    internal static (string Collection, string Path)? ContentDeleteTarget(string? remainder)
+    {
+        if (string.IsNullOrWhiteSpace(remainder))
+            return null;
+        var parts = remainder.Trim('/').Split('/', 2);
+        if (parts.Length < 2 || parts[0].Length == 0 || string.IsNullOrWhiteSpace(parts[1].Trim('/')))
+            return null;
+        return (parts[0], parts[1].Trim('/'));
     }
 
     /// <summary>
