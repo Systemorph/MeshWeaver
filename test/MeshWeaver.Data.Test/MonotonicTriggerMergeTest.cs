@@ -221,4 +221,69 @@ public class MonotonicTriggerMergeTest
         Assert.Equal("Compiling", live["Content"]!["CompilationStatus"]!.GetValue<string>());
         Assert.Equal(T3, DateTimeOffset.Parse(live["LastModified"]!.GetValue<string>()));
     }
+
+    // ═════════════════════════════════════════════════════════════════════════════
+    // #9600: the writer's base may LACK the stamp or the trigger altogether. The absence marker
+    // makes "owner gained the field since" a conflict for ordinary fields — but these two are
+    // monotonic and must still merge newest-wins, never refuse, when the base lacked them.
+    // ═════════════════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public void ForwardAuditStamp_OverABaseThatLackedTheStamp_LandsAndIsNotRefused()
+    {
+        var live = Stamped(T2, "user-a");
+        var writerBase = new JsonObject { ["Content"] = new JsonObject() };
+        var patch = Stamped(T3, "user-b");
+        patch.Remove("Content");
+
+        var refused = MergeCountingRefusals(live, patch,
+            Serialization.MeshNodePatchMerge.ExtractBaseValues(writerBase, patch)!);
+
+        Assert.Equal(0, refused);
+        Assert.Equal(T3, DateTimeOffset.Parse(live["LastModified"]!.GetValue<string>()));
+        Assert.Equal("user-b", live["LastModifiedBy"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void ForwardTrigger_OverABaseThatLackedTheTrigger_LandsNewerTrigger()
+    {
+        var live = Node(("RequestedReleaseAt", Instant(T2)));
+        var writerBase = Node();
+        var patch = Node(("RequestedReleaseAt", Instant(T3)));
+
+        var refused = MergeCountingRefusals(live, patch,
+            Serialization.MeshNodePatchMerge.ExtractBaseValues(writerBase, patch)!);
+
+        Assert.Equal(0, refused);
+        Assert.Equal(T3, ReadTrigger(live));
+    }
+
+    [Fact]
+    public void ForwardTrigger_OverABaseThatLackedTheWholeContent_LandsNewerTrigger()
+    {
+        var live = Node(("RequestedReleaseAt", Instant(T2)));
+        var writerBase = new JsonObject { ["Name"] = "type" };
+        var patch = Node(("RequestedReleaseAt", Instant(T3)));
+
+        var refused = MergeCountingRefusals(live, patch,
+            Serialization.MeshNodePatchMerge.ExtractBaseValues(writerBase, patch)!);
+
+        Assert.Equal(0, refused);
+        Assert.Equal(T3, ReadTrigger(live));
+    }
+
+    [Fact]
+    public void AbsentAtBase_OrdinaryContentField_GainedByTheOwner_IsRefused()
+    {
+        // The #9600 shape through the owner's real seam: the base lacked Body, the owner gained it.
+        var live = Node(("Body", "corrected"));
+        var writerBase = Node();
+        var patch = Node(("Body", "stale"));
+
+        var refused = MergeCountingRefusals(live, patch,
+            Serialization.MeshNodePatchMerge.ExtractBaseValues(writerBase, patch)!);
+
+        Assert.Equal(1, refused);
+        Assert.Equal("corrected", live["Content"]!["Body"]!.GetValue<string>());
+    }
 }

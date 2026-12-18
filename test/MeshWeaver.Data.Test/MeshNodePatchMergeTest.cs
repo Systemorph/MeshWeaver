@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Collections.Generic;
 using System.Text.Json.Nodes;
 using MeshWeaver.Data.Serialization;
@@ -298,5 +299,110 @@ public class MeshNodePatchMergeTest
 
         Assert.Contains("Status", refused);
         Assert.Equal("Ok", live["Status"]!.GetValue<string>());
+    }
+
+    // ── #9600: a key the writer's base LACKED. Before the absence marker, ExtractBaseValues skipped
+    //    it and Apply took the "no base signal" branch, so a value the owner GAINED after the writer
+    //    read (a hand correction, another writer's add) was silently overwritten — no Conflict, no
+    //    re-run of the writer's lambda. ──
+
+    [Fact]
+    public void AbsentAtBase_OwnerGainedTheField_RefusesInsteadOfOverwriting()
+    {
+        // Writer A read the node without `content`; owner-side writer B then added it.
+        var writerBase = Obj(("name", "doc"));
+        var live = Obj(("name", "doc"), ("content", "corrected by hand"));
+        var patch = Obj(("content", "stale body"));
+
+        var refused = Merge(live, patch, MeshNodePatchMerge.ExtractBaseValues(writerBase, patch));
+
+        Assert.Contains("content", refused);
+        Assert.Equal("corrected by hand", live["content"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void AbsentAtBase_NestedObjectTheBaseLackedWhole_RefusesAGainedLeaf()
+    {
+        // The base had no `content` object at all; the owner gained content.status since.
+        var writerBase = Obj(("name", "doc"));
+        var live = Obj(("name", "doc"), ("content", Obj(("status", "Revoked"))));
+        var patch = Obj(("content", Obj(("status", "Accepted"), ("acceptedAt", "2026-12-18"))));
+
+        var refused = Merge(live, patch, MeshNodePatchMerge.ExtractBaseValues(writerBase, patch));
+
+        Assert.Contains("status", refused);
+        Assert.Equal("Revoked", live["content"]!["status"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void AbsentAtBase_LiveStillAbsent_AppliesTheWritersAddition()
+    {
+        // The overwhelmingly common shape — the writer ADDS a field nobody else touched — is unchanged.
+        var writerBase = Obj(("name", "doc"));
+        var live = Obj(("name", "doc"));
+        var patch = Obj(("content", "new body"));
+
+        var refused = Merge(live, patch, MeshNodePatchMerge.ExtractBaseValues(writerBase, patch));
+
+        Assert.Empty(refused);
+        Assert.Equal("new body", live["content"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void AbsentAtBase_LiveHoldsOnlyTheDefault_IsNoConflict()
+    {
+        // Absence is ambiguous with "default" (the serializer suppresses defaults), so a live field
+        // that is explicitly false / 0 / empty has not moved since the base and must not refuse —
+        // otherwise a writer whose serializer omits defaults could never set the flag.
+        var writerBase = Obj(("name", "doc"));
+        var live = Obj(("name", "doc"), ("isDirty", false), ("count", 0), ("tags", Arr()));
+        var patch = Obj(("isDirty", true), ("count", 3), ("tags", Arr("a")));
+
+        var refused = Merge(live, patch, MeshNodePatchMerge.ExtractBaseValues(writerBase, patch));
+
+        Assert.Empty(refused);
+        Assert.True(live["isDirty"]!.GetValue<bool>());
+        Assert.Equal(3, live["count"]!.GetValue<int>());
+        Assert.Single(live["tags"]!.AsArray());
+    }
+
+    [Fact]
+    public void AbsentAtBase_ArrayGainedOnBothSides_UnionsInsteadOfRefusing()
+    {
+        var writerBase = Obj(("name", "doc"));
+        var live = Obj(("name", "doc"), ("tags", Arr("owner")));
+        var patch = Obj(("tags", Arr("writer")));
+
+        var refused = Merge(live, patch, MeshNodePatchMerge.ExtractBaseValues(writerBase, patch));
+
+        Assert.Empty(refused);
+        var tags = live["tags"]!.AsArray().Select(t => t!.GetValue<string>()).ToArray();
+        Assert.Equal(new[] { "owner", "writer" }, tags);
+    }
+
+    [Fact]
+    public void AbsentAtBase_OwnerAlreadyHoldsTheWritersValue_IsNoConflict()
+    {
+        var writerBase = Obj(("name", "doc"));
+        var live = Obj(("name", "doc"), ("content", "same"));
+        var patch = Obj(("content", "same"));
+
+        Assert.Empty(Merge(live, patch, MeshNodePatchMerge.ExtractBaseValues(writerBase, patch)));
+    }
+
+    [Fact]
+    public void AbsentMarker_IsIgnoredByAnOwnerThatLooksUpByPatchKeyOnly()
+    {
+        // Wire compatibility: the marker is a reserved member of BASE values, never a patch key, so
+        // an owner that predates it (looking base values up by patch key) sees exactly the old base.
+        var writerBase = Obj(("name", "before"));
+        var patch = Obj(("name", "after"), ("content", "x"));
+
+        var extracted = MeshNodePatchMerge.ExtractBaseValues(writerBase, patch)!;
+
+        Assert.Equal("before", extracted["name"]!.GetValue<string>());
+        Assert.False(extracted.ContainsKey("content"));
+        Assert.True(MeshNodePatchMerge.IsAbsentAtBase(extracted, "content"));
+        Assert.False(MeshNodePatchMerge.IsAbsentAtBase(extracted, "name"));
     }
 }
