@@ -591,6 +591,34 @@ so they cannot disagree. The provider re-resolves when the record's build coordi
 
 Pinned end to end, on a type compiled by the real batch bake with no hub activated, by `AMeshCompiledTypesSchemaDescribesItsContentTest`.
 
+## A type that cannot carry every member never types the content (MeshWeaver#9604)
+
+**An older build of a content type must never be the thing that decides a member does not exist.**
+System.Text.Json ignores members its target does not declare, so typing content into a record that
+lacks one SUCCEEDS and returns a plausible object with that value gone. A package update made that
+permanent: the release added a member to a content record and wrote data for it into an EXISTING
+node. The mesh still held the older build's record for the type, and the node's own activation was
+still bound to it, so the member's data was dropped twice on its way into storage while the upsert
+reported success, and a reader on the newer build then read the member as missing.
+
+Two seams, both now lossless (`ContentMemberCoverage`):
+
+- **Recovery is refused when it would drop a member.** `IMeshContentTypeRegistry.TryRecover…`
+  answers null instead of the narrowed object and logs `Content NOT recovered into '{T}'` once per
+  member set. The content stays the JSON it is, still degraded, so the registration of a type that
+  carries every member (the newer build) types it, and `ContentAs<T>` types it for a reader that
+  names its own record. This reverses the earlier "reported, not refused" rule (#1388).
+- **A write's commit never narrows.** The owner's merge of a write (`HandlePatchDataRequest`, both
+  paths) and `PatchMeshNode` deserialise inside `ContentMemberCoverage.Lossless()`. In that scope the
+  object converter keeps a `$type` object as JSON whenever this hub's type lacks one of its members,
+  and logs `A write carries content of '{T}' with … member(s) this hub's build of the type does not
+  declare`. Ordinary reads on that hub keep typing as before.
+
+A type with a `[JsonExtensionData]` buffer loses nothing and is never refused. Pinned by
+`AnAddedContentMemberSurvivesTheUpdateTest` (the member stored when another member changes too, when
+it is the only change, read before any recycle, and read after the recycle binds the newer build) and
+`MeshContentTypeRegistryTest.ARecoveryThatDropsAuthoredMembers_IsRefusedAndReportedNamingThem`.
+
 ## What this does not establish
 
 - **The fifteen records themselves were not read.** The MCP connection to the control instance's

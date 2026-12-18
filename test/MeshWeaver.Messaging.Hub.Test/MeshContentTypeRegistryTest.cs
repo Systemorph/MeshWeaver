@@ -369,7 +369,8 @@ public class MeshContentTypeRegistryTest
     }
 
     /// <summary>
-    /// 🚨 A recovery that cannot carry part of its input must SAY SO (issue #1388).
+    /// 🚨 A recovery that cannot carry part of its input must SAY SO (issue #1388), and since
+    /// MeshWeaver#9604 it must also NOT ANSWER with the narrowed object.
     ///
     /// <para>This is the third way the exact route can land on a wrong target, and the only one it
     /// cannot detect from types alone: the NodeType simply declares a content type its instances do
@@ -382,7 +383,7 @@ public class MeshContentTypeRegistryTest
     /// field the declared type had no member for.</para>
     /// </summary>
     [Fact(Timeout = 30000)]
-    public void ARecoveryThatDropsAuthoredMembers_IsReportedNamingThem()
+    public void ARecoveryThatDropsAuthoredMembers_IsRefusedAndReportedNamingThem()
     {
         TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
         var logger = new CapturingLogger();
@@ -395,12 +396,10 @@ public class MeshContentTypeRegistryTest
             JsonSerializer.Deserialize<JsonElement>("""{"Title":"t","abstract":"a","authors":["x"]}"""),
             JsonSerializerOptions.Default);
 
-        recovered.Should().NotBeNull(
-            "reported, not refused: content written against an EARLIER version of the RIGHT type "
-            + "legitimately carries members it has since lost, and refusing those would turn "
-            + "cosmetic drift into an empty render. This also pins that the REPORT cannot change "
-            + "the answer — composing it used to run inside the deserialize's try, where any throw "
-            + "would have been swallowed into a null recovery");
+        recovered.Should().BeNull(
+            "REFUSED since MeshWeaver#9604: a member the registered type lacks may be one a NEWER build "
+            + "added, and the narrowed object dropped its data on every read and, through the write "
+            + "that followed, in storage. The content stays the JSON it is, every member intact");
         logger.Warnings.Should().ContainSingle().Which
             .Should().Contain("Article")
             .And.Contain("abstract")

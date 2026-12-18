@@ -2615,7 +2615,11 @@ public static class MeshDataSourceExtensions
         // (#3321 step 3): a reducer must return a change, so its only refusal channel is the
         // TRANSIENT HubDisposingException, which ToChangeItem maps to its modelled `null`.
         var hub = stream.RequireHub();
-        var updatedNode = updated.Deserialize<MeshNode>(hub.JsonSerializerOptions);
+        // 🚨 Lossless: the owner must never NARROW the content it commits (MeshWeaver#9604) — a
+        // member this activation's build of the content type lacks would be dropped here.
+        MeshNode? updatedNode;
+        using (ContentMemberCoverage.Lossless())
+            updatedNode = updated.Deserialize<MeshNode>(hub.JsonSerializerOptions);
         return new(updatedNode!, changedBy, stream.StreamId, ChangeType.Patch, hub.Version,
             [new EntityUpdate(nameof(MeshNode), updatedNode?.Id, updatedNode) { OldValue = current }]);
     }

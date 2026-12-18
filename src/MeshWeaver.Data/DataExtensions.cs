@@ -2683,7 +2683,11 @@ public static class DataExtensions
                     }
 
                     var mergedJson = currentNode.ToJsonString(jsonOpts);
-                    var merged = System.Text.Json.JsonSerializer.Deserialize<T>(mergedJson, jsonOpts);
+                    // Lossless: the merge is about to be committed, so it must not narrow content
+                    // through this owner's (possibly older) build of its type (MeshWeaver#9604).
+                    T? merged;
+                    using (MeshWeaver.Mesh.Services.ContentMemberCoverage.Lossless())
+                        merged = System.Text.Json.JsonSerializer.Deserialize<T>(mergedJson, jsonOpts);
                     if (merged is null)
                     {
                         AckOnce(false, new MeshNodeError(
@@ -3306,8 +3310,11 @@ public static class DataExtensions
                     // NextMeshNodeVersion.
                     var minted = NextMeshNodeVersion(preMergeNode, versionKey);
                     currentNode[versionKey] = minted;
-                    var merged = System.Text.Json.JsonSerializer
-                        .Deserialize<T>(currentNode.ToJsonString(jsonOpts), jsonOpts);
+                    // Lossless: see the deferred path above (MeshWeaver#9604).
+                    T? merged;
+                    using (MeshWeaver.Mesh.Services.ContentMemberCoverage.Lossless())
+                        merged = System.Text.Json.JsonSerializer
+                            .Deserialize<T>(currentNode.ToJsonString(jsonOpts), jsonOpts);
                     if (merged is null)
                         throw new System.Text.Json.JsonException("Merged value deserialised to null");
 

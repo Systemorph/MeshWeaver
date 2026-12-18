@@ -715,8 +715,14 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
         // is a primitive or an array, say — would be swallowed by the catch above and silently turn
         // a SUCCESSFUL recovery into null. That is the very failure mode this report exists to
         // expose, so it must not be reachable through the report itself (Copilot review, #1388).
-        if (recovered is not null)
-            WarnIfLossy(content, contentType, options);
+        // 🚨 A recovery that would DROP authored members is REFUSED (MeshWeaver#9604): the content
+        // stays the JSON it is, every member intact, and stays degraded, so the registration of a
+        // type that CAN carry it (the newer build) types it then. Answering with the narrowed object
+        // was a silent loss on every read and a permanent one on every write that followed it: a
+        // package update that added a member and wrote its data into an existing node had the data
+        // dropped on its way into storage, because the mesh still held the older build's record.
+        if (recovered is not null && IsLossy(content, contentType, options))
+            return null;
         return recovered;
     }
 
@@ -725,7 +731,7 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
     private readonly ConcurrentDictionary<string, byte> _warnedLossy = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// Names the members a recovery could not carry. <b>STJ ignores what the target does not
+    /// Whether a recovery would drop members, naming them once. <b>STJ ignores what the target does not
     /// declare</b>, so materialising into a type that cannot represent the content SUCCEEDS and
     /// returns a plausible, wrong object — the loss leaves no exception and no trace, and a later
     /// persistence echo can make it permanent. Two of the three ways to get a wrong target are
@@ -733,60 +739,40 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
     /// declaration); the third — a declaration that simply names a type nothing instantiates —
     /// cannot be detected from types alone, so it is reported here instead.
     ///
-    /// <para>Reported, not refused: content written against an EARLIER version of the right type
-    /// legitimately carries members it has since lost, and refusing those would turn a cosmetic
-    /// drift into an empty render. The framework's cure for that case is a
-    /// <see cref="JsonExtensionDataAttribute"/> buffer, and a target that has one loses nothing —
-    /// so it is skipped here.</para>
+    /// <para>REFUSED since MeshWeaver#9604, no longer only reported. A member the registered type
+    /// lacks is, as often as not, one a NEWER build of that type added — a package update adds a
+    /// member and writes its data in the same release, while the mesh still holds the older build —
+    /// and materialising into the older record dropped that data on every read and, through the
+    /// write that followed, in storage. Refused content stays an element: <c>ContentAs&lt;T&gt;</c>
+    /// still types it for a reader that names its own type, and a registration of a type that carries
+    /// every member types it. A target with a <see cref="JsonExtensionDataAttribute"/> buffer loses
+    /// nothing, so it is never refused.</para>
     ///
     /// <para>Systemorph/MeshWeaver#1388: three sample Article NodeTypes declared a content type
     /// that no instance used, and every article created without an explicit <c>$type</c> was
     /// reshaped into it — losing <c>abstract</c>, which that type had no member for, with nothing
     /// logged anywhere.</para>
     /// </summary>
-    private void WarnIfLossy(JsonElement content, Type contentType, JsonSerializerOptions options)
+    private bool IsLossy(JsonElement content, Type contentType, JsonSerializerOptions options)
     {
-        // Only an object HAS members to drop. Both public routes already require one, but this
-        // method must be safe on its own terms — see the call site.
-        if (logger is null || content.ValueKind != JsonValueKind.Object || HasExtensionDataBuffer(contentType))
-            return;
-
-        HashSet<string> declared;
-        try
-        {
-            declared = options.GetTypeInfo(contentType).Properties
-                .Select(p => p.Name)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        }
-        catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException)
-        {
-            return;   // no contract to compare against — the deserialize above already answered
-        }
-
-        var dropped = content.EnumerateObject()
-            .Select(p => p.Name)
-            .Where(n => !string.Equals(n, "$type", StringComparison.Ordinal) && !declared.Contains(n))
-            .Order(StringComparer.Ordinal)
-            .ToArray();
-        if (dropped.Length == 0)
-            return;
+        // Only an object HAS members to drop; Undeclared answers empty for anything else, and for a
+        // target with a [JsonExtensionData] buffer (which loses nothing).
+        var dropped = ContentMemberCoverage.Undeclared(content, contentType, options);
+        if (dropped.Count == 0)
+            return false;
 
         var members = string.Join(", ", dropped);
-        if (!_warnedLossy.TryAdd(contentType.FullName + "|" + members, 0))
-            return;
-
-        logger.LogWarning(
-            "Content recovered into '{ContentType}' could not carry {Count} authored member(s): "
-            + "{Members}. System.Text.Json drops what the target does not declare, so this read "
-            + "SUCCEEDED and produced a plausible object with those values missing — and a write "
-            + "back through the same shape would make the loss permanent. Either the NodeType "
-            + "declares a content type its instances do not use (declare the one they carry), or "
-            + "'{ContentType}' is missing the members and needs a [JsonExtensionData] buffer to "
-            + "round-trip them.",
-            contentType.Name, dropped.Length, members, contentType.Name);
+        if (logger is not null && _warnedLossy.TryAdd(contentType.FullName + "|" + members, 0))
+            logger.LogWarning(
+                "Content NOT recovered into '{ContentType}': it cannot carry {Count} authored member(s): "
+                + "{Members}. System.Text.Json drops what the target does not declare, so the typed "
+                + "object would silently lose those values, and a write back through it would make the "
+                + "loss permanent (MeshWeaver#9604) — the content stays the JSON it is. Either the "
+                + "registered build of '{ContentType}' predates the members (a newer build types it once "
+                + "it registers), the NodeType declares a content type its instances do not use (declare "
+                + "the one they carry), or '{ContentType}' needs a [JsonExtensionData] buffer to "
+                + "round-trip them.",
+                contentType.Name, dropped.Count, members, contentType.Name, contentType.Name);
+        return true;
     }
-
-    private static bool HasExtensionDataBuffer(Type contentType)
-        => contentType.GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
-            .Any(p => p.IsDefined(typeof(JsonExtensionDataAttribute), inherit: true));
 }
