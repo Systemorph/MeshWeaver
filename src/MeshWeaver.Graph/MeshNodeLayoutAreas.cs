@@ -1441,6 +1441,31 @@ public static class MeshNodeLayoutAreas
             { LabelKey = "menu.settings" };
     }
 
+    /// <summary>The node menu's "Share…" entry's identity (see <see cref="GetShareMenuItem"/>).</summary>
+    public const string ShareMenuArea = "Share";
+
+    /// <summary>
+    /// The node menu's "Share…" entry — opens THIS node's access control
+    /// (<c>/{node}/Settings/AccessControl</c>) in one step (MeshWeaver#9342: "«Zugriff geben» ist zu gut
+    /// versteckt" — the only way in was Settings… and then the Access Control tab, which a person who
+    /// had been told the exact click path still could not find). Offered only to a viewer who may
+    /// manage access — <see cref="Permission.Delete"/>, the manage-access permission the
+    /// AccessControl view itself checks — so the entry never opens a page that refuses.
+    /// </summary>
+    /// <param name="hubPath">The node path.</param>
+    /// <param name="perms">The viewer's effective permissions on the node.</param>
+    public static NodeMenuItemDefinition? GetShareMenuItem(string hubPath, Permission perms)
+    {
+        if (!perms.HasFlag(Permission.Delete))
+            return null;
+        // Its own Area id ("Share"), never SettingsArea: the area is the entry's identity for the
+        // menu catalog (Admin/Menu/Node hides by it) and for the renderers' row keys, and a second
+        // "Settings" entry would collide with Settings…. The Href carries the destination.
+        return new("Share…", ShareMenuArea, Order: 44,
+                Href: $"{BuildUrl(hubPath, SettingsArea)}/{SettingsLayoutArea.AccessControlTab}")
+            { LabelKey = "menu.share" };
+    }
+
     /// <summary>
     /// Returns the Threads menu item (always visible).
     /// </summary>
@@ -2387,7 +2412,7 @@ public static class MeshNodeLayoutAreas
         var backHref = BuildUrl(hubPath, OverviewArea);
 
         var contentService = host.Hub.ServiceProvider.GetService<IContentService>();
-        var collections = contentService?.GetAllCollectionConfigs()?.Where(c => c.IsEditable).ToList();
+        var collections = FilesCollections(contentService?.GetAllCollectionConfigs(), host.Hub.Address);
 
         var stack = Controls.Stack
             .WithView(Controls.Button(host.Localize("common.back"))
@@ -2395,7 +2420,7 @@ public static class MeshNodeLayoutAreas
                 .WithIconStart(FluentIcons.ArrowLeft())
                 .WithNavigateToHref(backHref));
 
-        if (collections is not { Count: > 0 })
+        if (collections.Count == 0)
             return stack;
 
         foreach (var col in collections)
@@ -2418,6 +2443,29 @@ public static class MeshNodeLayoutAreas
 
         return stack;
     }
+
+    /// <summary>
+    /// The collections the Files page lists for the node at <paramref name="owner"/>: the editable
+    /// collections the node DECLARES, the default collection (<c>content</c>, what <c>/{node}/content</c>
+    /// shows) first, the rest in their declared order.
+    ///
+    /// <para>🚨 A hub's content service also holds configs it only BORROWED — registered under a
+    /// qualified name with another node's address by an upload, a listing or a file browser that ran
+    /// on it (<see cref="ContentCollectionConfig.Borrowed"/>). Those are another node's files; listed
+    /// here they turned a node's Files page into a browser over other nodes (MeshWeaver#9397). Pure.</para>
+    /// </summary>
+    internal static IReadOnlyList<ContentCollectionConfig> FilesCollections(
+        IEnumerable<ContentCollectionConfig>? configs, Address owner)
+        => (configs ?? [])
+            .Where(c => c.IsEditable)
+            .Where(c => c.Address is null
+                        || string.Equals(c.Address.ToString(), owner.ToString(), StringComparison.OrdinalIgnoreCase))
+            .Where(c => !c.Name.Contains('/'))
+            .Select((c, i) => (Config: c, Index: i))
+            .OrderBy(x => x.Config.Name == ContentCollectionsExtensions.DefaultCollectionName ? 0 : 1)
+            .ThenBy(x => x.Index)
+            .Select(x => x.Config)
+            .ToList();
 
     private static UiControl BuildFilesView(LayoutAreaHost host, string hubPath, bool readOnly)
     {

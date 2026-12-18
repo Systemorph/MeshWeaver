@@ -225,6 +225,20 @@ public class ImageControlTest(ITestOutputHelper output) : HubTestBase(output)
     public void Parse_TheFilenameRule_LeavesOtherFormsAlone(string value, string provider) =>
         Icon.Parse(value)!.Provider.Should().Be(provider);
 
+    /// <summary>MeshWeaver.Plugins#7070: a lower-case icon name ("sitemap") is a NAME, never text —
+    /// parsed as text it rendered the word and overflowed the icon holder. Short codes stay text.</summary>
+    [Theory]
+    [InlineData("sitemap", Icon.FluentProvider)]
+    [InlineData("file-text", Icon.FluentProvider)]
+    [InlineData("bar-chart2", Icon.FluentProvider)]
+    [InlineData("ok", Icon.TextProvider)]
+    [InlineData("v2", Icon.TextProvider)]
+    [InlineData("2fa", Icon.TextProvider)]
+    [InlineData("hello world", Icon.TextProvider)]
+    [InlineData("a--b", Icon.TextProvider)]
+    public void Parse_ALowerCaseIconName_IsAName(string value, string provider) =>
+        Icon.Parse(value)!.Provider.Should().Be(provider);
+
     [Fact]
     public void Resolve_AnUnknownName_FallsThrough()
     {

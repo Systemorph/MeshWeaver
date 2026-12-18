@@ -100,6 +100,20 @@ public class NodeTypeAndSettingsPagesAreTemplatesTest(ITestOutputHelper output) 
     }
 
     /// <summary>
+    /// The Configuration lambda editor fits its content up to the screen height (<c>"auto"</c>), never a
+    /// fixed pixel box: 320px showed about fifteen lines of a long lambda in a scrolling box and left the
+    /// rest of the screen empty (MeshWeaver#9345, #9510).
+    /// </summary>
+    [Fact]
+    public void TheConfigurationLambdaEditor_AdaptsToTheScreen()
+    {
+        var editor = Descendants(NodeTypeLayoutAreas.BuildHubConfigEditTemplate(TypePath, "en"))
+            .OfType<CodeEditorControl>().Single();
+        editor.Height.Should().Be("auto",
+            "an \"auto\" editor grows with its content up to the visible window, then scrolls inside");
+    }
+
+    /// <summary>
     /// The Hub Configuration editor used to copy seven node fields into per-render <c>/data</c>
     /// slots and write the copies back from a Save button (the replicate-then-save shape). Every
     /// editable control must now carry the node-bound DataContext of THIS NodeType, none a

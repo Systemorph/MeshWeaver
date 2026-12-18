@@ -32,4 +32,14 @@ public record ExportDocumentControl()
     /// simply doesn't render the fidelity picker.
     /// </summary>
     public bool PixelFidelityAvailable { get; init; }
+
+    /// <summary>
+    /// Every format this node's type declares — lower-case ids such as "pdf", "docx", "html" — so
+    /// the dialog can offer a FORMAT SWITCH and a second export in another format does not repeat
+    /// the whole flow (Plugins#7522). Resolved server-side from the type's export declaration, so
+    /// the dialog never offers a format the type cannot export (a slide deck has no DOCX). Null or
+    /// empty means "only <see cref="DefaultFormat"/>": the dialog shows no switch, exactly as
+    /// before this property existed.
+    /// </summary>
+    public IReadOnlyList<string>? Formats { get; init; }
 }

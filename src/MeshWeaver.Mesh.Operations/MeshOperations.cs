@@ -2674,8 +2674,81 @@ public partial class MeshOperations
         MarkdownContent md => md.Content,
         CodeConfiguration code => code.Code,
         string s => s,
-        _ => null
+        _ => UntypedMarkdownSource(node)?.Text
     };
+
+    /// <summary>
+    /// The keys an untyped Markdown payload has been measured to carry its text under when it lacks
+    /// the declared <c>content</c> member. <see cref="MarkdownContent"/> refuses to bind such a payload
+    /// (Systemorph/MeshWeaver#4600), so the node stays an untyped <see cref="JsonElement"/> for good.
+    /// </summary>
+    private static readonly string[] LegacyMarkdownBodyKeys = ["body", "markdown", "text"];
+
+    /// <summary>
+    /// Reads the text of a Markdown node whose content arrived UNTYPED — a <see cref="JsonElement"/>
+    /// or <see cref="JsonObject"/> written without <c>$type</c> (Systemorph/MeshWeaver#9331). Such a
+    /// node read as "not editable text" and EditContent refused it, although its text was right there:
+    /// the stored <c>content</c> member, or — for a page created before create refused it — exactly one
+    /// of <see cref="LegacyMarkdownBodyKeys"/>. Answers null for any other node type, for a payload
+    /// that is not an object, and when no key or more than one legacy key carries a string (which one
+    /// is the body would be a guess).
+    /// </summary>
+    /// <param name="node">The node as read.</param>
+    /// <returns>The member that holds the text, the text, and the payload as a mutable object.</returns>
+    internal static (string Key, string Text, JsonObject Payload)? UntypedMarkdownSource(MeshNode node)
+    {
+        if (!string.Equals(node.NodeType, MarkdownNodeType.NodeType, StringComparison.OrdinalIgnoreCase))
+            return null;
+        // Case-insensitive, like the write-back's binding (UntypedMarkdownReadOptions): a member
+        // the binder would accept is found here too, and Remove drops it whatever its casing.
+        var raw = node.Content switch
+        {
+            JsonElement { ValueKind: JsonValueKind.Object } element => element.GetRawText(),
+            JsonObject obj => obj.ToJsonString(),
+            _ => null
+        };
+        if (raw is null
+            || JsonNode.Parse(raw, new JsonNodeOptions { PropertyNameCaseInsensitive = true }) is not JsonObject payload)
+            return null;
+        if (TextMember(payload, "content") is { } declared)
+            return ("content", declared, payload);
+        var legacy = LegacyMarkdownBodyKeys
+            .SelectMany(key => TextMember(payload, key) is { } text ? [(Key: key, Text: text)] : Array.Empty<(string Key, string Text)>())
+            .ToArray();
+        return legacy is [var only] ? (only.Key, only.Text, payload) : null;
+
+        static string? TextMember(JsonObject obj, string key)
+            => obj.TryGetPropertyValue(key, out var value)
+               && value is JsonValue v && v.TryGetValue<string>(out var text)
+                ? text
+                : null;
+    }
+
+    /// <summary>
+    /// Types an untyped Markdown payload to <see cref="MarkdownContent"/> with <paramref name="text"/>
+    /// as its source: the member that held the text is replaced by the declared <c>content</c>, every
+    /// declared member the payload carried (authors, tags, abstract, …) is kept, and anything that
+    /// still does not bind falls back to a record holding only the text — the text is what the edit
+    /// is about, and it must never be lost to a stray member.
+    /// </summary>
+    private static MarkdownContent TypeUntypedMarkdown((string Key, string Text, JsonObject Payload) source, string text)
+    {
+        var payload = source.Payload;
+        payload.Remove(source.Key);
+        payload.Remove("$type");
+        payload["content"] = text;
+        try
+        {
+            return payload.Deserialize<MarkdownContent>(UntypedMarkdownReadOptions)
+                   ?? new MarkdownContent { Content = text };
+        }
+        catch (JsonException)
+        {
+            return new MarkdownContent { Content = text };
+        }
+    }
+
+    private static readonly JsonSerializerOptions UntypedMarkdownReadOptions = new(JsonSerializerDefaults.Web);
 
     /// <summary>
     /// The pure anchored-edit transition (#1716): extracts the text from the LIVE node, verifies
@@ -2704,6 +2777,10 @@ public partial class MeshOperations
         {
             MarkdownContent md => WithRerenderedMarkdown(live, md, newFull),
             CodeConfiguration code => live with { Content = code with { Code = newFull } },
+            // An untyped Markdown payload (#9331) is written back TYPED, its text under the declared
+            // member — so the edit also repairs the page the portal could not display.
+            _ when UntypedMarkdownSource(live) is { } untyped
+                => WithRerenderedMarkdown(live, TypeUntypedMarkdown(untyped, newFull), newFull),
             _ => live with { Content = newFull },
         };
     }
@@ -3368,6 +3445,9 @@ public partial class MeshOperations
             if (pathList == null || pathList.Count == 0)
                 return Observable.Return("No paths provided.");
 
+            // Captured HERE, on the caller's thread: the content-file fallback posts from a
+            // continuation, where the ambient identity is the delivering thread's (MeshWeaver#6570).
+            var caller = CaptureCaller();
             var perPath = ImmutableList<IObservable<string>>.Empty;
             foreach (var rawPath in pathList)
             {
@@ -3396,9 +3476,15 @@ public partial class MeshOperations
                         // verb's postcondition holds either way), but reporting it as "Deleted:" would
                         // tell an agent that a path it mistyped had been cleaned up. The honest line
                         // is what lets the caller tell a completed delete from a no-op.
-                        .Select(removed => removed
-                            ? $"Deleted: {capturedPath}"
-                            : $"Nothing to delete at {capturedPath}: it was already absent.")
+                        // 🚨 No node is not yet "absent": the path may name a FILE of a node's content
+                        // collection ({node}/{collection}/{file}), which is not a node. Until
+                        // MeshWeaver#9394 such a file was reported "already absent" while it stayed,
+                        // so an agent's clean-up left duplicates behind and believed it had removed them.
+                        .SelectMany(removed => removed
+                            ? Observable.Return($"Deleted: {capturedPath}")
+                            : DeleteContentPath(capturedPath, caller)
+                                .Select(answer => answer
+                                    ?? $"Nothing to delete at {capturedPath}: it was already absent."))
                         .Catch((Exception ex) =>
                         {
                             logger.LogWarning(ex, "Error deleting {Path}", capturedPath);
@@ -3412,6 +3498,82 @@ public partial class MeshOperations
                 .ToList()
                 .Select(lines => string.Join("\n", lines));
         });
+    }
+
+    /// <summary>
+    /// The content-file half of <see cref="Delete(string)"/>, asked only once no NODE was at
+    /// <paramref name="path"/>: when the path resolves to <c>{node}/{collection}/{file-or-folder}</c>,
+    /// the delete is posted to the OWNING node as <see cref="DeleteContentRequest"/>, whose gate decides
+    /// Delete for <paramref name="caller"/>. Emits the answer line, or <c>null</c> when there was
+    /// nothing there either (the caller then reports the path absent).
+    /// </summary>
+    private IObservable<string?> DeleteContentPath(string path, AccessContext caller)
+    {
+        var pathResolver = hub.ServiceProvider.GetService<IPathResolver>();
+        if (pathResolver is null)
+            return Observable.Return<string?>(null);
+        return pathResolver.ResolvePath(path.TrimStart('/')).SelectMany(resolution =>
+        {
+            var parts = ContentDeleteTarget(resolution?.Remainder);
+            if (resolution is null || parts is null)
+                return Observable.Return<string?>(null);
+            var (collection, filePath) = parts.Value;
+            var target = $"{resolution.Prefix}/{collection}/{filePath}";
+            // 🚨 Issued OFF THE ROUTER, as the caller, like Upload's write (#1140, #6585). The timeout
+            // is mandatory: a node hub without content collections never answers.
+            return hub.NodeOperationIssuingHub()
+                .Observe(new DeleteContentRequest(collection, filePath),
+                    o => o.WithTarget((Address)resolution.Prefix).WithAccessContext(caller))
+                .Select(d => d.Message)
+                .Take(1)
+                .Timeout(ContentDeleteTimeout)
+                .Select(answer => answer switch
+                {
+                    DeleteContentResponse { Success: true, ItemsDeleted: > 0 } => $"Deleted content: {target}",
+                    DeleteContentResponse { Success: true } => null,
+                    DeleteContentResponse failed => $"Error: deleting '{target}': {failed.Error}",
+                    _ => null,
+                })
+                .Catch((Exception ex) => ex switch
+                {
+                    // No content collections on that node: no handler answers, so nothing was there.
+                    DeliveryFailureException { Failure.ErrorType: not ErrorType.Unauthorized } => Observable.Return<string?>(null),
+                    // An owner without content collections never answers a content request: there is
+                    // no file there to delete, so the path reads as absent — and the wait is logged.
+                    TimeoutException => Observable.Return<string?>(null)
+                        .Do(_ => logger.LogInformation(
+                            "Delete: {Prefix} did not answer a content delete of {Target} in time; reported absent",
+                            resolution.Prefix, target)),
+                    // 🚨 A refusal names the node only to a caller who may READ it; to anyone else
+                    // the path answers exactly as an absent one does (as Upload's refusal does).
+                    _ when IsAccessDenial(ex) => hub.CheckPermissionOutcome(resolution.Prefix, UserIdOf(caller), MeshWeaver.Mesh.Security.Permission.Read)
+                        .Take(1)
+                        .Timeout(TimeSpan.FromSeconds(10))
+                        .Catch((Exception _) => Observable.Return(MeshWeaver.Mesh.Security.PermissionCheckOutcome.Denied))
+                        .Select(read => read.IsGranted
+                            ? DeleteErrorLine(target, ex as UnauthorizedAccessException
+                                ?? new UnauthorizedAccessException($"user '{UserIdOf(caller)}' lacks Delete permission on '{resolution.Prefix}'", ex))
+                            : null),
+                    _ => Observable.Return<string?>($"Error: deleting '{target}': {ex.Message}"),
+                });
+        });
+    }
+
+    /// <summary>How long the owner of a non-node path gets to answer a content delete.</summary>
+    private static readonly TimeSpan ContentDeleteTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// The collection and the path within it that a resolution remainder names for a content
+    /// delete — <c>{collection}/{path}</c> with a non-empty path — or <c>null</c>. Pure.
+    /// </summary>
+    internal static (string Collection, string Path)? ContentDeleteTarget(string? remainder)
+    {
+        if (string.IsNullOrWhiteSpace(remainder))
+            return null;
+        var parts = remainder.Trim('/').Split('/', 2);
+        if (parts.Length < 2 || parts[0].Length == 0 || string.IsNullOrWhiteSpace(parts[1].Trim('/')))
+            return null;
+        return (parts[0], parts[1].Trim('/'));
     }
 
     /// <summary>
