@@ -38,11 +38,27 @@ public sealed class StoreWriteTurn
     private readonly object _gate = new();
     private int _queued;
     private int _started;
+    // Entries whose leaf has handed its outcome back to the lane (returned or faulted): a diagnostic
+    // count beside _started, read only to say where a stalled write stood.
+    private int _returned;
     private bool _withdrawn;
     private bool _closed;
 
     /// <summary>The turn the current execution context writes under, or <c>null</c>.</summary>
     public static StoreWriteTurn? Current => Ambient.Value;
+
+    /// <summary>
+    /// The lane's leaf for one entry of this turn has handed its outcome back (it returned a value or
+    /// faulted). Called BEFORE the lane delivers that outcome to the caller, so from here until the
+    /// lane's turn ends <see cref="State"/> reads <see cref="StoreWriteTurnState.LeafReturned"/> instead
+    /// of <see cref="StoreWriteTurnState.Started"/>. Diagnostics only: neither <see cref="TryWithdraw"/>
+    /// nor the lane reads it.
+    /// </summary>
+    internal void NoteLeafReturned()
+    {
+        lock (_gate)
+            _returned++;
+    }
 
     /// <summary>Where this operation's store write is, right now.</summary>
     public StoreWriteTurnState State
@@ -54,7 +70,9 @@ public sealed class StoreWriteTurn
                 if (_withdrawn)
                     return StoreWriteTurnState.Withdrawn;
                 if (_started > 0)
-                    return StoreWriteTurnState.Started;
+                    return _returned >= _started
+                        ? StoreWriteTurnState.LeafReturned
+                        : StoreWriteTurnState.Started;
                 return _queued > 0 ? StoreWriteTurnState.Queued : StoreWriteTurnState.NotQueued;
             }
         }
@@ -161,6 +179,14 @@ public enum StoreWriteTurnState
 
     /// <summary>The write was withdrawn before it started; it will never run.</summary>
     Withdrawn,
+
+    /// <summary>
+    /// The lane's leaf has handed its outcome back (the store's insert returned), but the operation is
+    /// not finished: the caller's synchronous continuation of that outcome - for a create, the
+    /// change-feed publish and the rest of its chain - is still running inside the lane's turn. The
+    /// write may be committed; it cannot be withdrawn.
+    /// </summary>
+    LeafReturned,
 }
 
 /// <summary>Subscribing a store write under a <see cref="StoreWriteTurn"/>.</summary>
