@@ -217,6 +217,11 @@ public class AppDirectoryPureTest
         var noLanguage = AppDirectory.Compose("max", roots, isGlobalAdmin: false, german with { Locale = null }, [Docs]);
         noLanguage.Single(e => e.Id == "Doc").Name.Should().Be("Documentation", "no language: the declared name");
         AppDirectory.LabelIn("Declared", "no.such.catalog.key", "de").Should().Be("Declared");
+        // A regional tag resolves to its language; a language the catalog does not ship falls back to
+        // the catalog's English — never to the raw key, because only an English-catalog key is resolved.
+        AppDirectory.LabelIn("Documentation", "launcher.documentation", "de-CH").Should().Be("Doku");
+        AppDirectory.LabelIn("Documentation", "launcher.documentation", "xx")
+            .Should().Be(LocalizationCatalog.Get("launcher.documentation", "en")).And.NotBe("launcher.documentation");
     }
 
     [Fact]

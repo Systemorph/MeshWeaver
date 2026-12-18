@@ -59,13 +59,13 @@ public class MessageHubGrainDeclaredBoundTest
 
     [Fact]
     public void AnUndeclaredHold_KeepsTheDefaultCap()
-        => Assert.Equal(Default, MessageHubGrain.RunBoundAfterJoin(0, 0, Default, Ceiling));
+        => Assert.Equal(Default, MessageHubGrain.RunBoundAfterJoin(0, 0, 0, Default, Ceiling));
 
     [Fact]
     public void ADeclaredBound_LongerThanTheCap_GovernsTheRun()
     {
         var rolloutBudget = TimeSpan.FromMinutes(181).Ticks;
-        var bound = MessageHubGrain.RunBoundAfterJoin(0, rolloutBudget, Default, Ceiling);
+        var bound = MessageHubGrain.RunBoundAfterJoin(0, 0, rolloutBudget, Default, Ceiling);
         Assert.Equal(rolloutBudget, bound);
         // The verify at 31 minutes — where the cap fired — is inside its own bound…
         Assert.False(MessageHubGrain.LongRunningOperationCapExceeded(1000, 1000 + TimeSpan.FromMinutes(31).Ticks, bound));
@@ -73,18 +73,33 @@ public class MessageHubGrainDeclaredBoundTest
         Assert.True(MessageHubGrain.LongRunningOperationCapExceeded(1000, 1000 + TimeSpan.FromMinutes(182).Ticks, bound));
     }
 
+    /// <summary>
+    /// A bounded hold that joins a run an undeclared hold started 25 minutes earlier gets its WHOLE
+    /// budget, measured from when it joined — not its budget minus the run's age (review on #9241).
+    /// </summary>
+    [Fact]
+    public void ABoundedHold_JoiningARunInFlight_GetsItsWholeBudget()
+    {
+        var joinedAt = TimeSpan.FromMinutes(25).Ticks;
+        var budget = TimeSpan.FromHours(3).Ticks;
+        var bound = MessageHubGrain.RunBoundAfterJoin(Default, joinedAt, budget, Default, Ceiling);
+        Assert.Equal(joinedAt + budget, bound);
+        Assert.False(MessageHubGrain.LongRunningOperationCapExceeded(1000, 1000 + joinedAt + budget - 1, bound));
+        Assert.True(MessageHubGrain.LongRunningOperationCapExceeded(1000, 1000 + joinedAt + budget + 1, bound));
+    }
+
     [Fact]
     public void ADeclaredBound_ShorterThanTheCap_NeverShortensIt()
-        => Assert.Equal(Default, MessageHubGrain.RunBoundAfterJoin(0, TimeSpan.FromMinutes(5).Ticks, Default, Ceiling));
+        => Assert.Equal(Default, MessageHubGrain.RunBoundAfterJoin(0, 0, TimeSpan.FromMinutes(5).Ticks, Default, Ceiling));
 
     [Fact]
     public void ADeclaredBound_IsClampedToTheCeiling()
-        => Assert.Equal(Ceiling, MessageHubGrain.RunBoundAfterJoin(0, TimeSpan.FromDays(30).Ticks, Default, Ceiling));
+        => Assert.Equal(Ceiling, MessageHubGrain.RunBoundAfterJoin(0, 0, TimeSpan.FromDays(30).Ticks, Default, Ceiling));
 
     [Fact]
     public void AnUndeclaredHold_JoiningABoundedRun_DoesNotShortenIt()
     {
-        var bounded = MessageHubGrain.RunBoundAfterJoin(0, TimeSpan.FromHours(3).Ticks, Default, Ceiling);
-        Assert.Equal(bounded, MessageHubGrain.RunBoundAfterJoin(bounded, 0, Default, Ceiling));
+        var bounded = MessageHubGrain.RunBoundAfterJoin(0, 0, TimeSpan.FromHours(3).Ticks, Default, Ceiling);
+        Assert.Equal(bounded, MessageHubGrain.RunBoundAfterJoin(bounded, TimeSpan.FromMinutes(40).Ticks, 0, Default, Ceiling));
     }
 }

@@ -322,8 +322,9 @@ Such an operation now says how long it may take:
 using var hold = hub.BeginBoundedAsyncOperation(rolloutBudget);
 ```
 
-The grain's run bound becomes the longest of the default cap and every bound a hold in the run
-declared, clamped to `MaxDeclaredOperationBound` (24 h). A run that outlives every bound it was given
+The grain's run bound becomes the longest of the default cap and every hold's own deadline — the
+moment it joined the run plus the bound it declared, clamped to `MaxDeclaredOperationBound` (24 h) —
+so a bounded hold that joins a run already in flight still gets its whole budget. A run that outlives every bound it was given
 is still torn down exactly as before, an undeclared hold keeps the 30-minute cap, and a grain that
 predates the bounded callback (`GrainBoundedOperationCallback`) falls back to the unbounded hold.
 In-process there is no grain, and the hold is the step marker alone.

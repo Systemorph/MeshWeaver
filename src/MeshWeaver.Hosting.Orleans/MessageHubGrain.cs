@@ -1062,14 +1062,23 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
     internal static readonly TimeSpan MaxDeclaredOperationBound = TimeSpan.FromHours(24);
 
     /// <summary>
-    /// Pure: the bound of a run after a hold joins it (#9159) — the longest of the run's current bound
-    /// (<paramref name="currentRunBoundTicks"/>; 0 = the run starts now), the default cap, and the
-    /// hold's declared bound clamped to <paramref name="ceilingTicks"/>. A hold that declares nothing
-    /// (<paramref name="declaredTicks"/> 0) or less than the default leaves the default in force, so
-    /// the #147 cap for an undeclared operation is unchanged.
+    /// Pure: the bound of a run, measured from the RUN's start, after a hold joins it (#9159) — the
+    /// longest of the run's current bound (<paramref name="currentRunBoundTicks"/>; 0 = the run starts
+    /// now), the default cap, and the joining hold's OWN deadline: the time the run had already lasted
+    /// when it joined (<paramref name="elapsedInRunTicks"/>) plus its declared bound clamped to
+    /// <paramref name="ceilingTicks"/>. Counting the elapsed time is what gives a hold that joins a run
+    /// already in flight its whole budget, rather than the budget minus the run's age. A hold that
+    /// declares nothing (<paramref name="declaredTicks"/> 0) leaves the run's bound as it was, so the
+    /// #147 cap for an undeclared operation is unchanged.
     /// </summary>
-    internal static long RunBoundAfterJoin(long currentRunBoundTicks, long declaredTicks, long defaultTicks, long ceilingTicks)
-        => Math.Max(Math.Max(currentRunBoundTicks, defaultTicks), Math.Min(Math.Max(declaredTicks, 0), ceilingTicks));
+    internal static long RunBoundAfterJoin(
+        long currentRunBoundTicks, long elapsedInRunTicks, long declaredTicks, long defaultTicks, long ceilingTicks)
+    {
+        var bound = Math.Max(currentRunBoundTicks, defaultTicks);
+        return declaredTicks <= 0
+            ? bound
+            : Math.Max(bound, Math.Max(elapsedInRunTicks, 0) + Math.Min(declaredTicks, ceilingTicks));
+    }
 
     /// <summary>
     /// Pure decision for the keep-alive timer (unit-testable without an Orleans cluster/clock): a
@@ -1125,7 +1134,9 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
                 Volatile.Write(ref _runBoundTicks, 0);
             }
             Volatile.Write(ref _runBoundTicks, RunBoundAfterJoin(
-                Volatile.Read(ref _runBoundTicks), declaredBound.Ticks,
+                Volatile.Read(ref _runBoundTicks),
+                DateTime.UtcNow.Ticks - Volatile.Read(ref _longRunningStartedTicks),
+                declaredBound.Ticks,
                 MaxLongRunningOperationDuration.Ticks, MaxDeclaredOperationBound.Ticks));
         }
         // DelayDeactivation is thread-safe in Orleans; guarded because a round can start
