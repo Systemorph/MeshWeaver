@@ -441,7 +441,6 @@ public class PlatformBakeLaneGuard
             {
                 "Systemorph/MeshWeaver.Education",
                 "Systemorph/MeshWeaver.Reinsurance",
-                "Systemorph/MeshWeaver.SocialMedia",
             },
             satellites);
         Assert.Contains("content-repository: ${{ matrix.repository }}", compat, StringComparison.Ordinal);

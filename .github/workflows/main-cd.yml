@@ -5480,8 +5480,6 @@ jobs:
         # this file (PlatformBakeLaneGuard, PlatformNeverDependsOnPluginsGuard) SEE each one by
         # name — a detector that cannot see its subject reports a clean tree forever.
         include:
-          - satellite: MeshWeaver.SocialMedia
-            repository: Systemorph/MeshWeaver.SocialMedia
           - satellite: MeshWeaver.Reinsurance
             repository: Systemorph/MeshWeaver.Reinsurance
           # Education runs no compile-check on its own PRs and carries no allow file, so its leg

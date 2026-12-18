@@ -75,7 +75,6 @@
     "Systemorph/MeshWeaver.Plugins",
     "Systemorph/MeshWeaver.Education",
     "Systemorph/MeshWeaver.Reinsurance",
-    "Systemorph/MeshWeaver.SocialMedia",
     "Systemorph/Memex",
     "Systemorph/CreditReRate",
     "Systemorph/DecisionModels"
@@ -126,7 +125,6 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/MeshWeaver.SocialMedia",
         "Systemorph/Memex",
         "Systemorph/CreditReRate",
         "Systemorph/DecisionModels"
@@ -166,7 +164,6 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/MeshWeaver.SocialMedia",
         "Systemorph/Memex",
         "Systemorph/CreditReRate",
         "Systemorph/DecisionModels"
@@ -200,8 +197,7 @@
       "id": "worktree-per-change-set",
       "hub": "peers",
       "required-in": [
-        "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/MeshWeaver.SocialMedia"
+        "Systemorph/MeshWeaver.Reinsurance"
       ],
       "slots": [],
       "why": [
@@ -222,7 +218,6 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/MeshWeaver.SocialMedia",
         "Systemorph/Memex"
       ],
       "slots": [
@@ -274,7 +269,6 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/MeshWeaver.SocialMedia",
         "Systemorph/Memex"
       ],
       "slots": [
@@ -317,7 +311,6 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/MeshWeaver.SocialMedia",
         "Systemorph/Memex",
         "Systemorph/CreditReRate",
         "Systemorph/DecisionModels"
@@ -421,7 +414,6 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/MeshWeaver.SocialMedia",
         "Systemorph/Memex"
       ],
       "slots": [],
@@ -457,7 +449,6 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/MeshWeaver.SocialMedia",
         "Systemorph/Memex"
       ],
       "slots": [],
