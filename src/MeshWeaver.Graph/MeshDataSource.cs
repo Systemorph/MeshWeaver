@@ -1838,6 +1838,9 @@ public static class MeshDataSourceExtensions
                 var releaseReqSub = NodeTypeCompilationHelpers
                     .InstallReleaseRequestWatcher(hub, workspace);
                 hub.RegisterForDisposal(releaseReqSub);
+                // MeshWeaver#9425 — the clock the release watcher's abandoned-in-flight settle lacked:
+                // an in-flight status that outlives the floor with no live owner raises its own request.
+                hub.RegisterForDisposal(AbandonedInFlightWatchdog.Install(hub, workspace));
                 // #5057 — a release that landed after the settle stopped waiting for it is
                 // adopted when it lands: while the own record names an UnreleasedBuildPath, that
                 // one path is watched through a synced path: query and the pointer follows it.
