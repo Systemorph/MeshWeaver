@@ -1,6 +1,7 @@
 ﻿using System.Text.Json;
 using System.Text.Json.Serialization;
 using MeshWeaver.Domain;
+using MeshWeaver.Mesh.Services;
 using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.Messaging.Serialization;
@@ -100,6 +101,21 @@ public class ObjectPolymorphicConverter(
         return warned.TryAdd(displayName, 0);
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> warnedNarrowing = new(StringComparer.Ordinal);
+
+    private void WarnNarrowingRefused(Type type, IReadOnlyList<string> dropped)
+    {
+        var members = string.Join(", ", dropped);
+        if (logger is null || !warnedNarrowing.TryAdd(type.FullName + "|" + members, 0))
+            return;
+        logger.LogWarning(
+            "A write carries content of '{ContentType}' with {Count} member(s) this hub's build of the type "
+            + "does not declare: {Members}. The content is kept as written instead of being typed, which "
+            + "would drop them from storage (MeshWeaver#9604). The hub predates the type's newest build; "
+            + "a recycle binds it.",
+            type.Name, dropped.Count, members);
+    }
+
     private void LogUnregistered(string typeName)
     {
         logger?.LogWarning(
@@ -172,7 +188,10 @@ public class ObjectPolymorphicConverter(
         // PER NESTING LEVEL, because every `object`-typed member re-enters this method. That is the
         // String ≈ 2 × Byte[] + JsonDocument signature the [HEAPSTEP] sampler found dominating every
         // multi-hundred-MiB heap step on both portals.
-        if (TryReadRegisteredTypeFromReader(ref reader, options, out var direct))
+        // A lossless scope (a write's commit, MeshWeaver#9604) needs the element to check the
+        // members against the type, so it takes the general path.
+        if (!ContentMemberCoverage.IsLossless
+            && TryReadRegisteredTypeFromReader(ref reader, options, out var direct))
             return direct;
 
         using var doc = JsonDocument.ParseValue(ref reader);
@@ -187,6 +206,15 @@ public class ObjectPolymorphicConverter(
             var typeName = typeElement.GetString();
             if (!string.IsNullOrEmpty(typeName) && typeRegistry.TryGetType(typeName, out var typeInfo))
             {
+                // 🚨 A write being committed must not narrow what it carries (MeshWeaver#9604): a
+                // member this hub's build of the type lacks — one a newer build added — would be
+                // dropped here and persisted without it. Keep the JSON whole instead.
+                if (ContentMemberCoverage.IsLossless
+                    && ContentMemberCoverage.Undeclared(cleanedElement, typeInfo!.Type, options) is { Count: > 0 } dropped)
+                {
+                    WarnNarrowingRefused(typeInfo.Type, dropped);
+                    return cleanedElement.Clone();
+                }
                 try
                 {
                     // Deserialize to the specific type using cleaned JSON
@@ -235,12 +263,16 @@ public class ObjectPolymorphicConverter(
                 // record declares a string): a data problem, reported as such and never deferred. Asked
                 // again once the name resolves, so a registration landing between the two calls types the
                 // value instead of being reported as unbindable.
-                if (contentTypeRegistry is not null && contentTypeRegistry.TryResolveByDiscriminator(typeName, out _))
+                if (contentTypeRegistry is not null && contentTypeRegistry.TryResolveByDiscriminator(typeName, out var meshWideType))
                 {
                     recovered = contentTypeRegistry.TryRecover(cleanedElement, options);
                     if (recovered is not null)
                         return recovered;
-                    WarnUnbindableMeshWideType(typeName);
+                    // A recovery refused because the type cannot carry every member (MeshWeaver#9604)
+                    // is not a binding problem: the registry has named the members, and the JSON is
+                    // kept whole below.
+                    if (ContentMemberCoverage.Undeclared(cleanedElement, meshWideType, options).Count == 0)
+                        WarnUnbindableMeshWideType(typeName);
                 }
                 else
                 {
