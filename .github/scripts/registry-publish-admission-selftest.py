@@ -340,7 +340,7 @@ if failures:
     for f in failures:
         print("  ✗ " + f)
     sys.exit(1)
-print("registry-publish-admission self-test: 8 scenarios held (governs reads the record; a free lease admits with the "
+print("registry-publish-admission self-test: 9 scenarios held (governs reads the record; a free lease admits with the "
       "documented signed body; a held lease is waited out, and red naming the holder at the bound; 502/503/504 are waited out, then red; 401/404/"
       "unreachable/no-secret are each red and the last asks nothing; a completion is reported and an unrecorded one "
       "is a warning; a mirror during a held lease copies nothing; an admitted mirror copies then completes, also on a "
