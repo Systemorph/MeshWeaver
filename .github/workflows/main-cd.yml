@@ -5658,6 +5658,12 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@v7
+      # The CAUSE before the symptom (MeshWeaver#9142): when promote or a build leg did not succeed,
+      # every "not found in ACR" below is its consequence — say so first, naming the leg's result.
+      - name: Which upstream leg did not succeed (named before the ACR answer)
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/verify-images-upstream.py "$NEEDS"
       - name: Ensure Azure CLI
         run: command -v az >/dev/null || curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
       # Reads manifests through ARM (no `az acr login` needed — that one is for docker/push creds).

@@ -153,6 +153,13 @@ public class ACancelledMoveDeleteLeavesNoTombstoneTest(ITestOutputHelper output)
             "an older delete must never tombstone a newer write over it");
         (await Storage.Read(source, Mesh.JsonSerializerOptions).Should().Within(TestTimeouts.Convergence)
             .Emit("the store answers", ct))!.Name.Should().Be("replacement", "the replacement is what is stored");
+
+        // 🚨 #9092: the source's own hub stayed live through all of this and heard the late Deleted, then
+        // the re-create's Created. The re-create restarts at the deleted node's version, so the Created
+        // must still be adopted as a later incarnation and must clear the hub's own deleted latch — or
+        // every read of the path answers DeleteInProgress while the store holds the replacement.
+        var read = await ReadUntil(source, NodeReadStatus.Present, ct);
+        read.Node!.Name.Should().Be("replacement", "the live hub serves the replacement, not the deleted node");
     }
 
     /// <summary>
