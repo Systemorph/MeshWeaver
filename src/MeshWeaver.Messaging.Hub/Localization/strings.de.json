@@ -2548,6 +2548,7 @@
   "secret.test.unverified": "die Kontrollinstanz antwortete {code}, meldete aber keine bestätigte Signatur (Signatur: {signature})",
   "secret.test.status": "die Kontrollinstanz antwortete {code}",
   "menu.settings": "Einstellungen…",
+  "menu.share": "Teilen…",
   "settings.profile": "Profil",
   "settings.sharing": "Freigabe",
   "personApp.extensions": "Erweiterungen",

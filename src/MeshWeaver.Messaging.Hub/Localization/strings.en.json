@@ -2548,6 +2548,7 @@
   "secret.test.unverified": "the control instance answered {code} but did not report a verified signature (signature: {signature})",
   "secret.test.status": "the control instance answered {code}",
   "menu.settings": "Settings…",
+  "menu.share": "Share…",
   "settings.profile": "Profile",
   "settings.sharing": "Sharing",
   "personApp.extensions": "Extensions",
