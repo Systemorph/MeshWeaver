@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Reactive;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Text.Json;
@@ -1449,7 +1450,16 @@ public static class StaticRepoImporter
                                     "Failed" => ActivityStatus.Failed,
                                     _ => ActivityStatus.Succeeded,
                                 },
-                                summary: $"{result.Outcome}: {result.Count} node(s) imported — see {attemptPath}.")
+                                summary: AttemptChangedNothing(result)
+                                    ? $"{result.Outcome}: nothing changed — the attempt was not kept (MeshWeaver#9588)."
+                                    : $"{result.Outcome}: {result.Count} node(s) imported — see {attemptPath}.")
+                            // 4. 🚨 MeshWeaver#9588 — an attempt that changed nothing leaves no node behind.
+                            //    The attempt id is fresh per run (#919), so keeping every one grew the
+                            //    partition's `_Activity` by one node per no-op run — a diff-scoped
+                            //    webhook import over a manifest-less tree reaches this arm on every push.
+                            .SelectMany(stamped => AttemptChangedNothing(result)
+                                ? ForgetNoOpAttempt(hub, source.Partition, attemptPath, logger)
+                                : Observable.Return(Unit.Default))
                             .Select(_ => result))
                         .Catch<StaticRepoImportResult, Exception>(ex =>
                         {
@@ -3298,6 +3308,70 @@ public static class StaticRepoImporter
     /// </summary>
     private static IObservable<T> AsSystem<T>(IMessageHub hub, Func<IObservable<T>> write)
         => hub.ServiceProvider.GetService<AccessService>().RunAsSystem(write);
+
+    /// <summary>How long the removal of a no-op attempt may wait for the attempt's own terminal
+    /// write to land before it deletes anyway.</summary>
+    internal static readonly TimeSpan NoOpAttemptSettleBudget = TimeSpan.FromSeconds(30);
+
+    /// <summary>How long the best-effort removal of a no-op attempt may take before it is abandoned
+    /// with a Warning and the attempt stays in the partition.</summary>
+    internal static readonly TimeSpan NoOpAttemptRemovalBudget = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// 🚨 <b>Whether an import attempt changed NOTHING and found nothing a person must read</b>
+    /// (MeshWeaver#9588): a clean <c>Imported</c> outcome with no node written or pruned, no write
+    /// request issued, no failure, no preserved, blocked or refused node, no refused prune and no held
+    /// NodeType. The import-level half of GitSync's <c>IsNoOpAttempt</c> (MeshWeaver#8020), which
+    /// additionally reads the module-level holds its caller sets after the import. Pure.
+    /// </summary>
+    /// <param name="result">The run's result.</param>
+    internal static bool AttemptChangedNothing(StaticRepoImportResult result)
+        => string.Equals(result.Outcome, "Imported", StringComparison.Ordinal)
+           && result.Count == 0
+           && result.WrittenPaths.IsEmpty
+           && result.PrunedPaths.IsEmpty
+           && result.WriteRequests == 0
+           && result.Failed == 0
+           && result.FailedPaths.IsEmpty
+           && result.Preserved == 0
+           && result.BlockedCreatePaths.IsEmpty
+           && result.RefusedContent.IsEmpty
+           && !result.PruneRefused
+           && result.HeldNodeTypePaths.IsEmpty;
+
+    /// <summary>
+    /// Removes the per-attempt node of a run that changed nothing — the model GitSync uses for its own
+    /// unattended Activity (MeshWeaver#8020): the attempt exists while the run runs, and once it has
+    /// concluded with no effect and no finding, the marker (or, for a scoped run, the caller's sync
+    /// record) says everything the attempt could. Waits (bounded) for the attempt's own terminal write,
+    /// which the run issues fire-and-forget, so the delete is not overtaken by it; then deletes as
+    /// System. Best-effort and bounded: a failed removal is logged at Warning and leaves the attempt in
+    /// place, exactly as before — never a fault of the import, which has concluded.
+    /// </summary>
+    private static IObservable<Unit> ForgetNoOpAttempt(
+        IMessageHub hub, string partition, string attemptPath, ILogger? logger)
+    {
+        var meshService = hub.ServiceProvider.GetRequiredService<IMeshService>();
+        return hub.GetWorkspace().GetMeshNodeStream(attemptPath)
+            .Where(n => n?.ContentAs<ActivityLog>(hub.JsonSerializerOptions, logger) is { Status: not ActivityStatus.Running })
+            .Take(1)
+            .Select(_ => Unit.Default)
+            .Timeout(NoOpAttemptSettleBudget, Observable.Return(Unit.Default))
+            .Catch<Unit, Exception>(_ => Observable.Return(Unit.Default))
+            .SelectMany(_ => AsSystem(hub, () => meshService.DeleteNode(attemptPath)))
+            .Take(1)
+            .Select(_ => Unit.Default)
+            .DefaultIfEmpty(Unit.Default)
+            .Timeout(NoOpAttemptRemovalBudget)
+            .Catch<Unit, Exception>(ex =>
+            {
+                logger?.LogWarning(ex,
+                    "[StaticRepoImport] {Partition}: the attempt changed nothing, but {Attempt} could not be "
+                    + "removed — it stays in the partition.",
+                    partition, attemptPath);
+                return Observable.Return(Unit.Default);
+            });
+    }
 
     /// <summary>
     /// Surfaces a boot/startup import failure LOUDLY in the GUI. The activity at
