@@ -43,6 +43,25 @@ public sealed class AccountLockRegisterIgnoresModuleProvidersTest : MonolithMesh
 
     private RetireSwitch Journal => Mesh.ServiceProvider.GetRequiredService<RetireSwitch>();
 
+    /// <summary>Stops the mesh, then removes the probe module's temp directory so runs do not accumulate.</summary>
+    public override async ValueTask DisposeAsync()
+    {
+        await base.DisposeAsync();
+        try
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+        catch (IOException)
+        {
+            // A file still mapped by the test host is left for the OS temp cleanup.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Same: never fail a test on its scratch cleanup.
+        }
+    }
+
     [Fact(Timeout = 180_000)]
     public async Task TheCachedRegister_NeverAsksAModuleProvider()
     {
