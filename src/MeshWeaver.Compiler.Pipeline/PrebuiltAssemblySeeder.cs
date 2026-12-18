@@ -1794,6 +1794,13 @@ public static class PrebuiltAssemblySeeder
                             // verdict this node no longer holds.
                             FailedBuildInputs = null,
                             FailedPlatformVersion = null,
+                            // 🚨 …and so does the finding that EXPLAINED it (#3903) — exactly as
+                            // ApplyCompileSuccess clears it. Missed here, a type that failed once
+                            // with a declared shared=@… query unmatched (its package not landed
+                            // yet) and was then ADOPTED kept naming those queries as failed under
+                            // CompilationStatus Ok + AdoptedVerified, while CompiledSources listed
+                            // the very nodes they matched (Systemorph/MeshWeaver.Plugins#7548).
+                            FailedSourceQueries = null,
                             // 🚨 The source snapshot is stamped BY THE OWNER, not here
                             // (#1834). The producer's own ticks are meaningless on this
                             // mesh (the bake writes zeros), so adoption asserts "these
