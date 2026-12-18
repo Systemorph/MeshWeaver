@@ -336,10 +336,11 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
             {
                 if (Volatile.Read(ref _activeOperations) > 0)
                 {
+                    var runBoundTicks = Volatile.Read(ref _runBoundTicks);
                     if (LongRunningOperationCapExceeded(
                             Volatile.Read(ref _longRunningStartedTicks),
                             DateTime.UtcNow.Ticks,
-                            MaxLongRunningOperationDuration.Ticks))
+                            runBoundTicks == 0 ? MaxLongRunningOperationDuration.Ticks : runBoundTicks))
                     {
                         // #147: a long-running operation (typically a hung AI stream with no timeout) has
                         // been active past the cap. STOP re-arming DelayDeactivation — let Orleans
@@ -350,7 +351,8 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
                             "Grain {GrainId}: a long-running operation has been active for over {Max} " +
                             "(active={Count}) — no longer extending grain lifetime and requesting " +
                             "deactivation so executionCts.Cancel() can cancel the stuck operation (#147).",
-                            this.GetPrimaryKeyString(), MaxLongRunningOperationDuration,
+                            this.GetPrimaryKeyString(),
+                            runBoundTicks == 0 ? MaxLongRunningOperationDuration : TimeSpan.FromTicks(runBoundTicks),
                             Volatile.Read(ref _activeOperations));
                         // Request deactivation NOW rather than waiting out the last DelayDeactivation
                         // window + CollectionAgeLimit. On deactivation OnDeactivateAsync disposes the hub,
@@ -796,6 +798,8 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
                     .WithTaskScheduler(grainScheduler)
                     .Set(new GrainKeepAliveCallback(() => TryDelayDeactivation(TimeSpan.FromMinutes(10))))
                     .Set(new GrainLongRunningOperationCallback(BeginLongRunningOperation))
+                    // #9159: an operation bounded by design declares its own bound instead of the cap.
+                    .Set(new GrainBoundedOperationCallback(BeginBoundedLongRunningOperation))
                     // #6623: one lease per server-side stream this activation serves, so it can end
                     // with its LAST subscriber when it has served nobody but the platform — see
                     // AcquireSubscriberLease.
@@ -1049,6 +1053,32 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
     // only a genuinely-hung endpoint exceeds it. Past this the keep-alive STOPS extending, Orleans
     // idle-collects the grain, and executionCts.Cancel() (RegisterForDisposal) cancels the stuck AI call.
     private static readonly TimeSpan MaxLongRunningOperationDuration = TimeSpan.FromMinutes(30);
+    // #9159: the bound the CURRENT run of operations may last — the longest of the default cap and every
+    // bound a hold in the run declared (BeginBoundedAsyncOperation). 0 = no run, the default applies.
+    // Written under _lifetimeGate with the count it belongs to; cleared with the run clock on →0.
+    private long _runBoundTicks;
+    // #9159: the most a hold may DECLARE. A declared bound is the caller's word that its wait ends; this
+    // ceiling keeps a wrong word from pinning an activation for days — #147's guarantee, widened, not lost.
+    internal static readonly TimeSpan MaxDeclaredOperationBound = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// Pure: the bound of a run, measured from the RUN's start, after a hold joins it (#9159) — the
+    /// longest of the run's current bound (<paramref name="currentRunBoundTicks"/>; 0 = the run starts
+    /// now), the default cap, and the joining hold's OWN deadline: the time the run had already lasted
+    /// when it joined (<paramref name="elapsedInRunTicks"/>) plus its declared bound clamped to
+    /// <paramref name="ceilingTicks"/>. Counting the elapsed time is what gives a hold that joins a run
+    /// already in flight its whole budget, rather than the budget minus the run's age. A hold that
+    /// declares nothing (<paramref name="declaredTicks"/> 0) leaves the run's bound as it was, so the
+    /// #147 cap for an undeclared operation is unchanged.
+    /// </summary>
+    internal static long RunBoundAfterJoin(
+        long currentRunBoundTicks, long elapsedInRunTicks, long declaredTicks, long defaultTicks, long ceilingTicks)
+    {
+        var bound = Math.Max(currentRunBoundTicks, defaultTicks);
+        return declaredTicks <= 0
+            ? bound
+            : Math.Max(bound, Math.Max(elapsedInRunTicks, 0) + Math.Min(declaredTicks, ceilingTicks));
+    }
 
     /// <summary>
     /// Pure decision for the keep-alive timer (unit-testable without an Orleans cluster/clock): a
@@ -1068,6 +1098,14 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
         HoldActivation("long-running operation", LogLevel.Information);
 
     /// <summary>
+    /// <see cref="BeginLongRunningOperation"/> for an operation bounded by design (#9159): the run it
+    /// joins may last up to <paramref name="maxDuration"/> (clamped to
+    /// <see cref="MaxDeclaredOperationBound"/>) before the keep-alive stops extending the grain.
+    /// </summary>
+    private IDisposable BeginBoundedLongRunningOperation(TimeSpan maxDuration) =>
+        HoldActivation("long-running operation", LogLevel.Information, maxDuration);
+
+    /// <summary>
     /// Pins this activation against idle collection until the returned scope is disposed: it counts
     /// into <see cref="_activeOperations"/>, for which the keep-alive timer renews
     /// <c>DelayDeactivation</c> every minute, bounded by <see cref="MaxLongRunningOperationDuration"/>
@@ -1079,8 +1117,10 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
     /// <param name="purpose">What holds the activation, for the log line.</param>
     /// <param name="level">Level of the start/end lines — one hold per activation build is not an
     /// Information-level event; a long-running hub operation is.</param>
+    /// <param name="declaredBound">The longest this hold can legitimately run (#9159); <c>default</c>
+    /// declares nothing and leaves the run at the default cap.</param>
     /// <returns>The hold; disposing it more than once releases it once.</returns>
-    private IDisposable HoldActivation(string purpose, LogLevel level)
+    private IDisposable HoldActivation(string purpose, LogLevel level, TimeSpan declaredBound = default)
     {
         // Stamp the start of the active-operation RUN on the 0→1 transition so the keep-alive timer can
         // bound it (see MaxLongRunningOperationDuration / #147).
@@ -1089,7 +1129,15 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
         lock (_lifetimeGate)
         {
             if (++_activeOperations == 1)
+            {
                 Volatile.Write(ref _longRunningStartedTicks, DateTime.UtcNow.Ticks);
+                Volatile.Write(ref _runBoundTicks, 0);
+            }
+            Volatile.Write(ref _runBoundTicks, RunBoundAfterJoin(
+                Volatile.Read(ref _runBoundTicks),
+                DateTime.UtcNow.Ticks - Volatile.Read(ref _longRunningStartedTicks),
+                declaredBound.Ticks,
+                MaxLongRunningOperationDuration.Ticks, MaxDeclaredOperationBound.Ticks));
         }
         // DelayDeactivation is thread-safe in Orleans; guarded because a round can start
         // on a pool thread after the activation already died (teardown race).
@@ -1110,6 +1158,7 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
                 if (remaining == 0)
                 {
                     Volatile.Write(ref _longRunningStartedTicks, 0);   // run ended — clear the bound clock
+                    Volatile.Write(ref _runBoundTicks, 0);             // …and the bound it ran under (#9159)
                     // The last subscriber may have gone WHILE this hold was up; that release could
                     // not retire the activation then, so it left the decision pending (#6623).
                     retire = _retirementPending && TryRetire();

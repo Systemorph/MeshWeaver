@@ -87,6 +87,15 @@ falsifies both stated causes and is the cheapest way to recognise this failure �
   its type registers, and `Clear` removes one the moment a read of that type succeeds. Only the
   **×count** is cumulative since boot. Measured: over 2.7 h on one deployment the named set
   CHANGED and members left it — which a counter that never decayed could not do.
+- **A STATIC platform type leaves the verdict through a typed read, not through the registry
+  ([#9141](https://github.com/Systemorph/MeshWeaver/issues/9141)).** `Unresolved` re-asks the
+  mesh-wide registry, which holds only DYNAMIC types — a built-in such as `Space` is never in it.
+  Until #9141 an entry was cleared only when that registry recovered a later read, so one read of
+  `Space` that could not be typed during the boot window (measured: `Space ×1` on one control
+  replica, still Degraded 35 minutes later while its siblings read Healthy) stayed on `/health` for
+  the life of the process. Every read seam now calls `ClearAfterTypedRead` when a node's content
+  types on the reading hub's own options; an entry that recorded a BIND failure is kept, because
+  another node typing cleanly says nothing about that node's bytes.
 - **Each entry prints its WINDOW** — `Store/Tier ×377 between 2026-09-21T07:45:16Z and
   2026-09-21T07:47:04Z (last Admin/Tiers/free)`: the instants its first and its last counted read
   degraded ([Plugins#2812](https://github.com/Systemorph/MeshWeaver.Plugins/issues/2812)). Without it

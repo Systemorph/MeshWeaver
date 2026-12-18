@@ -417,6 +417,35 @@ public static class MessageHubExtensions
         return step;
     }
 
+    /// <summary>
+    /// <see cref="BeginAsyncOperation"/> for an operation that is BOUNDED BY DESIGN and may outlive the
+    /// grain's default keep-alive cap of 30 minutes (#147): a control-plane wait on a rollout budget,
+    /// a supervised verify. On Orleans the hold keeps the activation alive for up to
+    /// <paramref name="maxDuration"/> (clamped by the grain to its ceiling) instead of the default cap,
+    /// which is meant for a HUNG operation with no bound of its own — applied to a bounded wait it tore
+    /// the activation down every ~31 minutes and a replacement re-adopted the wait (#9159). Past the
+    /// bound the grain deactivates exactly as before. On a grain that predates the bounded callback the
+    /// hold falls back to <see cref="BeginAsyncOperation"/>'s, and in-process it is the step marker
+    /// alone. A separately NAMED method rather than an overload, so no existing <c>cref</c> to
+    /// <see cref="BeginAsyncOperation"/> becomes ambiguous.
+    /// </summary>
+    /// <param name="hub">The hub whose step this is.</param>
+    /// <param name="maxDuration">The longest this operation can legitimately run.</param>
+    /// <returns>The step's hold. Disposing it more than once releases it once.</returns>
+    public static IDisposable BeginBoundedAsyncOperation(this IMessageHub hub, TimeSpan maxDuration)
+    {
+        var current = hub;
+        while (current != null)
+        {
+            if (current.Configuration.Get<GrainBoundedOperationCallback>() is { } bounded)
+                return new CompositeDisposable(bounded.BeginOperation(maxDuration), MarkStepOnChain(hub));
+            var parent = current.Configuration.ParentHub;
+            if (parent == current) break;
+            current = parent;
+        }
+        return hub.BeginAsyncOperation();
+    }
+
     /// <summary>Marks one step in flight on <paramref name="hub"/> and on every ancestor up its parent
     /// chain; the returned scope releases every mark exactly once.</summary>
     private static IDisposable MarkStepOnChain(IMessageHub hub)
