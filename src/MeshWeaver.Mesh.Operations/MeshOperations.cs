@@ -2028,7 +2028,7 @@ public partial class MeshOperations
             // this hub has typed the content; the probe below judges the in-mesh case, where the
             // content is still a JsonElement on this hub.
             if (meshNode.Content is { } typedContent
-                && UnknownContentMembers(rawContent, typedContent, hub.JsonSerializerOptions)
+                && UnknownContentMembers(rawContent, typedContent, hub.JsonSerializerOptions, honourRoundTripBuffer: false)
                     is { Count: > 0 } unknownMembers)
                 return Observable.Return(UnknownContentMembersMessage(
                     "create", meshNode.Path, meshNode.NodeType, typedContent.GetType(), unknownMembers));
@@ -2371,7 +2371,7 @@ public partial class MeshOperations
                 // read-back — because the running type was the one compiled BEFORE the fields existed.
                 if (callerDelta["content"] is JsonObject callerContent
                     && partial.Content is { } typedContent
-                    && UnknownContentMembers(callerContent, typedContent, hub.JsonSerializerOptions)
+                    && UnknownContentMembers(callerContent, typedContent, hub.JsonSerializerOptions, honourRoundTripBuffer: false)
                         is { Count: > 0 } unknownMembers)
                     return Observable.Return(UnknownContentMembersMessage(
                         "patch", resolvedPath, existing.NodeType, typedContent.GetType(), unknownMembers));
@@ -3775,7 +3775,7 @@ public partial class MeshOperations
 
         // The PROBE's options: the bound type and its serialization configuration (NodeType-specific
         // converters, naming, extension data) belong to the probe hub, not to this facade.
-        return UnknownContentMembersOfType(createdContent, contentType, probeHub.JsonSerializerOptions) is { Count: > 0 } unknown
+        return UnknownContentMembersOfType(createdContent, contentType, probeHub.JsonSerializerOptions, honourRoundTripBuffer: false) is { Count: > 0 } unknown
             ? UnknownContentMembersMessage("create", meshNode.Path, meshNode.NodeType, contentType, unknown)
             : null;
     }
@@ -5949,10 +5949,23 @@ public partial class MeshOperations
     /// <returns>The undeclared keys, in the caller's order.</returns>
     internal static IReadOnlyList<string> UnknownContentMembers(
         JsonObject? callerContent, object? typedContent, JsonSerializerOptions options)
+        => UnknownContentMembers(callerContent, typedContent, options, honourRoundTripBuffer: true);
+
+    /// <summary>
+    /// <see cref="UnknownContentMembers(JsonObject?, object?, JsonSerializerOptions)"/>, saying
+    /// whether a <c>[JsonExtensionData]</c> round-trip buffer exempts the type.
+    /// </summary>
+    /// <param name="callerContent">The content keys the caller SENT (not the merged blob).</param>
+    /// <param name="typedContent">The content as deserialised by this hub.</param>
+    /// <param name="options">The hub's serializer options — they define the member names.</param>
+    /// <param name="honourRoundTripBuffer">See <see cref="UnknownContentMembersOfType(JsonObject?, Type, JsonSerializerOptions, bool)"/>.</param>
+    /// <returns>The undeclared keys, in the caller's order.</returns>
+    internal static IReadOnlyList<string> UnknownContentMembers(
+        JsonObject? callerContent, object? typedContent, JsonSerializerOptions options, bool honourRoundTripBuffer)
     {
         if (typedContent is null or JsonElement or JsonNode)
             return [];
-        return UnknownContentMembersOfType(callerContent, typedContent.GetType(), options);
+        return UnknownContentMembersOfType(callerContent, typedContent.GetType(), options, honourRoundTripBuffer);
     }
 
     /// <summary>
@@ -5965,6 +5978,27 @@ public partial class MeshOperations
     /// <returns>The undeclared keys, in the caller's order.</returns>
     internal static IReadOnlyList<string> UnknownContentMembersOfType(
         JsonObject? callerContent, Type contentType, JsonSerializerOptions options)
+        => UnknownContentMembersOfType(callerContent, contentType, options, honourRoundTripBuffer: true);
+
+    /// <summary>
+    /// The same rule, saying whether a <c>[JsonExtensionData]</c> member exempts the type.
+    ///
+    /// <para>🚨 Every such member in the fleet is a ROUND-TRIP buffer: it keeps members a NEWER build
+    /// wrote so an older one does not drop them, and nothing reads it (Systemorph/MeshWeaver#9406).
+    /// A key a caller TYPES on <c>create</c> or <c>patch</c> is not such a member — the buffer stores
+    /// it where no reader looks, so the write answered success for text nobody will ever see
+    /// (<c>{"body":…}</c> on a Markdown page). Those verbs pass <see langword="false"/>.
+    /// <c>update</c> passes <see langword="true"/>: it sends back a whole record, whose buffered
+    /// members it did not author and must be able to round-trip.</para>
+    /// </summary>
+    /// <param name="callerContent">The content keys the caller SENT.</param>
+    /// <param name="contentType">The content type the NodeType binds.</param>
+    /// <param name="options">The hub's serializer options — they define the member names.</param>
+    /// <param name="honourRoundTripBuffer">Whether a type with a <c>[JsonExtensionData]</c> member is
+    /// exempt (every key is kept, so nothing is judged).</param>
+    /// <returns>The undeclared keys, in the caller's order.</returns>
+    internal static IReadOnlyList<string> UnknownContentMembersOfType(
+        JsonObject? callerContent, Type contentType, JsonSerializerOptions options, bool honourRoundTripBuffer)
     {
         if (callerContent is null or { Count: 0 })
             return [];
@@ -5978,9 +6012,11 @@ public partial class MeshOperations
             return [];
         }
         if (typeInfo.Kind != System.Text.Json.Serialization.Metadata.JsonTypeInfoKind.Object
-            || typeInfo.Properties.Any(p => p.IsExtensionData))
+            || (honourRoundTripBuffer && typeInfo.Properties.Any(p => p.IsExtensionData)))
             return [];
+        // The buffer property is never a member on the wire: its entries are flattened into the object.
         var known = typeInfo.Properties
+            .Where(p => !p.IsExtensionData)
             .Select(p => p.Name)
             .ToImmutableHashSet(options.PropertyNameCaseInsensitive
                 ? StringComparer.OrdinalIgnoreCase
