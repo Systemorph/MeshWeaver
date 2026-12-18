@@ -901,6 +901,23 @@ public static class MeshDataSourceExtensions
     }
 
     /// <summary>
+    /// True when <paramref name="notified"/> is the echo of the own state this hub last held: the same
+    /// version of the same INCARNATION. A later incarnation (a delete and a re-create of the path, which
+    /// restarts the version counter) is never an echo, whatever its version — suppressing it left the
+    /// live hub's own-node deleted latch set over the stored replacement, so every read answered
+    /// <c>DeleteInProgress</c> (#9092).
+    /// </summary>
+    /// <param name="notified">The durable node the change feed carried or the re-read returned.</param>
+    /// <param name="lastHeld">The own node this hub last held, or null before its first emission.</param>
+    /// <returns><c>true</c> to skip the adoption as an echo.</returns>
+    internal static bool IsSelfWriteEcho(MeshNode notified, MeshNode? lastHeld)
+        => lastHeld is not null
+           && notified.Version == lastHeld.Version
+           && !(notified.CreatedDate != default && lastHeld.CreatedDate != default
+                && StorageIncarnation.Normalize(notified.CreatedDate)
+                   > StorageIncarnation.Normalize(lastHeld.CreatedDate));
+
+    /// <summary>
     /// Per-hub long-standing cache: holds the latest own MeshNode (kept fresh by a
     /// subscription to <c>workspace.GetMeshNodeStream()</c> at hub init) and the
     /// IsDeleted flag flipped by <c>IDataChangeNotifier</c>. Both fields
@@ -1910,10 +1927,14 @@ public static class MeshDataSourceExtensions
         // emitted UpdateStreamRequest every ~600 ms for 1 h+ in
         // Threading.Test's DelegationWriteCountTest after the VersionWriting
         // Changes-forwarding fix (f28449035) connected the loop.
-        var lastSelfWrite = new System.Reactive.Subjects.BehaviorSubject<long>(-1);
+        // The whole node, not only its version: an echo is the SAME incarnation at the same version.
+        // A delete-then-recreate restarts the counter, so the recreate can arrive at exactly the
+        // version this hub last held — and suppressing it as an echo left the hub latched deleted
+        // over a stored replacement (#9092).
+        var lastSelfWrite = new System.Reactive.Subjects.BehaviorSubject<MeshNode?>(null);
         var saveEchoSub = hub.GetWorkspace().GetMeshNodeStream()
             .Where(n => n is not null)
-            .Subscribe(n => lastSelfWrite.OnNext(n.Version));
+            .Subscribe(n => lastSelfWrite.OnNext(n));
         hub.RegisterForDisposal(saveEchoSub);
 
         // 🚨 THE DURABLE FEED DOES NOT ALWAYS CARRY THE NODE — and the notification that arrives
@@ -2033,7 +2054,7 @@ public static class MeshDataSourceExtensions
             // Echo-suppression: this state matches the version we just wrote via saveSub → skip
             // the adoption that would close the loop. It works for the re-read too, because the
             // read returns the version the write landed at.
-            if (newNode.Version == lastSelfWrite.Value)
+            if (IsSelfWriteEcho(newNode, lastSelfWrite.Value))
                 return;
             // Taken NOW, on the notification: the adoption below lands later, on the owner's turn, and
             // a delete recorded in between must survive it (ClearDeletionIfUnchanged).

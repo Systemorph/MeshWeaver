@@ -578,10 +578,59 @@ jobs:
   # The red has an audience: this lane runs on no pull request, so its failure goes onto ONE
   # ledger issue under its OWN label in the repository the run belongs to — here for the pack proof,
   # in MeshWeaver.Plugins for the publication its private caller makes — cleared by the next green.
+  # Which red is this: the failed jobs with their error-annotation signatures, so the ledger entry
+  # says whether the cause is the SAME as the previous red or CHANGED (#7416). Without it every
+  # entry read `n/a — not compared` although `publish` prints a precise `::error::` per refused id
+  # (MeshWeaver#9161). Same condition as feed-red, so it runs exactly when there is a red to name.
+  cause:
+    name: "Which red is this: the failed jobs and their error signatures"
+    needs: [preflight, publish, verdict]
+    if: always() && (needs.verdict.result != 'success' || (!cancelled() && contains(needs.*.result, 'cancelled')))
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_UNTRUSTED || vars.MW_RUNNER || 'ubuntu-latest') || vars.MW_RUNNER || 'ubuntu-latest') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read     # list this run's jobs
+      checks: read      # read each failed job's annotations
+    outputs:
+      failed-jobs: ${{ steps.list.outputs.failed-jobs }}
+    steps:
+      - name: This lane's own commit
+        id: lane
+        env:
+          JOB_CONTEXT: ${{ toJSON(job) }}
+        run: |
+          set -euo pipefail
+          sha="$(jq -r '.workflow_sha // empty' <<< "$JOB_CONTEXT")"
+          [ -n "$sha" ] || sha="${GITHUB_WORKFLOW_SHA:-}"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::neither job.workflow_sha nor GITHUB_WORKFLOW_SHA names this lane's commit ('$sha')"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Check out the lane's own tooling
+        uses: actions/checkout@v7
+        with:
+          repository: Systemorph/MeshWeaver
+          ref: ${{ steps.lane.outputs.sha }}
+          path: lane
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/scripts/
+      - name: List this run's failed jobs with their cause signatures
+        id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          # Inside this job's 5-minute cap: a rate limit past it exits 3, NO VERDICT, and the
+          # ledger lists the run's jobs itself (MeshWeaver#7416).
+          MW_API_OUTAGE_WAIT_MINUTES: "3"
+        run: python3 lane/.github/scripts/ci-failure-ledger.py --list-failed-jobs "$RUN_ID"
+
   feed-red:
     name: "Template feed red: file it"
-    needs: [preflight, publish, verdict]
-    if: always() && needs.verdict.result != 'success'
+    needs: [preflight, publish, verdict, cause]
+    # A need cut at its timeout-minutes ends `cancelled` (#8994, check-timeout-reported.py): when the
+    # verdict itself still answered, the cut need is red all the same.
+    if: always() && (needs.verdict.result != 'success' || (!cancelled() && contains(needs.*.result, 'cancelled')))
     permissions:
       contents: read
       issues: write
@@ -593,6 +642,7 @@ jobs:
       run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       sha: ${{ github.sha }}
       event: ${{ github.event_name }}
+      failed-jobs: ${{ needs.cause.outputs.failed-jobs || '[]' }}
       label: ci-template-feed
       issue-title: "ci-template-feed: generated Memex templates cannot restore the newest set"
       severity: "sev:M"
