@@ -2184,6 +2184,11 @@ public static class DataExtensions
                 // written off a stale mirror base was silently refused and the user's compile
                 // request LOST (memex-cloud 2026-07-20 GitSync burst: every explicit Store/Plugin
                 // compile trigger was dropped while mirrors lagged the owner).
+                // #9600: absence markers say "the writer's base lacked this key". If the owner has
+                // not moved since that base (same version), nothing can have been gained since, so
+                // the markers are dropped before any resolution reads them.
+                Serialization.MeshNodePatchMerge.DropAbsenceIfUnmoved(baseValues,
+                    currentNode[jsonOpts.PropertyNamingPolicy?.ConvertName("Version") ?? "Version"]);
                 RebaseMonotonicTriggers(currentNode, patchNode, baseValues, jsonOpts, logger, hubPath);
                 // 🚨 …and the same resolution for the node's AUDIT STAMP, which is not caller data at
                 // all: MeshNodeStreamHandle stamps LastModified/LastModifiedBy onto EVERY cross-hub

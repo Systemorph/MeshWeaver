@@ -286,4 +286,40 @@ public class MonotonicTriggerMergeTest
         Assert.Equal(1, refused);
         Assert.Equal("corrected", live["Content"]!["Body"]!.GetValue<string>());
     }
+
+    [Fact]
+    public void AbsentAtBase_OwnerUnmovedSinceTheBase_AppliesEvenOverAnExplicitDefault()
+    {
+        // Same version on both sides: the owner has not changed since the writer read, so a live
+        // value the writer's base lacked is representation (an explicit default the writer's
+        // serializer omits — an enum's first member), never a gain. Refusing it would loop forever,
+        // because every re-run would diff against the same base.
+        var live = Node(("Policy", "Continuous"));
+        live["Version"] = 7;
+        var writerBase = Node();
+        writerBase["Version"] = 7;
+        var patch = Node(("Policy", "Stable"));
+
+        var refused = MergeCountingRefusals(live, patch,
+            Serialization.MeshNodePatchMerge.ExtractBaseValues(writerBase, patch, "Version")!);
+
+        Assert.Equal(0, refused);
+        Assert.Equal("Stable", live["Content"]!["Policy"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void AbsentAtBase_OwnerMovedSinceTheBase_RefusesTheGainedValue()
+    {
+        var live = Node(("Policy", "Pinned"));
+        live["Version"] = 8;
+        var writerBase = Node();
+        writerBase["Version"] = 7;
+        var patch = Node(("Policy", "Stable"));
+
+        var refused = MergeCountingRefusals(live, patch,
+            Serialization.MeshNodePatchMerge.ExtractBaseValues(writerBase, patch, "Version")!);
+
+        Assert.Equal(1, refused);
+        Assert.Equal("Pinned", live["Content"]!["Policy"]!.GetValue<string>());
+    }
 }

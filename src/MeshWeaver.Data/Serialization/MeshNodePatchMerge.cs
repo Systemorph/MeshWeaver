@@ -24,7 +24,7 @@ namespace MeshWeaver.Data.Serialization;
 /// </list>
 /// <para>When no base was carried for a leaf there is no conflict signal, so the patch value applies —
 /// which preserves the legacy merge for any sender that does not ship base values. A leaf the writer's
-/// base provably LACKED is different (#9600): <see cref="ExtractBaseValues"/> lists it under the
+/// base provably LACKED is different (#9600): <see cref="ExtractBaseValues(JsonObject, JsonObject)"/> lists it under the
 /// reserved <see cref="AbsentKey"/> member, and the owner then treats "live now holds a value that is
 /// neither the default nor the patch value" as a conflict — the owner gained the field after the writer
 /// read, so the writer's value must not silently replace it.</para>
@@ -38,6 +38,16 @@ public static class MeshNodePatchMerge
     /// look base values up by PATCH key only, and no patch carries this key, so they ignore it.
     /// </summary>
     public const string AbsentKey = "$absentAtBase";
+
+    /// <summary>
+    /// Reserved top-level member of a base-values object carrying the VERSION of the node the writer
+    /// diffed against, shipped whenever an <see cref="AbsentKey"/> marker is. An owner whose live
+    /// version still equals it has not moved since the writer read, so nothing can have been GAINED
+    /// since the base and the absence markers are dropped (<see cref="DropAbsenceIfUnmoved"/>). That
+    /// keeps a representational difference — one side holding an explicit default the other's
+    /// serializer omits — from ever being read as a conflict once the writer's copy is current.
+    /// </summary>
+    public const string BaseVersionKey = "$baseVersion";
 
     /// <summary>
     /// Applies <paramref name="patch"/> (a full-value RFC&#160;7396 merge patch) onto
@@ -56,7 +66,7 @@ public static class MeshNodePatchMerge
             var key = kvp.Key;
             var patchVal = kvp.Value;
             var liveVal = live[key];
-            if (key == AbsentKey)
+            if (key == AbsentKey || key == BaseVersionKey)
                 continue; // never a field — a marker that only base values carry
             var hasBase = baseValues is not null
                 && baseValues.TryGetPropertyValue(key, out var baseRaw) && baseRaw is not null;
@@ -420,6 +430,55 @@ public static class MeshNodePatchMerge
     /// every write, leaving the round <c>O(ticks × length)</c>.</para>
     /// </summary>
     public static JsonObject? ExtractBaseValues(JsonObject baseNode, JsonObject patch)
+        => ExtractBaseValues(baseNode, patch, versionKey: null);
+
+    /// <summary>
+    /// <see cref="ExtractBaseValues(JsonObject, JsonObject)"/> for a top-level node whose version is
+    /// held under <paramref name="versionKey"/>: when any key is marked absent at base, the base's
+    /// version travels too (<see cref="BaseVersionKey"/>), so the owner can tell "gained since the
+    /// writer read" from "the writer's copy is current".
+    /// </summary>
+    public static JsonObject? ExtractBaseValues(JsonObject baseNode, JsonObject patch, string? versionKey)
+    {
+        var extracted = ExtractLevel(baseNode, patch);
+        if (extracted is not null
+            && versionKey is not null
+            && HasAbsence(extracted)
+            && baseNode.TryGetPropertyValue(versionKey, out var version)
+            && version is not null)
+            extracted[BaseVersionKey] = version.DeepClone();
+        return extracted;
+    }
+
+    /// <summary>
+    /// Owner side of <see cref="BaseVersionKey"/>: when the writer's base version equals the live
+    /// version, the owner has not changed since the writer read it, so every absence marker is
+    /// dropped (an absent key then applies as before). Returns <c>true</c> when markers were dropped.
+    /// </summary>
+    public static bool DropAbsenceIfUnmoved(JsonObject baseValues, JsonNode? liveVersion)
+    {
+        if (!baseValues.TryGetPropertyValue(BaseVersionKey, out var baseVersion)
+            || baseVersion is null
+            || liveVersion is null
+            || !JsonNode.DeepEquals(baseVersion, liveVersion))
+            return false;
+        DropAbsence(baseValues);
+        return true;
+
+        static void DropAbsence(JsonObject level)
+        {
+            level.Remove(AbsentKey);
+            foreach (var (_, child) in level.ToArray())
+                if (child is JsonObject nested)
+                    DropAbsence(nested);
+        }
+    }
+
+    private static bool HasAbsence(JsonObject level) =>
+        level.ContainsKey(AbsentKey)
+        || level.Any(kv => kv.Value is JsonObject nested && HasAbsence(nested));
+
+    private static JsonObject? ExtractLevel(JsonObject baseNode, JsonObject patch)
     {
         var result = new JsonObject();
         JsonArray? absent = null;
@@ -441,7 +500,7 @@ public static class MeshNodePatchMerge
             }
             if (patchVal is JsonObject patchObj && baseVal is JsonObject baseObj)
             {
-                var sub = ExtractBaseValues(baseObj, patchObj);
+                var sub = ExtractLevel(baseObj, patchObj);
                 if (sub is not null)
                     result[key] = sub;
                 continue;
