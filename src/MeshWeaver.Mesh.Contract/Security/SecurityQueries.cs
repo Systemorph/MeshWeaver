@@ -390,6 +390,23 @@ public static class SecurityQueries
         => queryId is string id && id.StartsWith(QueryIdPrefix, StringComparison.Ordinal);
 
     /// <summary>
+    /// Whether the stream cache serves <paramref name="queryId"/> from the PLATFORM's query providers
+    /// only (<see cref="MeshQueryRequest.PlatformProvidersOnly"/>): no module provider is a member of
+    /// its fan-out, so none is leased while a reader is subscribed and none can contribute to or
+    /// withhold from its answer.
+    ///
+    /// <para>Today that is the account-lock register (<see cref="AccountLocks.QueryId"/>): the lock
+    /// leg of the permission fold, the admission seams and the administration view read it through
+    /// the cache, and its answer must be the same one <see cref="AccountLockCatalog"/>'s standing read
+    /// already takes from platform providers alone. ENUMERATED, never inferred from a prefix: another
+    /// <c>$security-*</c> input may legitimately be answered by a module that owns its partition.</para>
+    /// </summary>
+    /// <param name="queryId">A stream-cache query id.</param>
+    /// <returns><c>true</c> when the cache must leave every module provider out of the read.</returns>
+    public static bool IsPlatformProvidersOnly(object? queryId)
+        => queryId is string id && string.Equals(id, AccountLocks.QueryId, StringComparison.Ordinal);
+
+    /// <summary>
     /// The partition a fold-input query is confined to, when it is one of the
     /// <see cref="PartitionAnchoredQueryIds"/>; <c>false</c> for a GLOBAL fold input (the root
     /// scope's grants and policy, roles, memberships, gated nodes), whose change can affect a
