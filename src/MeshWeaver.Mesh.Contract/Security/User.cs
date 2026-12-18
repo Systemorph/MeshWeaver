@@ -142,12 +142,13 @@ public record User : AccessObject
     public string? Body { get; init; }
 
     /// <summary>
-    /// Whether the owner hid the <b>Getting started</b> guide on their default home page
-    /// (<c>@@("area/HomeGettingStarted")</c>). A preference of the VIEWER about their OWN home, stored
+    /// Whether the owner hid the <b>Getting started</b> guide (<c>@@("area/HomeGettingStarted")</c>),
+    /// which the default home no longer embeds since 2026-12-17 — it shows only on an authored home
+    /// that embeds it. A preference of the VIEWER about their OWN home, stored
     /// here beside <see cref="PresentationMode"/> for the same reason: it must survive navigation,
     /// a reconnect and a second device, and browser storage is never the source of truth for it.
     /// Written only by the guide's Hide button through <c>GetMeshNodeStream(userPath).Update</c>.
-    /// Default <c>false</c> — everyone sees the guide until they hide it. It has no effect on a home
+    /// Default <c>false</c> — a page that embeds the guide shows it until the owner hides it. It has no effect on a home
     /// whose owner authored their own <see cref="Body"/>: that page shows only what it embeds.
     /// See <c>Doc/Architecture/AppsHome</c> → "Getting started".
     /// </summary>

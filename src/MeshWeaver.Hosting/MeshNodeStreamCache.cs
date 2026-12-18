@@ -3796,7 +3796,10 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             return node;
         var deserialized = je.Deserialize<object>(options);
         if (deserialized is not JsonElement degraded)
+        {
+            degradations?.ClearAfterTypedRead(node.NodeType);   // #9141 — typed: it resolves now
             return node with { Content = deserialized };
+        }
         var recovered = contentTypeRegistry?.TryRecoverForNodeType(node.NodeType, degraded, options);
         if (recovered is not null)
         {
@@ -3965,6 +3968,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                         node.Path, node.NodeType, cause, shape);
                 }
             }
+            else
+                degradations?.ClearAfterTypedRead(node.NodeType);   // #9141 — typed: it resolves now
             return node with { Content = deserialized };
         }
         return node;
@@ -4873,7 +4878,10 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         if (deserialized is null)
             return node;
         if (deserialized is not JsonElement degraded)
+        {
+            degradations?.ClearAfterTypedRead(node.NodeType);   // #9141 — typed: it resolves now
             return node with { Content = deserialized };
+        }
         var recovered = registry?.TryRecoverForNodeType(node.NodeType, degraded, options);
         if (recovered is null)
             return null;
@@ -4950,6 +4958,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                     node.Path, node.NodeType, cause, shape);
                 return node;
             }
+            degradations?.ClearAfterTypedRead(node.NodeType);   // #9141 — typed: it resolves now
             return node with { Content = deserialized };
         }
         catch (Exception ex)
