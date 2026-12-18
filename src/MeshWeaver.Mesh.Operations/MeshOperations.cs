@@ -3233,11 +3233,15 @@ public partial class MeshOperations
                         _ => null
                     };
                     var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
-                    if (sourceConfig == null) return (ContentCollectionConfig?)null;
-                    return sourceConfig.Borrowed(qualifiedCollectionName, targetAddress);
+                    if (sourceConfig == null) return (Config: (ContentCollectionConfig?)null, Owner: resolution.Prefix);
+                    // The node the collection BELONGS to — an inherited Space collection reports the
+                    // Space, whose folders the listing paths are relative to (MeshWeaver#9602).
+                    return (Config: sourceConfig.Borrowed(qualifiedCollectionName, targetAddress),
+                        Owner: sourceConfig.Address?.ToString() ?? resolution.Prefix);
                 })
-                .SelectMany(collectionConfig =>
+                .SelectMany(resolved =>
                 {
+                    var (collectionConfig, collectionOwner) = resolved;
                     if (collectionConfig == null)
                         return Observable.Return($"Error: collection '{collectionName}' not found on '{resolution.Prefix}'.");
                     if (!collectionConfig.IsEditable)
@@ -3360,11 +3364,15 @@ public partial class MeshOperations
                         _ => null
                     };
                     var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
-                    if (sourceConfig == null) return (ContentCollectionConfig?)null;
-                    return sourceConfig.Borrowed(qualifiedCollectionName, targetAddress);
+                    if (sourceConfig == null) return (Config: (ContentCollectionConfig?)null, Owner: resolution.Prefix);
+                    // The node the collection BELONGS to — an inherited Space collection reports the
+                    // Space, whose folders the listing paths are relative to (MeshWeaver#9602).
+                    return (Config: sourceConfig.Borrowed(qualifiedCollectionName, targetAddress),
+                        Owner: sourceConfig.Address?.ToString() ?? resolution.Prefix);
                 })
-                .SelectMany(collectionConfig =>
+                .SelectMany(resolved =>
                 {
+                    var (collectionConfig, collectionOwner) = resolved;
                     if (collectionConfig == null)
                         return Observable.Return($"Error: collection '{collectionName}' not found on '{resolution.Prefix}'.");
 
@@ -3385,8 +3393,19 @@ public partial class MeshOperations
                             if (ContentStaging.IsStagingPath(dir))
                                 return Observable.Return($"Error: Folder not found: {dir}");
 
-                            return collection.GetCollectionItems(dir)
+                            // 🚨 MeshWeaver#9602: a folder named after a node the caller may not read is
+                            // not listed, and listing INSIDE one answers like an absent folder — the
+                            // owner's Read decides only the folders that are not nodes.
+                            var viewer = NodeFolderAccess.ViewerOf(hub, caller);
+                            return NodeFolderAccess.IsReadable(hub, collectionOwner, dir, viewer)
+                                .SelectMany(readable => !readable
+                                    ? Observable.Return($"Error: Folder not found: {dir}")
+                                    : collection.GetCollectionItems(dir)
                                 .Where(item => !ContentStaging.IsStagingPath(item.Path?.TrimStart('/')))
+                                .ToList()
+                                .SelectMany(listed => NodeFolderAccess.Filter(hub, collectionOwner,
+                                    listed.ToList(), item => item.Path, viewer, item => item is FileItem))
+                                .SelectMany(listed => listed)
                                 .Select(item => item switch
                                 {
                                     FolderItem f => (object)new { kind = "folder", name = f.Name, path = f.Path, itemCount = f.ItemCount },
@@ -3400,7 +3419,7 @@ public partial class MeshOperations
                                     path = dir,
                                     editable = collectionConfig.IsEditable,
                                     items,
-                                }, hub.JsonSerializerOptions));
+                                }, hub.JsonSerializerOptions)));
                         });
                 });
         })
@@ -4321,7 +4340,7 @@ public partial class MeshOperations
 
                         // 4. Gather file bytes OFF the hub (the collections' own IO pools), then
                         //    5. build the ZIP on the pool (pure CPU/memory) — never on the action block.
-                        return GatherContentFiles(targets)
+                        return GatherContentFiles(targets, callerUserId)
                             .SelectMany(files =>
                                 pool.InvokeBlocking(ct => BuildExportZip(root, nodes, files, ct)));
                     });
@@ -4635,7 +4654,7 @@ public partial class MeshOperations
     /// (ancestor) node that reported it.
     /// </summary>
     private IObservable<List<ExportedFile>> GatherContentFiles(
-        IReadOnlyList<(string NodePath, ContentCollectionConfig Config)> targets)
+        IReadOnlyList<(string NodePath, ContentCollectionConfig Config)> targets, string callerUserId)
     {
         var contentService = hub.ServiceProvider.GetService<IContentService>();
         if (contentService is null || targets.Count == 0)
@@ -4655,6 +4674,13 @@ public partial class MeshOperations
                     .SelectMany(collection => collection is null
                         ? Observable.Empty<ExportedFile>()
                         : EnumerateAllFiles(collection, string.Empty)
+                            // 🚨 MeshWeaver#9602: a folder of an inherited or nested collection can be a
+                            // DESCENDANT NODE the caller may not read — its files are not exported with
+                            // the owner's, exactly as the node itself is left out of the node list.
+                            .ToList()
+                            .SelectMany(all => NodeFolderAccess.Filter(hub,
+                                config.Address?.ToString() ?? nodePath, all.ToList(), file => file.Path, callerUserId, _ => true))
+                            .SelectMany(readable => readable)
                             .Where(file => seen.Add((config.BasePath ?? qualified) + "|" + file.Path.TrimStart('/')))
                             .Select(file => collection.GetContentBytes(file.Path)
                                 .Where(bytes => bytes is not null)

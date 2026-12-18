@@ -15,7 +15,7 @@ namespace MeshWeaver.ContentCollections.Completion;
 /// <see cref="IIoPool"/> (the whole <see cref="ContentCollection"/> surface is pooled
 /// observables). Dedup by insert text across collections is <c>Observable.Distinct</c>.</para>
 /// </summary>
-public class ContentAutocompleteProvider(IContentService contentService) : IAutocompleteProvider
+public class ContentAutocompleteProvider(IContentService contentService, IServiceProvider services) : IAutocompleteProvider
 {
     private static readonly FuzzyScorer Scorer = new();
 
@@ -26,10 +26,14 @@ public class ContentAutocompleteProvider(IContentService contentService) : IAuto
     public IObservable<IReadOnlyCollection<AutocompleteItem>> GetItems(string query, string? contextPath = null)
     {
         var searchText = ExtractSearchText(query);
+        // The viewer the node-folder gate decides for (MeshWeaver#9602), captured on the calling
+        // thread — past the collection load the ambient identity is the pool's.
+        var access = services.GetService(typeof(AccessService)) as AccessService;
+        var viewer = (access?.Context ?? access?.CircuitContext)?.ObjectId;
         var items = contentService.GetAllCollectionConfigs().ToObservable()
             .SelectMany(config => contentService.GetCollection(config.Name!))
             .Where(collection => collection is not null)
-            .SelectMany(collection => WalkCollection(collection!, "/", searchText, contextPath))
+            .SelectMany(collection => WalkCollection(collection!, "/", searchText, contextPath, viewer))
             // Same file can surface via multiple collections (parent/child hierarchy,
             // mapped collections pointing at the same storage path) — dedupe by insert text.
             .Distinct(item => item.InsertText);
@@ -37,7 +41,7 @@ public class ContentAutocompleteProvider(IContentService contentService) : IAuto
     }
 
     private IObservable<AutocompleteItem> WalkCollection(
-        ContentCollection collection, string path, string searchText, string? contextPath)
+        ContentCollection collection, string path, string searchText, string? contextPath, string? viewer)
     {
         // Files at this level + a recursive walk of every folder, merged. Each leaf
         // enumeration runs on the collection's pool and is Catch-guarded so a path that
@@ -48,8 +52,14 @@ public class ContentAutocompleteProvider(IContentService contentService) : IAuto
             .Select(item => item!)
             .Catch<AutocompleteItem, Exception>(_ => Observable.Empty<AutocompleteItem>());
 
+        // 🚨 MeshWeaver#9602: a folder named after a node the viewer may not read is not walked —
+        // its files would otherwise be suggested (and its name shown) through the owner's collection.
+        var owner = collection.Address?.ToString() ?? collection.Hub.Address.ToString();
         var folders = collection.GetFolders(path)
-            .SelectMany(folder => WalkCollection(collection, folder.Path, searchText, contextPath))
+            .SelectMany(folder => NodeFolderAccess.IsReadable(collection.Hub, owner, folder.Path, viewer)
+                .Where(readable => readable)
+                .Select(_ => folder))
+            .SelectMany(folder => WalkCollection(collection, folder.Path, searchText, contextPath, viewer))
             .Catch<AutocompleteItem, Exception>(_ => Observable.Empty<AutocompleteItem>());
 
         return files.Merge(folders);
