@@ -2707,6 +2707,12 @@ jobs:
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/compile-check.py --self-test
 
+    # #9033: compile-check.py --image loads fetch-refs.py from its own directory, so the canonical
+    # ships it beside it — and its resolver-order and refill logic are proven here, offline.
+    - name: "fetch-refs ships beside compile-check and resolves its resolver (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/fetch-refs.py --self-test
+
     # The other half of a cross-repository `shared=@X/…` (Reinsurance PR #343): the lanes stage the
     # upstream package's named subtree FROM ITS SEALED PUBLICATION with this script, and a spec it
     # cannot stage must be RED naming it — proven here offline, on synthetic bundles and a stub registry.
