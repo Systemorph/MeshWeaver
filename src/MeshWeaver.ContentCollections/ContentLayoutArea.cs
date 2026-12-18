@@ -143,6 +143,13 @@ public static class ContentLayoutArea
                 new MarkdownControl($"Error converting document {filePath}: {ex.Message}")));
     }
 
+    /// <summary>The tallest a content picture is drawn: it fits the viewport below the page chrome.</summary>
+    public const string ContentImageMaxHeight = "80vh";
+
+    /// <summary>The control a content picture is drawn with: bounded to the column's width and the viewport's height. Pure.</summary>
+    public static ImageControl ContentImage(object source, string fileName)
+        => Controls.Image(source, fileName).WithMaxWidth("100%").WithMaxHeight(ContentImageMaxHeight);
+
     private static IObservable<UiControl?> RenderImageContent(
         IIoPool ioPool,
         ContentCollection collection,
@@ -167,9 +174,10 @@ public static class ContentLayoutArea
                 var payload = extension == ".svg"
                     ? System.Text.Encoding.UTF8.GetBytes(ImageSources.AsSvgDocument(System.Text.Encoding.UTF8.GetString(bytes)))
                     : bytes;
-                return Controls.Image(new Icon(Icon.UrlProvider, $"data:{GetMimeType(extension)};base64,{Convert.ToBase64String(payload)}"),
-                        Path.GetFileName(filePath))
-                    .WithMaxWidth("100%");
+                // 🚨 Bounded in height too (ContentImage): a phone screenshot at panel width is several
+                // screens tall, and the reader had to scroll to see it (MeshWeaver.Plugins#7190).
+                return ContentImage(new Icon(Icon.UrlProvider, $"data:{GetMimeType(extension)};base64,{Convert.ToBase64String(payload)}"),
+                    Path.GetFileName(filePath));
             })
             .Catch((Exception ex) => Observable.Return<UiControl?>(
                 new MarkdownControl($"Error loading image {filePath}: {ex.Message}")));
