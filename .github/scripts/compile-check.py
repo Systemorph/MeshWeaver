@@ -929,6 +929,22 @@ def discover_refs(refs_arg):
 # "fix" source that was never broken. A gate that cannot answer must say so. In CI the set is
 # always complete (ci.yml copies /app/. AND /usr/share/dotnet/shared/.), so this never fires there;
 # it exists for the hand-run that first found #1911.
+def fetch_refs_missing(scripts) -> str | None:
+    """The refusal for `--image` when `fetch-refs.py` is not beside this script, or None (#9033).
+
+    `--image` resolves the reference set through `fetch-refs.py` loaded from THIS script's
+    directory. Core ships it beside compile-check.py; a launcher that fetched compile-check.py ALONE
+    (a satellite's `.platform-scripts/<ref>/`) must fetch it — and the `resolve-platform.py` it
+    loads — the same way. Without this check the run died on a bare FileNotFoundError traceback."""
+    if (scripts / "fetch-refs.py").is_file():
+        return None
+    return (
+        f"error: --image loads fetch-refs.py from {scripts}, and it is not there.\n"
+        "  A launcher that fetched compile-check.py alone must fetch fetch-refs.py and\n"
+        "  resolve-platform.py beside it (core .github/scripts — e.g. `platform-script.py fetch-refs.py`),\n"
+        "  or pass --refs <dir> (build-host-reference-set.py on a Mac, or a fetch-refs.py cache dir).")
+
+
 def short_reference_set_refusal(refs, layout: str, where: str = "the reference set") -> str | None:
     """The message refusing a reference set that cannot answer the question, or None. Pure."""
     if layout == "image" and "System.Private.CoreLib.dll" not in refs:
@@ -942,7 +958,8 @@ def short_reference_set_refusal(refs, layout: str, where: str = "the reference s
             "  fault is a short reference set (#1032, #1911). Refusing to report those as breaks.\n"
             "\n  Refill the cache — fetch-refs.py copies /usr/share/dotnet/shared out of the image\n"
             "  the way ci.yml does:\n"
-            "    python3 scripts/fetch-refs.py --force\n"
+            "    python3 .github/scripts/fetch-refs.py --force   (beside this script; a node repo's\n"
+            "    launcher: its scripts/fetch-refs.py --force)\n"
             "  (a dir filled before #1911 is refilled by itself; --force refills one passed by hand.)")
     if "System.Reactive.dll" not in refs:
         return (
@@ -2198,6 +2215,19 @@ def _self_test() -> int:
     # 🚨 THE CONTROL ARM. A refusal that also fires on a GOOD set is a gate nobody can use: a complete
     # image cache, and the host-SDK core build that legitimately has no shared frameworks, must pass.
     refuses("a complete image cache", complete_image, "image", None)
+    # #9033: --image with no fetch-refs.py beside the script is a NAMED refusal, never a traceback;
+    # with it present there is nothing to refuse.
+    import tempfile as _tempfile
+    with _tempfile.TemporaryDirectory() as _tmp:
+        _dir = Path(_tmp)
+        _msg = fetch_refs_missing(_dir)
+        if _msg is None or "fetch-refs.py" not in _msg or "--refs" not in _msg:
+            failures.append(f"  --image without fetch-refs.py: expected a refusal naming it and --refs, got {_msg!r}")
+        (_dir / "fetch-refs.py").write_text("# stub\n")
+        if fetch_refs_missing(_dir) is not None:
+            failures.append("  --image with fetch-refs.py beside the script must not refuse")
+    if fetch_refs_missing(SCRIPTS) is not None:
+        failures.append(f"  the canonical directory {SCRIPTS} must ship fetch-refs.py beside compile-check.py (#9033)")
     refuses("a core source build (the ref pack is correct there)",
             {"MeshWeaver.Messaging.Hub.dll": "/c/src/X/bin/Release/net11.0/MeshWeaver.Messaging.Hub.dll",
              "System.Reactive.dll": "/c/src/X/bin/Release/net11.0/System.Reactive.dll"},
@@ -3283,6 +3313,10 @@ def main() -> int:
         if args.refs:
             print("error: --image and --refs name two different reference sets — pass one")
             return refuse(EXIT_USAGE, "--image and --refs were both given")
+        missing = fetch_refs_missing(SCRIPTS)
+        if missing:
+            print(missing)
+            return refuse(EXIT_USAGE, "--image needs fetch-refs.py beside compile-check.py")
         import importlib.util
         spec = importlib.util.spec_from_file_location("fetch_refs", SCRIPTS / "fetch-refs.py")
         fetch_refs = importlib.util.module_from_spec(spec)
