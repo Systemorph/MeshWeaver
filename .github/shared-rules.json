@@ -319,15 +319,7 @@
       "id": "file-it-and-move-on",
       "hub": "Systemorph/MeshWeaver",
       "required-in": [
-        "Systemorph/MeshWeaver",
-        "Systemorph/MeshWeaver.Plugins",
-        "Systemorph/MeshWeaver.Education",
-        "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/MeshWeaver.SocialMedia",
-        "Systemorph/MeshWeaver.Manufacturing",
-        "Systemorph/Memex",
-        "Systemorph/CreditReRate",
-        "Systemorph/DecisionModels"
+        "Systemorph/MeshWeaver"
       ],
       "slots": [],
       "why": [
@@ -374,7 +366,14 @@
         "The eighth spoke, Reinsurance, waited for its copy (Reinsurance#277): naming it before that",
         "merged would have turned core's required check red on every core pull request, because the gate",
         "reads each spoke's DEFAULT branch. Reinsurance#277 merged; Reinsurance is in required-in again,",
-        "and the live sweep measured its default branch matching the hub byte-exact."
+        "and the live sweep measured its default branch matching the hub byte-exact.",
+        "",
+        "TEXT CHANGE IN FLIGHT (#9559, 2026-12-18). The block named the MCP server `systemorph` as the",
+        "control instance; the control instance moved and its MCP server is `control` (`systemorph` is",
+        "the company instance). The hub text now names `control` and says how an agent with no",
+        "connection to it files (on its own instance; the Feedback app hands technical findings to the",
+        "control instance's triage inbox). Same three steps: (1) this change, hub text + required-in",
+        "narrowed to the hub; (2) the eight spokes copy it; (3) required-in widened back the same day."
       ]
     },
     {
