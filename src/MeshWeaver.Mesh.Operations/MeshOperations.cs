@@ -1990,6 +1990,9 @@ public partial class MeshOperations
             // the bound type does not declare, and only the raw JSON still names what was dropped
             // — or what `$type` the caller claimed (see ValidateCreatedContent).
             JsonObject? rawContent;
+            // A record sent as a JSON STRING has no members for any check below to see (#9514).
+            if (MeshWeaver.Graph.Security.StringifiedContent.Refusal("create", node) is { } stringified)
+                return Observable.Return(stringified);
             try
             {
                 var sanitized = RepairJson(node);
@@ -2093,6 +2096,8 @@ public partial class MeshOperations
             // every content member the bound type does not declare, and only the raw JSON still
             // names what was dropped (see UnknownContentMembers).
             JsonArray? rawArray;
+            if (MeshWeaver.Graph.Security.StringifiedContent.Refusal("update", nodes) is { } stringified)
+                return Observable.Return(stringified);
             try
             {
                 var sanitized = RepairJson(nodes);
@@ -2260,6 +2265,8 @@ public partial class MeshOperations
             // on the node hub via PatchDataRequest — no need to fetch the existing
             // MeshNode here, the hub applies the delta to its own workspace state.
             JsonObject? jsonObj;
+            if (MeshWeaver.Graph.Security.StringifiedContent.Refusal("patch", fields) is { } stringified)
+                return Observable.Return(stringified);
             try
             {
                 var sanitized = RepairJson(fields);
