@@ -62,6 +62,11 @@ public static class PackageDependencyFloorGate
     /// <summary>The phrase every <see cref="HeldSentence"/> carries and no other hold does.</summary>
     internal const string HoldMarker = "its requirement ";
 
+    /// <summary>The phrase only a NOT-INSTALLED requirement hold carries (<see cref="HeldSentence"/>
+    /// with <see cref="UnmetPackageDependency.NotInstalledBecause"/> — the hold
+    /// <c>PackageRequirementInstallGate</c> stamps).</summary>
+    internal const string NotInstalledMarker = "is not installed on this instance and could not be installed with the update";
+
     /// <summary>
     /// The first requirement of <paramref name="candidate"/> that the loaded modules do not meet, or
     /// null when every judged requirement is met. Pure.
@@ -225,8 +230,8 @@ public static class PackageDependencyFloorGate
         ArgumentNullException.ThrowIfNull(unmet);
         var version = candidate.ReleasedVersion ?? candidate.Version ?? candidate.ModuleVersion ?? "the served version";
         if (unmet.NotInstalledBecause is { } notInstalled)
-            return $"held: {version} — {HoldMarker}{unmet.Requirement} is not met: package '{unmet.Dependency}' is not "
-                + $"installed on this instance and could not be installed with the update ({notInstalled}); "
+            return $"held: {version} — {HoldMarker}{unmet.Requirement} is not met: package '{unmet.Dependency}' "
+                + $"{NotInstalledMarker} ({notInstalled}); "
                 + $"updates once '{unmet.Dependency}' is installed";
         if (unmet.Unjudged is { Length: > 0 } why)
             return $"held: {version} — {HoldMarker}{unmet.Requirement} could not be judged: {why}; "
@@ -244,6 +249,27 @@ public static class PackageDependencyFloorGate
     /// <param name="heldUpdate">The record's hold sentence, or null.</param>
     public static bool IsDependencyHold(string? heldUpdate) =>
         heldUpdate is { Length: > 0 } sentence && sentence.Contains(HoldMarker, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Whether <paramref name="heldUpdate"/> is a dependency hold that a MET verdict of
+    /// <see cref="Evaluate"/> ends (<see cref="ClearMetHold"/>): every dependency hold EXCEPT a
+    /// not-installed one (<see cref="NotInstalledMarker"/>). Pure.
+    ///
+    /// <para>🚨 <b>Measured on the control instance, 2026-12-18.</b> <see cref="Evaluate"/> judges a
+    /// requirement only against a module that is loaded or landed, and a dependency that is not
+    /// installed has neither — so it answers "met" for exactly the requirement a not-installed hold
+    /// names. Clearing on that verdict erased the hold at the start of every reconcile pass; the
+    /// requirement gate then found a record without it, held again and said so at Error as a NEW
+    /// hold (<c>PackageRequirementInstallGate.HoldLogLevel</c>). One held update (Essentials
+    /// requiring a package the source does not offer) wrote the record twice and one Error line per
+    /// pass on every replica. A not-installed hold is the requirement gate's: it re-decides it on
+    /// every pass and the install that lands the update clears it.</para>
+    /// </summary>
+    /// <param name="heldUpdate">The record's hold sentence, or null.</param>
+    public static bool ClearedByAMetLoadedVerdict(string? heldUpdate) =>
+        heldUpdate is { Length: > 0 } sentence
+        && IsDependencyHold(sentence)
+        && !sentence.Contains(NotInstalledMarker, StringComparison.Ordinal);
 
     /// <summary>
     /// Makes the hold visible: stamps <see cref="PackageManifest.HeldUpdate"/> and
@@ -345,7 +371,7 @@ public static class PackageDependencyFloorGate
     {
         ArgumentNullException.ThrowIfNull(hub);
         ArgumentNullException.ThrowIfNull(record);
-        if (!IsDependencyHold(record.HeldUpdate))
+        if (!ClearedByAMetLoadedVerdict(record.HeldUpdate))
             return Observable.Return(record);
         logger?.LogInformation(
             "Package update: {Id} — the loaded dependency now satisfies the requirement that held it "
@@ -356,7 +382,7 @@ public static class PackageDependencyFloorGate
             .RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
                 // Clears only the hold that was judged met: a record that has since moved, or carries
                 // a different hold (decided for another candidate), is left as it stands.
-                .Update<PackageManifest>(current => IsDependencyHold(current.HeldUpdate)
+                .Update<PackageManifest>(current => ClearedByAMetLoadedVerdict(current.HeldUpdate)
                                                     && !Moved(current, record)
                                                     && string.Equals(current.HeldUpdate, record.HeldUpdate, StringComparison.Ordinal)
                     ? current with { HeldUpdate = null, HeldSince = null }

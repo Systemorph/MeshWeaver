@@ -809,6 +809,14 @@ the skip is never silent:
   per-package catch); this keeps a second one from re-introducing a failed id with nothing beside it.
 - **Kept off the seeded list, and retried by the next pass** (#2254) — the ledger knows the package,
   so the governed-provision hold does not take it for a newly listed one (#5934).
+- **An installed package is never said held for a governed provision** (MeshWeaver#9457). The ledger
+  records only what the seed delivered, so a package a governed provision installed (or one installed
+  before the hold existed) has an install record and no ledger entry. Before the hold says
+  *"HELD … NOT installed"*, it reads the candidate's install record: one that exists is left to the
+  update lane and said at Debug; an absent or unreadable one is held and said at Warning, as before.
+  Measured on the public instance: two installed packages were said held on every boot, about 20
+  times a day each, and an operator read it as an outstanding provision. Pinned by
+  `AnInstalledPackageIsNotSaidHeldForProvisionTest`.
 - **The next pass does not wait for the next boot** (#5825). A boot install fails because a registry
   did not answer, and the registry answering is the event that changes the outcome. The reconciler
   already observes it: every reconcile that a feed read after boot made possible (the safety-net
@@ -867,6 +875,16 @@ sentence `PackageDependencyFloorGate.RecordHold` stamps). Measured on the contro
 plan was re-decided on every reconcile pass of every replica and said at Error each time — 1,201
 identical lines in seven days. A hold for another version, requirement or reason is new and is an
 Error again.
+
+That rule held only while the hold stayed on the record, and it did not (MeshWeaver#9385, #9413;
+measured on the control instance 2026-12-18): the update lane's dependency floor gate judges a
+requirement against a loaded or landed module only, a dependency that is not installed has neither,
+so it answered "met" and `PackageDependencyFloorGate.ClearMetHold` erased the hold at the start of
+every pass. The requirement gate then found a record without it and said the same hold at Error as a
+new one — one Error line and two record writes per pass, on every replica. A met verdict of the floor
+gate now ends only the holds that gate judges (`ClearedByAMetLoadedVerdict`): a **not-installed**
+requirement hold stays until the requirement gate itself lets the update through. Pinned by
+`ANotInstalledRequirementHoldSurvivesAMetVerdictTest`.
 
 **Under which authority** (`PackageRequirementInstallGate.WhyNotCovered`) — the one that admitted the
 *requiring* package, never a wider one:

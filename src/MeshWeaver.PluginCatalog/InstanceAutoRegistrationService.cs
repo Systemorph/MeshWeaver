@@ -1432,10 +1432,10 @@ public sealed class InstanceAutoRegistrationService(
                     // package this environment's flags declare must re-assert on every boot — that
                     // is the difference between the two lanes — so it is never dropped here, the
                     // same exemption the platform's own preInstalled baseline already has.
-                    .SelectMany(selection => InstallAll(selection.Candidates
+                    .SelectMany(selection => WithoutGovernedProvisionHolds(selection.Candidates
                             .Where(c => c.Reconciled || !seeded.Contains(c.Package.Id))
-                            .Where(c => !HeldForGovernedProvision(c, known, freshInstance: seeded.Count == 0))
-                            .ToList())
+                            .ToList(), known, freshInstance: seeded.Count == 0)
+                        .SelectMany(InstallAll)
                         .Select(summary => summary with
                         {
                             ListingIncomplete = selection.ListingIncomplete,
@@ -1461,18 +1461,114 @@ public sealed class InstanceAutoRegistrationService(
     /// exists to populate a new deployment), a package an entry names exactly, the platform
     /// baseline and this environment's flags (reconciled lanes), and a package pulled in as a
     /// selected package's requirement. What is already installed is untouched.</para>
+    ///
+    /// <para>🚨 <b>An INSTALLED package is not "newly listed"</b> (MeshWeaver#9457). The ledger records
+    /// only what the SEED delivered; a package a governed provision installed, or one installed before
+    /// this hold existed, has an install record and no ledger entry. Measured on the public instance
+    /// (2026-12-03): two such packages were said "HELD … NOT installed" on every boot, 20 times a day
+    /// each, and an operator read it as an outstanding provision. A held candidate therefore asks for
+    /// its install record first: one that exists is dropped from the seed without a word at Warning
+    /// (the update lane keeps it current); one that cannot be read is held and said as before.</para>
     /// </summary>
-    private bool HeldForGovernedProvision(InstallCandidate candidate, IReadOnlySet<string> known, bool freshInstance)
+    /// <param name="candidates">The pass's candidates, the seed's own drop already applied.</param>
+    /// <param name="known">What the default-install ledger has recorded (<see cref="KnownToTheLedger"/>).</param>
+    /// <param name="freshInstance">Whether the ledger has seeded nothing yet.</param>
+    /// <returns>Cold; emits the candidates the seed may install, in order, once.</returns>
+    private IObservable<List<InstallCandidate>> WithoutGovernedProvisionHolds(
+        IReadOnlyList<InstallCandidate> candidates, IReadOnlySet<string> known, bool freshInstance)
     {
-        if (!HoldsForGovernedProvision(candidate.WildcardOnly, candidate.Reconciled,
-                known.Contains(candidate.Package.Id), freshInstance))
-            return false;
-        logger.LogWarning(
+        var persistence = hub.ServiceProvider.GetService<IStorageAdapter>();
+        return GovernedProvisionHold(
+            candidates,
+            c => HoldsForGovernedProvision(c.WildcardOnly, c.Reconciled, known.Contains(c.Package.Id), freshInstance),
+            c => c.Package.Id,
+            c => c.Package.Source ?? c.Source.Name,
+            id => persistence is null
+                ? Observable.Return(InstallRecordState.Unreadable)
+                : persistence.Read($"{PackageInstaller.InstalledPartition}/{id}", hub.JsonSerializerOptions)
+                    .Take(1)
+                    .Select(record => record is null ? InstallRecordState.Absent : InstallRecordState.Installed)
+                    .DefaultIfEmpty(InstallRecordState.Absent)
+                    .Catch((Exception _) => Observable.Return(InstallRecordState.Unreadable)),
+            logger);
+    }
+
+    /// <summary>
+    /// The governed-provision hold over its seams (<see cref="WithoutGovernedProvisionHolds"/>): every
+    /// candidate <paramref name="holds"/> selects is dropped from the seed, and said at Warning
+    /// ("HELD … NOT installed") only when its install record is absent or unreadable; an installed one
+    /// is said at Debug. The others pass through in order. Records are read one after another, only
+    /// for held candidates.
+    /// </summary>
+    /// <typeparam name="T">The candidate shape.</typeparam>
+    /// <param name="candidates">The pass's candidates.</param>
+    /// <param name="holds">Whether the hold applies to a candidate (<see cref="HoldsForGovernedProvision"/>).</param>
+    /// <param name="id">A candidate's package id.</param>
+    /// <param name="source">A candidate's source name, for the line.</param>
+    /// <param name="installRecord">Package id → the state of its install record.</param>
+    /// <param name="logger">Receives the lines.</param>
+    /// <returns>Cold; emits the candidates the seed may install, once.</returns>
+    internal static IObservable<List<T>> GovernedProvisionHold<T>(
+        IReadOnlyList<T> candidates,
+        Func<T, bool> holds,
+        Func<T, string> id,
+        Func<T, string> source,
+        Func<string, IObservable<InstallRecordState>> installRecord,
+        ILogger? logger)
+    {
+        var held = candidates.Where(holds).ToList();
+        if (held.Count == 0)
+            return Observable.Return(candidates.ToList());
+        return held
+            .Select(c => installRecord(id(c)).Take(1).DefaultIfEmpty(InstallRecordState.Unreadable)
+                .Catch((Exception _) => Observable.Return(InstallRecordState.Unreadable))
+                .Select(state => (Candidate: c, State: state)))
+            .ToObservable()
+            .Concat()
+            .ToList()
+            .Select(states =>
+            {
+                foreach (var (candidate, state) in states)
+                    SayGovernedProvisionHold(logger, id(candidate), source(candidate), state);
+                return candidates.Where(c => !held.Contains(c)).ToList();
+            });
+    }
+
+    /// <summary>Whether a held candidate's install record exists.</summary>
+    internal enum InstallRecordState
+    {
+        /// <summary>No install record: the package is not on this instance.</summary>
+        Absent,
+
+        /// <summary>An install record exists: something other than the seed installed it.</summary>
+        Installed,
+
+        /// <summary>The record could not be read: held and said, as if absent.</summary>
+        Unreadable,
+    }
+
+    /// <summary>The line a governed-provision hold is said with, by the state of the candidate's
+    /// install record: Warning for a package that is not installed (or unknown), Debug for one that
+    /// is installed. Pure.</summary>
+    /// <param name="state">The install record's state.</param>
+    internal static LogLevel GovernedProvisionHoldLevel(InstallRecordState state) =>
+        state == InstallRecordState.Installed ? LogLevel.Debug : LogLevel.Warning;
+
+    private static void SayGovernedProvisionHold(ILogger? logger, string id, string source, InstallRecordState state)
+    {
+        if (GovernedProvisionHoldLevel(state) == LogLevel.Debug)
+        {
+            logger?.LogDebug(
+                "[DefaultInstall] {Id} from {Source} is covered only by a whole-source pattern and is "
+                + "already installed outside the seed (a governed provision, or before the hold existed) — "
+                + "the seed leaves it alone; the update lane keeps it current.", id, source);
+            return;
+        }
+        logger?.LogWarning(
             "[DefaultInstall] HELD {Id} from {Source}: newly listed and covered only by a whole-source "
             + "pattern. It is available but NOT installed — provision it through a governed "
             + "package.provision activity, or name it in PluginCatalog:InstallByDefault.",
-            candidate.Package.Id, candidate.Package.Source ?? candidate.Source.Name);
-        return true;
+            id, source);
     }
 
     /// <summary>
@@ -1489,7 +1585,7 @@ public sealed class InstanceAutoRegistrationService(
             .Concat((ledger.Skipped ?? ImmutableList<DefaultInstallSkip>.Empty).Select(s => s.Package))
             .ToImmutableHashSet(StringComparer.Ordinal);
 
-    /// <summary>The hold's decision (<see cref="HeldForGovernedProvision"/>), over its four facts. Pure.</summary>
+    /// <summary>The hold's decision (<see cref="WithoutGovernedProvisionHolds"/>), over its four facts. Pure.</summary>
     internal static bool HoldsForGovernedProvision(
         bool wildcardOnly, bool reconciled, bool recordedInLedger, bool freshInstance) =>
         wildcardOnly && !reconciled && !recordedInLedger && !freshInstance;
@@ -3861,7 +3957,7 @@ public sealed class InstanceAutoRegistrationService(
 
         /// <summary>
         /// Whether ONLY a whole-source pattern (<c>Source/*</c>) selected it — see
-        /// <see cref="HeldForGovernedProvision"/>, which holds such a package back once the
+        /// <see cref="WithoutGovernedProvisionHolds"/>, which holds such a package back once the
         /// instance has been seeded.
         /// </summary>
         public bool WildcardOnly { get; init; }
