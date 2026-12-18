@@ -286,8 +286,15 @@ public static class NodeMenuItemsExtensions
             // On a person's root it is the person app itself, which opens for its OWNER only
             // (UserNodeType.OwnSettings) — so the entry is gated on ownership, not on Update
             // (which an admin may also hold), and the menu never offers a page that refuses.
-            var settings = MeshNodeLayoutAreas.GetSettingsMenuItem(menuPath,
-                isProtectedRoot && !PersonApp.IsOwnRoot(menuPath, viewerId) ? Permission.None : perms);
+            var ownerGatedPerms = isProtectedRoot && !PersonApp.IsOwnRoot(menuPath, viewerId) ? Permission.None : perms;
+
+            // "Share…" — straight to the node's access control, beside Settings… (MeshWeaver#9342).
+            // Same ownership gate as Settings… on a person's root: there it opens the person app's
+            // Sharing tab (PersonApp aliases AccessControl to it), which opens for its owner only.
+            var share = MeshNodeLayoutAreas.GetShareMenuItem(menuPath, ownerGatedPerms);
+            if (share != null) items.Add(share with { Icon = "👥" });
+
+            var settings = MeshNodeLayoutAreas.GetSettingsMenuItem(menuPath, ownerGatedPerms);
             if (settings != null) items.Add(settings with { Icon = "⚙️" });
 
             var recycle = RecycleLayoutArea.GetMenuItem(menuPath, perms);

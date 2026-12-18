@@ -1441,6 +1441,31 @@ public static class MeshNodeLayoutAreas
             { LabelKey = "menu.settings" };
     }
 
+    /// <summary>The node menu's "Share…" entry's identity (see <see cref="GetShareMenuItem"/>).</summary>
+    public const string ShareMenuArea = "Share";
+
+    /// <summary>
+    /// The node menu's "Share…" entry — opens THIS node's access control
+    /// (<c>/{node}/Settings/AccessControl</c>) in one step (MeshWeaver#9342: "«Zugriff geben» ist zu gut
+    /// versteckt" — the only way in was Settings… and then the Access Control tab, which a person who
+    /// had been told the exact click path still could not find). Offered only to a viewer who may
+    /// manage access — <see cref="Permission.Delete"/>, the manage-access permission the
+    /// AccessControl view itself checks — so the entry never opens a page that refuses.
+    /// </summary>
+    /// <param name="hubPath">The node path.</param>
+    /// <param name="perms">The viewer's effective permissions on the node.</param>
+    public static NodeMenuItemDefinition? GetShareMenuItem(string hubPath, Permission perms)
+    {
+        if (!perms.HasFlag(Permission.Delete))
+            return null;
+        // Its own Area id ("Share"), never SettingsArea: the area is the entry's identity for the
+        // menu catalog (Admin/Menu/Node hides by it) and for the renderers' row keys, and a second
+        // "Settings" entry would collide with Settings…. The Href carries the destination.
+        return new("Share…", ShareMenuArea, Order: 44,
+                Href: $"{BuildUrl(hubPath, SettingsArea)}/{SettingsLayoutArea.AccessControlTab}")
+            { LabelKey = "menu.share" };
+    }
+
     /// <summary>
     /// Returns the Threads menu item (always visible).
     /// </summary>
