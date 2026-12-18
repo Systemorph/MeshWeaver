@@ -35,7 +35,8 @@ public record Icon(string Provider, string Id)
     /// TOTAL conversion of the raw string forms an icon field (e.g. <c>MeshNode.Icon</c>) legitimately
     /// holds: inline <c>&lt;svg&gt;</c> markup (<see cref="InlineSvgProvider"/>), an image URL, data
     /// URI or bare image filename such as <c>logo.png</c> (<see cref="UrlProvider"/>, see <see cref="IsImageFileName"/>), or a Fluent UI icon name such as "Document" or "Calendar3Day"
-    /// (<see cref="FluentProvider"/>, spelled as <see cref="IsFluentName"/> says). Any other non-empty value — an emoji or arbitrary text — degrades
+    /// (<see cref="FluentProvider"/>, spelled as <see cref="IsFluentName"/> says, or a lower-case icon name as
+    /// <see cref="IsLowerCaseIconName"/> says). Any other non-empty value — an emoji or arbitrary text — degrades
     /// to <see cref="TextProvider"/> so binding NEVER throws; null/whitespace parses to null.
     /// </summary>
     /// <param name="value">The raw icon string to classify.</param>
@@ -49,9 +50,30 @@ public record Icon(string Provider, string Id)
         if (value.Contains('/') || value.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
             || IsImageFileName(value))
             return new Icon(UrlProvider, value);
-        if (IsFluentName(value))
+        if (IsFluentName(value) || IsLowerCaseIconName(value))
             return new Icon(FluentProvider, value);
         return new Icon(TextProvider, value);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="value"/> is an icon NAME spelled in lower case — <c>sitemap</c>,
+    /// <c>file-text</c>, <c>bar-chart2</c>: ASCII lower-case letters, optionally joined by single
+    /// hyphens to further groups of lower-case letters or digits, at least three characters long.
+    /// Icon libraries and generated metadata spell names this way, and none of them is a glyph a
+    /// reader is meant to see: parsed as TEXT, <c>sitemap</c> rendered as the word itself and ran out
+    /// of the icon holder (MeshWeaver.Plugins#7070). Short codes (<c>v2</c>, <c>ok</c>) stay text.
+    /// The React client mirrors this rule in <c>isLowerCaseIconName</c> / <c>classifyIcon</c>
+    /// (MeshWeaver.Plugins, <c>clients/react/src/controls/iconValue.ts</c>); before that it already
+    /// treated any letters-only word as a name, but a hyphenated one printed as text.
+    /// </summary>
+    /// <param name="value">The candidate name.</param>
+    public static bool IsLowerCaseIconName(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length < 3 || !char.IsAsciiLetterLower(value[0]))
+            return false;
+        var groups = value.Split('-');
+        return groups.All(g => g.Length > 0 && g.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c)))
+               && groups[0].All(char.IsAsciiLetterLower);
     }
 
     /// <summary>The extensions <see cref="IsImageFileName"/> recognizes, lower-case. Immutable.</summary>
