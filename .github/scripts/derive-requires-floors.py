@@ -522,7 +522,7 @@ def code_changes(root, pkgs, point, changed):
 # ─────────────────────────── RULE 3: a dependency in another repository ───────────────────────────
 
 FLEET_UPSTREAMS = ("Systemorph/MeshWeaver.Plugins", "Systemorph/MeshWeaver.Reinsurance",
-                   "Systemorph/MeshWeaver.SocialMedia", "Systemorph/MeshWeaver.Manufacturing",
+                   "Systemorph/MeshWeaver.SocialMedia",
                    "Systemorph/MeshWeaver.Education")
 NODE_TYPE_REF = (re.compile(r'"nodeType"\s*:\s*"([^"]+)"'), re.compile(r"^\s*nodeType:\s*[\"']?([^\s\"']+)"),
                  re.compile(r"^\s*//\s*NodeType:\s*(\S+)"))

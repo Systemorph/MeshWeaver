@@ -183,7 +183,6 @@ PRIVATE_NAMES_ALREADY_PUBLIC = frozenset({
     "Systemorph/MeshWeaver.Education",
     "Systemorph/MeshWeaver.Reinsurance",
     "Systemorph/MeshWeaver.SocialMedia",
-    "Systemorph/MeshWeaver.Manufacturing",
     "Systemorph/MeshWeaver.FundReporting",
     "Systemorph/MeshWeaver.Feedback",
 })
