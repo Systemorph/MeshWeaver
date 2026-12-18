@@ -463,6 +463,27 @@ public class ControlLaneTest(ITestOutputHelper output) : MonolithMeshTestBase(ou
             "an armed lane with no declared event inbox accepts none");
     }
 
+    /// <summary>
+    /// #9540: a store whose create reached no verdict in time (a <see cref="TimeoutException"/> — the
+    /// stalled lifecycle verdict is one by type) was answered as a 422 REFUSAL, though nothing refused
+    /// the event and whether it lands later is unknown. It is an availability answer (503) the sender
+    /// retries. Controls: an existing inbox node is still a replay, and any other fault still refuses.
+    /// </summary>
+    [Fact]
+    public void AStalledStore_IsUnavailable_NotRefused()
+    {
+        var stalled = ControlLaneEvents.ReceiptForStoreFault(
+            new TimeoutException("CreateNode of 'X/_Inbox/e' reached no verdict within 30s: it was still waiting at stage 'write'."),
+            "e1");
+        stalled.Verdict.Should().Be(ControlLaneVerdict.Unavailable, "a stall is not a refusal");
+        stalled.StatusCode.Should().Be(503);
+        stalled.RequestId.Should().Be("e1");
+
+        var other = ControlLaneEvents.ReceiptForStoreFault(new InvalidOperationException("validator said no"), "e2");
+        other.Verdict.Should().Be(ControlLaneVerdict.Refused, "a genuine store fault still refuses");
+        other.StatusCode.Should().Be(422);
+    }
+
     private Task<ControlLaneReceipt> Forward(ControlLaneEvent evt, CancellationToken ct) =>
         ControlLaneClient.Forward(Mesh, evt, Endpoint)
             .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
