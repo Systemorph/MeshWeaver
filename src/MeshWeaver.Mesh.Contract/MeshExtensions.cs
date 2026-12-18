@@ -873,6 +873,8 @@ public static class MeshExtensions
         {
             (CreateStageWrite, StoreWriteTurnState.Started) =>
                 "the store lane had started the insert and it did not finish in time — it may still commit, so read the target before retrying",
+            (CreateStageWrite, StoreWriteTurnState.LeafReturned) =>
+                "the store lane's insert had already RETURNED (the row may be committed) - what held this create past its deadline ran AFTER the insert, inside the lane's turn: the change-feed publish and the rest of the create's chain, not the store - read the target before retrying",
             (CreateStageWrite, StoreWriteTurnState.NotQueued) =>
                 "the write never reached a store write lane — it parked before the store, or the store has no lane",
             (CreateStageWrite, _) =>

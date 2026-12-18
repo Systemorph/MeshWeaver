@@ -169,6 +169,7 @@ public class AnalysisControlsTest(ITestOutputHelper output) : HubTestBase(output
     [InlineData("Acme/Deal/Layer1", "/Acme/Deal/Layer1")]
     [InlineData("/Acme/Deal/Layer1", "/Acme/Deal/Layer1")]
     [InlineData("https://example.com/x", "https://example.com/x")]
+    [InlineData("http://example.com/x", "http://example.com/x")]
     [InlineData("  Acme/Deal  ", "/Acme/Deal")]
     public void Tower_band_href_is_normalized_to_a_navigable_target(string input, string expected)
         => TowerControl.NavigableHref(input).Should().Be(expected);
@@ -179,6 +180,34 @@ public class AnalysisControlsTest(ITestOutputHelper output) : HubTestBase(output
     [InlineData("   ")]
     public void Tower_band_without_href_renders_unlinked(string? input)
         => TowerControl.NavigableHref(input).Should().BeNull();
+
+    /// <summary>
+    /// A band href never becomes script or a jump to another host (#9065): only site paths and
+    /// http(s) URLs survive; every other scheme, a protocol-relative <c>//host</c>, and the
+    /// backslash/control-character spellings browsers normalise into <c>//host</c> render unlinked.
+    /// </summary>
+    [Theory]
+    [InlineData("javascript:alert(1)")]
+    [InlineData("JAVASCRIPT:alert(1)")]
+    [InlineData("javascript://ignored/%0Aalert(1)")]
+    [InlineData(" javascript:alert(1)")]
+    [InlineData("data:text/html,<script>alert(1)</script>")]
+    [InlineData("vbscript:msgbox(1)")]
+    [InlineData("//evil.example/x")]
+    [InlineData("/\\evil.example/x")]
+    [InlineData("/\n/evil.example/x")]
+    [InlineData("/\t/evil.example/x")]
+    [InlineData("Acme\\Deal")]
+    public void Tower_band_with_an_unsafe_href_renders_unlinked(string input)
+        => TowerControl.NavigableHref(input).Should().BeNull();
+
+    /// <summary>The UML diagram shares the same validation: a script href draws an unlinked box.</summary>
+    [Theory]
+    [InlineData("javascript:alert(1)")]
+    [InlineData("//evil.example/x")]
+    [InlineData("data:text/html,x")]
+    public void Uml_class_with_an_unsafe_href_renders_unlinked(string input)
+        => UmlClassDiagramControl.LinkOf(new UmlClass("c", "C") { Href = input }).Should().BeNull();
 
     #endregion
 
