@@ -1919,10 +1919,25 @@ public sealed class InstanceAutoRegistrationService(
         var plan = catalog.Select(p => p.Refusal?.InstancePlan)
             .FirstOrDefault(p => !string.IsNullOrWhiteSpace(p)) ?? PlanUnknown;
 
+        // 🚨 A bare pre-install id is qualified against EVERY mount by the deployment renderer
+        // (DeploymentPortalConfig.InstallPatterns: `Essentials` → `Plugins/Essentials`,
+        // `Satellite/Essentials`, …), because only the catalog knows which source carries it. The
+        // declared requirement is the PACKAGE, so one qualification the listing carries (not refused)
+        // satisfies the others: they are not "NOT installed". Measured on the company instance
+        // (MeshWeaver.Plugins#7772): 26 false Errors per boot (13 packages × 2 sources that do not
+        // carry them) while the default-install ledger recorded no failure at all.
+        var listedElsewhere = named.Where(IsExact).Where(SourceConfigured)
+            .Where(e => catalog.Any(p => !p.IsRefused && e.Matches(p.Source ?? "", p.Id)))
+            .Select(e => e.PackageId)
+            .ToHashSet(StringComparer.Ordinal);
+
         var reported = new List<PluginGrantEntry>();
         foreach (var entry in named.Where(IsExact).Where(SourceConfigured).Distinct())
         {
             var listed = catalog.Where(p => entry.Matches(p.Source ?? "", p.Id)).ToList();
+            if (listed.Count == 0 || listed.All(p => p.IsRefused))
+                if (listedElsewhere.Contains(entry.PackageId))
+                    continue;
             if (listed.Count == 0)
             {
                 logger.LogError(NamedEntryNotListedTemplate,
