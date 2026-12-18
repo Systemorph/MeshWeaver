@@ -110,6 +110,29 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
     }
 
     /// <summary>
+    /// Withdraws a LIVE tombstone on <paramref name="path"/> — one no durable write has superseded — because
+    /// the path turned out to be still SERVED after its delete committed (a read-only provider's original
+    /// under a deleted writable override, #9095). A superseded tombstone is left alone: a re-create already
+    /// made the path live again, and the delete stays on record so <see cref="IsRecreatedAt"/> can still
+    /// recognise that re-create's version rewind.
+    /// </summary>
+    /// <param name="path">The path whose tombstone is withdrawn.</param>
+    /// <returns><c>true</c> when a live tombstone was removed.</returns>
+    public bool Withdraw(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+            return false;
+        while (_deleted.TryGetValue(path, out var current))
+        {
+            if (current.SupersededAtVersion is not null)
+                return false;
+            if (_deleted.TryRemove(new KeyValuePair<string, Tombstone>(path, current)))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Records that a durable write landed on <paramref name="path"/> at <paramref name="version"/>
     /// AFTER its delete — the tombstone is superseded: the address is no longer "gone for good"
     /// (<see cref="IsDeleted"/> / <see cref="IsRecentlyDeleted"/> turn <c>false</c>) while the delete
