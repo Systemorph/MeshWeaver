@@ -64,6 +64,22 @@ public static class NodeTypeLayoutAreas
     /// </summary>
     public const string ProgressArea = "Progress";
 
+    /// <summary>
+    /// The areas a NodeType definition node's OWN page serves (<see cref="AddNodeTypeView"/>, plus the
+    /// framework <c>$</c> areas every node carries). Navigation's type-node un-shadowing
+    /// (<c>PathResolutionService.RewriteTypeNodeShadow</c>) hands <c>/{parent}/{Type}/{rest}</c> to the
+    /// PARENT so a parent area named like the type keeps working — but a <c>{rest}</c> naming one of
+    /// THESE areas belongs to the type node itself: its side menu links there (Configuration, Data
+    /// model, Releases, Instances, the Sources/Tests trees). Re-parenting those turned every link but
+    /// Overview into a 404 on the parent (MeshWeaver#9415: <c>/{type}/$Model</c>).
+    /// </summary>
+    public static readonly System.Collections.Immutable.ImmutableHashSet<string> OwnAreas =
+        System.Collections.Immutable.ImmutableHashSet.Create(StringComparer.Ordinal,
+            OverviewArea, ConfigurationArea, HubConfigViewArea, HubConfigEditArea, ReleasesArea,
+            CodeArea, ProgressArea, SearchArea,
+            MeshNodeLayoutAreas.DataArea, MeshNodeLayoutAreas.SchemaArea, MeshNodeLayoutAreas.ModelArea,
+            MeshNodeLayoutAreas.ContentArea);
+
     // Data keys for data section
     private const string CodeNodesDataId = "codeNodes";
 
