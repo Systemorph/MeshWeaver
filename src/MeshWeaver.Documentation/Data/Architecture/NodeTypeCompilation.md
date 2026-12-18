@@ -406,8 +406,9 @@ floor and no live compile owns it (the same `CompileOwnerIsLive` read — a Runn
 activity owns it however long it runs) it raises ONE release request on the own record (Warning
 `[AbandonedInFlightWatchdog]`). Everything after that is the path above: settle `Unavailable` with
 its reason, then dispatch through the one `Pending` door; the watchdog writes no status itself. It
-stops after three raises per activation without a settled status in between, at Error, so a compile
-that dies every time is not re-run every ten minutes forever. Pinned by
+stops after three raises per activation without the type reaching `Ok` in between (the `Unavailable`
+settle a raise itself causes does not count), at Error, so a compile that dies every time is not
+re-run every ten minutes forever. Pinned by
 `AnAbandonedInFlightCompileIsRedispatchedWithoutARequestTest` (negative control: without the
 watchdog the abandoned scenario times out at `Compiling`). Not established by that change: what
 abandons the compile in the first place.

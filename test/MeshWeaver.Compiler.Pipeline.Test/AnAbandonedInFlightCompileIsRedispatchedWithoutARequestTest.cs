@@ -83,7 +83,8 @@ public class AnAbandonedInFlightCompileIsRedispatchedWithoutARequestTest(ITestOu
                     && d.LastCompileStartedAt > wedgedAt
                     && d.LastReleaseRequestHandledAt > wedgedAt,
                 "an abandoned in-flight status must be settled and re-dispatched with no release request", ct);
-        node.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)!.LatestAssemblyPath.Should().NotBeNull();
+        node.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)?.LatestAssemblyPath
+            .Should().NotBeNull("the re-dispatched compile published a build");
     }
 
     [Fact(Timeout = 120_000)]
@@ -184,7 +185,8 @@ public class AnAbandonedInFlightCompileIsRedispatchedWithoutARequestTest(ITestOu
                     && d.LatestAssemblyPath is not null
                     && d.LastReleaseRequestHandledAt >= requestedAt,
                 "the creation's own release request must be handled before the scenario starts", ct);
-        var settled = node.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)!;
+        var settled = node.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)
+            ?? throw new InvalidOperationException("the matched node carries a NodeTypeDefinition");
         // The first compile's activity must have FINISHED, or it is a live owner of the wedge below.
         if (settled.LastCompilationActivityPath is { } firstActivity)
             await Mesh.GetMeshNodeStream(firstActivity).Should().Within(60.Seconds())

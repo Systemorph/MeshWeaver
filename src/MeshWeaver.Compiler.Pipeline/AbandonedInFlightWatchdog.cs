@@ -38,13 +38,14 @@ public sealed record AbandonedInFlightWatchdogOptions(TimeSpan Interval)
 /// the proven #8568 path: the release watcher settles the abandoned status <c>Unavailable</c> with its
 /// reason and dispatches the request through the one <c>Pending</c> door. Nothing here writes a status.</para>
 ///
-/// <para>Bounded: at most <see cref="MaxRaisesPerActivation"/> raises per hub activation without a
-/// settled status in between, so a compile that dies every time is retried a few times and then said at
-/// Error, never re-run every floor forever.</para>
+/// <para>Bounded: at most <see cref="MaxRaisesPerActivation"/> raises per hub activation without the
+/// type reaching <c>Ok</c> in between. The <c>Unavailable</c> settle a raise itself causes does NOT reset
+/// the count — that is the watchdog's own effect, not a compile that finished — so a compile that dies
+/// every time is retried a few times and then said at Error, never re-run every floor forever.</para>
 /// </summary>
 public static class AbandonedInFlightWatchdog
 {
-    /// <summary>Raises per activation without an intervening settled status before the watchdog stops.</summary>
+    /// <summary>Raises per activation without the type reaching <c>Ok</c> in between before the watchdog stops.</summary>
     public const int MaxRaisesPerActivation = 3;
 
     /// <summary>
@@ -76,13 +77,13 @@ public static class AbandonedInFlightWatchdog
             hub,
             () => ownStream
                 .Select(node => node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions))
-                .Where(def => def is not null)
+                .OfType<NodeTypeDefinition>()
                 // A new in-flight episode (or its end) restarts the clock; unrelated writes to the record
                 // (source versions, adoption stamps) do not.
-                .DistinctUntilChanged(def => (def!.CompilationStatus, def.LastCompileStartedAt, def.LastReleaseRequestHandledAt))
+                .DistinctUntilChanged(def => (def.CompilationStatus, def.LastCompileStartedAt, def.LastReleaseRequestHandledAt))
                 .Select(def =>
                 {
-                    if (def!.CompilationStatus is not (CompilationStatus.Pending or CompilationStatus.Compiling))
+                    if (def.CompilationStatus is not (CompilationStatus.Pending or CompilationStatus.Compiling))
                     {
                         if (def.CompilationStatus is CompilationStatus.Ok)
                             Interlocked.Exchange(ref raises, 0);
@@ -111,16 +112,18 @@ public static class AbandonedInFlightWatchdog
                             ? Observable.Empty<MeshNode>()
                             : access.RunAsSystem(() => workspace.GetMeshNodeStream().Update(curr =>
                             {
-                                // Re-verify inside the owner's write: the very episode observed, still abandoned.
+                                // Re-verify inside the owner's write: the very episode observed (the same key the
+                                // clock is restarted on), still abandoned.
                                 if (curr.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions) is not { } cur
                                     || cur.CompilationStatus != def.CompilationStatus
                                     || cur.LastCompileStartedAt != def.LastCompileStartedAt
+                                    || cur.LastReleaseRequestHandledAt != def.LastReleaseRequestHandledAt
                                     || StaleSince(cur, now) is null)
                                     return curr;
                                 if (Interlocked.Increment(ref raises) >= MaxRaisesPerActivation)
                                     logger?.LogError(
                                         "[AbandonedInFlightWatchdog] {HubPath}: raised the {Max}th release request for an "
-                                        + "abandoned {Status} status without the type settling in between — the watchdog "
+                                        + "abandoned {Status} status without the type reaching Ok in between — the watchdog "
                                         + "stops for this activation; a Compile or a recycle retries (MeshWeaver#9425)",
                                         hubPath, MaxRaisesPerActivation, cur.CompilationStatus);
                                 logger?.LogWarning(
