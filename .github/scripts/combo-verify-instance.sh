@@ -275,6 +275,14 @@ done
 jq -e '.recorded == true' >/dev/null <"$landed" \
   || fail "the instance answered 200 but did not confirm the verdict was recorded: $(body_of 400 "$landed")"
 note "landed: $(body_of 200 "$landed")"
+# The slot's ledger (section 2a): a GREEN that landed is remembered under its key, so the same
+# verification asked again today is re-landed instead of re-run. Only Green — a Red or a
+# NotVerifiable is always re-examined, because a re-run is how a flaky gate recovers.
+if [ "$KIND" = "Green" ] && [ -n "${COMBO_LEDGER:-}" ] && [ -n "${combo_key:-}" ]; then
+  mkdir -p "$COMBO_LEDGER"
+  cp "$verdict" "$COMBO_LEDGER/$combo_key.json"
+  note "ledger: this Green is remembered under key ${combo_key:0:12} for the rest of the UTC day"
+fi
 
 {
   # shellcheck disable=SC2016  # the backticks are MARKDOWN for the step summary, not a subshell
@@ -318,6 +326,50 @@ case "$KIND" in
 esac
 exit 0
 }
+
+# ── 2a. ALREADY VERIFIED TODAY — RE-LAND, NEVER RE-RUN (2026-12-18) ─────────────────────────
+# 💸 The lane runs after EVERY successful CD run, and CD re-runs one head many times a day (hourly
+# reconciles, dispatches). Measured 2026-12-17 06:20Z → 12-18 06:20Z: 104 combo runs, the busiest
+# main head verified 17 times, each verify slot ~1–33 minutes on a GitHub-hosted runner — and each
+# re-run asked the SAME question (same instance, same candidate, same module combo, same verifier)
+# and landed the same Green again (the landing is an upsert by candidate tag). So a slot now keeps a
+# ledger of the Greens it LANDED (COMBO_LEDGER, an encrypted per-slot actions cache, written by
+# land_verdict) and, when today's key is already in it, re-lands THAT verdict and stops — no image
+# pull, no gate.
+#
+# 🚨 What the key holds, so that "the same question" is exact: the instance's identity (AUDIENCE),
+# the image repository and candidate it would roll to, the verifier's commit (GITHUB_SHA — the tree
+# this run built mw-combo-verify from), the registry sources, the module publications
+# (BAKE_PUBLISH_TARGETS), the UTC DATE (so a remembered Green is at most one day old), and the
+# instance's combo as it answered just now — minus only `readAt` and each git-synced module's
+# `lastSyncedAt`, the two fields that move without anything installed changing. Any other change —
+# a module updated, held, installed or removed, an incomplete combo, a new candidate — is a new key
+# and a full verification.
+# 🚨 Only a GREEN is remembered (land_verdict). A Red or NotVerifiable is always re-examined: a re-run
+# is how a flaky gate recovers, and a streak of NotVerifiable must keep counting.
+# 🚨 The re-landing goes through land_verdict exactly like a fresh verdict, so the instance confirms it
+# carries the verdict (`recorded == true`) or the slot is red — a ledger entry can never stand in for
+# a landing.
+combo_key=""
+if [ -n "${COMBO_LEDGER:-}" ]; then
+  mkdir -p "$COMBO_LEDGER"
+  combo_key=$({
+    printf '%s\n' "combo-ledger-v1" "$AUDIENCE" "$REPO" "$CANDIDATE" "${GITHUB_SHA:-}" \
+      "$(date -u +%F)" "${SOURCES:-}" "${BAKE_PUBLISH_TARGETS:-}"
+    jq -S -c 'del(.readAt) | .modules |= map(if (.gitSync | type) == "object" then .gitSync |= del(.lastSyncedAt) else . end)' <"$combo"
+  } | sha256sum | cut -d' ' -f1)
+  [[ "$combo_key" =~ ^[0-9a-f]{64}$ ]] || fail "the ledger key could not be computed ('$combo_key') — refusing to guess whether this verification already ran."
+  remembered=$COMBO_LEDGER/$combo_key.json
+  if [ -s "$remembered" ] && jq -e '.verdict == "Green" and .candidateTag == $c' --arg c "$CANDIDATE" >/dev/null 2>&1 <"$remembered"; then
+    verdict=$out_dir/combo-verdict-$tag.json
+    cp "$remembered" "$verdict"
+    KIND=Green
+    note "ALREADY VERIFIED TODAY: this slot landed a Green for $CANDIDATE against this exact combo and verifier (key ${combo_key:0:12}) — re-landing that verdict, no gate run."
+    land_verdict
+    fail "land_verdict returned instead of ending the slot — nothing after it may run"  # unreachable unless it stops exiting
+  fi
+  note "ledger: no Green landed today under key ${combo_key:0:12} — verifying."
+fi
 
 # ── 2b. DECIDE BEFORE PAYING (saving R2 of Doc/Architecture/CiProfile2026-11) ────────────────
 # A combo that does not assemble into a gate-runnable root — a module whose ref moved past its
