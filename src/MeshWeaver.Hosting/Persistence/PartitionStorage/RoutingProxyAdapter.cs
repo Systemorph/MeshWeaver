@@ -53,8 +53,8 @@ public sealed class RoutingProxyAdapter : IStorageAdapter
                 var all = providers?.ToList() ?? [];
                 return all.Count == 0
                     ? Observable.Return<bool?>(null)
-                    : Observable
-                        .Merge(all.Select(p =>
+                    : InlineRxOperators
+                        .MergeInline(all.Select(p =>
                             p.PartitionExists(LegacyUserPartitionRepair.LegacyPartition)
                                 .Catch((Exception _) => Observable.Return<bool?>(null))))
                         .ToList()
@@ -125,7 +125,7 @@ public sealed class RoutingProxyAdapter : IStorageAdapter
             ? Observable.Empty<MeshNode>()
             : paths
                 .Select(p => ReadCore(p, options))
-                .Merge()
+                .MergeInline()
                 .Where(node => node is not null)
                 .Select(node => node!);
 

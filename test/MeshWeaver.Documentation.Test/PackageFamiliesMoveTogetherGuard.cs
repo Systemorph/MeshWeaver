@@ -63,6 +63,11 @@ public class PackageFamiliesMoveTogetherGuard
     [
         ("Microsoft.CodeAnalysis.",
             "Roslyn: .Features and .Scripting pin .CSharp and .Common EXACTLY — a split is NU1107"),
+        // 🚨 Not a member despite the prefix: the roslyn-analyzers packages (ids ending in
+        // "Analyzers", e.g. Microsoft.CodeAnalysis.BannedApiAnalyzers, MeshWeaver#9589). They ship on
+        // their own version line (4.14 / 5.6 while the compiler is at 5.9), declare NO package
+        // dependency, and are referenced PrivateAssets="all" — they pin nothing and nothing pins them,
+        // so they cannot split the compiler family. See IsMember.
         ("NuGet.",
             "the NuGet client: Packaging/Protocol/Resolver require Versioning at their own version — a split is NU1605"),
         // 🚨 Aspire is no longer listed: core restores no Aspire package, so its fourteen pins live
@@ -134,6 +139,13 @@ public class PackageFamiliesMoveTogetherGuard
         return $"{label} is SPLIT across {byBase.Count} base versions — {why}\n      {detail}";
     }
 
+    /// <summary>
+    /// Membership of a prefix family. An analyzer-only package (id ending in <c>Analyzers</c>) is not a
+    /// member: it has its own version line and no dependencies (see the remark at <see cref="Families"/>).
+    /// </summary>
+    private static bool IsMember(string prefix, string id) =>
+        id.StartsWith(prefix, StringComparison.Ordinal) && !id.EndsWith("Analyzers", StringComparison.Ordinal);
+
     [Fact]
     public void EveryPinnedFamilyAgreesOnOneBaseVersion()
     {
@@ -142,7 +154,7 @@ public class PackageFamiliesMoveTogetherGuard
 
         foreach (var (prefix, why) in Families)
         {
-            var members = pins.Where(p => p.Id.StartsWith(prefix, StringComparison.Ordinal)).ToList();
+            var members = pins.Where(p => IsMember(prefix, p.Id)).ToList();
             if (SplitOffence($"{prefix}*", members, why) is { } offence) offenders.Add(offence);
         }
 
@@ -174,7 +186,7 @@ public class PackageFamiliesMoveTogetherGuard
 
         foreach (var (prefix, _) in Families)
         {
-            var n = pins.Count(p => p.Id.StartsWith(prefix, StringComparison.Ordinal));
+            var n = pins.Count(p => IsMember(prefix, p.Id));
             Assert.True(n >= 2,
                 $"family '{prefix}*' matched {n} pin(s) — a family the guard cannot see is a family "
                 + "it is not policing. Remove the entry or fix the prefix.");
