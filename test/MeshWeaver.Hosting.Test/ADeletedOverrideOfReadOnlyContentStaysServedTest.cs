@@ -75,6 +75,8 @@ public class ADeletedOverrideOfReadOnlyContentStaysServedTest(ITestOutputHelper 
 
         Registry.IsRecentlyDeleted(path).Should().BeFalse(
             "the shipped original is still served at the path, so no tombstone may hide it");
+        Mesh.ServiceProvider.GetRequiredService<IAddressTombstones>().IsDeleted(path).Should().BeFalse(
+            "the address is not gone for good, so routing must not answer NotFound for it");
         var read = await ReadUntilPresent(path, ct);
         read.Node!.Name.Should().Be("shipped", "the read-only original is what the path serves now");
     }
