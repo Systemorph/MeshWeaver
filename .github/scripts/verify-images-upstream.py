@@ -19,10 +19,14 @@ leg that never got a runner can be absent from the run's job list altogether —
 from __future__ import annotations
 
 import json
+import re
 import sys
+from pathlib import Path
 
 # The legs whose success puts a tag in ACR. `promote` writes every identity tag and pointer; the
-# others push the staging tags promote copies from.
+# others push the staging tags promote copies from. 🚨 Held in LOCKSTEP with `verify-images`' `needs:`
+# in main-cd.yml (minus `gate`) by the self-test: a leg renamed or added there without this list would
+# read 'absent' on every red run and print a false cause line.
 LEGS = ("promote", "portal-image", "portal-image-mirror", "migration-image", "plugin-test-image",
         "core-tests-image", "core-tests-image-mirror")
 
@@ -61,6 +65,12 @@ def self_test() -> int:
          "promote ended 'skipped'"),
     ]
     failures = []
+    # LOCKSTEP: LEGS == verify-images' needs (minus gate) — read from the workflow, never restated.
+    workflow = Path(__file__).resolve().parent.parent / "workflows" / "main-cd.yml"
+    block = re.search(r"^  verify-images:\n(?:    .*\n)*?    needs: \[([^\]]*)\]", workflow.read_text(encoding="utf-8"), re.M)
+    declared = {n.strip() for n in block.group(1).split(",")} - {"gate"} if block else None
+    if declared != set(LEGS):
+        failures.append(f"LEGS {sorted(LEGS)} is out of lockstep with verify-images' needs {sorted(declared or [])}")
     for label, needs, count, first in cases:
         got = upstream_errors(needs)
         if len(got) != count or (first and first not in got[0]):
