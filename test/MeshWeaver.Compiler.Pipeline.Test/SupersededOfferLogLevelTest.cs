@@ -17,9 +17,10 @@ public class SupersededOfferLogLevelTest
 {
     private const string Live = "656d417ce24da342";
 
-    private static NodeTypeDefinition Verified(string? adoptedVersion = "4.5.0", string? adoptedFingerprint = Live) => new()
+    private static NodeTypeDefinition Verified(string? adoptedVersion = "4.5.0", string? adoptedFingerprint = Live,
+        BuildProvenance provenance = BuildProvenance.AdoptedVerified) => new()
     {
-        BuildProvenance = BuildProvenance.AdoptedVerified,
+        BuildProvenance = provenance,
         AdoptedModuleVersion = adoptedVersion,
         AdoptedSourceFingerprint = adoptedFingerprint,
         CurrentSourceFingerprint = Live,
@@ -48,6 +49,23 @@ public class SupersededOfferLogLevelTest
     [Fact]
     public void AdoptedFingerprintDisagreesWithLive_KeepsTheWarning()
         => Assert.False(IsSupersededOffer(Verified(adoptedFingerprint: "05e0244a02cd4108"), "4.4.1", Live));
+
+    /// <summary>Matching fingerprints are not enough: the record must carry the VERIFIED verdict.</summary>
+    [Theory]
+    [InlineData(BuildProvenance.AdoptedUnverified)]
+    [InlineData(BuildProvenance.StaleAdopted)]
+    [InlineData(BuildProvenance.AdoptionRefused)]
+    [InlineData(BuildProvenance.Compiled)]
+    public void NotVerified_EvenWithMatchingFingerprints_KeepsTheWarning(BuildProvenance provenance)
+        => Assert.False(IsSupersededOffer(Verified(provenance: provenance), "4.4.1", Live));
+
+    /// <summary>A version part that is not a plain number (a sign, a space) is undecidable.</summary>
+    [Theory]
+    [InlineData("4.+4.1")]
+    [InlineData("4. 4.1")]
+    [InlineData("4.4.1.0")]
+    public void AnUnparseableOffer_KeepsTheWarning(string offered)
+        => Assert.False(IsSupersededOffer(Verified(), offered, Live));
 
     /// <summary>A compiled build (no adoption recorded) has no adopted version to be older than.</summary>
     [Fact]

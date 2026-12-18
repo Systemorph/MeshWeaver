@@ -968,8 +968,9 @@ public static class PrebuiltAssemblySeeder
 
     /// <summary>
     /// 🚨 MeshWeaver#9045 — whether a fingerprint-mismatched bundle is merely SUPERSEDED: the
-    /// record already serves an adopted build verified on the live sources (its
-    /// <see cref="NodeTypeDefinition.AdoptedSourceFingerprint"/> equals
+    /// record already serves an adopted build VERIFIED on the live sources (its
+    /// <see cref="NodeTypeDefinition.BuildProvenance"/> is <see cref="BuildProvenance.AdoptedVerified"/>
+    /// and its <see cref="NodeTypeDefinition.AdoptedSourceFingerprint"/> equals
     /// <paramref name="liveFingerprint"/>) and the offered bundle's module version is strictly
     /// OLDER than that build's. Such a decline needs no action — the type already runs the newer,
     /// matching build — so it is logged below Warning and without the rebake advice. Pure, so the
@@ -983,7 +984,10 @@ public static class PrebuiltAssemblySeeder
         NodeTypeDefinition observed, string? offeredModuleVersion, string? liveFingerprint)
     {
         ArgumentNullException.ThrowIfNull(observed);
-        if (string.IsNullOrEmpty(liveFingerprint)
+        // VERIFIED is a recorded verdict (BuildProvenance.AdoptedVerified), not inferred from the
+        // fingerprint alone: an adopted-but-unverified or stale-adopted record may still need action.
+        if (observed.BuildProvenance is not BuildProvenance.AdoptedVerified
+            || string.IsNullOrEmpty(liveFingerprint)
             || !string.Equals(observed.AdoptedSourceFingerprint, liveFingerprint, StringComparison.Ordinal))
             return false;
         return CompareVersionCore(offeredModuleVersion, observed.AdoptedModuleVersion) is < 0;
@@ -995,18 +999,22 @@ public static class PrebuiltAssemblySeeder
     {
         static Version? Core(string? v)
         {
-            if (ModuleVersionCompatibility.MajorOf(v) is null)
+            if (v is null || ModuleVersionCompatibility.MajorOf(v) is null)
                 return null;
-            var text = v!.Trim().TrimStart('v', 'V');
+            var text = v.Trim().TrimStart('v', 'V');
             var end = text.IndexOfAny(['-', '+']);
             if (end >= 0)
                 text = text[..end];
             var parts = text.Split('.');
-            if (parts.Length > 3 || parts.Any(p => !int.TryParse(p, System.Globalization.NumberStyles.None,
-                    System.Globalization.CultureInfo.InvariantCulture, out _)))
+            if (parts.Length > 3)
                 return null;
-            int Part(int i) => i < parts.Length ? int.Parse(parts[i], System.Globalization.CultureInfo.InvariantCulture) : 0;
-            return new Version(Part(0), Part(1), Part(2));
+            // Parsed ONCE, with one NumberStyles, so the check and the value cannot drift apart.
+            var numbers = new int[3];
+            for (var i = 0; i < parts.Length; i++)
+                if (!int.TryParse(parts[i], System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out numbers[i]))
+                    return null;
+            return new Version(numbers[0], numbers[1], numbers[2]);
         }
         var l = Core(left);
         var r = Core(right);
