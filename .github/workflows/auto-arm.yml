@@ -179,7 +179,7 @@ jobs:
           GITHUB_OUTPUT="$out" python3 mw-core/.github/scripts/check-review-answered.py \
             --repo "$REPO" --pr "$PR" --disarm-decision --pushed-at "$PUSHED_AT" --head-sha "$HEAD_SHA"
           if grep -qx 'disarm=false' "$out"; then
-            echo "kept: the arm was taken after this push, on this head"
+            echo "kept — the decision's reason is the line above and in the step summary"
             exit 0
           fi
           gh pr merge "$PR" --repo "$REPO" --disable-auto

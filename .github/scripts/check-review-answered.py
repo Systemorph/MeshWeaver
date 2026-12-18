@@ -1525,10 +1525,13 @@ def disarm_decision(pr: dict, events: list | None, pushed_at: str | None,
     armed = [e for e in (events or []) if isinstance(e, dict) and e.get("event") == "auto_merge_enabled"]
     if not armed:
         return True, "armed, but no auto_merge_enabled event was read — an arm of unknown age is taken off"
-    last = armed[-1]
-    at = parse_stamp(last.get("created_at"))
-    if at is None:
-        return True, f"the arm's time {last.get('created_at')!r} is unreadable — taken off"
+    # The LATEST arm by its own stamp, never by list position: nothing here relies on the API's or the
+    # paginator's ordering (#9195 review). One unreadable stamp makes "latest" unknowable — disarm.
+    stamps = [(parse_stamp(e.get("created_at")), e) for e in armed]
+    unreadable = next((e for at, e in stamps if at is None), None)
+    if unreadable is not None:
+        return True, f"the arm's time {unreadable.get('created_at')!r} is unreadable — taken off"
+    at, last = max(stamps, key=lambda pair: pair[0])
     if at > pushed:
         who = ((last.get("actor") or {}).get("login")) or "unknown"
         return False, (f"armed at {last.get('created_at')} by {who}, after the push at {pushed_at} — "
@@ -5042,6 +5045,10 @@ def self_test() -> int:
     dis_case("arm time unreadable -> DISARM", True, dpr(), [ev("yesterday")])
     dis_case("not armed -> nothing to do", False, dpr(armed=False), [ev("2026-11-12T20:41:58Z")])
     dis_case("head moved on -> the newer push decides", False, dpr(head="b" * 40), [ev("2026-11-12T20:41:58Z")])
+    dis_case("re-arm listed FIRST (newest-first read) -> keep", False, dpr(),
+             [ev("2026-11-12T20:48:40Z"), ev("2026-11-12T20:41:58Z")])
+    dis_case("an earlier arm's stamp unreadable -> DISARM", True, dpr(),
+             [ev("garbage"), ev("2026-11-12T20:48:40Z")])
     # ── the REQUIRED verdict (`evaluate`) agrees with the stage gate on generated-only App PRs (Plugins #3044):
     # the reviewer refuses a lock-only pull request, and without this the settle/stamp PRs sat red until a
     # person waived them — main published nothing in between. NEGATIVE CONTROLS: the same refusal on a
