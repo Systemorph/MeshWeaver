@@ -38,6 +38,19 @@ public static class ErrorDigestPayloads
     /// <summary>Longest category / exception type / frame kept in a signature.</summary>
     public const int MaxFieldLength = 200;
 
+    /// <summary>
+    /// <paramref name="code"/> when it is a well-formed exception code — five characters of
+    /// <c>0-9</c> / <c>A-Z</c>, the SQLSTATE alphabet — otherwise <c>null</c>. The filter is what keeps
+    /// the field value-free: a code is a class of failure, never data. Pure.
+    /// </summary>
+    /// <param name="code">The candidate code, in any case.</param>
+    public static string? WellFormedCode(string? code)
+    {
+        if (code is null) return null;
+        var trimmed = code.Trim().ToUpperInvariant();
+        return trimmed.Length == 5 && trimmed.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'Z') ? trimmed : null;
+    }
+
     /// <summary>Serializer options both sides use (Web camelCase).</summary>
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -93,8 +106,8 @@ public static class ErrorDigestPayloads
 /// <summary>
 /// One deduplicated error signature — the unit a digest carries and the unit the registry files.
 /// </summary>
-/// <param name="Signature">Stable hash of (category, event id, template, exception type, top frame)
-/// — <see cref="ErrorSignatureCollector.ComputeSignature"/>. The dedupe key on both sides.</param>
+/// <param name="Signature">Stable hash of (category, event id, template, exception type, top frame, and the exception code when there is one)
+/// — <see cref="ErrorSignatureCollector.ComputeSignature(string, int, string, string?, string?, string?)"/>. The dedupe key on both sides.</param>
 /// <param name="Category">The logger category (the type that logged).</param>
 /// <param name="EventId">The log event id, 0 when none.</param>
 /// <param name="Level"><c>Error</c> or <c>Critical</c>.</param>
@@ -116,9 +129,21 @@ public sealed record ErrorSignature(
     DateTimeOffset FirstSeen,
     DateTimeOffset LastSeen)
 {
+    /// <summary>
+    /// The value-free CODE the logged exception carries, when it carries one — today the SQLSTATE of a
+    /// database exception (<c>DbException.SqlState</c>, e.g. <c>42883</c>, <c>57P01</c>, <c>40P01</c>):
+    /// five characters that tell a transient fault the store adapter already retries from a query
+    /// defect, where the type alone (<c>Npgsql.PostgresException</c>) says neither (MeshWeaver#9678).
+    /// Optional on the wire and an init member, so a receiver that predates it ignores it and a sender
+    /// that predates it simply omits it. Anything that is not a well-formed code is dropped, never
+    /// shipped (<see cref="ErrorDigestPayloads.WellFormedCode"/>).
+    /// </summary>
+    public string? ExceptionCode { get; init; }
+
     /// <summary>The signature with every text field masked and clipped to the contract's lengths.</summary>
     public ErrorSignature Bounded() => this with
     {
+        ExceptionCode = ErrorDigestPayloads.WellFormedCode(ExceptionCode),
         Signature = Clip(Signature, 64),
         Category = Clip(TelemetryRedaction.Mask(Category), ErrorDigestPayloads.MaxFieldLength),
         Level = Clip(Level, 16),
