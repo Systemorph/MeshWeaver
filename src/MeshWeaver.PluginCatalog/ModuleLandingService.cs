@@ -623,6 +623,10 @@ public sealed class ModuleLandingService : IDisposable
 
     private readonly ModuleLogMemo logMemo = new();
 
+    /// <summary>The refusals and hold-backs already reported, so each is logged once per change
+    /// (<see cref="ModuleSetRefusalLogMemo"/>, MeshWeaver#6192).</summary>
+    private readonly ModuleSetRefusalLogMemo refusalLog = new();
+
     /// <summary>Null in production — see the internal constructor.</summary>
     private readonly Action<string>? beforeProjecting;
 
@@ -1084,6 +1088,12 @@ public sealed class ModuleLandingService : IDisposable
             // not have what it needs, and fails at RUN time with nothing pointing back here.
             var unmet = ModuleDependencyFloor.Unmet(installed ?? [], landed);
             var holdBack = ImmutableList<string>.Empty;
+            var transitive = ImmutableList<(string Module, string Dependent)>.Empty;
+            var identity = platform();
+            // #6192 — the dependents this pass JUDGED: only their refusals can be found cleared here.
+            var judged = (installed ?? []).Select(p => p.Id).Where(id => !string.IsNullOrWhiteSpace(id))
+                .ToImmutableHashSet(StringComparer.Ordinal);
+            var none = ImmutableHashSet<string>.Empty;
             if (!unmet.IsEmpty)
             {
                 // A dependent that lands a module HOLDS ITSELF BACK; it does not poison the wave.
@@ -1094,15 +1104,27 @@ public sealed class ModuleLandingService : IDisposable
                 // (a content-only dependent) still refuses, exactly as before.
                 if (unmet.Any(u => string.IsNullOrWhiteSpace(u.DependentModule)))
                 {
-                    foreach (var floor in unmet)
-                        logger?.LogError(
+                    // 🚨 #6192 — ONE report per change, Debug after: a replica held on an older platform
+                    // refuses every wave until it rolls, and the refusal on every wave was ~2,700 error
+                    // lines a day on one instance. A new dependent, requirement, loaded build or platform
+                    // is a new key and is reported at Error again.
+                    var keyed = unmet.Select(u => (Floor: u, Key: ModuleSetRefusalLogMemo.Key(u.Describe(), identity)))
+                        .ToImmutableList();
+                    var news = refusalLog.Advance(ModuleSetRefusalLogMemo.Refusal,
+                        keyed.Select(k => (k.Key, k.Floor.Dependent)));
+                    refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, judged,
+                        keyed.Select(k => k.Key).ToImmutableHashSet(StringComparer.Ordinal));
+                    foreach (var (floor, key) in keyed)
+                        logger?.Log(ModuleSetRefusalLogMemo.LevelFor(news.Contains(key), LogLevel.Error),
                             "[ModuleSet] NOT proposing the landed module set: {Unmet}", floor.Describe());
-                    throw new InvalidOperationException(
+                    throw new ModuleSetRefusedException(
                         $"Not proposing a module set: {unmet.Count} declared dependency floor(s) are not met "
                         + $"by the modules it would load — {string.Join(" | ", unmet.Select(u => u.Describe()))}. "
                         + "The mesh stays on the set it runs until a wave lands a dependency that satisfies "
-                        + "every floor (MeshWeaver#6067).");
+                        + "every floor (MeshWeaver#6067).",
+                        repeat: news.IsEmpty);
                 }
+                refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, judged, none);
                 holdBack = unmet.Select(u => u.DependentModule ?? throw new InvalidOperationException("Unmet dependency module name must not be null.")).Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToImmutableList();
                 // Transitive: a held-back module is not what the proposed set loads, so whatever
@@ -1124,17 +1146,41 @@ public sealed class ModuleLandingService : IDisposable
                             continue; // content-only: nothing of it loads in the set
                         heldPackages.Add(record.Id);
                         holdBack = holdBack.Add(record.Module);
-                        logger?.LogWarning(
-                            "[ModuleSet] HOLDING BACK module '{Module}' too — it requires a held-back package.",
-                            record.Module);
+                        transitive = transitive.Add((record.Module, record.Id));
                         grew = true;
                     }
                 }
-                foreach (var floor in unmet)
-                    logger?.LogWarning(
+                // #6192 — the same once-per-change rule as the refusal above: a hold-back stands on
+                // every wave until the dependency lands, and only a change is news.
+                var holdKeys = unmet
+                    .Select(u => (Floor: u, Key: ModuleSetRefusalLogMemo.Key(u.Describe(), identity)))
+                    .ToImmutableList();
+                var transitiveKeys = transitive
+                    .Select(t => (t.Module, t.Dependent,
+                        Key: ModuleSetRefusalLogMemo.Key("transitive:" + t.Module, identity)))
+                    .ToImmutableList();
+                var holdFacts = holdKeys.Select(k => (k.Key, k.Floor.Dependent))
+                    .Concat(transitiveKeys.Select(k => (k.Key, k.Dependent)))
+                    .ToImmutableList();
+                var holdNews = refusalLog.Advance(ModuleSetRefusalLogMemo.HoldBack, holdFacts);
+                refusalLog.Retire(ModuleSetRefusalLogMemo.HoldBack, judged,
+                    holdFacts.Select(f => f.Key).ToImmutableHashSet(StringComparer.Ordinal));
+                foreach (var (module, _, key) in transitiveKeys)
+                    logger?.Log(ModuleSetRefusalLogMemo.LevelFor(holdNews.Contains(key), LogLevel.Warning),
+                        "[ModuleSet] HOLDING BACK module '{Module}' too — it requires a held-back package.",
+                        module);
+                foreach (var (floor, key) in holdKeys)
+                    logger?.Log(ModuleSetRefusalLogMemo.LevelFor(holdNews.Contains(key), LogLevel.Warning),
                         "[ModuleSet] HOLDING BACK module '{Module}' from the proposed set — its floor is not "
                         + "met by the landed set (it joins the wave that lands the dependency): {Unmet}",
                         floor.DependentModule, floor.Describe());
+            }
+            else
+            {
+                // Retires only what this pass JUDGED: the unchecked proposal (a registry publish) judges
+                // no record, and says nothing about whether a refusal still stands.
+                refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, judged, none);
+                refusalLog.Retire(ModuleSetRefusalLogMemo.HoldBack, judged, none);
             }
             // The last boundary: nothing is written until here, so a cancel stops a wave's proposal
             // whole and the mesh stays on the set it runs (the state every caller already handles

@@ -1928,7 +1928,7 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             .Select(_ => Unit.Default)
             .Catch((Exception ex) =>
             {
-                logger.LogWarning(ex,
+                logger.Log(ModuleSetRefusedException.LevelFor(ex, LogLevel.Warning), ex,
                     "[RegistryUpdate] the landing wave completed but its module set could not be "
                     + "proposed — the mesh stays on its current set and the next wave proposes "
                     + "again. Cause: {Cause}", ex.Message);
