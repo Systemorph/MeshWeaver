@@ -312,8 +312,8 @@ public class Activity : ILogger, IDisposable
     /// <summary>
     /// Reactive completion — emits the final <see cref="ActivityLog"/> once the activity
     /// finishes, then completes. Subscribe (compose with .SelectMany/.Subscribe); never bridge
-    /// to a Task and await on a hub action block. Tests bridge at their edge with
-    /// <c>.FirstAsync().ToTask()</c>.
+    /// to a Task and await on a hub action block. Tests bridge at their edge with the one
+    /// sanctioned bridge, <c>.Await(ct)</c> — never <c>.ToTask()</c>.
     /// </summary>
     public IObservable<ActivityLog> Completion => completionSubject.AsObservable();
 

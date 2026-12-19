@@ -71,12 +71,20 @@ public static class AccessControlLayoutArea
     /// <param name="nodePath">The scope the assignment is created at.</param>
     /// <returns>The resolved picker queries.</returns>
     public static string[] RoleQueries(string nodePath)
-        => MeshNodeCollectionAttribute.ResolveQueries(RoleQueryTemplates, nodePath, nodePath);
+        => MeshNodeCollectionAttribute.ResolveQueries(RoleQueryTemplates.Value, nodePath, nodePath);
 
     /// <summary>The <see cref="AccessAssignment.Roles"/> picker templates, read by reflection ONCE (on
-    /// first use of this type) rather than on every dialog open. A missing attribute fails here, by name.</summary>
-    private static readonly string[] RoleQueryTemplates =
-        (typeof(AccessAssignment).GetProperty(nameof(AccessAssignment.Roles))
+    /// first use) rather than on every dialog open. A missing attribute fails at that first use, by name,
+    /// as a plain <see cref="InvalidOperationException"/> — a <see cref="Lazy{T}"/> rather than a static
+    /// initializer, which would wrap it in a <see cref="TypeInitializationException"/> and leave the whole
+    /// type broken for the process (MeshWeaver#9693).</summary>
+    private static readonly Lazy<string[]> RoleQueryTemplates = new(() => ReadRoleQueryTemplates());
+
+    /// <summary>Reads the <see cref="AccessAssignment.Roles"/> picker templates; throws, by name, when the attribute is missing.</summary>
+    /// <param name="property">The property to read; defaults to <see cref="AccessAssignment.Roles"/>.</param>
+    /// <returns>The templates the attribute declares.</returns>
+    internal static string[] ReadRoleQueryTemplates(System.Reflection.PropertyInfo? property = null)
+        => ((property ?? typeof(AccessAssignment).GetProperty(nameof(AccessAssignment.Roles)))
             ?.GetCustomAttributes(typeof(MeshNodeCollectionAttribute), false)
             .OfType<MeshNodeCollectionAttribute>().FirstOrDefault()
          ?? throw new InvalidOperationException(

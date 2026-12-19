@@ -71,6 +71,49 @@ public class ANamedDefaultPackageThatDoesNotInstallIsAnErrorTest
         error.Message.Should().Contain("listing complete: False");
     }
 
+    /// <summary>
+    /// MeshWeaver#9182: when the named entry's OWN source returned no listing, the pass has no
+    /// answer to judge it by. The Error used to say "a declared requirement is NOT installed" for
+    /// every entry of the failed source at once — 13 lines in one burst on an instance where every
+    /// named package was installed. It is a Warning naming the source, and the entry is not reported.
+    /// </summary>
+    [Fact]
+    public void AnEntryWhoseOwnSourceReturnedNoListing_IsAWarningNamingTheSource_NotAnError()
+    {
+        var logger = new RecordingLogger();
+        var named = new[] { Entry("Hosting"), Entry("Store") };
+
+        var reported = InstanceAutoRegistrationService.ReportUnselectedOperatorEntries(
+            logger, named, named, [], Sources, selectedCount: 0, listingComplete: false,
+            failedSources: [Source]);
+
+        reported.Should().BeEmpty("nothing the pass received says the registry does not carry them");
+        logger.Entries.Should().NotContain(e => e.Level >= LogLevel.Error);
+        var warnings = logger.Entries.Where(e => e.Level == LogLevel.Warning).ToList();
+        warnings.Should().HaveCount(2, "one line per named entry of the failed source");
+        warnings.Should().OnlyContain(w => w.Template == InstanceAutoRegistrationService.NamedEntrySourceNotListedTemplate);
+        warnings[0].Message.Should().Contain("Plugins/Hosting");
+        warnings[0].Message.Should().Contain("its source Plugins returned no listing");
+    }
+
+    /// <summary>The suppression is scoped to the failed source: a named entry whose source DID list,
+    /// and does not carry it, is still the Error.</summary>
+    [Fact]
+    public void AnotherSourceFailing_DoesNotSilenceAnEntryWhoseSourceListed()
+    {
+        var logger = new RecordingLogger();
+        var named = new[] { Entry("Hosting"), new PluginGrantEntry { Source = "Education", PackageId = "Course" } };
+
+        var reported = InstanceAutoRegistrationService.ReportUnselectedOperatorEntries(
+            logger, named, named, [Listed("Store")], [Source, "Education"], selectedCount: 1,
+            listingComplete: false, failedSources: ["Education"]);
+
+        reported.Select(e => e.ToString()).Should().Equal(["Plugins/Hosting"]);
+        logger.Entries.Single(e => e.Level == LogLevel.Error).Template
+            .Should().Be(InstanceAutoRegistrationService.NamedEntryNotListedTemplate);
+        logger.Entries.Single(e => e.Level == LogLevel.Warning).Message.Should().Contain("Education/Course");
+    }
+
     [Fact]
     public void EveryNamedEntryThatSelectsNothing_IsReported_NotOnlyWhenNoneMatched()
     {

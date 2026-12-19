@@ -976,6 +976,12 @@ public static class PrebuiltAssemblySeeder
     /// matching build — so it is logged below Warning and without the rebake advice. Pure, so the
     /// rule is pinned by a test rather than read out of an Rx pipeline. Anything it cannot decide
     /// (an unparseable version, no adopted fingerprint) answers <c>false</c>: the Warning stays.
+    ///
+    /// <para>🚨 <b>The comparison is CORE-ONLY</b> (MAJOR.MINOR.PATCH; a pre-release or build suffix is
+    /// cut, not ordered): <c>4.5.1-ci.1</c> offered over an adopted <c>4.5.1</c> compares EQUAL, not
+    /// older, so it keeps the Warning. Deliberate — a pre-release of the adopted version is not an
+    /// older RELEASE, and deciding SemVer pre-release precedence here would pretend to an ordering the
+    /// CI-minted suffixes do not promise. The direction is the safe one: undecided keeps the Warning.</para>
     /// </summary>
     /// <param name="observed">The owner's current definition.</param>
     /// <param name="offeredModuleVersion">The bundle's recorded module version.</param>
@@ -994,14 +1000,19 @@ public static class PrebuiltAssemblySeeder
     }
 
     /// <summary>Compares the numeric MAJOR.MINOR.PATCH cores of two SemVer-ish strings; null when
-    /// either does not parse (a content hash, a word).</summary>
+    /// either does not parse (a content hash, a word). Reads what <see cref="ModuleVersionCompatibility.MajorOf"/>
+    /// reads — surrounding whitespace and a leading <c>v</c> dropped, a <c>-</c>/<c>+</c> suffix cut —
+    /// and parses that ONE text strictly, so a hash (<c>221c6c28…</c>: a letter inside a part) and a
+    /// word answer null here without a separate pre-check (MeshWeaver#9508).</summary>
     private static int? CompareVersionCore(string? left, string? right)
     {
         static Version? Core(string? v)
         {
-            if (v is null || ModuleVersionCompatibility.MajorOf(v) is null)
+            if (string.IsNullOrWhiteSpace(v))
                 return null;
-            var text = v.Trim().TrimStart('v', 'V');
+            var text = v.Trim();
+            if (text[0] is 'v' or 'V')
+                text = text[1..];
             var end = text.IndexOfAny(['-', '+']);
             if (end >= 0)
                 text = text[..end];

@@ -178,6 +178,82 @@ public class NodeFoldersFollowNodeReadTest(ITestOutputHelper output) : MonolithM
         File.Exists(Path.Combine(_root, "images", "fine.txt")).Should().BeTrue();
     }
 
+    /// <summary>
+    /// 🚨 MeshWeaver#9696: the folder rule is decided ON THE DELIVERY, at the owning hub — not only by the
+    /// caller's pre-flight. A write posted straight to the owner (no pre-flight at all: exactly what a
+    /// grant revoked, or a child policy tightened, between the pre-flight and the delivery leaves) by an
+    /// editor of the space into the folder of a child they may not edit is refused there, and nothing
+    /// lands. Before the fix the owner's gate decided Update on the OWNER alone and the bytes were stored.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AWriteStraightToTheOwner_IntoTheFolderOfANodeTheEditorMayNotEdit_IsRefusedOnTheDelivery()
+    {
+        var answer = await GetClient()
+            .SaveContentFile(Space)
+            .To(ContentCollectionsExtensions.DefaultCollectionName, "Secret/direct.txt")
+            .WithAccessContext(As(SpaceEditor))
+            .Post("planted"u8.ToArray())
+            .Timeout(TestTimeouts.Convergence)
+            .Await(TestContext.Current.CancellationToken);
+        Output.WriteLine($"direct into Secret: success={answer.Success} error={answer.Error}");
+
+        answer.Success.Should().BeFalse("Secret's folder is Secret's content, and the owner re-decides it on the delivery");
+        answer.Error.Should().Contain("Access denied").And.Contain("Nothing was written");
+        File.Exists(Path.Combine(_root, "Secret", "direct.txt")).Should().BeFalse("a refused write stores nothing");
+    }
+
+    /// <summary>
+    /// NEGATIVE CONTROL for the delivery-side folder rule: the same editor's direct write, on the same
+    /// path, into a (nested) folder that names no node is stored — so the refusal above is the folder
+    /// rule, not a direct write that could never have landed.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AWriteStraightToTheOwner_IntoAPlainFolder_IsStored()
+    {
+        var answer = await GetClient()
+            .SaveContentFile(Space)
+            .To(ContentCollectionsExtensions.DefaultCollectionName, "images/nested/direct.txt")
+            .WithAccessContext(As(SpaceEditor))
+            .Post("fine"u8.ToArray())
+            .Timeout(TestTimeouts.Convergence)
+            .Await(TestContext.Current.CancellationToken);
+        Output.WriteLine($"direct into images: success={answer.Success} error={answer.Error}");
+
+        answer.Success.Should().BeTrue($"a folder that names no node is the owner's, which the editor may write ({answer.Error})");
+        File.Exists(Path.Combine(_root, "images", "nested", "direct.txt")).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// The <c>content:</c> completion walks the collection judging each level's folders in ONE decision,
+    /// on each folder's own scope (its ancestors were judged on the way down — MeshWeaver#9696): the
+    /// reader is offered no file of <c>Secret</c>, while the insider (the negative control) still is.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ContentCompletion_OffersNoFileOfAnUnreadableNode_ButStillTheInsider()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var reader = await CompleteAs(Reader, ct);
+        reader.Should().Contain(i => i.Contains("a.txt"), "Open is readable");
+        reader.Should().Contain(i => i.Contains("c.txt"), "a plain folder is the owner's");
+        reader.Should().NotContain(i => i.Contains("b.txt"), "Secret's folder is Secret, which the reader cannot read");
+
+        var insider = await CompleteAs(Insider, ct);
+        insider.Should().Contain(i => i.Contains("b.txt"), "the insider reads Secret");
+    }
+
+    private async Task<string[]> CompleteAs(string user, System.Threading.CancellationToken ct)
+    {
+        var delivery = await GetClient()
+            .Observe(new MeshWeaver.Data.Completion.AutocompleteRequest("@content:", Space),
+                o => o.WithTarget(new Address(Space)).WithAccessContext(As(user)))
+            .Take(1)
+            .Timeout(TestTimeouts.Convergence)
+            .Await(ct);
+        var items = (delivery.Message as MeshWeaver.Data.Completion.AutocompleteResponse)?.Items ?? [];
+        Output.WriteLine($"{user}: {string.Join(" | ", items.Select(i => i.InsertText))}");
+        return [.. items.Select(i => i.InsertText)];
+    }
+
     /// <summary>A context that exists but names nobody is the anonymous viewer, never an empty id.</summary>
     [Fact]
     public void ViewerOf_ANamelessCaller_IsAnonymous()
