@@ -347,4 +347,67 @@ public class ErrorSignatureCollectorTest
     {
         public static void Site() => throw new InvalidOperationException("boom");
     }
+
+    // ── The exception's value-free CODE (MeshWeaver#9678) ───────────────────────────────────────
+
+    /// <summary>A provider exception with a SQLSTATE, the shape <c>Npgsql.PostgresException</c> has.</summary>
+    private sealed class FakeDbException(string? sqlState, string message = "operator does not exist", Exception? inner = null)
+        : System.Data.Common.DbException(message, inner)
+    {
+        public override string? SqlState => sqlState;
+    }
+
+    [Fact]
+    public void TheSqlState_TravelsWithTheSignature_AndTwoCodesAtOneSiteAreTwoSignatures()
+    {
+        var (collector, logger) = Tap();
+        logger.LogError(new FakeDbException("42883"), "Query failed at {Path}", "a/b");
+        logger.LogError(new FakeDbException("42883"), "Query failed at {Path}", "c/d");
+        logger.LogError(new FakeDbException("57P01"), "Query failed at {Path}", "e/f");
+
+        var pending = collector.Pending();
+        pending.Should().HaveCount(2, "a query defect and a server restart at one site are two findings");
+        pending.Select(s => s.ExceptionCode).OrderBy(c => c).ToArray().Should().Equal("42883", "57P01");
+        pending.Single(s => s.ExceptionCode == "42883").Count.Should().Be(2);
+
+        var wire = JsonSerializer.Serialize(pending[0].Bounded(), ErrorDigestPayloads.Json);
+        wire.Should().Contain("\"exceptionCode\":\"42883\"");
+    }
+
+    [Fact]
+    public void ASignatureWithoutACode_KeepsTheKeyItAlwaysHad()
+    {
+        var (collector, logger) = Tap();
+        logger.LogError(new InvalidOperationException("boom"), "Worker failed on {Item}", 1);
+
+        var signature = collector.Pending().Single();
+        signature.ExceptionCode.Should().BeNull();
+        signature.Signature.Should().Be(ErrorSignatureCollector.ComputeSignature(
+            signature.Category, signature.EventId, signature.Template, signature.ExceptionType, signature.TopFrame),
+            "every signature already filed must keep its key — no fleet-wide re-filing of code-less errors");
+        ErrorSignatureCollector.ComputeSignature("c", 1, "t", "e", "f", exceptionCode: null)
+            .Should().Be(ErrorSignatureCollector.ComputeSignature("c", 1, "t", "e", "f"));
+        ErrorSignatureCollector.ComputeSignature("c", 1, "t", "e", "f", exceptionCode: "42883")
+            .Should().NotBe(ErrorSignatureCollector.ComputeSignature("c", 1, "t", "e", "f"));
+    }
+
+    [Fact]
+    public void TheCode_IsFoundOnTheInnerAndAggregatedChain_AndNeverAnythingButACode()
+    {
+        ErrorSignatureLoggerProvider.ExceptionCodeOf(
+                new InvalidOperationException("outer", new FakeDbException("40p01")))
+            .Should().Be("40P01", "a wrapped deadlock is still a deadlock");
+        ErrorSignatureLoggerProvider.ExceptionCodeOf(
+                new AggregateException(new TimeoutException(), new FakeDbException("53300")))
+            .Should().Be("53300");
+        ErrorSignatureLoggerProvider.ExceptionCodeOf(new FakeDbException(null)).Should().BeNull(
+            "a connection-level provider exception carries no SQLSTATE");
+        ErrorSignatureLoggerProvider.ExceptionCodeOf(new FakeDbException("user@example.com")).Should().BeNull(
+            "only a five-character code is ever shipped — the field can never carry a value");
+        ErrorSignatureLoggerProvider.ExceptionCodeOf(new InvalidOperationException("no db here")).Should().BeNull();
+        ErrorSignatureLoggerProvider.ExceptionCodeOf(null).Should().BeNull();
+
+        new ErrorSignature("abcdef0123456789", "c", 0, "Error", "t", null, null, 1, T0, T0) { ExceptionCode = "not a code" }
+            .Bounded().ExceptionCode.Should().BeNull("the bound drops a malformed code a sender put on the wire");
+    }
 }
