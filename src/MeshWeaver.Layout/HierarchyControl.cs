@@ -245,20 +245,7 @@ public record HierarchyControl(object Nodes)
     {
         if (IsEmphasis(node, HierarchyEmphasis.Current) || string.IsNullOrWhiteSpace(node.Href))
             return null;
-        var href = node.Href.Trim();
-        // Browsers normalise a backslash to a slash and strip tabs/newlines inside a URL, so
-        // `/\evil.example/x` or `/<newline>/evil.example/x` would become the protocol-relative
-        // `//evil.example/x` — another host. Neither has a place in a mesh path or a URL we link.
-        if (href.Any(c => c == '\\' || char.IsControl(c)))
-            return null;
-        if (href.StartsWith("//", StringComparison.Ordinal))
-            return null;
-        if (href.StartsWith('/'))
-            return href;
-        if (Uri.TryCreate(href, UriKind.Absolute, out var uri) && !href.StartsWith('/'))
-            return uri.Scheme is "http" or "https" ? href : null;
-        // A scheme-like prefix the Uri parser did not accept ("javascript:…") is never a path.
-        return href.Contains(':') ? null : "/" + href;
+        return TowerControl.NavigableHref(node.Href);
     }
 
     /// <summary>Whether <paramref name="node"/> carries <paramref name="emphasis"/> (case-insensitive).</summary>

@@ -11,7 +11,7 @@ namespace MeshWeaver.Mesh;
 /// Pure parent-grouped bottom-up traversal for recursive deletion. Given a
 /// root path, a set of paths to delete, and a per-node delete delegate, walks
 /// the implicit tree depth-first: for each node, fires off each child's
-/// subtree-delete in parallel via <see cref="Observable.Merge{TSource}(System.Collections.Generic.IEnumerable{IObservable{TSource}})"/>,
+/// subtree-delete in parallel via <see cref="InlineRxOperators.MergeInline{TSource}(System.Collections.Generic.IEnumerable{IObservable{TSource}})"/>,
 /// waits for them all to complete, then invokes the delegate for itself.
 ///
 /// <para>The grouping by common parent is implicit in the recursion: siblings
@@ -211,8 +211,8 @@ public static class HierarchicalPathDeletion
 
         var childOps = childLevels.Count == 0
             ? Observable.Return(string.Empty)
-            : Observable
-                .Merge(childLevels.Select(c =>
+            : InlineRxOperators
+                .MergeInline(childLevels.Select(c =>
                     DeleteSubtreeImpl(c, allPaths, deleteOne, deleted)))
                 .LastOrDefaultAsync();
 

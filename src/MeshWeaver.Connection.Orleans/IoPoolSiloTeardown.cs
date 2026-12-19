@@ -81,6 +81,14 @@ public sealed class IoPoolSiloTeardown(
     internal static readonly TimeSpan StackCaptureBudget = TimeSpan.FromSeconds(20);
 
     /// <summary>
+    /// How long the stop lets the hub disposals the grains started finish — their dispose flushes
+    /// write through the lanes this stop disposes (MeshWeaver#9543). A flush is one store write, so
+    /// this is far above what an orderly one needs; past it the stop goes on and names the hubs.
+    /// Test seam (<c>InternalsVisibleTo</c>).
+    /// </summary>
+    internal TimeSpan DisposalBudget { private get; init; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
     /// The stack reader — mesh-scoped (this observer is a silo singleton), holding the DAC pin for the
     /// process. Test seam (<c>InternalsVisibleTo</c>): a reader with no DAC makes every capture fail.
     /// </summary>
@@ -176,17 +184,49 @@ public sealed class IoPoolSiloTeardown(
         // Read off the captured registry — never resolved here (see the type remarks).
         var budget = registry.SiloJoinBudget > TimeSpan.Zero ? registry.SiloJoinBudget : DefaultJoinBudget;
 
-        // Dispose CANCELS every leaf and RETURNS — a live change-feed leaf never completes on its
-        // own, so a wait-without-cancel would burn the budget and then release over live work.
-        // It does not join; Disposed is what completes once the last leaf has unwound.
-        registry.Dispose();
-
-        return registry.Disposed
-            .Timeout(budget)
-            // A timeout means a leaf never unwound. Report it as a failed join rather than faulting:
-            // shutdown must continue, and the log below is the only attribution a later SIGSEGV gets.
-            .Select(_ => true)
-            .Catch<bool, Exception>(_ => Observable.Return(false))
+        // 🚨 THE HUB DISPOSALS FIRST (MeshWeaver#9543). A grain's OnDeactivateAsync starts its
+        // hub's dispose and returns at once, so when the catalog has deactivated every grain their
+        // dispose FLUSHES (the final save of pending state) are still queued on the serial write
+        // lanes. Disposing the registry then refused every one of them ("Write lane … was disposed
+        // before this write's turn") and the pending state was lost — about 33,000 refusals a day on
+        // the control instance, one burst per pod stop. Let the tracked disposals settle, bounded,
+        // while the lanes and pools are still alive; only then cancel and join.
+        return registry.WhenTrackedDisposalsSettled(DisposalBudget)
+            .Do(stillRunning =>
+            {
+                if (stillRunning.Count > 0)
+                    logger.LogError(
+                        "IoPoolSiloTeardown: {Count} hub disposal(s) did not finish within {Budget} — their "
+                        + "dispose flush is refused by the lane disposal that follows and its pending state is "
+                        + "NOT saved: {Owners}",
+                        stillRunning.Count, DisposalBudget,
+                        string.Join(", ", stillRunning.Take(20)) + (stillRunning.Count > 20 ? ", …" : ""));
+            })
+            .SelectMany(_ =>
+            {
+                // Dispose CANCELS every leaf and RETURNS — a live change-feed leaf never completes on
+                // its own, so a wait-without-cancel would burn the budget and then release over live
+                // work. It does not join; Disposed is what completes once the last leaf has unwound.
+                registry.Dispose();
+                return registry.Disposed
+                    .Timeout(budget)
+                    // A timeout means a leaf never unwound. Report it as a failed join rather than
+                    // faulting: shutdown must continue, and the log below is the only attribution a
+                    // later SIGSEGV gets.
+                    .Select(_ => true)
+                    .Catch<bool, Exception>(_ => Observable.Return(false));
+            })
+            .Do(_ =>
+            {
+                // A disposal that registered after the wait closed was waited for by nobody: its
+                // flush may have met a disposed lane. Count it loudly rather than lose it quietly.
+                var late = registry.LateDisposalRegistrations;
+                if (late > 0)
+                    logger.LogError(
+                        "IoPoolSiloTeardown: {Late} hub disposal(s) registered after the stop's wait had "
+                        + "closed — nothing waited for their dispose flush, which may have been refused",
+                        late);
+            })
             .SelectMany(joined => Report(joined, registry, budget))
             .FirstAsync()
             .ObserveCompletion(

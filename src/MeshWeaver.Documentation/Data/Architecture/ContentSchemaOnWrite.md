@@ -216,9 +216,24 @@ The verbs hold the one thing the validator never sees — the caller's RAW keys 
 - **A top-level content key the bound type does not declare is REFUSED**, naming every such key, the
   type and the NodeType, and nothing is written — not even the declared keys beside it. The message
   names the remedy for the stale-type case: recompile the NodeType and recycle it, then retry. It
-  judges only typed content: untyped content (`JsonElement`) keeps every key, a type with
-  `[JsonExtensionData]` keeps unknown keys by design, `$`-prefixed wire metadata is never a member,
-  and nested objects are not descended into.
+  judges only typed content: untyped content (`JsonElement`) keeps every key, `$`-prefixed wire
+  metadata is never a member, and nested objects are not descended into.
+- 🚨 **A `[JsonExtensionData]` round-trip buffer does NOT exempt `create` or `patch`**
+  ([#9406](https://github.com/Systemorph/MeshWeaver/issues/9406)). Every such buffer in the fleet
+  keeps members a NEWER build wrote, and nothing reads it. A key the caller typed lands there and is
+  never shown: an agent created Markdown pages as `{"$type":"MarkdownContent","body":"…"}` (the page
+  could not be displayed) and patched one with `{"content":{"body":"…"}}` (the new text was stored
+  beside the old and never rendered), and both verbs answered success. `update` keeps the
+  exemption: it sends back a whole record, whose buffered members it did not author and must be able
+  to round-trip. Pinned by `MarkdownUnknownContentMemberVerbTest`.
+- **`edit_content` repairs a Markdown page stored before that refusal**
+  ([#9331](https://github.com/Systemorph/MeshWeaver/issues/9331)). A page written without `$type`
+  and with its text under `body` (or `markdown`, `text`) never binds to `MarkdownContent`, so it stays
+  an untyped `JsonElement`, and `edit_content` used to refuse it as "not editable text". It now reads
+  the text from the declared `content` member or from exactly one of those keys (two candidates are
+  refused rather than guessed), applies the anchored edit, and writes the page back TYPED — the text
+  under `content`, the declared members it carried kept — so one edit also makes the page displayable
+  again. Only `Markdown` nodes are read this way. Pinned by `UntypedMarkdownEditContentTest`.
 - **A `patch` that changes nothing answers `No change: <path> (vN)`**, never `Patched:` — the stored
   node and the node the merge would write serialise identically, so nothing is written and the
   version stays. `Patched:` is therefore always a write that landed, with its version delta.

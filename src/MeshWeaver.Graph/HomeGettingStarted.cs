@@ -14,8 +14,10 @@ using Microsoft.Extensions.Logging;
 namespace MeshWeaver.Graph;
 
 /// <summary>
-/// The <b>Getting started</b> guide on the default user home (<c>@@("area/HomeGettingStarted")</c>,
-/// policy <c>home-getting-started-guide</c>): five steps a new user takes — ask the assistant,
+/// The <b>Getting started</b> guide (<c>@@("area/HomeGettingStarted")</c>). The DEFAULT user home no
+/// longer embeds it since 2026-12-17 (owner: <i>"take away the first step from home page of user"</i>;
+/// policy <c>home-getting-started-guide</c> superseded) — the area stays registered for an authored
+/// home that embeds it. Five steps a new user takes — ask the assistant,
 /// open or create a space, install an app from the Store, pin what you use, browse the docs —
 /// with a <b>Hide</b> button that stores the choice on the owner's own <see cref="User"/> node
 /// (<see cref="User.HideGettingStarted"/>).
@@ -159,7 +161,7 @@ public static class HomeGettingStarted
                 $"The getting-started guide on '{host.Hub.Address}' has no node stream to bind to."));
         return ownNode
             .Select(change => StyleFor(change.Value.ContentAs<User>(options)))
-            .StartWith(HiddenStyle)
+            .StartWithInline(HiddenStyle)
             .DistinctUntilChanged();
     }
 

@@ -346,10 +346,33 @@ def resolve_spec(spec: str, nd: Path, root: Path):
     if m:
         val = m.group(1)
         absolute = root / val            # absolute node path (e.g. UWDeepfield/Source)
-        if absolute.is_dir():
+        if _is_dir_case_exact(root, val):
             return absolute
         return nd / val                  # relative to the node (e.g. `Source` → <node>/Source)
     return None
+
+
+def _is_dir_case_exact(root: Path, rel: str) -> bool:
+    """`root / rel` is a directory AND every part of `rel` is spelled there exactly as written.
+
+    🚨 Mesh paths are case-SENSITIVE; a Mac's default file system is not (MeshWeaver#9579). A plain
+    `(root / "Test").is_dir()` is True on APFS whenever the repo has a top-level `test/`, so the
+    ABSOLUTE probe for a node-relative `namespace:Test scope:subtree` took MeshWeaver.Plugins'
+    whole `test/` tree into Store/CouponClaim's unit and reported a false CS8803 locally, while
+    Linux CI (where `<root>/Test` does not exist) fell through to `<node>/Test` and read it clean.
+    Comparing each part against its parent's listing makes the probe answer as Linux does."""
+    cur = root
+    for part in Path(rel).parts:
+        if part in ("", "."):
+            continue
+        try:
+            names = os.listdir(cur)
+        except OSError:
+            return False
+        if part not in names:
+            return False
+        cur = cur / part
+    return cur.is_dir()
 
 
 # ── cross-repository shared source (`shared=@X/…` where X ships from ANOTHER repository) ───────────
@@ -929,6 +952,22 @@ def discover_refs(refs_arg):
 # "fix" source that was never broken. A gate that cannot answer must say so. In CI the set is
 # always complete (ci.yml copies /app/. AND /usr/share/dotnet/shared/.), so this never fires there;
 # it exists for the hand-run that first found #1911.
+def fetch_refs_missing(scripts) -> str | None:
+    """The refusal for `--image` when `fetch-refs.py` is not beside this script, or None (#9033).
+
+    `--image` resolves the reference set through `fetch-refs.py` loaded from THIS script's
+    directory. Core ships it beside compile-check.py; a launcher that fetched compile-check.py ALONE
+    (a satellite's `.platform-scripts/<ref>/`) must fetch it — and the `resolve-platform.py` it
+    loads — the same way. Without this check the run died on a bare FileNotFoundError traceback."""
+    if (scripts / "fetch-refs.py").is_file():
+        return None
+    return (
+        f"error: --image loads fetch-refs.py from {scripts}, and it is not there.\n"
+        "  A launcher that fetched compile-check.py alone must fetch fetch-refs.py and\n"
+        "  resolve-platform.py beside it (core .github/scripts — e.g. `platform-script.py fetch-refs.py`),\n"
+        "  or pass --refs <dir> (build-host-reference-set.py on a Mac, or a fetch-refs.py cache dir).")
+
+
 def short_reference_set_refusal(refs, layout: str, where: str = "the reference set") -> str | None:
     """The message refusing a reference set that cannot answer the question, or None. Pure."""
     if layout == "image" and "System.Private.CoreLib.dll" not in refs:
@@ -942,7 +981,8 @@ def short_reference_set_refusal(refs, layout: str, where: str = "the reference s
             "  fault is a short reference set (#1032, #1911). Refusing to report those as breaks.\n"
             "\n  Refill the cache — fetch-refs.py copies /usr/share/dotnet/shared out of the image\n"
             "  the way ci.yml does:\n"
-            "    python3 scripts/fetch-refs.py --force\n"
+            "    python3 .github/scripts/fetch-refs.py --force   (beside this script; a node repo's\n"
+            "    launcher: its scripts/fetch-refs.py --force)\n"
             "  (a dir filled before #1911 is refilled by itself; --force refills one passed by hand.)")
     if "System.Reactive.dll" not in refs:
         return (
@@ -2198,6 +2238,19 @@ def _self_test() -> int:
     # 🚨 THE CONTROL ARM. A refusal that also fires on a GOOD set is a gate nobody can use: a complete
     # image cache, and the host-SDK core build that legitimately has no shared frameworks, must pass.
     refuses("a complete image cache", complete_image, "image", None)
+    # #9033: --image with no fetch-refs.py beside the script is a NAMED refusal, never a traceback;
+    # with it present there is nothing to refuse.
+    import tempfile as _tempfile
+    with _tempfile.TemporaryDirectory() as _tmp:
+        _dir = Path(_tmp)
+        _msg = fetch_refs_missing(_dir)
+        if _msg is None or "fetch-refs.py" not in _msg or "--refs" not in _msg:
+            failures.append(f"  --image without fetch-refs.py: expected a refusal naming it and --refs, got {_msg!r}")
+        (_dir / "fetch-refs.py").write_text("# stub\n")
+        if fetch_refs_missing(_dir) is not None:
+            failures.append("  --image with fetch-refs.py beside the script must not refuse")
+    if fetch_refs_missing(SCRIPTS) is not None:
+        failures.append(f"  the canonical directory {SCRIPTS} must ship fetch-refs.py beside compile-check.py (#9033)")
     refuses("a core source build (the ref pack is correct there)",
             {"MeshWeaver.Messaging.Hub.dll": "/c/src/X/bin/Release/net11.0/MeshWeaver.Messaging.Hub.dll",
              "System.Reactive.dll": "/c/src/X/bin/Release/net11.0/System.Reactive.dll"},
@@ -2505,6 +2558,7 @@ def _self_test() -> int:
     _self_test_no_temp_leak(failures)
     _self_test_verdict_cache(failures)
     _self_test_upstream_sources(failures)
+    _self_test_case_exact_namespace(failures)
 
     if failures:
         print("✗ compile-check self-test FAILED:")
@@ -2541,6 +2595,29 @@ def _self_test() -> int:
           f"{EXIT_REFUSED_NOTHING_JUDGED} — each with one `REFUSED` line and no GREEN line; a "
           "NodeType-less --modules unit says NOTHING TO COMPILE; GREEN only over a judged count > 0")
     return 0
+
+
+def _self_test_case_exact_namespace(failures: list) -> None:
+    """A node-relative `namespace:Test` must not resolve to a top-level `test/` folder on a
+    case-insensitive file system (MeshWeaver#9579). The fixture is built so the answer is the same
+    on Linux and on a Mac: the probe must say `<node>/Test` on both."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        (root / "test" / "samples").mkdir(parents=True)                 # a lower-case top-level folder
+        (root / "Store" / "CouponClaim" / "Test").mkdir(parents=True)   # the node's own Test/
+        (root / "Shared" / "Source").mkdir(parents=True)
+        nd = root / "Store" / "CouponClaim"
+        got = resolve_spec("namespace:Test scope:subtree", nd, root)
+        if got != nd / "Test":
+            failures.append(f"  case-exact namespace: `namespace:Test` must resolve to the node's own "
+                            f"Test/, never to a top-level `test/` folded onto it; got {got}")
+        got = resolve_spec("namespace:Shared/Source scope:subtree", nd, root)
+        if got != root / "Shared" / "Source":
+            failures.append(f"  case-exact namespace: an exactly-spelled absolute path must still "
+                            f"resolve absolute; got {got}")
+        if _is_dir_case_exact(root, "shared/source"):
+            failures.append("  case-exact namespace: a mis-cased absolute path was accepted")
 
 
 def _self_test_upstream_sources(failures: list) -> None:
@@ -3283,6 +3360,10 @@ def main() -> int:
         if args.refs:
             print("error: --image and --refs name two different reference sets — pass one")
             return refuse(EXIT_USAGE, "--image and --refs were both given")
+        missing = fetch_refs_missing(SCRIPTS)
+        if missing:
+            print(missing)
+            return refuse(EXIT_USAGE, "--image needs fetch-refs.py beside compile-check.py")
         import importlib.util
         spec = importlib.util.spec_from_file_location("fetch_refs", SCRIPTS / "fetch-refs.py")
         fetch_refs = importlib.util.module_from_spec(spec)

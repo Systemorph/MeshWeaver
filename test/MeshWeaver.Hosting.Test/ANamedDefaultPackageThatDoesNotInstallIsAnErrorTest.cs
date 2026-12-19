@@ -190,6 +190,38 @@ public class ANamedDefaultPackageThatDoesNotInstallIsAnErrorTest
         InstanceAutoRegistrationService.UnmatchablePatterns(named, Sources).Should().HaveCount(1);
     }
 
+    /// <summary>
+    /// MeshWeaver.Plugins#7772: the deployment renderer qualifies a bare pre-install id against EVERY
+    /// mount (<c>Essentials</c> → <c>Plugins/Essentials</c>, <c>Satellite/Essentials</c>), so the
+    /// sources that do not carry it are no unmet requirement once one source lists it. The negative
+    /// controls keep the Error where the package really is not offered anywhere, or only refused.
+    /// </summary>
+    [Fact]
+    public void ABareIdQualifiedAgainstEveryMount_IsSatisfiedByTheSourceThatListsIt()
+    {
+        var sources = new[] { Source, "Satellite", "Tenant" };
+        PluginGrantEntry At(string source, string id) => new() { Source = source, PackageId = id };
+        var named = new[]
+        {
+            At(Source, "Essentials"), At("Satellite", "Essentials"), At("Tenant", "Essentials"),
+            At(Source, "Hosting"), At("Satellite", "Hosting"),
+            At(Source, "Billing"), At("Satellite", "Billing"),
+        };
+        var catalog = new[] { Listed("Essentials"), Listed("Store"), Refused("Billing", "pro", "free") };
+
+        var logger = new RecordingLogger();
+        var reported = InstanceAutoRegistrationService.ReportUnselectedOperatorEntries(
+            logger, named, named, catalog, sources, selectedCount: 2, listingComplete: true);
+
+        reported.Select(e => e.ToString()).Should().Equal(
+            ["Plugins/Hosting", "Satellite/Hosting", "Plugins/Billing", "Satellite/Billing"],
+            "Essentials is listed by one of its qualifications; Hosting by none; Billing only refused");
+        logger.Entries.Where(e => e.Level == LogLevel.Error).Should().NotContain(
+            e => e.Message.Contains("Essentials"), "a qualification the listing carries elsewhere is no unmet requirement");
+        logger.Entries.Count(e => e.Template == InstanceAutoRegistrationService.NamedEntryRefusedByPlanTemplate)
+            .Should().Be(1, "the refusal is still said for the source that lists it");
+    }
+
     /// <summary>Captures each record's level, formatted text and structured TEMPLATE — the
     /// template is what the error digest carries to triage, so it is asserted too.</summary>
     private sealed class RecordingLogger : ILogger

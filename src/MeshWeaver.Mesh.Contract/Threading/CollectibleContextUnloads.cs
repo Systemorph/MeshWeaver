@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Reactive;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Mesh.Threading;
 
@@ -91,7 +92,7 @@ public sealed class CollectibleContextUnloads
         var snapshot = pending.Values.Select(r => r.Signal).ToArray();
         return snapshot.Length == 0
             ? Observable.Return(Unit.Default)
-            : snapshot.Merge().IgnoreElements().Concat(Observable.Return(Unit.Default));
+            : snapshot.MergeInline().IgnoreElements().Concat(Observable.Return(Unit.Default));
     });
 
     /// <summary>One retired context's completion.</summary>

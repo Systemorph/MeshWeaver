@@ -59,7 +59,9 @@ public static class AutocompleteSnapshots
                 return grown.Count > cap ? grown.GetRange(0, cap) : grown;
             })
             .Select(list => (IReadOnlyCollection<AutocompleteItem>)list)
-            .StartWith(Empty);
+            // Prepend, not StartWith: StartWith takes Rx's process-wide SystemClock lock per subscription
+            // (MeshWeaver#9589; BannedSymbols.RxProcessWideLock.txt). This assembly cannot see InlineRxOperators.
+            .Prepend(Empty);
 
     /// <summary>
     /// Merge a set of provider snapshots into one: dedup by <see cref="AutocompleteItem.InsertText"/>
@@ -95,7 +97,7 @@ public static class AutocompleteSnapshots
     public static IObservable<IReadOnlyCollection<AutocompleteItem>> Combine(
         IEnumerable<IObservable<IReadOnlyCollection<AutocompleteItem>>> sources, int limit)
     {
-        var seeded = sources.Select(s => s.StartWith(Empty)).ToArray();
+        var seeded = sources.Select(s => s.Prepend(Empty)).ToArray();
         if (seeded.Length == 0)
             return Observable.Return(Empty);
         return Observable.CombineLatest(seeded)

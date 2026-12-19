@@ -728,7 +728,18 @@ def evaluate(pr: dict, reviews: list, comments: list, waiver: Waiver, as_of: str
             # (an empty body) also removes the pending request, and must stay "not a review" (#6336 review).
             # A generated-only head with only the internal reviewer's clean review is NOT OWED for the same
             # reason: there is still nothing to review.
-            if generated and (not_copilot or any(k == "refused" for k, _ in kinds) or (not mine and no_review_coming(pr, as_of))):
+            # A third terminal signal (Plugins#7778): the reviewer's App posted its generated-only exemption on
+            # THIS head — it decided it will not review, so there is nothing to wait for. Only ever together with
+            # `generated` (this gate's own provenance read), never on the run's title alone.
+            exempt = (generated_exempt_run([c for c in check_runs or () if not_after(c.get("completed_at"), as_of)], head)
+                      if generated and head else None)
+            if generated and (not_copilot or exempt is not None or any(k == "refused" for k, _ in kinds)
+                              or (not mine and no_review_coming(pr, as_of))):
+                # The exemption is named only on the branch that acts on it, so no note can claim an
+                # exemption the verdict ignored (#9653 review).
+                if exempt is not None:
+                    notes.append(f"the reviewer's App exempted head {head[:10]}: `{DEGRADATION_CHECK_NAME}` "
+                                 f"\"{GENERATED_EXEMPT_TITLE}\" (check run {exempt.get('id')})")
                 notes.append(f"NOT OWED: {why}. {generated_why} — nothing to review (generated_only)")
             elif granted:
                 notes.append(f"WAIVED: {why}. {message}")
@@ -973,7 +984,8 @@ def reply_age_seconds(stamp: str, now: str | None = None) -> float | None:
 #      is not the neutral "Reviewer unavailable" degradation. That degradation releases the MERGE
 #      gate's review condition (so a down reviewer cannot hold every pull request), but it is not a
 #      review, and arming on it would land an unreviewed change with nobody having decided to —
-#      a person who wants that merges by hand;
+#      a person who wants that merges by hand. Any other newest run must be a REVIEW by the
+#      allow-list `real_review_run`; the red "Review not completed" exit arms nothing;
 #   3. every thread the automatic reviewer opened has a reply from a person (`reviewer_threads`,
 #      the SAME predicate as the merge gate), read from a provably complete listing;
 #   4. (policy `suites-parallel-with-review`) every REQUIRED status check of the base branch has COMPLETED
@@ -1141,6 +1153,29 @@ def real_review_run(check_runs, sha: str) -> dict | None:
     return run if run is not None and run.get("conclusion") in REVIEW_CONCLUSIONS and REVIEW_TITLES.match(title.strip()) else None
 
 
+#: The title of the steward's `internal-review` run on a generated-only App pull request (Plugins
+#: `GeneratedOnlyPullRequest.ExemptTitle`): the reviewer's App has decided, on the same provenance rule
+#: as `generated_only`, that it will NOT review this head. That is a TERMINAL "no review is coming", the
+#: same kind of signal as a refusal — never a review (it is not in REVIEW_TITLES, and never carries).
+GENERATED_EXEMPT_TITLE = "Generated files only — no review owed"
+
+
+def generated_exempt_run(check_runs, sha: str) -> dict | None:
+    """The newest COMPLETED `internal-review` run of the reviewer's App on `sha` that is the steward's
+    generated-only exemption (success, GENERATED_EXEMPT_TITLE); None when there is none. Pure.
+
+    ANY exemption on the head counts, not only the newest run: the exemption is decided on provenance
+    (who wrote which files), which cannot change for a fixed head, so a LATER run of the same App on that
+    head (a 'Review not completed' failure, a degradation) does not undo it (#9653 review).
+
+    Measured (Plugins#7778): on floor-stamp #6721 the steward posted this run 7 s after the pull request
+    opened, the gate did not read it, and the required context sat in the 15-minute review wait."""
+    exemptions = [c for c in internal_review_runs(check_runs, sha)
+                  if c.get("conclusion") == "success"
+                  and (((c.get("output") or {}).get("title") or "").strip() == GENERATED_EXEMPT_TITLE)]
+    return newest_internal_review_run(exemptions, None)
+
+
 def pr_diff_id(files) -> tuple[str | None, str]:
     """(patch-id, '') of a compare's `files`, or (None, why it cannot be fingerprinted). Pure.
 
@@ -1283,6 +1318,14 @@ def arm_readiness(pr: dict, comments: list, check_runs, required=None, head_runs
         return ArmVerdict(False, f"the reviewer was UNAVAILABLE for head {short} (check run {run.get('id')}: \"{title}\") — "
                                  "that is not a review, so auto-merge stays off; merge by hand once someone has reviewed it, "
                                  "or push/re-kick for a real review")
+    # Only a REVIEW counts (`real_review_run`, the allow-list the carry already uses). Any other completed
+    # run, such as the steward's red "Review not completed" exit, is no review and arms nothing. Until
+    # 2026-12-18 this fell through to "reviewed", which is the defect MeshWeaver.Plugins #7322 fixed in its
+    # port (`PrArming.ArmReadiness`): a key-limit outage ended nine heads on that exit, and all nine were armed.
+    if not carried and real_review_run(mine, head) is None:
+        title = ((run.get("output") or {}).get("title") or "").strip()
+        return ArmVerdict(False, f"the newest `{DEGRADATION_CHECK_NAME}` run on head {short} is NOT a review (check run {run.get('id')}: "
+                                 f"{run.get('conclusion')} \"{title}\"), so auto-merge stays off; push or re-kick for a real review round")
     notes = ((carry.why,) if carried else
              (f"`{DEGRADATION_CHECK_NAME}` completed on head {short}: {run.get('conclusion')} "
               f"\"{((run.get('output') or {}).get('title') or '').strip()}\" (check run {run.get('id')})",))
@@ -1498,6 +1541,63 @@ def run_arm_generated(repo: str, number: int) -> int:
     print(f"{'ARM' if arm else 'not armed'} #{number}: {why}")
     _append("GITHUB_OUTPUT", f"arm={'true' if arm else 'false'}\nhead={head}\n")
     _append("GITHUB_STEP_SUMMARY", f"{'✅ arming' if arm else 'ℹ️ not arming'} #{number}: {why}\n")
+    return 0
+
+
+# 🚨 DISARMING ON A PUSH (`--disarm-decision`, called by auto-arm.yml's disarm job — MeshWeaver#9181).
+# A push invalidates the review, so an arm taken on the PREVIOUS head must come off. But the lane runs
+# a minute or so after the push, and an arm taken AFTER the push (an author re-arming the head they
+# just pushed) is not a carry-over: it is a decision about THIS head. Taking it off undid deliberate
+# re-arms and left green pull requests unmerged (measured on two satellite repositories, 2026-11-12).
+# So the lane keeps an arm whose latest `auto_merge_enabled` event is strictly LATER than the push it
+# is reacting to, on the head that push produced. Every doubt — no event found, an unreadable stamp,
+# an equal second, a head that moved — resolves to the SAFE side for that doubt: disarm, except a
+# moved head, whose own push run decides (the per-PR concurrency group keeps the newest run).
+def disarm_decision(pr: dict, events: list | None, pushed_at: str | None,
+                    event_head: str | None) -> tuple[bool, str]:
+    """(disarm, why) for a pull request whose `synchronize` happened at `pushed_at` (the event
+    payload's pull_request.updated_at) and produced `event_head`. Pure."""
+    if not (pr or {}).get("auto_merge"):
+        return False, "not armed — nothing to take off"
+    head = str(((pr.get("head") or {}).get("sha")) or "")
+    if event_head and head and head != event_head:
+        return False, f"the head moved on to {head[:10]} since this push ({event_head[:10]}) — that push's own run decides"
+    pushed = parse_stamp(pushed_at)
+    if pushed is None:
+        return True, f"the push time {pushed_at!r} is unreadable — an arm of unknown age is taken off"
+    armed = [e for e in (events or []) if isinstance(e, dict) and e.get("event") == "auto_merge_enabled"]
+    if not armed:
+        return True, "armed, but no auto_merge_enabled event was read — an arm of unknown age is taken off"
+    # The LATEST arm by its own stamp, never by list position: nothing here relies on the API's or the
+    # paginator's ordering (#9195 review). One unreadable stamp makes "latest" unknowable — disarm.
+    stamps = [(parse_stamp(e.get("created_at")), e) for e in armed]
+    unreadable = next((e for at, e in stamps if at is None), None)
+    if unreadable is not None:
+        return True, f"the arm's time {unreadable.get('created_at')!r} is unreadable — taken off"
+    at, last = max(stamps, key=lambda pair: pair[0])
+    if at > pushed:
+        who = ((last.get("actor") or {}).get("login")) or "unknown"
+        return False, (f"armed at {last.get('created_at')} by {who}, after the push at {pushed_at} — "
+                       f"a decision about this head, not a carry-over; kept")
+    return True, f"armed at {last.get('created_at')}, before the push at {pushed_at} — the review it rode on no longer covers the head"
+
+
+def run_disarm_decision(repo: str, number: int, pushed_at: str | None, event_head: str | None) -> int:
+    """Exit 0 with `disarm=true|false` on $GITHUB_OUTPUT. A failed read decides `disarm=true`: the
+    safe side of a disarm is taking the arm off."""
+    try:
+        gh = Gh(repo)
+        pr = gh.api(f"pulls/{number}")
+        if not isinstance(pr, dict) or pr.get("number") != number:
+            raise ReadError(f"pulls/{number} did not return pull request #{number}")
+        events = gh.api(f"issues/{number}/events?per_page=100", paginate=True) if pr.get("auto_merge") else []
+        disarm, why = disarm_decision(pr, events if isinstance(events, list) else None, pushed_at, event_head)
+    except (ReadError, ApiOutage, KeyError, TypeError, ValueError) as e:
+        disarm, why = True, f"cannot read #{number} ({e}) — taking any arm off"
+        print(f"::warning::{why}")
+    print(f"{'DISARM' if disarm else 'keep'} #{number}: {why}")
+    _append("GITHUB_OUTPUT", f"disarm={'true' if disarm else 'false'}\n")
+    _append("GITHUB_STEP_SUMMARY", f"{'🔓 disarming' if disarm else 'ℹ️ keeping the arm on'} #{number}: {why}\n")
     return 0
 
 
@@ -4748,12 +4848,23 @@ def self_test() -> int:
              [_comment(1, INTERNAL_REVIEWER_USER), _comment(11, INTERNAL_REVIEWER_USER, 1), _comment(12, PERSON, 11)], [_ir()])
     arm_case("review completed, no findings -> ARM", True, _pr(0), [], [_ir()])
     arm_case("findings-conclusion still counts as reviewed once answered -> ARM", True, _pr(2),
-             [_comment(1, INTERNAL_REVIEWER_USER), _comment(11, PERSON, 1)], [_ir(conclusion="failure", title="1 blocking finding")])
+             [_comment(1, INTERNAL_REVIEWER_USER), _comment(11, PERSON, 1)], [_ir(conclusion="failure", title="1 blocking finding(s)")])
     arm_case("a real round after a degradation -> ARM", True, _pr(0), [],
              [_ir(conclusion="neutral", title=DEGRADED_TITLE, crid=940, at="2026-10-04T07:00:00Z"), _ir()])
     arm_case("a degradation after a real round -> no arm", False, _pr(0), [],
              [_ir(at="2026-10-04T07:00:00Z", crid=940), _ir(conclusion="neutral", title=DEGRADED_TITLE)], "UNAVAILABLE")
     arm_case("draft -> no arm (even when reviewed and answered)", False, draft_pr, [], [_ir()], "is a draft")
+    # The steward's red "Review not completed" exit is no review (MeshWeaver.Plugins #7322 fixed the same fall-through in
+    # its port): neither alone, nor as the newest run after a real round, nor with an unknown title.
+    arm_case("FAILED 'Review not completed' exit -> no arm", False, _pr(0), [],
+             [_ir(conclusion="failure", title="Review not completed — the provider key reached its spending limit")], "is NOT a review")
+    arm_case("'Review not completed' after a real round -> no arm", False, _pr(0), [],
+             [_ir(at="2026-10-04T07:00:00Z", crid=940), _ir(conclusion="failure", title="Review not completed — push a new head")],
+             "is NOT a review")
+    arm_case("a completed run with an unknown title -> no arm (allow-list)", False, _pr(0), [],
+             [_ir(title="Something the reviewer never posts")], "is NOT a review")
+    arm_case("a real round after a 'Review not completed' exit -> ARM", True, _pr(0), [],
+             [_ir(conclusion="failure", title="Review not completed — push a new head", crid=940, at="2026-10-04T07:00:00Z"), _ir()])
 
     # ── condition 4 (policy suites-parallel-with-review): reviewed AND answered is not enough — the required
     # suites must be green on the SAME head. Each NO names the context it holds on.
@@ -4873,7 +4984,7 @@ def self_test() -> int:
                [_ir(conclusion="neutral", title="Nothing to review")])
     stage_case("reviewed, no findings -> stage 2", "reviewed", _pr(0), [], [_ir()])
     stage_case("findings answered by a person -> stage 2", "reviewed", _pr(2),
-               [_comment(1, INTERNAL_REVIEWER_USER), _comment(11, PERSON, 1)], [_ir(conclusion="failure", title="1 blocking finding")])
+               [_comment(1, INTERNAL_REVIEWER_USER), _comment(11, PERSON, 1)], [_ir(conclusion="failure", title="1 blocking finding(s)")])
     stage_case("unanswered finding -> held", "unanswered", _pr(1), [_comment(1, INTERNAL_REVIEWER_USER)], [_ir()], says="1 of 1")
     stage_case("unanswered finding after 65 min -> STILL held (no fallback)", "unanswered", _pr(1),
                [_comment(1, INTERNAL_REVIEWER_USER)], [_ir()], now=T_LATE, says="1 of 1")
@@ -4966,15 +5077,41 @@ def self_test() -> int:
              LOCKS, BOT_COMMITS)
     arm_case("head moved while the files were read -> never", False, apr(), LOCKS, BOT_COMMITS, head_after="b" * 40)
     arm_case("head unread after the files -> never", False, apr(), LOCKS, BOT_COMMITS, head_after=None)
+    # ── disarming on a push (`--disarm-decision`, #9181): an arm taken AFTER the push is kept.
+    def dpr(armed=True, head=SHA):
+        return {"number": 9, "head": {"sha": head}, "auto_merge": {"merge_method": "merge"} if armed else None}
+    def ev(at, kind="auto_merge_enabled"):
+        return {"event": kind, "created_at": at, "actor": {"login": "someone"}}
+    PUSH = "2026-11-12T20:48:30Z"
+    def dis_case(name, expect, pr, events, pushed_at=PUSH, event_head=SHA):
+        nonlocal failures
+        got, why = disarm_decision(pr, events, pushed_at, event_head)
+        ok = got is expect
+        failures += 0 if ok else 1
+        print(f"self-test {'ok' if ok else 'FAIL':4} disarm: {name:52} expected={expect} got={got} ({why})")
+    dis_case("arm taken before the push -> DISARM", True, dpr(), [ev("2026-11-12T20:41:58Z")])
+    dis_case("re-armed after the push (#9181) -> keep", False, dpr(),
+             [ev("2026-11-12T20:41:58Z"), ev("2026-11-12T20:41:59Z", "auto_merge_disabled"), ev("2026-11-12T20:48:40Z")])
+    dis_case("armed in the push's own second -> DISARM", True, dpr(), [ev(PUSH)])
+    dis_case("armed, but no enable event read -> DISARM", True, dpr(), [])
+    dis_case("armed, events unread -> DISARM", True, dpr(), None)
+    dis_case("push time unreadable -> DISARM", True, dpr(), [ev("2026-11-12T20:48:40Z")], pushed_at="")
+    dis_case("arm time unreadable -> DISARM", True, dpr(), [ev("yesterday")])
+    dis_case("not armed -> nothing to do", False, dpr(armed=False), [ev("2026-11-12T20:41:58Z")])
+    dis_case("head moved on -> the newer push decides", False, dpr(head="b" * 40), [ev("2026-11-12T20:41:58Z")])
+    dis_case("re-arm listed FIRST (newest-first read) -> keep", False, dpr(),
+             [ev("2026-11-12T20:48:40Z"), ev("2026-11-12T20:41:58Z")])
+    dis_case("an earlier arm's stamp unreadable -> DISARM", True, dpr(),
+             [ev("garbage"), ev("2026-11-12T20:48:40Z")])
     # ── the REQUIRED verdict (`evaluate`) agrees with the stage gate on generated-only App PRs (Plugins #3044):
     # the reviewer refuses a lock-only pull request, and without this the settle/stamp PRs sat red until a
     # person waived them — main published nothing in between. NEGATIVE CONTROLS: the same refusal on a
     # person's lock-only PR, and on an App PR carrying one hand-written file, stays RED (refused).
     LOCK_REFUSAL = ("Copilot wasn't able to review any files in this pull request. Check if the **Files changed** "
                     "in this pull request are included in [default exclusions](https://docs.github.com).")
-    def verdict_case(name, want_green, pr, files, commits, comments=(), want_refused=None, reviews=None, carry=None):
+    def verdict_case(name, want_green, pr, files, commits, comments=(), want_refused=None, reviews=None, carry=None, check_runs=()):
         nonlocal failures
-        v = evaluate(pr, [_review(LOCK_REFUSAL)] if reviews is None else reviews, list(comments), NO_WAIVER, None, (), files, commits,
+        v = evaluate(pr, [_review(LOCK_REFUSAL)] if reviews is None else reviews, list(comments), NO_WAIVER, None, check_runs, files, commits,
                      copilot_carry=carry)
         ok = v.green == want_green and (want_refused is None or bool(v.refused) == want_refused)
         failures += 0 if ok else 1
@@ -4993,6 +5130,37 @@ def self_test() -> int:
     verdict_case("NEGATIVE CONTROL: settle PR opened 1 min ago, nothing requested -> RED (may still be requested)", False,
                  dict(gpr(created=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), requested_reviewers=[]),
                  LOCKS, BOT_COMMITS, want_refused=False, reviews=[])
+    # Plugins#7778: the steward's generated-only exemption on THIS head is terminal — green at the first read,
+    # not after the settle window / the 15-minute wait. NEGATIVE CONTROLS: the same run on a person's PR, on an
+    # App PR with a hand-written file, on ANOTHER head, from another App, or not concluded success.
+    JUST_OPENED = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    EXEMPT = _check_run(conclusion="success", title=GENERATED_EXEMPT_TITLE, crid=7778, sha="a" * 40)
+    verdict_case("settle PR opened 1 min ago, steward's exemption on the head -> GREEN at once (Plugins#7778)", True,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, want_refused=False, reviews=[],
+                 check_runs=[EXEMPT])
+    verdict_case("floor stamp, steward's exemption, requested_reviewers unread -> GREEN at once", True,
+                 gpr(created=JUST_OPENED), FLOOR, BOT_COMMITS, want_refused=False, reviews=[], check_runs=[EXEMPT])
+    verdict_case("steward's exemption, then a LATER failed internal-review run on the same head -> still GREEN", True,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, want_refused=False, reviews=[],
+                 check_runs=[EXEMPT, _check_run(conclusion="failure", title="Review not completed", crid=7782, sha="a" * 40,
+                                                at="2026-09-14T12:45:00Z")])
+    verdict_case("NEGATIVE CONTROL: a PERSON's lock PR carrying the exemption run -> RED", False,
+                 dict(gpr(user=HUMAN, created=JUST_OPENED), requested_reviewers=[]), LOCKS, [{"author": HUMAN}], reviews=[],
+                 check_runs=[EXEMPT])
+    verdict_case("NEGATIVE CONTROL: App PR with a hand-written file + exemption run -> RED", False,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]),
+                 LOCKS[:1] + [{"filename": "Hosting/Deployment/Source/X.cs", "patch": "+x"}], BOT_COMMITS, reviews=[],
+                 check_runs=[EXEMPT])
+    verdict_case("NEGATIVE CONTROL: exemption run on ANOTHER head -> RED (may still be requested)", False,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, reviews=[],
+                 check_runs=[_check_run(conclusion="success", title=GENERATED_EXEMPT_TITLE, crid=7779, sha="b" * 40)])
+    verdict_case("NEGATIVE CONTROL: exemption title from ANOTHER App -> RED", False,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, reviews=[],
+                 check_runs=[_check_run(app={"slug": "github-actions", "id": 15368}, conclusion="success",
+                                        title=GENERATED_EXEMPT_TITLE, crid=7780, sha="a" * 40)])
+    verdict_case("NEGATIVE CONTROL: exemption title concluded failure -> RED", False,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, reviews=[],
+                 check_runs=[_check_run(conclusion="failure", title=GENERATED_EXEMPT_TITLE, crid=7781, sha="a" * 40)])
     verdict_case("settle PR, no reviewer requested 10+ min after open -> GREEN (no review is coming)", True,
                  dict(gpr(created="2026-10-04T08:00:00Z"), requested_reviewers=[]), LOCKS, BOT_COMMITS, want_refused=False, reviews=[])
     verdict_case("NEGATIVE CONTROL: a PERSON's lock PR, nothing requested for hours -> RED", False,
@@ -6942,6 +7110,9 @@ def _main(argv=None) -> int:
                     help="while the ONLY thing missing is the reviewer's review, re-read for up to this "
                          "many minutes (its own event cannot start a run here — see waiting_would_help), "
                          "then answer RED")
+    ap.add_argument("--disarm-decision", action="store_true",
+                    help="auto-arm.yml: should a push take this pull request's arm off? (an arm taken after the push is kept)")
+    ap.add_argument("--pushed-at", help="--disarm-decision: when the push happened (the synchronize payload's pull_request.updated_at)")
     ap.add_argument("--arm-generated", action="store_true",
                     help="decide whether --pr is a generated-only App pull request that may be armed with no review; "
                          "writes arm=true|false and head=<sha> to $GITHUB_OUTPUT")
@@ -7076,6 +7247,11 @@ def _main(argv=None) -> int:
         return run_stage_advance(args.repo, args.workflow, pr=int(args.pr) if args.pr else None, head_sha=args.head_sha,
                                  sweep=args.sweep, fallback_minutes=args.fallback_minutes,
                                  wait_minutes=max(0, min(args.wait_minutes, 30)))
+    if args.disarm_decision:
+        if not args.pr or args.merge_group_ref or not re.fullmatch(r"[1-9]\d*", args.pr):
+            print("::error::--disarm-decision takes --repo, --pr <number>, --pushed-at and --head-sha")
+            return 2
+        return run_disarm_decision(args.repo, int(args.pr), args.pushed_at, args.head_sha)
     if args.arm_generated:
         if not args.pr or args.merge_group_ref or not re.fullmatch(r"[1-9]\d*", args.pr):
             print("::error::--arm-generated takes --repo and --pr <number> only")

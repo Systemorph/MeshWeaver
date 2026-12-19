@@ -2707,6 +2707,12 @@ jobs:
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/compile-check.py --self-test
 
+    # #9033: compile-check.py --image loads fetch-refs.py from its own directory, so the canonical
+    # ships it beside it — and its resolver-order and refill logic are proven here, offline.
+    - name: "fetch-refs ships beside compile-check and resolves its resolver (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/fetch-refs.py --self-test
+
     # The other half of a cross-repository `shared=@X/…` (Reinsurance PR #343): the lanes stage the
     # upstream package's named subtree FROM ITS SEALED PUBLICATION with this script, and a spec it
     # cannot stage must be RED naming it — proven here offline, on synthetic bundles and a stub registry.
@@ -3004,6 +3010,9 @@ jobs:
     - name: "The arming selection stays inside the line's major (self-test)"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/arm-promoted-set.py --self-test
+    - name: "verify-images names a leg that did not succeed before the ACR answer (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/verify-images-upstream.py --self-test
 
     # The seal-time floor gate node-repo-publish-bake.yml runs before every publication
     # (MeshWeaver.Manufacturing#84): a bundle floor above the portal the set names is refused, and
@@ -3115,6 +3124,16 @@ jobs:
     - name: "A scheduled workflow's red has an audience"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/check-scheduled-lane-reporters.py --root .
+    # ⏱️ A job cut at its timeout-minutes ends `cancelled`, never `failure` (#8994): every ci-failure
+    # ledger reporter fires on a cancelled need while the run is not cancelled, its success twin never
+    # closes on one, and no verdict step reads a cancelled result as "the run was cancelled" without
+    # `job.status`. Self-test first (the pre-fix shapes are its negative controls).
+    - name: "A job cut at its timeout is reported — the gate can fail (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/check-timeout-reported.py --self-test
+    - name: "A job cut at its timeout is reported"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/check-timeout-reported.py --root .
     # 🚨 A FAILING GUARD MUST NOT SKIP THE GUARDS AFTER IT (#4784). `node-repo-validate.yml`'s
     # `validate` job is ~36 independent guards in one step list, and GitHub's implicit step condition
     # is `success()` — so measured on MeshWeaver.SocialMedia#210, one drift red skipped 16 later
@@ -4081,7 +4100,7 @@ jobs:
         private-key: ${{ secrets.FLEET_READER_APP_PRIVATE_KEY }}
         owner: Systemorph
         repositories: >-
-          MeshWeaver,MeshWeaver.Plugins,MeshWeaver.Education,MeshWeaver.Reinsurance,MeshWeaver.SocialMedia,MeshWeaver.Manufacturing,Memex,CreditReRate,DecisionModels
+          MeshWeaver,MeshWeaver.Plugins,MeshWeaver.Education,MeshWeaver.Reinsurance,Memex,CreditReRate,DecisionModels
         permission-contents: read
 
     # PRESENT is not VALID. Prove the capability this gate actually needs — reading each repo —
@@ -4269,7 +4288,7 @@ jobs:
         # must be able to resolve one there. The probe below reads both lists and fails on any
         # repo this mint does not reach.
         repositories: >-
-          MeshWeaver,MeshWeaver.Plugins,MeshWeaver.Education,MeshWeaver.Reinsurance,MeshWeaver.SocialMedia,MeshWeaver.Manufacturing,Memex,CreditReRate,DecisionModels,MeshWeaver.Deploy
+          MeshWeaver,MeshWeaver.Plugins,MeshWeaver.Education,MeshWeaver.Reinsurance,Memex,CreditReRate,DecisionModels,MeshWeaver.Deploy
         permission-contents: read
         permission-pull-requests: read
 
@@ -5621,7 +5640,11 @@ jobs:
   ci-failure:
     name: "main is red: file it, tell the control portal"
     needs: [collect-results]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && failure()
+    # `failure()` never sees a need cut at its timeout-minutes — it ends `cancelled` (#8994,
+    # check-timeout-reported.py). A need cancelled while the RUN was not is red; a cancelled run is not.
+    if: >-
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      && (failure() || (!cancelled() && contains(needs.*.result, 'cancelled')))
     permissions:
       contents: read
       issues: write

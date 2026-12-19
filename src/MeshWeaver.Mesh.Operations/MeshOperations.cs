@@ -2028,7 +2028,7 @@ public partial class MeshOperations
             // this hub has typed the content; the probe below judges the in-mesh case, where the
             // content is still a JsonElement on this hub.
             if (meshNode.Content is { } typedContent
-                && UnknownContentMembers(rawContent, typedContent, hub.JsonSerializerOptions)
+                && UnknownContentMembers(rawContent, typedContent, hub.JsonSerializerOptions, honourRoundTripBuffer: false)
                     is { Count: > 0 } unknownMembers)
                 return Observable.Return(UnknownContentMembersMessage(
                     "create", meshNode.Path, meshNode.NodeType, typedContent.GetType(), unknownMembers));
@@ -2371,7 +2371,7 @@ public partial class MeshOperations
                 // read-back — because the running type was the one compiled BEFORE the fields existed.
                 if (callerDelta["content"] is JsonObject callerContent
                     && partial.Content is { } typedContent
-                    && UnknownContentMembers(callerContent, typedContent, hub.JsonSerializerOptions)
+                    && UnknownContentMembers(callerContent, typedContent, hub.JsonSerializerOptions, honourRoundTripBuffer: false)
                         is { Count: > 0 } unknownMembers)
                     return Observable.Return(UnknownContentMembersMessage(
                         "patch", resolvedPath, existing.NodeType, typedContent.GetType(), unknownMembers));
@@ -2674,8 +2674,81 @@ public partial class MeshOperations
         MarkdownContent md => md.Content,
         CodeConfiguration code => code.Code,
         string s => s,
-        _ => null
+        _ => UntypedMarkdownSource(node)?.Text
     };
+
+    /// <summary>
+    /// The keys an untyped Markdown payload has been measured to carry its text under when it lacks
+    /// the declared <c>content</c> member. <see cref="MarkdownContent"/> refuses to bind such a payload
+    /// (Systemorph/MeshWeaver#4600), so the node stays an untyped <see cref="JsonElement"/> for good.
+    /// </summary>
+    private static readonly string[] LegacyMarkdownBodyKeys = ["body", "markdown", "text"];
+
+    /// <summary>
+    /// Reads the text of a Markdown node whose content arrived UNTYPED — a <see cref="JsonElement"/>
+    /// or <see cref="JsonObject"/> written without <c>$type</c> (Systemorph/MeshWeaver#9331). Such a
+    /// node read as "not editable text" and EditContent refused it, although its text was right there:
+    /// the stored <c>content</c> member, or — for a page created before create refused it — exactly one
+    /// of <see cref="LegacyMarkdownBodyKeys"/>. Answers null for any other node type, for a payload
+    /// that is not an object, and when no key or more than one legacy key carries a string (which one
+    /// is the body would be a guess).
+    /// </summary>
+    /// <param name="node">The node as read.</param>
+    /// <returns>The member that holds the text, the text, and the payload as a mutable object.</returns>
+    internal static (string Key, string Text, JsonObject Payload)? UntypedMarkdownSource(MeshNode node)
+    {
+        if (!string.Equals(node.NodeType, MarkdownNodeType.NodeType, StringComparison.OrdinalIgnoreCase))
+            return null;
+        // Case-insensitive, like the write-back's binding (UntypedMarkdownReadOptions): a member
+        // the binder would accept is found here too, and Remove drops it whatever its casing.
+        var raw = node.Content switch
+        {
+            JsonElement { ValueKind: JsonValueKind.Object } element => element.GetRawText(),
+            JsonObject obj => obj.ToJsonString(),
+            _ => null
+        };
+        if (raw is null
+            || JsonNode.Parse(raw, new JsonNodeOptions { PropertyNameCaseInsensitive = true }) is not JsonObject payload)
+            return null;
+        if (TextMember(payload, "content") is { } declared)
+            return ("content", declared, payload);
+        var legacy = LegacyMarkdownBodyKeys
+            .SelectMany(key => TextMember(payload, key) is { } text ? [(Key: key, Text: text)] : Array.Empty<(string Key, string Text)>())
+            .ToArray();
+        return legacy is [var only] ? (only.Key, only.Text, payload) : null;
+
+        static string? TextMember(JsonObject obj, string key)
+            => obj.TryGetPropertyValue(key, out var value)
+               && value is JsonValue v && v.TryGetValue<string>(out var text)
+                ? text
+                : null;
+    }
+
+    /// <summary>
+    /// Types an untyped Markdown payload to <see cref="MarkdownContent"/> with <paramref name="text"/>
+    /// as its source: the member that held the text is replaced by the declared <c>content</c>, every
+    /// declared member the payload carried (authors, tags, abstract, …) is kept, and anything that
+    /// still does not bind falls back to a record holding only the text — the text is what the edit
+    /// is about, and it must never be lost to a stray member.
+    /// </summary>
+    private static MarkdownContent TypeUntypedMarkdown((string Key, string Text, JsonObject Payload) source, string text)
+    {
+        var payload = source.Payload;
+        payload.Remove(source.Key);
+        payload.Remove("$type");
+        payload["content"] = text;
+        try
+        {
+            return payload.Deserialize<MarkdownContent>(UntypedMarkdownReadOptions)
+                   ?? new MarkdownContent { Content = text };
+        }
+        catch (JsonException)
+        {
+            return new MarkdownContent { Content = text };
+        }
+    }
+
+    private static readonly JsonSerializerOptions UntypedMarkdownReadOptions = new(JsonSerializerDefaults.Web);
 
     /// <summary>
     /// The pure anchored-edit transition (#1716): extracts the text from the LIVE node, verifies
@@ -2704,6 +2777,10 @@ public partial class MeshOperations
         {
             MarkdownContent md => WithRerenderedMarkdown(live, md, newFull),
             CodeConfiguration code => live with { Content = code with { Code = newFull } },
+            // An untyped Markdown payload (#9331) is written back TYPED, its text under the declared
+            // member — so the edit also repairs the page the portal could not display.
+            _ when UntypedMarkdownSource(live) is { } untyped
+                => WithRerenderedMarkdown(live, TypeUntypedMarkdown(untyped, newFull), newFull),
             _ => live with { Content = newFull },
         };
     }
@@ -3156,11 +3233,15 @@ public partial class MeshOperations
                         _ => null
                     };
                     var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
-                    if (sourceConfig == null) return (ContentCollectionConfig?)null;
-                    return sourceConfig.Borrowed(qualifiedCollectionName, targetAddress);
+                    if (sourceConfig == null) return (Config: (ContentCollectionConfig?)null, Owner: resolution.Prefix);
+                    // The node the collection BELONGS to — an inherited Space collection reports the
+                    // Space, whose folders the listing paths are relative to (MeshWeaver#9602).
+                    return (Config: sourceConfig.Borrowed(qualifiedCollectionName, targetAddress),
+                        Owner: sourceConfig.Address?.ToString() ?? resolution.Prefix);
                 })
-                .SelectMany(collectionConfig =>
+                .SelectMany(resolved =>
                 {
+                    var (collectionConfig, collectionOwner) = resolved;
                     if (collectionConfig == null)
                         return Observable.Return($"Error: collection '{collectionName}' not found on '{resolution.Prefix}'.");
                     if (!collectionConfig.IsEditable)
@@ -3170,46 +3251,63 @@ public partial class MeshOperations
                     if (contentService == null)
                         return Observable.Return("Error: content service not configured on the hub.");
 
-                    // Registered here only so the post-upload observers can read the file under the
-                    // qualified name — this hub never WRITES through it.
-                    contentService.AddConfiguration(collectionConfig);
-                    // 🚨 THE WRITE IS DECIDED WHERE IT IS COMMITTED (#6585). The bytes go to the
-                    // OWNING node's hub as the caller, and that hub's inbound gate evaluates Update
-                    // for the caller on the delivery that carries them — the gate every node write
-                    // passes. AuthorizeUpload above is an early answer only: a grant revoked after
-                    // it is refused here, and no path can store bytes without passing the owner.
-                    // A timeout from here on is the WRITE's, never the lookup's — the lookup has answered.
-                    return NamingTimeoutAs(hub.SaveContentFile(resolution.Prefix)
-                            .To(collectionName, filePath)
-                            .WithAccessContext(caller)
-                            .Post(bytes), UploadStep.Write)
-                        .Catch((DeliveryFailureException refused) =>
-                            refused.Failure?.ErrorType == ErrorType.Unauthorized
-                                ? OwnerRefusal(resolution.Prefix, resolvedPath, caller)
-                                    .Select(message => ImportContentResponse.Fail(message))
-                                : Observable.Throw<ImportContentResponse>(refused))
-                        .Select(answer =>
-                        {
-                            if (!answer.Success)
-                                return answer.Error!.StartsWith("Error:", StringComparison.Ordinal)
-                                    ? answer.Error
-                                    : $"Error: {answer.Error}";
-
-                            // Post-upload seam: notify registered observers (e.g. the content-indexing
-                            // pipeline) AFTER the save succeeds. Fire-and-forget — each observer starts its
-                            // own off-band work (an Activity), so the upload response returns immediately
-                            // and indexing never runs inline on this continuation. No-op when no
-                            // observer is registered; ContentCollections itself takes no indexing/AI/pg dep.
-                            hub.RaiseContentUploaded(qualifiedCollectionName, filePath);
-
-                            return ToolAnswerJson.Serialize(new
-                            {
-                                status = "Uploaded",
-                                path = $"{resolution.Prefix}/{collectionName}/{filePath}",
-                                bytes = bytes.Length,
-                            }, hub.JsonSerializerOptions);
-                        });
+                    // 🚨 MeshWeaver#9602: a folder that names a node is THAT node's content. Update on the
+                    // collection's owner does not license writing into a child the caller may not edit (or
+                    // not even read) — every node the file's folders name must grant Update too. A folder
+                    // that names no node inherits the owner's grants, which the pre-flight already decided.
+                    return NodeFolderAccess.MayWrite(hub, collectionOwner, filePath, NodeFolderAccess.ViewerOf(hub, caller))
+                        .SelectMany(mayWrite => mayWrite
+                            ? WriteUpload(resolution, collectionName, filePath, collectionConfig, contentService, qualifiedCollectionName, resolvedPath, bytes, caller)
+                            : Observable.Return(
+                                $"Error: Access denied: the folder of '{filePath}' in collection '{collectionName}' on "
+                                + $"'{resolution.Prefix}' is not writable for you. Nothing was written."));
                 });
+    }
+
+    /// <summary>The committing half of <see cref="SaveUpload"/>, reached once every gate admitted the write.</summary>
+    private IObservable<string> WriteUpload(
+        AddressResolution resolution, string collectionName, string filePath, ContentCollectionConfig collectionConfig,
+        IContentService contentService, string qualifiedCollectionName, string resolvedPath, byte[] bytes, AccessContext caller)
+    {
+        // Registered here only so the post-upload observers can read the file under the
+        // qualified name — this hub never WRITES through it.
+        contentService.AddConfiguration(collectionConfig);
+        // 🚨 THE WRITE IS DECIDED WHERE IT IS COMMITTED (#6585). The bytes go to the
+        // OWNING node's hub as the caller, and that hub's inbound gate evaluates Update
+        // for the caller on the delivery that carries them — the gate every node write
+        // passes. AuthorizeUpload above is an early answer only: a grant revoked after
+        // it is refused here, and no path can store bytes without passing the owner.
+        // A timeout from here on is the WRITE's, never the lookup's — the lookup has answered.
+        return NamingTimeoutAs(hub.SaveContentFile(resolution.Prefix)
+                .To(collectionName, filePath)
+                .WithAccessContext(caller)
+                .Post(bytes), UploadStep.Write)
+            .Catch((DeliveryFailureException refused) =>
+                refused.Failure?.ErrorType == ErrorType.Unauthorized
+                    ? OwnerRefusal(resolution.Prefix, resolvedPath, caller)
+                        .Select(message => ImportContentResponse.Fail(message))
+                    : Observable.Throw<ImportContentResponse>(refused))
+            .Select(answer =>
+            {
+                if (!answer.Success)
+                    return answer.Error!.StartsWith("Error:", StringComparison.Ordinal)
+                        ? answer.Error
+                        : $"Error: {answer.Error}";
+
+                // Post-upload seam: notify registered observers (e.g. the content-indexing
+                // pipeline) AFTER the save succeeds. Fire-and-forget — each observer starts its
+                // own off-band work (an Activity), so the upload response returns immediately
+                // and indexing never runs inline on this continuation. No-op when no
+                // observer is registered; ContentCollections itself takes no indexing/AI/pg dep.
+                hub.RaiseContentUploaded(qualifiedCollectionName, filePath);
+
+                return ToolAnswerJson.Serialize(new
+                {
+                    status = "Uploaded",
+                    path = $"{resolution.Prefix}/{collectionName}/{filePath}",
+                    bytes = bytes.Length,
+                }, hub.JsonSerializerOptions);
+            });
     }
 
     /// <summary>
@@ -3283,11 +3381,15 @@ public partial class MeshOperations
                         _ => null
                     };
                     var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
-                    if (sourceConfig == null) return (ContentCollectionConfig?)null;
-                    return sourceConfig.Borrowed(qualifiedCollectionName, targetAddress);
+                    if (sourceConfig == null) return (Config: (ContentCollectionConfig?)null, Owner: resolution.Prefix);
+                    // The node the collection BELONGS to — an inherited Space collection reports the
+                    // Space, whose folders the listing paths are relative to (MeshWeaver#9602).
+                    return (Config: sourceConfig.Borrowed(qualifiedCollectionName, targetAddress),
+                        Owner: sourceConfig.Address?.ToString() ?? resolution.Prefix);
                 })
-                .SelectMany(collectionConfig =>
+                .SelectMany(resolved =>
                 {
+                    var (collectionConfig, collectionOwner) = resolved;
                     if (collectionConfig == null)
                         return Observable.Return($"Error: collection '{collectionName}' not found on '{resolution.Prefix}'.");
 
@@ -3308,8 +3410,19 @@ public partial class MeshOperations
                             if (ContentStaging.IsStagingPath(dir))
                                 return Observable.Return($"Error: Folder not found: {dir}");
 
-                            return collection.GetCollectionItems(dir)
+                            // 🚨 MeshWeaver#9602: a folder named after a node the caller may not read is
+                            // not listed, and listing INSIDE one answers like an absent folder — the
+                            // owner's Read decides only the folders that are not nodes.
+                            var viewer = NodeFolderAccess.ViewerOf(hub, caller);
+                            return NodeFolderAccess.IsReadable(hub, collectionOwner, dir, viewer)
+                                .SelectMany(readable => !readable
+                                    ? Observable.Return($"Error: Folder not found: {dir}")
+                                    : collection.GetCollectionItems(dir)
                                 .Where(item => !ContentStaging.IsStagingPath(item.Path?.TrimStart('/')))
+                                .ToList()
+                                .SelectMany(listed => NodeFolderAccess.Filter(hub, collectionOwner,
+                                    listed.ToList(), item => item.Path, viewer, item => item is FileItem))
+                                .SelectMany(listed => listed)
                                 .Select(item => item switch
                                 {
                                     FolderItem f => (object)new { kind = "folder", name = f.Name, path = f.Path, itemCount = f.ItemCount },
@@ -3323,7 +3436,7 @@ public partial class MeshOperations
                                     path = dir,
                                     editable = collectionConfig.IsEditable,
                                     items,
-                                }, hub.JsonSerializerOptions));
+                                }, hub.JsonSerializerOptions)));
                         });
                 });
         })
@@ -3368,6 +3481,9 @@ public partial class MeshOperations
             if (pathList == null || pathList.Count == 0)
                 return Observable.Return("No paths provided.");
 
+            // Captured HERE, on the caller's thread: the content-file fallback posts from a
+            // continuation, where the ambient identity is the delivering thread's (MeshWeaver#6570).
+            var caller = CaptureCaller();
             var perPath = ImmutableList<IObservable<string>>.Empty;
             foreach (var rawPath in pathList)
             {
@@ -3396,9 +3512,15 @@ public partial class MeshOperations
                         // verb's postcondition holds either way), but reporting it as "Deleted:" would
                         // tell an agent that a path it mistyped had been cleaned up. The honest line
                         // is what lets the caller tell a completed delete from a no-op.
-                        .Select(removed => removed
-                            ? $"Deleted: {capturedPath}"
-                            : $"Nothing to delete at {capturedPath}: it was already absent.")
+                        // 🚨 No node is not yet "absent": the path may name a FILE of a node's content
+                        // collection ({node}/{collection}/{file}), which is not a node. Until
+                        // MeshWeaver#9394 such a file was reported "already absent" while it stayed,
+                        // so an agent's clean-up left duplicates behind and believed it had removed them.
+                        .SelectMany(removed => removed
+                            ? Observable.Return($"Deleted: {capturedPath}")
+                            : DeleteContentPath(capturedPath, caller)
+                                .Select(answer => answer
+                                    ?? $"Nothing to delete at {capturedPath}: it was already absent."))
                         .Catch((Exception ex) =>
                         {
                             logger.LogWarning(ex, "Error deleting {Path}", capturedPath);
@@ -3412,6 +3534,82 @@ public partial class MeshOperations
                 .ToList()
                 .Select(lines => string.Join("\n", lines));
         });
+    }
+
+    /// <summary>
+    /// The content-file half of <see cref="Delete(string)"/>, asked only once no NODE was at
+    /// <paramref name="path"/>: when the path resolves to <c>{node}/{collection}/{file-or-folder}</c>,
+    /// the delete is posted to the OWNING node as <see cref="DeleteContentRequest"/>, whose gate decides
+    /// Delete for <paramref name="caller"/>. Emits the answer line, or <c>null</c> when there was
+    /// nothing there either (the caller then reports the path absent).
+    /// </summary>
+    private IObservable<string?> DeleteContentPath(string path, AccessContext caller)
+    {
+        var pathResolver = hub.ServiceProvider.GetService<IPathResolver>();
+        if (pathResolver is null)
+            return Observable.Return<string?>(null);
+        return pathResolver.ResolvePath(path.TrimStart('/')).SelectMany(resolution =>
+        {
+            var parts = ContentDeleteTarget(resolution?.Remainder);
+            if (resolution is null || parts is null)
+                return Observable.Return<string?>(null);
+            var (collection, filePath) = parts.Value;
+            var target = $"{resolution.Prefix}/{collection}/{filePath}";
+            // 🚨 Issued OFF THE ROUTER, as the caller, like Upload's write (#1140, #6585). The timeout
+            // is mandatory: a node hub without content collections never answers.
+            return hub.NodeOperationIssuingHub()
+                .Observe(new DeleteContentRequest(collection, filePath),
+                    o => o.WithTarget((Address)resolution.Prefix).WithAccessContext(caller))
+                .Select(d => d.Message)
+                .Take(1)
+                .Timeout(ContentDeleteTimeout)
+                .Select(answer => answer switch
+                {
+                    DeleteContentResponse { Success: true, ItemsDeleted: > 0 } => $"Deleted content: {target}",
+                    DeleteContentResponse { Success: true } => null,
+                    DeleteContentResponse failed => $"Error: deleting '{target}': {failed.Error}",
+                    _ => null,
+                })
+                .Catch((Exception ex) => ex switch
+                {
+                    // No content collections on that node: no handler answers, so nothing was there.
+                    DeliveryFailureException { Failure.ErrorType: not ErrorType.Unauthorized } => Observable.Return<string?>(null),
+                    // An owner without content collections never answers a content request: there is
+                    // no file there to delete, so the path reads as absent — and the wait is logged.
+                    TimeoutException => Observable.Return<string?>(null)
+                        .Do(_ => logger.LogInformation(
+                            "Delete: {Prefix} did not answer a content delete of {Target} in time; reported absent",
+                            resolution.Prefix, target)),
+                    // 🚨 A refusal names the node only to a caller who may READ it; to anyone else
+                    // the path answers exactly as an absent one does (as Upload's refusal does).
+                    _ when IsAccessDenial(ex) => hub.CheckPermissionOutcome(resolution.Prefix, UserIdOf(caller), MeshWeaver.Mesh.Security.Permission.Read)
+                        .Take(1)
+                        .Timeout(TimeSpan.FromSeconds(10))
+                        .Catch((Exception _) => Observable.Return(MeshWeaver.Mesh.Security.PermissionCheckOutcome.Denied))
+                        .Select(read => read.IsGranted
+                            ? DeleteErrorLine(target, ex as UnauthorizedAccessException
+                                ?? new UnauthorizedAccessException($"user '{UserIdOf(caller)}' lacks Delete permission on '{resolution.Prefix}'", ex))
+                            : null),
+                    _ => Observable.Return<string?>($"Error: deleting '{target}': {ex.Message}"),
+                });
+        });
+    }
+
+    /// <summary>How long the owner of a non-node path gets to answer a content delete.</summary>
+    private static readonly TimeSpan ContentDeleteTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// The collection and the path within it that a resolution remainder names for a content
+    /// delete — <c>{collection}/{path}</c> with a non-empty path — or <c>null</c>. Pure.
+    /// </summary>
+    internal static (string Collection, string Path)? ContentDeleteTarget(string? remainder)
+    {
+        if (string.IsNullOrWhiteSpace(remainder))
+            return null;
+        var parts = remainder.Trim('/').Split('/', 2);
+        if (parts.Length < 2 || parts[0].Length == 0 || string.IsNullOrWhiteSpace(parts[1].Trim('/')))
+            return null;
+        return (parts[0], parts[1].Trim('/'));
     }
 
     /// <summary>
@@ -3775,7 +3973,7 @@ public partial class MeshOperations
 
         // The PROBE's options: the bound type and its serialization configuration (NodeType-specific
         // converters, naming, extension data) belong to the probe hub, not to this facade.
-        return UnknownContentMembersOfType(createdContent, contentType, probeHub.JsonSerializerOptions) is { Count: > 0 } unknown
+        return UnknownContentMembersOfType(createdContent, contentType, probeHub.JsonSerializerOptions, honourRoundTripBuffer: false) is { Count: > 0 } unknown
             ? UnknownContentMembersMessage("create", meshNode.Path, meshNode.NodeType, contentType, unknown)
             : null;
     }
@@ -4159,7 +4357,7 @@ public partial class MeshOperations
 
                         // 4. Gather file bytes OFF the hub (the collections' own IO pools), then
                         //    5. build the ZIP on the pool (pure CPU/memory) — never on the action block.
-                        return GatherContentFiles(targets)
+                        return GatherContentFiles(targets, callerUserId)
                             .SelectMany(files =>
                                 pool.InvokeBlocking(ct => BuildExportZip(root, nodes, files, ct)));
                     });
@@ -4473,7 +4671,7 @@ public partial class MeshOperations
     /// (ancestor) node that reported it.
     /// </summary>
     private IObservable<List<ExportedFile>> GatherContentFiles(
-        IReadOnlyList<(string NodePath, ContentCollectionConfig Config)> targets)
+        IReadOnlyList<(string NodePath, ContentCollectionConfig Config)> targets, string callerUserId)
     {
         var contentService = hub.ServiceProvider.GetService<IContentService>();
         if (contentService is null || targets.Count == 0)
@@ -4493,6 +4691,13 @@ public partial class MeshOperations
                     .SelectMany(collection => collection is null
                         ? Observable.Empty<ExportedFile>()
                         : EnumerateAllFiles(collection, string.Empty)
+                            // 🚨 MeshWeaver#9602: a folder of an inherited or nested collection can be a
+                            // DESCENDANT NODE the caller may not read — its files are not exported with
+                            // the owner's, exactly as the node itself is left out of the node list.
+                            .ToList()
+                            .SelectMany(all => NodeFolderAccess.Filter(hub,
+                                config.Address?.ToString() ?? nodePath, all.ToList(), file => file.Path, callerUserId, _ => true))
+                            .SelectMany(readable => readable)
                             .Where(file => seen.Add((config.BasePath ?? qualified) + "|" + file.Path.TrimStart('/')))
                             .Select(file => collection.GetContentBytes(file.Path)
                                 .Where(bytes => bytes is not null)
@@ -5949,10 +6154,23 @@ public partial class MeshOperations
     /// <returns>The undeclared keys, in the caller's order.</returns>
     internal static IReadOnlyList<string> UnknownContentMembers(
         JsonObject? callerContent, object? typedContent, JsonSerializerOptions options)
+        => UnknownContentMembers(callerContent, typedContent, options, honourRoundTripBuffer: true);
+
+    /// <summary>
+    /// <see cref="UnknownContentMembers(JsonObject?, object?, JsonSerializerOptions)"/>, saying
+    /// whether a <c>[JsonExtensionData]</c> round-trip buffer exempts the type.
+    /// </summary>
+    /// <param name="callerContent">The content keys the caller SENT (not the merged blob).</param>
+    /// <param name="typedContent">The content as deserialised by this hub.</param>
+    /// <param name="options">The hub's serializer options — they define the member names.</param>
+    /// <param name="honourRoundTripBuffer">See <see cref="UnknownContentMembersOfType(JsonObject?, Type, JsonSerializerOptions, bool)"/>.</param>
+    /// <returns>The undeclared keys, in the caller's order.</returns>
+    internal static IReadOnlyList<string> UnknownContentMembers(
+        JsonObject? callerContent, object? typedContent, JsonSerializerOptions options, bool honourRoundTripBuffer)
     {
         if (typedContent is null or JsonElement or JsonNode)
             return [];
-        return UnknownContentMembersOfType(callerContent, typedContent.GetType(), options);
+        return UnknownContentMembersOfType(callerContent, typedContent.GetType(), options, honourRoundTripBuffer);
     }
 
     /// <summary>
@@ -5965,6 +6183,27 @@ public partial class MeshOperations
     /// <returns>The undeclared keys, in the caller's order.</returns>
     internal static IReadOnlyList<string> UnknownContentMembersOfType(
         JsonObject? callerContent, Type contentType, JsonSerializerOptions options)
+        => UnknownContentMembersOfType(callerContent, contentType, options, honourRoundTripBuffer: true);
+
+    /// <summary>
+    /// The same rule, saying whether a <c>[JsonExtensionData]</c> member exempts the type.
+    ///
+    /// <para>🚨 Every such member in the fleet is a ROUND-TRIP buffer: it keeps members a NEWER build
+    /// wrote so an older one does not drop them, and nothing reads it (Systemorph/MeshWeaver#9406).
+    /// A key a caller TYPES on <c>create</c> or <c>patch</c> is not such a member — the buffer stores
+    /// it where no reader looks, so the write answered success for text nobody will ever see
+    /// (<c>{"body":…}</c> on a Markdown page). Those verbs pass <see langword="false"/>.
+    /// <c>update</c> passes <see langword="true"/>: it sends back a whole record, whose buffered
+    /// members it did not author and must be able to round-trip.</para>
+    /// </summary>
+    /// <param name="callerContent">The content keys the caller SENT.</param>
+    /// <param name="contentType">The content type the NodeType binds.</param>
+    /// <param name="options">The hub's serializer options — they define the member names.</param>
+    /// <param name="honourRoundTripBuffer">Whether a type with a <c>[JsonExtensionData]</c> member is
+    /// exempt (every key is kept, so nothing is judged).</param>
+    /// <returns>The undeclared keys, in the caller's order.</returns>
+    internal static IReadOnlyList<string> UnknownContentMembersOfType(
+        JsonObject? callerContent, Type contentType, JsonSerializerOptions options, bool honourRoundTripBuffer)
     {
         if (callerContent is null or { Count: 0 })
             return [];
@@ -5978,9 +6217,11 @@ public partial class MeshOperations
             return [];
         }
         if (typeInfo.Kind != System.Text.Json.Serialization.Metadata.JsonTypeInfoKind.Object
-            || typeInfo.Properties.Any(p => p.IsExtensionData))
+            || (honourRoundTripBuffer && typeInfo.Properties.Any(p => p.IsExtensionData)))
             return [];
+        // The buffer property is never a member on the wire: its entries are flattened into the object.
         var known = typeInfo.Properties
+            .Where(p => !p.IsExtensionData)
             .Select(p => p.Name)
             .ToImmutableHashSet(options.PropertyNameCaseInsensitive
                 ? StringComparer.OrdinalIgnoreCase

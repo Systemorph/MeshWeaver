@@ -100,7 +100,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         MeshNodeStreamHandle handle,
         IObservable<MeshNode> replay,
         IDisposable hydrationSub,
-        IObserver<MeshNode> readers)
+        IObserver<MeshNode> readers,
+        HydrationTerminal hydrationTerminal)
     {
         private readonly object gate = new();
         private int subscribers;
@@ -124,6 +125,19 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
 
         /// <summary>True once the hydration has delivered at least one node.</summary>
         public bool IsResolved { get { lock (gate) return resolved; } }
+
+        /// <summary>
+        /// Claims this entry for retirement (<see cref="RetireEntryOpenedOnDeletedAddress"/>), exclusively
+        /// against the hydration forwarding its terminal (#8962): false when the entry delivered a node,
+        /// or its hydration's terminal already reached the readers, or another retirement holds the claim.
+        /// While the claim is held a terminal from the hydration is withheld, so the deleted incarnation's
+        /// "no node found" cannot end the readers between the eligibility check and the teardown.
+        /// </summary>
+        public bool TryClaimRetirement() => !IsResolved && hydrationTerminal.TryClaimRetirement();
+
+        /// <summary>Gives a retirement claim back when the entry was not retired after all; a terminal the
+        /// hydration raised while the claim was held reaches the readers now.</summary>
+        public void ReleaseRetirementClaim() => hydrationTerminal.ReleaseRetirementClaim();
 
         /// <summary>
         /// Moves every reader still attached to this RETIRED entry onto the path's current entry
@@ -265,6 +279,70 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 evicted = true;
                 return true;
             }
+        }
+    }
+
+    /// <summary>
+    /// The one door through which an entry's hydration hands its TERMINAL (error or completion) to the
+    /// entry's readers, mutually exclusive with a retirement claim (#8962). A recreate retires an entry
+    /// opened on the deleted incarnation only while that entry has neither resolved nor received its
+    /// terminal; without the exclusion, a "no node found" landing between that check and the teardown
+    /// ended the readers with the deleted node's verdict, and the retirement that followed signalled an
+    /// already-terminated subject — the readers stayed ended instead of moving to the recreated node.
+    /// Created BEFORE the hydration subscribes, because a terminal can arrive inside that subscribe.
+    /// </summary>
+    private sealed class HydrationTerminal(IObserver<MeshNode> readers)
+    {
+        private readonly object gate = new();
+        private bool retirementClaimed;
+        private bool terminated;
+        private System.Reactive.Notification<MeshNode>? withheld;
+
+        /// <summary>Forwards the hydration's terminal to the readers — or, while a retirement claim is
+        /// held, withholds it: the retirement owns the readers' ending.</summary>
+        public void Forward(System.Reactive.Notification<MeshNode> terminal)
+        {
+            lock (gate)
+            {
+                if (terminated)
+                    return;
+                if (retirementClaimed)
+                {
+                    withheld ??= terminal;
+                    return;
+                }
+                terminated = true;
+            }
+            terminal.Accept(readers);
+        }
+
+        /// <summary>See <see cref="Entry.TryClaimRetirement"/>.</summary>
+        public bool TryClaimRetirement()
+        {
+            lock (gate)
+            {
+                if (terminated || retirementClaimed)
+                    return false;
+                retirementClaimed = true;
+                return true;
+            }
+        }
+
+        /// <summary>See <see cref="Entry.ReleaseRetirementClaim"/>.</summary>
+        public void ReleaseRetirementClaim()
+        {
+            System.Reactive.Notification<MeshNode>? late;
+            lock (gate)
+            {
+                if (!retirementClaimed)
+                    return;
+                retirementClaimed = false;
+                late = withheld;
+                withheld = null;
+                if (late is not null)
+                    terminated = true;
+            }
+            late?.Accept(readers);
         }
     }
 
@@ -1474,6 +1552,22 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// factory returns — the window in which a change event finds the entry's Lazy not yet created.</summary>
     internal Action<string>? EntryFactoryOpenedForTest { get; set; }
 
+    /// <summary>Test seam: runs when an entry's hydration raises its terminal, before it is forwarded to
+    /// (or withheld from) the readers (#8962).</summary>
+    internal Action<string>? HydrationTerminalForTest { get; set; }
+
+    /// <summary>Test seam: runs once a retirement has claimed a stale entry and before it tears it down —
+    /// the window in which the deleted incarnation's terminal used to reach the readers first (#8962).</summary>
+    internal Action<string>? RetirementClaimedForTest { get; set; }
+
+    /// <summary>Test seams: run on a retired reader's lane right before and right after it re-attaches to
+    /// the path's current entry — the window in which a cache disposal used to hand the reader its
+    /// terminal off the release lane (#8962).</summary>
+    internal Action<string>? ReattachStartingForTest { get; set; }
+
+    /// <inheritdoc cref="ReattachStartingForTest"/>
+    internal Action<string>? ReattachDoneForTest { get; set; }
+
     /// <summary>The terminal a read of <paramref name="path"/> receives once the cache is disposed.</summary>
     private static ObjectDisposedException DisposedRead(string path) =>
         new(nameof(MeshNodeStreamCache),
@@ -1553,15 +1647,31 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             // reader (the frozen-compile symptom: 30 × ~1.4s ≈ 42s). Reads are reactive end-to-end
             // — the handle replays the node the instant it resolves; a genuinely missing node
             // propagates OnError to subscribers immediately rather than after a polling budget.
+            //
+            // The hydration's TERMINAL goes through HydrationTerminal, never straight into the subject:
+            // a retirement that has claimed the entry owns its readers' ending (#8962).
+            var hydrationTerminal = new HydrationTerminal(synced);
+            var hydration = System.Reactive.Observer.Create<MeshNode>(
+                synced.OnNext,
+                error =>
+                {
+                    HydrationTerminalForTest?.Invoke(p);
+                    hydrationTerminal.Forward(System.Reactive.Notification.CreateOnError<MeshNode>(error));
+                },
+                () =>
+                {
+                    HydrationTerminalForTest?.Invoke(p);
+                    hydrationTerminal.Forward(System.Reactive.Notification.CreateOnCompleted<MeshNode>());
+                });
             IDisposable hydrationSub;
             if (accessService is not null)
             {
                 using (accessService.SwitchAccessContext(MeshNodeCacheIdentity.Context))
-                    hydrationSub = ((IObservable<MeshNode>)handle).Subscribe(synced);
+                    hydrationSub = ((IObservable<MeshNode>)handle).Subscribe(hydration);
             }
             else
             {
-                hydrationSub = ((IObservable<MeshNode>)handle).Subscribe(synced);
+                hydrationSub = ((IObservable<MeshNode>)handle).Subscribe(hydration);
             }
             // Storm-breaker bookkeeping: a lightweight second observer on the SAME
             // ReplaySubject (opens NO additional upstream). A node that actually
@@ -1603,7 +1713,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             // replays a terminal to late subscribers, so an error landing between
             // the hydration subscribe above and this attach is still observed.
             var disposal = new System.Reactive.Disposables.CompositeDisposable(hydrationSub);
-            var entry = new Entry(handle, inner.AsObservable(), disposal, synced)
+            var entry = new Entry(handle, inner.AsObservable(), disposal, synced, hydrationTerminal)
             {
                 OpenedOnDeletedAddress = openedOnDeletedAddress,
             };
@@ -1680,7 +1790,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         Observable.Create<MeshNode>(observer =>
         {
             var link = new SerialDisposable();
-            Attach(path, observer, link);
+            Attach(path, observer, link, reattach: false);
             return link;
         });
 
@@ -1692,11 +1802,13 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// reader) and keep the retired attachment. Each attempt fills only its own slot, and a slot the
     /// link already replaced disposes its attachment the moment it is filled.
     /// </summary>
-    private void Attach(string path, IObserver<MeshNode> observer, SerialDisposable link)
+    /// <param name="reattach">True when a RETIRED reader is being moved (off the retiring turn, on its
+    /// own lane); false for the reader's own subscribe call.</param>
+    private void Attach(string path, IObserver<MeshNode> observer, SerialDisposable link, bool reattach)
     {
         var slot = new SingleAssignmentDisposable();
         link.Disposable = slot;
-        slot.Disposable = AttachToCurrentEntry(path, observer, link);
+        slot.Disposable = AttachToCurrentEntry(path, observer, link, reattach);
     }
 
     /// <summary>
@@ -1704,7 +1816,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// <see cref="SharedView"/>). <paramref name="link"/> holds the attachment; a retired entry
     /// replaces it with a new one, and disposing the link ends whichever is current.
     /// </summary>
-    private IDisposable AttachToCurrentEntry(string path, IObserver<MeshNode> observer, SerialDisposable link)
+    private IDisposable AttachToCurrentEntry(string path, IObserver<MeshNode> observer, SerialDisposable link, bool reattach)
     {
         while (true)
         {
@@ -1713,9 +1825,31 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             {
                 entry = GetEntry(path); // pins: live entry, idle window refreshed
             }
+            catch (ObjectDisposedException disposed) when (reattach)
+            {
+                // 🚨 A RETIRED reader moved after the cache was disposed (#8962). The cache's teardown is
+                // a forced end, and the retirement may have moved several readers at once, each on its own
+                // lane: told inline here, their terminals ran CONCURRENTLY — the lock-order deadlock the
+                // release lane exists to prevent for a consumer composing two node reads (review of
+                // #7589). So the refusal goes down the release lane, one terminal at a time, and the
+                // returned subscription cancels it if the reader leaves first.
+                return _releaseLane.Refuse<MeshNode>(() => disposed).Subscribe(
+                    _ => { },
+                    error =>
+                    {
+                        try { observer.OnError(error); }
+                        catch (Exception thrown)
+                        {
+                            logger.LogWarning(thrown,
+                                "MeshNodeStreamCache: a reader of {Path} threw while receiving its terminal ({What})",
+                                path, error.Message);
+                        }
+                    });
+            }
             catch (ObjectDisposedException disposed)
             {
-                // A read that arrives after the cache is disposed is told so (#5011).
+                // A read that arrives after the cache is disposed is told so (#5011) — inline, inside
+                // the reader's own subscribe call.
                 observer.OnError(disposed);
                 return System.Reactive.Disposables.Disposable.Empty;
             }
@@ -1818,7 +1952,9 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                     // Already off the retiring turn (the change feed's publisher), which matters
                     // because the attachment may open a fresh upstream, i.e. post a SubscribeRequest.
                     case System.Reactive.NotificationKind.OnError when notification.Exception is ReadEntryRetiredException:
-                        Attach(path, observer, link);
+                        ReattachStartingForTest?.Invoke(path);
+                        Attach(path, observer, link, reattach: true);
+                        ReattachDoneForTest?.Invoke(path);
                         return;
                     case System.Reactive.NotificationKind.OnError when notification.Exception is { } error:
                         if (entry.EndedByForce)
@@ -2136,8 +2272,12 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         if (!lazy.IsValueCreated)
             return false;
         var stale = lazy.Value;
-        if (!IsStaleDeletedIncarnation(stale))
+        // 🚨 The eligibility check and the CLAIM are one step (#8962): from the claim on, a terminal the
+        // deleted incarnation's hydration raises is withheld from the readers, so it can no longer end
+        // them between this check and the teardown below — the retirement moves them instead.
+        if (!IsStaleDeletedIncarnation(stale) || !stale.TryClaimRetirement())
             return false;
+        RetirementClaimedForTest?.Invoke(path);
 
         IReadOnlyList<ISynchronizationStream> detached;
         try
@@ -2158,6 +2298,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             {
                 logger.LogDebug(ex, "MeshNodeStreamCache: error re-parking upstreams for {Path}", path);
             }
+            // Not retired after all: a terminal withheld under the claim reaches the readers now.
+            stale.ReleaseRetirementClaim();
             return false;
         }
 
@@ -2825,7 +2967,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                     .Where(change => DeclaredPointRead.AffectsRead(change, inputs.Scopes))
                     .Select(_ => true);
             var gaps = feed is null ? Observable.Never<bool>() : feed.Gaps.Select(_ => true);
-            var signals = Observable.Merge(foldCommits, accessCommits, gaps);
+            var signals = InlineRxOperators.MergeInline(foldCommits, accessCommits, gaps);
 
             var lifetime = new CompositeDisposable();
             // 🚨 The admission's verdict is NOT where the follow starts: a revocation that committed
@@ -2972,7 +3114,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// <param name="signals">The access signals; <c>true</c> when the re-check must bypass the verdict cache.</param>
     /// <returns>The serialized triggers, the initial one emitted after the signals are attached.</returns>
     internal static IObservable<bool> ReDecisionTriggers(IObservable<bool> signals)
-        => Observable.Merge(signals, Observable.Return(false));
+        => InlineRxOperators.MergeInline(signals, Observable.Return(false));
 
     /// <summary>One settled (or, as <see cref="Pending"/>, in-flight) re-check of a followed standing Read.</summary>
     /// <param name="Outcome">The verdict; <c>null</c> while a re-check is in flight.</param>
@@ -3654,7 +3796,10 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             return node;
         var deserialized = je.Deserialize<object>(options);
         if (deserialized is not JsonElement degraded)
+        {
+            degradations?.ClearAfterTypedRead(node.NodeType);   // #9141 — typed: it resolves now
             return node with { Content = deserialized };
+        }
         var recovered = contentTypeRegistry?.TryRecoverForNodeType(node.NodeType, degraded, options);
         if (recovered is not null)
         {
@@ -3823,6 +3968,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                         node.Path, node.NodeType, cause, shape);
                 }
             }
+            else
+                degradations?.ClearAfterTypedRead(node.NodeType);   // #9141 — typed: it resolves now
             return node with { Content = deserialized };
         }
         return node;
@@ -4238,8 +4385,13 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                     if (System.Threading.Volatile.Read(ref _disposed) != 0)
                         return _releaseLane.Refuse<IEnumerable<MeshNode>>(
                             () => new ObjectDisposedException(nameof(MeshNodeStreamCache)));
+                    // A platform register (the account-lock register) is read from the platform's own
+                    // providers only — no module provider is leased by, or can answer for, its read
+                    // (SecurityQueries.IsPlatformProvidersOnly). Decided by the id, so every chain of
+                    // one id has one membership.
                     var typeSource = new global::MeshWeaver.Graph.SyncedQueryMeshNodes(
-                        cacheHub.GetWorkspace(), id, queries);
+                        cacheHub.GetWorkspace(), id, queries, WellKnownUsers.System,
+                        platformProvidersOnly: SecurityQueries.IsPlatformProvidersOnly(id));
                     // 🚨 A FRAME NOBODY ANSWERED IS NOT AN ANSWER, SO IT MUST NOT BE THE CACHED ONE
                     // (MeshWeaver#4557). `MeshQuery` counts a provider that completes without an
                     // Initial as an EMPTY Initial — deliberately, because the alternative starved
@@ -4726,7 +4878,10 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         if (deserialized is null)
             return node;
         if (deserialized is not JsonElement degraded)
+        {
+            degradations?.ClearAfterTypedRead(node.NodeType);   // #9141 — typed: it resolves now
             return node with { Content = deserialized };
+        }
         var recovered = registry?.TryRecoverForNodeType(node.NodeType, degraded, options);
         if (recovered is null)
             return null;
@@ -4803,6 +4958,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                     node.Path, node.NodeType, cause, shape);
                 return node;
             }
+            degradations?.ClearAfterTypedRead(node.NodeType);   // #9141 — typed: it resolves now
             return node with { Content = deserialized };
         }
         catch (Exception ex)

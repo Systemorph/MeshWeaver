@@ -106,7 +106,25 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
         IReadOnlyList<string> queries,
         string userIdentity,
         string? collectionName = null
-    ) : this(workspace, dataSourceId, queries, userIdentity,
+    ) : this(workspace, dataSourceId, queries, userIdentity, platformProvidersOnly: false, collectionName)
+    {
+    }
+
+    /// <summary>
+    /// Per-user constructor that can leave every module query provider out of the upstream fan-out
+    /// (<see cref="MeshQueryRequest.PlatformProvidersOnly"/>): no module provider is leased while the
+    /// collection is subscribed, and no module code can contribute to or withhold from what it reads.
+    /// For platform registers whose answer must come from the platform's own stores only — the
+    /// account-lock register read through the node-stream cache.
+    /// </summary>
+    public SyncedQueryMeshNodes(
+        IWorkspace workspace,
+        object dataSourceId,
+        IReadOnlyList<string> queries,
+        string userIdentity,
+        bool platformProvidersOnly,
+        string? collectionName = null
+    ) : this(workspace, dataSourceId, queries, userIdentity, platformProvidersOnly,
         new BehaviorSubject<ImmutableHashSet<string>>(ImmutableHashSet<string>.Empty),
         new Subject<QueryResultChange<MeshNode>>(),
         collectionName)
@@ -118,10 +136,11 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
         object dataSourceId,
         IReadOnlyList<string> queries,
         string userIdentity,
+        bool platformProvidersOnly,
         BehaviorSubject<ImmutableHashSet<string>> pathSet,
         Subject<QueryResultChange<MeshNode>> externalChanges,
         string? collectionName
-    ) : this(workspace, dataSourceId, queries, userIdentity, pathSet, externalChanges,
+    ) : this(workspace, dataSourceId, queries, userIdentity, platformProvidersOnly, pathSet, externalChanges,
         new Subject<IReadOnlyList<string>>(), collectionName)
     {
     }
@@ -131,16 +150,18 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
         object dataSourceId,
         IReadOnlyList<string> queries,
         string userIdentity,
+        bool platformProvidersOnly,
         BehaviorSubject<ImmutableHashSet<string>> pathSet,
         Subject<QueryResultChange<MeshNode>> externalChanges,
         Subject<IReadOnlyList<string>> unanswered,
         string? collectionName
     ) : base(workspace, dataSourceId,
-            ws => BuildReadStream(ws, queries, userIdentity, pathSet, externalChanges, unanswered),
+            ws => BuildReadStream(ws, queries, userIdentity, platformProvidersOnly, pathSet, externalChanges, unanswered),
             collectionName)
     {
         Queries = queries;
         UserIdentity = userIdentity;
+        PlatformProvidersOnly = platformProvidersOnly;
         _pathSet = pathSet;
         _externalChanges = externalChanges;
         _unanswered = unanswered;
@@ -149,6 +170,10 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
     /// <summary>User identity used to open the upstream query. Cache key
     /// component — synced queries cache per (id, userIdentity).</summary>
     public string UserIdentity { get; }
+
+    /// <summary>Whether the upstream fan-out leaves every module query provider out
+    /// (<see cref="MeshQueryRequest.PlatformProvidersOnly"/>).</summary>
+    public bool PlatformProvidersOnly { get; }
 
     private readonly BehaviorSubject<ImmutableHashSet<string>> _pathSet;
 
@@ -261,6 +286,7 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
         IWorkspace workspace,
         IReadOnlyList<string> queries,
         string userIdentity,
+        bool platformProvidersOnly,
         BehaviorSubject<ImmutableHashSet<string>> pathSet,
         Subject<QueryResultChange<MeshNode>> externalChanges,
         Subject<IReadOnlyList<string>> unanswered)
@@ -273,13 +299,14 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
         // never the StreamUpdates() / GetQuery() call site that triggered
         // the build.
         return Observable.Defer(() => BuildReadStreamCore(
-            workspace, queries, userIdentity, pathSet, externalChanges, unanswered));
+            workspace, queries, userIdentity, platformProvidersOnly, pathSet, externalChanges, unanswered));
     }
 
     private static IObservable<IEnumerable<MeshNode>> BuildReadStreamCore(
         IWorkspace workspace,
         IReadOnlyList<string> queries,
         string userIdentity,
+        bool platformProvidersOnly,
         BehaviorSubject<ImmutableHashSet<string>> pathSet,
         Subject<QueryResultChange<MeshNode>> externalChanges,
         Subject<IReadOnlyList<string>> unanswered)
@@ -329,7 +356,10 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
             // — the unsecured surface short-circuits the validator chain so
             // we don't recurse SecurityService → AccessAssignment query →
             // SecurityService.
-            var request = MeshQueryRequest.FromQueries(queries, userIdentity);
+            var request = MeshQueryRequest.FromQueries(queries, userIdentity) with
+            {
+                PlatformProvidersOnly = platformProvidersOnly,
+            };
             diagLogger?.LogDebug(
                 "[SyncedQuery] Opening upstream queries=[{Queries}] under userIdentity={UserIdentity}",
                 string.Join(" | ", queries), userIdentity);
@@ -385,8 +415,8 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
                 if (change.ChangeType is QueryChangeType.Initial or QueryChangeType.Reset)
                     unanswered.OnNext(change.SilentProviders ?? Array.Empty<string>());
             })
-            .Merge(externalChanges)
-            .Merge(feedRemovals);
+            .MergeInline(externalChanges)
+            .MergeInline(feedRemovals);
 
         // Fold change deltas into a path → MeshNode dictionary. The engine
         // already unions across all queries, so a single Initial seeds the

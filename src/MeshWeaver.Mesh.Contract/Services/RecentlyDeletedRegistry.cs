@@ -110,6 +110,29 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
     }
 
     /// <summary>
+    /// Withdraws a LIVE tombstone on <paramref name="path"/> — one no durable write has superseded — because
+    /// the path turned out to be still SERVED after its delete committed (a read-only provider's original
+    /// under a deleted writable override, #9095). A superseded tombstone is left alone: a re-create already
+    /// made the path live again, and the delete stays on record so <see cref="IsRecreatedAt"/> can still
+    /// recognise that re-create's version rewind.
+    /// </summary>
+    /// <param name="path">The path whose tombstone is withdrawn.</param>
+    /// <returns><c>true</c> when a live tombstone was removed.</returns>
+    public bool Withdraw(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+            return false;
+        while (_deleted.TryGetValue(path, out var current))
+        {
+            if (current.SupersededAtVersion is not null)
+                return false;
+            if (_deleted.TryRemove(new KeyValuePair<string, Tombstone>(path, current)))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Records that a durable write landed on <paramref name="path"/> at <paramref name="version"/>
     /// AFTER its delete — the tombstone is superseded: the address is no longer "gone for good"
     /// (<see cref="IsDeleted"/> / <see cref="IsRecentlyDeleted"/> turn <c>false</c>) while the delete
@@ -441,7 +464,7 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
             // Return emits synchronously), so a write settling between the check and the
             // subscription cannot be missed.
             : Observable.Defer(() => _admittedWriteSettled
-                .Merge(Observable.Return(System.Reactive.Unit.Default))
+                .MergeInline(Observable.Return(System.Reactive.Unit.Default))
                 .Where(_ => !HasAdmittedWriteUnder(rootPath, rowOnly))
                 .Take(1));
 
@@ -945,7 +968,7 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
     /// <returns>The outcome of the lift.</returns>
     public IObservable<string> VersionGuardLifted(string path)
         => VersionGuardReleases(path)
-            .Merge(Observable.Defer(() => IsVersionGuardedDeletionInFlight(path)
+            .MergeInline(Observable.Defer(() => IsVersionGuardedDeletionInFlight(path)
                 ? Observable.Never<string>()
                 : Observable.Return(DeleteSealOutcome.Lifted)))
             .Take(1);
@@ -1203,7 +1226,7 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
     public IObservable<System.Reactive.Unit> ActiveDeletionLifted(string path)
         => Observable.Defer(() => _deletionScopeEnded
             .Select(_ => System.Reactive.Unit.Default)
-            .Merge(Observable.Return(System.Reactive.Unit.Default))
+            .MergeInline(Observable.Return(System.Reactive.Unit.Default))
             .Where(_ => !IsUnderActiveDeletion(path, out string? _))
             .Take(1));
 
@@ -1247,7 +1270,7 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
             .Where(outcome => !string.Equals(outcome, DeleteSealOutcome.Committed, StringComparison.Ordinal)
                 && !string.Equals(outcome, DeleteSealOutcome.OwnerTeardown, StringComparison.Ordinal))
             .Select(_ => System.Reactive.Unit.Default)
-            .Merge(_deletionScopeEnded
+            .MergeInline(_deletionScopeEnded
                 .Where(end => end.RowOnly
                     ? string.Equals(path, end.Root, StringComparison.OrdinalIgnoreCase)
                     : IsAtOrUnder(path, end.Root))

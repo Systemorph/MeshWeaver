@@ -217,7 +217,7 @@ public static class DurableStreamConsumerExtensions
                     exists ? "exists — claiming" : "does not exist — dormant until a wake"))
                 .Where(exists => exists)
                 .Select(_ => Unit.Default)
-                .Merge(wakes)
+                .MergeInline(wakes)
                 .Take(1);
 
             subscriptions.Add(started.SelectMany(_ => Observable.Defer(Lifecycle)
@@ -309,7 +309,7 @@ public static class DurableStreamConsumerExtensions
                     .Select(node => node.ContentAs<DurableStreamState>(hub.JsonSerializerOptions)))
                 .Where(state => state is { Subscriber: null })
                 .Select(_ => Unit.Default);
-            return Observable.Merge(orphaned, wakes, Observable.Timer(ReclaimInterval).Select(_ => Unit.Default))
+            return InlineRxOperators.MergeInline(orphaned, wakes, Observable.Timer(ReclaimInterval).Select(_ => Unit.Default))
                 .Take(1);
         }
 

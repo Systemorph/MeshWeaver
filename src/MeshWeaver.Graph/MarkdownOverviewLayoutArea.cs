@@ -14,6 +14,7 @@ using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Graph;
 
@@ -231,7 +232,7 @@ public static class MarkdownOverviewLayoutArea
             streams.Add(stream
                 // Always emit, immediately: the stream is CombineLatest'd with the node and
                 // permission streams, so one that stayed silent would hold the whole page back.
-                .StartWith((NodeNavigation?)null)
+                .StartWithInline((NodeNavigation?)null)
                 .Catch((Exception ex) =>
                 {
                     logger?.LogWarning(ex, "Navigation provider {Provider} faulted for {Path} — using the default child list",
@@ -258,11 +259,18 @@ public static class MarkdownOverviewLayoutArea
     public const string NavigationPaneClass = "nav-rail-pane";
 
     /// <summary>
+    /// CSS class of the splitter that holds the index and the page: the portal's
+    /// <c>shell-splitter</c> rule gives both panes a definite height and their own scroller, so
+    /// the index stays on screen while the page scrolls (MeshWeaver.Plugins#7328).
+    /// </summary>
+    public const string SplitterClass = "shell-splitter";
+
+    /// <summary>
     /// Wraps the page content with the left-hand index: the navigation a module supplied for this
     /// page when there is one, otherwise core's default tree (<see cref="DefaultNodeNavigation"/>).
     /// Either way the same rail renders it, so a course and a document tree read alike.
     /// </summary>
-    private static UiControl BuildWithSubNodeNav(LayoutAreaHost host, UiControl content, NodeNavigation navigation)
+    internal static UiControl BuildWithSubNodeNav(LayoutAreaHost host, UiControl content, NodeNavigation navigation)
     {
         // Rendered by the shared rail, whose shape is pinned by SuppliedNavigationRail's tests.
         // The nav renders NON-collapsible: the Splitter below owns both resize and collapse.
@@ -272,15 +280,20 @@ public static class MarkdownOverviewLayoutArea
             // segment) — never the supplied index's own root, which may be a course inside it.
             DefaultNodeNavigation.IndexRoot(host.Hub.Address.ToString()));
 
-        // A SPLITTER, not a Stack — the same idiom as the Settings pages, and for the same reason:
-        // the divider is a real, draggable resize handle (FluentMultiSplitter, client-side), and
-        // its collapse arrow replaces the rail's own toggle. A fixed-width Stack answered "the
-        // index is page-wide" but not "let me choose how wide" (user report 2026-08-23). Styles
-        // mirror SettingsLayoutArea: the splitter takes its content height and the page scrolls
-        // as a whole.
+        // A SPLITTER, not a Stack: the divider is a real, draggable resize handle
+        // (FluentMultiSplitter, client-side), and its collapse arrow replaces the rail's own toggle.
+        // A fixed-width Stack answered "the index is page-wide" but not "let me choose how wide"
+        // (user report 2026-08-23).
+        //
+        // The index and the page SCROLL INDEPENDENTLY (MeshWeaver.Plugins#7328): the splitter
+        // fills its container (`shell-splitter` + 100% height, the idiom of the NodeType shell
+        // and the course shell, MeshWeaver.Plugins#4730), so each pane gets a definite height and
+        // its own scroller (standard-page-layout.css). It used to take its CONTENT height
+        // (`height: auto; flex: 1 0 auto`), so the splitter grew to the page's full length, the
+        // portal's body scrolled the whole thing, and the index left the screen with the text.
         return Controls.Splitter
-            .WithStyle("height: auto; flex: 1 0 auto;")
-            .WithSkin(s => s.WithOrientation(Orientation.Horizontal).WithWidth("100%"))
+            .WithClass(SplitterClass)
+            .WithSkin(s => s.WithOrientation(Orientation.Horizontal).WithWidth("100%").WithHeight("100%"))
             // WithId, not WithArea: the addressable area path is {context}/{Id} — PrepareRendering
             // OVERWRITES Area from Id, so naming Area here would leave the pane on an auto id and
             // break every consumer addressing …/Navigation (Copilot on #2098).

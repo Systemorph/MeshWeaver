@@ -48,6 +48,21 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
     private UiControl? SliderEditor(LayoutAreaHost host, RenderingContext ctx) =>
         host.Hub.Edit(new Tuned(), t => Controls.Markdown($"{t.Factor:0.00}"));
 
+    /// <summary>A form with a node REFERENCE (Plugins#7064): the menu is a path picked from the mesh.</summary>
+    public record QuoteRequest
+    {
+        public int Guests { get; init; } = 20;
+
+        [MeshNode("nodeType:Demo/Menu sort:name", "namespace:{node.namespace} nodeType:Demo/Menu", DefaultToFirst = true)]
+        public string? Menu { get; init; }
+    }
+
+    private UiControl? NodeReferenceEditor(LayoutAreaHost host, RenderingContext ctx) =>
+        host.Hub.Edit(new QuoteRequest(), q => Controls.Markdown(q.Menu ?? "none"));
+
+    private UiControl? NodeReferenceToolbar(LayoutAreaHost host, RenderingContext ctx) =>
+        host.Toolbar(new QuoteRequest(), q => Controls.Markdown(q.Menu ?? "none"));
+
     private record MyDimension([property: Key] int Code, string DisplayName) : INamed;
     private UiControl? EditorWithoutResult(LayoutAreaHost host, RenderingContext ctx) =>
         host.Hub.Edit(new Calculator(), "calc");
@@ -151,6 +166,77 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
 
         control.Should().BeOfType<MarkdownControl>().Subject.Markdown.Should().Be("2");
     }
+    /// <summary>
+    /// Plugins#7064: a <c>string</c> declared <see cref="MeshNodeAttribute"/> is a node REFERENCE, so
+    /// the Edit macro renders the node PICKER over the declared queries — never a free-text box,
+    /// where a learner typed the menu's display name and the dependent read answered "Missing
+    /// reference". Also pins that the picker carries the declared options, the resolved
+    /// <c>{node.namespace}</c> template, an accessible name, and that a picked path round-trips.
+    /// </summary>
+    [Fact]
+    public async Task MeshNodeReferenceProperty_RendersTheNodePicker_NotATextField()
+    {
+        var client = GetClient();
+        var area = client.GetWorkspace().GetRemoteStream<JsonElement, LayoutAreaReference>(
+            CreateHostAddress(), new LayoutAreaReference(nameof(NodeReferenceEditor)));
+
+        var stack = (await area.GetControlStream(nameof(NodeReferenceEditor))
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<StackControl>().Subject;
+        var editor = (await area.GetControlStream(stack.Areas.First().Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<EditorControl>().Subject;
+        editor.Areas.Should().HaveCount(2);
+
+        var menuArea = editor.Areas.Single(a => Equals(a.Skins.OfType<PropertySkin>().Single().Name, "menu"));
+        var menuField = await area.GetControlStream(menuArea.Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is not null);
+
+        var picker = menuField.Should().BeOfType<MeshNodePickerControl>(
+            "a [MeshNode] string is a node reference; a text box lets the viewer type a name that resolves to nothing").Subject;
+        picker.Queries.Should().Equal(
+            "nodeType:Demo/Menu sort:name",
+            $"namespace:{CreateHostAddress()} nodeType:Demo/Menu");
+        picker.DefaultToFirst.Should().BeTrue();
+        picker.AriaLabel.Should().NotBeNull("the generated input must carry its accessible name (#3863)");
+        picker.Data.Should().BeOfType<JsonPointerReference>().Which.Pointer.Should().Be("menu");
+
+        // The number beside it is untouched.
+        var guestsArea = editor.Areas.Single(a => Equals(a.Skins.OfType<PropertySkin>().Single().Name, "guests"));
+        (await area.GetControlStream(guestsArea.Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<NumberFieldControl>();
+
+        // A picked PATH reaches the edited record — the value the dependent read resolves.
+        area.UpdatePointer("Demo/Menus/WinterFeast", editor.DataContext!, new("menu"));
+        var result = await area.GetControlStream(stack.Areas.Last().Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is MarkdownControl { Markdown: "Demo/Menus/WinterFeast" });
+        result.Should().BeOfType<MarkdownControl>();
+    }
+
+    /// <summary>
+    /// The UNSKINNED dispatch (the toolbar) has no <see cref="PropertySkin"/> to paint the caption, so
+    /// the picker carries its own visible label there — the same split <c>RenderControl</c> makes for
+    /// every other field. Without it the toolbar's node picker had neither a caption nor a name.
+    /// </summary>
+    [Fact]
+    public async Task MeshNodeReferenceProperty_InTheToolbar_IsALabelledPicker()
+    {
+        var client = GetClient();
+        var area = client.GetWorkspace().GetRemoteStream<JsonElement, LayoutAreaReference>(
+            CreateHostAddress(), new LayoutAreaReference(nameof(NodeReferenceToolbar)));
+
+        var stack = (await area.GetControlStream(nameof(NodeReferenceToolbar))
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<StackControl>().Subject;
+        var toolbar = (await area.GetControlStream(stack.Areas.First().Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<ToolbarControl>().Subject;
+
+        var fields = await Task.WhenAll(toolbar.Areas
+            .Select(a => area.GetControlStream(a.Area.ToString()!).Should().Within(10.Seconds()).Match(x => x is not null)));
+        var picker = fields.OfType<MeshNodePickerControl>().Should().ContainSingle(
+            "the [MeshNode] string renders the node picker on the unskinned path too").Subject;
+        picker.Label.Should().Be("Menu", "with no PropertySkin around it, the picker paints its own caption");
+        picker.Queries.Should().Contain("nodeType:Demo/Menu sort:name");
+        picker.DefaultToFirst.Should().BeTrue();
+    }
+
     /// <summary>
     /// A numeric property declared <see cref="SliderAttribute"/> renders as a BOUND slider (range, step,
     /// format, unit and the number input from the attribute), and a value written through its binding
@@ -442,6 +528,8 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
             .WithView(nameof(EditorWithDelayedResult), EditorWithDelayedResult)
             .WithView(nameof(EditorWithListFormProperties), EditorWithListFormProperties)
             .WithView(nameof(AssessmentEditor), AssessmentEditor)
+            .WithView(nameof(NodeReferenceEditor), NodeReferenceEditor)
+            .WithView(nameof(NodeReferenceToolbar), NodeReferenceToolbar)
         ).AddData(data => data
             .AddSource(source =>
                 source.WithType<MyDimension>(type => type.WithInitialData(Dimensions))));

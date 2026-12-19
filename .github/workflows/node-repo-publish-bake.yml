@@ -1471,9 +1471,12 @@ jobs:
       # The decision is biased to FULL — see bake-scope.sh, where every fallback names itself in
       # the log and the job summary. Narrowing is the shape that produces a silent under-build, so
       # "cannot answer safely" and "nothing to do" must never be the same answer.
+      # 🚨 Its id is `scope-read`, not `scope`: this is the FIRST reading. The decision every later
+      # step reads (`steps.scope`) is completed after the external-modules step has composed the
+      # module set — see "Complete the bake scope" below (MeshWeaver.Plugins#7502).
       - name: Decide the bake scope (affected modules since the published baseline)
         if: inputs.narrow-by-affected
-        id: scope
+        id: scope-read
         env:
           BAKE_PUBLISH_TARGETS: ${{ inputs.bake-publish-targets }}
           IDENTITY: ${{ steps.identity.outputs.identity }}
@@ -1988,6 +1991,43 @@ jobs:
           # the staged set is empty BECAUSE every composed module was an upstream's (own = 0).
           echo "SEAL_MODULES_OWN=$SEALED_OWN" >> "$GITHUB_ENV"
           echo "EXT_MODULES_UPSTREAM=$UPSTREAM_COMPOSED" >> "$GITHUB_ENV"
+      # ───────────── THE SCOPE, COMPLETED: is the COMPOSED module set sealed? (MeshWeaver.Plugins#7502) ─────────────
+      # The first reading (`scope-read`) runs before staging and so before the step above composed
+      # the module set. Its content diff cannot see a change to the composed set itself — a new
+      # `module-artifacts` entry lives in the caller's .github/, which owes no module leg — and on
+      # Plugins #6306 it answered `none` while the run composed import.module.nupkg and the live
+      # publication's modules/_index did not hold it: the publication kept the old set, reported as
+      # a verified outcome. This step turns a content-unchanged `none` into `full` when an own module
+      # package composed above (SEAL_MODULES_DIR) is missing from the index the first reading
+      # recorded; every other verdict passes through byte-identical. Every later step reads
+      # `steps.scope` — this step — so the completion cannot be bypassed. It runs no selector and
+      # reads no storage, so its position after staging is safe.
+      - name: Complete the bake scope (the composed module set must be sealed)
+        if: inputs.narrow-by-affected
+        id: scope
+        env:
+          STATE_DIR: ${{ runner.temp }}/bake-scope
+          READ_SCOPE: ${{ steps.scope-read.outputs.scope }}
+          READ_REASON: ${{ steps.scope-read.outputs.reason }}
+          READ_BASELINE: ${{ steps.scope-read.outputs.baseline }}
+          READ_RANGE_BASE: ${{ steps.scope-read.outputs.range-base }}
+          READ_MOUNT: ${{ steps.scope-read.outputs.mount }}
+        # 🚨 SCRIPTS-REF SKEW: this workflow floats on @main, but the script comes from
+        # `scripts-ref || platform-ref`. A caller on the resolved platform ref can fetch a
+        # bake-scope.sh older than the mode, which would fail on its required-env checks and turn the
+        # bake red. That window lasts until the sealed set carries the change. Such a script passes
+        # the first reading through unchanged, as before this step existed, and says so.
+        run: |
+          set -euo pipefail
+          SCRIPT=mw-platform-gate/.github/scripts/bake-scope.sh
+          [ -r "$SCRIPT" ] || { echo "::error::$SCRIPT is missing or unreadable — the scope cannot be completed"; exit 1; }
+          if grep -q -- '--seal-set-check' "$SCRIPT"; then
+            exec "$SCRIPT" --seal-set-check
+          fi
+          echo "::warning title=Composed module set not checked::bake-scope.sh at this lane's scripts ref predates --seal-set-check (MeshWeaver.Plugins#7502); the first reading's verdict passes through unchanged until the resolved set carries it."
+          for kv in "scope=${READ_SCOPE:-}" "reason=${READ_REASON:-}" "baseline=${READ_BASELINE:-}" "range-base=${READ_RANGE_BASE:-}" "mount=${READ_MOUNT:-}"; do
+            echo "$kv"; echo "$kv" >> "$GITHUB_OUTPUT"
+          done
       # 🚨 ONE publication for the staged definitions AND the composed module bytes. The stage step
       # read the publication the availability gate cleared; `ext-modules` composed module bytes in
       # a separate read (the registry's current module set). If the upstream republished in

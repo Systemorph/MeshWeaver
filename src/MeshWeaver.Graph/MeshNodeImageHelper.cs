@@ -66,8 +66,11 @@ public static partial class MeshNodeImageHelper
     {
         if (string.IsNullOrEmpty(icon))
             return null;
-        // Filter out legacy Fluent icon names (PascalCase ASCII words like "Document", "People")
-        if (IsFluentIconName(icon))
+        // Filter out icon NAMES — legacy Fluent names (PascalCase ASCII words like "Document",
+        // "People") and lower-case names ("sitemap", "file-text"). Neither is renderable as-is: a
+        // name passed through rendered as the WORD, overflowing the icon holder (Plugins#7070).
+        // The callers resolve a name through ShippedIconFor and then fall back.
+        if (IsFluentIconName(icon) || DomainIcon.IsLowerCaseIconName(icon))
             return null;
         return icon;
     }
@@ -186,10 +189,20 @@ public static partial class MeshNodeImageHelper
     /// dropping a new <c>Icons/*.svg</c> in makes that name resolve with no list to update.</para>
     /// </summary>
     public static string? ShippedIconFor(string? icon) =>
-        !string.IsNullOrEmpty(icon) && IsFluentIconName(icon)
-        && ShippedIconNames.Contains(icon.ToLowerInvariant())
-            ? $"/static/NodeTypeIcons/{icon.ToLowerInvariant()}.svg"
+        ShippedIconKey(icon) is { } key && ShippedIconNames.Contains(key)
+            ? $"/static/NodeTypeIcons/{key}.svg"
             : null;
+
+    /// <summary>
+    /// The shipped-glyph key an icon NAME would be filed under — <c>Document</c> → <c>document</c>,
+    /// <c>file-text</c> → <c>filetext</c> — or null when the value is not a name at all (a URL,
+    /// inline svg, an emoji, free text).
+    /// </summary>
+    private static string? ShippedIconKey(string? icon) =>
+        string.IsNullOrEmpty(icon) ? null
+        : IsFluentIconName(icon) ? icon.ToLowerInvariant()
+        : DomainIcon.IsLowerCaseIconName(icon) ? icon.Replace("-", "")
+        : null;
 
     private const string IconResourcePrefix = "MeshWeaver.Graph.Icons.";
 

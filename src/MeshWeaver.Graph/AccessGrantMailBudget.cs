@@ -4,6 +4,7 @@ using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Graph;
 
@@ -189,7 +190,7 @@ public static class AccessGrantMailBudget
                 .ToList())
             .SelectMany(stale => stale.Count == 0
                 ? Observable.Return(System.Reactive.Unit.Default)
-                : stale.Select(p => mesh.DeleteNode(p).Take(1)).Merge().LastOrDefaultAsync()
+                : stale.Select(p => mesh.DeleteNode(p).Take(1)).MergeInline().LastOrDefaultAsync()
                     .Select(_ => System.Reactive.Unit.Default))
             .DefaultIfEmpty(System.Reactive.Unit.Default)
             .Timeout(ClaimTimeout)

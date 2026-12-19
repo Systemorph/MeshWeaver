@@ -64,6 +64,22 @@ public static class NodeTypeLayoutAreas
     /// </summary>
     public const string ProgressArea = "Progress";
 
+    /// <summary>
+    /// The areas a NodeType definition node's OWN page serves (<see cref="AddNodeTypeView"/>, plus the
+    /// framework <c>$</c> areas every node carries). Navigation's type-node un-shadowing
+    /// (<c>PathResolutionService.RewriteTypeNodeShadow</c>) hands <c>/{parent}/{Type}/{rest}</c> to the
+    /// PARENT so a parent area named like the type keeps working — but a <c>{rest}</c> naming one of
+    /// THESE areas belongs to the type node itself: its side menu links there (Configuration, Data
+    /// model, Releases, Instances, the Sources/Tests trees). Re-parenting those turned every link but
+    /// Overview into a 404 on the parent (MeshWeaver#9415: <c>/{type}/$Model</c>).
+    /// </summary>
+    public static readonly System.Collections.Immutable.ImmutableHashSet<string> OwnAreas =
+        System.Collections.Immutable.ImmutableHashSet.Create(StringComparer.Ordinal,
+            OverviewArea, ConfigurationArea, HubConfigViewArea, HubConfigEditArea, ReleasesArea,
+            CodeArea, ProgressArea, SearchArea,
+            MeshNodeLayoutAreas.DataArea, MeshNodeLayoutAreas.SchemaArea, MeshNodeLayoutAreas.ModelArea,
+            MeshNodeLayoutAreas.ContentArea);
+
     // Data keys for data section
     private const string CodeNodesDataId = "codeNodes";
 
@@ -167,7 +183,7 @@ public static class NodeTypeLayoutAreas
                     .LogWarning(ex, "Compile-sweep query failed — progress page renders without sweep context");
                 return Observable.Return<IEnumerable<MeshNode>>([]);
             })
-            .StartWith((IEnumerable<MeshNode>)[]);
+            .StartWithInline((IEnumerable<MeshNode>)[]);
 
         return typeNodeStream.CombineLatest(sweepStream, ViewerCompilePermission(host, nodeTypePath),
             (node, sweepNodes, compile) =>
@@ -382,7 +398,9 @@ public static class NodeTypeLayoutAreas
                 .WithReadonly(true)
                 .WithLineNumbers(true)
                 .WithMinimap(false)
-                .WithHeight("360px")
+                // No height: a read-only view fits its rendered content, capped at the screen
+                // (CodeEditorControl.Height). A fixed 360px cut a long file to a scrolling box and
+                // padded a short one with an empty band (MeshWeaver#9345).
                 .WithDiagnostics(markers) with
             {
                 // Node-bound: read the source straight from the Code node's content stream
@@ -803,7 +821,7 @@ public static class NodeTypeLayoutAreas
             : host.Hub.ObserveCompilePermission(nodeTypePath, userId);
         return verdict
             .Select(outcome => (MeshWeaver.Mesh.Security.PermissionCheckOutcome?)outcome)
-            .StartWith((MeshWeaver.Mesh.Security.PermissionCheckOutcome?)null)
+            .StartWithInline((MeshWeaver.Mesh.Security.PermissionCheckOutcome?)null)
             .DistinctUntilChanged();
     }
 
@@ -859,7 +877,7 @@ public static class NodeTypeLayoutAreas
         // credential, never a server one). Live: a new answer when the viewer connects GitHub.
         return files.Read(codePath, host.ViewerContext)
             .Select(read => (UiControl?)CodeSourceView(host, codePath, read))
-            .StartWith(Controls.Markdown($"*{host.Localize("ui.code.github.loading")}*")
+            .StartWithInline(Controls.Markdown($"*{host.Localize("ui.code.github.loading")}*")
                 .WithStyle("padding: 24px;"));
     }
 
@@ -1116,6 +1134,11 @@ public static class NodeTypeLayoutAreas
             var sub = new NavGroupControl(group.Name)
                 .WithIcon(FluentIcons.Folder())
                 .WithSkin(s => s.WithExpanded(true));
+            // A group of SHARED code (`shared=@X/Source`) names a place outside this type: its heading
+            // links there, the way a package folder's heading does. Without the link the heading was a
+            // bare toggle, and readers clicking "shared" to reach the shared source got nowhere (#9458).
+            if (SharedGroupHref(group, rootPath) is { } sharedHref)
+                sub = sub.WithUrl(sharedHref);
 
             if (nodes.Count == 0)
             {
@@ -1139,6 +1162,28 @@ public static class NodeTypeLayoutAreas
         }
 
         return root;
+    }
+
+    /// <summary>
+    /// Where a source/test group's heading links: the group's namespace root when that root lies
+    /// OUTSIDE the NodeType's own subtree (shared code a <c>name=@X/Source</c> entry pulls in), or
+    /// <c>null</c> for the type's own folders and for a group whose queries name no single root.
+    /// Pure, so <c>CodeTreeTest</c> pins it.
+    /// </summary>
+    /// <param name="group">The resolved group.</param>
+    /// <param name="rootPath">The NodeType's path.</param>
+    internal static string? SharedGroupHref(CodeQueryGroup group, string rootPath)
+    {
+        var baseNs = group.BaseNamespace?.Trim('/');
+        if (string.IsNullOrEmpty(baseNs))
+            return null;
+        var root = rootPath.Trim('/');
+        // Mesh paths compare case-insensitively: a group inside the type's own subtree written with
+        // different casing is still the type's own, never "shared". The emitted href keeps its casing.
+        if (string.Equals(baseNs, root, StringComparison.OrdinalIgnoreCase)
+            || baseNs.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return "/" + baseNs;
     }
 
     /// <summary>
@@ -1775,6 +1820,10 @@ public static class NodeTypeLayoutAreas
     public static UiControl HubConfigEdit(LayoutAreaHost host, RenderingContext ctx)
         => BuildHubConfigEditTemplate(host.Hub.Address.ToString(), host.ViewerLocale());
 
+    /// <summary>The Configuration lambda editor's declared height: <c>"auto"</c>, so it fits its content
+    /// up to the screen height (CodeEditorControl.Height) — never a fixed pixel box.</summary>
+    internal const string ConfigurationEditorHeight = "auto";
+
     /// <summary>
     /// The HubConfiguration edit view's template: Display Name, Icon and Display Order (node
     /// top-level fields), Children Query and Description (<see cref="NodeTypeDefinition"/> fields in
@@ -1834,7 +1883,10 @@ public static class NodeTypeLayoutAreas
 
         var editor = new CodeEditorControl()
             .WithLanguage("csharp")
-            .WithHeight("320px")
+            // "auto": the lambda editor grows with what is typed, up to the screen height, and only
+            // then scrolls inside. A fixed 320px showed ~15 lines of a long configuration in a
+            // scrolling box and left the rest of the screen empty (MeshWeaver#9345, #9510).
+            .WithHeight(ConfigurationEditorHeight)
             .WithLineNumbers(true)
             .WithMinimap(false)
             .WithWordWrap(true)

@@ -445,7 +445,7 @@ public sealed class AppDirectory
         var services = hub.ServiceProvider;
         var declared = moduleVersions
             .Select(_ => 0L)
-            .StartWith(0L)
+            .StartWithInline(0L)
             .Select(_ => SafeReadCatalogs(services))
             .DistinctUntilChanged();
         return Roots()
@@ -562,12 +562,15 @@ public sealed class AppDirectory
         // The apps modules DECLARE (DeclaredApp — the platform documentation, the Threads fallback),
         // each behind its own read probe — re-read on every module swap, and the probes SWITCHED to
         // the fresh declarations, so an open launcher follows a live module replacement.
+        // The Admin tile carries the instance's name (#7550 in the plugins repository): an operator
+        // with several instances must see which one they are about to administer.
+        var instanceName = AdminAppNodeType.InstanceName(hub.ServiceProvider);
         var declared = Declarations()
             .Select(apps => VisibleDeclared(apps, viewer))
             .Switch();
         return visible
             .CombineLatest(admin, person, declared,
-                (apps, isAdmin, who, modules) => Compose(viewer, apps, isAdmin, who, modules))
+                (apps, isAdmin, who, modules) => WithInstanceLabel(Compose(viewer, apps, isAdmin, who, modules), instanceName))
             .DistinctUntilChanged(EntryListComparer.Instance);
     }
 
@@ -628,7 +631,7 @@ public sealed class AppDirectory
                     "[AppDirectory] user node of {Viewer} unreadable; the Settings tile keeps its plain label", viewer);
                 return Observable.Return<PersonTile?>(null);
             })
-            .StartWith((PersonTile?)null)
+            .StartWithInline((PersonTile?)null)
             .DistinctUntilChanged();
     }
 
@@ -706,7 +709,10 @@ public sealed class AppDirectory
         string viewer, IEnumerable<AppRoot> visibleRoots, bool isGlobalAdmin, PersonTile? person,
         IEnumerable<DeclaredApp>? declared)
     {
-        var builtIns = BuiltIns(viewer, isGlobalAdmin, person);
+        var locale = person?.Locale;
+        var builtIns = BuiltIns(viewer, isGlobalAdmin, person)
+            .Select(b => b with { Name = LabelIn(b.Name, b.LabelKey, locale) })
+            .ToImmutableList();
         var builtInIds = builtIns.Select(b => b.Id).ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
         var roots = visibleRoots
             .Where(r => !builtInIds.Contains(r.Path))
@@ -733,7 +739,7 @@ public sealed class AppDirectory
             .Where(d => isGlobalAdmin || !d.AdminOnly)
             .Where(d => !coveredIds.Contains(d.Id) && !coveredTargets.Contains(d.OpenPathFor(viewer)))
             .Select(d => new AppDirectoryEntry(
-                d.Id, d.Name, d.Icon, d.Description, d.LauncherGroup, d.OpenPathFor(viewer),
+                d.Id, LabelIn(d.Name, d.LabelKey, locale), d.Icon, d.Description, d.LauncherGroup, d.OpenPathFor(viewer),
                 LabelKey: d.LabelKey, BuiltIn: true)
             {
                 GroupDeclared = d.LauncherGroup is not null,
@@ -744,6 +750,24 @@ public sealed class AppDirectory
             .ThenBy(e => e.Id, StringComparer.OrdinalIgnoreCase);
         return builtIns.AddRange(apps);
     }
+
+    /// <summary>
+    /// 🚨 <b>An entry's NAME in the viewer's language (#9106).</b> A built-in or declared app names
+    /// itself by catalog key (<see cref="AppDirectoryEntry.LabelKey"/>); the Blazor launcher resolves
+    /// that key at render (<c>MeshSearchView.TileLabel</c>), but the row's
+    /// <see cref="MeshNode.Name"/> carried the declared English text, and a client that paints the
+    /// name — the native launcher grid — showed "Docs" to a German viewer for "Doku". The name is
+    /// therefore resolved here, in the viewer's own profile language (<see cref="PersonTile.Locale"/>),
+    /// which the directory already follows live. No key, a key the catalog does not know, or no
+    /// language keeps the declared name. Pure.
+    /// </summary>
+    /// <param name="declared">The declared (English) name.</param>
+    /// <param name="labelKey">The entry's catalog key, or <c>null</c>.</param>
+    /// <param name="locale">The viewer's language, or <c>null</c>.</param>
+    internal static string LabelIn(string declared, string? labelKey, string? locale) =>
+        !string.IsNullOrWhiteSpace(locale) && labelKey is { Length: > 0 } key && LocalizationCatalog.ContainsKey(key)
+            ? LocalizationCatalog.Get(key, locale)
+            : declared;
 
     /// <summary>
     /// The platform entries every viewer has — not records, so nothing to seed: <b>Settings</b>
@@ -776,6 +800,26 @@ public sealed class AppDirectory
                 AdminAppNodeType.Path, LabelKey: "adminApp.title", BuiltIn: true)
             { GroupDeclared = true, GroupOrder = LastGroupOrder, GroupLabelKey = SettingsGroupLabelKey })
             : list;
+    }
+
+    /// <summary>
+    /// The list with the Administration built-in labelled by the instance's name
+    /// (<see cref="AdminAppNodeType.InstanceName(Microsoft.Extensions.Configuration.IConfiguration?)"/>)
+    /// rather than the generic catalog "Admin": the name is the operator's own, so it is shown as
+    /// written in every language. Unchanged when <paramref name="instanceName"/> is null or blank. Pure.
+    /// </summary>
+    /// <param name="entries">The composed directory.</param>
+    /// <param name="instanceName">The instance's name, or <c>null</c> when none is configured.</param>
+    public static ImmutableList<AppDirectoryEntry> WithInstanceLabel(
+        ImmutableList<AppDirectoryEntry> entries, string? instanceName)
+    {
+        if (string.IsNullOrWhiteSpace(instanceName))
+            return entries;
+        var name = instanceName.Trim();
+        return entries.Select(e => e.BuiltIn && string.Equals(e.Id, AdminId, StringComparison.Ordinal)
+                ? e with { Name = name, LabelKey = null }
+                : e)
+            .ToImmutableList();
     }
 
     /// <summary>

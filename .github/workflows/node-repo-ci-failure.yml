@@ -106,6 +106,15 @@ name: Node repo ci-failure ledger (reusable)
 # superseded run is not a red main. The success half carries the complement (`!contains(...)`), so the
 # pair still partitions every run and a timed-out job can never close the ledger.
 #
+# 🚨 …AND A VERDICT JOB MUST NOT SWALLOW IT (#8994). `contains(needs.*.result, …)` reads only DIRECT
+# needs; a gate cut behind a verdict job (`gates-executed`, `mesh-gate`) reaches the ledger only because
+# that verdict job FAILS, and `failure()` is transitive. A verdict step that exits 0 on any `cancelled`
+# result ("the run was cancelled — the skips behind it are the cancellation") turned every timeout into
+# a green. `job.status` cannot tell (measured: `success` on a cancelled run too); a companion job
+# `run-cancelled: {needs: <the verdict's needs>, if: cancelled()}` can — `success` iff the RUN was
+# cancelled. The verdict needs it and passes a cancelled need only then; otherwise it is RED.
+# `check-timeout-reported.py` (node-repo-validate.yml) refuses both pre-fix shapes in every caller.
+#
 # Two jobs at the END of the satellite's ci.yml. `needs:` must name EVERY gate job — a job missing
 # from the list fails silently, which is the whole failure mode this lane exists to prevent. Both are
 # statically unreachable from a pull request (`github.event_name != 'pull_request'` first, so
@@ -461,7 +470,15 @@ jobs:
               exit 1
               ;;
             500)
-              echo "::error::the inbox declares a SecretConfigKey that is EMPTY on the control instance (HTTP 500), so it can verify nothing and refuses every delivery. Provision Hosting:PlatformWebhookSecret on that instance. The issue is written; the control portal was NOT told."
+              # #9067: ONLY a BODYLESS 500 is the empty-secret refusal (WebhookInboxEndpoints answers
+              # SecretUnavailable with a bare status). A 500 that carries a body — the portal's HTML
+              # /Error page, an exception — is a RECEIVER FAULT; calling it "empty secret" sends the
+              # reader to provision a secret that is already there.
+              if [ -z "$(tr -d '[:space:]' < "$RUNNER_TEMP/resp" 2>/dev/null)" ]; then
+                echo "::error::the inbox declares a SecretConfigKey that is EMPTY on the control instance (bodyless HTTP 500), so it can verify nothing and refuses every delivery. Provision Hosting:PlatformWebhookSecret on that instance. The issue is written; the control portal was NOT told."
+                exit 1
+              fi
+              echo "::error::the control portal's inbox FAULTED while receiving the event (HTTP 500 with a body — an unhandled exception or the portal's error page, NOT an empty secret). Read the control instance's log for this delivery. The issue is written; the control portal was NOT told."
               exit 1
               ;;
             *)

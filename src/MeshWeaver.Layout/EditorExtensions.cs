@@ -569,6 +569,12 @@ public static class EditorExtensions
             });
         // A numeric property declared [Slider(min, max, step)] renders as a slider with a number input
         // beside it, both bound to the property (the same declaration the node content editor reads).
+        // A string declared [MeshNode(...)] is a REFERENCE to a node: it renders the node picker over
+        // the declared queries, never the free-text box below. Without this branch the Edit macro
+        // handed a learner a text field, the typed display name ("Winter Feast") was stored as the
+        // reference, and the dependent read rendered "Missing reference" (Plugins#7064).
+        if (MeshNodeReferenceAttribute(propertyInfo) is { } meshNodeAttribute)
+            return editor.WithView((host, _) => RenderMeshNodePicker(host, meshNodeAttribute, jsonPointerReference, label: label, accessibleName: null));
         if (propertyInfo.PropertyType.IsNumber() && propertyInfo.GetCustomAttribute<SliderAttribute>() is not null)
             return editor.WithView((host, _) => RenderControl(host, typeof(SliderControl), propertyInfo, label, jsonPointerReference));
         if (propertyInfo.PropertyType.IsNumber())
@@ -661,7 +667,7 @@ public static class EditorExtensions
                 {
                     host.RegisterForDisposal(ctx.Area,
                         host.FeedData(ctx.Area, descriptionDataId,
-                            host.Hub.ObserveXmlDocsSummary(propertyInfo).StartWith(string.Empty)));
+                            host.Hub.ObserveXmlDocsSummary(propertyInfo).StartWithInline(string.Empty)));
                     return view(host, ctx);
                 };
         var jsonPointerReference = GetJsonPointerReference(propertyInfo);
@@ -698,6 +704,9 @@ public static class EditorExtensions
                 host.UpdateData(id, ConvertEnumToOptions(enumType, ViewerLocaleOf(host)));
                 return RenderListControl(host, Controls.Select, jsonPointerReference, id).WithAriaLabel(propertySkinLabel);
             }), skinConfiguration);
+        // #7064 (Plugins): a [MeshNode] reference renders the node picker — same rule as the unskinned dispatch.
+        if (MeshNodeReferenceAttribute(propertyInfo) is { } meshNodeAttribute)
+            return editor.WithView(Described((host, _) => RenderMeshNodePicker(host, meshNodeAttribute, jsonPointerReference, label: null, accessibleName: propertySkinLabel)), skinConfiguration);
         if (propertyInfo.PropertyType.IsNumber() && propertyInfo.GetCustomAttribute<SliderAttribute>() is not null)
             return editor.WithView(Described((host, _) => RenderControl(host, typeof(SliderControl), propertyInfo, label, jsonPointerReference)), skinConfiguration);
         if (propertyInfo.PropertyType.IsNumber())
@@ -814,6 +823,38 @@ public static class EditorExtensions
     private static IFormControl WithAccessibleName(IFormControl control, object? accessibleName)
         => accessibleName is null ? control : control.WithAriaLabel(accessibleName);
 
+
+    /// <summary>The <see cref="MeshNodeAttribute"/> of a STRING property, or null — the one shape the
+    /// Edit macro renders as a node picker (the value stored is the picked node's path).</summary>
+    private static MeshNodeAttribute? MeshNodeReferenceAttribute(PropertyInfo propertyInfo)
+        => propertyInfo.PropertyType == typeof(string) ? propertyInfo.GetCustomAttribute<MeshNodeAttribute>() : null;
+
+    /// <summary>
+    /// The node picker for a <see cref="MeshNodeAttribute"/> property — the same control, queries
+    /// and options the content editor's <c>BuildEditControl</c> renders, so the Edit macro and the
+    /// node editor agree on what a node reference looks like. The caption follows the same split as
+    /// <see cref="RenderControl"/>: the unskinned dispatch paints it on the control (<paramref name="label"/>),
+    /// the skinned one leaves it to the <see cref="PropertySkin"/> and sets only the accessible name (#3863).
+    /// </summary>
+    private static UiControl RenderMeshNodePicker(
+        LayoutAreaHost host,
+        MeshNodeAttribute attribute,
+        JsonPointerReference reference,
+        string? label,
+        string? accessibleName)
+    {
+        var nodeNamespace = host.Hub.Address.ToString();
+        var picker = new MeshNodePickerControl(reference)
+        {
+            Queries = MeshNodeAttribute.ResolveQueries(attribute.Queries, nodeNamespace, nodeNamespace),
+            Layout = attribute.Layout,
+            Open = attribute.Open,
+            DefaultToFirst = attribute.DefaultToFirst
+        };
+        if (label is not null)
+            picker = picker.WithLabel(label);
+        return accessibleName is null ? picker : picker.WithAriaLabel(accessibleName);
+    }
 
     private static UiControl RenderControl(
         LayoutAreaHost host,
@@ -1069,7 +1110,7 @@ public static class EditorExtensions
         // and never completes — so `GetDataStream(id).Take(1)` blocks the FIRST run, not a duplicate.
         // Read the assertions there before removing this StartWith.
         var editStateStream = host.Stream.GetDataStream<bool>(editStateId)
-            .StartWith(!isToggleable) // matches the seed at line above; read-only when toggleable
+            .StartWithInline(!isToggleable) // matches the seed at line above; read-only when toggleable
             .DistinctUntilChanged();
 
         var isEditable = canEdit &&

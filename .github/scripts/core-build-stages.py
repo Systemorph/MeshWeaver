@@ -400,8 +400,12 @@ def container_problems(root: str, owes: list[str] | None = None) -> list[str]:
 # default branch's tip ("filled … 3 package(s) promoted", then "holds the default branch's restore") and their build
 # stage reported no MWPREP001 (nothing restored per run).
 NUGET_DIRECTIVE = re.compile(r'^\s*#r\s+"nuget:\s*([^,"\s]+)\s*(?:,\s*([^"]*?))?\s*"')
-CODE_FENCE = re.compile(r"^\s*(`{3,})\s*([A-Za-z#+-]*)(.*)$")
-EXECUTABLE_FENCE = re.compile(r"(?:^|\s)--(?:render|execute)\b")
+# Markdig's FencedCodeBlockParser (which ExecutableCodeBlockParser extends) opens a fence on three or more backticks OR
+# tildes, inside a blockquote too, and ExecutableCodeBlock.ParseArguments lower-cases every flag — so `~~~csharp
+# --RENDER X` under `> ` executes exactly like ```csharp --render X (#8956). An empty language executes as C#.
+CODE_FENCE = re.compile(r"^\s*(`{3,}|~{3,})\s*((?:[A-Za-z#+][A-Za-z0-9#+-]*)?)(.*)$")
+BLOCKQUOTE = re.compile(r"^\s{0,3}>\s?")
+EXECUTABLE_FENCE = re.compile(r"(?:^|\s)--(?:render|execute)\b", re.I)
 EXACT_VERSION = re.compile(r"^\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z.-]+)?$")
 
 
@@ -420,9 +424,25 @@ def fixture_packages(text: str) -> set[tuple[str, str]]:
     return out
 
 
+def _unquote(line: str, limit: int | None = None) -> tuple[str, int]:
+    """The line with its blockquote markers (`> `, nested `> > `) removed — Markdig parses a fence inside one — and
+    how many were removed. `limit` caps the count: inside a fence only the opener's own depth is a marker, and a
+    further `>` is literal content of the cell (so `> #r …` in an unquoted fence is no directive)."""
+    depth = 0
+    while limit is None or depth < limit:
+        m = BLOCKQUOTE.match(line)
+        if not m:
+            break
+        line = line[m.end():]
+        depth += 1
+    return line, depth
+
+
 def executable_directives(rel: str, text: str) -> list[tuple[int, str, str | None]]:
     """(line, id, version or None) of every `#r "nuget:…"` in what EXECUTES: a whole .cs file, or the executable
-    C# fences of a .md page (closed by a fence of at least the opening's backticks)."""
+    C# fences of a .md page — backtick or tilde, blockquoted or not, flags in any case — each closed only by a fence
+    of the SAME character and at least the opening's length, so a ``` inside an inert ~~~~markdown fence is
+    content, never a fence of its own (#8956)."""
     out: list[tuple[int, str, str | None]] = []
     lines = text.splitlines()
     if rel.endswith(".cs"):
@@ -432,16 +452,20 @@ def executable_directives(rel: str, text: str) -> list[tuple[int, str, str | Non
                 out.append((i, m.group(1), (m.group(2) or "").strip() or None))
         return out
     fence: str | None = None
+    fence_depth = 0
     executable = False
-    for i, line in enumerate(lines, 1):
+    for i, raw in enumerate(lines, 1):
+        line, depth = _unquote(raw, None if fence is None else fence_depth)
         if fence is None:
             m = CODE_FENCE.match(line)
             if m:
                 fence = m.group(1)
-                executable = m.group(2).lower() in ("csharp", "cs", "c#") and bool(EXECUTABLE_FENCE.search(m.group(3)))
+                fence_depth = depth
+                executable = (m.group(2).lower() in ("csharp", "cs", "c#", "")
+                              and bool(EXECUTABLE_FENCE.search(m.group(3))))
             continue
         bare = line.strip()
-        if bare.startswith(fence) and not bare.strip("`"):
+        if bare.startswith(fence) and not bare.strip(fence[0]):
             fence = None
             continue
         m = NUGET_DIRECTIVE.match(line) if executable else None
@@ -458,13 +482,17 @@ def fixture_problems(root: str) -> list[str]:
     except (OSError, ValueError) as e:
         return [f"{RESOLVER_FIXTURES}: unreadable ({e}) — the test-time packages check reached no verdict"]
     out: list[str] = []
-    for top, suffixes in (("samples", (".cs", ".md")), ("src", (".md",))):
+    # Under src/ the doc gate bakes the C# Source nodes of a module's Data/ folder too (src/MeshWeaver.Documentation/Data
+    # …/Source/*.cs), so a .cs there executes just like a sample's (#8956). A .cs elsewhere in src/ is compiled code.
+    for top, suffixes in (("samples", (".cs", ".md")), ("src", (".md", ".cs"))):
         for dirpath, dirnames, filenames in os.walk(os.path.join(root, top)):
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
             for n in sorted(filenames):
                 if not n.endswith(suffixes):
                     continue
                 rel = os.path.relpath(os.path.join(dirpath, n), root)
+                if top == "src" and n.endswith(".cs") and "Data" not in rel.split(os.sep):
+                    continue
                 try:
                     with open(os.path.join(dirpath, n), encoding="utf-8-sig", errors="replace") as fh:
                         found = executable_directives(rel, fh.read())
@@ -808,6 +836,36 @@ def _self_test() -> int:
         open(md, "a").write('````csharp --execute Setup\n```\n#r "nuget:Markdig, 0.37.0"\n````\n')
         expect(any("Page.md:" in p and "Markdig" in p for p in fixture_problems(t)),
                "RED: an unlisted package in a 4-backtick executable fence (an inner ``` does not close it)")
+        # #8956 — every fence shape the runtime executes, each RED with an unlisted package:
+        for shape, body in (("a tilde fence", '~~~csharp --render T\n#r "nuget:Markdig, 0.37.0"\n~~~\n'),
+                            ("a blockquoted fence", '> ```csharp --render Q\n> #r "nuget:Markdig, 0.37.0"\n> ```\n'),
+                            ("an uppercase --RENDER flag", '```csharp --RENDER U\n#r "nuget:Markdig, 0.37.0"\n```\n'),
+                            ("an --execute fence with no language", '``` --execute E\n#r "nuget:Markdig, 0.37.0"\n```\n')):
+            open(md, "w").write(body)
+            expect(any("Page.md:" in p and "Markdig" in p for p in fixture_problems(t)),
+                   f"RED: an unlisted package in {shape} (the runtime executes it)")
+        # …but a `>` INSIDE an unquoted fence is literal cell content, never a blockquote marker.
+        open(md, "w").write('```csharp --render Z\n> #r "nuget:Markdig, 0.37.0"\n```\n')
+        expect(fixture_problems(t) == [], "a '> #r' line in an unquoted fence is not a directive: green")
+        # …and a ``` fence INSIDE an inert ~~~~markdown example is content, never an executable fence.
+        open(md, "w").write('~~~~markdown\n```csharp --render X\n#r "nuget:Markdig, 0.37.0"\n```\n~~~~\n'
+                            '```csharp --render ok\n#r "nuget:Humanizer.Core, 2.14.1"\n```\n')
+        expect(fixture_problems(t) == [], "a fence nested in an inert ~~~~markdown fence is an example: green")
+        # …a tilde fence is closed only by tildes: a ``` line inside it does not end it.
+        open(md, "w").write('~~~csharp --render T\n```\n#r "nuget:Markdig, 0.37.0"\n~~~\n')
+        expect(any("Markdig" in p for p in fixture_problems(t)), "RED: a ``` line does not close a ~~~ fence")
+        # #8956 — a C# Source node under src/*/Data executes (the doc gate bakes it); other src/ .cs is compiled code.
+        open(md, "w").write("")
+        src_cs = os.path.join(t, "src", "D", "Data", "Mod", "Source", "N.cs")
+        os.makedirs(os.path.dirname(src_cs))
+        open(src_cs, "w").write('#r "nuget:Markdig, 0.37.0"\n')
+        expect(any("N.cs:1" in p and "Markdig" in p for p in fixture_problems(t)),
+               "RED: an unlisted package in a C# Source node under src/*/Data")
+        os.remove(src_cs)
+        lib_cs = os.path.join(t, "src", "D", "Lib.cs")
+        open(lib_cs, "w").write('// #r "nuget:Markdig, 0.37.0" in compiled code is not a directive\n#r "nuget:Markdig, 0.37.0"\n')
+        expect(fixture_problems(t) == [], "a .cs outside src/*/Data is compiled code, not a script: green")
+        os.remove(lib_cs)
         open(md, "w").write('```csharp --render F\n#r "nuget:Humanizer.Core"\n```\n')
         expect(any("no exact version" in p for p in fixture_problems(t)), "RED: a version-less directive in an executable cell")
         open(md, "w").write('```csharp --render F\n#r "nuget:Humanizer.Core, [2.0,3.0)"\n```\n')

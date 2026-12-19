@@ -5,6 +5,7 @@ using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
+using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -231,6 +232,69 @@ public class TokenPrincipalAuditTest(ITestOutputHelper output) : MonolithMeshTes
             "the verdict authenticates an indexed, token-typed target as a credential naming System");
         result.Mismatches.Select(m => m.Path).Should().NotContain($"{ApiTokenVerdict.IndexNamespace}/dddddddddddd",
             "the control: the pointer itself is not a credential");
+    }
+
+    /// <summary>
+    /// 🛡️ #8950: a listing never returns a node at a SATELLITE path (<c>_Comment</c>, <c>_Thread</c>, …)
+    /// to a query that does not target satellites, but the verdict follows an index row's
+    /// <c>TokenPath</c> wherever it points. So a token record there must be read by path and judged,
+    /// or the audit reports Complete over a credential it never saw. The control: the listings alone
+    /// do not return it (that is the gap the by-path read closes).
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AnIndexedTargetAtASatellitePath_IsReadByPathAndJudged()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var target = $"{Alice}/_Comment/stray";
+        foreach (var node in new[]
+                 {
+                     Token("stray", $"{Alice}/_Comment", Bob),
+                     new MeshNode("eeeeeeeeeeee", ApiTokenVerdict.IndexNamespace)
+                     {
+                         Name = "satellite-pointer", NodeType = "ApiToken",
+                         Content = new ApiTokenIndex { TokenHash = Hash, TokenPath = target },
+                     },
+                 })
+            await Access.RunAsSystem(() => NodeFactory.CreateNode(node))
+                .Should().Within(Budget).Emit($"seed {node.Path}", ct);
+
+        var listing = await Access.RunAsSystem(() => MeshQuery.Query<MeshNode>(
+                MeshQueryRequest.FromQuery("nodeType:ApiToken partitions:all"))
+                .Where(c => c.ChangeType == QueryChangeType.Initial))
+            .Should().Within(Budget).Emit("the listing must answer", ct);
+        listing.Items.Select(n => n.Path).Should().NotContain(target,
+            "the control: a type listing does not return a satellite-path node — the audit cannot rely on it");
+
+        var result = await TokenPrincipalAuditing.Sweep(Mesh).Should().Within(Budget).Emit("the sweep must answer", ct);
+        result.Mismatches.Select(m => m.Path).Should().Contain(target,
+            "the verdict follows the index to the satellite record, so the audit judges it too");
+        (result.Incomplete ?? "").Should().NotContain("could not be read by path",
+            "the by-path read answered, so it is no gap (the in-memory store reports no partitions, so Complete itself is not asserted here)");
+    }
+
+    /// <summary>
+    /// #8950 (review): a DANGLING index row — its <c>TokenPath</c> names a record that no longer
+    /// exists — reads as ABSENT by path, exactly as the verdict reads it ("Token not found"), so it
+    /// is neither judged nor a gap. Were it a fault, every later sweep would stay incomplete until
+    /// the row was cleaned.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ADanglingIndexRow_ReadsAbsent_AndIsNoGap()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var target = $"{Alice}/_Comment/gone";
+        await Access.RunAsSystem(() => NodeFactory.CreateNode(
+                new MeshNode("dddddddddddd", ApiTokenVerdict.IndexNamespace)
+                {
+                    Name = "dangling-pointer", NodeType = "ApiToken",
+                    Content = new ApiTokenIndex { TokenHash = Hash, TokenPath = target },
+                }))
+            .Should().Within(Budget).Emit("seed the dangling index row", ct);
+
+        var result = await TokenPrincipalAuditing.Sweep(Mesh).Should().Within(Budget).Emit("the sweep must answer", ct);
+        result.Mismatches.Select(m => m.Path).Should().NotContain(target, "an absent record is nothing to judge");
+        (result.Incomplete ?? "").Should().NotContain("could not be read by path",
+            "an absent target is an ANSWER (as the verdict's 'Token not found'), never a gap");
     }
 
     /// <summary>

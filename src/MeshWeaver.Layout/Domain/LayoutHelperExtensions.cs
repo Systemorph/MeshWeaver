@@ -1,6 +1,7 @@
 ﻿using System.Reactive.Linq;
 using MeshWeaver.Data;
 using MeshWeaver.Layout.Composition;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Layout.Domain;
 
@@ -26,7 +27,7 @@ public static class LayoutHelperExtensions
         return host.Workspace
             .GetStream<T>()!
             .Select(items => viewFactory(items ?? Array.Empty<T>(), host))
-            .StartWith(Controls.Markdown($"# {loadingTitle}\n\n*Loading {loadingTitle.ToLower()}...*"));
+            .StartWithInline(Controls.Markdown($"# {loadingTitle}\n\n*Loading {loadingTitle.ToLower()}...*"));
     }
 
     /// <summary>
@@ -45,7 +46,7 @@ public static class LayoutHelperExtensions
         return host.Workspace
             .GetStream<T>()!
             .Select(items => viewFactory(items ?? Array.Empty<T>(), host))
-            .StartWith(loadingControl);
+            .StartWithInline(loadingControl);
     }
 
     /// <summary>
@@ -64,7 +65,7 @@ public static class LayoutHelperExtensions
         return host.Workspace
             .GetStream<T>()!
             .Select(items => viewFactory(items ?? Array.Empty<T>()))
-            .StartWith(Controls.Markdown($"# {loadingTitle}\n\n*Loading {loadingTitle.ToLower()}...*"));
+            .StartWithInline(Controls.Markdown($"# {loadingTitle}\n\n*Loading {loadingTitle.ToLower()}...*"));
     }
 
     /// <summary>

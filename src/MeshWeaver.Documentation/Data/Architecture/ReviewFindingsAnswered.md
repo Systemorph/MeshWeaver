@@ -1888,7 +1888,11 @@ It arms a pull request only when **all** of these hold, read on its **current he
    head whose newest run is **not** the neutral `Reviewer unavailable …` degradation. The degradation
    releases the *merge* gate's review condition (a down reviewer must not hold every pull request),
    but it is not a review — arming on it would land an unreviewed change nobody decided to merge, so
-   a person merges it by hand;
+   a person merges it by hand. Every other newest run must be a REVIEW by the allow-list `real_review_run`
+   (`No blocking findings`, `{n} blocking finding(s)`, `Review carried from …`): the steward's red
+   `Review not completed` exit, or any title the reviewer never posts, arms nothing. Until 2026-12-18
+   such a run fell through to "reviewed", which is the defect MeshWeaver.Plugins #7322 fixed in
+   `PrArming.ArmReadiness`;
 4. every thread the automatic reviewer opened has a reply from a person, following `in_reply_to_id`
    to the root, read from a provably complete listing — the **same** `reviewer_threads` /
    `listing_incomplete` predicate this gate uses, so the two can never disagree;
@@ -1920,6 +1924,29 @@ one thing: on `synchronize`, if the pull request is armed, it takes the arm off 
 outrun it, and it tolerates no failed step: a disarm that silently did not happen is the hole
 reopened. It uses the meshweaver-cloud token it always used (`contents: write`,
 `pull-requests: write`) — no `checks` permission, and no change to any caller's grants.
+
+**Only an arm taken before the push comes off** (MeshWeaver#9181). The lane runs about a minute after
+the push, so an author who re-armed the head they had just pushed saw that arm taken off as well, and
+green pull requests sat unmerged (two satellite repositories, 2026-11-12). The disarm now asks
+`check-review-answered.py --disarm-decision` first: an arm whose latest `auto_merge_enabled` event
+is strictly later than the push (`pull_request.updated_at` in the `synchronize` payload), on the head
+that push produced, is a decision about that head and is kept. Every doubt (no event read, an
+unreadable stamp, the same second, a failed read) decides disarm; a head that moved on is left to its
+own push's run.
+
+🚨 **Re-arming a pull request that is still armed records nothing.** GitHub writes no
+`auto_merge_enabled` event for `gh pr merge --auto` on a pull request whose arm is still on, so the lane
+cannot tell that re-arm from a carry-over and takes it off. That is what happened in every measured case
+of #9181: the only enable event predated the push. To arm the head you have just pushed before the lane
+has run, take the arm off and put it on again (`gh pr merge N --disable-auto`, then `gh pr merge N --auto
+--merge --match-head-commit <sha>`), or arm after the lane's own `auto_merge_disabled` event.
+
+**In this public repository the lane triggers on `pull_request`, not `pull_request_target`.** GitHub
+restricts `pull_request_target` on public repositories by default, and from 2026-12-10 every run here
+ended `startup_failure`, which posts no check, so nothing in core was disarmed for a week. The lane
+checks out no pull-request code, so `pull_request` serves it: a branch of the repository gets the
+secrets, and a fork's run goes red at the credential step. The private callers keep
+`pull_request_target`.
 
 ### The one arm a workflow takes: generated-only App pull requests
 

@@ -49,16 +49,16 @@ public class UserActivityHomeOverrideTest
     }
 
     [Fact]
-    public void OwnerHome_WelcomeTemplate_IsTheMessageBoxThenTheGuideThenTheLauncher_AndNothingElse()
+    public void OwnerHome_WelcomeTemplate_IsTheMessageBoxThenTheLauncher_AndNothingElse()
     {
         // Policy home-is-apps-and-chat: a welcome heading, the message box, the apps — nothing else;
-        // policy home-getting-started-guide: the getting-started guide between the message box and the apps.
+        // no getting-started guide (owner, 2026-12-17 — policy home-getting-started-guide superseded).
         // The Catalog region is the Apps grid alone (BuildHome); the template
         // carries only the heading, the composer and that region — no cards, no footer note.
         var md = UserActivityLayoutAreas.UserWelcomeMarkdown("Jane Roe");
 
         var blocks = md.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        blocks.Should().Equal("# Welcome back, Jane", "@@(\"area/Composer\")", "@@(\"area/HomeGettingStarted\")", "@@(\"area/Catalog\")");
+        blocks.Should().Equal("# Welcome back, Jane", "@@(\"area/Composer\")", "@@(\"area/Catalog\")");
     }
 
     [Fact]

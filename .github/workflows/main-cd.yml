@@ -2376,7 +2376,14 @@ jobs:
             401) echo "::error::the control instance REFUSED the signature (401): secrets.CONTROL_WEBHOOK_SECRET and that instance's Hosting:PlatformWebhookSecret are not byte-identical"; exit 1 ;;
             404) echo "::error::the control instance does not allowlist the inbox target Admin/ImageClosures (404). Add a WebhookInbox slot to the control record: target 'Admin/ImageClosures', secretConfigKey 'Hosting:PlatformWebhookSecret' (renders WebhookInbox__Targets__N and __SecretConfigKey), then Reconcile — and the control image must carry ImageClosureIngest (#4066)."; exit 1 ;;
             413) echo "::error::the closure record exceeds the inbox cap (413) — image-closure-record.py should have refused it first; read its size"; exit 1 ;;
-            500) echo "::error::the control instance declares a SecretConfigKey for Admin/ImageClosures that resolves to nothing (500, SecretUnavailable) — provision Hosting:PlatformWebhookSecret there"; exit 1 ;;
+            500)
+              # #9067: only a BODYLESS 500 is SecretUnavailable; a 500 with a body is a receiver fault.
+              if [ -z "$(tr -d '[:space:]' < "$RUNNER_TEMP/closure-resp" 2>/dev/null)" ]; then
+                echo "::error::the control instance declares a SecretConfigKey for Admin/ImageClosures that resolves to nothing (bodyless 500, SecretUnavailable) — provision Hosting:PlatformWebhookSecret there"
+                exit 1
+              fi
+              echo "::error::the control instance FAULTED while receiving the closure record (HTTP 500 with a body — an unhandled exception or its error page, NOT an empty secret) — read its log for this delivery"
+              exit 1 ;;
             *)   echo "::error::the control instance refused the closure record (HTTP $code)"; exit 1 ;;
           esac
 
@@ -4981,7 +4988,12 @@ jobs:
               exit 1
               ;;
             500)
-              echo "::error::the platform-update inbox declares a SecretConfigKey that is empty on the instance (HTTP 500), so it can verify nothing and refuses every delivery. Provision the key WebhookInbox__Targets__N__SecretConfigKey names (MeshWeaver.Deploy deploy/aks/values.aks.yaml: Hosting:PlatformWebhookSecret) on the target instance. No release event was delivered."
+              # #9067: only a BODYLESS 500 is SecretUnavailable; a 500 with a body is a receiver fault.
+              if [ -z "$(tr -d '[:space:]' < /tmp/resp 2>/dev/null)" ]; then
+                echo "::error::the platform-update inbox declares a SecretConfigKey that is empty on the instance (bodyless HTTP 500), so it can verify nothing and refuses every delivery. Provision the key WebhookInbox__Targets__N__SecretConfigKey names (MeshWeaver.Deploy deploy/aks/values.aks.yaml: Hosting:PlatformWebhookSecret) on the target instance. No release event was delivered."
+                exit 1
+              fi
+              echo "::error::the platform-update inbox FAULTED while receiving the release event (HTTP 500 with a body — an unhandled exception or the portal's error page, NOT an empty secret). Read the instance's log for this delivery. No release event was delivered."
               exit 1
               ;;
             *)
@@ -5460,7 +5472,7 @@ jobs:
     needs: [preflight, gate, plugin-test-image, promote, compat-images, published-modules, satellite-compat-image]
     if: needs.gate.outputs.publish == 'true' && needs.promote.result == 'success'
     strategy:
-      # 🚨 One red satellite must not cancel the other four's measurement.
+      # 🚨 One red satellite must not cancel the others' measurement.
       fail-fast: false
       matrix:
         # The satellite register of this gate. `repository:` is spelled out per entry rather than
@@ -5468,8 +5480,6 @@ jobs:
         # this file (PlatformBakeLaneGuard, PlatformNeverDependsOnPluginsGuard) SEE each one by
         # name — a detector that cannot see its subject reports a clean tree forever.
         include:
-          - satellite: MeshWeaver.SocialMedia
-            repository: Systemorph/MeshWeaver.SocialMedia
           - satellite: MeshWeaver.Reinsurance
             repository: Systemorph/MeshWeaver.Reinsurance
           # Education runs no compile-check on its own PRs and carries no allow file, so its leg
@@ -5479,8 +5489,6 @@ jobs:
           # and the same harness reds by name on a planted break, so the green is a reading.
           - satellite: MeshWeaver.Education
             repository: Systemorph/MeshWeaver.Education
-          - satellite: MeshWeaver.Manufacturing
-            repository: Systemorph/MeshWeaver.Manufacturing
     permissions:
       contents: read
       packages: read
@@ -5658,6 +5666,12 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@v7
+      # The CAUSE before the symptom (MeshWeaver#9142): when promote or a build leg did not succeed,
+      # every "not found in ACR" below is its consequence — say so first, naming the leg's result.
+      - name: Which upstream leg did not succeed (named before the ACR answer)
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/verify-images-upstream.py "$NEEDS"
       - name: Ensure Azure CLI
         run: command -v az >/dev/null || curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
       # Reads manifests through ARM (no `az acr login` needed — that one is for docker/push creds).
