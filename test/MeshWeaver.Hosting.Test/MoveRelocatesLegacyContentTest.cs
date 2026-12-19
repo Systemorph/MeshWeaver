@@ -98,6 +98,30 @@ public class MoveRelocatesLegacyContentTest(ITestOutputHelper output) : Monolith
     }
 
     /// <summary>
+    /// The same for a record stored as a JSON STRING before the stringified-record rule existed
+    /// (#9514): the copy leg re-creates the same string at the target, which writes nothing new.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task MovingARecordStoredAsAJsonString_RelocatesItVerbatim()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await ActivateTheNodeType(ct);
+        var source = NewPath("stringified");
+        var target = NewPath("inbox");
+        var stringified = JsonSerializer.Serialize($$"""{"$type":"{{nameof(LegacyGuardedContent)}}","label":"stored as a string"}""");
+        await StoreBypassingTheGuard(source, stringified, ct);
+
+        var moved = await Move(source, target, ct);
+
+        moved.Success.Should().BeTrue($"the relocated string is the source's stored content; it answered: {moved.Error}");
+        var landed = await StoredAt(target, ct);
+        landed.Should().NotBeNull("the moved record is at the target");
+        StringifiedContent.ReassertsStored(Raw(landed!.Content), JsonSerializer.Deserialize<JsonElement>(stringified))
+            .Should().BeTrue("the relocation carries the stored string verbatim");
+        (await StoredAt(source, ct)).Should().BeNull("and nothing is left at the source");
+    }
+
+    /// <summary>
     /// The exemption is the VERIFIED source's content and nothing else: the create handler's
     /// <see cref="NodeValidationContext.RelocatedFrom"/>, never the message's
     /// <see cref="CreateNodeRequest.AuthorshipFrom"/> claim. A relocation carrying content that differs

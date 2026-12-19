@@ -717,6 +717,85 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
         introducing.IsValid.Should().BeFalse("turning a stored record into a string is refused");
     }
 
+    /// <summary>
+    /// The MOVE half of the same exemption: a move's copy leg is a CREATE carrying the verified
+    /// source's stored content (<see cref="NodeValidationContext.RelocatedFrom"/>). A record stored
+    /// stringified before this guard existed must stay movable, so the same string relocated is
+    /// admitted. The controls: a different string, and the string over a source that stores a record.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task Create_RelocatingAStoredStringifiedRecord_IsAdmitted_ChangingOrIntroducingItIsNot()
+    {
+        var id = await SeedCompiledAsync();
+        var guard = new Security.ContentSchemaValidator(
+            Mesh, Microsoft.Extensions.Logging.Abstractions.NullLogger<Security.ContentSchemaValidator>.Instance);
+        var target = Of(CompiledType, NewId(), Stringified);
+
+        Task<NodeValidationResult> Relocate(MeshNode node, MeshNode source) => guard.Validate(new NodeValidationContext
+            {
+                Operation = MeshWeaver.Mesh.Security.NodeOperation.Create,
+                Node = node,
+                RelocatedFrom = source,
+            })
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+
+        (await Relocate(target, Of(CompiledType, id, Stringified))).IsValid.Should().BeTrue(
+            "relocating the string already on disk writes nothing new — the copy leg of a move must not strand it");
+
+        var changed = Of(CompiledType, target.Id, StringifiedJson(
+            $$"""{"$type":"{{nameof(SchemaGuardedContent)}}","label":"other"}"""));
+        (await Relocate(changed, Of(CompiledType, id, Stringified))).IsValid.Should().BeFalse(
+            "a string the source does not hold is a new write of a refused shape");
+
+        (await Relocate(target, Of(CompiledType, id, $$"""{"$type":"{{nameof(SchemaGuardedContent)}}","label":"before"}""")))
+            .IsValid.Should().BeFalse("relocating a stored record AS a string turns it into one, which is refused");
+    }
+
+    /// <summary>Stores a stringified record the only way one can exist today: straight to storage, past every validator.</summary>
+    private async Task<string> StoreStringifiedBypassingTheGuardAsync()
+    {
+        await SeedCompiledAsync();
+        var id = NewId();
+        await Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>()
+            .Write(Of(CompiledType, id, Stringified), Mesh.JsonSerializerOptions)
+            .Take(1).Should().Within(60.Seconds()).Emit(
+                "the legacy node must be stored first", cancellationToken: TestContext.Current.CancellationToken);
+        return id;
+    }
+
+    /// <summary>
+    /// The MCP verbs judge a stringified record BEFORE the write boundary, so they need the same
+    /// exemption: an update or patch that re-sends the string already stored (changing another
+    /// field) is written. The negative controls are <see cref="McpUpdate_WithAStringifiedRecord_IsRefusedAndKeepsTheNode"/>
+    /// and <see cref="McpPatch_WithAStringifiedRecord_IsRefusedAndKeepsTheNode"/>: the same string over a stored record.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task McpUpdateAndPatch_ReassertingAStoredStringifiedRecord_AreWritten()
+    {
+        var id = await StoreStringifiedBypassingTheGuardAsync();
+        var operations = new MeshOperations(Mesh);
+
+        var updated = await operations
+            .Update($$"""[{"id":"{{id}}","namespace":"{{TestPartition}}","name":"Renamed","nodeType":"{{CompiledType}}","content":{{Stringified}}}]""")
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        Output.WriteLine($"update answered: {updated}");
+        updated.Should().StartWith("Updated:", "re-sending the stored string is not a new write of it");
+        (await ReadAsync(id))!.Name.Should().Be("Renamed");
+
+        var patched = await operations
+            .Patch($"{TestPartition}/{id}", $$"""{"name":"Patched","content":{{Stringified}}}""")
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        Output.WriteLine($"patch answered: {patched}");
+        patched.Should().StartWith("Patched:", "the same exemption holds for a patch");
+        (await ReadAsync(id))!.Name.Should().Be("Patched");
+
+        var otherString = StringifiedJson("""{"label":"other"}""");
+        var changing = await operations
+            .Update($$"""[{"id":"{{id}}","namespace":"{{TestPartition}}","name":"Renamed","nodeType":"{{CompiledType}}","content":{{otherString}}}]""")
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        changing.Should().StartWith("Error: update refused", "a DIFFERENT string is a new write of a refused shape");
+    }
+
     /// <summary>The control: a plain string is NOT a stringified record — prose and a bare list still land.</summary>
     [Theory(Timeout = 180_000)]
     [InlineData("# A heading\n\nA markdown body.")]

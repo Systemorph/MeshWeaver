@@ -141,15 +141,22 @@ public sealed class ContentSchemaValidator : INodeValidator
     /// <summary>
     /// The path of the verified stored source when this is a CREATE relocating it unchanged: a
     /// <see cref="NodeValidationContext.RelocatedFrom"/> at another path, of the same NodeType, whose
-    /// raw content equals the new node's as JSON. Null for anything else. Pure.
+    /// raw content equals the new node's as JSON — or, for a record stored as a JSON STRING before
+    /// the stringified-record rule existed (#9514), whose stored string equals the new node's
+    /// ordinally. Null for anything else. Pure.
     /// </summary>
     private static string? RelocatedContent(NodeValidationContext context)
     {
         if (context.Operation != NodeOperation.Create
             || context.RelocatedFrom is not { } source
             || string.Equals(source.Path, context.Node.Path, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(source.NodeType, context.Node.NodeType, StringComparison.OrdinalIgnoreCase)
-            || AsObjectElement(source.Content) is not { } stored
+            || !string.Equals(source.NodeType, context.Node.NodeType, StringComparison.OrdinalIgnoreCase))
+            return null;
+        // A stringified record already on disk must stay movable exactly as the Update half keeps it
+        // re-assertable (JudgeStringified): the same string, relocated, writes nothing new.
+        if (StringifiedContent.IsStringifiedRecord(source.Content))
+            return StringifiedContent.ReassertsStored(source.Content, context.Node.Content) ? source.Path : null;
+        if (AsObjectElement(source.Content) is not { } stored
             || AsObjectElement(context.Node.Content) is not { } proposed)
             return null;
         return JsonElement.DeepEquals(stored, proposed) ? source.Path : null;
@@ -327,9 +334,7 @@ public sealed class ContentSchemaValidator : INodeValidator
             return Ok;
 
         if (context.Operation == NodeOperation.Update
-            && context.ExistingNode?.Content is { } stored
-            && StringifiedContent.IsStringifiedRecord(stored)
-            && string.Equals(StringifiedContent.TextOf(stored), StringifiedContent.TextOf(node.Content), StringComparison.Ordinal))
+            && StringifiedContent.ReassertsStored(context.ExistingNode?.Content, node.Content))
             return Ok;
 
         return Refuse(
