@@ -984,7 +984,8 @@ def reply_age_seconds(stamp: str, now: str | None = None) -> float | None:
 #      is not the neutral "Reviewer unavailable" degradation. That degradation releases the MERGE
 #      gate's review condition (so a down reviewer cannot hold every pull request), but it is not a
 #      review, and arming on it would land an unreviewed change with nobody having decided to —
-#      a person who wants that merges by hand;
+#      a person who wants that merges by hand. Any other newest run must be a REVIEW by the
+#      allow-list `real_review_run`; the red "Review not completed" exit arms nothing;
 #   3. every thread the automatic reviewer opened has a reply from a person (`reviewer_threads`,
 #      the SAME predicate as the merge gate), read from a provably complete listing;
 #   4. (policy `suites-parallel-with-review`) every REQUIRED status check of the base branch has COMPLETED
@@ -1317,6 +1318,14 @@ def arm_readiness(pr: dict, comments: list, check_runs, required=None, head_runs
         return ArmVerdict(False, f"the reviewer was UNAVAILABLE for head {short} (check run {run.get('id')}: \"{title}\") — "
                                  "that is not a review, so auto-merge stays off; merge by hand once someone has reviewed it, "
                                  "or push/re-kick for a real review")
+    # Only a REVIEW counts (`real_review_run`, the allow-list the carry already uses). Any other completed
+    # run, such as the steward's red "Review not completed" exit, is no review and arms nothing. Until
+    # 2026-12-18 this fell through to "reviewed", which is the defect MeshWeaver.Plugins #7322 fixed in its
+    # port (`PrArming.ArmReadiness`): a key-limit outage ended nine heads on that exit, and all nine were armed.
+    if not carried and real_review_run(mine, head) is None:
+        title = ((run.get("output") or {}).get("title") or "").strip()
+        return ArmVerdict(False, f"the newest `{DEGRADATION_CHECK_NAME}` run on head {short} is NOT a review (check run {run.get('id')}: "
+                                 f"{run.get('conclusion')} \"{title}\"), so auto-merge stays off; push or re-kick for a real review round")
     notes = ((carry.why,) if carried else
              (f"`{DEGRADATION_CHECK_NAME}` completed on head {short}: {run.get('conclusion')} "
               f"\"{((run.get('output') or {}).get('title') or '').strip()}\" (check run {run.get('id')})",))
@@ -4839,12 +4848,23 @@ def self_test() -> int:
              [_comment(1, INTERNAL_REVIEWER_USER), _comment(11, INTERNAL_REVIEWER_USER, 1), _comment(12, PERSON, 11)], [_ir()])
     arm_case("review completed, no findings -> ARM", True, _pr(0), [], [_ir()])
     arm_case("findings-conclusion still counts as reviewed once answered -> ARM", True, _pr(2),
-             [_comment(1, INTERNAL_REVIEWER_USER), _comment(11, PERSON, 1)], [_ir(conclusion="failure", title="1 blocking finding")])
+             [_comment(1, INTERNAL_REVIEWER_USER), _comment(11, PERSON, 1)], [_ir(conclusion="failure", title="1 blocking finding(s)")])
     arm_case("a real round after a degradation -> ARM", True, _pr(0), [],
              [_ir(conclusion="neutral", title=DEGRADED_TITLE, crid=940, at="2026-10-04T07:00:00Z"), _ir()])
     arm_case("a degradation after a real round -> no arm", False, _pr(0), [],
              [_ir(at="2026-10-04T07:00:00Z", crid=940), _ir(conclusion="neutral", title=DEGRADED_TITLE)], "UNAVAILABLE")
     arm_case("draft -> no arm (even when reviewed and answered)", False, draft_pr, [], [_ir()], "is a draft")
+    # The steward's red "Review not completed" exit is no review (MeshWeaver.Plugins #7322 fixed the same fall-through in
+    # its port): neither alone, nor as the newest run after a real round, nor with an unknown title.
+    arm_case("FAILED 'Review not completed' exit -> no arm", False, _pr(0), [],
+             [_ir(conclusion="failure", title="Review not completed — the provider key reached its spending limit")], "is NOT a review")
+    arm_case("'Review not completed' after a real round -> no arm", False, _pr(0), [],
+             [_ir(at="2026-10-04T07:00:00Z", crid=940), _ir(conclusion="failure", title="Review not completed — push a new head")],
+             "is NOT a review")
+    arm_case("a completed run with an unknown title -> no arm (allow-list)", False, _pr(0), [],
+             [_ir(title="Something the reviewer never posts")], "is NOT a review")
+    arm_case("a real round after a 'Review not completed' exit -> ARM", True, _pr(0), [],
+             [_ir(conclusion="failure", title="Review not completed — push a new head", crid=940, at="2026-10-04T07:00:00Z"), _ir()])
 
     # ── condition 4 (policy suites-parallel-with-review): reviewed AND answered is not enough — the required
     # suites must be green on the SAME head. Each NO names the context it holds on.
@@ -4964,7 +4984,7 @@ def self_test() -> int:
                [_ir(conclusion="neutral", title="Nothing to review")])
     stage_case("reviewed, no findings -> stage 2", "reviewed", _pr(0), [], [_ir()])
     stage_case("findings answered by a person -> stage 2", "reviewed", _pr(2),
-               [_comment(1, INTERNAL_REVIEWER_USER), _comment(11, PERSON, 1)], [_ir(conclusion="failure", title="1 blocking finding")])
+               [_comment(1, INTERNAL_REVIEWER_USER), _comment(11, PERSON, 1)], [_ir(conclusion="failure", title="1 blocking finding(s)")])
     stage_case("unanswered finding -> held", "unanswered", _pr(1), [_comment(1, INTERNAL_REVIEWER_USER)], [_ir()], says="1 of 1")
     stage_case("unanswered finding after 65 min -> STILL held (no fallback)", "unanswered", _pr(1),
                [_comment(1, INTERNAL_REVIEWER_USER)], [_ir()], now=T_LATE, says="1 of 1")
