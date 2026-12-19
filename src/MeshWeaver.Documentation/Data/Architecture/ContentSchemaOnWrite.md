@@ -284,6 +284,35 @@ the partial-content shapes rule 1 admits. Pinned by `ContentSchemaValidationTest
 (`*TypeDiscriminatorNamesNoType*`, `McpCreate_*`, `Update_*TypeDiscriminator*`), with the existing-type and declared-shape cases
 as controls.
 
+## A record sent as a JSON string
+
+Measured on a client test instance (Systemorph/MeshWeaver#9514, #9515, #9488): the in-product
+assistant created a typed node with `"content": "{\"$type\":\"…\",…}"`, the record serialised a
+second time into a string. The create answered `Created:`, the node stored a string where a record
+belonged, and every reader saw an empty record. Every rule above reads the content as an OBJECT, so a
+string skipped all of them ("non-object JSON carries no members to judge").
+
+A content is a **stringified record** when it is a string (a .NET `string`, a string `JsonElement`
+or `JsonValue`) whose trimmed text parses as a JSON object, or as an array holding at least one
+object (`StringifiedContent`). Prose, code and a bare list of numbers are not, so markdown and code
+bodies stay legal.
+
+| Layer | Refuses | When |
+|---|---|---|
+| `ContentSchemaValidator` (every Create/Update, every ingress) | a stringified record, with `content.schema.stringifiedRecord` | the NodeType's content type resolves through `IMeshContentTypeRegistry` and has an OBJECT contract (a record; not a string, not a type with its own converter) |
+| MCP / REST / agent `create`, `update`, `patch` (`MeshOperations`) | a top-level `content` member that is a stringified record, naming the node and the remedy | unless the item's NodeType (for `patch`, the patched `nodeType` or else the stored node's) resolves to a content type that reads from a STRING — the same `StringifiedContent.ContractOf` rule as the boundary. An unresolved type is refused, so a type that is not yet activated is covered too |
+
+Both layers judge by ONE rule, `StringifiedContent.ContractOf`, so a NodeType whose content is a
+string (a code cell whose source happens to be a JSON object) stays writable through every ingress.
+The verbs judge the DOM they already parsed from the repaired input, so the argument is parsed once
+and a payload only the JSON repair makes readable is judged too. A record nested deeper than the
+default 64 levels is still recognised (`MaxDepth` 1024).
+
+An Update that re-asserts the SAME string a node already stores is admitted, so a node written before
+this guard can still be moved and repaired. Pinned by `ContentSchemaValidationTest`
+(`*StringifiedRecord*`, with `Create_WithAPlainString_StillLands` and
+`McpCreate_WithTheSameRecordAsAnObject_IsCreated` as controls).
+
 ## Related
 
 - [Update Validators See Typed Content](/Doc/Architecture/UpdateValidatorsSeeTypedContent) — what the
