@@ -346,10 +346,33 @@ def resolve_spec(spec: str, nd: Path, root: Path):
     if m:
         val = m.group(1)
         absolute = root / val            # absolute node path (e.g. UWDeepfield/Source)
-        if absolute.is_dir():
+        if _is_dir_case_exact(root, val):
             return absolute
         return nd / val                  # relative to the node (e.g. `Source` → <node>/Source)
     return None
+
+
+def _is_dir_case_exact(root: Path, rel: str) -> bool:
+    """`root / rel` is a directory AND every part of `rel` is spelled there exactly as written.
+
+    🚨 Mesh paths are case-SENSITIVE; a Mac's default file system is not (MeshWeaver#9579). A plain
+    `(root / "Test").is_dir()` is True on APFS whenever the repo has a top-level `test/`, so the
+    ABSOLUTE probe for a node-relative `namespace:Test scope:subtree` took MeshWeaver.Plugins'
+    whole `test/` tree into Store/CouponClaim's unit and reported a false CS8803 locally, while
+    Linux CI (where `<root>/Test` does not exist) fell through to `<node>/Test` and read it clean.
+    Comparing each part against its parent's listing makes the probe answer as Linux does."""
+    cur = root
+    for part in Path(rel).parts:
+        if part in ("", "."):
+            continue
+        try:
+            names = os.listdir(cur)
+        except OSError:
+            return False
+        if part not in names:
+            return False
+        cur = cur / part
+    return cur.is_dir()
 
 
 # ── cross-repository shared source (`shared=@X/…` where X ships from ANOTHER repository) ───────────
@@ -2535,6 +2558,7 @@ def _self_test() -> int:
     _self_test_no_temp_leak(failures)
     _self_test_verdict_cache(failures)
     _self_test_upstream_sources(failures)
+    _self_test_case_exact_namespace(failures)
 
     if failures:
         print("✗ compile-check self-test FAILED:")
@@ -2571,6 +2595,29 @@ def _self_test() -> int:
           f"{EXIT_REFUSED_NOTHING_JUDGED} — each with one `REFUSED` line and no GREEN line; a "
           "NodeType-less --modules unit says NOTHING TO COMPILE; GREEN only over a judged count > 0")
     return 0
+
+
+def _self_test_case_exact_namespace(failures: list) -> None:
+    """A node-relative `namespace:Test` must not resolve to a top-level `test/` folder on a
+    case-insensitive file system (MeshWeaver#9579). The fixture is built so the answer is the same
+    on Linux and on a Mac: the probe must say `<node>/Test` on both."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        (root / "test" / "samples").mkdir(parents=True)                 # a lower-case top-level folder
+        (root / "Store" / "CouponClaim" / "Test").mkdir(parents=True)   # the node's own Test/
+        (root / "Shared" / "Source").mkdir(parents=True)
+        nd = root / "Store" / "CouponClaim"
+        got = resolve_spec("namespace:Test scope:subtree", nd, root)
+        if got != nd / "Test":
+            failures.append(f"  case-exact namespace: `namespace:Test` must resolve to the node's own "
+                            f"Test/, never to a top-level `test/` folded onto it; got {got}")
+        got = resolve_spec("namespace:Shared/Source scope:subtree", nd, root)
+        if got != root / "Shared" / "Source":
+            failures.append(f"  case-exact namespace: an exactly-spelled absolute path must still "
+                            f"resolve absolute; got {got}")
+        if _is_dir_case_exact(root, "shared/source"):
+            failures.append("  case-exact namespace: a mis-cased absolute path was accepted")
 
 
 def _self_test_upstream_sources(failures: list) -> None:
