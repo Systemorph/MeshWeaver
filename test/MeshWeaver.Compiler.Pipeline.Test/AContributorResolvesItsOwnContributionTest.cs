@@ -68,7 +68,9 @@ public sealed class AContributorResolvesItsOwnContributionTest(ITestOutputHelper
     public async Task ALiveSwapOfTheDeclaringModule_BuildsTheContributorsCopy_AndGoesLive()
     {
         var ct = TestContext.Current.CancellationToken;
-        Contexts.Current(Declaring)!.Services.Should().NotBeNull("the declaring module's services live in a container of their own — the shape under test");
+        var declaring = Contexts.Current(Declaring);
+        declaring.Should().NotBeNull("the declaring module is loaded at boot");
+        declaring?.Services.Should().NotBeNull("the declaring module's services live in a container of their own — the shape under test");
         var updater = Mesh.ServiceProvider.GetRequiredService<ModuleLiveUpdater>();
 
         var outcome = await updater.Swap(Write(Declaring, "g2", DeclaringSource, []), "test: own contribution")
@@ -77,6 +79,25 @@ public sealed class AContributorResolvesItsOwnContributionTest(ITestOutputHelper
         outcome.Kind.Should().Be(ModuleSwapKind.Live, outcome.Reason);
         Mesh.ServiceProvider.GetRequiredService<ICopySwitchView>().Copies.Should().Equal(["own", "contributed on contributor-engine"],
             "after the swap the re-bound contributor still serves its copy over its own engine");
+    }
+
+    /// <summary>Disposes the mesh first, then deletes the emitted generations' directory.</summary>
+    public override async ValueTask DisposeAsync()
+    {
+        await base.DisposeAsync();
+        try
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+        catch (IOException)
+        {
+            // A collectible context may still map a dll on some hosts; the temp root is unique per run.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // As above.
+        }
     }
 
     private const string DeclaringSource = """
