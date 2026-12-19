@@ -338,9 +338,9 @@ def verdict_step_problem(step: dict, job: dict | None = None, jobs: dict | None 
     # naming it in `env:` while the exit ignores it proves nothing).
     # A companion's OUTPUTS discriminate as well as its result (#9315): it is skipped, so they are
     # empty, exactly when the run was NOT cancelled.
-    bound = {str(k) for k, v in (env.items() if isinstance(env, dict) else [])
-             if any(f"needs.{c}.result" in re.sub(r"\s+", "", str(v))
-                    or f"needs.{c}.outputs." in re.sub(r"\s+", "", str(v)) for c in companions)}
+    stripped = {str(k): re.sub(r"\s+", "", str(v)) for k, v in (env.items() if isinstance(env, dict) else [])}
+    bound = {k for k, v in stripped.items()
+             if any(f"needs.{c}.result" in v or f"needs.{c}.outputs." in v for c in companions)}
     for i, line in enumerate(lines):
         code = line.strip()
         if not code or code.startswith("#") or code.startswith("echo") or not _CANCELLED_TEST.search(code):

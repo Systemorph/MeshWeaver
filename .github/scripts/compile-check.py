@@ -3011,9 +3011,14 @@ def _self_test_no_temp_leak(failures: list) -> None:
     import subprocess as _sp
     with tempfile.TemporaryDirectory() as sandbox:
         root = Path(sandbox)
-        dead = _sp.Popen([sys.executable, "-c", "pass"])
-        dead.wait()
+        # The live owner first, then a dead pid that is NOT live's and not reused by now (review on
+        # #9754: a recycled pid would make the "dead" directory look alive and flake the count).
         live = _sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        for _ in range(5):
+            dead = _sp.Popen([sys.executable, "-c", "pass"])
+            dead.wait()
+            if dead.pid != live.pid and not _pid_alive(dead.pid):
+                break
         try:
             for name in (f"{_WORK_PREFIX}p{dead.pid}-a", f"{_WORK_PREFIX}p{live.pid}-b",
                          f"{_WORK_PREFIX}p{os.getpid()}-c", f"{_WORK_PREFIX}legacyold", f"{_WORK_PREFIX}legacynew",
