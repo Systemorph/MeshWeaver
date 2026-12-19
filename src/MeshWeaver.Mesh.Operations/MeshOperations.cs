@@ -2123,27 +2123,31 @@ public partial class MeshOperations
             // string its node ALREADY stores (StringifiedContent.ReassertsStored, the boundary's own
             // exemption): a node stored that way before this rule existed must stay updatable in its
             // other fields. Only items the rule would refuse are read; a batch without one reads nothing.
-            var stringifiedItems = Enumerable.Range(0, rawArray?.Count ?? 0)
-                .Where(index => nodeList is not null && index < nodeList.Count && nodeList[index] is not null
-                    && rawArray![index] is JsonObject item
-                    && MeshWeaver.Graph.Security.StringifiedContent.Refusal("update", item, StringContentContract) is not null)
-                .ToImmutableList();
+            // Each candidate carries its node and its own refusal, bound by pattern match — no index
+            // back into a nullable list.
+            var stringifiedItems = rawArray is { } raw && nodeList is { } list
+                ? Enumerable.Range(0, Math.Min(raw.Count, list.Count))
+                    .SelectMany(index => raw[index] is JsonObject item && list[index] is { } candidate
+                        && MeshWeaver.Graph.Security.StringifiedContent.Refusal("update", item, StringContentContract) is { } refusal
+                            ? [(Node: candidate, Refusal: refusal)]
+                            : Array.Empty<(MeshNode Node, string Refusal)>())
+                    .ToImmutableList()
+                : ImmutableList<(MeshNode Node, string Refusal)>.Empty;
             if (stringifiedItems.IsEmpty)
                 return Write();
             return stringifiedItems
-                .Select(index => FetchNode(NormalizeNamespace(nodeList![index]).Path, caller)
+                .Select(candidate => FetchNode(NormalizeNamespace(candidate.Node).Path, caller)
                     .CarryAccessContext(hub.ServiceProvider, caller)
                     .Take(1)
                     .Select(outcome => MeshWeaver.Graph.Security.StringifiedContent.ReassertsStored(
-                        outcome.Node?.Content, nodeList[index].Content)
-                        ? (int?)null
-                        : index))
+                        outcome.Node?.Content, candidate.Node.Content)
+                        ? null
+                        : candidate.Refusal))
                 .ToObservable()
                 .Concat()
                 .ToList()
                 .SelectMany(verdicts => verdicts.FirstOrDefault(v => v is not null) is { } refused
-                    ? Observable.Return(MeshWeaver.Graph.Security.StringifiedContent.Refusal(
-                        "update", rawArray![refused], StringContentContract)!)
+                    ? Observable.Return(refused)
                     : Write());
 
             IObservable<string> Write()

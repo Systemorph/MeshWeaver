@@ -780,14 +780,14 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
             .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
         Output.WriteLine($"update answered: {updated}");
         updated.Should().StartWith("Updated:", "re-sending the stored string is not a new write of it");
-        (await ReadAsync(id))!.Name.Should().Be("Renamed");
+        (await ReadAsync(id)).Should().BeOfType<MeshNode>().Which.Name.Should().Be("Renamed");
 
         var patched = await operations
             .Patch($"{TestPartition}/{id}", $$"""{"name":"Patched","content":{{Stringified}}}""")
             .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
         Output.WriteLine($"patch answered: {patched}");
         patched.Should().StartWith("Patched:", "the same exemption holds for a patch");
-        (await ReadAsync(id))!.Name.Should().Be("Patched");
+        (await ReadAsync(id)).Should().BeOfType<MeshNode>().Which.Name.Should().Be("Patched");
 
         var otherString = StringifiedJson("""{"label":"other"}""");
         var changing = await operations

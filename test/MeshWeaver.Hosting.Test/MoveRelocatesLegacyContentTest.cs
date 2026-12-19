@@ -116,8 +116,11 @@ public class MoveRelocatesLegacyContentTest(ITestOutputHelper output) : Monolith
         moved.Success.Should().BeTrue($"the relocated string is the source's stored content; it answered: {moved.Error}");
         var landed = await StoredAt(target, ct);
         landed.Should().NotBeNull("the moved record is at the target");
-        StringifiedContent.ReassertsStored(Raw(landed!.Content), JsonSerializer.Deserialize<JsonElement>(stringified))
-            .Should().BeTrue("the relocation carries the stored string verbatim");
+        // Compared directly, never through ReassertsStored (the predicate under test).
+        var landedContent = Raw(landed?.Content);
+        landedContent.ValueKind.Should().Be(JsonValueKind.String, "the relocation keeps the content a string");
+        landedContent.GetString().Should().Be(JsonSerializer.Deserialize<string>(stringified),
+            "the relocation carries the stored string verbatim");
         (await StoredAt(source, ct)).Should().BeNull("and nothing is left at the source");
     }
 
