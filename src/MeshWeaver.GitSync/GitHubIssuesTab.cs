@@ -76,7 +76,7 @@ public static class GitHubIssuesTab
             .DistinctUntilChanged()
             .Select(show => show ? (IReadOnlyList<SettingsMenuItemDefinition>)new[] { tab } : none)
             .Catch<IReadOnlyList<SettingsMenuItemDefinition>, Exception>(_ => Observable.Return(none))
-            .StartWith(none);
+            .StartWithInline(none);
     }
 
     private static string SpaceRootPath(string? path) =>

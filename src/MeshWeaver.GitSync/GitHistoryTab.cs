@@ -78,7 +78,7 @@ public static class GitHistoryTab
             .DistinctUntilChanged()
             .Select(show => show ? (IReadOnlyList<SettingsMenuItemDefinition>)new[] { tab } : none)
             .Catch<IReadOnlyList<SettingsMenuItemDefinition>, Exception>(_ => Observable.Return(none))
-            .StartWith(none);
+            .StartWithInline(none);
     }
 
     internal static UiControl BuildContent(LayoutAreaHost host, StackControl stack, MeshNode? node)
@@ -108,7 +108,7 @@ public static class GitHistoryTab
         // Everything keys off the Space's connected repo (slug + branch) from the GitHub-Sync config.
         stack = stack.WithView((h, _) => sync.WatchConfig(spacePath)
             .Select(cfg => (UiControl?)BuildBrowser(workingTrees, userId, GitSyncLine.Effective(host.Hub.ServiceProvider, cfg), locale: host.ViewerLocale()))
-            .StartWith((UiControl?)Controls.Markdown(host.Localize("ui.mdLoadingRepoSettings"))));
+            .StartWithInline((UiControl?)Controls.Markdown(host.Localize("ui.mdLoadingRepoSettings"))));
 
         return stack;
     }
@@ -152,7 +152,7 @@ public static class GitHistoryTab
         // Status line.
         stack = stack.WithView((h, _) => h.Stream.GetDataStream<string>(ResultId)
             .Select(msg => (UiControl?)(string.IsNullOrEmpty(msg) ? Controls.Stack : Controls.Markdown(msg!)))
-            .StartWith((UiControl?)Controls.Stack));
+            .StartWithInline((UiControl?)Controls.Stack));
 
         // Working-tree (uncommitted) changes.
         stack = stack.WithView(Controls.H3(LocalizationCatalog.Get("ui.workingTreeChanges", locale)));
@@ -161,7 +161,7 @@ public static class GitHistoryTab
                 .Select(s => (UiControl?)BuildWorkingTreeChanges(h, s))
                 .Catch<UiControl?, Exception>(_ => Observable.Return((UiControl?)NotCheckedOut())))
             .Switch()
-            .StartWith((UiControl?)Controls.Markdown("_…_")));
+            .StartWithInline((UiControl?)Controls.Markdown("_…_")));
 
         // Commit history.
         stack = stack.WithView(Controls.H3(LocalizationCatalog.Get("ui.commits", locale)));
@@ -170,7 +170,7 @@ public static class GitHistoryTab
                 .Select(commits => (UiControl?)BuildCommitLog(h, commits))
                 .Catch<UiControl?, Exception>(_ => Observable.Return((UiControl?)NotCheckedOut())))
             .Switch()
-            .StartWith((UiControl?)Controls.Markdown(LocalizationCatalog.Get("ui.mdLoadingHistory", locale))));
+            .StartWithInline((UiControl?)Controls.Markdown(LocalizationCatalog.Get("ui.mdLoadingHistory", locale))));
 
         // Files changed by the selected commit.
         stack = stack.WithView((h, _) => h.Stream.GetDataStream<string>(SelectedCommitId)
@@ -180,13 +180,13 @@ public static class GitHistoryTab
                     .Select(changes => (UiControl?)BuildCommitDetail(h, hash!, changes))
                     .Catch<UiControl?, Exception>(ex => Observable.Return((UiControl?)Controls.Markdown($"⚠ {ex.Message}"))))
             .Switch()
-            .StartWith((UiControl?)Controls.Stack));
+            .StartWithInline((UiControl?)Controls.Stack));
 
         // Diff pane for the selected change.
         stack = stack.WithView((h, _) => h.Stream.GetDataStream<string>(SelectedChangeId)
             .Select(key => BuildDiff(wt, userId, repoSlug, key))
             .Switch()
-            .StartWith((UiControl?)SelectAChange(locale: locale)));
+            .StartWithInline((UiControl?)SelectAChange(locale: locale)));
 
         return stack;
     }

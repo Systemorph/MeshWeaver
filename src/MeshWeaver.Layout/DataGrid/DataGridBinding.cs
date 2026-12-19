@@ -4,6 +4,7 @@ using MeshWeaver.Data;
 using MeshWeaver.Layout.Composition;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Layout.DataGrid;
 
@@ -45,7 +46,7 @@ public static class DataGridBinding
                 // row set that arrived first.
                 host.RegisterForDisposal(context.Area, rows
                     .Select(set => (Rows: set.ToImmutableList(), Loading: false, Empty: emptyText))
-                    .StartWith((Rows: ImmutableList<TRow>.Empty, Loading: true, Empty: ""))
+                    .StartWithInline((Rows: ImmutableList<TRow>.Empty, Loading: true, Empty: ""))
                     .Subscribe(
                         next =>
                         {

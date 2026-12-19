@@ -1936,7 +1936,7 @@ public partial class MeshQuery : IMeshQueryCore
         // non-null. Stays reactive end-to-end — no Task bridge, no ToTask.
         return WithMembers(matched => matched
             .Select(p => p.Select<T>(path, property, Options))
-            .Merge()
+            .MergeInline()
             .Where(r => r is not null)
             .FirstOrDefaultAsync());
     }

@@ -5,6 +5,7 @@ using System.Text.Json.Serialization;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Hosting.Persistence;
 
@@ -100,7 +101,7 @@ internal sealed class StorageChangeFeedRelay : IDisposable
                 // Coalesced: the LAST notification of a burst, once the path has been quiet for
                 // the window; a read only when that one is not self-contained, and the read is
                 // overtaken — completes empty — by any later notification on this path.
-                .Merge(group.CoalesceReReads(
+                .MergeInline(group.CoalesceReReads(
                     last => last.NeedsCompatibilityRead
                         ? ReadThenResolve(last).TakeUntil(group)
                         : Observable.Empty<MeshChangeEvent>(),

@@ -61,7 +61,7 @@ public static class StorageBindingLayoutArea
                 .WithView(Controls.Stack.WithOrientation(Orientation.Horizontal).WithHorizontalGap(8)
                     .WithView(ActionButton(host, path, StorageBindingAction.Create, "settings.storageCreate"))
                     .WithView(ActionButton(host, path, StorageBindingAction.Validate, "settings.storageValidate"))))
-            .StartWith((UiControl?)Controls.Markdown(host.Localize("ui.mdLoading")));
+            .StartWithInline((UiControl?)Controls.Markdown(host.Localize("ui.mdLoading")));
     }
 
     private static readonly ImmutableList<string> Statuses =

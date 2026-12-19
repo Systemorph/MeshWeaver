@@ -183,7 +183,7 @@ public static class NodeTypeLayoutAreas
                     .LogWarning(ex, "Compile-sweep query failed — progress page renders without sweep context");
                 return Observable.Return<IEnumerable<MeshNode>>([]);
             })
-            .StartWith((IEnumerable<MeshNode>)[]);
+            .StartWithInline((IEnumerable<MeshNode>)[]);
 
         return typeNodeStream.CombineLatest(sweepStream, ViewerCompilePermission(host, nodeTypePath),
             (node, sweepNodes, compile) =>
@@ -821,7 +821,7 @@ public static class NodeTypeLayoutAreas
             : host.Hub.ObserveCompilePermission(nodeTypePath, userId);
         return verdict
             .Select(outcome => (MeshWeaver.Mesh.Security.PermissionCheckOutcome?)outcome)
-            .StartWith((MeshWeaver.Mesh.Security.PermissionCheckOutcome?)null)
+            .StartWithInline((MeshWeaver.Mesh.Security.PermissionCheckOutcome?)null)
             .DistinctUntilChanged();
     }
 
@@ -877,7 +877,7 @@ public static class NodeTypeLayoutAreas
         // credential, never a server one). Live: a new answer when the viewer connects GitHub.
         return files.Read(codePath, host.ViewerContext)
             .Select(read => (UiControl?)CodeSourceView(host, codePath, read))
-            .StartWith(Controls.Markdown($"*{host.Localize("ui.code.github.loading")}*")
+            .StartWithInline(Controls.Markdown($"*{host.Localize("ui.code.github.loading")}*")
                 .WithStyle("padding: 24px;"));
     }
 

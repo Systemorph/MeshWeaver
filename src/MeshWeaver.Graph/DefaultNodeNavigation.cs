@@ -125,7 +125,7 @@ public static class DefaultNodeNavigation
                     $"path:{path} select:{SelectFields}"), viewer))
                 .Scan(ImmutableDictionary<string, MeshNode>.Empty, Fold)
                 .Select(rows => rows.TryGetValue(path, out var row) ? row : null)
-                .StartWith((MeshNode?)null);
+                .StartWithInline((MeshNode?)null);
         var anchors = pathLevels.Skip(1).Select(Anchor).ToImmutableList();
         var anchorRows = anchors.IsEmpty
             ? Observable.Return((IList<MeshNode?>)ImmutableList<MeshNode?>.Empty)
@@ -142,8 +142,8 @@ public static class DefaultNodeNavigation
                     MeshWeaver.Layout.AreaErrorClassifier.IsExpectedUserActionFailure(ex)
                         ? Observable.Return<MeshNode?>(null)
                         : Observable.Throw<MeshNode?>(ex))
-                .StartWith((MeshNode?)null)
-            : host.Workspace.ObservePartitionRoot(currentPath).StartWith((MeshNode?)null);
+                .StartWithInline((MeshNode?)null)
+            : host.Workspace.ObservePartitionRoot(currentPath).StartWithInline((MeshNode?)null);
         var locale = host.ViewerLocale();
         var labels = new IndexLabels(
             LocalizationCatalog.Get("common.loadMore", locale),
@@ -214,7 +214,7 @@ public static class DefaultNodeNavigation
                 .Query<MeshNode>(Stamped(MeshQueryRequest.FromQuery(query), viewer))
                 .Scan(ImmutableDictionary<string, MeshNode>.Empty, Fold)
                 // Each leg paints on its own: a slow leg never holds the others back.
-                .StartWith(ImmutableDictionary<string, MeshNode>.Empty);
+                .StartWithInline(ImmutableDictionary<string, MeshNode>.Empty);
         var legs = LevelQueries(ns, levelSort, cap).Select(Read).ToImmutableList();
         // The Order leg is clipped by Order ALONE, so rows sharing the Order value at its cut
         // are cut by path, not by recency. The tie leg re-reads exactly that value newest
@@ -285,7 +285,7 @@ public static class DefaultNodeNavigation
             {
                 // Each folder once per stay in the set: the paths each set adds to the one before.
                 var joined = sets
-                    .StartWith(ImmutableSortedSet<string>.Empty)
+                    .StartWithInline(ImmutableSortedSet<string>.Empty)
                     .Zip(sets, (before, now) => now.Except(before))
                     .SelectMany(added => added);
                 // A probe lives until its folder leaves the set, then says so (null = gone). The
@@ -299,12 +299,12 @@ public static class DefaultNodeNavigation
                     .Scan(ImmutableDictionary<string, bool>.Empty, (map, a) => a.Has is { } has
                         ? map.SetItem(a.Folder, has)
                         : map.Remove(a.Folder))
-                    .StartWith(ImmutableDictionary<string, bool>.Empty);
+                    .StartWithInline(ImmutableDictionary<string, bool>.Empty);
                 return sets.CombineLatest(known, (set, map) => set
                     .Where(folder => map.TryGetValue(folder, out var has) && has)
                     .ToImmutableHashSet(StringComparer.Ordinal));
             })
-            .StartWith(ImmutableHashSet<string>.Empty)
+            .StartWithInline(ImmutableHashSet<string>.Empty)
             .DistinctUntilChanged(FolderSetComparer.Instance);
 
     /// <summary>Whether <paramref name="folder"/> has a visible child, live, read as <paramref name="viewer"/>.</summary>
@@ -380,7 +380,7 @@ public static class DefaultNodeNavigation
                 logger?.LogWarning(ex, "The index folder query for {Folder} faulted — the folder renders empty", folder);
                 return Observable.Return<IReadOnlyList<NodeNavigationEntry>>([]);
             })
-            .StartWith((IReadOnlyList<NodeNavigationEntry>)[]);
+            .StartWithInline((IReadOnlyList<NodeNavigationEntry>)[]);
     }
 
     /// <summary>
@@ -690,7 +690,7 @@ public static class DefaultNodeNavigation
                 onFault(ex);
                 return Observable.Return<NodeNavigation?>(null);
             })
-            .StartWith((NodeNavigation?)null);
+            .StartWithInline((NodeNavigation?)null);
     }
 
     /// <summary>

@@ -50,6 +50,6 @@ public sealed class SpaceInviteMenuProvider : INodeMenuProvider
             .DistinctUntilChanged()
             .Select(show => show ? (IReadOnlyCollection<NodeMenuItemDefinition>)[item] : none)
             .Catch<IReadOnlyCollection<NodeMenuItemDefinition>, Exception>(_ => Observable.Return(none))
-            .StartWith(none);
+            .StartWithInline(none);
     }
 }

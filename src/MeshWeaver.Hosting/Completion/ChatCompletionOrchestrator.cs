@@ -287,7 +287,7 @@ internal sealed class ChatCompletionOrchestrator(
             var b = ProduceViaSubtreeQuery(reference, currentNamespace, seenPaths, caller)
                 .Do(batch => Interlocked.Add(ref totalCount, batch.Items.Count));
 
-            return Observable.Merge(a, b)
+            return InlineRxOperators.MergeInline(a, b)
                 .Concat(Observable.Defer(() =>
                 {
                     var forcesBroadening = reference.StartsWith("../") || reference.StartsWith("/");

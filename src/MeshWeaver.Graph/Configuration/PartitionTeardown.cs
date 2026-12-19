@@ -181,7 +181,7 @@ public static class PartitionTeardown
             .ToList();
         return probes.Count == 0
             ? Observable.Return<bool?>(null)
-            : probes.Merge().ToList().Select(answers => answers.Any(a => a == true) ? true
+            : probes.MergeInline().ToList().Select(answers => answers.Any(a => a == true) ? true
                 : answers.Any(a => a == false) ? false : (bool?)null);
     }
 

@@ -617,8 +617,17 @@ public sealed class ModuleServices : IDisposable
     /// when <paramref name="type"/> is a type a module declares — each a resolver of its own registration,
     /// from the CURRENT generations, in a stable order: the declaring module's own registrations (unless it
     /// is the requester), then the contributions other modules made of it
-    /// (<see cref="ModuleServiceRoute.Contributed"/>, module name then registration order; never the
-    /// requester's own, which its container registers itself). Empty for a type no module declares.
+    /// (<see cref="ModuleServiceRoute.Contributed"/>, module name then registration order — the
+    /// requester's own included). Empty for a type no module declares.
+    ///
+    /// <para>🚨 <b>The requester's own contributions are listed too</b> (MeshWeaver#9539). Its container
+    /// holds a contribution under the registration's INDEX key, so an unkeyed resolve of that type inside
+    /// the contributor — Mail.Gmail's <c>IMailAccountCopy</c> factory asking for the
+    /// <c>MailCopyEngine</c> the same module contributed — never sees it there. At boot the resolve fell
+    /// through to the root, whose stand-in lists every contribution; in a live swap the type is the STAGED
+    /// generation's, which the root does not hold yet, so nothing answered and every swap of
+    /// Mail.MicrosoftGraph (and of MeshWeaver.AI, which re-binds it) failed with "'MailCopyEngine' has not
+    /// been registered". Listing them here gives the module container the root's boot answer in both cases.</para>
     ///
     /// <para>This is how a module type is served wherever it is asked: to the root (and through it the
     /// mesh hub and every per-node hub — <see cref="ModuleOwnedRootSource"/>), and to another module's
@@ -728,7 +737,9 @@ public sealed class ModuleServices : IDisposable
                 }
             }
         }
-        foreach (var contributor in generations.Where(g => g.Name != requester && g.Name != owner.Name))
+        // The requester's own contributions included (#9539): its container holds them only under their
+        // index key, so an unkeyed resolve there reaches them through this list or not at all.
+        foreach (var contributor in generations.Where(g => g.Name != owner.Name))
         {
             var name = contributor.Name;
             foreach (var registration in contributor.Services!.Registrations

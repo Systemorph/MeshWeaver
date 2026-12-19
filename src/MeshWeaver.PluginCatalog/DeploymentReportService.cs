@@ -281,7 +281,7 @@ public sealed class DeploymentReportService : IHostedService, IDisposable
         var body = JsonSerializer.Serialize(report with { RegisteredInstance = null }, Json);
         return stores
             .Select(store => DeliverToStore(store, resolver, body, report.Deployment))
-            .Merge()
+            .MergeInline()
             .ToList()
             .Select(_ => Unit.Default);
     }
