@@ -837,6 +837,10 @@ public sealed class EventSubscriptionRunner(
         // now sat Pending, with the node showing the new FireAt, until tomorrow 06:00. (A slot moved LATER
         // was already caught at fire time by DecideTimerFiring's re-arm; one moved earlier has no such
         // moment.) The node is the schedule — a moved FireAt disposes the stale timer and arms the new one.
+        // Re-entry contract for the two lost-race recursions below: each one happens only because ANOTHER
+        // emission changed this id's entry in between, so the recursive call compares against that newer
+        // entry — and returns when it is armed for the same slot, or replaces it once. It never spins on
+        // its own write.
         if (timerSubs.TryGetValue(subscription.Id, out var existing))
         {
             if (existing is ArmedTimer armedFor && armedFor.FireAt == subscription.FireAt)

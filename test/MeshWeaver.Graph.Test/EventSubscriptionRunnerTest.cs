@@ -529,7 +529,7 @@ public class EventSubscriptionRunnerTest(ITestOutputHelper output) : MonolithMes
     /// MeshWeaver.Plugins#7988: a timer whose <see cref="EventSubscription.FireAt"/> is moved EARLIER after
     /// the runner armed it must fire at the NEW slot. The runner used to treat any armed id as
     /// "already scheduled", so the in-memory timer kept waiting for the old, later slot (a re-slotted post
-    /// sat Pending until the original time). Negative control: the same move to a slot an hour further out
+    /// sat Pending until the original time). Negative control: the same move to a slot five hours further out
     /// re-arms for that slot and does NOT fire.
     /// </summary>
     [Fact(Timeout = 60000)]
@@ -567,8 +567,8 @@ public class EventSubscriptionRunnerTest(ITestOutputHelper output) : MonolithMes
             .Select(n => n?.Content as EventSubscription)
             .Where(s => s is not null and not { Status: EventSubscriptionStatus.Pending })
             .FirstAsync().Timeout(30.Seconds()).Await();
-        Assert.True(final!.Status == EventSubscriptionStatus.Fired,
-            $"moved timer ended {final.Status}: {final.LastError}");
+        Assert.True(final is { Status: EventSubscriptionStatus.Fired },
+            $"moved timer ended {final?.Status}: {final?.LastError}");
     }
 
     /// <summary>Negative control of <see cref="TimerMovedEarlier_FiresAtTheNewSlot_NotTheOldOne"/>: a slot moved
@@ -606,7 +606,7 @@ public class EventSubscriptionRunnerTest(ITestOutputHelper output) : MonolithMes
             .Select(n => n?.Content as EventSubscription)
             .Where(s => s is not null)
             .FirstAsync().Timeout(10.Seconds()).Await();
-        Assert.Equal(EventSubscriptionStatus.Pending, stored!.Status);
+        Assert.Equal(EventSubscriptionStatus.Pending, stored?.Status);
     }
 
     /// <summary>Waits until the runner's in-memory timer for <paramref name="id"/> is armed for <paramref name="slot"/>.</summary>
