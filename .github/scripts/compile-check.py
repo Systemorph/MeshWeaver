@@ -2399,16 +2399,28 @@ def _self_test() -> int:
                                 "MeshWeaver.Plugins checkout")
             if "MeshWeaver.Maps.dll" in found:
                 failures.append("  module-refs discovery took a dll from a foreign target-framework folder")
-            # MW_PLUGINS_CHECKOUTS replaces the guessed siblings: set to the fixture it finds the
-            # fixture's build, set EMPTY it finds nothing — whatever this host has built.
+            # MW_PLUGINS_CHECKOUTS replaces the guessed siblings: set to the fixture, discovery
+            # (on its DEFAULT candidates, no plugins_roots) finds the fixture's build; set EMPTY it
+            # takes nothing from any sibling — whatever this host has built. The only module dlls
+            # it may still report then come from this repo's own src/ build.
             saved = os.environ.get("MW_PLUGINS_CHECKOUTS")
             try:
                 os.environ["MW_PLUGINS_CHECKOUTS"] = str(Path(tmp) / "work" / "MeshWeaver.Plugins")
                 if sibling_plugins_checkouts() != [Path(tmp) / "work" / "MeshWeaver.Plugins"]:
                     failures.append("  MW_PLUGINS_CHECKOUTS did not replace the sibling guesses")
+                via_env = discover_module_refs([])
+                if not str(via_env.get("MeshWeaver.AI.dll", "")).startswith(str(Path(tmp))):
+                    failures.append("  MW_PLUGINS_CHECKOUTS=<fixture>: discovery did not take "
+                                    "MeshWeaver.AI.dll from the fixture's build")
                 os.environ["MW_PLUGINS_CHECKOUTS"] = ""
                 if sibling_plugins_checkouts():
                     failures.append("  MW_PLUGINS_CHECKOUTS='' must mean no sibling checkout at all")
+                own_src = str(ROOT / "src")
+                leaked = sorted(n for n, pth in discover_module_refs([]).items()
+                                if not str(pth).startswith(own_src))
+                if leaked:
+                    failures.append(f"  MW_PLUGINS_CHECKOUTS='': discovery still took {leaked} "
+                                    "from outside this repo's own build")
             finally:
                 if saved is None:
                     os.environ.pop("MW_PLUGINS_CHECKOUTS", None)

@@ -943,9 +943,18 @@ def self_test() -> int:
                    and isinstance(node.value, ast.Name) and node.value.id == "cc"})
     # The sibling-Plugins checkouts and the single target framework are one definition shared with
     # the gate; a rename would otherwise surface only on a developer's first real run.
+    # The DEFAULT guesses are asserted, so an exported MW_PLUGINS_CHECKOUTS (which replaces them,
+    # MeshWeaver#9629) is set aside for this one read and restored — the case is a function of the
+    # canonical's code, never of the caller's shell.
+    _saved_checkouts = os.environ.pop("MW_PLUGINS_CHECKOUTS", None)
+    try:
+        _default_checkouts = cc.sibling_plugins_checkouts()
+    finally:
+        if _saved_checkouts is not None:
+            os.environ["MW_PLUGINS_CHECKOUTS"] = _saved_checkouts
     case("compile-check exposes TARGET_FRAMEWORK and sibling_plugins_checkouts (positive)",
          isinstance(getattr(cc, "TARGET_FRAMEWORK", None), str)
-         and any(p.name == "MeshWeaver.Plugins" for p in cc.sibling_plugins_checkouts()))
+         and any(p.name == "MeshWeaver.Plugins" for p in _default_checkouts))
     case("no hardcoded net11.0 glob left in this file's discovery (negative)",
          ('cfg / "net' + '11.0"') not in Path(__file__).read_text(encoding="utf-8"))
     case("this file's own `cc.<name>` references could be collected (the list is derived, not kept)",
