@@ -573,6 +573,12 @@ public static class EditorExtensions
         // the declared queries, never the free-text box below. Without this branch the Edit macro
         // handed a learner a text field, the typed display name ("Winter Feast") was stored as the
         // reference, and the dependent read rendered "Missing reference" (Plugins#7064).
+        // A string declared [ContentItem("collection")] is a file in that collection: the text field
+        // with the Browse button the content editor renders, never the bare text box below (#9327).
+        if (ContentItemReferenceAttribute(propertyInfo) is { } contentItemAttribute)
+            return editor.WithView((host, _) => ContentItemRow(host,
+                new TextFieldControl(jsonPointerReference) { Immediate = true, Label = label, Required = IsRequiredProperty(propertyInfo) },
+                contentItemAttribute.Collection));
         if (MeshNodeReferenceAttribute(propertyInfo) is { } meshNodeAttribute)
             return editor.WithView((host, _) => RenderMeshNodePicker(host, meshNodeAttribute, jsonPointerReference, label: label, accessibleName: null));
         if (propertyInfo.PropertyType.IsNumber() && propertyInfo.GetCustomAttribute<SliderAttribute>() is not null)
@@ -705,6 +711,11 @@ public static class EditorExtensions
                 return RenderListControl(host, Controls.Select, jsonPointerReference, id).WithAriaLabel(propertySkinLabel);
             }), skinConfiguration);
         // #7064 (Plugins): a [MeshNode] reference renders the node picker — same rule as the unskinned dispatch.
+        // #9327: a [ContentItem] string renders the field + Browse row — same rule as the unskinned dispatch.
+        if (ContentItemReferenceAttribute(propertyInfo) is { } contentItemAttribute)
+            return editor.WithView(Described((host, _) => ContentItemRow(host,
+                new TextFieldControl(jsonPointerReference) { Immediate = true, AriaLabel = propertySkinLabel, Required = IsRequiredProperty(propertyInfo) },
+                contentItemAttribute.Collection)), skinConfiguration);
         if (MeshNodeReferenceAttribute(propertyInfo) is { } meshNodeAttribute)
             return editor.WithView(Described((host, _) => RenderMeshNodePicker(host, meshNodeAttribute, jsonPointerReference, label: null, accessibleName: propertySkinLabel)), skinConfiguration);
         if (propertyInfo.PropertyType.IsNumber() && propertyInfo.GetCustomAttribute<SliderAttribute>() is not null)
@@ -828,6 +839,16 @@ public static class EditorExtensions
     /// Edit macro renders as a node picker (the value stored is the picked node's path).</summary>
     private static MeshNodeAttribute? MeshNodeReferenceAttribute(PropertyInfo propertyInfo)
         => propertyInfo.PropertyType == typeof(string) ? propertyInfo.GetCustomAttribute<MeshNodeAttribute>() : null;
+
+    /// <summary>The <see cref="ContentItemAttribute"/> of a STRING property, or null — the shape both
+    /// editors render as the field + Browse row (the value stored is the file's path in the collection).</summary>
+    private static ContentItemAttribute? ContentItemReferenceAttribute(PropertyInfo propertyInfo)
+        => propertyInfo.PropertyType == typeof(string) ? propertyInfo.GetCustomAttribute<ContentItemAttribute>() : null;
+
+    /// <summary>Whether <paramref name="propertyInfo"/> is required — the same rule the content
+    /// editor's <c>BuildEditControl</c> applies (a C# <c>required</c> member or <c>[Required]</c>).</summary>
+    private static bool IsRequiredProperty(PropertyInfo propertyInfo)
+        => propertyInfo.HasAttribute<RequiredMemberAttribute>() || propertyInfo.HasAttribute<RequiredAttribute>();
 
     /// <summary>
     /// The node picker for a <see cref="MeshNodeAttribute"/> property — the same control, queries
@@ -1705,7 +1726,7 @@ public static class EditorExtensions
         string collection,
         string accessibleName)
     {
-        var textCtrl = new TextFieldControl(jsonPointer)
+        return ContentItemRow(host, new TextFieldControl(jsonPointer)
         {
             Required = isRequired,
             Immediate = true,
@@ -1713,8 +1734,18 @@ public static class EditorExtensions
             // The row is a composite (field + Browse), so BuildEditControl's blanket naming cannot
             // reach the input — name it here instead of leaving it unnamed (MeshWeaver#3863).
             AriaLabel = accessibleName
-        };
+        }, collection);
+    }
 
+    /// <summary>
+    /// The <c>[ContentItem]</c> row: <paramref name="textCtrl"/> beside a "Browse" button that opens
+    /// the collection's file browser in a dialog. ONE builder for the content editor
+    /// (<see cref="CreateContentItemControl"/>, bound to its own <c>/data</c> id) and the Edit macro
+    /// (<c>MapToControl</c>, bound to the editor's data context) — MeshWeaver#9327: the macro had no
+    /// branch, so a <c>[ContentItem]</c> string fell through to a bare text field with no Browse.
+    /// </summary>
+    private static UiControl ContentItemRow(LayoutAreaHost host, TextFieldControl textCtrl, string collection)
+    {
         var browseButton = Controls.Button(host.Localize("ui.browse"))
             .WithAppearance(Appearance.Outline)
             .WithStyle("flex-shrink: 0;")
