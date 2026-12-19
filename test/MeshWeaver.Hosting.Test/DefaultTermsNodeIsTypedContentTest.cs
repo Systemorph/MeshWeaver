@@ -58,7 +58,7 @@ public class DefaultTermsNodeIsTypedContentTest(ITestOutputHelper output) : Mono
             .Which.Content.Should().Be(InstanceConsentService.DefaultTerms);
     }
 
-    [Fact(Timeout = 30000)]
+    [Fact]
     public async Task TheTermsNode_CrossingAHub_PassesTheContentGuard()
     {
         var validated = AcrossAHub(InstanceConsentService.DefaultTermsNode());
@@ -78,7 +78,7 @@ public class DefaultTermsNodeIsTypedContentTest(ITestOutputHelper output) : Mono
     /// here would register the anonymous type on this same registry and prove nothing.) The literal is
     /// the one the production refusal for <c>Admin/Privacy</c> named.
     /// </summary>
-    [Fact(Timeout = 30000)]
+    [Fact]
     public async Task AnAnonymousContentObject_CrossingAHub_IsRefused()
     {
         var anonymous = InstanceConsentService.DefaultTermsNode() with

@@ -126,7 +126,7 @@ public class NoOpImportAttemptLeavesNoTrailTest(ITestOutputHelper output) : Mono
     {
         var storage = Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>();
         var (nodePaths, _) = await storage.ListChildPaths($"{partition}/_Activity").FirstAsync()
-            .Timeout(30.Seconds()).Await(TestContext.Current.CancellationToken);
+            .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
         return nodePaths
             .Where(path =>
             {
