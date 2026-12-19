@@ -211,10 +211,12 @@ public interface IMeshContentTypeRegistry
     /// instead of being narrowed into the held record. Without this mark, a member the held type
     /// lacks is as likely one an older build had and the current one REMOVED, and the content is
     /// typed with a warning, as before. A no-op when the held type IS the published build
-    /// (<paramref name="publishedAssemblyMvid"/> equals its module version id) or nothing is held.
+    /// (<paramref name="publishedAssemblyMvid"/> equals its module version id), when the published
+    /// identity is unknown (null), or when nothing is held.
     /// </summary>
     /// <param name="nodeTypePath">The NodeType that published.</param>
-    /// <param name="publishedAssemblyMvid">The published build's MVID ("N" format), or null when unknown.</param>
+    /// <param name="publishedAssemblyMvid">The published build's MVID ("N" format), or null when unknown;
+    /// an unknown identity marks nothing, since it cannot be told apart from the held build.</param>
     void NoteNewerBuildPublished(string nodeTypePath, string? publishedAssemblyMvid) { }
 
     /// <summary>
@@ -724,9 +726,13 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
         // merely names (not compiled from its Source/) is not what the publication replaced.
         if (!held.Assembly.IsCollectible)
             return;
-        // The held type already IS the published build: nothing newer is known.
-        if (publishedAssemblyMvid is not null
-            && string.Equals(MvidOf(held), publishedAssemblyMvid, StringComparison.OrdinalIgnoreCase))
+        // The held type already IS the published build: nothing newer is known. An UNKNOWN published
+        // identity proves nothing either: every compile and adoption stamps the MVID it publishes, so a
+        // null one is a legacy record, and the held build may already be that very publication
+        // (another hub of the type recycled onto it first). A wrong mark would keep content untyped
+        // until a restart, so it fails toward the pre-#9604 typed-with-a-warning behaviour instead.
+        if (string.IsNullOrEmpty(publishedAssemblyMvid)
+            || string.Equals(MvidOf(held), publishedAssemblyMvid, StringComparison.OrdinalIgnoreCase))
             return;
         _superseded.AddOrUpdate(held, Tracked);
     }
@@ -748,6 +754,11 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
 
     private object? Materialize(JsonElement content, Type contentType, JsonSerializerOptions options)
     {
+        // 🚨 The #9604 refusal is decided BEFORE binding, so it never depends on whether the bind
+        // succeeds: a superseded type that cannot carry every member is refused (and named) here,
+        // and a null from the bind below is therefore always a BINDING failure the caller reports.
+        if (IsSuperseded(contentType) && IsLossy(content, contentType, options))
+            return null;
         object? recovered;
         try
         {

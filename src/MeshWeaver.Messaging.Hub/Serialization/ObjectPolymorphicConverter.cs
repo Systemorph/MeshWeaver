@@ -213,10 +213,11 @@ public class ObjectPolymorphicConverter(
                 // REMOVED, and keeping the JSON would persist the stale member forever and leave the
                 // owner's `Content is T` null after every write (review of #9632).
                 if (ContentMemberCoverage.IsLossless
-                    && contentTypeRegistry?.IsSuperseded(typeInfo!.Type) == true
-                    && ContentMemberCoverage.Undeclared(cleanedElement, typeInfo.Type, options) is { Count: > 0 } dropped)
+                    && typeInfo is { Type: var heldType }
+                    && contentTypeRegistry?.IsSuperseded(heldType) == true
+                    && ContentMemberCoverage.Undeclared(cleanedElement, heldType, options) is { Count: > 0 } dropped)
                 {
-                    WarnNarrowingRefused(typeInfo.Type, dropped);
+                    WarnNarrowingRefused(heldType, dropped);
                     return cleanedElement.Clone();
                 }
                 try
@@ -274,7 +275,8 @@ public class ObjectPolymorphicConverter(
                         return recovered;
                     // A recovery refused because the type cannot carry every member (MeshWeaver#9604)
                     // is not a binding problem: the registry has named the members, and the JSON is
-                    // kept whole below.
+                    // kept whole below. The registry decides that refusal BEFORE it binds, on this
+                    // same predicate, so a binding failure never hides behind it.
                     if (!contentTypeRegistry.IsSuperseded(meshWideType)
                         || ContentMemberCoverage.Undeclared(cleanedElement, meshWideType, options).Count == 0)
                         WarnUnbindableMeshWideType(typeName);

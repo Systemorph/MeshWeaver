@@ -2936,12 +2936,15 @@ internal static class NodeTypeEnrichmentHelpers
             // build is published, content carrying a member the bound build lacks is one that build
             // ADDED, and the mesh must keep it rather than narrow it through the bound record — the
             // installer writes the package's nodes inside the very window the throttle waits out.
-            // Only a PATH advance is a newer build; a same-path mismatch is a report, never one.
+            // Only a PATH advance is a newer build; a same-path mismatch is a report, never one. That
+            // holds because the assembly store is CONTENT-ADDRESSED (2026-10-03): the path carries the
+            // bytes' hash, so a newer build can never be published in place at the bound path.
             .Do(x =>
             {
                 if (onNewerBuildPublished is not null
-                    && !string.Equals(x.Def!.LatestAssemblyPath, boundAssemblyPath, StringComparison.Ordinal))
-                    onNewerBuildPublished(x.Def.LatestAssemblyMvid);
+                    && x.Def is { } published
+                    && !string.Equals(published.LatestAssemblyPath, boundAssemblyPath, StringComparison.Ordinal))
+                    onNewerBuildPublished(published.LatestAssemblyMvid);
             })
             // 🚨 Wait for the type to stop publishing — see AssemblySettleWindow. An install
             // publishes twice (type, then its Source/) while instances are being read, and

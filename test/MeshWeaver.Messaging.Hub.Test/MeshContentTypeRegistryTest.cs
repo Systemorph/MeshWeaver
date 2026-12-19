@@ -453,6 +453,41 @@ public class MeshContentTypeRegistryTest
         registry.Register(article, "SST/Held");
         registry.NoteNewerBuildPublished("SST/Held", article.Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         registry.IsSuperseded(article).Should().BeFalse("the publication IS the held build");
+
+        // An UNKNOWN published identity (a legacy record with no MVID) cannot be told apart from the
+        // held build, so it marks nothing (review of #9632).
+        var legacy = EmitTypeWithProperty("SST_Legacy", "Article", "Title");
+        registry.Register(legacy, "SST/Legacy");
+        registry.NoteNewerBuildPublished("SST/Legacy", null);
+        registry.IsSuperseded(legacy).Should().BeFalse("a null MVID is no evidence of a newer build");
+    }
+
+    /// <summary>
+    /// Review of #9632: the refusal is decided BEFORE binding, so content that would ALSO fail to
+    /// bind is still refused with the warning that names the members. Before, a bind that threw
+    /// returned null with nothing logged, and the converter, reading "superseded and lossy" as
+    /// "refused", stayed silent too.
+    /// <para><b>SHOULD-FAIL-IF</b> the refusal runs only after a successful bind (no warning here).</para>
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public void ASupersededLossyRecovery_ThatWouldAlsoFailToBind_IsStillRefusedAndNamed()
+    {
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
+        var logger = new CapturingLogger();
+        var registry = new MeshContentTypeRegistry(logger);
+        var article = EmitTypeWithProperty("SST_SupersededUnbindable", "Article", "Title");
+        registry.Register(article, "SST/Article");
+        registry.NoteNewerBuildPublished("SST/Article", "0123456789abcdef0123456789abcdef");
+
+        var recovered = registry.TryRecoverForNodeType(
+            "SST/Article",
+            JsonSerializer.Deserialize<JsonElement>("""{"Title":{"not":"a string"},"abstract":"a"}"""),
+            JsonSerializerOptions.Default);
+
+        recovered.Should().BeNull();
+        logger.Warnings.Should().ContainSingle().Which
+            .Should().Contain("NOT recovered")
+            .And.Contain("abstract");
     }
 
     /// <summary>
