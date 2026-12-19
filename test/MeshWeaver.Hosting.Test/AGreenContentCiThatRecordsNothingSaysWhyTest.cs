@@ -87,7 +87,8 @@ public class AGreenContentCiThatRecordsNothingSaysWhyTest(ITestOutputHelper outp
         var outcome = await Deliver(Payload(ContentCi, trigger: "push", headBranch: "main", defaultBranch: null), TestContext.Current.CancellationToken);
 
         outcome.Updated.Should().Be(0);
-        outcome.Reason.Should().StartWith("branch:");
+        outcome.Reason.Should().StartWith("branch:").And.Contain("repository.default_branch is missing from the payload",
+            "the answer names the missing field, never a branch mismatch against an empty name");
         WarningsFor(Repo).Should().ContainSingle(
             "a payload whose default branch cannot be read is the absence of evidence, never routine");
     }

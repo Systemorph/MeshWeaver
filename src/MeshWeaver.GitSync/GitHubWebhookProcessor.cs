@@ -1230,7 +1230,8 @@ public sealed class GitHubWebhookProcessor
                             && repoElement.ValueKind == JsonValueKind.Object
             ? GetString(repoElement, "default_branch") ?? ""
             : "";
-        var isContentCiOnDefaultBranch = hasRepoUrl
+        // Evaluated only where the trigger guard refuses: every admitted delivery parses its target once, below.
+        bool IsContentCiOnDefaultBranch() => hasRepoUrl
             && IsDefaultBranchBuild(headBranch, defaultBranch)
             && GitHubRepoIdentityResolver.Parse(repoUrl) is { } guardTarget
             && IsRepositoryContentWorkflow(guardTarget, GetString(run, "path"), contentWorkflows);
@@ -1249,7 +1250,7 @@ public sealed class GitHubWebhookProcessor
         {
             var reason = $"the run was triggered by '{runEvent}', which is not a publish trigger "
                          + $"(admitted: {PublishSignalTriggerList})";
-            if (isContentCiOnDefaultBranch)
+            if (IsContentCiOnDefaultBranch())
                 logger?.LogWarning(
                     "workflow_run webhook for {Repo}: green content-CI run '{Workflow}' on the default branch "
                     + "'{Branch}' records NO build — refused by the trigger guard: {Reason}.",
@@ -1280,9 +1281,12 @@ public sealed class GitHubWebhookProcessor
         // merge-queue run, whose head_branch is the temporary `gh-readonly-queue/…` ref.
         if (!IsDefaultBranchBuild(headBranch, defaultBranch))
         {
-            var reason = $"the run's head_branch '{headBranch}' is not the repository's default branch "
-                         + $"'{defaultBranch}'";
-            if (headBranch.Length == 0 || defaultBranch.Length == 0)
+            var unreadable = headBranch.Length == 0 || defaultBranch.Length == 0;
+            var reason = unreadable
+                ? $"the run cannot be matched to the default branch: {(headBranch.Length == 0 ? "head_branch" : "repository.default_branch")} "
+                  + "is missing from the payload"
+                : $"the run's head_branch '{headBranch}' is not the repository's default branch '{defaultBranch}'";
+            if (unreadable)
                 // Unreadable is the absence of evidence, never a routine refusal.
                 logger?.LogWarning(
                     "workflow_run webhook for {Repo}: green '{Workflow}' run cannot be matched to the default "
