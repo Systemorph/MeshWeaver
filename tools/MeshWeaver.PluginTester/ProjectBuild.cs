@@ -1987,6 +1987,20 @@ public static class ProjectBuild
     /// (<c>DynamicNode_&lt;name&gt;.xml</c>). A project's doc file is <c>&lt;AssemblyName&gt;.xml</c>
     /// beside the DLL, and a project that did not ask for one gets none.
     /// </summary>
+    private static void NameTheDocumentationFile(string outputDirectory, ProjectFile.Model model)
+    {
+        var emitted = Path.Combine(outputDirectory, $"DynamicNode_{model.AssemblyName}.xml");
+        if (!File.Exists(emitted))
+            return;
+        if (!model.GenerateDocumentationFile)
+        {
+            File.Delete(emitted);
+            return;
+        }
+        var target = Path.Combine(outputDirectory, $"{model.AssemblyName}.xml");
+        File.Move(emitted, target, overwrite: true);
+    }
+
     /// <summary>
     /// The deterministic path map for one build (#9292): the output root to <c>/_out/</c> and the source
     /// root to <c>/_/</c>, the more specific prefix first (an output directory inside the checkout must
@@ -2003,20 +2017,6 @@ public static class ProjectBuild
         if (!string.IsNullOrEmpty(sourceRoot))
             map.Add(new(Dir(sourceRoot), "/_/"));
         return [.. map.OrderByDescending(e => e.Key.Length)];
-    }
-
-    private static void NameTheDocumentationFile(string outputDirectory, ProjectFile.Model model)
-    {
-        var emitted = Path.Combine(outputDirectory, $"DynamicNode_{model.AssemblyName}.xml");
-        if (!File.Exists(emitted))
-            return;
-        if (!model.GenerateDocumentationFile)
-        {
-            File.Delete(emitted);
-            return;
-        }
-        var target = Path.Combine(outputDirectory, $"{model.AssemblyName}.xml");
-        File.Move(emitted, target, overwrite: true);
     }
 
     private static string Render(Diagnostic diagnostic)

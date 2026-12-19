@@ -21,7 +21,7 @@ public class ProjectBuildDeterminismTest : IDisposable
     public void Dispose()
     {
         if (Directory.Exists(_root))
-            try { Directory.Delete(_root, recursive: true); } catch (IOException) { }
+            try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         GC.SuppressFinalize(this);
     }
 
