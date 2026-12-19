@@ -54,19 +54,19 @@ public class DefaultTermsNodeIsTypedContentTest(ITestOutputHelper output) : Mono
         node.Path.Should().Be(InstanceConsentService.TermsPath);
         node.NodeType.Should().Be("Markdown");
         node.Content.Should().BeOfType<MarkdownContent>(
-            "the Markdown NodeType declares MarkdownContent; an anonymous object has no discriminator any registry resolves");
-        ((MarkdownContent)node.Content!).Content.Should().Be(InstanceConsentService.DefaultTerms);
+                "the Markdown NodeType declares MarkdownContent; an anonymous object has no discriminator any registry resolves")
+            .Which.Content.Should().Be(InstanceConsentService.DefaultTerms);
     }
 
     [Fact(Timeout = 30000)]
     public async Task TheTermsNode_CrossingAHub_PassesTheContentGuard()
     {
+        var validated = AcrossAHub(InstanceConsentService.DefaultTermsNode());
         var result = await Guard
-            .Validate(new NodeValidationContext
-            { Operation = NodeOperation.Create, Node = AcrossAHub(InstanceConsentService.DefaultTermsNode()) })
+            .Validate(new NodeValidationContext { Operation = NodeOperation.Create, Node = validated })
             .Should().Emit(cancellationToken: TestContext.Current.CancellationToken);
 
-        AcrossAHub(InstanceConsentService.DefaultTermsNode()).Content.Should().BeOfType<JsonElement>()
+        validated.Content.Should().BeOfType<JsonElement>()
             .Which.GetProperty("$type").GetString().Should().Be(nameof(MarkdownContent));
         result.IsValid.Should().BeTrue(
             $"typed MarkdownContent serializes with a discriminator the static registry resolves, got: {result.ErrorMessage}");
