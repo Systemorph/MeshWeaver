@@ -41,6 +41,12 @@ public class HubRunLevelObservableTest
     {
         using var host = BuildHost(out var mesh);
         await host.StartAsync(TestContext.Current.CancellationToken);
+        // StartAsync returning does not mean the hub IS Started: the level is set when the init gates
+        // open, which can land a moment later. Wait for it, so no transition can fall BETWEEN the two
+        // reads below — otherwise the late subscription replays Starting and the property then reads
+        // Started, and the test measures that race instead of the replay (MeshWeaver#9180).
+        await mesh.RunLevelChanged.FirstAsync(l => l >= MessageHubRunLevel.Started)
+            .Await(TestContext.Current.CancellationToken);
 
         // Subscribing AFTER the hub started must not wait for the next transition — otherwise
         // subscribing in order to observe the disposal window would itself race the window, which
