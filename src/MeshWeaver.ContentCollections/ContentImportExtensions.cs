@@ -135,7 +135,11 @@ public static class ContentImportExtensions
         var logger = hub.ServiceProvider.GetService<ILoggerFactory>()
             ?.CreateLogger(typeof(ContentImportExtensions).FullName!);
         // The hub action block only subscribes + returns; the write runs on the collection's pool.
-        SaveOne(hub, hub.ServiceProvider.GetService<IContentService>(), delivery.Message, logger)
+        // The writer is the delivery's identity, captured HERE on the handler's turn (the gate decided
+        // Update for exactly it) — the announcement below runs on a pool continuation where the
+        // ambient context is gone.
+        SaveOne(hub, hub.ServiceProvider.GetService<IContentService>(), delivery.Message, logger,
+                hub.ServiceProvider.GetService<AccessService>()?.Context)
             .Subscribe(
                 count => hub.Post(ImportContentResponse.Ok(count), o => o.ResponseFor(delivery)),
                 ex => hub.Post(FailureFor(delivery, ex), o => o.ResponseFor(delivery)));
@@ -225,9 +229,18 @@ public static class ContentImportExtensions
     /// <summary>
     /// The write of <see cref="HandleSaveContentFile"/>: validates the request against this hub's
     /// own collection configuration and streams the bytes (inline or staged) into the file.
+    ///
+    /// <para>🚨 Once the file is committed the write is ANNOUNCED to the content observers
+    /// (<see cref="ContentCollection.AnnounceWritten"/>) by the OWNER, as <paramref name="caller"/> —
+    /// exactly as an import, a sync, a provider write and a node picture are. Until 2026-12 it
+    /// announced nothing: only the MCP upload raised the seam, from the CALLER's side, so every other
+    /// <c>SaveContentFile</c> writer — a kernel script, the chat composer, a cloud sync, the image
+    /// editor — stored bytes that never got a <c>Document</c>, never reached search and were never
+    /// OCR'd (MeshWeaver.Plugins#7873). The owner is the one place every writer passes.</para>
     /// </summary>
     private static IObservable<int> SaveOne(
-        IMessageHub hub, IContentService? contentService, SaveContentFileRequest request, ILogger? logger)
+        IMessageHub hub, IContentService? contentService, SaveContentFileRequest request, ILogger? logger,
+        AccessContext? caller)
     {
         if (contentService is null)
             return Observable.Throw<int>(new InvalidOperationException(
@@ -273,10 +286,12 @@ public static class ContentImportExtensions
         return contentService.GetCollection(request.CollectionName)
             .Select(target => target ?? throw new InvalidOperationException(
                 $"collection '{request.CollectionName}' could not be opened on this node"))
-            .SelectMany(target => request.Content is { } bytes
-                // Fresh MemoryStream per subscribe (SaveFile disposes it), bytes are immutable.
-                ? target.SaveFile(dir, name, () => new MemoryStream(bytes, writable: false)).Select(_ => 1)
-                : WriteStaged(target, request.Staged! with { Path = path }, dir, name, logger));
+            .SelectMany(target => (request.Content is { } bytes
+                    // Fresh MemoryStream per subscribe (SaveFile disposes it), bytes are immutable.
+                    ? target.SaveFile(dir, name, () => new MemoryStream(bytes, writable: false)).Select(_ => 1)
+                    : WriteStaged(target, request.Staged! with { Path = path }, dir, name, logger))
+                // Only a COMMITTED write is announced: a refusal or a store fault never reaches here.
+                .Do(_ => target.AnnounceWritten([path], caller)));
     }
 
     /// <summary>
