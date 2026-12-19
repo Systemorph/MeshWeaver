@@ -104,7 +104,7 @@ public class HubDisposesItsServiceProviderTest(ITestOutputHelper output) : HubTe
         hub.Dispose();
         await hub.DisposalCompleted.FirstOrDefaultAsync().Await(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(120), TestContext.Current.CancellationToken);
 
-        Assert.True(await DisposedWithin(tracker, TimeSpan.FromSeconds(30)),
+        Assert.True(await DisposedWithin(tracker, TestTimeouts.Convergence),
             "the hub owns its container, so disposing the hub must dispose what the container holds — "
             + "otherwise every recycled hub leaks its singletons and their finalizers run against a "
             + "torn-down graph");
@@ -132,7 +132,7 @@ public class HubDisposesItsServiceProviderTest(ITestOutputHelper output) : HubTe
         host.Dispose();
         await host.DisposalCompleted.FirstOrDefaultAsync().Await(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(120), TestContext.Current.CancellationToken);
 
-        Assert.True(await DisposedWithin(tracker, TimeSpan.FromSeconds(30)),
+        Assert.True(await DisposedWithin(tracker, TestTimeouts.Convergence),
             "a parent's teardown must close the scopes it opened for its children, not merely dispose "
             + "the child hubs and leave their containers tracked on itself");
     }
