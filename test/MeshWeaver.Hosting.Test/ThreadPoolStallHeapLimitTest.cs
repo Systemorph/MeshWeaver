@@ -52,7 +52,8 @@ public class ThreadPoolStallHeapLimitTest
         var line = ProcessLivenessHeartbeatService.DescribeStall(Stalled((long)(4.9 * GiB)), stacks);
 
         stacks.Calls.Should().Be(0, "a dump at this heap suspends the process for seconds");
-        line.Should().StartWith("[POOLSTALL]").And.Contain("could NOT be read").And.Contain("4.90 GiB");
+        line.Should().StartWith("[POOLSTALL]").And.Contain("no stack dump was taken by policy (the managed heap is 4.90 GiB")
+            .And.NotContain("could NOT be read", "a refusal is not a failed capture");
     }
 
     [Fact]
@@ -63,7 +64,8 @@ public class ThreadPoolStallHeapLimitTest
             Sample(2, 20, 5 * GiB, 7_923, 100), TimeSpan.FromSeconds(5.1), stacks);
 
         stacks.Calls.Should().Be(0);
-        line.Should().Contain("a probe work item queued").And.Contain("5.00 GiB");
+        line.Should().Contain("a probe work item queued").And.Contain("no stack dump was taken by policy (the managed heap is 5.00 GiB")
+            .And.NotContain("could NOT be read");
     }
 
     [Fact]

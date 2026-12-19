@@ -87,7 +87,12 @@ public static class ThreadPoolStall
         heapBytes <= StackCaptureHeapLimitBytes
             ? null
             : string.Create(CultureInfo.InvariantCulture,
-                $"not captured: the managed heap is {heapBytes / (1024.0 * 1024 * 1024):0.00} GiB, above the {StackCaptureHeapLimitBytes / (1024 * 1024 * 1024)} GiB at which a dump suspends the process for seconds (MeshWeaver#9576)");
+                $"{RefusalPrefix}the managed heap is {heapBytes / (1024.0 * 1024 * 1024):0.00} GiB, above the {StackCaptureHeapLimitBytes / (1024 * 1024 * 1024)} GiB at which a dump suspends the process for seconds (MeshWeaver#9576)");
+
+    /// <summary>Opens every <see cref="StackCaptureRefusal"/>, so <see cref="Render"/> prints a capture the
+    /// policy REFUSED apart from one that was attempted and failed: an operator counting "could NOT be read"
+    /// lines counts capture failures only.</summary>
+    private const string RefusalPrefix = "not captured: ";
 
     /// <summary>How many of a worker's innermost frames decide which group it belongs to.</summary>
     public const int FramesPerGroup = 12;
@@ -234,6 +239,11 @@ public static class ThreadPoolStall
     private static string Render(
         StringBuilder line, IReadOnlyList<string>? stacks, string? failure, IReadOnlyList<string>? otherThreads)
     {
+        if (stacks is null && failure is not null && failure.StartsWith(RefusalPrefix, StringComparison.Ordinal))
+            return line
+                .Append(" — no stack dump was taken by policy (")
+                .Append(failure, RefusalPrefix.Length, failure.Length - RefusalPrefix.Length)
+                .Append("), so this line cannot name the frame that held the pool.").ToString();
         if (stacks is null)
             return line
                 .Append(" — the workers' stacks could NOT be read (")
