@@ -1967,6 +1967,21 @@ public sealed class InstanceAutoRegistrationService(
         + "instance can.";
 
     /// <summary>
+    /// The stable template of the Warning a package NAMED EXACTLY in
+    /// <see cref="PluginCatalogOptions.InstallByDefault"/> raises when its OWN source's listing
+    /// failed this pass (MeshWeaver#9182). The pass cannot judge it: "the registry does not carry
+    /// it" would be a claim about an answer that never arrived, and the Error the claim used to raise
+    /// went to triage as "a declared requirement is NOT installed" while every named package was
+    /// installed — one burst per pass, one line per entry of the failed source. Nothing is installed
+    /// or removed for the entry; the next pass judges it again, and a source that stays unreachable
+    /// is reported by the listing itself.
+    /// </summary>
+    internal const string NamedEntrySourceNotListedTemplate =
+        "[DefaultInstall] PluginCatalog:InstallByDefault names {Entry} exactly, and its source {Source} "
+        + "returned no listing this pass, so the pass cannot judge it. Nothing was installed or removed "
+        + "for it: an installed copy stays as it is, and the next pass judges it again.";
+
+    /// <summary>
     /// 🚨 Judges the operator's <see cref="PluginCatalogOptions.InstallByDefault"/> entries against
     /// the pass's listing, EACH ON ITS OWN, and says what did not select. Pure apart from the
     /// logger, so it is directly unit-testable.
@@ -1997,6 +2012,10 @@ public sealed class InstanceAutoRegistrationService(
     /// <param name="sourceNames">The names of the sources actually configured.</param>
     /// <param name="selectedCount">How many packages the pass selected (for the Warning's copy).</param>
     /// <param name="listingComplete">False when some source's listing contributed nothing.</param>
+    /// <param name="failedSources">The names of the sources whose listing contributed nothing this
+    /// pass. An entry naming one of them is reported at Warning
+    /// (<see cref="NamedEntrySourceNotListedTemplate"/>), never at Error: the pass has no answer to
+    /// judge it by. Null when the caller does not know which source failed.</param>
     /// <returns>The named entries reported at Error, in configuration order.</returns>
     internal static IReadOnlyList<PluginGrantEntry> ReportUnselectedOperatorEntries(
         ILogger logger,
@@ -2005,8 +2024,11 @@ public sealed class InstanceAutoRegistrationService(
         IReadOnlyList<PackageManifest> catalog,
         IReadOnlyCollection<string> sourceNames,
         int selectedCount,
-        bool listingComplete)
+        bool listingComplete,
+        IReadOnlyCollection<string>? failedSources = null)
     {
+        bool SourceFailed(PluginGrantEntry e) =>
+            failedSources?.Any(n => string.Equals(n, e.Source, StringComparison.OrdinalIgnoreCase)) == true;
         static bool IsExact(PluginGrantEntry e) => e.PackageId != PluginGrantEntry.AllPackages;
         bool SourceConfigured(PluginGrantEntry e) =>
             sourceNames.Any(n => string.Equals(n, e.Source, StringComparison.OrdinalIgnoreCase));
@@ -2034,7 +2056,9 @@ public sealed class InstanceAutoRegistrationService(
             if (listed.Count == 0 || listed.All(p => p.IsRefused))
                 if (listedElsewhere.Contains(entry.PackageId))
                     continue;
-            if (listed.Count == 0)
+            if (listed.Count == 0 && SourceFailed(entry))
+                logger.LogWarning(NamedEntrySourceNotListedTemplate, entry.ToString(), entry.Source);
+            else if (listed.Count == 0)
             {
                 logger.LogError(NamedEntryNotListedTemplate,
                     entry.ToString(), plan, listingComplete, entry.Source);
@@ -2235,7 +2259,9 @@ public sealed class InstanceAutoRegistrationService(
                 // requirement going unmet (see ReportUnselectedOperatorEntries).
                 ReportUnselectedOperatorEntries(
                     logger, named, wanted, catalog.Select(c => c.Package).ToList(),
-                    sources.Select(s => s.Name).ToList(), matched.Count, listingComplete: !listingIncomplete);
+                    sources.Select(s => s.Name).ToList(), matched.Count, listingComplete: !listingIncomplete,
+                    failedSources: sources.Zip(answers, (s, a) => (s.Name, a.Failed))
+                        .Where(x => x.Failed).Select(x => x.Name).ToList());
 
                 // 🚨 THE DEPLOYMENT CONFIGURATION AUTHORIZES WHAT IT NAMES — policy
                 // `deployment-config-authorizes-named-commercial`. A package named EXACTLY in
@@ -2409,8 +2435,14 @@ public sealed class InstanceAutoRegistrationService(
     private IObservable<SourceListing> ListAtProvenRef(
         ConfiguredPackageSource configured)
         => Observable.Defer(() => heldSources.Contains(configured.Name)
-            ? StillHeld(configured)
-            : ListAtFreshlyProvenRef(configured));
+                ? StillHeld(configured)
+                : ListAtFreshlyProvenRef(configured))
+            // EXACTLY ONE answer per source: the pass reads the answers POSITIONALLY against the
+            // configured sources (the failed-source names of ReportUnselectedOperatorEntries,
+            // MeshWeaver#9182), so a read that completed with no element would shift every later
+            // source's verdict onto its neighbour. A source that answered nothing did not list.
+            .DefaultIfEmpty(SourceListing.Unreachable)
+            .Take(1);
 
     /// <summary>A source already held in this process: answered from the hold, with no read of its
     /// seal and no listing. The first hold said why at Warning; this is the same fact, repeated by a
