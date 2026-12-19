@@ -2732,7 +2732,7 @@ public partial class MeshOperations
             _ => null
         };
         if (raw is null
-            || JsonNode.Parse(raw, new JsonNodeOptions { PropertyNameCaseInsensitive = true }) is not JsonObject payload)
+            || JsonNode.Parse(raw, UntypedMarkdownNodeOptions) is not JsonObject payload)
             return null;
         if (TextMember(payload, "content") is { } declared)
             return ("content", declared, payload);
@@ -2773,6 +2773,9 @@ public partial class MeshOperations
     }
 
     private static readonly JsonSerializerOptions UntypedMarkdownReadOptions = new(JsonSerializerDefaults.Web);
+
+    /// <summary>The parse options of <see cref="UntypedMarkdownSource"/>: case-insensitive like <see cref="UntypedMarkdownReadOptions"/>. Read-only to the parser, so one instance is shared.</summary>
+    private static readonly JsonNodeOptions UntypedMarkdownNodeOptions = new() { PropertyNameCaseInsensitive = true };
 
     /// <summary>
     /// The pure anchored-edit transition (#1716): extracts the text from the LIVE node, verifies
