@@ -64,26 +64,55 @@ public static class NodeFolderAccess
 
     /// <summary>
     /// The viewer the gate decides for: the caller when one is given, otherwise the ambient identity
-    /// (the same one an unstamped post would carry). Null when neither is known.
+    /// (the same one an unstamped post would carry). Null only when NO context is known at all.
+    /// <para>A context that EXISTS but is virtual or names nobody is a logged-out one and is decided as
+    /// <see cref="WellKnownUsers.Anonymous"/> — the reading the permission resolver, the point read
+    /// (<c>MeshService.AmbientViewer</c>) and the transport verbs (<c>MeshOperations.UserIdOf</c>) give
+    /// it. Never an empty id: the fold holds no grant for "" and would diverge from the point read.</para>
     /// </summary>
     /// <param name="hub">The hub whose access service carries the ambient identity.</param>
     /// <param name="caller">An explicit caller, or null.</param>
     public static string? ViewerOf(IMessageHub hub, AccessContext? caller)
+        => caller is not null ? IdOf(caller) : AmbientViewer(hub.ServiceProvider);
+
+    /// <summary>
+    /// The ambient viewer of <paramref name="services"/>' <see cref="AccessService"/> (its context, else the
+    /// circuit's), read as <see cref="ViewerOf"/> reads a caller. Null when there is no context at all.
+    /// </summary>
+    /// <param name="services">The provider holding the access service.</param>
+    public static string? AmbientViewer(IServiceProvider services)
     {
-        if (caller is not null)
-            return caller.ObjectId ?? "";
-        var access = hub.ServiceProvider.GetService<AccessService>();
-        return (access?.Context ?? access?.CircuitContext)?.ObjectId;
+        var access = services.GetService<AccessService>();
+        var context = access?.Context ?? access?.CircuitContext;
+        return context is null ? null : IdOf(context);
     }
+
+    private static string IdOf(AccessContext context)
+        => context.IsVirtual || string.IsNullOrEmpty(context.ObjectId)
+            ? WellKnownUsers.Anonymous
+            : context.ObjectId;
 
     /// <summary>
     /// Emits ONCE: the subset of <paramref name="candidates"/> <paramref name="viewerId"/> holds no Read on. Empty input answers empty without a read.
     /// </summary>
     /// <param name="hub">The hub holding the mesh service.</param>
     /// <param name="candidates">Node paths to judge.</param>
-    /// <param name="viewerId">The reader; null when none is known (nothing is withheld then).</param>
+    /// <param name="viewerId">The reader; null when none is known (nothing is withheld then, and a warning says so).</param>
     public static IObservable<ImmutableHashSet<string>> Unreadable(
         IMessageHub hub, IReadOnlyCollection<string> candidates, string? viewerId)
+        => Lacking(hub, candidates, viewerId, Permission.Read);
+
+    /// <summary>
+    /// Emits ONCE: the subset of <paramref name="candidates"/> on which <paramref name="viewerId"/> does not
+    /// hold <paramref name="permission"/>. Empty input answers empty without a read. Fail-closed past
+    /// <see cref="Budget"/>; a null viewer withholds nothing and logs a warning.
+    /// </summary>
+    /// <param name="hub">The hub holding the mesh service.</param>
+    /// <param name="candidates">Node paths to judge.</param>
+    /// <param name="viewerId">The caller; null when none is known.</param>
+    /// <param name="permission">The permission each scope must grant.</param>
+    public static IObservable<ImmutableHashSet<string>> Lacking(
+        IMessageHub hub, IReadOnlyCollection<string> candidates, string? viewerId, Permission permission)
     {
         var all = candidates.Where(p => !string.IsNullOrEmpty(p))
             .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
@@ -92,14 +121,21 @@ public static class NodeFolderAccess
         if (viewerId == WellKnownUsers.System)
             return Observable.Return(ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase));
 
-        // No identity to decide for: the caller's own read (the owner's config lookup) carried the
-        // ambient one, and nothing narrower is known — leave the listing as that read decided it.
+        // No context at all to decide for: the caller's own read (the owner's config lookup) carried the
+        // ambient one, and nothing narrower is known — leave the result as that read decided it, exactly as
+        // the point read treats an unresolved viewer (MeshService.AmbientViewer). Said out loud, so a call
+        // site that lost its identity (a DI or capture defect) is visible rather than a silently open gate.
         if (viewerId is null)
+        {
+            hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(NodeFolderAccess))
+                .LogWarning("The node-folder {Permission} check over {Count} path(s) has no viewer identity (no access context) — nothing is withheld; the owner's own check decided this request",
+                    permission, all.Count);
             return Observable.Return(ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase));
+        }
 
-        var legs = all.Select(path => Judge(hub, path, viewerId)).ToList();
+        var legs = all.Select(path => Judge(hub, path, viewerId, permission)).ToList();
         return legs.CombineLatest()
-            .Select(answers => answers.Where(a => !a.Readable).Select(a => a.Path)
+            .Select(answers => answers.Where(a => !a.Granted).Select(a => a.Path)
                 .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase))
             // The fold answers synchronously, inside its own gate; whatever the caller chains onto this
             // verdict (a listing, a file read, the next mesh operation) must not run inside it (#899).
@@ -110,9 +146,27 @@ public static class NodeFolderAccess
             .Catch((Exception ex) =>
             {
                 hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(NodeFolderAccess))
-                    .LogWarning(ex, "The node-folder read check over {Count} path(s) reached no verdict — every one is withheld", all.Count);
+                    .LogWarning(ex, "The node-folder {Permission} check over {Count} path(s) reached no verdict — every one is withheld", permission, all.Count);
                 return Observable.Return(all);
             });
+    }
+
+    /// <summary>
+    /// Emits ONCE whether <paramref name="viewerId"/> may WRITE <paramref name="filePath"/> into
+    /// <paramref name="owner"/>'s collection: Update on every node the file's FOLDERS name (the file
+    /// name itself is the file, not a scope). A folder that names a node is that node's content, so an
+    /// editor of the owner does not thereby write into a child they may not edit — or not even read.
+    /// A folder that names no node inherits the owner's grants, which the upload already required.
+    /// </summary>
+    /// <param name="hub">The hub holding the mesh service.</param>
+    /// <param name="owner">The collection's owner.</param>
+    /// <param name="filePath">The collection-relative file path being written.</param>
+    /// <param name="viewerId">The writer; null when none is known.</param>
+    public static IObservable<bool> MayWrite(IMessageHub hub, string owner, string? filePath, string? viewerId)
+    {
+        var along = NodePathsAlong(owner, filePath);
+        var folders = along.Count > 0 ? along.RemoveAt(along.Count - 1) : along;
+        return Lacking(hub, folders, viewerId, Permission.Update).Select(set => set.IsEmpty);
     }
 
     /// <summary>
@@ -157,9 +211,9 @@ public static class NodeFolderAccess
                 .ToList());
     }
 
-    /// <summary>One scope: whether the viewer holds Read there (the fold the point read asks).</summary>
-    private static IObservable<(string Path, bool Readable)> Judge(IMessageHub hub, string path, string viewerId)
-        => hub.CheckPermission(path, viewerId, Permission.Read)
+    /// <summary>One scope: whether the viewer holds <paramref name="permission"/> there (the fold the point read asks).</summary>
+    private static IObservable<(string Path, bool Granted)> Judge(IMessageHub hub, string path, string viewerId, Permission permission)
+        => hub.CheckPermission(path, viewerId, permission)
             .Take(1)
-            .Select(readable => (path, readable));
+            .Select(granted => (path, granted));
 }

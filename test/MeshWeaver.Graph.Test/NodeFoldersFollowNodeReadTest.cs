@@ -36,6 +36,7 @@ public class NodeFoldersFollowNodeReadTest(ITestOutputHelper output) : MonolithM
     private const string Space = "NodeFolders";
     private const string Reader = "node-folder-reader";
     private const string Insider = "node-folder-insider";
+    private const string SpaceEditor = "node-folder-space-editor";
 
     private readonly string _root = Path.Combine(
         AppContext.BaseDirectory, "Files", "NodeFolders", Guid.NewGuid().ToString("N"));
@@ -54,8 +55,16 @@ public class NodeFoldersFollowNodeReadTest(ITestOutputHelper output) : MonolithM
                 new MeshNode(SpaceType)
                 {
                     Name = "Node Folder Space",
-                    HubConfiguration = config => config.AddFileSystemContentCollection(
-                        ContentCollectionsExtensions.DefaultCollectionName, _ => _root),
+                    // Editable, so the upload half of the rule (a folder that names a node needs Update
+                    // on that node) can be exercised on the same tree.
+                    HubConfiguration = config => config.AddContentCollection(_ => new ContentCollectionConfig
+                    {
+                        Name = ContentCollectionsExtensions.DefaultCollectionName,
+                        SourceType = "FileSystem",
+                        BasePath = _root,
+                        IsEditable = true,
+                        ExposeInChildren = true,
+                    }),
                 },
                 new MeshNode(Space) { Name = Space, NodeType = SpaceType },
                 new MeshNode("Open", Space) { Name = "Open", NodeType = "Markdown" },
@@ -63,7 +72,8 @@ public class NodeFoldersFollowNodeReadTest(ITestOutputHelper output) : MonolithM
                 AssignmentNodeFactory.Policy($"{Space}/Secret", new PartitionAccessPolicy { BreaksInheritance = true }),
                 AssignmentNodeFactory.UserRole(Reader, Role.Viewer.Id, Space),
                 AssignmentNodeFactory.UserRole(Insider, Role.Viewer.Id, Space),
-                AssignmentNodeFactory.UserRole(Insider, Role.Viewer.Id, $"{Space}/Secret"));
+                AssignmentNodeFactory.UserRole(Insider, Role.Viewer.Id, $"{Space}/Secret"),
+                AssignmentNodeFactory.UserRole(SpaceEditor, Role.Editor.Id, Space));
     }
 
     private static AccessContext As(string user) => new() { ObjectId = user, Name = user };
@@ -139,7 +149,43 @@ public class NodeFoldersFollowNodeReadTest(ITestOutputHelper output) : MonolithM
         var granted = await ContentFileResolver.Resolve(Mesh, $"{Space}/content/Secret/b.txt", As(Insider))
             .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
         granted.Resolution.Should().NotBeNull();
-        granted.Resolution!.FilePath.Should().Be("Secret/b.txt");
+        granted.Resolution?.FilePath.Should().Be("Secret/b.txt");
+    }
+
+    /// <summary>
+    /// An upload into a folder that names a node is a write to THAT node: an editor of the space whose
+    /// grant the child's policy cuts is refused there and nothing lands on disk, while a plain folder of
+    /// the same collection (the positive control) still accepts the same editor's upload.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task Upload_IntoTheFolderOfANodeTheEditorMayNotEdit_IsRefused()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        string refused, accepted;
+        using (Access.SwitchAccessContext(As(SpaceEditor)))
+        {
+            refused = await new MeshOperations(Mesh).Upload($"{Space}/content/Secret/planted.txt", "x"u8.ToArray())
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            accepted = await new MeshOperations(Mesh).Upload($"{Space}/content/images/fine.txt", "y"u8.ToArray())
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+        }
+        Output.WriteLine($"refused: {refused}");
+        Output.WriteLine($"accepted: {accepted}");
+
+        refused.Should().StartWith("Error: Access denied", "Secret's folder is Secret's content, and the editor holds no grant there");
+        File.Exists(Path.Combine(_root, "Secret", "planted.txt")).Should().BeFalse("a refused upload writes nothing");
+        accepted.Should().NotStartWith("Error", "a folder that names no node is the owner's, which the editor may write");
+        File.Exists(Path.Combine(_root, "images", "fine.txt")).Should().BeTrue();
+    }
+
+    /// <summary>A context that exists but names nobody is the anonymous viewer, never an empty id.</summary>
+    [Fact]
+    public void ViewerOf_ANamelessCaller_IsAnonymous()
+    {
+        NodeFolderAccess.ViewerOf(Mesh, new AccessContext()).Should().Be(WellKnownUsers.Anonymous);
+        NodeFolderAccess.ViewerOf(Mesh, new AccessContext { ObjectId = "someone", IsVirtual = true })
+            .Should().Be(WellKnownUsers.Anonymous);
+        NodeFolderAccess.ViewerOf(Mesh, As(Reader)).Should().Be(Reader);
     }
 
     /// <summary>The rule itself, pure: one node path per segment.</summary>

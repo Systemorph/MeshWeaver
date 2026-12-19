@@ -3251,46 +3251,63 @@ public partial class MeshOperations
                     if (contentService == null)
                         return Observable.Return("Error: content service not configured on the hub.");
 
-                    // Registered here only so the post-upload observers can read the file under the
-                    // qualified name — this hub never WRITES through it.
-                    contentService.AddConfiguration(collectionConfig);
-                    // 🚨 THE WRITE IS DECIDED WHERE IT IS COMMITTED (#6585). The bytes go to the
-                    // OWNING node's hub as the caller, and that hub's inbound gate evaluates Update
-                    // for the caller on the delivery that carries them — the gate every node write
-                    // passes. AuthorizeUpload above is an early answer only: a grant revoked after
-                    // it is refused here, and no path can store bytes without passing the owner.
-                    // A timeout from here on is the WRITE's, never the lookup's — the lookup has answered.
-                    return NamingTimeoutAs(hub.SaveContentFile(resolution.Prefix)
-                            .To(collectionName, filePath)
-                            .WithAccessContext(caller)
-                            .Post(bytes), UploadStep.Write)
-                        .Catch((DeliveryFailureException refused) =>
-                            refused.Failure?.ErrorType == ErrorType.Unauthorized
-                                ? OwnerRefusal(resolution.Prefix, resolvedPath, caller)
-                                    .Select(message => ImportContentResponse.Fail(message))
-                                : Observable.Throw<ImportContentResponse>(refused))
-                        .Select(answer =>
-                        {
-                            if (!answer.Success)
-                                return answer.Error!.StartsWith("Error:", StringComparison.Ordinal)
-                                    ? answer.Error
-                                    : $"Error: {answer.Error}";
-
-                            // Post-upload seam: notify registered observers (e.g. the content-indexing
-                            // pipeline) AFTER the save succeeds. Fire-and-forget — each observer starts its
-                            // own off-band work (an Activity), so the upload response returns immediately
-                            // and indexing never runs inline on this continuation. No-op when no
-                            // observer is registered; ContentCollections itself takes no indexing/AI/pg dep.
-                            hub.RaiseContentUploaded(qualifiedCollectionName, filePath);
-
-                            return ToolAnswerJson.Serialize(new
-                            {
-                                status = "Uploaded",
-                                path = $"{resolution.Prefix}/{collectionName}/{filePath}",
-                                bytes = bytes.Length,
-                            }, hub.JsonSerializerOptions);
-                        });
+                    // 🚨 MeshWeaver#9602: a folder that names a node is THAT node's content. Update on the
+                    // collection's owner does not license writing into a child the caller may not edit (or
+                    // not even read) — every node the file's folders name must grant Update too. A folder
+                    // that names no node inherits the owner's grants, which the pre-flight already decided.
+                    return NodeFolderAccess.MayWrite(hub, collectionOwner, filePath, NodeFolderAccess.ViewerOf(hub, caller))
+                        .SelectMany(mayWrite => mayWrite
+                            ? WriteUpload(resolution, collectionName, filePath, collectionConfig, contentService, qualifiedCollectionName, resolvedPath, bytes, caller)
+                            : Observable.Return(
+                                $"Error: Access denied: the folder of '{filePath}' in collection '{collectionName}' on "
+                                + $"'{resolution.Prefix}' is not writable for you. Nothing was written."));
                 });
+    }
+
+    /// <summary>The committing half of <see cref="SaveUpload"/>, reached once every gate admitted the write.</summary>
+    private IObservable<string> WriteUpload(
+        AddressResolution resolution, string collectionName, string filePath, ContentCollectionConfig collectionConfig,
+        IContentService contentService, string qualifiedCollectionName, string resolvedPath, byte[] bytes, AccessContext caller)
+    {
+        // Registered here only so the post-upload observers can read the file under the
+        // qualified name — this hub never WRITES through it.
+        contentService.AddConfiguration(collectionConfig);
+        // 🚨 THE WRITE IS DECIDED WHERE IT IS COMMITTED (#6585). The bytes go to the
+        // OWNING node's hub as the caller, and that hub's inbound gate evaluates Update
+        // for the caller on the delivery that carries them — the gate every node write
+        // passes. AuthorizeUpload above is an early answer only: a grant revoked after
+        // it is refused here, and no path can store bytes without passing the owner.
+        // A timeout from here on is the WRITE's, never the lookup's — the lookup has answered.
+        return NamingTimeoutAs(hub.SaveContentFile(resolution.Prefix)
+                .To(collectionName, filePath)
+                .WithAccessContext(caller)
+                .Post(bytes), UploadStep.Write)
+            .Catch((DeliveryFailureException refused) =>
+                refused.Failure?.ErrorType == ErrorType.Unauthorized
+                    ? OwnerRefusal(resolution.Prefix, resolvedPath, caller)
+                        .Select(message => ImportContentResponse.Fail(message))
+                    : Observable.Throw<ImportContentResponse>(refused))
+            .Select(answer =>
+            {
+                if (!answer.Success)
+                    return answer.Error!.StartsWith("Error:", StringComparison.Ordinal)
+                        ? answer.Error
+                        : $"Error: {answer.Error}";
+
+                // Post-upload seam: notify registered observers (e.g. the content-indexing
+                // pipeline) AFTER the save succeeds. Fire-and-forget — each observer starts its
+                // own off-band work (an Activity), so the upload response returns immediately
+                // and indexing never runs inline on this continuation. No-op when no
+                // observer is registered; ContentCollections itself takes no indexing/AI/pg dep.
+                hub.RaiseContentUploaded(qualifiedCollectionName, filePath);
+
+                return ToolAnswerJson.Serialize(new
+                {
+                    status = "Uploaded",
+                    path = $"{resolution.Prefix}/{collectionName}/{filePath}",
+                    bytes = bytes.Length,
+                }, hub.JsonSerializerOptions);
+            });
     }
 
     /// <summary>

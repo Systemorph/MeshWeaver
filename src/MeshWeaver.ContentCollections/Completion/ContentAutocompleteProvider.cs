@@ -28,8 +28,7 @@ public class ContentAutocompleteProvider(IContentService contentService, IServic
         var searchText = ExtractSearchText(query);
         // The viewer the node-folder gate decides for (MeshWeaver#9602), captured on the calling
         // thread — past the collection load the ambient identity is the pool's.
-        var access = services.GetService(typeof(AccessService)) as AccessService;
-        var viewer = (access?.Context ?? access?.CircuitContext)?.ObjectId;
+        var viewer = NodeFolderAccess.AmbientViewer(services);
         var items = contentService.GetAllCollectionConfigs().ToObservable()
             .SelectMany(config => contentService.GetCollection(config.Name!))
             .Where(collection => collection is not null)
@@ -54,6 +53,11 @@ public class ContentAutocompleteProvider(IContentService contentService, IServic
 
         // 🚨 MeshWeaver#9602: a folder named after a node the viewer may not read is not walked —
         // its files would otherwise be suggested (and its name shown) through the owner's collection.
+        // FILES are judged by the folders they sit in, exactly as ContentList judges them
+        // (NodeFolderAccess.Filter with isFile): a file name is a file, not a scope, and judging every
+        // file would cost one check per file. The file ROUTE (ContentFileResolver → IsReadable) also
+        // judges the last segment, so a file whose own name equals an unreadable sibling node's id may
+        // be suggested here and still answer not-found when opened — fail-closed on the side that serves bytes.
         var owner = collection.Address?.ToString() ?? collection.Hub.Address.ToString();
         var folders = collection.GetFolders(path)
             .SelectMany(folder => NodeFolderAccess.IsReadable(collection.Hub, owner, folder.Path, viewer)
