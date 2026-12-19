@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Reactive.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -43,6 +45,9 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
     private const string RequiredType = "SchemaRequired";
     private const string BufferedType = "SchemaBuffered";
     private const string CompiledType = "SchemaCompiled";
+    private const string StringBodyType = "SchemaStringBody";
+    private const string ListBodyType = "SchemaListBody";
+    private const string DictionaryBodyType = "SchemaDictionaryBody";
 
     /// <summary>The declared content shape of the NodeType under test.</summary>
     public record SchemaGuardedContent
@@ -110,6 +115,13 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
             // carries a runtime-compile SOURCE, which is what makes ContentDiscriminatorValidator
             // exempt it (its content types live on its own hub only). The delegate stands in for
             // the compiled configuration so the test needs no compiler.
+            // A NodeType whose content IS a string (registered below as `string`): a JSON-shaped
+            // body is its legitimate content, the code-cell-whose-source-is-JSON case.
+            new MeshNode(StringBodyType) { Name = "Schema String Body" },
+            // NodeTypes whose content is a COLLECTION / a DICTIONARY (registered in the tests that
+            // use them): a JSON string binds to neither, so a stringified record is refused (#9712).
+            new MeshNode(ListBodyType) { Name = "Schema List Body" },
+            new MeshNode(DictionaryBodyType) { Name = "Schema Dictionary Body" },
             new MeshNode(CompiledType)
             {
                 Name = "Schema Compiled",
@@ -616,6 +628,351 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
         changing.ErrorMessage.Should().Contain("'Feedback'");
     }
 
-    private static string NodeJson(string id, string contentJson)
-        => $$"""{"id":"{{id}}","namespace":"{{TestPartition}}","name":"Guarded","nodeType":"{{CompiledType}}","content":{{contentJson}}}""";
+    // =========================================================================
+    // STRINGIFIED RECORDS (#9514, #9515): content sent as a JSON STRING holding a
+    // serialised record was stored as a string, and every reader saw an empty node.
+    // =========================================================================
+
+    /// <summary>The record a caller meant, serialised TWICE: a JSON string literal holding it.</summary>
+    private static string StringifiedJson(string recordJson) => JsonSerializer.Serialize(recordJson);
+
+    private static string Stringified => StringifiedJson($$"""{"$type":"{{nameof(SchemaGuardedContent)}}","label":"stringified"}""");
+
+    /// <summary>Creates a node of the in-mesh type with the declared shape, which also activates the type.</summary>
+    private async Task<string> SeedCompiledAsync(string label = "before")
+    {
+        var id = NewId();
+        await MeshService.CreateNode(Of(CompiledType, id, $$"""{"$type":"{{nameof(SchemaGuardedContent)}}","label":"{{label}}"}"""))
+            .Take(1).Should().Within(60.Seconds()).Emit(
+                "the seed node must exist first", cancellationToken: TestContext.Current.CancellationToken);
+        return id;
+    }
+
+    private async Task<MeshNode?> ReadAsync(string id)
+        => await MeshService.Query<MeshNode>(MeshQueryRequest.FromQuery($"path:{TestPartition}/{id}"))
+            .Where(c => c.ChangeType is QueryChangeType.Initial or QueryChangeType.Reset)
+            .Select(c => c.Items.FirstOrDefault())
+            .Take(1).Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+
+    private static string? LabelOf(MeshNode? node)
+        => node?.Content switch
+        {
+            SchemaGuardedContent typed => typed.Label,
+            JsonElement { ValueKind: JsonValueKind.Object } je when je.TryGetProperty("label", out var l) => l.GetString(),
+            _ => null,
+        };
+
+    /// <summary>The write BOUNDARY refuses it — every ingress (GUI, REST, a layout area) goes through it.</summary>
+    [Fact(Timeout = 180_000)]
+    public async Task Create_WithAStringifiedRecord_IsRefusedAtTheWriteBoundary()
+    {
+        await SeedCompiledAsync();
+        var id = NewId();
+
+        var failure = await Record.ExceptionAsync(() =>
+            MeshService.CreateNode(Of(CompiledType, id, Stringified))
+                .Take(1).Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken));
+
+        failure.Should().NotBeNull("a record stored as a string reads as an empty node to every consumer (#9514)");
+        failure!.Message.Should().Contain("JSON STRING").And.Contain(nameof(SchemaGuardedContent));
+        (await ReadAsync(id)).Should().BeNull("a refused create leaves no node behind");
+    }
+
+    [Fact(Timeout = 180_000)]
+    public async Task Update_ToAStringifiedRecord_IsRefusedAtTheWriteBoundary_AndKeepsTheNode()
+    {
+        var id = await SeedCompiledAsync();
+
+        var failure = await Record.ExceptionAsync(() =>
+            MeshService.UpdateNode(Of(CompiledType, id, Stringified))
+                .Take(1).Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken));
+
+        failure.Should().NotBeNull("an update can turn a good record into the same empty string");
+        failure!.Message.Should().Contain("JSON STRING");
+        LabelOf(await ReadAsync(id)).Should().Be("before", "the refused update changed nothing");
+    }
+
+    /// <summary>
+    /// A node stored stringified before this guard existed must stay movable and repairable: an
+    /// Update that re-asserts the SAME string is admitted. The negative control is the same string
+    /// over a stored record, which is refused.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task Update_ReassertingAStoredStringifiedRecord_IsAdmitted_IntroducingItIsNot()
+    {
+        var id = await SeedCompiledAsync();
+        var guard = new Security.ContentSchemaValidator(
+            Mesh, Microsoft.Extensions.Logging.Abstractions.NullLogger<Security.ContentSchemaValidator>.Instance);
+        var write = Of(CompiledType, id, Stringified);
+
+        var keeping = await guard.Validate(new NodeValidationContext
+            {
+                Operation = MeshWeaver.Mesh.Security.NodeOperation.Update,
+                Node = write,
+                ExistingNode = Of(CompiledType, id, Stringified),
+            })
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        keeping.IsValid.Should().BeTrue("re-asserting what is on disk is not a new write of it");
+
+        var introducing = await guard.Validate(new NodeValidationContext
+            {
+                Operation = MeshWeaver.Mesh.Security.NodeOperation.Update,
+                Node = write,
+                ExistingNode = Of(CompiledType, id, $$"""{"$type":"{{nameof(SchemaGuardedContent)}}","label":"before"}"""),
+            })
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        introducing.IsValid.Should().BeFalse("turning a stored record into a string is refused");
+    }
+
+    /// <summary>
+    /// The MOVE half of the same exemption: a move's copy leg is a CREATE carrying the verified
+    /// source's stored content (<see cref="NodeValidationContext.RelocatedFrom"/>). A record stored
+    /// stringified before this guard existed must stay movable, so the same string relocated is
+    /// admitted. The controls: a different string, and the string over a source that stores a record.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task Create_RelocatingAStoredStringifiedRecord_IsAdmitted_ChangingOrIntroducingItIsNot()
+    {
+        var id = await SeedCompiledAsync();
+        var guard = new Security.ContentSchemaValidator(
+            Mesh, Microsoft.Extensions.Logging.Abstractions.NullLogger<Security.ContentSchemaValidator>.Instance);
+        var target = Of(CompiledType, NewId(), Stringified);
+
+        Task<NodeValidationResult> Relocate(MeshNode node, MeshNode source) => guard.Validate(new NodeValidationContext
+            {
+                Operation = MeshWeaver.Mesh.Security.NodeOperation.Create,
+                Node = node,
+                RelocatedFrom = source,
+            })
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+
+        (await Relocate(target, Of(CompiledType, id, Stringified))).IsValid.Should().BeTrue(
+            "relocating the string already on disk writes nothing new — the copy leg of a move must not strand it");
+
+        var changed = Of(CompiledType, target.Id, StringifiedJson(
+            $$"""{"$type":"{{nameof(SchemaGuardedContent)}}","label":"other"}"""));
+        (await Relocate(changed, Of(CompiledType, id, Stringified))).IsValid.Should().BeFalse(
+            "a string the source does not hold is a new write of a refused shape");
+
+        (await Relocate(target, Of(CompiledType, id, $$"""{"$type":"{{nameof(SchemaGuardedContent)}}","label":"before"}""")))
+            .IsValid.Should().BeFalse("relocating a stored record AS a string turns it into one, which is refused");
+    }
+
+    /// <summary>Stores a stringified record the only way one can exist today: straight to storage, past every validator.</summary>
+    private async Task<string> StoreStringifiedBypassingTheGuardAsync()
+    {
+        await SeedCompiledAsync();
+        var id = NewId();
+        await Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>()
+            .Write(Of(CompiledType, id, Stringified), Mesh.JsonSerializerOptions)
+            .Take(1).Should().Within(60.Seconds()).Emit(
+                "the legacy node must be stored first", cancellationToken: TestContext.Current.CancellationToken);
+        return id;
+    }
+
+    /// <summary>
+    /// The MCP verbs judge a stringified record BEFORE the write boundary, so they need the same
+    /// exemption: an update or patch that re-sends the string already stored (changing another
+    /// field) is written. The negative controls are <see cref="McpUpdate_WithAStringifiedRecord_IsRefusedAndKeepsTheNode"/>
+    /// and <see cref="McpPatch_WithAStringifiedRecord_IsRefusedAndKeepsTheNode"/>: the same string over a stored record.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task McpUpdateAndPatch_ReassertingAStoredStringifiedRecord_AreWritten()
+    {
+        var id = await StoreStringifiedBypassingTheGuardAsync();
+        var operations = new MeshOperations(Mesh);
+
+        var updated = await operations
+            .Update($$"""[{"id":"{{id}}","namespace":"{{TestPartition}}","name":"Renamed","nodeType":"{{CompiledType}}","content":{{Stringified}}}]""")
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        Output.WriteLine($"update answered: {updated}");
+        updated.Should().StartWith("Updated:", "re-sending the stored string is not a new write of it");
+        (await ReadAsync(id)).Should().BeOfType<MeshNode>().Which.Name.Should().Be("Renamed");
+
+        var patched = await operations
+            .Patch($"{TestPartition}/{id}", $$"""{"name":"Patched","content":{{Stringified}}}""")
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        Output.WriteLine($"patch answered: {patched}");
+        patched.Should().StartWith("Patched:", "the same exemption holds for a patch");
+        (await ReadAsync(id)).Should().BeOfType<MeshNode>().Which.Name.Should().Be("Patched");
+
+        var otherString = StringifiedJson("""{"label":"other"}""");
+        var changing = await operations
+            .Update($$"""[{"id":"{{id}}","namespace":"{{TestPartition}}","name":"Renamed","nodeType":"{{CompiledType}}","content":{{otherString}}}]""")
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        changing.Should().StartWith("Error: update refused", "a DIFFERENT string is a new write of a refused shape");
+    }
+
+    /// <summary>The control: a plain string is NOT a stringified record — prose and a bare list still land.</summary>
+    [Theory(Timeout = 180_000)]
+    [InlineData("# A heading\n\nA markdown body.")]
+    [InlineData("{not json at all}")]
+    [InlineData("[1, 2, 3]")]
+    public async Task Create_WithAPlainString_StillLands(string body)
+    {
+        await SeedCompiledAsync();
+        var id = NewId();
+
+        await MeshService.CreateNode(Of(CompiledType, id, JsonSerializer.Serialize(body)))
+            .Take(1).Should().Within(60.Seconds()).Emit(
+                "only a string that PARSES as a record is refused — markdown and code bodies are strings",
+                cancellationToken: TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>The MCP / REST verbs refuse it on their own, before the write — even for a type not yet activated.</summary>
+    [Fact(Timeout = 180_000)]
+    public async Task McpCreate_WithAStringifiedRecord_IsRefusedAndNothingIsWritten()
+    {
+        var id = NewId();
+
+        var answer = await new MeshOperations(Mesh)
+            .Create(NodeJson(id, Stringified))
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+
+        Output.WriteLine($"create answered: {answer}");
+        answer.Should().StartWith("Error: create refused").And.Contain("JSON STRING").And.Contain("Nothing was written");
+        (await ReadAsync(id)).Should().BeNull();
+    }
+
+    [Fact(Timeout = 180_000)]
+    public async Task McpUpdate_WithAStringifiedRecord_IsRefusedAndKeepsTheNode()
+    {
+        var id = await SeedCompiledAsync();
+
+        var answer = await new MeshOperations(Mesh)
+            .Update($"[{NodeJson(id, Stringified)}]")
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+
+        Output.WriteLine($"update answered: {answer}");
+        answer.Should().StartWith("Error: update refused").And.Contain(id);
+        LabelOf(await ReadAsync(id)).Should().Be("before");
+    }
+
+    [Fact(Timeout = 180_000)]
+    public async Task McpPatch_WithAStringifiedRecord_IsRefusedAndKeepsTheNode()
+    {
+        var id = await SeedCompiledAsync();
+
+        var answer = await new MeshOperations(Mesh)
+            .Patch($"{TestPartition}/{id}", $$"""{"content":{{Stringified}}}""")
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+
+        Output.WriteLine($"patch answered: {answer}");
+        answer.Should().StartWith("Error: patch refused").And.Contain("JSON STRING");
+        LabelOf(await ReadAsync(id)).Should().Be("before");
+    }
+
+    /// <summary>The control for the verbs: the same record sent as an OBJECT is created.</summary>
+    [Fact(Timeout = 180_000)]
+    public async Task McpCreate_WithTheSameRecordAsAnObject_IsCreated()
+    {
+        var answer = await new MeshOperations(Mesh)
+            .Create(NodeJson(NewId(), $$"""{"$type":"{{nameof(SchemaGuardedContent)}}","label":"stringified"}"""))
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+
+        answer.Should().StartWith("Created:");
+    }
+
+    /// <summary>
+    /// The control for the type-aware verbs: a NodeType whose declared content type reads from a
+    /// STRING keeps a JSON-shaped string body — create and patch answer success, as the boundary does.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task McpCreateAndPatch_WithAJsonShapedStringOnAStringContentType_AreWritten()
+    {
+        Mesh.ServiceProvider.GetRequiredService<IMeshContentTypeRegistry>().Register(typeof(string), StringBodyType);
+        var id = NewId();
+        var operations = new MeshOperations(Mesh);
+
+        var created = await operations
+            .Create(NodeJson(id, Stringified, StringBodyType))
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        Output.WriteLine($"create answered: {created}");
+        created.Should().StartWith("Created:", "a string content type's body may be any text, JSON included");
+
+        var otherBody = StringifiedJson("{\"source\":\"other\"}");
+        var patched = await operations
+            .Patch($"{TestPartition}/{id}", $$"""{"content":{{otherBody}}}""")
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        Output.WriteLine($"patch answered: {patched}");
+        patched.Should().StartWith("Patched:", "the patch is judged against the stored node's type");
+    }
+
+    /// <summary>
+    /// MeshWeaver#9712: a declared content type with a COLLECTION or DICTIONARY contract cannot read
+    /// from a string, so it is a <see cref="Security.StringifiedContent.Contract.Record"/> like an
+    /// object contract. Until the fix only <c>JsonTypeInfoKind.Object</c> counted, a list or dictionary
+    /// type landed in NotRecord, and both layers admitted a stringified record that every reader then
+    /// saw as empty. The control is the string type, which stays NotRecord.
+    /// </summary>
+    [Fact]
+    public void ContractOf_ACollectionOrDictionaryContentType_IsRecord_AStringTypeIsNot()
+    {
+        var registry = Mesh.ServiceProvider.GetRequiredService<IMeshContentTypeRegistry>();
+        registry.Register(typeof(List<SchemaGuardedContent>), ListBodyType);
+        registry.Register(typeof(Dictionary<string, SchemaGuardedContent>), DictionaryBodyType);
+        registry.Register(typeof(string), StringBodyType);
+        var options = Mesh.JsonSerializerOptions;
+
+        Security.StringifiedContent.ContractOf(registry, options, ListBodyType, out _)
+            .Should().Be(Security.StringifiedContent.Contract.Record, "a JSON string cannot bind to a list");
+        Security.StringifiedContent.ContractOf(registry, options, DictionaryBodyType, out _)
+            .Should().Be(Security.StringifiedContent.Contract.Record, "a JSON string cannot bind to a dictionary");
+        Security.StringifiedContent.ContractOf(registry, options, StringBodyType, out _)
+            .Should().Be(Security.StringifiedContent.Contract.NotRecord, "the control: a string type reads from a string");
+    }
+
+    /// <summary>
+    /// The nit on MeshWeaver#9712: a declared type the serializer options cannot DESCRIBE is not
+    /// thereby known to read from a string, so the contract is Unresolved (the boundary skips it, the
+    /// verbs refuse a stringified record) — never NotRecord, which would admit it at both layers.
+    /// </summary>
+    [Fact]
+    public void ContractOf_ATypeTheOptionsCannotDescribe_IsUnresolved_NotAdmitted()
+    {
+        var registry = Mesh.ServiceProvider.GetRequiredService<IMeshContentTypeRegistry>();
+        registry.Register(typeof(List<SchemaGuardedContent>), ListBodyType);
+        // A resolver that describes nothing: GetTypeInfo throws NotSupportedException for every type.
+        var blind = new JsonSerializerOptions
+        {
+            TypeInfoResolver = System.Text.Json.Serialization.Metadata.JsonTypeInfoResolver.Combine(),
+        };
+
+        Security.StringifiedContent.ContractOf(registry, blind, ListBodyType, out var declared)
+            .Should().Be(Security.StringifiedContent.Contract.Unresolved);
+        declared.Should().Be(typeof(List<SchemaGuardedContent>));
+    }
+
+    /// <summary>
+    /// End to end on the write BOUNDARY: a stringified record for a NodeType whose content is a list
+    /// is refused and leaves no node — before #9712 it was stored as a string and read as empty.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task Create_WithAStringifiedRecord_OnAListContentType_IsRefusedAtTheWriteBoundary()
+    {
+        Mesh.ServiceProvider.GetRequiredService<IMeshContentTypeRegistry>()
+            .Register(typeof(List<SchemaGuardedContent>), ListBodyType);
+        var id = NewId();
+
+        var failure = await Record.ExceptionAsync(() =>
+            MeshService.CreateNode(Of(ListBodyType, id, StringifiedJson($$"""[{"$type":"{{nameof(SchemaGuardedContent)}}","label":"in a list"}]""")))
+                .Take(1).Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken));
+
+        failure.Should().NotBeNull("a JSON string cannot bind to a list, so stored that way it reads as empty (#9712)");
+        failure!.Message.Should().Contain("JSON STRING");
+        (await ReadAsync(id)).Should().BeNull("a refused create leaves no node behind");
+    }
+
+    /// <summary>A record nested deeper than the default 64-level JSON limit is still recognised.</summary>
+    [Fact]
+    public void ADeeplyNestedStringifiedRecord_IsStillRecognised()
+    {
+        const int depth = 200;
+        var deep = string.Concat(Enumerable.Repeat("{\"a\":", depth)) + "1" + new string('}', depth);
+        Security.StringifiedContent.IsStringifiedRecord(deep).Should().BeTrue(
+            "past depth 64 the default parse throws, and an unrecognised record would be stored as a string");
+    }
+
+    private static string NodeJson(string id, string contentJson, string nodeType = CompiledType)
+        => $$"""{"id":"{{id}}","namespace":"{{TestPartition}}","name":"Guarded","nodeType":"{{nodeType}}","content":{{contentJson}}}""";
 }

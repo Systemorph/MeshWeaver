@@ -486,6 +486,15 @@ last version. On a one-way (system-owned) Space no person could delete it either
 sources and the README slot are excluded from the mirror without being retired, so they are
 never pruned this way. Regression guard: `AnIgnorePatternRetiresWhatTheSyncImportedTest`.
 
+**An Ignore-only edit reconciles a manifest repository once (#8953).** On a repository carrying
+`manifest.lock`, an Ignore edit moves no module hash, so every module was judged Unchanged and the
+import wrote nothing: what the new pattern excludes was never evaluated, and never retired. The
+source now records the Ignore set its last landed import applied (`lastImportedIgnoreFingerprint`).
+When the current set differs, the next import reconciles: every module is re-evaluated and the git
+diff scope is off, while every conflict protection and a genuine decline still hold. The landed
+import records the new set, so later pushes are judged by module hash again. A source that has not
+recorded a set yet reconciles nothing and records it on its next landed import.
+
 **Ignore patterns are a list, and a list is not typed into the settings tab (#7843).** The
 settings tab's editor once offered `Ignore` as a text field, which stored the patterns as one
 string. The record then no longer deserialized, so every read of the configuration — the status

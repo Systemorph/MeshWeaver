@@ -141,15 +141,22 @@ public sealed class ContentSchemaValidator : INodeValidator
     /// <summary>
     /// The path of the verified stored source when this is a CREATE relocating it unchanged: a
     /// <see cref="NodeValidationContext.RelocatedFrom"/> at another path, of the same NodeType, whose
-    /// raw content equals the new node's as JSON. Null for anything else. Pure.
+    /// raw content equals the new node's as JSON — or, for a record stored as a JSON STRING before
+    /// the stringified-record rule existed (#9514), whose stored string equals the new node's
+    /// ordinally. Null for anything else. Pure.
     /// </summary>
     private static string? RelocatedContent(NodeValidationContext context)
     {
         if (context.Operation != NodeOperation.Create
             || context.RelocatedFrom is not { } source
             || string.Equals(source.Path, context.Node.Path, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(source.NodeType, context.Node.NodeType, StringComparison.OrdinalIgnoreCase)
-            || AsObjectElement(source.Content) is not { } stored
+            || !string.Equals(source.NodeType, context.Node.NodeType, StringComparison.OrdinalIgnoreCase))
+            return null;
+        // A stringified record already on disk must stay movable exactly as the Update half keeps it
+        // re-assertable (JudgeStringified): the same string, relocated, writes nothing new.
+        if (StringifiedContent.IsStringifiedRecord(source.Content))
+            return StringifiedContent.ReassertsStored(source.Content, context.Node.Content) ? source.Path : null;
+        if (AsObjectElement(source.Content) is not { } stored
             || AsObjectElement(context.Node.Content) is not { } proposed)
             return null;
         return JsonElement.DeepEquals(stored, proposed) ? source.Path : null;
@@ -161,6 +168,12 @@ public sealed class ContentSchemaValidator : INodeValidator
     private Verdict Judge(NodeValidationContext context)
     {
         var node = context.Node;
+
+        // A record serialised TWICE — content that is a JSON string holding an object — has no
+        // members for any rule below to see, so it used to pass as "non-object JSON" and be stored
+        // as a string every reader then saw as empty (#9514/#9515).
+        if (StringifiedContent.IsStringifiedRecord(node.Content))
+            return JudgeStringified(context);
 
         // Typed (in-process) content has already bound; null content and non-object JSON carry no
         // members to judge. The as-written JsonObject DOM is the SAME raw JSON in another shape and
@@ -301,6 +314,35 @@ public sealed class ContentSchemaValidator : INodeValidator
                 node.Path, discriminator, declared.Name, node.NodeType!,
                 names is null ? "" : string.Join("', '", names.Order(StringComparer.Ordinal))),
             $"content '$type' '{discriminator}' names no type (the declared content type is '{declared.Name}')");
+    }
+
+    /// <summary>
+    /// Content that is a JSON string holding a serialised record (see <see cref="StringifiedContent"/>).
+    /// Refused when the NodeType declares a content type with an OBJECT contract — a record, which a
+    /// string can never bind to. A NodeType this hub cannot resolve, or one whose content type reads
+    /// from a string (its own converter, a string type), is not judged here; the agent and MCP verbs
+    /// refuse the stringified shape without needing the type. An Update that re-asserts the string
+    /// already on disk stays admitted, so such a node can still be moved and repaired.
+    /// </summary>
+    private Verdict JudgeStringified(NodeValidationContext context)
+    {
+        var node = context.Node;
+        if (StringifiedContent.ContractOf(
+                _hub.ServiceProvider.GetService<IMeshContentTypeRegistry>(), _hub.JsonSerializerOptions,
+                node.NodeType, _logger, out var declared) != StringifiedContent.Contract.Record
+            || declared is null)
+            return Ok;
+
+        if (context.Operation == NodeOperation.Update
+            && StringifiedContent.ReassertsStored(context.ExistingNode?.Content, node.Content))
+            return Ok;
+
+        return Refuse(
+            context,
+            LocalizationCatalog.Get(
+                "content.schema.stringifiedRecord", context.AccessContext?.Locale,
+                node.Path, declared.Name, node.NodeType!),
+            $"content is a JSON string holding a serialised record (the declared content type is '{declared.Name}')");
     }
 
     /// <summary>Whether <paramref name="discriminator"/> names a type ANY instrument here knows.</summary>

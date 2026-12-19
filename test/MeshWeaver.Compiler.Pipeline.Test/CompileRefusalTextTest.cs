@@ -176,4 +176,67 @@ public class CompileRefusalTextTest
         var german = KeyedTexts.Localize(stamped.CompilationError, stamped.CompilationErrorText, "de")!;
         german.Should().StartWith("Inkompatibler Build").And.Contain("Sperre: Nicht verfolgter Modulinhalt");
     }
+
+    /// <summary>
+    /// #8936 (1) — a record missing a module version or a source fingerprint binds a placeholder
+    /// word into the sentence. It must read in the viewer's language like the sentence around it,
+    /// while the English rendering still reproduces the stored English exactly.
+    /// </summary>
+    [Fact]
+    public void AMissingVersionOrFingerprint_ReadsAsALocalizedPlaceholder()
+    {
+        var def = Held("1.2.0", "2.0.0") with
+        {
+            AdoptedModuleVersion = null,
+            CurrentSourceFingerprint = null,
+        };
+        var cases = new (string Name, string English, IReadOnlyList<KeyedText> Parts)[]
+        {
+            ("incompatible", BuildDeliveryHold.IncompatibleNotice(def), BuildDeliveryHold.IncompatibleText(def)),
+            ("too far behind", BuildDeliveryHold.TooFarBehindNotice(def, 5), BuildDeliveryHold.TooFarBehindText(def, 5)),
+        };
+
+        foreach (var (name, english, parts) in cases)
+        {
+            english.Should().Contain("(unknown)").And.Contain("(none)", $"'{name}' states the missing facts in English");
+            KeyedTexts.Render(parts, "en").Should().Be(english, $"'{name}' must reproduce its English exactly");
+
+            var german = KeyedTexts.Localize(english, parts, "de")!;
+            german.Should().NotBe(english);
+            german.Should().Contain("Modulversion (unbekannt)").And.Contain("Fingerabdruck (keiner)",
+                $"'{name}': the placeholder is German inside the German sentence");
+            german.Should().NotContain("(unknown)").And.NotContain("(none)");
+            german.Should().NotContain("\u0001", "the marker never reaches a reader");
+        }
+    }
+
+    /// <summary>
+    /// #8936 (2) — the adopted-source refusal writes the notice itself. On a mesh that cannot
+    /// compile locally the record settles straight to Unavailable and never passes the gate settle
+    /// that stamps the keyed text, so that write must carry the keys: a German viewer reads German.
+    /// </summary>
+    [Theory]
+    [InlineData("1.2.0", "2.0.0", "Inkompatibler Build")]
+    [InlineData("1.2.0", "1.40.0", "Build liegt zu weit hinter seiner Quelle zurück")]
+    public void TheAdoptedSourceRefusal_OnAMeshThatCannotCompile_ReadsGerman(
+        string adopted, string current, string germanStart)
+    {
+        var live = ImmutableDictionary<string, long>.Empty.Add("Acme/Widget/Source/Widget", 638_000_000_000_000_000);
+        var record = Held(adopted, current) with
+        {
+            CurrentSourceVersions = live,
+            CompiledSources = live,
+            RequestedSourceStampAt = System.DateTimeOffset.UtcNow,
+        };
+
+        var result = NodeTypeCompilationHelpers.ApplyAdoptedSourceStamp(
+            record, live, canCompileLocally: false, maxMinorVersionsBehind: 5);
+
+        result.CompilationStatus.Should().Be(CompilationStatus.Unavailable);
+        result.CompilationErrorText.Should().NotBeNull("the refusal write carries its keyed form");
+        KeyedTexts.Localize(result.CompilationError, result.CompilationErrorText, "de")
+            .Should().StartWith(germanStart);
+        KeyedTexts.Localize(result.CompilationError, result.CompilationErrorText, "en")
+            .Should().Be(result.CompilationError, "control: an English viewer reads the stored sentence");
+    }
 }

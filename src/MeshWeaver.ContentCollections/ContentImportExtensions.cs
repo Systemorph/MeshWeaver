@@ -128,6 +128,14 @@ public static class ContentImportExtensions
     /// this handler ran — a grant revoked before the delivery reached the owner refuses it here,
     /// whatever the caller checked earlier (#6585). The collection, its editability and the path are
     /// decided off THIS hub's own configuration, never off anything the caller sent.</para>
+    ///
+    /// <para>🚨 <b>The folders are re-decided here too</b> (MeshWeaver#9696). A folder that names a
+    /// node is that node's content (MeshWeaver#9602), so the write needs Update on every node the
+    /// file's folders name — not only on this owner. The caller's pre-flight
+    /// (<c>MeshOperations.SaveUpload</c>) asks the same question, but only on the calling hub: a grant
+    /// on the child revoked, or the child's policy tightened, between that verdict and this delivery
+    /// would otherwise still land the bytes. So the delivery's identity is judged again on THIS hub,
+    /// right before the write, as the owner's own Update is.</para>
     /// </summary>
     private static IMessageDelivery HandleSaveContentFile(
         IMessageHub hub, IMessageDelivery<SaveContentFileRequest> delivery)
@@ -135,7 +143,11 @@ public static class ContentImportExtensions
         var logger = hub.ServiceProvider.GetService<ILoggerFactory>()
             ?.CreateLogger(typeof(ContentImportExtensions).FullName!);
         // The hub action block only subscribes + returns; the write runs on the collection's pool.
-        SaveOne(hub, hub.ServiceProvider.GetService<IContentService>(), delivery.Message, logger)
+        // The writer is the delivery's identity (the gate decided Update for exactly it), captured HERE on
+        // the handler's turn — the announcement below runs on a pool continuation where the ambient is gone.
+        SaveOne(hub, hub.ServiceProvider.GetService<IContentService>(), delivery.Message, logger,
+                FolderWriter(hub, delivery.AccessContext),
+                delivery.AccessContext ?? hub.ServiceProvider.GetService<AccessService>()?.Context)
             .Subscribe(
                 count => hub.Post(ImportContentResponse.Ok(count), o => o.ResponseFor(delivery)),
                 ex => hub.Post(FailureFor(delivery, ex), o => o.ResponseFor(delivery)));
@@ -162,7 +174,8 @@ public static class ContentImportExtensions
     private static IMessageDelivery HandleDeleteContent(
         IMessageHub hub, IMessageDelivery<DeleteContentRequest> delivery)
     {
-        DeleteOne(hub, hub.ServiceProvider.GetService<IContentService>(), delivery.Message)
+        DeleteOne(hub, hub.ServiceProvider.GetService<IContentService>(), delivery.Message,
+                FolderWriter(hub, delivery.AccessContext))
             .Subscribe(
                 answer => hub.Post(answer, o => o.ResponseFor(delivery)),
                 ex => hub.Post(HubDisposingException.IsHubDisposal(ex)
@@ -173,8 +186,8 @@ public static class ContentImportExtensions
     }
 
     /// <summary>The delete of <see cref="HandleDeleteContent"/>, decided off this hub's own configuration.</summary>
-    internal static IObservable<DeleteContentResponse> DeleteOne(
-        IMessageHub hub, IContentService? contentService, DeleteContentRequest request)
+    private static IObservable<DeleteContentResponse> DeleteOne(
+        IMessageHub hub, IContentService? contentService, DeleteContentRequest request, string? folderWriter)
     {
         if (contentService is null)
             return Observable.Return(DeleteContentResponse.Ok(0));
@@ -198,12 +211,45 @@ public static class ContentImportExtensions
                 $"Unsafe content path '{request.FolderPath}' (empty, rooted, '.'/'..', or the reserved "
                 + $"'{ContentStaging.Folder}' folder). Nothing was deleted."));
 
-        return contentService.GetCollection(request.CollectionName)
-            .SelectMany(collection => collection is null
-                ? Observable.Return(DeleteContentResponse.Ok(0))
-                : collection.GetContentSize(path).SelectMany(size => size is not null
-                    ? collection.DeleteFile(path).Select(_ => DeleteContentResponse.Ok(1))
-                    : DeleteFolderIfPresent(collection, path)));
+        // 🚨 A folder that names a node is that node's content (#9602), so removing it — or a file in it
+        // — needs Update on that node, exactly as writing into it does (SaveOne, MeshWeaver#9696). The
+        // gate that admitted this delivery decided Delete on the collection's OWNER only. Every segment
+        // is judged, the last one included: deleting the folder `{Child}` removes the child's content.
+        // A segment that names no node inherits the owner's grants and is unaffected. Fail-closed: a
+        // check that faults or stalls withholds (NodeFolderAccess.Lacking).
+        return FolderDeleteRefusal(hub, path, folderWriter, request.CollectionName)
+            .SelectMany(refusal => refusal is not null
+                ? Observable.Return(refusal)
+                : contentService.GetCollection(request.CollectionName)
+                    .SelectMany(collection => collection is null
+                        ? Observable.Return(DeleteContentResponse.Ok(0))
+                        : collection.GetContentSize(path).SelectMany(size => size is not null
+                            ? collection.DeleteFile(path).Select(_ => DeleteContentResponse.Ok(1))
+                            : DeleteFolderIfPresent(collection, path))));
+    }
+
+    /// <summary>
+    /// Emits ONCE the answer that refuses <paramref name="writer"/>'s delete of <paramref name="path"/> on this
+    /// node, or <c>null</c> when it is admitted: Update is required on every node a segment of the path names —
+    /// the last segment included, since a deleted folder takes that node's content with it. A path through a
+    /// node the writer may not even READ answers as an absent one (<c>Ok(0)</c>), so the refusal never
+    /// confirms a node the caller cannot see (the same rule Upload's refusal follows).
+    /// </summary>
+    private static IObservable<DeleteContentResponse?> FolderDeleteRefusal(
+        IMessageHub hub, string path, string? writer, string collectionName)
+    {
+        if (writer is null)
+            return Observable.Return<DeleteContentResponse?>(null);
+        var scopes = NodeFolderAccess.NodePathsAlong(hub.Address.Path, path);
+        return NodeFolderAccess.Lacking(hub, scopes, writer, Permission.Update)
+            .SelectMany(lacking => lacking.IsEmpty
+                ? Observable.Return<DeleteContentResponse?>(null)
+                : NodeFolderAccess.Unreadable(hub, lacking, writer)
+                    .Select(unreadable => (DeleteContentResponse?)(unreadable.IsEmpty
+                        ? DeleteContentResponse.Fail(
+                            $"Access denied: '{path}' in collection '{collectionName}' lies in the folder of a node "
+                            + "this identity may not update. Nothing was deleted.")
+                        : DeleteContentResponse.Ok(0))));
     }
 
     /// <summary>A folder at <paramref name="path"/> is deleted; no folder there is "nothing to delete".</summary>
@@ -225,9 +271,18 @@ public static class ContentImportExtensions
     /// <summary>
     /// The write of <see cref="HandleSaveContentFile"/>: validates the request against this hub's
     /// own collection configuration and streams the bytes (inline or staged) into the file.
+    ///
+    /// <para>🚨 Once the file is committed the write is ANNOUNCED to the content observers
+    /// (<see cref="ContentCollection.AnnounceWritten"/>) by the OWNER, as <paramref name="caller"/> —
+    /// exactly as an import, a sync, a provider write and a node picture are. Until 2026-12 it
+    /// announced nothing: only the MCP upload raised the seam, from the CALLER's side, so every other
+    /// <c>SaveContentFile</c> writer — a kernel script, the chat composer, a cloud sync, the image
+    /// editor — stored bytes that never got a <c>Document</c>, never reached search and were never
+    /// OCR'd (MeshWeaver.Plugins#7873). The owner is the one place every writer passes.</para>
     /// </summary>
     private static IObservable<int> SaveOne(
-        IMessageHub hub, IContentService? contentService, SaveContentFileRequest request, ILogger? logger)
+        IMessageHub hub, IContentService? contentService, SaveContentFileRequest request, ILogger? logger,
+        string? folderWriter, AccessContext? caller)
     {
         if (contentService is null)
             return Observable.Throw<int>(new InvalidOperationException(
@@ -270,14 +325,42 @@ public static class ContentImportExtensions
             return Observable.Throw<int>(new InvalidOperationException(
                 $"Unsafe staged content handle '{staged.Handle}' (expected a hex content hash)."));
 
-        return contentService.GetCollection(request.CollectionName)
+        // 🚨 Every node the file's FOLDERS name must grant Update to the delivery's identity, decided
+        // HERE on the delivery (MeshWeaver#9696) — see HandleSaveContentFile. Fail-closed: a check
+        // that faults or stalls withholds (NodeFolderAccess.Lacking).
+        return FolderWriteAdmitted(hub, path, folderWriter)
+            .SelectMany(admitted => admitted
+                ? contentService.GetCollection(request.CollectionName)
+                : Observable.Throw<ContentCollection?>(new UnauthorizedAccessException(
+                    $"Access denied: a folder of '{path}' in collection '{request.CollectionName}' names a node "
+                    + "this identity may not update. Nothing was written.")))
             .Select(target => target ?? throw new InvalidOperationException(
                 $"collection '{request.CollectionName}' could not be opened on this node"))
-            .SelectMany(target => request.Content is { } bytes
-                // Fresh MemoryStream per subscribe (SaveFile disposes it), bytes are immutable.
-                ? target.SaveFile(dir, name, () => new MemoryStream(bytes, writable: false)).Select(_ => 1)
-                : WriteStaged(target, request.Staged! with { Path = path }, dir, name, logger));
+            .SelectMany(target => (request.Content is { } bytes
+                    // Fresh MemoryStream per subscribe (SaveFile disposes it), bytes are immutable.
+                    ? target.SaveFile(dir, name, () => new MemoryStream(bytes, writable: false)).Select(_ => 1)
+                    : WriteStaged(target, request.Staged! with { Path = path }, dir, name, logger))
+                // Only a COMMITTED write is announced: a refusal or a store fault never reaches here.
+                .Do(_ => target.AnnounceWritten([path], caller)));
     }
+
+    /// <summary>
+    /// The identity whose Update the folders of a <see cref="SaveContentFileRequest"/> are decided for:
+    /// the delivery's, else the ambient one the gate restored. <c>null</c> for the platform itself (System
+    /// or a hub-shaped principal), which the owner's gate admits by its own rules and the folder check
+    /// does not narrow — and for a delivery with no identity at all, which the gate already decided.
+    /// </summary>
+    private static string? FolderWriter(IMessageHub hub, AccessContext? deliveryContext)
+    {
+        var viewer = NodeFolderAccess.ViewerOf(hub, deliveryContext);
+        return AccessService.IsPlatformPrincipal(viewer) ? null : viewer;
+    }
+
+    /// <summary>Emits ONCE whether <paramref name="writer"/> may write <paramref name="path"/>'s folders on this node.</summary>
+    private static IObservable<bool> FolderWriteAdmitted(IMessageHub hub, string path, string? writer)
+        => writer is null || !path.Contains('/')
+            ? Observable.Return(true)
+            : NodeFolderAccess.MayWrite(hub, hub.Address.Path, path, writer);
 
     /// <summary>
     /// Whether <paramref name="config"/> is a collection <paramref name="hub"/> declares itself, as
@@ -309,9 +392,10 @@ public static class ContentImportExtensions
 
         // The hub action block only subscribes + returns; every I/O leaf runs on the
         // collection's own pool — this layer is pure reactive composition.
-        SyncFiles(contentService, request,
+        SyncFiles(hub, contentService, request,
                 hub.ServiceProvider.GetService<ILoggerFactory>()
-                    ?.CreateLogger(typeof(ContentImportExtensions).FullName!))
+                    ?.CreateLogger(typeof(ContentImportExtensions).FullName!),
+                FolderWriter(hub, delivery.AccessContext))
             .Subscribe(
                 count => hub.Post(ImportContentResponse.Ok(count), o => o.ResponseFor(delivery)),
                 ex => hub.Post(FailureFor(delivery, ex), o => o.ResponseFor(delivery)));
@@ -353,7 +437,8 @@ public static class ContentImportExtensions
     /// after its last delivery answered.</para>
     /// </summary>
     private static IObservable<int> SyncFiles(
-        IContentService contentService, SyncContentFilesRequest request, ILogger? logger)
+        IMessageHub hub, IContentService contentService, SyncContentFilesRequest request, ILogger? logger,
+        string? folderWriter)
         => contentService.GetCollection(request.CollectionName)
             .Select(target => target
                 ?? throw new InvalidOperationException($"Target content collection '{request.CollectionName}' not found"))
@@ -425,9 +510,28 @@ public static class ContentImportExtensions
                     writeOps.Add(WriteStaged(target, s, dir, name, logger));
                 }
 
-                var writes = writeOps.Count == 0
-                    ? Observable.Return(0)
-                    : writeOps.Concat().Sum();
+                // 🚨 A folder that names a node is that node's content (#9602): every node the target
+                // folder or an incoming file's folders name must grant Update to the delivery's identity,
+                // as an upload's must (SaveOne, MeshWeaver#9696). The gate decided Create (and Delete for a
+                // mirror) on the OWNER only. One refused folder refuses the whole sync before a byte lands.
+                // The platform itself (System, a hub principal — GitSync) is not narrowed.
+                var folderScopes = request.Files.Select(f => FullPath(f.Path))
+                    .Concat(stagedFiles.Select(s => FullPath(s.Path)))
+                    .SelectMany(p => FolderScopesOf(hub.Address.Path, p))
+                    .Concat(NodeFolderAccess.NodePathsAlong(hub.Address.Path, baseDir))
+                    .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
+                var admitted = folderWriter is null || folderScopes.IsEmpty
+                    ? Observable.Return(true)
+                    : NodeFolderAccess.Lacking(hub, folderScopes, folderWriter, Permission.Update)
+                        .Select(lacking => lacking.IsEmpty);
+
+                var writes = admitted.SelectMany(ok => !ok
+                    ? Observable.Throw<int>(new UnauthorizedAccessException(
+                        $"Access denied: a folder under '{baseDir}' in collection '{request.CollectionName}' names a "
+                        + "node this identity may not update. Nothing was written."))
+                    : writeOps.Count == 0
+                        ? Observable.Return(0)
+                        : writeOps.Concat().Sum());
 
                 if (!request.Mirror)
                     return writes;
@@ -464,13 +568,50 @@ public static class ContentImportExtensions
                         .Where(path => !ContentStaging.IsStagingPath(path)
                                        && !keep.Contains(path)
                                        && (sourceOwned is null || sourceOwned.Contains(path)))
-                        .Select(path => target.DeleteFile(path)
-                            .Select(_ => 0)
-                            .Catch<int, Exception>(_ => Observable.Return(0)))
-                        .Concat()
-                        .Sum()
+                        .ToList()
+                        // 🚨 The prune deletes too, so a file in the folder of a node the identity may
+                        // not update is KEPT (and said), never pruned — the same rule as DeleteOne.
+                        .SelectMany(candidates => PrunableBy(hub, candidates, folderWriter, logger))
+                        .SelectMany(prunable => prunable
+                            .Select(path => target.DeleteFile(path)
+                                .Select(_ => 0)
+                                .Catch<int, Exception>(_ => Observable.Return(0)))
+                            .Concat()
+                            .DefaultIfEmpty(0)
+                            .Sum())
                         .Select(_ => written));
             });
+
+    /// <summary>The node scopes a collection-relative FILE path's folders name on this node (the file name is not a scope).</summary>
+    private static ImmutableList<string> FolderScopesOf(string owner, string filePath)
+        => filePath.LastIndexOf('/') is var slash and > 0
+            ? NodeFolderAccess.NodePathsAlong(owner, filePath[..slash])
+            : ImmutableList<string>.Empty;
+
+    /// <summary>
+    /// Emits ONCE: the prune <paramref name="candidates"/> <paramref name="writer"/> may delete — those whose
+    /// folders name no node it lacks Update on. Withheld candidates are logged by count, never silently kept.
+    /// </summary>
+    private static IObservable<IList<string>> PrunableBy(
+        IMessageHub hub, IList<string> candidates, string? writer, ILogger? logger)
+    {
+        if (writer is null || candidates.Count == 0)
+            return Observable.Return(candidates);
+        var owner = hub.Address.Path;
+        var scopesOf = candidates.Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(c => c, c => FolderScopesOf(owner, c), StringComparer.OrdinalIgnoreCase);
+        return NodeFolderAccess.Lacking(hub, scopesOf.Values.SelectMany(v => v).ToImmutableHashSet(StringComparer.OrdinalIgnoreCase),
+                writer, Permission.Update)
+            .Select(lacking =>
+            {
+                IList<string> allowed = candidates.Where(c => !scopesOf[c].Any(lacking.Contains)).ToList();
+                if (allowed.Count < candidates.Count)
+                    logger?.LogWarning(
+                        "[ContentSync] mirror prune on {Owner} kept {Kept} file(s) in the folder of a node the syncing identity may not update",
+                        owner, candidates.Count - allowed.Count);
+                return allowed;
+            });
+    }
 
     /// <summary>
     /// 🚨 <b>Issue #3233 — the receiving half of an out-of-band transfer.</b> Streams a staged blob

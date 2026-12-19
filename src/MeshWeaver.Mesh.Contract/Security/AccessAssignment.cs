@@ -21,9 +21,25 @@ public record AccessAssignment
     /// <summary>Optional display name for the subject.</summary>
     public string? DisplayName { get; init; }
 
-    /// <summary>Role assignments for this subject at this scope.</summary>
-    [MeshNodeCollection("nodeType:Role namespace:\"\"", "nodeType:Role namespace:{node.namespace} scope:selfAndAncestors")]
+    /// <summary>
+    /// Role assignments for this subject at this scope. The picker offers the root roles, the roles
+    /// declared on the scope's own chain, AND every <c>Role</c> node the viewer can read in any
+    /// partition (<see cref="PackageRolesQuery"/>) — a package declares its roles in its own
+    /// partition (<c>Acme/Roles/SampleOperator</c>) and a grant names such a role by its PATH
+    /// (RoleResolution), so a role the evaluator honours must be one the picker can offer
+    /// (MeshWeaver#9530). The picker stores the node's path, which is exactly that reference.
+    /// </summary>
+    [MeshNodeCollection("nodeType:Role namespace:\"\"", "nodeType:Role namespace:{node.namespace} scope:selfAndAncestors", PackageRolesQuery)]
     public IReadOnlyList<RoleAssignment> Roles { get; init; } = [];
+
+    /// <summary>
+    /// The cross-partition leg of the role picker: every <c>Role</c> definition the viewer can read,
+    /// wherever it is declared — the same catalogue the permission fold resolves a by-path role
+    /// reference against (<c>$security-roles</c>). Declared <c>partitions:all</c> because every
+    /// partition genuinely is the answer: a package role lives in the package's partition, never on
+    /// the chain of the node it is granted on.
+    /// </summary>
+    public const string PackageRolesQuery = "nodeType:Role partitions:all scope:subtree";
 
     /// <summary>
     /// The governed activity that wrote this grant (<c>Governance/Activities/{id}</c>) — the
