@@ -158,7 +158,7 @@ public sealed class KernelRunGates
     }
 
     /// <summary>The gate a script awaits — cold: it signals arrival on subscribe.</summary>
-    internal IObservable<string> Wait() =>
+    internal IObservable<string> Parked() =>
         Observable.Defer(() =>
         {
             entered.OnNext(Unit.Default);
@@ -175,7 +175,7 @@ public class KernelRunGateSiloConfigurator : SharedSiloConfigurator
         {
             services.AddSingleton<KernelRunGates>();
             services.AddKeyedSingleton<Func<IMessageHub, IObservable<string>>>("kernel-run-hold-gate",
-                (sp, _) => _ => sp.GetRequiredService<KernelRunGates>().Wait());
+                (sp, _) => _ => sp.GetRequiredService<KernelRunGates>().Parked());
             return services;
         });
 }
