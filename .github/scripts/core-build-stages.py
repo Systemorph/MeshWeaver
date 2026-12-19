@@ -424,13 +424,18 @@ def fixture_packages(text: str) -> set[tuple[str, str]]:
     return out
 
 
-def _unquote(line: str) -> str:
-    """The line with its blockquote markers (`> `, nested `> > `) removed — Markdig parses a fence inside one."""
-    while True:
+def _unquote(line: str, limit: int | None = None) -> tuple[str, int]:
+    """The line with its blockquote markers (`> `, nested `> > `) removed — Markdig parses a fence inside one — and
+    how many were removed. `limit` caps the count: inside a fence only the opener's own depth is a marker, and a
+    further `>` is literal content of the cell (so `> #r …` in an unquoted fence is no directive)."""
+    depth = 0
+    while limit is None or depth < limit:
         m = BLOCKQUOTE.match(line)
         if not m:
-            return line
+            break
         line = line[m.end():]
+        depth += 1
+    return line, depth
 
 
 def executable_directives(rel: str, text: str) -> list[tuple[int, str, str | None]]:
@@ -447,13 +452,15 @@ def executable_directives(rel: str, text: str) -> list[tuple[int, str, str | Non
                 out.append((i, m.group(1), (m.group(2) or "").strip() or None))
         return out
     fence: str | None = None
+    fence_depth = 0
     executable = False
     for i, raw in enumerate(lines, 1):
-        line = _unquote(raw)
+        line, depth = _unquote(raw, None if fence is None else fence_depth)
         if fence is None:
             m = CODE_FENCE.match(line)
             if m:
                 fence = m.group(1)
+                fence_depth = depth
                 executable = (m.group(2).lower() in ("csharp", "cs", "c#", "")
                               and bool(EXECUTABLE_FENCE.search(m.group(3))))
             continue
@@ -837,6 +844,9 @@ def _self_test() -> int:
             open(md, "w").write(body)
             expect(any("Page.md:" in p and "Markdig" in p for p in fixture_problems(t)),
                    f"RED: an unlisted package in {shape} (the runtime executes it)")
+        # …but a `>` INSIDE an unquoted fence is literal cell content, never a blockquote marker.
+        open(md, "w").write('```csharp --render Z\n> #r "nuget:Markdig, 0.37.0"\n```\n')
+        expect(fixture_problems(t) == [], "a '> #r' line in an unquoted fence is not a directive: green")
         # …and a ``` fence INSIDE an inert ~~~~markdown example is content, never an executable fence.
         open(md, "w").write('~~~~markdown\n```csharp --render X\n#r "nuget:Markdig, 0.37.0"\n```\n~~~~\n'
                             '```csharp --render ok\n#r "nuget:Humanizer.Core, 2.14.1"\n```\n')

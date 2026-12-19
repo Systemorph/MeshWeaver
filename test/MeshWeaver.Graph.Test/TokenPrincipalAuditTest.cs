@@ -273,6 +273,31 @@ public class TokenPrincipalAuditTest(ITestOutputHelper output) : MonolithMeshTes
     }
 
     /// <summary>
+    /// #8950 (review): a DANGLING index row — its <c>TokenPath</c> names a record that no longer
+    /// exists — reads as ABSENT by path, exactly as the verdict reads it ("Token not found"), so it
+    /// is neither judged nor a gap. Were it a fault, every later sweep would stay incomplete until
+    /// the row was cleaned.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ADanglingIndexRow_ReadsAbsent_AndIsNoGap()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var target = $"{Alice}/_Comment/gone";
+        await Access.RunAsSystem(() => NodeFactory.CreateNode(
+                new MeshNode("dddddddddddd", ApiTokenVerdict.IndexNamespace)
+                {
+                    Name = "dangling-pointer", NodeType = "ApiToken",
+                    Content = new ApiTokenIndex { TokenHash = Hash, TokenPath = target },
+                }))
+            .Should().Within(Budget).Emit("seed the dangling index row", ct);
+
+        var result = await TokenPrincipalAuditing.Sweep(Mesh).Should().Within(Budget).Emit("the sweep must answer", ct);
+        result.Mismatches.Select(m => m.Path).Should().NotContain(target, "an absent record is nothing to judge");
+        (result.Incomplete ?? "").Should().NotContain("could not be read by path",
+            "an absent target is an ANSWER (as the verdict's 'Token not found'), never a gap");
+    }
+
+    /// <summary>
     /// A request found at Running when its hub activates was interrupted — the activation that ran it
     /// is gone — so it is closed as Failed instead of reading Running forever (review of #7619).
     /// </summary>

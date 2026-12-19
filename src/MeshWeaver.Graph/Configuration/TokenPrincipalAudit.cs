@@ -288,7 +288,7 @@ public static class TokenPrincipalAuditing
                     .OfType<string>()
                     .Where(p => p.Length > 0)
                     .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
-                var listedPaths = listed.Select(n => n.Path!).ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
+                var listedPaths = listed.Select(n => n.Path).OfType<string>().ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
                 var unlisted = indexedTargets.Where(p => !listedPaths.Contains(p))
                     .OrderBy(p => p, StringComparer.Ordinal).ToImmutableList();
                 // An index row naming a record no listing returned: read it the way the verdict does.
@@ -315,7 +315,7 @@ public static class TokenPrincipalAuditing
             var nodes = listed.AddRange(unlistedTargets.Select(t => t.Node)
                 .OfType<MeshNode>()
                 .Where(n => n.Path is not null));
-            bool IsTarget(MeshNode n) => indexedTargets.Contains(n.Path!);
+            bool IsTarget(MeshNode n) => n.Path is { } path && indexedTargets.Contains(path);
             var tokens = nodes.Where(n => TokenOf(n, options, IsTarget(n)) is { TokenHash.Length: > 0 }).ToImmutableList();
             var mismatches = tokens.Select(n => Judge(n, options, IsTarget(n))).OfType<TokenPrincipalMismatch>()
                 .OrderBy(m => m.Path, StringComparer.Ordinal)

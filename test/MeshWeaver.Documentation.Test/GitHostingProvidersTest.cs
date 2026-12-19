@@ -1,5 +1,7 @@
 #pragma warning disable CS1591
 using System;
+using System.Collections.Generic;
+using System.Reactive.Concurrency;
 using System.Linq;
 using System.Reactive.Linq;
 using MeshWeaver.GitSync;
@@ -215,9 +217,14 @@ public class GitHostingProvidersTest
         var registry = new GitHostingProviders([
             new FakeProvider("First", "https://git.example/", GitHostingOperation.PullRequest),
             new FakeProvider("Second", "https://git.example/acme/")]);
-        var seen = new[] { Claimed, GitHubUrl, "https://git.example/other/x" }.ToObservable()
-            .Select(url => GitHubSyncSettingsTab.PullRequestOffer(registry, url))
-            .ToList().Wait();
+        var seen = new List<(bool NotOffered, GitSyncRefusal? Ambiguous)>();
+        Exception? error = null;
+        using (new[] { Claimed, GitHubUrl, "https://git.example/other/x" }.ToObservable(ImmediateScheduler.Instance)
+                   .Select(url => GitHubSyncSettingsTab.PullRequestOffer(registry, url))
+                   .Subscribe(seen.Add, ex => error = ex))
+        {
+        }
+        error.Should().BeNull("PullRequestOffer never throws, so the stream never errors");
         seen.Should().HaveCount(3, "an ambiguous URL ends nothing — every later config is still seen");
         seen[0].Ambiguous!.Key.Should().Be("gitsync.provider.ambiguous");
         seen[1].Should().Be((false, (GitSyncRefusal?)null), "the control: a GitHub URL is offered pull requests");
