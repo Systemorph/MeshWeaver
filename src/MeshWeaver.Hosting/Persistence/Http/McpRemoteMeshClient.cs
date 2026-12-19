@@ -65,6 +65,12 @@ public sealed class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDisposable
     // dials again. It does NOT retry on its own.
     private readonly PromiseSlot<McpClient> _connect = new();
 
+    /// <summary>The name this client introduces itself by, on the transport and in the MCP handshake.</summary>
+    internal const string ClientName = "MeshWeaver Mirror";
+
+    private static readonly string ClientVersion =
+        typeof(McpRemoteMeshClient).Assembly.GetName().Version?.ToString() ?? "0.0.0";
+
     /// <summary>
     /// Creates a remote-mesh client targeting a portal's MCP endpoint. The
     /// MCP connection is opened lazily on first use, not in the constructor.
@@ -226,16 +232,37 @@ public sealed class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDisposable
         {
             ["Authorization"] = "Bearer " + _remoteToken
         };
+        // 🚨 The SDK logs its OWN failed handshake at Error — once per failed connect, under a top frame that
+        // differs by how the remote was down (TCP refused, an HTTP error status, the transport's auto-detect),
+        // so one restart of a remote became three Error signatures in the instance's telemetry
+        // (Plugins#7427, #7428, #7711). An unreachable remote is not an error of THIS process: the caller owns
+        // the verdict (the instance-sync worker logs it at Warning and backs off), and this client re-dials on
+        // the next call. So the SDK's loggers are capped at Warning, the failure is reported once below naming
+        // the endpoint, and the client introduces itself by name instead of the host assembly's.
+        var sdkLogs = new WarningCappedLoggerFactory(_loggerFactory);
         var transport = new HttpClientTransport(
             new HttpClientTransportOptions
             {
                 Endpoint = _endpoint,
-                Name = "MeshWeaver Mirror",
+                Name = ClientName,
                 AdditionalHeaders = headers,
             },
-            _loggerFactory);
-        return await McpClient.CreateAsync(
-            transport, clientOptions: null, _loggerFactory, ct).ConfigureAwait(false);
+            sdkLogs);
+        try
+        {
+            return await McpClient.CreateAsync(
+                transport,
+                new McpClientOptions { ClientInfo = new Implementation { Name = ClientName, Version = ClientVersion } },
+                sdkLogs,
+                ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _loggerFactory.CreateLogger<McpRemoteMeshClient>().LogWarning(
+                "[RemoteMesh] the remote mesh {Endpoint} could not be reached ({Error}: {Message}); the next call dials again",
+                _endpoint.GetLeftPart(UriPartial.Authority), ex.GetType().Name, ex.Message);
+            throw;
+        }
     }
 
     private static string ExtractText(CallToolResult result)
