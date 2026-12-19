@@ -838,6 +838,11 @@ that platform.
    lines onto the pull request's branch with the meshweaver-cloud App token, so the next run starts on
    them. A floor typed by hand after a red gate is the defect this replaces (a satellite once typed
    `Process@^4.19.0` for a release that lived in another repository); a floor is only ever raised.
+   The one pull request it never writes onto is the App's lock settlement (`ci/settle-manifest-locks`,
+   or `ci/settle-manifest-locks-<line>`). That PR may carry only locks and floor stamps, so a stale
+   floor main owes is written by the next ordinary pull request instead. Writing it onto the settle PR
+   turned that PR red and held every unsettled package out of publication (MeshWeaver.Plugins#7622,
+   2026-12-18).
    Locally: `python3 <core>/.github/scripts/derive-requires-floors.py --root . --base origin/main
    --upstream fleet --write` with `MW_UPSTREAM_TOKEN=$(gh auth token)`. MeshWeaver.Plugins'
    `Hosting/PackageFloors.md` → *Requires floors are derived* is that repository's manual.
