@@ -5134,7 +5134,10 @@ def self_test() -> int:
     # not after the settle window / the 15-minute wait. NEGATIVE CONTROLS: the same run on a person's PR, on an
     # App PR with a hand-written file, on ANOTHER head, from another App, or not concluded success.
     JUST_OPENED = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    EXEMPT = _check_run(conclusion="success", title=GENERATED_EXEMPT_TITLE, crid=7778, sha="a" * 40)
+    # Explicit times (#9688): the "LATER failed run" case below must be later than THIS run by its own fixture,
+    # never by _check_run's default, or it would pass under newest-wins too and guard nothing.
+    EXEMPT = _check_run(conclusion="success", title=GENERATED_EXEMPT_TITLE, crid=7778, sha="a" * 40,
+                        at="2026-09-14T12:40:00Z")
     verdict_case("settle PR opened 1 min ago, steward's exemption on the head -> GREEN at once (Plugins#7778)", True,
                  dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, want_refused=False, reviews=[],
                  check_runs=[EXEMPT])
@@ -5144,6 +5147,7 @@ def self_test() -> int:
                  dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, want_refused=False, reviews=[],
                  check_runs=[EXEMPT, _check_run(conclusion="failure", title="Review not completed", crid=7782, sha="a" * 40,
                                                 at="2026-09-14T12:45:00Z")])
+    assert EXEMPT["completed_at"] < "2026-09-14T12:45:00Z", "the failed run must be LATER than the exemption (#9688)"
     verdict_case("NEGATIVE CONTROL: a PERSON's lock PR carrying the exemption run -> RED", False,
                  dict(gpr(user=HUMAN, created=JUST_OPENED), requested_reviewers=[]), LOCKS, [{"author": HUMAN}], reviews=[],
                  check_runs=[EXEMPT])
