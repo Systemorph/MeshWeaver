@@ -512,17 +512,55 @@ public static class InstanceSecrets
         });
 
     /// <summary>
+    /// How stale <see cref="InstanceSecretContent.LastUsedAt"/> may grow before a use whose outcome
+    /// did not change is written again. A secret that verifies every signed heartbeat is USED every
+    /// 30 s; stamping each use rewrote one Mac's key record 2,880 times a day (v160k on the control
+    /// instance, MeshWeaver.Plugins#7351) for a field that only renders "last verified at HH:mm".
+    /// </summary>
+    public static readonly TimeSpan UseStampRefresh = TimeSpan.FromMinutes(15);
+
+    /// <summary>
+    /// Whether one use is worth a WRITE of the secret's record: the first use, a changed outcome
+    /// (<paramref name="ok"/> or the sentence), a rotation this use completes, or a stamp older than
+    /// <see cref="UseStampRefresh"/>. Otherwise the record already says what this use would say. Pure.
+    /// </summary>
+    /// <param name="current">The stored content, or null when there is none yet.</param>
+    /// <param name="ok">Whether this use succeeded.</param>
+    /// <param name="result">The sentence about this use.</param>
+    /// <param name="verifiedWithCurrent">Whether the CURRENT value verified (completes a rotation).</param>
+    /// <param name="now">The use's instant.</param>
+    public static bool UseWorthRecording(
+        InstanceSecretContent? current, bool ok, LocalizableText result, bool verifiedWithCurrent, DateTimeOffset now) =>
+        current?.LastUsedAt is not { } last
+        || current.LastUseOk != ok
+        || !SameSentence(current.LastUseResult, result)
+        || (verifiedWithCurrent && current.PreviousEncryptedValue is not null)
+        || now - last >= UseStampRefresh
+        || last > now;
+
+    // By value: LocalizableText's Args is an ImmutableArray, whose record equality is by reference,
+    // and a stored sentence is always a fresh deserialised instance.
+    private static bool SameSentence(LocalizableText? stored, LocalizableText fresh) =>
+        stored is not null
+        && string.Equals(stored.English, fresh.English, StringComparison.Ordinal)
+        && string.Equals(stored.Key, fresh.Key, StringComparison.Ordinal);
+
+    /// <summary>
     /// Records one USE of a portal-set secret: whether it succeeded and one sentence about it.
     /// Written as system, because the signing or verifying code runs as system. When
     /// <paramref name="verifiedWithCurrent"/> is true, a pending rotation is complete and the
-    /// previous value is dropped. A key the portal does not hold is not recorded. Never throws;
+    /// previous value is dropped. A key the portal does not hold is not recorded. A use the record
+    /// already describes (<see cref="UseWorthRecording"/>) writes nothing. Never throws;
     /// a failed write is logged.
     /// </summary>
     public static IObservable<Unit> RecordUse(
         IMessageHub hub, string configKey, bool ok, LocalizableText result, bool verifiedWithCurrent = false)
     {
         var catalog = hub.ServiceProvider.GetService<InstanceSecretCatalog>();
-        if (catalog?.Entry(configKey) is not { IsDeleted: false, IsDisabled: false })
+        if (catalog?.Entry(configKey) is not { IsDeleted: false, IsDisabled: false } entry)
+            return Observable.Return(Unit.Default);
+        // the catalog's snapshot answers the common case without a round trip to the record
+        if (!UseWorthRecording(entry.Content, ok, result, verifiedWithCurrent, DateTimeOffset.UtcNow))
             return Observable.Return(Unit.Default);
         var access = hub.ServiceProvider.GetService<AccessService>();
         var logger = hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(InstanceSecrets));
@@ -530,6 +568,9 @@ public static class InstanceSecrets
         return access.RunAsSystem(() => hub.GetWorkspace().GetMeshNodeStream(PathOf(configKey))
                 .Update<InstanceSecretContent>((node, current) =>
                 {
+                    // re-asked on the record itself: a concurrent use may have stamped it since the snapshot
+                    if (!UseWorthRecording(current, ok, result, verifiedWithCurrent, now))
+                        return node;
                     var c = current ?? new InstanceSecretContent { ConfigKey = configKey };
                     var completeRotation = verifiedWithCurrent && c.PreviousEncryptedValue is not null;
                     return node with

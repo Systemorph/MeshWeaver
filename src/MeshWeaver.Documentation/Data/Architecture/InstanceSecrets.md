@@ -95,7 +95,7 @@ applies again.
 | `Generate(key)` | mints a 256-bit key on the server, stores it (`source: generate`) and returns it ONCE, so it can be shown to the person who asked. |
 | `Disable` / `Enable` | stops or resumes use; the value is kept. |
 | `Delete` / `Recover` | removes the portal's value (recoverable for `RecoveryWindow`) and undoes that. |
-| `RecordUse(key, ok, result)` | records the last use; written as system by the signer or verifier. When a delivery first verifies with the CURRENT value, a pending rotation ends and the previous value is dropped. |
+| `RecordUse(key, ok, result)` | records the last use; written as system by the signer or verifier. When a delivery first verifies with the CURRENT value, a pending rotation ends and the previous value is dropped. A use the record already describes (same outcome, same sentence, no rotation to complete, stamp younger than `UseStampRefresh` = 15 min) writes nothing, so a key that verifies a heartbeat every 30 s costs about 96 record writes a day instead of 2,880; "last verified" is therefore accurate to 15 minutes. |
 
 ## The fingerprint
 
