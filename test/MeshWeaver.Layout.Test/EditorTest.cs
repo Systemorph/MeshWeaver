@@ -63,6 +63,21 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
     private UiControl? NodeReferenceToolbar(LayoutAreaHost host, RenderingContext ctx) =>
         host.Toolbar(new QuoteRequest(), q => Controls.Markdown(q.Menu ?? "none"));
 
+    /// <summary>A form with a FILE reference (MeshWeaver#9327): the attachment is a path in a collection.</summary>
+    public record FileRequest
+    {
+        public int Copies { get; init; } = 1;
+
+        [ContentItem("attachments")]
+        public string? Attachment { get; init; }
+    }
+
+    private UiControl? ContentItemEditor(LayoutAreaHost host, RenderingContext ctx) =>
+        host.Hub.Edit(new FileRequest(), f => Controls.Markdown(f.Attachment ?? "none"));
+
+    private UiControl? ContentItemToolbar(LayoutAreaHost host, RenderingContext ctx) =>
+        host.Toolbar(new FileRequest(), f => Controls.Markdown(f.Attachment ?? "none"));
+
     private record MyDimension([property: Key] int Code, string DisplayName) : INamed;
     private UiControl? EditorWithoutResult(LayoutAreaHost host, RenderingContext ctx) =>
         host.Hub.Edit(new Calculator(), "calc");
@@ -209,6 +224,65 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
         var result = await area.GetControlStream(stack.Areas.Last().Area.ToString()!)
             .Should().Within(10.Seconds()).Match(x => x is MarkdownControl { Markdown: "Demo/Menus/WinterFeast" });
         result.Should().BeOfType<MarkdownControl>();
+    }
+
+    /// <summary>
+    /// MeshWeaver#9327: a <c>string</c> declared <see cref="ContentItemAttribute"/> renders, in the Edit
+    /// macro, the same field + Browse row the content editor renders — never a bare text box with no
+    /// way to pick the file. The field is bound to the property, carries its accessible name, and a
+    /// value written through it reaches the edited record.
+    /// </summary>
+    [Fact]
+    public async Task ContentItemProperty_RendersTheFieldWithBrowse_NotABareTextField()
+    {
+        var client = GetClient();
+        var area = client.GetWorkspace().GetRemoteStream<JsonElement, LayoutAreaReference>(
+            CreateHostAddress(), new LayoutAreaReference(nameof(ContentItemEditor)));
+
+        var stack = (await area.GetControlStream(nameof(ContentItemEditor))
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<StackControl>().Subject;
+        var editor = (await area.GetControlStream(stack.Areas.First().Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<EditorControl>().Subject;
+        editor.Areas.Should().HaveCount(2, "both properties are fields — none is dropped");
+
+        var fileArea = editor.Areas.Single(a => Equals(a.Skins.OfType<PropertySkin>().Single().Name, "attachment"));
+        var row = (await area.GetControlStream(fileArea.Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<StackControl>(
+                "a [ContentItem] string is the field + Browse row, not a bare TextFieldControl").Subject;
+        var parts = await Task.WhenAll(row.Areas
+            .Select(a => area.GetControlStream(a.Area.ToString()!).Should().Within(10.Seconds()).Match(x => x is not null)));
+        var field = parts.OfType<TextFieldControl>().Should().ContainSingle().Subject;
+        field.Data.Should().BeOfType<JsonPointerReference>().Which.Pointer.Should().Be("attachment");
+        field.AriaLabel.Should().NotBeNull("the generated input must carry its accessible name (#3863)");
+        parts.OfType<ButtonControl>().Should().ContainSingle("the Browse button opens the collection's file browser");
+
+        area.UpdatePointer("reports/q3.pdf", editor.DataContext!, new("attachment"));
+        (await area.GetControlStream(stack.Areas.Last().Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is MarkdownControl { Markdown: "reports/q3.pdf" }))
+            .Should().BeOfType<MarkdownControl>();
+    }
+
+    /// <summary>The UNSKINNED dispatch (the toolbar) renders the same row, with the field painting its own caption.</summary>
+    [Fact]
+    public async Task ContentItemProperty_InTheToolbar_IsALabelledFieldWithBrowse()
+    {
+        var client = GetClient();
+        var area = client.GetWorkspace().GetRemoteStream<JsonElement, LayoutAreaReference>(
+            CreateHostAddress(), new LayoutAreaReference(nameof(ContentItemToolbar)));
+
+        var stack = (await area.GetControlStream(nameof(ContentItemToolbar))
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<StackControl>().Subject;
+        var toolbar = (await area.GetControlStream(stack.Areas.First().Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<ToolbarControl>().Subject;
+
+        var fields = await Task.WhenAll(toolbar.Areas
+            .Select(a => area.GetControlStream(a.Area.ToString()!).Should().Within(10.Seconds()).Match(x => x is not null)));
+        var row = fields.OfType<StackControl>().Should().ContainSingle(
+            "the [ContentItem] string renders the field + Browse row on the unskinned path too").Subject;
+        var parts = await Task.WhenAll(row.Areas
+            .Select(a => area.GetControlStream(a.Area.ToString()!).Should().Within(10.Seconds()).Match(x => x is not null)));
+        parts.OfType<TextFieldControl>().Should().ContainSingle().Which.Label.Should().Be("Attachment");
+        parts.OfType<ButtonControl>().Should().ContainSingle();
     }
 
     /// <summary>
@@ -530,6 +604,8 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
             .WithView(nameof(AssessmentEditor), AssessmentEditor)
             .WithView(nameof(NodeReferenceEditor), NodeReferenceEditor)
             .WithView(nameof(NodeReferenceToolbar), NodeReferenceToolbar)
+            .WithView(nameof(ContentItemEditor), ContentItemEditor)
+            .WithView(nameof(ContentItemToolbar), ContentItemToolbar)
         ).AddData(data => data
             .AddSource(source =>
                 source.WithType<MyDimension>(type => type.WithInitialData(Dimensions))));
