@@ -822,6 +822,37 @@ public static class InstallCompleteness
     }
 
     /// <summary>
+    /// The structured-log TEMPLATE for the line <see cref="DescribeLanding"/> describes — fixed text that
+    /// names the OUTCOME, with <c>{Package}</c> and <c>{Landing}</c> (the report's sentence) as its
+    /// properties, in the same precedence <see cref="DescribeLanding"/> applies.
+    ///
+    /// <para>🚨 Never the bare <c>"{Landing}"</c>. Instance error telemetry deduplicates by template and
+    /// ships the TEMPLATE, never the line, so a template that is one property gave every failed landing —
+    /// absent nodes, a torn-down partition, an unreadable file — one signature whose digest said nothing
+    /// (Plugins#7318: two such Errors on a consumer instance, readable only from that instance's own
+    /// logs). One fixed template per outcome makes each failure its own legible signature.</para>
+    /// </summary>
+    /// <param name="after">The verdict taken AFTER the install wrote — the same one passed to <see cref="DescribeLanding"/>.</param>
+    /// <returns>A constant template; never built from the verdict's values.</returns>
+    public static string LandingTemplate(InstallCompletenessVerdict after)
+    {
+        ArgumentNullException.ThrowIfNull(after);
+        if (after.UnreadableFilePaths.Count > 0)
+            return "[Landing] {Package} ships file(s) no install can read as nodes (a packaging defect): {Landing}";
+        if (after.AwaitingParserFilePaths.Count > 0)
+            return "[Landing] {Package} is PARTIALLY installed (a file parser is missing): {Landing}";
+        return after.Kind switch
+        {
+            InstallCompletenessKind.Incomplete =>
+                "[Landing] {Package} finished installing with declared node(s) STILL ABSENT: {Landing}",
+            InstallCompletenessKind.TornDown =>
+                "[Landing] {Package} finished installing and the mesh holds none of it: {Landing}",
+            InstallCompletenessKind.Complete => "[Landing] {Package} landed whole: {Landing}",
+            _ => "[Landing] {Package} finished installing, outcome NOT verified: {Landing}",
+        };
+    }
+
+    /// <summary>
     /// The one sentence a file the install could not read as a node gets — its own, never an
     /// ABSENT (#3659). Shared by the post-install landing and the boot sweep so the two cannot
     /// describe the same fault differently.
