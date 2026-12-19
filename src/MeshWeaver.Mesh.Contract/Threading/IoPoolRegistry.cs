@@ -408,7 +408,7 @@ public sealed class IoPoolRegistry : IDisposable
 
         return pending
             .Select(p => p.Settled)
-            .Merge()
+            .MergeInline()
             .IgnoreElements()
             .Select(_ => false)
             .Concat(Observable.Return(true))
