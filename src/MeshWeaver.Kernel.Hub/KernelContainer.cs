@@ -413,9 +413,20 @@ public class KernelContainer(IServiceProvider serviceProvider)
         // status would release a later, still-running block's claim at once.
         IObservable<SubmitCodeResponse> Run(IdleState.Claim? claim) =>
             Dispatch(hub, request.Message, claim);
-        var submission = idle is { } state
+        var tracked = idle is { } state
             ? state.Track(Run)
             : Observable.Defer(() => Run(null));
+        // 🚨 …and the ACTIVATION is held for the same span (Memex#1268). The claim above guards only
+        // this container's own idle-disconnect. On Orleans the hub is a grain activation with two more
+        // ways to end while the script works quietly, and a running script delivers nothing to it:
+        // an activation only the platform used is RETIRED when its last subscriber goes (#6623 — the
+        // activating read's cache mirror, released ten minutes later), and any activation is
+        // idle-collected. Every hourly System backfill run was torn down that way about 11.5 minutes
+        // into a 15-minute budget, recorded `kernelHostShutDown`. BeginAsyncOperation is the
+        // framework's hold for a step the activation owns: it defers retirement and renews
+        // DelayDeactivation while the step lasts (bounded by the grain's #147 cap), and in-process it
+        // marks the step for the recycle wave only.
+        var submission = Observable.Using(hub.BeginAsyncOperation, _ => tracked);
         submission
             .Take(1)
             .Subscribe(

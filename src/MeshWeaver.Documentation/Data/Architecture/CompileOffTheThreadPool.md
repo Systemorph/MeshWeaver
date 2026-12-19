@@ -306,6 +306,15 @@ Three more holes the same review found, each of which could again leave a run wr
   `AReplyWaitThatTimesOut_KeepsTheClaimUntilTheRunSettles` (Compiler.Pipeline.Test) crosses both
   budgets on the injected idle clock; `KernelIdleClaimIsPerSubmissionTest` (Graph.Test) does it end
   to end for sequential and queued blocks sharing one Activity.
+- **The claim guarded the container, not the grain (Memex#1268).** On Orleans the Activity hub is a
+  grain activation, and a running script delivers nothing to it. An activation only the platform used
+  is retired when its last subscriber goes (#6623): the activating read's cache mirror is released
+  after ten subscriber-free minutes. So every run a schedule started as System was torn down about
+  11.5 minutes in and recorded `kernelHostShutDown` — the hourly node-embedding backfill, every hour
+  for four days. The forwarder now holds `hub.BeginAsyncOperation()` for the same span as the claim,
+  which defers the retirement and renews `DelayDeactivation` (bounded by the grain's #147 cap).
+  `AQuietSystemCellRunHoldsItsActivationTest` (Hosting.Orleans.Test) releases the Activity's mirror
+  under a parked System run; it fails on the unheld code.
 - **An English-only refusal.** The lane's refusal is platform text, so the kernel records it as a keyed
   transcript entry (`activity.codeRun.kernelSaturated`, with the slot count) at its own failure boundary;
   the exception text stays for the host's diagnostics.
