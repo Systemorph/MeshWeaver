@@ -1975,12 +1975,12 @@ public partial class MeshOperations
 
     /// <summary>
     /// The string-content contract of <paramref name="nodeType"/>'s declared content type — the same
-    /// rule the write boundary applies (<see cref="MeshWeaver.Graph.Security.StringifiedContent.ContractOf"/>),
+    /// rule the write boundary applies (<see cref="MeshWeaver.Graph.Security.StringifiedContent.Contract"/>),
     /// so a type whose content reads from a string keeps a JSON-shaped string body here too.
     /// </summary>
     private MeshWeaver.Graph.Security.StringifiedContent.Contract StringContentContract(string? nodeType)
         => MeshWeaver.Graph.Security.StringifiedContent.ContractOf(
-            hub.ServiceProvider.GetService<IMeshContentTypeRegistry>(), hub.JsonSerializerOptions, nodeType, out _);
+            hub.ServiceProvider.GetService<IMeshContentTypeRegistry>(), hub.JsonSerializerOptions, nodeType, logger, out _);
 
     /// <summary>
     /// Deserialises a single MeshNode from JSON (repairing common LLM JSON defects), validates its
