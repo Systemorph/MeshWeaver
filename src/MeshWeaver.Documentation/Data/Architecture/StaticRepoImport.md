@@ -286,6 +286,8 @@ The import is governed by TWO [Activity](/Doc/Architecture/ActivityControlPlane)
 
 **The attempt** — `{Partition}/_Activity/import-{fingerprint}-{timestamp}-{rand}`, a **fresh id per run**, carrying every progress line, per-file `⚠`/`🗑` diagnostic and the run's terminal summary.
 
+🚨 **An attempt that changed nothing is not kept** (MeshWeaver#9588). A fresh id per run means one node per run, and a diff-scoped run never reaches the short-circuit (#1326), so every push that changed nothing in a partition used to add one more attempt to its `_Activity` — without bound. Once a run concludes `Imported` with nothing written, pruned, requested, failed, preserved, blocked, refused or held (`StaticRepoImporter.AttemptChangedNothing`), its attempt is deleted as System after its terminal write settles, and the marker's summary says *nothing changed* instead of pointing at it. An attempt with any effect or finding keeps its log. The removal is best-effort and bounded: a failed delete leaves the attempt in place with a Warning. The same model as GitSync's own unattended Activity (MeshWeaver#8020).
+
 🚨 The split exists because a deterministic id is a *trap* for anything written many times per run. When one poisoned row sat at `import-{fingerprint}` (memex Store, 2026-08-07: v166, 16 KB, unloadable by its own hub), **every** retry re-targeted that same node and died identically — each progress write burning the full 30 s `no initial state arrived` abort — and the only way out was deleting the row by hand in SQL. Minting the attempt id fresh means a faulted attempt can never be re-targeted; keeping the marker deterministic preserves the content-addressed short-circuit that is the whole point of it (issue #919).
 
 ## Why startup, not the SQL migration
