@@ -3257,7 +3257,7 @@ public partial class MeshOperations
                     // that names no node inherits the owner's grants, which the pre-flight already decided.
                     return NodeFolderAccess.MayWrite(hub, collectionOwner, filePath, NodeFolderAccess.ViewerOf(hub, caller))
                         .SelectMany(mayWrite => mayWrite
-                            ? WriteUpload(resolution, collectionName, filePath, collectionConfig, contentService, qualifiedCollectionName, resolvedPath, bytes, caller)
+                            ? WriteUpload(resolution, collectionName, filePath, collectionConfig, contentService, resolvedPath, bytes, caller)
                             : Observable.Return(
                                 $"Error: Access denied: the folder of '{filePath}' in collection '{collectionName}' on "
                                 + $"'{resolution.Prefix}' is not writable for you. Nothing was written."));
@@ -3267,10 +3267,10 @@ public partial class MeshOperations
     /// <summary>The committing half of <see cref="SaveUpload"/>, reached once every gate admitted the write.</summary>
     private IObservable<string> WriteUpload(
         AddressResolution resolution, string collectionName, string filePath, ContentCollectionConfig collectionConfig,
-        IContentService contentService, string qualifiedCollectionName, string resolvedPath, byte[] bytes, AccessContext caller)
+        IContentService contentService, string resolvedPath, byte[] bytes, AccessContext caller)
     {
-        // Registered here only so the post-upload observers can read the file under the
-        // qualified name — this hub never WRITES through it.
+        // Registered on this hub under the qualified name for the readers that follow the upload —
+        // this hub never WRITES through it.
         contentService.AddConfiguration(collectionConfig);
         // 🚨 THE WRITE IS DECIDED WHERE IT IS COMMITTED (#6585). The bytes go to the
         // OWNING node's hub as the caller, and that hub's inbound gate evaluates Update
@@ -3294,12 +3294,10 @@ public partial class MeshOperations
                         ? answer.Error
                         : $"Error: {answer.Error}";
 
-                // Post-upload seam: notify registered observers (e.g. the content-indexing
-                // pipeline) AFTER the save succeeds. Fire-and-forget — each observer starts its
-                // own off-band work (an Activity), so the upload response returns immediately
-                // and indexing never runs inline on this continuation. No-op when no
-                // observer is registered; ContentCollections itself takes no indexing/AI/pg dep.
-                hub.RaiseContentUploaded(qualifiedCollectionName, filePath);
+                // No post-upload raise here: the OWNING hub announces the committed write to the
+                // content observers itself (SaveContentFile → ContentCollection.AnnounceWritten), for
+                // every writer of the verb alike. Raising it again from this caller indexed the same
+                // file twice (MeshWeaver.Plugins#7873).
 
                 return ToolAnswerJson.Serialize(new
                 {
