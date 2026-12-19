@@ -37,6 +37,11 @@ public class NodeFoldersFollowNodeReadTest(ITestOutputHelper output) : MonolithM
     private const string Reader = "node-folder-reader";
     private const string Insider = "node-folder-insider";
     private const string SpaceEditor = "node-folder-space-editor";
+    // Admin (so Delete + Create) on the space, and only Viewer on Secret — so a refusal on Secret is the
+    // folder rule (no Update on Secret), not a missing Read (which would answer as absent instead).
+    private const string SpaceAdmin = "node-folder-space-admin";
+    // Admin on the space and nothing at Secret: Secret is unreadable to it, so a delete there answers as absent.
+    private const string BlindAdmin = "node-folder-blind-admin";
 
     private readonly string _root = Path.Combine(
         AppContext.BaseDirectory, "Files", "NodeFolders", Guid.NewGuid().ToString("N"));
@@ -73,7 +78,10 @@ public class NodeFoldersFollowNodeReadTest(ITestOutputHelper output) : MonolithM
                 AssignmentNodeFactory.UserRole(Reader, Role.Viewer.Id, Space),
                 AssignmentNodeFactory.UserRole(Insider, Role.Viewer.Id, Space),
                 AssignmentNodeFactory.UserRole(Insider, Role.Viewer.Id, $"{Space}/Secret"),
-                AssignmentNodeFactory.UserRole(SpaceEditor, Role.Editor.Id, Space));
+                AssignmentNodeFactory.UserRole(SpaceEditor, Role.Editor.Id, Space),
+                AssignmentNodeFactory.UserRole(SpaceAdmin, Role.Admin.Id, Space),
+                AssignmentNodeFactory.UserRole(SpaceAdmin, Role.Viewer.Id, $"{Space}/Secret"),
+                AssignmentNodeFactory.UserRole(BlindAdmin, Role.Admin.Id, Space));
     }
 
     private static AccessContext As(string user) => new() { ObjectId = user, Name = user };
@@ -222,6 +230,110 @@ public class NodeFoldersFollowNodeReadTest(ITestOutputHelper output) : MonolithM
         answer.Success.Should().BeTrue($"a folder that names no node is the owner's, which the editor may write ({answer.Error})");
         File.Exists(Path.Combine(_root, "images", "nested", "direct.txt")).Should().BeTrue();
     }
+
+    /// <summary>
+    /// 🚨 Plugins#7906: a content DELETE posted to the owner is decided on Delete of the OWNER only by its gate.
+    /// The folder <c>Secret</c> is Secret's content, so an admin of the space who may read but not update
+    /// Secret must not delete it, nor a file in it.
+    /// </summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData("Secret/b.txt")]
+    [InlineData("Secret")]
+    public async Task ADeleteStraightToTheOwner_InTheFolderOfANodeTheAdminMayNotUpdate_IsRefused(string path)
+    {
+        var answer = await DeleteAs(SpaceAdmin, path, TestContext.Current.CancellationToken);
+        Output.WriteLine($"delete {path}: success={answer.Success} deleted={answer.ItemsDeleted} error={answer.Error}");
+
+        answer.Success.Should().BeFalse("Secret's folder is Secret's content; deleting it needs Update on Secret");
+        answer.Error.Should().Contain("Access denied").And.Contain("Nothing was deleted");
+        File.Exists(Path.Combine(_root, "Secret", "b.txt")).Should().BeTrue("a refused delete removes nothing");
+    }
+
+    /// <summary>A delete through a node the caller cannot even READ answers as absent — the refusal confirms nothing.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ADeleteInTheFolderOfAnUnreadableNode_AnswersAsAbsent_AndRemovesNothing()
+    {
+        var answer = await DeleteAs(BlindAdmin, "Secret/b.txt", TestContext.Current.CancellationToken);
+        Output.WriteLine($"blind delete: success={answer.Success} deleted={answer.ItemsDeleted} error={answer.Error}");
+
+        answer.ItemsDeleted.Should().Be(0);
+        (answer.Error ?? "").Should().NotContain("Secret", "the refusal must not name a node the caller cannot read");
+        File.Exists(Path.Combine(_root, "Secret", "b.txt")).Should().BeTrue();
+    }
+
+    /// <summary>NEGATIVE CONTROL: the same admin's delete of a file in a folder that names no node goes through.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ADeleteStraightToTheOwner_InAPlainFolder_IsApplied()
+    {
+        var answer = await DeleteAs(SpaceAdmin, "images/c.txt", TestContext.Current.CancellationToken);
+        Output.WriteLine($"delete images: success={answer.Success} deleted={answer.ItemsDeleted} error={answer.Error}");
+
+        answer.Success.Should().BeTrue(answer.Error ?? "");
+        answer.ItemsDeleted.Should().Be(1);
+        File.Exists(Path.Combine(_root, "images", "c.txt")).Should().BeFalse();
+    }
+
+    /// <summary>
+    /// 🚨 Plugins#7906: a content SYNC whose target folder names a node the editor may not update writes nothing.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ASyncIntoTheFolderOfANodeTheEditorMayNotEdit_IsRefused()
+    {
+        var answer = await SyncAs(SpaceEditor, "Secret", mirror: false, TestContext.Current.CancellationToken);
+        Output.WriteLine($"sync into Secret: success={answer.Success} error={answer.Error}");
+
+        answer.Success.Should().BeFalse("Secret's folder is Secret's content");
+        answer.Error.Should().Contain("Access denied");
+        File.Exists(Path.Combine(_root, "Secret", "synced.txt")).Should().BeFalse();
+    }
+
+    /// <summary>NEGATIVE CONTROL: the same editor's sync into a folder that names no node is stored.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ASyncIntoAPlainFolder_IsStored()
+    {
+        var answer = await SyncAs(SpaceEditor, "images", mirror: false, TestContext.Current.CancellationToken);
+        Output.WriteLine($"sync into images: success={answer.Success} error={answer.Error}");
+
+        answer.Success.Should().BeTrue(answer.Error ?? "");
+        File.Exists(Path.Combine(_root, "images", "synced.txt")).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// 🚨 Plugins#7906: a MIRROR sync at the collection root prunes what it does not carry — but never a file
+    /// in the folder of a node the syncing identity may not update. The plain folder's file IS pruned (the
+    /// control: the prune ran).
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AMirrorSync_KeepsTheFilesOfANodeTheAdminMayNotUpdate_ButPrunesThePlainFolder()
+    {
+        var answer = await SyncAs(SpaceAdmin, "", mirror: true, TestContext.Current.CancellationToken);
+        Output.WriteLine($"mirror at root: success={answer.Success} error={answer.Error}");
+
+        answer.Success.Should().BeTrue(answer.Error ?? "");
+        File.Exists(Path.Combine(_root, "synced.txt")).Should().BeTrue();
+        File.Exists(Path.Combine(_root, "images", "c.txt")).Should().BeFalse("the plain folder is the owner's to prune");
+        File.Exists(Path.Combine(_root, "Secret", "b.txt")).Should().BeTrue("Secret's content is not the admin's to prune");
+    }
+
+    private Task<DeleteContentResponse> DeleteAs(string user, string path, System.Threading.CancellationToken ct)
+        => GetClient()
+            .Observe(new DeleteContentRequest(ContentCollectionsExtensions.DefaultCollectionName, path),
+                o => o.WithTarget(new Address(Space)).WithAccessContext(As(user)))
+            .Select(d => d.Message)
+            .Take(1)
+            .Timeout(TestTimeouts.Convergence)
+            .Await(ct);
+
+    private Task<ImportContentResponse> SyncAs(string user, string targetPath, bool mirror, System.Threading.CancellationToken ct)
+        => GetClient().SyncContentFiles(Space)
+            .To(ContentCollectionsExtensions.DefaultCollectionName, targetPath)
+            .WithAccessContext(As(user))
+            .Add("synced.txt", "synced"u8.ToArray())
+            .Mirror(mirror)
+            .Post()
+            .Timeout(TestTimeouts.Convergence)
+            .FirstAsync()
+            .Await(ct);
 
     /// <summary>
     /// The <c>content:</c> completion walks the collection judging each level's folders in ONE decision,
