@@ -3579,7 +3579,7 @@ public sealed class InstanceAutoRegistrationService(
             .Do(verdict => logger.LogInformation("[DefaultInstall] module phase: {Verdict}", verdict))
             .Catch((Exception ex) =>
             {
-                logger.LogWarning(ex,
+                logger.Log(ModuleSetRefusedException.LevelFor(ex, LogLevel.Warning), ex,
                     "[DefaultInstall] module phase: the landed module set could not be proposed — the mesh "
                     + "stays on its current set and the next wave proposes again. Cause: {Cause}", ex.Message);
                 return Observable.Return($"{ModuleSetRefused}: {ex.Message}");
