@@ -200,12 +200,21 @@ public sealed class RegistryPackageSource : IPackageSource, IOriginatedPackageSo
                 : JsonSerializer.Serialize(new { id = package.Id, @ref = gitRef, paths }, Json);
             using var content = new StringContent(body, System.Text.Encoding.UTF8, "application/json");
             using var request = Request(token, HttpMethod.Post, $"{_registryUrl}{RoutePrefix}/files", content);
-            using var resp = await _http.SendAsync(request, ct).ConfigureAwait(false);
-            var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            // 🚨 MeshWeaver#9673: the answer is a whole package (Hosting ≈ 30 MiB of source). Read it as
+            // a STREAM — headers first, then the body parsed straight off the wire — never buffered
+            // into one byte[] and then one string: those two contiguous large-object-heap copies on
+            // every install and retry are what the registry side threw OutOfMemoryException on.
+            // Only a refusal (small by construction) is read as text, to name its cause.
+            using var resp = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
+            {
+                var error = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 throw new RegistryResponseException(resp.StatusCode,
-                    $"Registry file fetch for '{package.Id}' failed ({(int)resp.StatusCode}): {json}");
-            var parsed = PluginRegistryPayloads.ParseFiles(json);
+                    $"Registry file fetch for '{package.Id}' failed ({(int)resp.StatusCode}): {error}");
+            }
+            PackageFetch parsed;
+            await using (var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+                parsed = await PluginRegistryPayloads.ParseFilesAsync(stream, ct).ConfigureAwait(false);
             if (paths is null)
                 return parsed;
             // Filter locally as well: an OLD registry ignores the `paths` field and returns the
@@ -296,6 +305,20 @@ public static class PluginRegistryPayloads
     public static PackageFetch ParseFiles(string json)
     {
         var parsed = JsonSerializer.Deserialize<FilesResponse>(json, Json);
+        return new PackageFetch(
+            parsed?.Files ?? [],
+            PackageFetch.IsCommitSha(parsed?.Commit) ? parsed!.Commit : null);
+    }
+
+    /// <summary>Parses the fetch-files response <see cref="Files(PackageFetch)"/> wrote straight off
+    /// a UTF-8 stream (MeshWeaver#9673): the same answer as <see cref="ParseFiles(string)"/>, without
+    /// the whole response ever existing as one string. For use inside an I/O-pool leaf.</summary>
+    /// <param name="utf8Json">The response body.</param>
+    /// <param name="ct">Cancels the read.</param>
+    /// <returns>The files and the served commit, when named.</returns>
+    public static async Task<PackageFetch> ParseFilesAsync(Stream utf8Json, CancellationToken ct)
+    {
+        var parsed = await JsonSerializer.DeserializeAsync<FilesResponse>(utf8Json, Json, ct).ConfigureAwait(false);
         return new PackageFetch(
             parsed?.Files ?? [],
             PackageFetch.IsCommitSha(parsed?.Commit) ? parsed!.Commit : null);
