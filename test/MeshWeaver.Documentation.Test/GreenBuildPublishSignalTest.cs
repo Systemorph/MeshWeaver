@@ -367,7 +367,7 @@ public class GreenBuildPublishSignalTest
         var source = File.ReadAllText(Path.Combine(
             RepoPaths.Root, "src", "MeshWeaver.GitSync", "GitHubWebhookProcessor.cs"));
 
-        var body = MethodBody(source, "private IObservable<int> ProcessWorkflowRun(JsonElement payload)");
+        var body = MethodBody(source, "private IObservable<WebhookOutcome> ProcessWorkflowRun(JsonElement payload)");
         Assert.Contains("IsPublishSignalTrigger(", body, StringComparison.Ordinal);
         Assert.Contains("IsDefaultBranchBuild(", body, StringComparison.Ordinal);
         Assert.Contains("IsRepositoryContentWorkflow(", body, StringComparison.Ordinal);
