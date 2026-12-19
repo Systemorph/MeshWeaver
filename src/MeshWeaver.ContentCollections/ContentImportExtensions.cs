@@ -128,6 +128,14 @@ public static class ContentImportExtensions
     /// this handler ran — a grant revoked before the delivery reached the owner refuses it here,
     /// whatever the caller checked earlier (#6585). The collection, its editability and the path are
     /// decided off THIS hub's own configuration, never off anything the caller sent.</para>
+    ///
+    /// <para>🚨 <b>The folders are re-decided here too</b> (MeshWeaver#9696). A folder that names a
+    /// node is that node's content (MeshWeaver#9602), so the write needs Update on every node the
+    /// file's folders name — not only on this owner. The caller's pre-flight
+    /// (<c>MeshOperations.SaveUpload</c>) asks the same question, but only on the calling hub: a grant
+    /// on the child revoked, or the child's policy tightened, between that verdict and this delivery
+    /// would otherwise still land the bytes. So the delivery's identity is judged again on THIS hub,
+    /// right before the write, as the owner's own Update is.</para>
     /// </summary>
     private static IMessageDelivery HandleSaveContentFile(
         IMessageHub hub, IMessageDelivery<SaveContentFileRequest> delivery)
@@ -135,11 +143,11 @@ public static class ContentImportExtensions
         var logger = hub.ServiceProvider.GetService<ILoggerFactory>()
             ?.CreateLogger(typeof(ContentImportExtensions).FullName!);
         // The hub action block only subscribes + returns; the write runs on the collection's pool.
-        // The writer is the delivery's identity, captured HERE on the handler's turn (the gate decided
-        // Update for exactly it) — the announcement below runs on a pool continuation where the
-        // ambient context is gone.
+        // The writer is the delivery's identity (the gate decided Update for exactly it), captured HERE on
+        // the handler's turn — the announcement below runs on a pool continuation where the ambient is gone.
         SaveOne(hub, hub.ServiceProvider.GetService<IContentService>(), delivery.Message, logger,
-                hub.ServiceProvider.GetService<AccessService>()?.Context)
+                FolderWriter(hub, delivery.AccessContext),
+                delivery.AccessContext ?? hub.ServiceProvider.GetService<AccessService>()?.Context)
             .Subscribe(
                 count => hub.Post(ImportContentResponse.Ok(count), o => o.ResponseFor(delivery)),
                 ex => hub.Post(FailureFor(delivery, ex), o => o.ResponseFor(delivery)));
@@ -240,7 +248,7 @@ public static class ContentImportExtensions
     /// </summary>
     private static IObservable<int> SaveOne(
         IMessageHub hub, IContentService? contentService, SaveContentFileRequest request, ILogger? logger,
-        AccessContext? caller)
+        string? folderWriter, AccessContext? caller)
     {
         if (contentService is null)
             return Observable.Throw<int>(new InvalidOperationException(
@@ -283,7 +291,15 @@ public static class ContentImportExtensions
             return Observable.Throw<int>(new InvalidOperationException(
                 $"Unsafe staged content handle '{staged.Handle}' (expected a hex content hash)."));
 
-        return contentService.GetCollection(request.CollectionName)
+        // 🚨 Every node the file's FOLDERS name must grant Update to the delivery's identity, decided
+        // HERE on the delivery (MeshWeaver#9696) — see HandleSaveContentFile. Fail-closed: a check
+        // that faults or stalls withholds (NodeFolderAccess.Lacking).
+        return FolderWriteAdmitted(hub, path, folderWriter)
+            .SelectMany(admitted => admitted
+                ? contentService.GetCollection(request.CollectionName)
+                : Observable.Throw<ContentCollection?>(new UnauthorizedAccessException(
+                    $"Access denied: a folder of '{path}' in collection '{request.CollectionName}' names a node "
+                    + "this identity may not update. Nothing was written.")))
             .Select(target => target ?? throw new InvalidOperationException(
                 $"collection '{request.CollectionName}' could not be opened on this node"))
             .SelectMany(target => (request.Content is { } bytes
@@ -293,6 +309,24 @@ public static class ContentImportExtensions
                 // Only a COMMITTED write is announced: a refusal or a store fault never reaches here.
                 .Do(_ => target.AnnounceWritten([path], caller)));
     }
+
+    /// <summary>
+    /// The identity whose Update the folders of a <see cref="SaveContentFileRequest"/> are decided for:
+    /// the delivery's, else the ambient one the gate restored. <c>null</c> for the platform itself (System
+    /// or a hub-shaped principal), which the owner's gate admits by its own rules and the folder check
+    /// does not narrow — and for a delivery with no identity at all, which the gate already decided.
+    /// </summary>
+    private static string? FolderWriter(IMessageHub hub, AccessContext? deliveryContext)
+    {
+        var viewer = NodeFolderAccess.ViewerOf(hub, deliveryContext);
+        return AccessService.IsPlatformPrincipal(viewer) ? null : viewer;
+    }
+
+    /// <summary>Emits ONCE whether <paramref name="writer"/> may write <paramref name="path"/>'s folders on this node.</summary>
+    private static IObservable<bool> FolderWriteAdmitted(IMessageHub hub, string path, string? writer)
+        => writer is null || !path.Contains('/')
+            ? Observable.Return(true)
+            : NodeFolderAccess.MayWrite(hub, hub.Address.Path, path, writer);
 
     /// <summary>
     /// Whether <paramref name="config"/> is a collection <paramref name="hub"/> declares itself, as

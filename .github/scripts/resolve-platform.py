@@ -145,8 +145,9 @@ substitution: a freeze is an instruction, not a preference.
 API-CALL BUDGET (the caller's GITHUB_TOKEN: 1,000 requests/hour per repository)
 ------------------------------------------------------------------------------
 One resolution: 1 (runs page) + at most 1 recent-run witness query (omitted when a ceiling already
-proves staleness) + 1 per run examined until the chosen set + 1 props read + 2 for the chosen run's
-promotion-record listing/archive — typically 5-10 calls. The
+proves staleness) + 1 per run examined until the chosen set + 2 per SEALED run examined for its
+promotion-record listing/archive (read on every path, `--no-registry` included, #9186) + 1 props
+read only for a set that predates the record — typically 5-10 calls. The
 lanes add one resolution in `plan` / `publish-bake` plus one freshness check per gate shard, and
 one `contents` read per job to fetch this script. The registry HEADs are not GitHub calls.
 
@@ -908,8 +909,9 @@ def platform_version(fetch: Fetch, sha: str, log: Callable[[str], None] = print)
 # ───── OPTIONAL: the publication's OWN SOURCE, read from the bake receipt (#4171) ─────
 #
 # 🚨 OFF UNLESS ASKED (`--verify-source`). Nothing below runs, and no job LOG is ever fetched,
-# without the flag; `choose(..., verify_source=False)` — every caller that does not ask — keeps
-# taking the run's `head_sha` plus the version `Directory.Build.props` declares at it.
+# without the flag; `choose(..., verify_source=False)` — every caller that does not ask — takes
+# the core commit and set the run's PROMOTION RECORD names (the commit gate built, #9186), and
+# the run's `head_sha` plus its `Directory.Build.props` only for a set with no readable record.
 #
 # 🚨 WHY IT IS MORE CORRECT WHEN YOU DO ASK. The publishing lane reuses CONTENT-ADDRESSED builds
 # from earlier runs, so the run that published a set is not necessarily the run that BUILT its
@@ -2262,7 +2264,9 @@ def choose(fetch: Fetch, resolve: Resolve | None, tester: str, portal: str,
     a freeze is an instruction rather than a preference.
 
     `verify_source` — OPTIONAL, and `False` (every caller that does not ask) reads no job log and
-    keeps taking the run's `head_sha` plus the version `Directory.Build.props` declares at it. When
+    takes the commit and set the run's promotion record names (the commit gate BUILT, which can be
+    older than the run's `head_sha` — #9186), falling back to `head_sha` plus the version
+    `Directory.Build.props` declares at it only for a set with no readable record. When
     set, the set's sha and release come from the platform bake's own final publication receipt
     instead, and a set whose receipt is missing, duplicated, malformed or inconsistent is PASSED
     OVER with the reason recorded rather than taken unattributed (see `publication_source`).
@@ -2425,6 +2429,11 @@ def choose(fetch: Fetch, resolve: Resolve | None, tester: str, portal: str,
                 # "unverified" rather than claiming the set is something it could not read.
                 freeze_names_this_run = sha == freeze_value
             version: str | None | Ellipsis = ...  # type: ignore[valid-type]
+            # The promotion record (#9186): read at most once per run. `identity_read` says the
+            # unverified path below already asked, so the registry block reuses its answer.
+            identity: PromotionIdentity | None = None
+            identity_error: ResolutionError | None = None
+            identity_read = False
             if not v.sealed:
                 why = "; ".join(v.reasons)
                 if run.get("status") == "completed" and run.get("conclusion") != "success" \
@@ -2469,9 +2478,45 @@ def choose(fetch: Fetch, resolve: Resolve | None, tester: str, portal: str,
                 if freeze_kind == "sha" and sha != freeze_value:
                     continue
             else:
-                if version is ...:
-                    version = platform_version(fetch, sha, log=log)
-                set_name = compose_set_name(version, number) if version else f"ci.{number} (line unknown)"
+                # 🚨 THE BUILT COMMIT, NOT THE RUN HEAD (#9186). Core CD builds its gate TARGET —
+                # the newest commit CI vouched for — which can be OLDER than the run's `head_sha`
+                # (main-cd.yml, "Compute image version"). Naming the set from the head's
+                # Directory.Build.props put the head's sha on the target's bytes, and where the two
+                # trees declare different lines it named the wrong SET: measured on main-cd #13074,
+                # head 1dbbf0354 declares 4.0 while its target 53542a44c9 declared 3.1, so a
+                # `--no-registry --freeze 3.1.13074` refused the very set CD had published as
+                # "resolves to 4.0.13074". The promotion record is gate's own statement of the pair
+                # it built, read BEFORE any decision the set's name governs (the set freeze below,
+                # the ceiling, the image tags) and on EVERY path — it is a GitHub artifact, not a
+                # registry read, so `--no-registry` reads it too. With the registry consulted an
+                # unreadable record still passes the set over (below); without it the run's head
+                # remains the fallback for a set that predates the record or cannot produce one,
+                # and the log says which attribution was taken.
+                try:
+                    identity = promotion_identity(fetch, int(run["id"]), number)
+                except ResolutionError as error:
+                    identity, identity_error = None, error
+                    if resolve is None:
+                        log(f"  {label}: promotion record unreadable ({error}) — attributing the set "
+                            "to the run head")
+                identity_read = True
+                if identity is not None:
+                    if identity.core_sha != sha:
+                        log(f"  {label}: CD built its gate target {identity.core_sha[:9]}, not the run "
+                            "head — the set is attributed to the commit it was built from")
+                    sha = identity.core_sha
+                    version = match_set_name(identity.version).group(1)
+                    set_name = identity.version
+                    label = (f"main-cd #{number} (promoted core {sha[:9]}, "
+                             f"Plugins {identity.plugins_sha[:9]})")
+                    if freeze_kind == "sha" and sha != freeze_value:
+                        # The run head matched the freeze, but gate built an older core commit.
+                        # A freeze can never silently resolve to a different source.
+                        continue
+                else:
+                    if version is ...:
+                        version = platform_version(fetch, sha, log=log)
+                    set_name = compose_set_name(version, number) if version else f"ci.{number} (line unknown)"
             if freeze_kind == "set" and set_name != freeze_value:
                 raise ResolutionError(
                     f"the freeze names {freeze_value}, but {label} resolves to {set_name}. "
@@ -2489,7 +2534,10 @@ def choose(fetch: Fetch, resolve: Resolve | None, tester: str, portal: str,
             digests: dict[str, str] = {}
             if resolve is not None:
                 try:
-                    identity = promotion_identity(fetch, int(run["id"]), number)
+                    if identity_error is not None:
+                        raise identity_error
+                    if not identity_read:
+                        identity = promotion_identity(fetch, int(run["id"]), number)
                 except ResolutionError as error:
                     skipped.append(f"{label} = {set_name}: promotion identity unverified — {error}")
                     log(f"  skip {skipped[-1]}")
@@ -4322,6 +4370,46 @@ def self_test() -> int:
     case("modern sealed run without a promotion record is refused", False,
          lambda: promotion_identity(_fetch_for([], {}), 42, PROMOTION_RECORD_FROM_RUN),
          lambda message: "no promotion-record" in message and "cannot be verified" in message)
+    # #9186 — the UNVERIFIED path names the set from the commit CD BUILT, not the run head, and
+    # `--no-registry` reads the record too. Measured shape (main-cd #13074): the head declares the
+    # NEXT line while gate built an older target on the previous one, so the head's
+    # Directory.Build.props named a set CD never published and a set freeze of the real one refused.
+    next_line_props = PROPS.replace(">3.0.0<", ">4.0.0<")
+    head_next_fetch = _fetch_for(two, {9207: _jobs(), 9203: _jobs()}, props=next_line_props)
+    def head_next_pair_fetch(path: str) -> dict | bytes:
+        if f"/runs/9207/artifacts?name=promotion-record" in path:
+            return {"total_count": 1, "artifacts": [
+                {"id": 42, "name": "promotion-record", "expired": False}]}
+        if path.endswith("/artifacts/42/zip"):
+            return archive_buffer.getvalue()
+        return head_next_fetch(path)
+    case("#9186: --no-registry set freeze of the BUILT set resolves although the head declares the next line",
+         True,
+         lambda: choose(head_next_pair_fetch, None, tester, portal, freeze="3.0.0-ci.8207", log=logs.append),
+         lambda c: c.sha == actual_core and c.set_name == "3.0.0-ci.8207")
+    case("#9186: --no-registry, unfrozen → the set and its core sha are the BUILT commit's, and the log says so",
+         True,
+         lambda: choose(head_next_pair_fetch, None, tester, portal, log=logs.append),
+         lambda c: c.sha == actual_core and c.set_name == "3.0.0-ci.8207"
+         and any("gate target" in line and actual_core[:9] in line for line in logs))
+    case("#9186: --no-registry sha freeze of the run HEAD never resolves to the older built commit", False,
+         lambda: choose(head_next_pair_fetch, None, tester, portal, freeze=A, log=logs.append),
+         lambda message: "freeze" in message and "matched no" in message)
+    case("#9186: --no-registry, a set that PREDATES the record keeps the head attribution", True,
+         lambda: choose(_fetch_for(two, {9207: _jobs(), 9203: _jobs()}), None, tester, portal,
+                        log=logs.append),
+         lambda c: c.sha == A and c.set_name == "3.0.0-ci.8207")
+    def unreadable_record_fetch(path: str) -> dict | bytes:
+        if "/artifacts?name=promotion-record" in path:
+            raise ResolutionError("artifact listing unreadable")
+        return head_next_fetch(path)
+    case("#9186: --no-registry with an UNREADABLE record falls back to the head, and SAYS which it took", True,
+         lambda: choose(unreadable_record_fetch, None, tester, portal, log=logs.append),
+         lambda c: c.sha == A and any("attributing the set to the run head" in line for line in logs))
+    case("#9186: …while WITH the registry an unreadable record still passes the set over (RED, naming it)",
+         False,
+         lambda: choose(unreadable_record_fetch, _registry(full), tester, portal, log=logs.append),
+         lambda message: "#8207" in message and "promotion identity unverified" in message)
     # 5c — policy `build-latest-green`: a RED core main never resolves forward into red. A newest
     # run that FAILED before promote published nothing, and the last green set is taken.
     case("newest core main RED (failed before promote) → the last green set, said so", True,

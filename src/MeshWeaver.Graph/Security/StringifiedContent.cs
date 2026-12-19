@@ -31,6 +31,20 @@ public static class StringifiedContent
         => TextOf(content) is { } text && ParsesAsRecord(text);
 
     /// <summary>
+    /// True when <paramref name="proposed"/> re-asserts a stringified record ALREADY STORED as
+    /// <paramref name="stored"/>: both are strings and their text is ordinally equal. A node stored
+    /// that way before the stringified-record rule existed must stay updatable and movable, so a
+    /// write that keeps the same string writes nothing new and is not refused. Pure.
+    /// </summary>
+    /// <param name="stored">The stored node's <c>Content</c>.</param>
+    /// <param name="proposed">The written node's <c>Content</c>, in any shape.</param>
+    public static bool ReassertsStored(object? stored, object? proposed)
+        => IsStringifiedRecord(stored)
+           && TextOf(stored) is { } storedText
+           && TextOf(proposed) is { } proposedText
+           && string.Equals(storedText, proposedText, StringComparison.Ordinal);
+
+    /// <summary>
     /// What a NodeType's declared content type says about string content — the ONE rule both the
     /// write boundary (<c>ContentSchemaValidator</c>) and the agent/MCP/REST verbs judge by, so the
     /// two layers cannot disagree about a resolved type.

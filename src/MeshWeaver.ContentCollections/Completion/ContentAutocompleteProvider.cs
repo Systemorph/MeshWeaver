@@ -58,16 +58,31 @@ public class ContentAutocompleteProvider(IContentService contentService, IServic
         // file would cost one check per file. The file ROUTE (ContentFileResolver → IsReadable) also
         // judges the last segment, so a file whose own name equals an unreadable sibling node's id may
         // be suggested here and still answer not-found when opened — fail-closed on the side that serves bytes.
+        // The walk descends only through folders already admitted, so every ancestor of a folder at
+        // this level was judged on the way down: only each folder's OWN scope is judged here, and the
+        // whole level in ONE decision rather than one fold round-trip per folder (MeshWeaver#9696).
         var owner = collection.Address?.ToString() ?? collection.Hub.Address.ToString();
         var folders = collection.GetFolders(path)
-            .SelectMany(folder => NodeFolderAccess.IsReadable(collection.Hub, owner, folder.Path, viewer)
-                .Where(readable => readable)
-                .Select(_ => folder))
+            .ToList()
+            .SelectMany(level =>
+            {
+                var scopes = level.Select(folder => (Folder: folder, Scope: OwnScope(owner, folder.Path))).ToList();
+                return NodeFolderAccess.Unreadable(collection.Hub,
+                        scopes.Select(s => s.Scope).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+                        viewer)
+                    .SelectMany(hidden => scopes
+                        .Where(s => s.Scope is null || !hidden.Contains(s.Scope))
+                        .Select(s => s.Folder));
+            })
             .SelectMany(folder => WalkCollection(collection, folder.Path, searchText, contextPath, viewer))
             .Catch<AutocompleteItem, Exception>(_ => Observable.Empty<AutocompleteItem>());
 
         return files.MergeInline(folders);
     }
+
+    /// <summary>The node scope a folder itself names under <paramref name="owner"/> (its last segment), or null for the root.</summary>
+    private static string? OwnScope(string owner, string folderPath)
+        => NodeFolderAccess.NodePathsAlong(owner, folderPath) is { Count: > 0 } along ? along[^1] : null;
 
     /// <summary>
     /// Scores one file against the query and projects it to an <see cref="AutocompleteItem"/>,

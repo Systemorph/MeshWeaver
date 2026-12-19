@@ -75,9 +75,7 @@
     "Systemorph/MeshWeaver.Plugins",
     "Systemorph/MeshWeaver.Education",
     "Systemorph/MeshWeaver.Reinsurance",
-    "Systemorph/Memex",
-    "Systemorph/CreditReRate",
-    "Systemorph/DecisionModels"
+    "Systemorph/Memex"
   ],
   "pair-only-repos-note": [
     "Repositories a `Pairs-with:` counterpart may ALSO be declared in, read only by",
@@ -125,9 +123,7 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/Memex",
-        "Systemorph/CreditReRate",
-        "Systemorph/DecisionModels"
+        "Systemorph/Memex"
       ],
       "slots": [],
       "why": [
@@ -164,9 +160,7 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/Memex",
-        "Systemorph/CreditReRate",
-        "Systemorph/DecisionModels"
+        "Systemorph/Memex"
       ],
       "slots": [
         "doc-home",
@@ -378,9 +372,7 @@
         "Systemorph/MeshWeaver",
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
-        "Systemorph/Memex",
-        "Systemorph/CreditReRate",
-        "Systemorph/DecisionModels"
+        "Systemorph/Memex"
       ],
       "slots": [],
       "why": [

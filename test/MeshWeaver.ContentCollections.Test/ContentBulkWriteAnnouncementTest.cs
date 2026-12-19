@@ -241,10 +241,11 @@ public class ContentBulkWriteAnnouncementTest(ITestOutputHelper output) : HubTes
             .Post("no"u8.ToArray())
             .Timeout(TestTimeouts.Convergence)
             .FirstAsync()
-            .Catch((Exception ex) => Observable.Return(ImportContentResponse.Fail(ex.Message)))
             .Await(TestContext.Current.CancellationToken);
 
+        // The REFUSAL itself, never a timeout folded into a failure: otherwise an empty recorder proves nothing.
         response.Success.Should().BeFalse();
+        (response.Error ?? string.Empty).Should().Contain("Unsafe content file path");
         recorder.Written.Should().BeEmpty("only a COMMITTED write is announced");
     }
 
