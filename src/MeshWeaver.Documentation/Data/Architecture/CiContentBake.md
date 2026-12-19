@@ -753,6 +753,19 @@ This does not retire the old publication. Its bundles stay on the share and are 
 the registry's `SealedLaneBundles.Locate` still picks by source name. Dropping or unsealing a moved
 package's publication is a separate, deliberate retirement. Test: `ASupersededBundleEntryIsNotSeededTest`.
 
+**The release gate reads the module set by the same rule (MeshWeaver.Plugins#7936).** The old
+publication also carries the moved package's MODULE bundle, so the identity's sealed module set
+reached that module from two sources at two builds. `PublishedBundleCatalogue.ArtifactsForIdentity`
+reported it as a `module X:` conflict, and every package that binds X was held as
+`SealedSetInconsistent` (the `[SelfUpdate]` PACKAGE ADVISORY "carries as TWO DIFFERENT builds").
+The observation now reads every module bundle of every complete source first, then leaves out a
+module bundle whose declared module another bundle declares at a strictly newer version
+(`SupersededModuleBundles`, the version from `PluginBundleClient.DeclaredModuleVersion`). The
+bundle is left out whole, riding copies included, and one Information line names both bundles.
+Equal or unknown versions decide nothing, so a divergence between them is still a conflict, and a
+divergent riding copy between two kept bundles is still refused. Test:
+`AMovedPackagesOldModuleBundleIsNotASecondProducerTest`.
+
 ## Adopt, then compile on demand — the boot bake is retired everywhere
 
 **Adoption and its coverage report are unconditional; only compiling is configurable.** Every boot

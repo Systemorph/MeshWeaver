@@ -1,5 +1,7 @@
 using System;
+using System.Reactive;
 using System.Reactive.Linq;
+using System.Reactive.Subjects;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
 using Microsoft.Extensions.DependencyInjection;
@@ -49,10 +51,29 @@ public class HubDisposesItsServiceProviderTest(ITestOutputHelper output) : HubTe
     /// the hub's own container.</summary>
     private sealed class TracksItsDisposal : IDisposable
     {
+        private readonly ReplaySubject<Unit> disposed = new(1);
+
         public bool IsDisposed { get; private set; }
 
-        public void Dispose() => IsDisposed = true;
+        /// <summary>
+        /// Emits once the container disposed it. The scope is closed by a REACTION to
+        /// <c>DisposalCompleted</c> (<c>HostedHubsCollection.CloseScopeWhenDisposed</c>, possibly
+        /// through the teardown sequencer), so it is ordered AFTER that signal by design: asserting
+        /// <see cref="IsDisposed"/> the instant the signal is observed raced the close (#9716).
+        /// </summary>
+        public IObservable<Unit> Disposed => disposed;
+
+        public void Dispose()
+        {
+            IsDisposed = true;
+            disposed.OnNext(Unit.Default);
+        }
     }
+
+    /// <summary>Waits — bounded — for the container to dispose <paramref name="tracker"/>; true when it did.</summary>
+    private static async Task<bool> DisposedWithin(TracksItsDisposal tracker, TimeSpan within)
+        => await tracker.Disposed.Select(_ => true).Timeout(within, Observable.Return(false)).FirstAsync()
+            .Await(TestContext.Current.CancellationToken);
 
     /// <summary>
     /// The contract: dispose the hub, and the disposable singleton in its container is disposed.
@@ -83,7 +104,7 @@ public class HubDisposesItsServiceProviderTest(ITestOutputHelper output) : HubTe
         hub.Dispose();
         await hub.DisposalCompleted.FirstOrDefaultAsync().Await(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(120), TestContext.Current.CancellationToken);
 
-        Assert.True(tracker.IsDisposed,
+        Assert.True(await DisposedWithin(tracker, TimeSpan.FromSeconds(30)),
             "the hub owns its container, so disposing the hub must dispose what the container holds — "
             + "otherwise every recycled hub leaks its singletons and their finalizers run against a "
             + "torn-down graph");
@@ -111,7 +132,7 @@ public class HubDisposesItsServiceProviderTest(ITestOutputHelper output) : HubTe
         host.Dispose();
         await host.DisposalCompleted.FirstOrDefaultAsync().Await(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(120), TestContext.Current.CancellationToken);
 
-        Assert.True(tracker.IsDisposed,
+        Assert.True(await DisposedWithin(tracker, TimeSpan.FromSeconds(30)),
             "a parent's teardown must close the scopes it opened for its children, not merely dispose "
             + "the child hubs and leave their containers tracked on itself");
     }
