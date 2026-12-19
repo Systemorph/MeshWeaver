@@ -120,7 +120,7 @@ public class PlatformFileReaderGuard
 
     /// <summary>The fetch is blob-less, so a path that EXISTS at the fetched ref has its bytes fetched on
     /// first read. When that lazy fetch fails (the origin stops answering after the ref was fetched —
-    /// measured as a 300 s connect timeout on three review-answered reds, 2026-12-19) the reader must say
+    /// measured as a 300 s connect timeout on two review-answered reds, 2026-12-19) the reader must say
     /// INFRASTRUCTURE (exit 1), never "does not exist … a pin older than the file" (exit 3), which named a
     /// pin defect that was not there. A path that is truly absent stays exit 3 even with the origin
     /// gone: that answer needs only the local tree.</summary>

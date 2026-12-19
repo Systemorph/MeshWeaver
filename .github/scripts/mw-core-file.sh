@@ -94,7 +94,7 @@ if [ ! -f "$root/.fetched" ]; then
   : > "$root/.fetched"
 fi
 # The fetch is blob-less: the TREE is local, the file's bytes are fetched on first read. So the two
-# questions are asked apart (#9262 family, measured 2026-12-19 on three review-answered reds): does the
+# questions are asked apart (#9262 family, measured 2026-12-19 on two review-answered reds): does the
 # path exist at the fetched commit (a tree lookup, no network) — and could its bytes be read. A lazy
 # blob fetch that timed out used to be reported as "does not exist … not infrastructure", a pin
 # defect that was not there.
