@@ -402,7 +402,7 @@ public static class DeclaredPointRead
                 .Select(p => access.RunAs(viewer, () => hub.GetEffectivePermissions(p, userId))
                     .DistinctUntilChanged()
                     .Select((_, index) => generation > 0 || index > 0))
-                .Merge())
+                .MergeInline())
             .Switch();
         var scopes = ReadScopes(node);
         var feed = hub.ServiceProvider.GetService<IMeshInvalidationFeed>();
@@ -420,7 +420,7 @@ public static class DeclaredPointRead
             ? Observable.Never<bool>()
             : feed.Gaps.Select(_ => true);
         var roles = catalog.Select((_, index) => index > 0);
-        return Observable.Merge(folds, commits, gaps, roles);
+        return InlineRxOperators.MergeInline(folds, commits, gaps, roles);
     }
 
     /// <summary>
@@ -937,7 +937,7 @@ public static class DeclaredPointRead
                              || (string.Equals(change.Id, AccessAssignmentGuard.SyncConfigId, StringComparison.OrdinalIgnoreCase)
                                  && string.Equals((change.Namespace ?? "").Trim('/'), partition, StringComparison.OrdinalIgnoreCase)))
             .Select(_ => Unit.Default);
-        return commits.Merge(feed.Gaps.Select(_ => Unit.Default));
+        return commits.MergeInline(feed.Gaps.Select(_ => Unit.Default));
     }
 
     /// <summary>

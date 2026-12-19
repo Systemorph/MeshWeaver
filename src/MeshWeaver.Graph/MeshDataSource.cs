@@ -1055,8 +1055,8 @@ public static class MeshDataSourceExtensions
             // so a write acked inside the Sample window survives hub teardown (see PendingOwnSave).
             .Do(pending.Track)
             .Select(_ => System.Reactive.Unit.Default)
-            .Merge(nudges)
-            .Merge(pending.RefusalNudges);
+            .MergeInline(nudges)
+            .MergeInline(pending.RefusalNudges);
         return (ticks is null ? triggers.SampleWhenPending(interval, scheduler) : triggers.Sample(ticks))
             .Select(_ => pending.TakeUnsaved())
             .Where(node => node is not null)

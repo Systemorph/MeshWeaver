@@ -728,7 +728,18 @@ def evaluate(pr: dict, reviews: list, comments: list, waiver: Waiver, as_of: str
             # (an empty body) also removes the pending request, and must stay "not a review" (#6336 review).
             # A generated-only head with only the internal reviewer's clean review is NOT OWED for the same
             # reason: there is still nothing to review.
-            if generated and (not_copilot or any(k == "refused" for k, _ in kinds) or (not mine and no_review_coming(pr, as_of))):
+            # A third terminal signal (Plugins#7778): the reviewer's App posted its generated-only exemption on
+            # THIS head — it decided it will not review, so there is nothing to wait for. Only ever together with
+            # `generated` (this gate's own provenance read), never on the run's title alone.
+            exempt = (generated_exempt_run([c for c in check_runs or () if not_after(c.get("completed_at"), as_of)], head)
+                      if generated and head else None)
+            if generated and (not_copilot or exempt is not None or any(k == "refused" for k, _ in kinds)
+                              or (not mine and no_review_coming(pr, as_of))):
+                # The exemption is named only on the branch that acts on it, so no note can claim an
+                # exemption the verdict ignored (#9653 review).
+                if exempt is not None:
+                    notes.append(f"the reviewer's App exempted head {head[:10]}: `{DEGRADATION_CHECK_NAME}` "
+                                 f"\"{GENERATED_EXEMPT_TITLE}\" (check run {exempt.get('id')})")
                 notes.append(f"NOT OWED: {why}. {generated_why} — nothing to review (generated_only)")
             elif granted:
                 notes.append(f"WAIVED: {why}. {message}")
@@ -1139,6 +1150,29 @@ def real_review_run(check_runs, sha: str) -> dict | None:
     title = ((run or {}).get("output") or {}).get("title") or ""
     # The conclusion must be READ as one a review posts: an unread or empty one is never carried.
     return run if run is not None and run.get("conclusion") in REVIEW_CONCLUSIONS and REVIEW_TITLES.match(title.strip()) else None
+
+
+#: The title of the steward's `internal-review` run on a generated-only App pull request (Plugins
+#: `GeneratedOnlyPullRequest.ExemptTitle`): the reviewer's App has decided, on the same provenance rule
+#: as `generated_only`, that it will NOT review this head. That is a TERMINAL "no review is coming", the
+#: same kind of signal as a refusal — never a review (it is not in REVIEW_TITLES, and never carries).
+GENERATED_EXEMPT_TITLE = "Generated files only — no review owed"
+
+
+def generated_exempt_run(check_runs, sha: str) -> dict | None:
+    """The newest COMPLETED `internal-review` run of the reviewer's App on `sha` that is the steward's
+    generated-only exemption (success, GENERATED_EXEMPT_TITLE); None when there is none. Pure.
+
+    ANY exemption on the head counts, not only the newest run: the exemption is decided on provenance
+    (who wrote which files), which cannot change for a fixed head, so a LATER run of the same App on that
+    head (a 'Review not completed' failure, a degradation) does not undo it (#9653 review).
+
+    Measured (Plugins#7778): on floor-stamp #6721 the steward posted this run 7 s after the pull request
+    opened, the gate did not read it, and the required context sat in the 15-minute review wait."""
+    exemptions = [c for c in internal_review_runs(check_runs, sha)
+                  if c.get("conclusion") == "success"
+                  and (((c.get("output") or {}).get("title") or "").strip() == GENERATED_EXEMPT_TITLE)]
+    return newest_internal_review_run(exemptions, None)
 
 
 def pr_diff_id(files) -> tuple[str | None, str]:
@@ -5055,9 +5089,9 @@ def self_test() -> int:
     # person's lock-only PR, and on an App PR carrying one hand-written file, stays RED (refused).
     LOCK_REFUSAL = ("Copilot wasn't able to review any files in this pull request. Check if the **Files changed** "
                     "in this pull request are included in [default exclusions](https://docs.github.com).")
-    def verdict_case(name, want_green, pr, files, commits, comments=(), want_refused=None, reviews=None, carry=None):
+    def verdict_case(name, want_green, pr, files, commits, comments=(), want_refused=None, reviews=None, carry=None, check_runs=()):
         nonlocal failures
-        v = evaluate(pr, [_review(LOCK_REFUSAL)] if reviews is None else reviews, list(comments), NO_WAIVER, None, (), files, commits,
+        v = evaluate(pr, [_review(LOCK_REFUSAL)] if reviews is None else reviews, list(comments), NO_WAIVER, None, check_runs, files, commits,
                      copilot_carry=carry)
         ok = v.green == want_green and (want_refused is None or bool(v.refused) == want_refused)
         failures += 0 if ok else 1
@@ -5076,6 +5110,37 @@ def self_test() -> int:
     verdict_case("NEGATIVE CONTROL: settle PR opened 1 min ago, nothing requested -> RED (may still be requested)", False,
                  dict(gpr(created=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), requested_reviewers=[]),
                  LOCKS, BOT_COMMITS, want_refused=False, reviews=[])
+    # Plugins#7778: the steward's generated-only exemption on THIS head is terminal — green at the first read,
+    # not after the settle window / the 15-minute wait. NEGATIVE CONTROLS: the same run on a person's PR, on an
+    # App PR with a hand-written file, on ANOTHER head, from another App, or not concluded success.
+    JUST_OPENED = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    EXEMPT = _check_run(conclusion="success", title=GENERATED_EXEMPT_TITLE, crid=7778, sha="a" * 40)
+    verdict_case("settle PR opened 1 min ago, steward's exemption on the head -> GREEN at once (Plugins#7778)", True,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, want_refused=False, reviews=[],
+                 check_runs=[EXEMPT])
+    verdict_case("floor stamp, steward's exemption, requested_reviewers unread -> GREEN at once", True,
+                 gpr(created=JUST_OPENED), FLOOR, BOT_COMMITS, want_refused=False, reviews=[], check_runs=[EXEMPT])
+    verdict_case("steward's exemption, then a LATER failed internal-review run on the same head -> still GREEN", True,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, want_refused=False, reviews=[],
+                 check_runs=[EXEMPT, _check_run(conclusion="failure", title="Review not completed", crid=7782, sha="a" * 40,
+                                                at="2026-09-14T12:45:00Z")])
+    verdict_case("NEGATIVE CONTROL: a PERSON's lock PR carrying the exemption run -> RED", False,
+                 dict(gpr(user=HUMAN, created=JUST_OPENED), requested_reviewers=[]), LOCKS, [{"author": HUMAN}], reviews=[],
+                 check_runs=[EXEMPT])
+    verdict_case("NEGATIVE CONTROL: App PR with a hand-written file + exemption run -> RED", False,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]),
+                 LOCKS[:1] + [{"filename": "Hosting/Deployment/Source/X.cs", "patch": "+x"}], BOT_COMMITS, reviews=[],
+                 check_runs=[EXEMPT])
+    verdict_case("NEGATIVE CONTROL: exemption run on ANOTHER head -> RED (may still be requested)", False,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, reviews=[],
+                 check_runs=[_check_run(conclusion="success", title=GENERATED_EXEMPT_TITLE, crid=7779, sha="b" * 40)])
+    verdict_case("NEGATIVE CONTROL: exemption title from ANOTHER App -> RED", False,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, reviews=[],
+                 check_runs=[_check_run(app={"slug": "github-actions", "id": 15368}, conclusion="success",
+                                        title=GENERATED_EXEMPT_TITLE, crid=7780, sha="a" * 40)])
+    verdict_case("NEGATIVE CONTROL: exemption title concluded failure -> RED", False,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, reviews=[],
+                 check_runs=[_check_run(conclusion="failure", title=GENERATED_EXEMPT_TITLE, crid=7781, sha="a" * 40)])
     verdict_case("settle PR, no reviewer requested 10+ min after open -> GREEN (no review is coming)", True,
                  dict(gpr(created="2026-10-04T08:00:00Z"), requested_reviewers=[]), LOCKS, BOT_COMMITS, want_refused=False, reviews=[])
     verdict_case("NEGATIVE CONTROL: a PERSON's lock PR, nothing requested for hours -> RED", False,

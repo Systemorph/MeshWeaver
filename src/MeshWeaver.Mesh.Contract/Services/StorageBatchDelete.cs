@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Reactive.Linq;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Mesh.Services;
 
@@ -66,7 +67,7 @@ public static class StorageBatchDelete
                     store,
                     BatchDeletePartiallyAppliedException.RemovedBy(ex).ToImmutableHashSet(StringComparer.Ordinal),
                     ex))))
-            .Merge()
+            .MergeInline()
             .ToList()
             .SelectMany(outcomes =>
             {

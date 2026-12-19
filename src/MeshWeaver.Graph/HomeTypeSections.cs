@@ -310,7 +310,7 @@ public static class HomeTypeSections
             });
         var prefs = (arrangements?.Observe(ownerId) ?? Observable.Return<LauncherArrangement?>(null))
             .Select(a => a?.Sections ?? new HomeSections())
-            .StartWith(new HomeSections());
+            .StartWithInline(new HomeSections());
         var legs = host.Workspace.GetStream(new MeshNodeReference())!
             .Select(change => change.Value.ContentAs<User>(options))
             .CombineLatest(host.ViewerScreen(), (user, screen) => LegsFor(ownerId, user, screen))

@@ -417,7 +417,7 @@ public class StaticNodeQueryProvider : IMeshQueryProvider, IDisposable
             var swaps = new System.Reactive.Subjects.Subject<long>();
             disposables.Add(modules.VersionChanged.Subscribe(swaps));
             disposables.Add(swaps
-                .StartWith(0L)
+                .StartWithInline(0L)
                 .Select(_ => QueryOnce<MeshNode>(request, options))
                 .Switch()
                 .Subscribe(change =>
@@ -584,7 +584,7 @@ public class StaticNodeQueryProvider : IMeshQueryProvider, IDisposable
                 .Select(_ => System.Reactive.Unit.Default)
                 // Subscribed AFTER the triggers, so a grant that lands while the first run reads is
                 // never missed: it queues one follow-up run.
-                .Merge(Observable.Return(System.Reactive.Unit.Default))
+                .MergeInline(Observable.Return(System.Reactive.Unit.Default))
                 .CoalesceWhileRunning(() => FilterReadable(items, item => item as MeshNode, viewer))
                 .SelectMany<List<T>, QueryResultChange<T>>(visible =>
                 {

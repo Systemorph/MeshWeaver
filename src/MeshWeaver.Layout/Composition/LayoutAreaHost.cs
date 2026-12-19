@@ -1,5 +1,6 @@
 ﻿using System.Collections;
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Reactive.Concurrency;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
@@ -22,7 +23,7 @@ namespace MeshWeaver.Layout.Composition;
 /// is subscribed; callers interact via the public Update*, RegisterForDisposal, and InvokeAsync
 /// surfaces.
 /// </summary>
-public record LayoutAreaHost : IDisposable
+public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
 {
     private readonly IUiControlService uiControlService;
     /// <summary>The layout-area reference (area name + optional id) this host renders.</summary>
@@ -1873,9 +1874,55 @@ public record LayoutAreaHost : IDisposable
         // pendingClickActions is held apart from disposablesByArea on purpose: no area re-render may
         // release a pending click action — only the host's own teardown (see OnClick). It joins the
         // SAME drain, so a throwing area entry can never skip it.
-        DrainDisposables(
-            (held?.Values.SelectMany(list => list) ?? [])
-                .Append(pendingClickActions));
+        var entries = (held ?? ImmutableDictionary<string, ImmutableList<IDisposable>>.Empty)
+            .SelectMany(byArea => byArea.Value.Select(item => (Area: byArea.Key, Item: item)))
+            .Append((Area: PendingClickActionsLabel, Item: (IDisposable)pendingClickActions))
+            .ToImmutableList();
+        try
+        {
+            DrainDisposables(entries.Select((entry, i) => (IDisposable)Disposable.Create(() =>
+            {
+                runningDisposal = new RunningAreaEntry(entry.Area, i + 1, entries.Count,
+                    TrackedCompositeDisposable.Describe(entry.Item), entry.Item, Stopwatch.GetTimestamp());
+                entry.Item.Dispose();
+            })));
+        }
+        finally
+        {
+            runningDisposal = null;
+        }
+    }
+
+    // The label the running-entry report gives the pending click sessions, which belong to no area.
+    private const string PendingClickActionsLabel = "(pending click actions)";
+
+    /// <summary>The registered entry the host's own <see cref="Dispose"/> is disposing right now, captured
+    /// before it ran: its area key, its position in the drain, its description and when it started.</summary>
+    private sealed record RunningAreaEntry(string Area, int Index, int Count, string Name, IDisposable Item, long StartedAt);
+
+    private volatile RunningAreaEntry? runningDisposal;
+
+    /// <summary>
+    /// Names the entry this host's <see cref="Dispose"/> is disposing at this instant — its AREA, its
+    /// position and the delegate it holds — or <c>null</c> outside the host's teardown.
+    /// <para>🚨 <b>Why (#9554).</b> A synchronization stream registers its <see cref="LayoutAreaHost"/>
+    /// on its <c>sync/{id}</c> hub, and the 7313/7314 verdict of 2026-12-16 (memex and memex-cloud,
+    /// ~38,000 lines in a day) stopped at <c>entry 2/11: MeshWeaver.Layout.Composition.LayoutAreaHost,
+    /// 119987ms</c>: the host's Dispose blocked for minutes, and nothing said which of its areas'
+    /// registrations was waiting. The verdict recurses into this report, so the next stall names the
+    /// area and the cleanup delegate a reader can open.</para>
+    /// </summary>
+    /// <returns>A one-line description, or <c>null</c>.</returns>
+    public string? DescribeRunningEntry()
+    {
+        var entry = runningDisposal;
+        if (entry is null)
+            return null;
+        var line = $"area '{entry.Area}' entry {entry.Index}/{entry.Count}: {entry.Name}, "
+                   + $"{(long)Stopwatch.GetElapsedTime(entry.StartedAt).TotalMilliseconds}ms";
+        return entry.Item is IReportsRunningDisposal nested && nested.DescribeRunningEntry() is { } inner
+            ? $"{line} → {inner}"
+            : line;
     }
 
     /// <summary>

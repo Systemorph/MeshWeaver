@@ -66,7 +66,7 @@ public class ContentAutocompleteProvider(IContentService contentService, IServic
             .SelectMany(folder => WalkCollection(collection, folder.Path, searchText, contextPath, viewer))
             .Catch<AutocompleteItem, Exception>(_ => Observable.Empty<AutocompleteItem>());
 
-        return files.Merge(folders);
+        return files.MergeInline(folders);
     }
 
     /// <summary>
