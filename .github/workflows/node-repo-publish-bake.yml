@@ -748,13 +748,80 @@ jobs:
           grep -E '^(run|ceiling)=' "$OUT" >> "$GITHUB_OUTPUT"
           echo "### epoch leg: previous — $(sed -n 's/^reason=//p' "$OUT")" >> "$GITHUB_STEP_SUMMARY"
 
+  # ─────────── A SUPERSEDED UPSTREAM WAKE BAKES NOTHING (MeshWeaver#9246) ───────────
+  # An upstream-published wake composes its gate host on the image its payload names, but the SEED
+  # is the upstream's LIVE publication for the framework identity — which spans many platform patch
+  # builds. Measured 2026-11-18: four wakes from one upstream arrived together (4.0.13492 … 4.0.13523);
+  # the three newer baked green, the oldest composed the 4.0.13523 publication on the 4.0.13492 image
+  # and went RED at install (`PackagePlatformFloorException … needs platform >= 4.0.13502`), then on
+  # every package requiring the refused one. Such a wake is SUPERSEDED: the newer publication's own
+  # wake bakes it. superseded-wake.py reads each composed upstream's platform record
+  # (publication-platform.py's reader, the one the satellite gate uses) at the identity the wake
+  # addresses; a record NEWER than the wake ends the call here, by name, green: `publish-bake` does
+  # not run, exactly as for a wake for another line. An unreadable version or record is RED, never a
+  # guess. Both scripts and the declaration are read at core
+  # `main`, the vintage of this lane file (which every caller floats on): at scripts-ref the new
+  # script would be absent until a sealed set carried it, and the check would RED every wake.
+  # Its own job on the bake's runner (which carries `az`), so the leg job keeps no credential.
+  wake-currency:
+    name: "Is this upstream wake superseded by a newer publication"
+    needs: epoch-leg
+    if: needs.epoch-leg.outputs.run == 'true'
+    runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_DOCKER_UNTRUSTED || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write     # azure/login OIDC — reads the composed publications' platform records
+    outputs:
+      superseded: ${{ steps.superseded.outputs.superseded || 'false' }}
+    steps:
+      - uses: Systemorph/MeshWeaver/.github/actions/core-file@main
+      - name: Azure login for the superseded-wake check (OIDC)
+        if: github.event.action == 'meshweaver-upstream-published' && inputs.upstream-sources != ''
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.azure-client-id }}
+          tenant-id: ${{ secrets.azure-tenant-id }}
+          subscription-id: ${{ secrets.azure-subscription-id }}
+      - name: "Superseded wake? (a newer publication of a composed upstream bakes it)"
+        id: superseded
+        if: github.event.action == 'meshweaver-upstream-published' && inputs.upstream-sources != ''
+        env:
+          WAKE_VERSION: ${{ github.event.client_payload.version }}
+          UPSTREAMS: ${{ inputs.upstream-sources }}
+          BAKE_PUBLISH_TARGETS: ${{ inputs.bake-publish-targets }}
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/superseded-wake"; mkdir -p "$D"
+          "$RUNNER_TEMP/mw-core-file" "main" ".github/scripts/superseded-wake.py" > "$D/superseded-wake.py" \
+            || { echo "::error::could not fetch superseded-wake.py at core main — whether this wake is superseded cannot be decided"; exit 1; }
+          "$RUNNER_TEMP/mw-core-file" "main" ".github/scripts/publication-platform.py" > "$D/publication-platform.py" \
+            || { echo "::error::could not fetch publication-platform.py at core main — the publication's platform record cannot be read"; exit 1; }
+          "$RUNNER_TEMP/mw-core-file" main "src/MeshWeaver.Compiler/platform-compatibility.json" > "$D/platform-compatibility.json" \
+            || { echo "::error::could not fetch the platform-compatibility declaration at core main"; exit 1; }
+          python3 "$D/superseded-wake.py" --self-test > "$D/self-test.log" 2>&1 \
+            || { cat "$D/self-test.log"; echo "::error::superseded-wake.py at core main fails its own self-test — refusing to decide with it"; exit 1; }
+          OUT="$D/out.txt"
+          # upstream-sources may be a YAML block: newlines are separators, as the availability gate reads it.
+          GITHUB_OUTPUT="$OUT" python3 "$D/superseded-wake.py" decide --wake-version "${WAKE_VERSION:-}" \
+            --upstreams "$(printf '%s' "$UPSTREAMS" | tr '\n' ' ')" --declaration "$D/platform-compatibility.json" \
+            --targets "${BAKE_PUBLISH_TARGETS:-}"
+          grep -E '^(superseded|reason)=' "$OUT" >> "$GITHUB_OUTPUT"
+          if grep -qx 'superseded=true' "$OUT"; then
+            reason=$(sed -n 's/^reason=//p' "$OUT")
+            echo "::notice title=Superseded wake — nothing baked::${reason}"
+            echo "### epoch leg: current — superseded wake, nothing baked: ${reason}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   publish-bake:
     name: Bake + publish NodeType assemblies to portal storage
-    needs: epoch-leg
+    needs: [epoch-leg, wake-currency]
     # A `previous` leg with no previous epoch to serve ends at `epoch-leg`, which names why in its
     # summary. That is a decision about whether there is anything to bake, read from the
     # declaration — never a skip on a missing input (those stay RED in the preflight below).
-    if: needs.epoch-leg.outputs.run == 'true'
+    # A SUPERSEDED upstream wake ends at `wake-currency` the same way (MeshWeaver#9246); a
+    # wake-currency that could not decide is RED, and this job does not run on it.
+    if: needs.epoch-leg.outputs.run == 'true' && needs.wake-currency.outputs.superseded != 'true'
     runs-on: ${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && (vars.MW_RUNNER_DOCKER_UNTRUSTED || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') || vars.MW_RUNNER_DOCKER || 'ubuntu-latest') }}
     # 🚨 A LITERAL, never an input: the fleet cap is 45 minutes for every job (check-workflow-timeouts.py
     # refuses an expression here because a caller-supplied bound cannot be proven by reading the file).
