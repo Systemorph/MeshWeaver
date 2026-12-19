@@ -95,14 +95,22 @@ public static class AdminAppNodeType
     /// <summary>First slot of the <see cref="FleetGroup"/> band (600-699).</summary>
     public const int FleetOrder = 600;
 
+    /// <summary>The configuration key of the instance's display name — the same key the plugin
+    /// catalog registers the instance under (<c>PluginCatalog:InstanceName</c>).</summary>
+    public const string InstanceNameKey = "PluginCatalog:InstanceName";
+
     /// <summary>
-    /// The instance's NAME — the host of its public address (<c>Portal:BaseUrl</c>, else
-    /// <c>PublicBaseUrl</c>), e.g. <c>memex.systemorph.com</c>. The Admin app is titled with it, so
-    /// the page says WHICH instance it administers; <c>null</c> when neither key is configured.
+    /// The instance's NAME. The configured display name (<see cref="InstanceNameKey"/>) when one is
+    /// set; otherwise the host of its public address (<c>Portal:BaseUrl</c>, else
+    /// <c>PublicBaseUrl</c>), e.g. <c>portal.example.com</c>. The Admin app is titled with it and
+    /// the launcher's Admin tile carries it, so an operator running several instances sees WHICH one
+    /// they administer; <c>null</c> when none of the keys is configured.
     /// </summary>
     /// <param name="configuration">The host configuration.</param>
     public static string? InstanceName(IConfiguration? configuration)
     {
+        if (configuration?[InstanceNameKey] is { } configured && !string.IsNullOrWhiteSpace(configured))
+            return configured.Trim();
         var baseUrl = configuration?["Portal:BaseUrl"];
         if (string.IsNullOrWhiteSpace(baseUrl))
             baseUrl = configuration?["PublicBaseUrl"];
@@ -130,7 +138,7 @@ public static class AdminAppNodeType
     public static IObservable<bool> LiveAdminVerdict(IMessageHub hub, string viewerId)
         => hub.IsGlobalAdmin(viewerId)
             .Catch<bool, Exception>(_ => Observable.Return(false))
-            .StartWith(false)
+            .StartWithInline(false)
             .DistinctUntilChanged();
 
     /// <summary>
@@ -273,7 +281,7 @@ public static class AdminAppNodeType
     /// <param name="builder">The mesh builder.</param>
     public static TBuilder AddAdminAppType<TBuilder>(this TBuilder builder) where TBuilder : MeshBuilder
     {
-        builder.AddMeshNodes(CreateMeshNode(), CreateRootNode());
+        builder.AddMeshNodes(CreateMeshNode(), CreateRootNode(builder.Configuration));
         builder.AddAutocompleteExcludedTypes(NodeType);
         return builder;
     }
@@ -282,10 +290,18 @@ public static class AdminAppNodeType
     /// The <c>Admin</c> partition root. Hidden from search, create and content listings — it is an
     /// app, reached from the profile menu and the header, never browsed as a workspace.
     /// </summary>
-    public static MeshNode CreateRootNode() => new(Path)
+    public static MeshNode CreateRootNode() => CreateRootNode(null);
+
+    /// <summary>
+    /// The <c>Admin</c> partition root, named after the instance (<see cref="InstanceName(IConfiguration?)"/>)
+    /// so navigation and breadcrumbs say which instance this is; plain "Admin" when no name is
+    /// configured. The path stays <c>Admin</c>.
+    /// </summary>
+    /// <param name="configuration">The host configuration, or <c>null</c> when none was supplied.</param>
+    public static MeshNode CreateRootNode(IConfiguration? configuration) => new(Path)
     {
         NodeType = NodeType,
-        Name = "Admin",
+        Name = InstanceName(configuration) ?? "Admin",
         State = MeshNodeState.Active,
         ExcludeFromContext = new HashSet<string> { "search", "create", "content" },
     };

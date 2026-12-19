@@ -3,6 +3,7 @@ using System.Text.Json;
 using MeshWeaver.Data;
 using MeshWeaver.Mesh;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Graph.Configuration;
 
@@ -120,7 +121,7 @@ internal static class MenuPresentationOverlay
                         path, context);
                     return Observable.Return<MenuPresentation?>(null);
                 })
-                .StartWith((MenuPresentation?)null);
+                .StartWithInline((MenuPresentation?)null);
         }
         catch (Exception ex)
         {

@@ -100,7 +100,7 @@ public static class InstanceGrantAdminSettingsTab
 
         stack = stack.WithView(host.Stream
             .GetDataStream<string>(ResultDataId)
-            .StartWith("")
+            .StartWithInline("")
             .Select(md => string.IsNullOrEmpty(md) ? (UiControl)Controls.Stack : Controls.Markdown(md)));
 
         stack = stack.WithView(GrantList(host));
@@ -161,7 +161,7 @@ public static class InstanceGrantAdminSettingsTab
             .WithView(row)
             .WithView(host.Stream
                 .GetDataStream<string>(PlanResultDataId)
-                .StartWith("")
+                .StartWithInline("")
                 .Select(md => string.IsNullOrEmpty(md) ? (UiControl)Controls.Stack : Controls.Markdown(md)))
             .WithStyle("padding: 16px; background: var(--neutral-layer-2); border-radius: 8px; "
                        + "gap: 12px; margin-bottom: 24px;");
@@ -236,7 +236,7 @@ public static class InstanceGrantAdminSettingsTab
             .WithView(MintForm(host))
             .WithView(host.Stream
                 .GetDataStream<string>(MintResultDataId)
-                .StartWith("")
+                .StartWithInline("")
                 .Select(md => string.IsNullOrEmpty(md) ? (UiControl)Controls.Stack : Controls.Markdown(md)))
             .WithView(KeyList(host))
             .WithStyle("margin-top: 24px; gap: 8px;");
@@ -530,10 +530,8 @@ public static class InstanceGrantAdminSettingsTab
         {
             Source = source, PackageId = packageId, Tier = tier.Length > 0 ? tier : null,
         };
-        var path = MeshWeaverInstanceNodeType.GrantPath(instanceId);
         var accessService = host.Hub.ServiceProvider.GetService<AccessService>();
         var adminId = accessService?.Context?.ObjectId ?? "";
-        var meshService = host.Hub.ServiceProvider.GetRequiredService<IMeshService>();
 
         target.UpdateData(ResultDataId, host.Localize("instanceGrants.applying"));
 
@@ -546,6 +544,42 @@ public static class InstanceGrantAdminSettingsTab
             ? ladder.Read().Take(1).Select(ranks => ranks.RankOf(entry.Tier) is not null)
             : Observable.Return(!entry.IsPlanScoped || revoke);
 
+        planKnown
+            .SelectMany(known => known
+                ? WriteGrant(host.Hub, instanceId, entry, revoke, adminId)
+                : Observable.Throw<GrantWriteOutcome>(new ArgumentException(
+                    host.Localize("instanceGrants.error.unknownTier"))))
+            .Subscribe(
+                outcome => target.UpdateData(ResultDataId, GrantResultMessage(host, outcome, entry, instanceId)),
+                ex => target.UpdateData(ResultDataId,
+                    $"{host.Localize("instanceGrants.error.failed")} {ex.Message}"));
+    }
+
+    /// <summary>
+    /// What a Grant or Withdraw did: the entry was written, and — for a Grant — whether an
+    /// installation with that ID has registered. <see cref="Registered"/> is <c>null</c> for a
+    /// withdrawal (nothing to confirm) and when the registration lookup could not answer
+    /// (<see cref="LookupError"/> says why).
+    /// </summary>
+    public sealed record GrantWriteOutcome(bool Revoked, bool? Registered, string? LookupError = null);
+
+    /// <summary>
+    /// Writes (or withdraws) one grant entry at <c>Admin/_PluginGrant/{instanceId}</c> and, for a
+    /// grant, asks the plan setter's own lookup (<see cref="InstancePlanService.FindInstancePath"/>)
+    /// whether an installation with that ID has registered (#9424).
+    ///
+    /// <para>🚨 The entry is written either way: registration merges into an existing grant node
+    /// (<c>SeedDefaultGrants</c>), so a grant staged before the installation registers applies the
+    /// moment it does. What must not happen is the surface answering a bare "Granted" for an ID no
+    /// installation carries — that reads as "the installation now has it" when nothing received it.
+    /// The lookup runs as System, exactly as the plan setter's does; this widens no read.</para>
+    /// </summary>
+    public static IObservable<GrantWriteOutcome> WriteGrant(
+        IMessageHub hub, string instanceId, PluginGrantEntry entry, bool revoke, string adminId)
+    {
+        var path = MeshWeaverInstanceNodeType.GrantPath(instanceId);
+        var meshService = hub.ServiceProvider.GetRequiredService<IMeshService>();
+
         // 🚨 Read-then-CreateOrUpdate, NOT stream.Update. An instance's FIRST grant has no node yet,
         // and Update on a path that does not exist aborts with "no initial state arrived for … within
         // 30s" — so the very first grant for every instance failed (observed live 2026-08-06 while
@@ -553,14 +587,10 @@ public static class InstanceGrantAdminSettingsTab
         //
         // The prior read is a one-shot by exact path — never a query, which is eventually consistent
         // and would happily drop an entry another admin just added.
-        planKnown
-            .SelectMany(known => known
-                ? host.Hub.GetMeshNode(path, TimeSpan.FromSeconds(10)).Take(1)
-                : Observable.Throw<MeshNode?>(new ArgumentException(
-                    host.Localize("instanceGrants.error.unknownTier"))))
+        var written = hub.GetMeshNode(path, TimeSpan.FromSeconds(10)).Take(1)
             .SelectMany(existing =>
             {
-                var grant = existing?.ContentAs<PluginGrant>(host.Hub.JsonSerializerOptions)
+                var grant = existing?.ContentAs<PluginGrant>(hub.JsonSerializerOptions)
                             ?? new PluginGrant { InstanceId = instanceId };
                 // Drop any identical entry first, so Grant is idempotent and Revoke is a removal.
                 var entries = grant.Entries
@@ -584,13 +614,39 @@ public static class InstanceGrantAdminSettingsTab
                     },
                 };
                 return meshService.CreateOrUpdateNode(node);
-            })
-            .Subscribe(
-                _ => target.UpdateData(ResultDataId,
-                    $"{host.Localize(revoke ? "instanceGrants.revoked" : "instanceGrants.granted")} "
-                    + $"`{entry}` → **{instanceId}**"),
-                ex => target.UpdateData(ResultDataId,
-                    $"{host.Localize("instanceGrants.error.failed")} {ex.Message}"));
+            });
+
+        if (revoke)
+            return written.Select(_ => new GrantWriteOutcome(Revoked: true, Registered: null));
+
+        var plans = hub.ServiceProvider.GetRequiredService<InstancePlanService>();
+        return written.SelectMany(_ => plans.FindInstancePath(instanceId)
+            .Select(found => new GrantWriteOutcome(Revoked: false, Registered: found is not null))
+            // The grant is stored; a lookup that cannot answer must not turn that into a failure,
+            // and must not be read as "registered" either — it is said as what it is.
+            .Catch<GrantWriteOutcome, Exception>(ex => Observable.Return(
+                new GrantWriteOutcome(Revoked: false, Registered: null, LookupError: ex.Message))));
+    }
+
+    /// <summary>The result line the Grant surface shows for <paramref name="outcome"/> (#9424).</summary>
+    internal static string GrantResultMessage(
+        LayoutAreaHost host, GrantWriteOutcome outcome, PluginGrantEntry entry, string instanceId) =>
+        GrantResultMessage(key => host.Localize(key), outcome, entry, instanceId);
+
+    /// <summary>The result line for <paramref name="outcome"/>, over any string lookup — the seam
+    /// the pin tests without a layout host.</summary>
+    public static string GrantResultMessage(
+        Func<string, string> localize, GrantWriteOutcome outcome, PluginGrantEntry entry, string instanceId)
+    {
+        if (outcome.Revoked)
+            return $"{localize("instanceGrants.revoked")} `{entry}` → **{instanceId}**";
+        return outcome.Registered switch
+        {
+            true => $"{localize("instanceGrants.granted")} `{entry}` → **{instanceId}**",
+            false => $"{localize("instanceGrants.notRegistered")} `{entry}` → **{instanceId}**",
+            null => $"{localize("instanceGrants.registrationUnknown")} {outcome.LookupError} "
+                    + $"`{entry}` → **{instanceId}**",
+        };
     }
 
     /// <summary>

@@ -110,6 +110,21 @@ aborted the instant the mesh decided to go down. It now:
 `IoPoolRegistry.DrainAll(out residual, out cancelledAfterGrace)` carries both lists; the teardown
 report exposes them as `CancelledIoLeaves` / `CancelledIoByPool` and logs each at **Error**.
 
+### A silo stop lets the grains' dispose flushes finish before the lanes go (#9543)
+
+`MessageHubGrain.OnDeactivateAsync` starts its hub's dispose and returns at once: it must not park
+the grain turn. The hub's dispose FLUSH, the final save of state that a failed or sampled save left
+pending, therefore reaches its serial write lane only after the catalog has reported the grain
+deactivated. `IoPoolSiloTeardown` stops last and used to dispose the registry right then, so every
+such flush was refused with `Write lane '…' was disposed before this write's turn; the write did not
+run`, and its pending state was lost. The control instance logged about 33,000 of these in 24 h
+(2026-12-18), in one burst per pod stop.
+
+The grain now hands its hub's `DisposalCompleted` to `IoPoolRegistry.TrackDisposalBeforeRelease`,
+and the silo stop waits for every tracked disposal (`WhenTrackedDisposalsSettled`, 15 s) before it
+cancels and joins the pools. A disposal still running at the budget is logged at Error by owner:
+its flush is lost, and the log says so. Pinned by `DisposeFlushBeforeLaneDisposalTest`.
+
 ### Handler turns: accepted work drains ahead of the shutdown
 
 `MessageHub.Dispose()` no longer calls `CancelExecution()` on entry. The `ShutdownRequest` that

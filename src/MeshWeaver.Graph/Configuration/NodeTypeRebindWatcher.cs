@@ -182,7 +182,7 @@ internal static class NodeTypeRebindWatcher
         PackageRootInstallLeases? leases = null,
         IStorageAdapter? storage = null)
         => Observable.Create<MeshChangeEvent>(observer => feed.Subscribe(observer.OnNext))
-            .Merge(ReadAfterEachGap(feed, storage, instanceHub, path, logger))
+            .MergeInline(ReadAfterEachGap(feed, storage, instanceHub, path, logger))
             .Where(change => RequiresRebind(change, path, boundNodeType))
             .Take(1)
             .SelectMany(change => WaitWhileAnInstallHoldsIt(leases, path, logger)
