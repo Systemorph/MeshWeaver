@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 using MeshWeaver.Mesh.Services;
+using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.Graph.Security;
 
@@ -51,11 +52,20 @@ public static class StringifiedContent
     /// </summary>
     public enum Contract
     {
-        /// <summary>No content type resolves for the NodeType here (none given, or not yet activated).</summary>
+        /// <summary>
+        /// No contract is known for the NodeType here: none given, not yet activated, or a declared
+        /// type the hub's serializer options cannot describe. The boundary skips it; the verbs refuse.
+        /// </summary>
         Unresolved,
-        /// <summary>The declared content type has an OBJECT contract: a string can never bind to it.</summary>
+        /// <summary>
+        /// The declared content type has an OBJECT, COLLECTION or DICTIONARY contract: a string can
+        /// never bind to it (MeshWeaver#9712 — a list or dictionary content type is not string-readable).
+        /// </summary>
         Record,
-        /// <summary>The declared content type reads from a string (a string type, its own converter).</summary>
+        /// <summary>
+        /// The declared content type reads from a string: its contract is a converter-typed value
+        /// (<see cref="JsonTypeInfoKind.None"/>) — a string type, or a type with its own converter.
+        /// </summary>
         NotRecord,
     }
 
@@ -66,6 +76,25 @@ public static class StringifiedContent
     /// <param name="declared">The declared content type, when it resolves.</param>
     public static Contract ContractOf(
         IMeshContentTypeRegistry? contentTypes, JsonSerializerOptions options, string? nodeType, out Type? declared)
+        => ContractOf(contentTypes, options, nodeType, logger: null, out declared);
+
+    /// <summary>
+    /// The <see cref="Contract"/> of <paramref name="nodeType"/>'s declared content type.
+    ///
+    /// <para>Only a converter-typed contract (<see cref="JsonTypeInfoKind.None"/>) reads from a string.
+    /// An object, a collection and a dictionary contract are all <see cref="Contract.Record"/>: a JSON
+    /// string can bind to none of them, so a stringified record stored for such a type reads as empty
+    /// (MeshWeaver#9712). A declared type the options cannot describe is <see cref="Contract.Unresolved"/>
+    /// — its failure says nothing about string-readability — and the failure is logged.</para>
+    /// </summary>
+    /// <param name="contentTypes">The mesh-wide content-type registry, or null when the host has none.</param>
+    /// <param name="options">The serializer options whose type info decides the contract.</param>
+    /// <param name="nodeType">The NodeType path, or null.</param>
+    /// <param name="logger">Where an unexpected type-info failure is reported; null reports nothing.</param>
+    /// <param name="declared">The declared content type, when it resolves.</param>
+    public static Contract ContractOf(
+        IMeshContentTypeRegistry? contentTypes, JsonSerializerOptions options, string? nodeType, ILogger? logger,
+        out Type? declared)
     {
         declared = null;
         if (string.IsNullOrEmpty(nodeType) || contentTypes is null
@@ -74,11 +103,15 @@ public static class StringifiedContent
         declared = resolved;
         try
         {
-            return options.GetTypeInfo(resolved).Kind == JsonTypeInfoKind.Object ? Contract.Record : Contract.NotRecord;
+            return options.GetTypeInfo(resolved).Kind == JsonTypeInfoKind.None ? Contract.NotRecord : Contract.Record;
         }
         catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException)
         {
-            return Contract.NotRecord;
+            logger?.LogWarning(ex,
+                "[StringifiedContent] the serializer options cannot describe content type {ContentType} of NodeType "
+                + "{NodeType}; its string contract is treated as unresolved (the boundary does not judge it, the verbs refuse a stringified record)",
+                resolved.FullName, nodeType);
+            return Contract.Unresolved;
         }
     }
 

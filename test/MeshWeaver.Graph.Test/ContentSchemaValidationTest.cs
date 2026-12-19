@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reactive.Linq;
 using System.Text.Json;
@@ -45,6 +46,8 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
     private const string BufferedType = "SchemaBuffered";
     private const string CompiledType = "SchemaCompiled";
     private const string StringBodyType = "SchemaStringBody";
+    private const string ListBodyType = "SchemaListBody";
+    private const string DictionaryBodyType = "SchemaDictionaryBody";
 
     /// <summary>The declared content shape of the NodeType under test.</summary>
     public record SchemaGuardedContent
@@ -115,6 +118,10 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
             // A NodeType whose content IS a string (registered below as `string`): a JSON-shaped
             // body is its legitimate content, the code-cell-whose-source-is-JSON case.
             new MeshNode(StringBodyType) { Name = "Schema String Body" },
+            // NodeTypes whose content is a COLLECTION / a DICTIONARY (registered in the tests that
+            // use them): a JSON string binds to neither, so a stringified record is refused (#9712).
+            new MeshNode(ListBodyType) { Name = "Schema List Body" },
+            new MeshNode(DictionaryBodyType) { Name = "Schema Dictionary Body" },
             new MeshNode(CompiledType)
             {
                 Name = "Schema Compiled",
@@ -889,6 +896,71 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
             .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
         Output.WriteLine($"patch answered: {patched}");
         patched.Should().StartWith("Patched:", "the patch is judged against the stored node's type");
+    }
+
+    /// <summary>
+    /// MeshWeaver#9712: a declared content type with a COLLECTION or DICTIONARY contract cannot read
+    /// from a string, so it is a <see cref="Security.StringifiedContent.Contract.Record"/> like an
+    /// object contract. Until the fix only <c>JsonTypeInfoKind.Object</c> counted, a list or dictionary
+    /// type landed in NotRecord, and both layers admitted a stringified record that every reader then
+    /// saw as empty. The control is the string type, which stays NotRecord.
+    /// </summary>
+    [Fact]
+    public void ContractOf_ACollectionOrDictionaryContentType_IsRecord_AStringTypeIsNot()
+    {
+        var registry = Mesh.ServiceProvider.GetRequiredService<IMeshContentTypeRegistry>();
+        registry.Register(typeof(List<SchemaGuardedContent>), ListBodyType);
+        registry.Register(typeof(Dictionary<string, SchemaGuardedContent>), DictionaryBodyType);
+        registry.Register(typeof(string), StringBodyType);
+        var options = Mesh.JsonSerializerOptions;
+
+        Security.StringifiedContent.ContractOf(registry, options, ListBodyType, out _)
+            .Should().Be(Security.StringifiedContent.Contract.Record, "a JSON string cannot bind to a list");
+        Security.StringifiedContent.ContractOf(registry, options, DictionaryBodyType, out _)
+            .Should().Be(Security.StringifiedContent.Contract.Record, "a JSON string cannot bind to a dictionary");
+        Security.StringifiedContent.ContractOf(registry, options, StringBodyType, out _)
+            .Should().Be(Security.StringifiedContent.Contract.NotRecord, "the control: a string type reads from a string");
+    }
+
+    /// <summary>
+    /// The nit on MeshWeaver#9712: a declared type the serializer options cannot DESCRIBE is not
+    /// thereby known to read from a string, so the contract is Unresolved (the boundary skips it, the
+    /// verbs refuse a stringified record) — never NotRecord, which would admit it at both layers.
+    /// </summary>
+    [Fact]
+    public void ContractOf_ATypeTheOptionsCannotDescribe_IsUnresolved_NotAdmitted()
+    {
+        var registry = Mesh.ServiceProvider.GetRequiredService<IMeshContentTypeRegistry>();
+        registry.Register(typeof(List<SchemaGuardedContent>), ListBodyType);
+        // A resolver that describes nothing: GetTypeInfo throws NotSupportedException for every type.
+        var blind = new JsonSerializerOptions
+        {
+            TypeInfoResolver = System.Text.Json.Serialization.Metadata.JsonTypeInfoResolver.Combine(),
+        };
+
+        Security.StringifiedContent.ContractOf(registry, blind, ListBodyType, out var declared)
+            .Should().Be(Security.StringifiedContent.Contract.Unresolved);
+        declared.Should().Be(typeof(List<SchemaGuardedContent>));
+    }
+
+    /// <summary>
+    /// End to end on the write BOUNDARY: a stringified record for a NodeType whose content is a list
+    /// is refused and leaves no node — before #9712 it was stored as a string and read as empty.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task Create_WithAStringifiedRecord_OnAListContentType_IsRefusedAtTheWriteBoundary()
+    {
+        Mesh.ServiceProvider.GetRequiredService<IMeshContentTypeRegistry>()
+            .Register(typeof(List<SchemaGuardedContent>), ListBodyType);
+        var id = NewId();
+
+        var failure = await Record.ExceptionAsync(() =>
+            MeshService.CreateNode(Of(ListBodyType, id, StringifiedJson($$"""[{"$type":"{{nameof(SchemaGuardedContent)}}","label":"in a list"}]""")))
+                .Take(1).Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken));
+
+        failure.Should().NotBeNull("a JSON string cannot bind to a list, so stored that way it reads as empty (#9712)");
+        failure!.Message.Should().Contain("JSON STRING");
+        (await ReadAsync(id)).Should().BeNull("a refused create leaves no node behind");
     }
 
     /// <summary>A record nested deeper than the default 64-level JSON limit is still recognised.</summary>

@@ -329,7 +329,7 @@ public sealed class ContentSchemaValidator : INodeValidator
         var node = context.Node;
         if (StringifiedContent.ContractOf(
                 _hub.ServiceProvider.GetService<IMeshContentTypeRegistry>(), _hub.JsonSerializerOptions,
-                node.NodeType, out var declared) != StringifiedContent.Contract.Record
+                node.NodeType, _logger, out var declared) != StringifiedContent.Contract.Record
             || declared is null)
             return Ok;
 
