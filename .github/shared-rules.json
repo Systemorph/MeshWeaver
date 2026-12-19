@@ -307,7 +307,11 @@
       "id": "file-it-and-move-on",
       "hub": "Systemorph/MeshWeaver",
       "required-in": [
-        "Systemorph/MeshWeaver"
+        "Systemorph/MeshWeaver",
+        "Systemorph/MeshWeaver.Plugins",
+        "Systemorph/MeshWeaver.Education",
+        "Systemorph/MeshWeaver.Reinsurance",
+        "Systemorph/Memex"
       ],
       "slots": [],
       "why": [
@@ -356,12 +360,15 @@
         "reads each spoke's DEFAULT branch. Reinsurance#277 merged; Reinsurance is in required-in again,",
         "and the live sweep measured its default branch matching the hub byte-exact.",
         "",
-        "TEXT CHANGE IN FLIGHT (#9559, 2026-12-18). The block named the MCP server `systemorph` as the",
-        "control instance; the control instance moved and its MCP server is `control` (`systemorph` is",
-        "the company instance). The hub text now names `control` and says how an agent with no",
-        "connection to it files (on its own instance; the Feedback app hands technical findings to the",
-        "control instance's triage inbox). Same three steps: (1) this change, hub text + required-in",
-        "narrowed to the hub; (2) the eight spokes copy it; (3) required-in widened back the same day."
+        "TEXT CHANGE (#9559). The block named the MCP server `systemorph` as the control instance; the",
+        "control instance moved and its MCP server is `control` (`systemorph` is the company instance).",
+        "The hub text now names `control` and says how an agent with no connection to it files. Landed in",
+        "the same three steps: (1) core#9646 (merged via core#9683), hub text + required-in narrowed;",
+        "(2) Plugins#7807, Education#495, Reinsurance#434, Memex#1397; (3) core#9647, which names exactly",
+        "the spokes whose default branch was read matching the hub byte-exact. CreditReRate and",
+        "DecisionModels are ARCHIVED (read-only) and still carry the old text, so they stay out of this",
+        "block's required-in. Manufacturing and SocialMedia are not in `repos`, so this register gates",
+        "neither; gating one means adding it to `repos` first."
       ]
     },
     {
