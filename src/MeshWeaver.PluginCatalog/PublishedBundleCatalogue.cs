@@ -791,25 +791,22 @@ public static class PublishedBundleCatalogue
                     newer.Bundle, newer.Source, newer.Version);
                 continue;
             }
-            var (source, moduleBundle, path) = (bundle.Source, bundle.Bundle, bundle.Path);
+            foreach (var (name, mvid, isEntry) in bundle.Carried)
             {
-                foreach (var (name, mvid, isEntry) in bundle.Carried)
+                if (producedBy.TryGetValue(name, out var first))
                 {
-                    if (producedBy.TryGetValue(name, out var first))
-                    {
-                        if (!string.Equals(first.Mvid, mvid, StringComparison.Ordinal))
-                            conflicts.Add(
-                                $"module {name}: source '{first.Source}' sealed {first.Mvid} "
-                                + $"{RoleOf(first.IsEntry)} '{first.Bundle}', source '{source}' sealed "
-                                + $"{mvid} {RoleOf(isEntry)} '{moduleBundle}'");
-                    }
-                    else
-                    {
-                        producedBy[name] = new SealedCopy(mvid, source, moduleBundle, isEntry);
-                    }
-                    if (isEntry && sealedBy.TryAdd(name, (mvid, source)))
-                        declaredIn[name] = path;
+                    if (!string.Equals(first.Mvid, mvid, StringComparison.Ordinal))
+                        conflicts.Add(
+                            $"module {name}: source '{first.Source}' sealed {first.Mvid} "
+                            + $"{RoleOf(first.IsEntry)} '{first.Bundle}', source '{bundle.Source}' sealed "
+                            + $"{mvid} {RoleOf(isEntry)} '{bundle.Bundle}'");
                 }
+                else
+                {
+                    producedBy[name] = new SealedCopy(mvid, bundle.Source, bundle.Bundle, isEntry);
+                }
+                if (isEntry && sealedBy.TryAdd(name, (mvid, bundle.Source)))
+                    declaredIn[name] = bundle.Path;
             }
         }
 
