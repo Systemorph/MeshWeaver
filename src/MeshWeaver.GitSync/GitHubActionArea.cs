@@ -106,7 +106,7 @@ public static class GitHubActionArea
         // until then show a "Starting…" placeholder; on a pre-activity failure, the message.
         return pathSubject
             .Select(path => (UiControl?)BuildLiveView(title!, path, backHref))
-            .StartWith((UiControl?)BuildStarting(title!, backHref))
+            .StartWithInline((UiControl?)BuildStarting(title!, backHref))
             .Catch((Exception ex) => Observable.Return<UiControl?>(Message(
                 "GitHub operation failed",
                 ActionNotice.Error(GitSyncRefusalException.Localize(ex, host.ViewerLocale())).ToControl(),

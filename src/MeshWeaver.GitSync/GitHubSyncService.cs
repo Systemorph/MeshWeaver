@@ -469,10 +469,20 @@ public sealed class GitHubSyncService
             // (issue #604): the mesh is an editing surface too, so a node created/changed on the
             // server since the last sync and not yet committed to the branch is NOT a stale extra to
             // mirror away. One-directional import (repo → mesh mirror) keeps FullReplace semantics.
+            // 🚨 An Ignore set that changed since the last LANDED import reconciles (#8953): with a
+            // manifest.lock every module hash is unchanged by an Ignore-only edit, so a hash-judged
+            // import writes nothing, holds every module root, and never retires what the new
+            // pattern excludes (#7611). Reconciling re-evaluates the modules once; the landed import
+            // then records the set, and later pushes are judged by module hash again.
+            var ignoreChanged = IgnoreChangedSinceLastImport(config);
+            if (ignoreChanged)
+                logger?.LogInformation(
+                    "[GitSync] {Space}: the Ignore set changed since the last landed import — reconciling, "
+                    + "so what it now excludes is evaluated for retirement (#8953).", spacePath);
             var policy = new ImportConflictPolicy(config.TwoWay, config.LastSyncedAt, force,
                 PreserveServerAdditions: config.Direction == SyncDirection.Bidirectional)
             {
-                Reconcile = reconcile,
+                Reconcile = reconcile || ignoreChanged,
             };
             return ResolveReadAuth(userId, repoUrl).SelectMany(auth =>
             {
@@ -788,6 +798,32 @@ public sealed class GitHubSyncService
             return (Func<IEnumerable<ModuleSyncOutcome>?, string?>)(outcomes =>
                 ModuleSyncDecision.CurrentDeclineCondition(outcomes, running, newer, loaded));
         }));
+
+    /// <summary>The Ignore half of <see cref="SourceFingerprint"/>, alone (#8953).</summary>
+    /// <param name="config">The source configuration.</param>
+    /// <returns>A short hex fingerprint.</returns>
+    internal static string IgnoreFingerprint(GitHubSyncConfig config)
+    {
+        // Exactly as SourceFingerprint reads the Ignore set (and SyncIgnore applies it).
+        var canonical = string.Join("\n", (config.Ignore ?? SyncIgnore.Default)
+            .Select(p => p.Trim())
+            .Where(p => p.Length > 0 && !p.StartsWith('#'))
+            .Select(p => p.ToLowerInvariant()));
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(canonical));
+        return Convert.ToHexStringLower(hash)[..16];
+    }
+
+    /// <summary>
+    /// Whether the Ignore set differs from the one the last LANDED import applied
+    /// (<see cref="GitHubSyncConfig.LastImportedIgnoreFingerprint"/>; #8953). A source that has not
+    /// recorded one yet answers false: it reconciles nothing and records the set on its next landed
+    /// import.
+    /// </summary>
+    /// <param name="config">The source configuration.</param>
+    /// <returns>True when the next import must reconcile.</returns>
+    internal static bool IgnoreChangedSinceLastImport(GitHubSyncConfig config)
+        => config.LastImportedIgnoreFingerprint is { Length: > 0 } applied
+           && !string.Equals(applied, IgnoreFingerprint(config), StringComparison.Ordinal);
 
     /// <summary>
     /// The fingerprint of everything in a source's configuration that decides what an import at a
@@ -1806,6 +1842,11 @@ public sealed class GitHubSyncService
                     LastSyncOutcome = outcome,
                     LastSyncCommitSha = seenCommitSha ?? cur.LastSyncCommitSha,
                     LastSyncedAt = advanceHorizon ? now : cur.LastSyncedAt,
+                    // 🚨 #8953 — the Ignore set a LANDED import applied (a commit the mesh now holds,
+                    // read under that set), so the next import reconciles only when it changes again.
+                    LastImportedIgnoreFingerprint = seenCommitSha is { Length: > 0 } && attemptedConfig is not null
+                        ? IgnoreFingerprint(attemptedConfig)
+                        : cur.LastImportedIgnoreFingerprint,
                     // A hold's reason, or cleared by an attempt that ran: the note describes the
                     // LAST attempt only, never an older one.
                     LastSyncNote = note,
