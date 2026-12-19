@@ -51,6 +51,20 @@ def upstream_errors(needs: dict) -> list[str]:
     return lines
 
 
+def declared_needs(workflow_text: str) -> tuple[set[str] | None, str | None]:
+    """verify-images' flow-style needs minus gate, or (None, why) when the lockstep pattern finds none.
+
+    "Not found" and "found, empty" are different failures (MeshWeaver#9358): the first is the PATTERN
+    (a block-style list, a renamed job), the second is the workflow. Pure.
+    """
+    block = re.search(r"^  verify-images:\n(?:    .*\n)*?    needs: \[([^\]]*)\]", workflow_text, re.M)
+    if block is None:
+        return None, ("verify-images' needs was not found by the lockstep pattern (it reads only a flow-style "
+                      "'needs: [a, b]' under a 'verify-images:' job) — fix the pattern or the workflow's form, "
+                      "not LEGS")
+    return {n.strip() for n in block.group(1).split(",") if n.strip()} - {"gate"}, None
+
+
 def self_test() -> int:
     ok = {leg: {"result": "success"} for leg in LEGS}
     cases = [
@@ -67,10 +81,24 @@ def self_test() -> int:
     failures = []
     # LOCKSTEP: LEGS == verify-images' needs (minus gate) — read from the workflow, never restated.
     workflow = Path(__file__).resolve().parent.parent / "workflows" / "main-cd.yml"
-    block = re.search(r"^  verify-images:\n(?:    .*\n)*?    needs: \[([^\]]*)\]", workflow.read_text(encoding="utf-8"), re.M)
-    declared = {n.strip() for n in block.group(1).split(",")} - {"gate"} if block else None
-    if declared != set(LEGS):
+    declared, problem = declared_needs(workflow.read_text(encoding="utf-8"))
+    if problem:
+        failures.append(problem)
+    elif declared != set(LEGS):
         failures.append(f"LEGS {sorted(LEGS)} is out of lockstep with verify-images' needs {sorted(declared or [])}")
+    # The lockstep reader itself (MeshWeaver#9358): a needs list the pattern cannot find is named as
+    # THAT — never printed as an empty list, which sends the reader hunting for a job with no needs.
+    flow = "  verify-images:\n    runs-on: x\n"
+    for label, text, want_problem, want in [
+        ("flow-style needs is read", flow + "    needs: [gate, promote]\n", None, {"promote"}),
+        ("an empty flow-style needs is read as empty, not as unmatched", flow + "    needs: []\n", None, set()),
+        ("block-style needs is named as unmatched", flow + "    needs:\n      - promote\n", "not found by the lockstep pattern", None),
+        ("no verify-images job is named as unmatched", "  other:\n    needs: [promote]\n", "not found by the lockstep pattern", None),
+    ]:
+        got, got_problem = declared_needs(text)
+        if (want_problem is None) != (got_problem is None) or (want_problem and want_problem not in got_problem) \
+                or (want_problem is None and got != want):
+            failures.append(f"declared_needs — {label}: got {got!r} / {got_problem!r}")
     for label, needs, count, first in cases:
         got = upstream_errors(needs)
         if len(got) != count or (first and first not in got[0]):
