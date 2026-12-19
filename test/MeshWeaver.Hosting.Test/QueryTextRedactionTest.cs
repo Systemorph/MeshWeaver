@@ -94,7 +94,7 @@ public class QueryTextRedactionTest
     {
         var query = new MeshQuery([Stalled("lonely")], hub: null!, ShortLadder);
 
-        var stall = await StallOf(query, UserLookup);
+        var stall = await StallOf(query, UserLookup, TestContext.Current.CancellationToken);
 
         AssertShapeWithoutAddress(stall);
     }
@@ -106,7 +106,7 @@ public class QueryTextRedactionTest
     {
         var query = new MeshQuery([Healthy("healthy"), Stalled("stalled")], hub: null!, ShortLadder);
 
-        var stall = await StallOf(query, UserLookup);
+        var stall = await StallOf(query, UserLookup, TestContext.Current.CancellationToken);
 
         stall.Providers.Should().Contain("stalled");
         AssertShapeWithoutAddress(stall);
@@ -120,7 +120,7 @@ public class QueryTextRedactionTest
         const string plain = "nodeType:Markdown namespace:Doc";
         var query = new MeshQuery([Stalled("lonely")], hub: null!, ShortLadder);
 
-        var stall = await StallOf(query, plain);
+        var stall = await StallOf(query, plain, TestContext.Current.CancellationToken);
 
         stall.Query.Should().Be(plain,
             "only the values of personal predicates are replaced — the rest of the query is the "
@@ -141,12 +141,13 @@ public class QueryTextRedactionTest
             .And.Contain(Shape);
     }
 
-    private static async Task<QueryProviderStalledException> StallOf(MeshQuery query, string text)
+    private static async Task<QueryProviderStalledException> StallOf(
+        MeshQuery query, string text, CancellationToken cancellationToken)
     {
         var fault = await Observed(
             ((IMeshQueryCore)query).Query<MeshNode>(
                 new MeshQueryRequest { Query = text, Limit = 10, UserId = "reader" }, Options),
-            TestContext.Current.CancellationToken);
+            cancellationToken);
         fault.Should().BeOfType<QueryProviderStalledException>(
             "a provider that never answers terminates the query, and the attribution under test "
             + "rides on that fault");
