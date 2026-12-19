@@ -4,7 +4,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Reactive.Linq;
-using System.Reactive.Threading.Tasks;
+using System.Reactive;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -55,7 +55,8 @@ public class RegistryFilesAreReadAsAStreamTest(ITestOutputHelper output) : Monol
             PluginRegistryPayloads.Files(new PackageFetch(files, Sha))));
         var source = new RegistryPackageSource(Mesh, Url, "mwi_key");
 
-        var fetched = await source.FetchPackage(Hosting, "HEAD", null).Timeout(TestTimeouts.Convergence).FirstAsync().ToTask(TestContext.Current.CancellationToken);
+        var fetched = await source.FetchPackage(Hosting, "HEAD", null)
+            .Should().Within(TestTimeouts.Convergence).Emit("the fetch answers", TestContext.Current.CancellationToken);
 
         Assert.Equal(files.Select(f => (f.RelativePath, f.Content.Length, f.Binary?.Length)),
             fetched.Files.Select(f => (f.RelativePath, f.Content.Length, f.Binary?.Length)));
@@ -72,8 +73,11 @@ public class RegistryFilesAreReadAsAStreamTest(ITestOutputHelper output) : Monol
         registry.Answer = () => new StringContent("{\"error\":\"source unreachable\"}", Encoding.UTF8, "application/json");
         var source = new RegistryPackageSource(Mesh, Url, "mwi_key");
 
-        var error = await Assert.ThrowsAsync<RegistryResponseException>(async () =>
-            await source.FetchPackage(Hosting, "HEAD", null).Timeout(TestTimeouts.Convergence).FirstAsync().ToTask(TestContext.Current.CancellationToken));
+        var outcome = await source.FetchPackage(Hosting, "HEAD", null).Materialize()
+            .Should().Within(TestTimeouts.Convergence).Emit("the fetch answers or fails", TestContext.Current.CancellationToken);
+
+        Assert.Equal(NotificationKind.OnError, outcome.Kind);
+        var error = Assert.IsType<RegistryResponseException>(outcome.Exception);
 
         Assert.Equal(HttpStatusCode.BadGateway, error.StatusCode);
         Assert.Contains("source unreachable", error.Message);
