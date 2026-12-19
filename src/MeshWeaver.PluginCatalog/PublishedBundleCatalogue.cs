@@ -705,6 +705,9 @@ public static class PublishedBundleCatalogue
         var producedBy = new Dictionary<string, SealedCopy>(StringComparer.Ordinal);
         var conflicts = ImmutableArray.CreateBuilder<string>();
         var refusals = new List<string>();
+        // Every readable module bundle of every complete source, judged only once all are read, so a
+        // newer bundle in a LATER source can still supersede an older one read first (#7936).
+        var observed = new List<ObservedModuleBundle>();
         // 🚨 No platform surface is read here (policy exact-release-surface): the surface belongs
         // to a RELEASE, not to an identity's publications, and Read attaches the one recorded for
         // the release being judged. The meshweaver-content-first order is kept for the module
@@ -749,32 +752,61 @@ public static class PublishedBundleCatalogue
                 var path = Path.Combine(
                     modules.Directory ?? publication, ModulesDirectoryName, moduleBundle);
                 ImmutableArray<SealedModuleAssembly> carried;
+                string? version;
                 try
                 {
                     carried = SealedModuleAssembliesOf(path, cancellationToken);
+                    version = PluginBundleClient.DeclaredModuleVersion(BundleReader.ReadManifest(path));
                 }
                 catch (Exception ex) when (ex is IOException or InvalidDataException or BadImageFormatException or InvalidOperationException)
                 {
                     refusals.Add($"source '{source}': module bundle '{moduleBundle}' is unreadable — {ex.Message}");
                     continue;
                 }
-                foreach (var (name, mvid, isEntry) in carried)
+                observed.Add(new ObservedModuleBundle(source, moduleBundle, path, version, carried));
+            }
+        }
+
+        // 🚨 A MOVED package's old module bundle is not a second producer (MeshWeaver.Plugins#7936).
+        // A package that moved between repositories leaves its old source's sealed publication
+        // behind, so its module reaches this identity twice: the new source's bundle at the current
+        // version and the old one at the version it had when it moved. Before this rule the two
+        // DIFFERENT builds were a `module X:` conflict, and every package binding X was held as
+        // SealedSetInconsistent until someone retired the old publication. The bundle whose declared
+        // module another bundle declares at a STRICTLY newer version is left out whole — its riding
+        // copies too, since they were built in the same wave — exactly the rule the prebuilt seeding
+        // pass applies to NodeType entries (ShippedPrebuiltBundles.SupersededEntries, #7878). Equal or
+        // unknown versions decide nothing: both bundles stay, and a divergence stays a conflict.
+        var superseded = SupersededModuleBundles(observed);
+        foreach (var bundle in observed)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (superseded.TryGetValue(bundle, out var newer))
+            {
+                logger?.LogInformation(
+                    "ReleaseAvailability: module bundle '{Bundle}' of source '{Source}' declares {Module} at "
+                    + "{Version}, superseded by '{NewerBundle}' of source '{NewerSource}' at {NewerVersion} — "
+                    + "left out of the sealed module set",
+                    bundle.Bundle, bundle.Source, bundle.Carried[0].Name, bundle.Version,
+                    newer.Bundle, newer.Source, newer.Version);
+                continue;
+            }
+            foreach (var (name, mvid, isEntry) in bundle.Carried)
+            {
+                if (producedBy.TryGetValue(name, out var first))
                 {
-                    if (producedBy.TryGetValue(name, out var first))
-                    {
-                        if (!string.Equals(first.Mvid, mvid, StringComparison.Ordinal))
-                            conflicts.Add(
-                                $"module {name}: source '{first.Source}' sealed {first.Mvid} "
-                                + $"{RoleOf(first.IsEntry)} '{first.Bundle}', source '{source}' sealed "
-                                + $"{mvid} {RoleOf(isEntry)} '{moduleBundle}'");
-                    }
-                    else
-                    {
-                        producedBy[name] = new SealedCopy(mvid, source, moduleBundle, isEntry);
-                    }
-                    if (isEntry && sealedBy.TryAdd(name, (mvid, source)))
-                        declaredIn[name] = path;
+                    if (!string.Equals(first.Mvid, mvid, StringComparison.Ordinal))
+                        conflicts.Add(
+                            $"module {name}: source '{first.Source}' sealed {first.Mvid} "
+                            + $"{RoleOf(first.IsEntry)} '{first.Bundle}', source '{bundle.Source}' sealed "
+                            + $"{mvid} {RoleOf(isEntry)} '{bundle.Bundle}'");
                 }
+                else
+                {
+                    producedBy[name] = new SealedCopy(mvid, bundle.Source, bundle.Bundle, isEntry);
+                }
+                if (isEntry && sealedBy.TryAdd(name, (mvid, bundle.Source)))
+                    declaredIn[name] = bundle.Path;
             }
         }
 
@@ -933,6 +965,49 @@ public static class PublishedBundleCatalogue
     /// <summary>Which bundle, from which source, sealed the first copy of one assembly name, and
     /// whether it was that bundle's DECLARED module or a sibling riding beside it.</summary>
     private readonly record struct SealedCopy(string Mvid, string Source, string Bundle, bool IsEntry);
+
+    /// <summary>One sealed module bundle as read: its source, file name, path, the module version its
+    /// manifest states (<see cref="PluginBundleClient.DeclaredModuleVersion"/>, null when it states
+    /// none), and every <c>MeshWeaver.*</c> assembly it carries — the declared entry first.</summary>
+    internal sealed record ObservedModuleBundle(
+        string Source, string Bundle, string Path, string? Version, ImmutableArray<SealedModuleAssembly> Carried);
+
+    /// <summary>
+    /// 🚨 The module bundles another bundle SUPERSEDES (MeshWeaver.Plugins#7936): a bundle is
+    /// superseded when ANOTHER bundle declares the same module (the entry assembly's name) at a
+    /// STRICTLY newer version. Versions compare numerically on their dotted core (<c>4.13.1</c> is
+    /// newer than <c>4.4.1</c>; <c>-ci.5</c> and <c>+sha</c> suffixes are ignored). A bundle whose
+    /// version, or every rival's, cannot be read is never superseded — unknown is not older — and
+    /// equal versions keep both, so a divergence between them stays a conflict. Pure.
+    /// </summary>
+    /// <param name="bundles">Every module bundle read under one identity.</param>
+    /// <returns>Each superseded bundle → the bundle that supersedes it (the newest declaring the module).</returns>
+    internal static ImmutableDictionary<ObservedModuleBundle, ObservedModuleBundle> SupersededModuleBundles(
+        IReadOnlyList<ObservedModuleBundle> bundles)
+    {
+        var versioned = bundles
+            .Where(b => b.Carried.Length > 0 && b.Carried[0].IsEntry)
+            .Select(b => (Bundle: b, Module: b.Carried[0].Name, Version: ComparableModuleVersion(b.Version)))
+            .Where(b => b.Version is not null)
+            .ToList();
+        var newest = versioned
+            .GroupBy(b => b.Module, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.OrderByDescending(b => b.Version).First(), StringComparer.Ordinal);
+        return versioned
+            .Where(b => b.Version < newest[b.Module].Version)
+            .ToImmutableDictionary(b => b.Bundle, b => newest[b.Module].Bundle);
+    }
+
+    /// <summary>A module version as a comparable <see cref="Version"/> (<c>4.13.1</c>,
+    /// <c>4.13.1-ci.5</c> and <c>4.13.1+abc</c> all read as 4.13.1), or null when it is absent or
+    /// not a dotted number — the same reading as the prebuilt seeding pass's supersession rule.</summary>
+    internal static Version? ComparableModuleVersion(string? version)
+    {
+        if (string.IsNullOrWhiteSpace(version))
+            return null;
+        var core = version.Trim().Split('-', '+')[0];
+        return System.Version.TryParse(core, out var parsed) ? parsed : null;
+    }
 
     /// <summary>How a copy reached the sealed set — the half of a conflict line that tells an
     /// operator which producer to change.</summary>
