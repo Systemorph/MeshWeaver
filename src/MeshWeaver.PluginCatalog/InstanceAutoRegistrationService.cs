@@ -2435,8 +2435,14 @@ public sealed class InstanceAutoRegistrationService(
     private IObservable<SourceListing> ListAtProvenRef(
         ConfiguredPackageSource configured)
         => Observable.Defer(() => heldSources.Contains(configured.Name)
-            ? StillHeld(configured)
-            : ListAtFreshlyProvenRef(configured));
+                ? StillHeld(configured)
+                : ListAtFreshlyProvenRef(configured))
+            // EXACTLY ONE answer per source: the pass reads the answers POSITIONALLY against the
+            // configured sources (the failed-source names of ReportUnselectedOperatorEntries,
+            // MeshWeaver#9182), so a read that completed with no element would shift every later
+            // source's verdict onto its neighbour. A source that answered nothing did not list.
+            .DefaultIfEmpty(SourceListing.Unreachable)
+            .Take(1);
 
     /// <summary>A source already held in this process: answered from the hold, with no read of its
     /// seal and no listing. The first hold said why at Warning; this is the same fact, repeated by a
