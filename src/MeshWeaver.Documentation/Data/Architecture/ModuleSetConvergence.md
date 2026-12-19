@@ -345,6 +345,15 @@ AI@^1.20.0, but this set loads 'MeshWeaver.AI' (package 'AI') at 1.19.4, which d
 it"* — writes NO set record and faults; both callers already answer a fault by leaving the mesh on
 the set it runs. The first wave that lands a satisfying dependency proposes.
 
+🚨 **A standing refusal is logged ONCE per change (MeshWeaver#6192, 2026-12-19).** A replica held on
+an older platform refuses every wave until it rolls, and the Error on every wave was at least 2,700
+lines a day on one instance's three pods. The landing service remembers each refusal by its sentence
+and the platform identity (`ModuleSetRefusalLogMemo`): the first sighting is logged at Error, the
+same fact on later waves at Debug, and the fault it throws (`ModuleSetRefusedException.Repeat`)
+lets the callers log their own line at Debug too. A new dependent, requirement, loaded build or
+platform is news again, and so is a refusal that cleared (a judged pass with nothing unmet) and came
+back. Hold-backs follow the same rule at Warning. The refusal itself is unchanged.
+
 🚨 **A dependent that lands a module of its own HOLDS ITSELF BACK; it does not refuse the wave
 (2026-11-23).** Measured on the control instance: OpenAI's record required `AI@^4.1.0` while the
 landed AI was 4.0.13 (AI 4.1.0 was published after it), and every proposal for two hours was

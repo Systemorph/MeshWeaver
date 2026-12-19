@@ -840,7 +840,7 @@ public static partial class CatalogLayoutAreas
         return ModuleDependencyFloor.ProposeChecked(hub, landing)
             .Catch((Exception ex) =>
             {
-                logger?.LogWarning(ex,
+                logger?.Log(ModuleSetRefusedException.LevelFor(ex, LogLevel.Warning), ex,
                     "The module landed but its module set could not be proposed — the mesh stays "
                     + "on its current set and the next landing wave proposes again. Cause: {Cause}",
                     ex.Message);
