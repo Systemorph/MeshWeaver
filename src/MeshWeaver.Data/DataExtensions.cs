@@ -4524,9 +4524,27 @@ public static class DataExtensions
         if (string.IsNullOrEmpty(remainingPath))
             return ListCollectionItems(hub, DefaultContentCollectionName, "/");
 
+        // 🛡️ A "." or ".." segment is never a content key (review of #9645): a store that combines
+        // the remainder onto its root (FileSystem) would otherwise list or read OUTSIDE the
+        // collection — `content/..` listed the parent of the content root through the folder arm.
+        // It answers exactly as an absent key does. A backslash is a separator to Path.Combine on
+        // Windows, and a percent-encoded dot may be decoded by a store, so both are judged on the
+        // decoded remainder split on either separator — never on the raw '/' segments alone.
+        if (Uri.UnescapeDataString(remainingPath).Split('/', '\\').Any(segment => segment is "." or ".."))
+            return Observable.Return(new GetDataResponse(null, 0)
+            {
+                Error = $"File '{remainingPath}' not found in collection '{DefaultContentCollectionName}'"
+            });
+
         var slashIndex = remainingPath.IndexOf('/');
 
-        // Single segment: a file in the default "content" collection, or the name of a collection to list.
+        // Single segment: a file in the default "content" collection, the name of a collection to list,
+        // or a FOLDER at the root of the default collection (#9535). The folder arm comes LAST, so it
+        // only ever turns a former "not found" into a listing: it never shadows a file or a named
+        // collection. It accepts a NON-EMPTY listing only — a blob store has no folders, so an absent
+        // prefix lists empty, and that must still answer "not found" rather than an empty folder.
+        // The price, deliberately paid: an EXISTING but empty directory on a file-backed store
+        // (FileSystem) answers "not found" here too, since an empty listing cannot tell the two apart.
         if (slashIndex < 0)
         {
             var single = remainingPath;
@@ -4534,7 +4552,13 @@ public static class DataExtensions
                 .SelectMany(fileResult => fileResult.Error == null
                     ? Observable.Return(fileResult)
                     : ListCollectionItems(hub, single, "/")
-                        .Select(listResult => listResult.Error == null ? listResult : fileResult));
+                        .SelectMany(listResult => listResult.Error == null
+                            ? Observable.Return(listResult)
+                            : ListCollectionItems(hub, DefaultContentCollectionName, "/" + single)
+                                .Select(folderResult => folderResult.Error == null
+                                    && folderResult.Data is System.Collections.ICollection { Count: > 0 }
+                                        ? folderResult
+                                        : fileResult)));
         }
 
         var (namedCollection, namedFile) = SplitContentCollectionSegment(remainingPath, slashIndex);
