@@ -84,7 +84,10 @@ except ImportError:  # pragma: no cover - the CI step installs PyYAML; locally `
     print("::error::check-pr-secret-preflight.py needs PyYAML (pip install pyyaml)")
     sys.exit(2)
 
-SECRET_REF = re.compile(r"secrets\.([A-Za-z_][A-Za-z0-9_-]*)")
+# Left boundary (#9258): `secrets.NAME` counts only when `secrets` is a whole identifier — never the
+# tail of a file name such as `aks-ops-mounted-secrets.sh` or `./ci/secrets.env`, which used to be
+# read as a secret named `sh` / `env` and red a required job on a correct pull request.
+SECRET_REF = re.compile(r"(?<![A-Za-z0-9_.\-/])secrets\.([A-Za-z_][A-Za-z0-9_-]*)")
 ALLOW_FILE = ".github/pr-secret-preflight-allow.txt"
 # GITHUB_TOKEN is minted per run and is present in every store by construction.
 ALWAYS_PRESENT = {"GITHUB_TOKEN"}
@@ -587,6 +590,20 @@ def self_test() -> int:
                 "      MW_REGISTRY_KEY: ${{ secrets.MW_REGISTRY_KEY }}\n"
                 '    steps: [{run: \'[ -n "${MW_REGISTRY_KEY:-}" ] || missing+=("provision it, see #3399")\'}]\n'),
             None, False,
+        ),
+        (
+            # #9258: a script FILE NAME ending in `secrets.<ext>` is no secret reference.
+            "file-name-is-not-a-secret",
+            _wf("  build:\n    runs-on: ubuntu-latest\n"
+                "    steps: [{run: 'bash .github/scripts/aks-ops-mounted-secrets.sh --self-test && cat ./ci/secrets.env'}]\n"),
+            None, False,
+        ),
+        (
+            # ... while a real reference beside it, inside an expression with no `${{`, still counts.
+            "expression-reference-still-counts",
+            _wf("  build:\n    if: ${{ !cancelled() }}\n    runs-on: ubuntu-latest\n"
+                "    steps: [{run: 'bash x-secrets.sh', env: {K: \"${{ format('{0}', secrets.MW_REGISTRY_KEY) }}\"}}]\n"),
+            None, True,
         ),
         ("not-yaml", "jobs: [unclosed\n  - ::\n", None, True),
     ]

@@ -35,9 +35,13 @@ WHAT IT BUILDS, in the order platform-mount.py composes it:
      only the `MeshWeaver.*` assemblies the portal lacks. Two builds of one assembly name in one set are
      the CS0433 family, so the portal's copy always wins, exactly as in the mount.
 
-The registry-served modules (`MeshWeaver.AI`, `.Markdown.Collaboration`, `.Maps`) are not in any
-image, and they are not in this set either. Locally `compile-check.py` takes them from the module
-repository's own `src/<Module>/bin`, so build them there first. Its refusal names the commands.
+  3. with `--plugins <checkout>`: the registry-served modules (`MeshWeaver.AI`, `.Markdown.Collaboration`,
+     `.Maps` — compile-check.py's MODULE_REFS_NOT_IN_IMAGE), each published from `src/<Module>` in that
+     checkout against THIS core and added flat, the way CI's `--refs` carries them from the run's module
+     bundles (#9302). No image carries them, so a set without them made run-node-tests.py refuse
+     (`missing … MeshWeaver.Maps.dll`). A tester-only set (no `--plugins`) still lacks them: the
+     harness then takes them from the Plugins checkout's own `src/<Module>/bin`, and its refusal names
+     the build command.
 
 STALENESS AND IDENTITY. The manifest records the core commit the set was published from. `compile-check.py` refuses
 the set (exit 3, the same code as a stale sibling checkout) once that checkout's delivery line
@@ -64,6 +68,9 @@ MANIFEST = "meshweaver-reference-set.json"   # compile-check.py's HOST_REFERENCE
 LAYOUT = "host-build"                         # compile-check.py's HOST_REFERENCE_SET_LAYOUT
 TESTER = Path("tools/MeshWeaver.PluginTester/MeshWeaver.PluginTester.csproj")
 PORTAL = Path("src/Memex.Portal.Distributed/Memex.Portal.Distributed.csproj")
+# compile-check.py's MODULE_REFS_NOT_IN_IMAGE (the self-test holds the two equal): registry-served, in
+# no image, built from the MeshWeaver.Plugins checkout.
+REGISTRY_MODULES = ("MeshWeaver.AI", "MeshWeaver.Markdown.Collaboration", "MeshWeaver.Maps")
 CACHE = Path(os.path.expanduser("~/.cache/meshweaver/refs"))
 
 
@@ -137,10 +144,12 @@ def install(staging: Path, out: Path, replace: bool) -> bool:
     return True
 
 
-def assemble(out: Path, tester: Path, portal: Path | None) -> dict:
+def assemble(out: Path, tester: Path, portal: Path | None, modules: "dict[str, Path] | None" = None) -> dict:
     """Compose the flat set at `out` from published directories. With a portal, it is the base and
     the tester adds only the `MeshWeaver.*` assemblies the portal lacks (platform-mount.py's rule).
-    Without one, the tester's publish is the set. Returns what was taken from where. Pure file work."""
+    Without one, the tester's publish is the set. Each registry-served module's OWN assembly is then
+    added from its publish directory unless the set already carries one (#9302). Returns what was
+    taken from where. Pure file work."""
     if portal is not None:
         shutil.copytree(portal, out)
         overlaid = []
@@ -148,9 +157,18 @@ def assemble(out: Path, tester: Path, portal: Path | None) -> dict:
             if not (out / dll.name).exists():
                 shutil.copy2(dll, out / dll.name)
                 overlaid.append(dll.name)
-        return {"base": "portal", "overlaidFromTester": overlaid}
-    shutil.copytree(tester, out)
-    return {"base": "tester", "overlaidFromTester": []}
+        composed = {"base": "portal", "overlaidFromTester": overlaid}
+    else:
+        shutil.copytree(tester, out)
+        composed = {"base": "tester", "overlaidFromTester": []}
+    added = []
+    for name, published in sorted((modules or {}).items()):
+        dll = published / f"{name}.dll"
+        if dll.is_file() and not (out / dll.name).exists():
+            shutil.copy2(dll, out / dll.name)
+            added.append(dll.name)
+    composed["registryModules"] = added
+    return composed
 
 
 def manifest(core: Path, core_sha: str, core_dirty: bool, plugins: Path | None, plugins_sha: str | None,
@@ -200,6 +218,15 @@ def build(core: Path, plugins: Path | None, out: Path | None, rid: str) -> Path:
             # The portal's csproj names `PublishProfile=DefaultContainer`, which publishes an IMAGE and
             # accepts only linux RIDs. Cleared here: what this set needs is the same /app, on disk.
             publish(PORTAL, portal, rid, plugins, [f"-p:MeshWeaverRoot={core}/", "-p:PublishProfile="])
+        modules: dict[str, Path] = {}
+        if plugins:
+            for name in REGISTRY_MODULES:
+                project = Path("src") / name / f"{name}.csproj"
+                if not (plugins / project).is_file():
+                    print(f"  ⚠ {plugins} has no {project}; the set will lack {name}.dll.")
+                    continue
+                modules[name] = tmp / "modules" / name
+                publish(project, modules[name], rid, plugins, [f"-p:MeshWeaverRoot={core}/"])
         # The key was read BEFORE publishing. A source edit since then means these assemblies are not
         # the state the key names, and an identity-keyed set is kept forever once installed: refuse.
         if source_state(core) != core_state or (plugins and source_state(plugins) != plugins_state):
@@ -211,7 +238,7 @@ def build(core: Path, plugins: Path | None, out: Path | None, rid: str) -> Path:
         staging_root = Path(tempfile.mkdtemp(prefix=out.name + ".staging-", dir=out.parent))
         try:
             staging = staging_root / "set"
-            composed = assemble(staging, tmp / "tester", portal)
+            composed = assemble(staging, tmp / "tester", portal, modules)
             (staging / MANIFEST).write_text(
                 json.dumps(manifest(core, core_sha, core_dirty, plugins, plugins_sha, rid, composed, staging),
                            indent=2) + "\n", encoding="utf-8")
@@ -277,8 +304,8 @@ def _self_test_identity_and_concurrency() -> list[str]:
 
         state = {"nested": False}
 
-        def racing_assemble(out: Path, tester: Path, portal: Path | None) -> dict:
-            got = real_assemble(out, tester, portal)
+        def racing_assemble(out: Path, tester: Path, portal: Path | None, modules=None) -> dict:
+            got = real_assemble(out, tester, portal, modules)
             if not state["nested"]:
                 # A second build of the SAME path starts and finishes while this one is mid-staging.
                 state["nested"] = True
@@ -348,6 +375,30 @@ def self_test() -> int:
         if (with_portal / "mw-plugin-test.dll").exists():
             failures.append("with a portal, a non-MeshWeaver.* tester assembly must not be overlaid")
 
+        # #9302: the registry-served modules join the set from their own publish; a copy the set
+        # already carries (the portal's) wins, and nothing but the module's own assembly is taken.
+        def _text(f: Path) -> "str | None":
+            return f.read_text(encoding="utf-8") if f.is_file() else None
+
+        mods = {}
+        for name in REGISTRY_MODULES:
+            mods[name] = tmp / "mod" / name
+            mods[name].mkdir(parents=True)
+            (mods[name] / f"{name}.dll").write_text(f"module:{name}", encoding="utf-8")
+            (mods[name] / "MeshWeaver.Graph.dll").write_text("module:Graph", encoding="utf-8")
+        (portal / "MeshWeaver.AI.dll").write_text("portal:MeshWeaver.AI.dll", encoding="utf-8")
+        with_modules = tmp / "set-modules"
+        got = assemble(with_modules, tester, portal, mods)
+        (portal / "MeshWeaver.AI.dll").unlink()
+        if got.get("registryModules") != ["MeshWeaver.Maps.dll", "MeshWeaver.Markdown.Collaboration.dll"]:
+            failures.append(f"with --plugins, every registry-served module the set lacks must be added; got {got}")
+        if _text(with_modules / "MeshWeaver.Maps.dll") != "module:MeshWeaver.Maps":
+            failures.append("the set must carry MeshWeaver.Maps.dll from its module publish (#9302)")
+        if _text(with_modules / "MeshWeaver.AI.dll") != "portal:MeshWeaver.AI.dll":
+            failures.append("a module copy the portal already carries must keep the portal's")
+        if _text(with_modules / "MeshWeaver.Graph.dll") != "portal:MeshWeaver.Graph.dll":
+            failures.append("a module publish must add only the module's own assembly, never a dependency")
+
         tester_only = tmp / "set-tester"
         assemble(tester_only, tester, None)
         if sorted(p.name for p in tester_only.iterdir()) != sorted(p.name for p in tester.iterdir()):
@@ -370,6 +421,9 @@ def self_test() -> int:
         spec = importlib.util.spec_from_file_location("compile_check", SCRIPTS / "compile-check.py")
         cc = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cc)
+        if tuple(cc.MODULE_REFS_NOT_IN_IMAGE) != REGISTRY_MODULES:
+            failures.append(f"compile-check.py's MODULE_REFS_NOT_IN_IMAGE is {cc.MODULE_REFS_NOT_IN_IMAGE}, this "
+                            f"script builds {REGISTRY_MODULES}: a module the gate wants would be missing from the set")
         if (cc.HOST_REFERENCE_SET_MANIFEST, cc.HOST_REFERENCE_SET_LAYOUT) != (MANIFEST, LAYOUT):
             failures.append(f"compile-check.py reads {cc.HOST_REFERENCE_SET_MANIFEST}/{cc.HOST_REFERENCE_SET_LAYOUT}, "
                             f"this script writes {MANIFEST}/{LAYOUT}")
@@ -380,7 +434,7 @@ def self_test() -> int:
         print("✗ build-host-reference-set self-test FAILED:\n  " + "\n  ".join(failures))
         return 1
     print("✓ build-host-reference-set self-test: the portal is the base and the tester adds only the "
-          "MeshWeaver.* it lacks; a tester-only set is the tester whole; the manifest declares the layout "
+          "MeshWeaver.* it lacks; with --plugins the registry-served modules join it (#9302); a tester-only set is the tester whole; the manifest declares the layout "
           "compile-check.py classifies by, and both sides agree on its name.")
     return 0
 
