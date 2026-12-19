@@ -68,8 +68,9 @@ public class ContentFolderOneLevelBelowRootListsTest : HubTestBase
     }
 
     /// <summary>
-    /// 🛡️ Review of #9645: a "." or ".." segment never reaches the store. On a FileSystem source the
-    /// folder arm would otherwise list the PARENT of the content root for <c>content/..</c>.
+    /// 🛡️ Review of #9645: a "." or ".." segment, or a drive/UNC root, never reaches the store. On a
+    /// FileSystem source the folder arm would otherwise list the PARENT of the content root for
+    /// <c>content/..</c>, and on Windows <c>Path.Combine</c> returns a rooted remainder verbatim.
     /// </summary>
     [Theory(Timeout = 60_000)]
     [InlineData("content/..")]
@@ -80,12 +81,32 @@ public class ContentFolderOneLevelBelowRootListsTest : HubTestBase
     [InlineData("content/reports\\..\\..")]
     [InlineData("content/%2e%2e")]
     [InlineData("content/reports/%2E%2E/%2e%2e")]
+    [InlineData("content/%43%3A%5CWindows")]
+    [InlineData("content/\\\\server\\share")]
     public async Task ADotSegment_AnswersNotFound_NeverListsOutsideTheRoot(string path)
     {
         var response = await Read(path, TestContext.Current.CancellationToken);
         Output.WriteLine($"{path}: error={response.Error} items={string.Join(", ", Names(response))}");
         response.Error.Should().Contain("not found in collection 'content'");
         Names(response).Should().BeEmpty("nothing outside (or beside) the content root is listed");
+    }
+
+    /// <summary>
+    /// 🛡️ Review of #9645: a RAW drive spelling never reaches <c>HandleContentPath</c> at all — the
+    /// reference parser reads the colon and the request is refused before any store is asked. Either way
+    /// it answers an error and lists nothing; the percent-encoded and UNC spellings, which do reach the
+    /// guard, are in the theory above.
+    /// </summary>
+    [Theory(Timeout = 60_000)]
+    [InlineData("content/C:\\Windows")]
+    [InlineData("content/C:")]
+    [InlineData("content/reports/C:/Windows")]
+    public async Task ARawDriveSpelling_IsRefused_NeverListsOutsideTheRoot(string path)
+    {
+        var response = await Read(path, TestContext.Current.CancellationToken);
+        Output.WriteLine($"{path}: error={response.Error} items={string.Join(", ", Names(response))}");
+        response.Error.Should().NotBeNull();
+        Names(response).Should().BeEmpty("nothing outside the content root is listed");
     }
 
     [Fact(Timeout = 60_000)]

@@ -4557,13 +4557,9 @@ public static class DataExtensions
         if (string.IsNullOrEmpty(remainingPath))
             return ListCollectionItems(hub, DefaultContentCollectionName, "/");
 
-        // 🛡️ A "." or ".." segment is never a content key (review of #9645): a store that combines
-        // the remainder onto its root (FileSystem) would otherwise list or read OUTSIDE the
-        // collection — `content/..` listed the parent of the content root through the folder arm.
-        // It answers exactly as an absent key does. A backslash is a separator to Path.Combine on
-        // Windows, and a percent-encoded dot may be decoded by a store, so both are judged on the
-        // decoded remainder split on either separator — never on the raw '/' segments alone.
-        if (Uri.UnescapeDataString(remainingPath).Split('/', '\\').Any(segment => segment is "." or ".."))
+        // 🛡️ A remainder that escapes the content root is never a content key (review of #9645).
+        // It answers exactly as an absent key does.
+        if (EscapesContentRoot(remainingPath))
             return Observable.Return(new GetDataResponse(null, 0)
             {
                 Error = $"File '{remainingPath}' not found in collection '{DefaultContentCollectionName}'"
@@ -4602,6 +4598,29 @@ public static class DataExtensions
                 ? Observable.Return(defaultResult)
                 : ReadFileOrListFolder(hub, namedCollection, namedFile, numberOfRows)
                     .Select(namedResult => namedResult.Error == null ? namedResult : defaultResult));
+    }
+
+    /// <summary>
+    /// 🛡️ Whether a content remainder would make a store that combines it onto its root (FileSystem:
+    /// <c>Path.Combine(basePath, path.TrimStart('/'))</c>) read or list OUTSIDE the collection (review of
+    /// #9645). Two shapes do: a <c>.</c> or <c>..</c> segment (<c>content/..</c> listed the parent of the
+    /// content root through the folder arm), and a segment that is a ROOT — a drive (<c>C:</c>,
+    /// <c>C:\Windows</c>) or a UNC/backslash root (<c>\\server\share</c>) — which <c>Path.Combine</c>
+    /// returns verbatim on Windows, discarding the base. A backslash is a separator to <c>Path.Combine</c>
+    /// on Windows and a store may percent-decode, so the DECODED remainder is judged, split on either
+    /// separator; and the rooted shapes are matched literally rather than by <c>Path.IsPathRooted</c>, so
+    /// the answer is the same on every OS the mesh runs on.
+    /// </summary>
+    internal static bool EscapesContentRoot(string remainingPath)
+    {
+        var decoded = Uri.UnescapeDataString(remainingPath);
+        if (decoded.Split('/', '\\').Any(segment => segment is "." or ".."))
+            return true;
+        // Every '/'-segment is a path a store may combine onto its root (the whole remainder, or the
+        // file after a named collection), so a root at the start of ANY of them escapes.
+        return decoded.Split('/').Any(segment =>
+            segment.StartsWith('\\')
+            || (segment.Length >= 2 && char.IsAsciiLetter(segment[0]) && segment[1] == ':'));
     }
 
     /// <summary>
