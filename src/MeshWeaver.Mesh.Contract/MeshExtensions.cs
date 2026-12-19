@@ -3277,7 +3277,15 @@ public static class MeshExtensions
                 // that residue as "the partition is fine", so the one seam that re-heals
                 // partitions skipped the only partitions that actually needed healing — a ghost
                 // root can be neither read, nor created ("already exists"), nor routed to.
-                var rootUsable = IsUsableRoot(t.root.Node);
+                //
+                // 🚨 …but a root SERVED by a static node provider is configuration, never residue
+                // (#9626). The create path refuses every write at a path a static provider claims
+                // (FindServedStaticNode → "static/durable claim collision"), so a heal there can
+                // never land: it only costs a round trip and a Warning that names the wrong path
+                // and the wrong cure. `ApiToken` is the case of record — its static NodeType node
+                // carries neither NodeType nor Content, so every token-index write tried to heal it.
+                var rootUsable = IsUsableRoot(t.root.Node)
+                    || (t.root.Node is not null && !t.root.Durable);
                 // For a System / unattributed creator there is no per-creator grant to ensure.
                 var grantExists = !isRealCreator || t.grant is not null;
                 if (rootUsable && grantExists)
