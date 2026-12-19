@@ -658,7 +658,7 @@ public static class PrebuiltBundleRetentionLease
         {
             var started = watch.Where(stop => stop is null).Take(1).SelectMany(_ => pass);
             var cancelled = watch.Where(stop => stop is not null).Take(1).SelectMany(stop => Observable.Throw<TResult>(stop!));
-            return started.Publish(running => running.Merge(cancelled.TakeUntil(running.LastOrDefaultAsync())));
+            return started.Publish(running => running.MergeInline(cancelled.TakeUntil(running.LastOrDefaultAsync())));
         });
 
     /// <summary>
@@ -675,7 +675,7 @@ public static class PrebuiltBundleRetentionLease
         IObservable<PrebuiltBundleRetentionLeaseState?> live, long stampedClaim, long generation)
         => live.Publish(shared => Lost(shared, stampedClaim, generation)
             .Select(stop => (OperationCanceledException?)stop)
-            .Merge(shared
+            .MergeInline(shared
                 .Where(lease => IsHeldBy(lease, stampedClaim, generation))
                 .Take(1)
                 .Select(_ => (OperationCanceledException?)null)

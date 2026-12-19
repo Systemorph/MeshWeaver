@@ -80,7 +80,7 @@ public static class ProfileSectionsExtensions
                 .Defer(() => provider(host, ctx))
                 // Seeded so CombineLatest renders the page at once instead of stalling on the
                 // slowest provider (the node menu does the same).
-                .StartWith(NoSections)
+                .StartWithInline(NoSections)
                 .Catch<IReadOnlyList<ProfileSectionDefinition>, Exception>(
                     _ => Observable.Return<IReadOnlyList<ProfileSectionDefinition>>([])))
             .ToList();
@@ -89,7 +89,7 @@ public static class ProfileSectionsExtensions
         // module compiled from mesh content, which cannot reach this hub's configuration. Added
         // unconditionally and read LIVE, so a newly declared section appears without a recycle.
         streams.Add(ContributedProfileSections(host)
-            .StartWith(NoSections)
+            .StartWithInline(NoSections)
             .Catch<IReadOnlyList<ProfileSectionDefinition>, Exception>(
                 _ => Observable.Return<IReadOnlyList<ProfileSectionDefinition>>([])));
 

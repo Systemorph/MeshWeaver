@@ -428,7 +428,7 @@ public class ContentService : IContentService
     /// <inheritdoc />
     public IObservable<ContentCollection> GetCollections()
         => collections.Values.ToArray()
-            .Merge()
+            .MergeInline()
             .Where(c => c is not null)
             .Select(c => c!);
 

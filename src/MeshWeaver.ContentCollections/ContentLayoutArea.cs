@@ -389,7 +389,7 @@ public static class ContentLayoutArea
         if (host.Hub.ServiceProvider.GetService<IFileActionSource>() is not { } source)
             return view;
         var actions = source.For(host, host.Hub.Address.ToString(), collectionName, filePath)
-            .StartWith((IReadOnlyList<FileAction>)[]);
+            .StartWithInline((IReadOnlyList<FileAction>)[]);
         return view.CombineLatest(actions, (content, list) => FileActionControls.Row(list) is { } row
             ? (UiControl?)Controls.Stack.WithWidth("100%").WithVerticalGap(8).WithView(row).WithView(content)
             : content);

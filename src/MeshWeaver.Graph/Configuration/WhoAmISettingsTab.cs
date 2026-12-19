@@ -88,8 +88,8 @@ public static class WhoAmISettingsTab
         // Every input stays LIVE — the admin verdict included — so the rows are recomputed on each
         // emission: a grant revoked while the page is open turns "Yes" back into "No".
         var isAdmin = AdminAppNodeType.LiveAdminVerdict(hub, session.UserId);
-        var ownPartition = hub.GetEffectivePermissions(session.UserId, session.UserId).StartWith(Permission.None);
-        var adminPartition = hub.GetEffectivePermissions(AdminAppNodeType.Path, session.UserId).StartWith(Permission.None);
+        var ownPartition = hub.GetEffectivePermissions(session.UserId, session.UserId).StartWithInline(Permission.None);
+        var adminPartition = hub.GetEffectivePermissions(AdminAppNodeType.Path, session.UserId).StartWithInline(Permission.None);
 
         return stack.WithView((h, _) => isAdmin
             .CombineLatest(ownPartition, adminPartition,

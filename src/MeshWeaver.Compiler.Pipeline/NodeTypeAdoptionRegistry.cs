@@ -5,6 +5,7 @@ using System.Reactive.Concurrency;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using MeshWeaver.Mesh;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Graph.Configuration;
 
@@ -127,14 +128,14 @@ public sealed class NodeTypeAdoptionRegistry
     /// </summary>
     /// <param name="nodeTypePath">The NodeType's mesh path.</param>
     public IObservable<Unit> WhenClear(string nodeTypePath) =>
-        Observable.Defer(() => Observable
+        Observable.Defer(() => InlineRxOperators
             // 🚨 SUBSCRIBE FIRST, THEN RE-CHECK — never the other way round. Testing IsReserved and
             // only then subscribing loses a release that lands in between, and the caller pays the
             // FULL wait budget for a reservation that is already gone: a 30-second stall per type,
             // which in a tree of hundreds is the whole job. Merge subscribes its sources in order,
             // so the deferred re-check runs after the subject subscription is live and one of the
             // two legs is guaranteed to answer.
-            .Merge(
+            .MergeInline(
                 released
                     .Where(path => string.Equals(path, nodeTypePath, StringComparison.OrdinalIgnoreCase))
                     .Where(_ => !IsReserved(nodeTypePath))
@@ -378,8 +379,8 @@ public sealed class NodeTypeAdoptionRegistry
     /// subscribe-then-re-check ordering as <see cref="WhenClear"/>, for the same reason.
     /// </summary>
     public IObservable<Unit> WhenBootSeedingClear() =>
-        Observable.Defer(() => Observable
-            .Merge(
+        Observable.Defer(() => InlineRxOperators
+            .MergeInline(
                 bootSeedingReleased.Where(_ => !IsBootSeeding),
                 Observable.Defer(() => IsBootSeeding
                     ? Observable.Empty<Unit>()

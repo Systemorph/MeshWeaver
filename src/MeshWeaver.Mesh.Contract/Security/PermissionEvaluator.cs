@@ -347,7 +347,7 @@ internal static partial class PermissionEvaluator
                     : Observable.Return(rolePermsValue).CombineLatest(
                         customRoleIds
                             .Select(id => GetRole(cache, options, id, roleScopes.GetValueOrDefault(id), services.RoleAmbiguity).Select(r => (Id: id, Role: r)))
-                            .Merge()
+                            .MergeInline()
                             // 🔒 Role.IsInheritable: a role declared isInheritable:false confers its
                             // permissions only where it was assigned, never on a descendant.
                             .Where(x => ConfersAt(x.Role, x.Id, localRoleIds))
@@ -555,7 +555,7 @@ internal static partial class PermissionEvaluator
                     return Observable.Return((Locked: false, Held: false));
                 return candidates
                     .Select(id => GetRole(services.Cache, services.Options, id, state.RoleScopes.GetValueOrDefault(id), services.RoleAmbiguity).Select(role => ConfersAt(role, id, state.LocalRoleIds)))
-                    .Merge()
+                    .MergeInline()
                     .Any(confers => confers)
                     .Select(held => (Locked: false, Held: held));
             })

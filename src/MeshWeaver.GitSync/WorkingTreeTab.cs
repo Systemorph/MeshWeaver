@@ -70,7 +70,7 @@ public static class WorkingTreeTab
             .DistinctUntilChanged()
             .Select(show => show ? (IReadOnlyList<SettingsMenuItemDefinition>)new[] { tab } : none)
             .Catch<IReadOnlyList<SettingsMenuItemDefinition>, Exception>(_ => Observable.Return(none))
-            .StartWith(none);
+            .StartWithInline(none);
     }
 
     internal static string SpaceRootPath(string? path) =>
@@ -104,7 +104,7 @@ public static class WorkingTreeTab
         // Everything depends on the Space's connected repo (RepositoryUrl + Branch) from the GitHub-Sync config.
         stack = stack.WithView((h, _) => sync.WatchConfig(spacePath)
             .Select(cfg => (UiControl?)BuildWorkspace(workingTrees, userId, GitSyncLine.Effective(host.Hub.ServiceProvider, cfg), host.ViewerLocale()))
-            .StartWith((UiControl?)GitSyncViews.Hint(host.Localize("ui.gitSync.loadingRepoSettings"))));
+            .StartWithInline((UiControl?)GitSyncViews.Hint(host.Localize("ui.gitSync.loadingRepoSettings"))));
 
         // Result/status line.
         stack = stack.WithView((h, _) => h.NoticeView(ResultId));
@@ -146,7 +146,7 @@ public static class WorkingTreeTab
                 .Select(s => (UiControl?)StatusView(s, h.ViewerLocale()))
                 .Catch<UiControl?, Exception>(_ => Observable.Return((UiControl?)GitSyncViews.Hint(
                     LocalizationCatalog.Get("ui.gitSync.workspace.notCheckedOut", locale)))))
-            .StartWith(GitSyncViews.Hint("…")));
+            .StartWithInline(GitSyncViews.Hint("…")));
 
         // File filter.
         stack = stack.WithView(new TextFieldControl(new JsonPointerReference(""))
@@ -158,16 +158,16 @@ public static class WorkingTreeTab
         stack = stack.WithView((h, _) => h.Stream.GetDataStream<string>(RefreshId)
             .SelectMany(_ => wt.ListFiles(userId, repoSlug)
                 .Catch<IReadOnlyList<string>, Exception>(_ => Observable.Return((IReadOnlyList<string>)Array.Empty<string>())))
-            .CombineLatest(h.Stream.GetDataStream<string>(FilterId).StartWith(""), (files, filter) => (files, filter))
+            .CombineLatest(h.Stream.GetDataStream<string>(FilterId).StartWithInline(""), (files, filter) => (files, filter))
             .Select(x => (UiControl?)BuildFileList(wt, userId, repoSlug, x.files, x.filter, locale))
-            .StartWith((UiControl?)GitSyncViews.Hint(LocalizationCatalog.Get("ui.gitSync.workspace.loadingFiles", locale))));
+            .StartWithInline((UiControl?)GitSyncViews.Hint(LocalizationCatalog.Get("ui.gitSync.workspace.loadingFiles", locale))));
 
         // Editor pane for the selected file (re-renders when a different file is opened).
         stack = stack.WithView((h, _) => h.Stream.GetDataStream<string>(SelectedFileId)
             .Select(path => (UiControl?)(string.IsNullOrEmpty(path)
                 ? GitSyncViews.Hint(LocalizationCatalog.Get("ui.gitSync.workspace.selectFile", locale))
                 : BuildEditorPane(wt, userId, repoSlug, branch, path, locale)))
-            .StartWith((UiControl?)GitSyncViews.Hint(LocalizationCatalog.Get("ui.gitSync.workspace.selectFile", locale))));
+            .StartWithInline((UiControl?)GitSyncViews.Hint(LocalizationCatalog.Get("ui.gitSync.workspace.selectFile", locale))));
 
         return stack;
     }

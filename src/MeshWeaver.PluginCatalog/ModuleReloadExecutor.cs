@@ -78,7 +78,7 @@ public static class ModuleReloadExecutor
             // node write accompanies it. Hot and non-replaying, hence the StartWith.
             .SelectMany(_ => hub.ServiceProvider.GetService<IClusterMembershipFeed>() is { } feed
                 ? hub.GetWorkspace().GetMeshNodeStream()
-                    .CombineLatest(feed.Changes.StartWith(0L), (node, _) => node)
+                    .CombineLatest(feed.Changes.StartWithInline(0L), (node, _) => node)
                 : hub.GetWorkspace().GetMeshNodeStream())
             .Select(node => run.Step(node))
             .Concat()
@@ -685,7 +685,7 @@ public sealed class ModuleReloadAgent
         // CQRS-sanctioned shape), never a point read. No commit is announced, so no version floor.
         var open = started.SelectMany(_ => OpenRequests(meshHub)).SelectMany(paths => paths)
             .Select(path => (Path: path, Committed: 0L));
-        meshHub.RegisterForDisposal(started.SelectMany(_ => heard).Merge(open)
+        meshHub.RegisterForDisposal(started.SelectMany(_ => heard).MergeInline(open)
             .Select(heardOf => Handle(meshHub, heardOf.Path, logger, heardOf.Committed)
                 .Catch((Exception ex) =>
                 {

@@ -3,6 +3,7 @@ using System.Reactive.Subjects;
 using MeshWeaver.Data;
 using MeshWeaver.Layout;
 using MeshWeaver.Layout.Composition;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Mesh;
 
@@ -39,7 +40,7 @@ public static class UiActionContextProgressExtensions
                 .Select(node => node.ContentAs<ActivityLog>(hub.JsonSerializerOptions))
                 .Where(log => log is not null)
                 .Select(log => FromActivity(context.Host, activityPath, log!))
-                .Merge(cancelFailed),
+                .MergeInline(cancelFailed),
             followThroughCancel: true);
     }
 

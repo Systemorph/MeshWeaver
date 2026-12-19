@@ -7,6 +7,7 @@ using MeshWeaver.Data;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Hosting.Persistence;
 
@@ -251,7 +252,7 @@ internal sealed class MonotonicWriteGuardStorageAdapter(
             .Select(_ => (MeshNode?)null);
 
         if (resolution.IsLatestUnchanged)   // nothing salvageable — the durable row already IS the answer
-            return Observable.Return<MeshNode?>(latest).Merge(traceRecorded);
+            return Observable.Return<MeshNode?>(latest).MergeInline(traceRecorded);
 
         Observe(resolution.Node);
         return inner.Write(resolution.Node, options)
@@ -268,7 +269,7 @@ internal sealed class MonotonicWriteGuardStorageAdapter(
                 }
                 return written ?? resolution.Node;
             })
-            .Merge(traceRecorded);
+            .MergeInline(traceRecorded);
     }
 
     private static string Describe(System.Collections.Immutable.ImmutableList<string> members)

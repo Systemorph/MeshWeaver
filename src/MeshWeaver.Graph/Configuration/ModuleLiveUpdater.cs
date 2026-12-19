@@ -651,7 +651,7 @@ public sealed class ModuleLiveUpdater : IDisposable
         hubs.Count == 0
             ? Observable.Return(Unit.Default)
             : hubs.Select(h => h.RunLevelChanged.LastOrDefaultAsync().Select(_ => Unit.Default))
-                .Merge()
+                .MergeInline()
                 .LastOrDefaultAsync()
                 .Select(_ => Unit.Default);
 
@@ -661,7 +661,7 @@ public sealed class ModuleLiveUpdater : IDisposable
         hubs.Count == 0
             ? Observable.Return(Unit.Default)
             : hubs.Select(h => h.DisposalCompleted.LastOrDefaultAsync())
-                .Merge()
+                .MergeInline()
                 .LastOrDefaultAsync()
                 .Select(_ => Unit.Default);
 
