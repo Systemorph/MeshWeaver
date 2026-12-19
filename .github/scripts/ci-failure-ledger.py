@@ -98,6 +98,8 @@ DEFAULT_REOPEN_WINDOW_DAYS = 7
 # reopens. 1 restores the old rule. Read from LEDGER_REOPEN_AFTER_REDS / --reopen-after-reds.
 DEFAULT_REOPEN_AFTER_REDS = 2
 DEBOUNCED_TRIGGERS = ("push", "workflow_run")
+RUNS_PAGE = 100                  # one Actions page: the most completed runs a count is proven from
+MAX_REOPEN_AFTER_REDS = 20       # a threshold one page can always prove, cancelled runs included
 MAX_LEDGER_ENTRIES = 40          # ~500 bytes an entry; GitHub caps a body at 65,536 characters
 LEDGER_MARK = "<!-- ci-main-red ledger -->"  # the ownership mark: only an issue carrying it is ours
 FORBIDDEN_LABEL = "ci-failure"               # CD's label; the ledger never files under it
@@ -441,9 +443,12 @@ def decide(outcome: str, matching: list[Issue], now: datetime, reopen_window_day
     return Verdict("create", None, "no ledger is open or recently closed — filing a fresh one")
 
 
-def count_consecutive_reds(runs: list[dict], run_id: str, created_at: str, limit: int) -> int:
+def count_consecutive_reds(runs: list[dict], run_id: str, created_at: str, limit: int,
+                           page_full: bool = False) -> int:
     """Pure half of `GitHub.consecutive_reds`: 1 (this red run) + the reds among `runs` created before
-    `created_at`, newest first, stopping at the first green or at `limit`."""
+    `created_at`, newest first, stopping at the first green or at `limit`. When the page ran out
+    before either — and it was a FULL page, so older runs exist that it did not show — the count is
+    not provable and this is Red: the caller then reopens rather than hold a red it cannot measure."""
     me = _parse_iso(created_at)
     earlier = sorted((r for r in runs
                       if str(r.get("id")) != str(run_id) and r.get("status") == "completed"
@@ -459,6 +464,10 @@ def count_consecutive_reds(runs: list[dict], run_id: str, created_at: str, limit
         if conclusion in FAILED_CONCLUSIONS or conclusion == "startup_failure":
             reds += 1
         # cancelled / skipped / neutral / action_required: no verdict about main — passed over
+    else:
+        if page_full and reds < limit:
+            raise Red(f"one page of {len(runs)} completed runs held {reds} red(s) and no green — the "
+                      f"consecutive-red count cannot be proven from it")
     return reds
 
 
@@ -814,13 +823,14 @@ class GitHub:
 
     def consecutive_reds(self, run_id: str, limit: int) -> int:
         """How many completed runs of this run's workflow on its branch were red in a row, ending with
-        this (still running, red) one: 1 + the reds among the newest completed runs CREATED BEFORE it,
+        this red one (still running for a `push` lane inside the workflow, already completed for a
+        `workflow_run` lane — the id and strictly-earlier filters cover both): 1 + the reds among the newest completed runs CREATED BEFORE it,
         up to the first green. Runs still in progress and cancelled/skipped runs say nothing about the
         commit and are passed over. Stops counting at `limit`."""
         _, me = self.call("GET", f"actions/runs/{run_id}")
         if not isinstance(me, dict) or not me.get("workflow_id") or not me.get("created_at"):
             raise Red(f"actions/runs/{run_id} named no workflow_id/created_at")
-        params = {"status": "completed", "per_page": 30}
+        params = {"status": "completed", "per_page": RUNS_PAGE}
         if me.get("head_branch"):
             params["branch"] = me["head_branch"]
         if me.get("event"):
@@ -829,7 +839,8 @@ class GitHub:
         runs = (data or {}).get("workflow_runs") if isinstance(data, dict) else None
         if not isinstance(runs, list):
             raise Red(f"actions/workflows/{me['workflow_id']}/runs answered no workflow_runs list")
-        return count_consecutive_reds(runs, str(run_id), me["created_at"], limit)
+        return count_consecutive_reds(runs, str(run_id), me["created_at"], limit,
+                                      page_full=len(runs) >= RUNS_PAGE)
 
     def failed_jobs_of_run(self, run_id: str) -> tuple[dict, ...]:
         """{name, url, step, neverStarted} for every job of the run that concluded failure/timed_out."""
@@ -1292,6 +1303,9 @@ def main(argv: list[str]) -> int:
                 raise Red(f"--{name} is empty — the lane's inputs are incomplete")
         failed_jobs = parse_failed_jobs(a.failed_jobs)
         taxonomy(a.severity)                 # refused BEFORE any write, like a malformed failed-jobs
+        if not 1 <= a.reopen_after_reds <= MAX_REOPEN_AFTER_REDS:
+            raise Red(f"--reopen-after-reds must be 1..{MAX_REOPEN_AFTER_REDS}, got {a.reopen_after_reds} — a "
+                      "threshold one page of runs cannot prove would hold every red and never reopen")
         now = datetime.now(timezone.utc)
         gh = GitHub(a.repo, token)
 
@@ -1587,6 +1601,13 @@ def self_test() -> int:
           count_consecutive_reds([wr(1, 5, "failure"), wr(2, 8, None, "in_progress"), wr(3, 9, "cancelled"),
                                   wr(4, 12, "timed_out"), wr(5, 15, "success"), wr(6, 20, "failure"),
                                   wr(7, -5, "failure"), wr(9, 0, "failure")], "9", me_at, 9) == 3)
+    try:
+        count_consecutive_reds([wr(i, i, "cancelled") for i in range(1, 101)], "999", me_at, 2, page_full=True)
+        check("🔁 count: a FULL page of no green and too few reds is NOT MEASURED (Red -> reopen), never a hold", False)
+    except Red:
+        check("🔁 count: a FULL page of no green and too few reds is NOT MEASURED (Red -> reopen), never a hold", True)
+    check("🔁 count: a short page that ran out is the whole history — counted as read",
+          count_consecutive_reds([wr(1, 1, "cancelled")], "999", me_at, 2) == 1)
     check("🔁 count: stops at the limit",
           count_consecutive_reds([wr(i, i, "failure") for i in range(1, 10)], "99", me_at, 2) == 2)
 
