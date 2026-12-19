@@ -1729,6 +1729,10 @@ The `get` also activates the request's hub. Read `status` (`Running` → `Done`,
 store did not report it, and is never read as "all"), `tokensRead`, and `complete` / `incomplete`. A
 result whose `complete` is false is a FLOOR. The sweep reads `nodeType:ApiToken partitions:all` and,
 because a declared fan-out never enumerates the system schemas, the Admin partition on its own anchor.
+Every record an index row points at that no listing returned is then read BY PATH, as the verdict
+reads it (#8950): a listing never returns a node at a satellite path (`_Comment`, `_Thread`, …), and
+the verdict follows an index row's `tokenPath` wherever it points. A target that cannot be read is
+named in `incomplete`, never skipped.
 
 Pinned by `TokenPrincipalAuditTest` (a mismatching token is listed, a matching one is not, no hash in
 the report; a platform admin's request runs, an ordinary user's is refused).

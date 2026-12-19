@@ -218,6 +218,25 @@ public record GitHubSyncConfig
     public bool LastAttemptWasFinal { get; init; }
 
     /// <summary>
+    /// 🚨 <b>The <see cref="Ignore"/> set the last import that LANDED applied</b>
+    /// (<c>GitHubSyncService.IgnoreFingerprint</c>; MeshWeaver#8953).
+    ///
+    /// <para>An Ignore pattern added after an import retires the nodes the sync imported under it
+    /// (#7611) — but only an import that EVALUATES them can retire them. On a repository carrying
+    /// <c>manifest.lock</c>, an Ignore-only edit leaves every module hash unchanged, so every module
+    /// was judged Unchanged: the import was a no-op (or held the modules' roots), and nothing under
+    /// the new pattern ever left. When the current Ignore set differs from this one the next import
+    /// RECONCILES (every module re-evaluated, the git-diff scope off, every conflict protection kept),
+    /// once; a landed import then records the set it applied, and later pushes are judged by module
+    /// hash again. Absent on a source whose last import predates this field — which reconciles
+    /// nothing (the cheap direction) and records the set on its next landed import.</para>
+    ///
+    /// <para>Set by the sync operation; not user-editable.</para>
+    /// </summary>
+    [Browsable(false)]
+    public string? LastImportedIgnoreFingerprint { get; init; }
+
+    /// <summary>
     /// 🚨 <b>The CONFIGURATION the attempt at <see cref="LastAttemptedCommitSha"/> read under</b>
     /// (<c>GitHubSyncService.SourceFingerprint</c>) — the third member of the attempt pair, and the
     /// one that makes "final" mean what it says (issue #4499).
