@@ -1281,16 +1281,27 @@ public static class ShippedPrebuiltBundles
             // so the IoPool work and every stamp write are still issued as System.
             return accessService.RunAsSystem(
                     () => pool
-                        // The listing and each bundle's manifest in one blocking leaf: the manifests
+                        // The listing, then each bundle's manifest, in one blocking leaf: the manifests
                         // decide which entries a newer bundle supersedes (#7878) and are handed on, so
-                        // each manifest is still read once per pass.
-                        .InvokeBlocking(ct => WithManifests(enumerateBundles(ct), logger, ct))
-                        .SelectMany(read =>
+                        // each manifest is still read once per pass. The listing's end is stamped
+                        // BEFORE the manifest reads, so those reads stay in the bundle-pass phase
+                        // where they were timed before.
+                        .InvokeBlocking(ct =>
                         {
+                            var listed = enumerateBundles(ct);
+                            var listedAt = DateTimeOffset.UtcNow;
+                            return (Read: WithManifests(listed, logger, ct), ListedAt: listedAt);
+                        })
+                        .SelectMany(pass =>
+                        {
+                            var read = pass.Read;
                             var bundles = read.Select(r => r.Bundle).ToList();
+                            // First wins on a repeated path — a walk that lists a bundle twice keeps
+                            // seeding it twice, as before, instead of faulting the pass.
                             var manifests = read
                                 .Where(r => r.Manifest is not null)
-                                .ToDictionary(r => r.Bundle, r => r.Manifest, StringComparer.Ordinal);
+                                .GroupBy(r => r.Bundle, StringComparer.Ordinal)
+                                .ToDictionary(g => g.Key, g => g.First().Manifest, StringComparer.Ordinal);
                             var superseded = SupersededEntries(read);
                             if (!superseded.IsEmpty)
                                 logger?.LogInformation(
@@ -1301,7 +1312,7 @@ public static class ShippedPrebuiltBundles
                             // 🚨 The two phases are timed APART: the share walk that LISTS the bundles
                             // and the pass that JUDGES them have different costs and different
                             // fixes, and one total hid which one ate a pod's boot for two releases.
-                            var listedAt = DateTimeOffset.UtcNow;
+                            var listedAt = pass.ListedAt;
                             if (bundles.Count == 0)
                             {
                                 logger?.LogDebug(
@@ -1450,7 +1461,7 @@ public static class ShippedPrebuiltBundles
     /// sync reconciler as if the type's own source were behind. This rule takes such an entry out
     /// of the pass before it is attempted.
     ///
-    /// <para>Superseded means: ANOTHER bundle that states a framework identity names the same node
+    /// <para>Superseded means: ANOTHER bundle that states the SAME framework identity names the same node
     /// path at a STRICTLY newer module version (<see cref="Plugin.Packaging.BundleReader.Manifest.ModuleVersionOf"/>).
     /// An entry whose version, or every rival's, cannot be read is never superseded — unknown is
     /// not older — and equal versions keep both, exactly as before. Pure: it reads only the
@@ -1466,15 +1477,19 @@ public static class ShippedPrebuiltBundles
             .Where(m => m.Manifest is { Assemblies: not null } man && !string.IsNullOrWhiteSpace(man.FrameworkMvid))
             .SelectMany(m => m.Manifest!.Assemblies!
                 .Where(a => !string.IsNullOrEmpty(a.NodePath))
-                .Select(a => (m.Bundle, a.NodePath, Version: ComparableModuleVersion(m.Manifest.ModuleVersionOf(a)))))
+                .Select(a => (m.Bundle, a.NodePath, Identity: m.Manifest.FrameworkMvid!,
+                    Version: ComparableModuleVersion(m.Manifest.ModuleVersionOf(a)))))
             .ToList();
+        // Only a rival of the SAME framework identity supersedes: bundles of different identities
+        // are judged by different gates (the cross-identity fallback, a misplaced bundle), so one
+        // can never decide the other is not worth attempting.
         var newest = stated
             .Where(e => e.Version is not null)
-            .GroupBy(e => e.NodePath, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.Max(e => e.Version)!, StringComparer.OrdinalIgnoreCase);
+            .GroupBy(e => (Path: e.NodePath.ToUpperInvariant(), e.Identity))
+            .ToDictionary(g => g.Key, g => g.Max(e => e.Version)!);
         return stated
             .Where(e => e.Version is not null
-                && newest.TryGetValue(e.NodePath, out var top) && e.Version < top)
+                && newest.TryGetValue((e.NodePath.ToUpperInvariant(), e.Identity), out var top) && e.Version < top)
             .GroupBy(e => e.Bundle, StringComparer.Ordinal)
             .ToImmutableDictionary(
                 g => g.Key,

@@ -67,6 +67,13 @@ public class ASupersededBundleEntryIsNotSeededTest(ITestOutputHelper output) : M
         ShippedPrebuiltBundles.SupersededEntries([("a.zip", null), ("b.zip", Manifest("2.0.0", "T/X"))])
             .Should().BeEmpty("an unreadable manifest supersedes nothing and is superseded by nothing");
         ShippedPrebuiltBundles.SupersededEntries(
+            [("a.zip", Manifest("1.0.0", "T/X")),
+             ("b.zip", Manifest("2.0.0", "T/X") with { FrameworkMvid = "identity-b" })])
+            .Should().BeEmpty("a rival of ANOTHER framework identity is judged by another gate and supersedes nothing");
+        ShippedPrebuiltBundles.SupersededEntries(
+            [("a.zip", Manifest("1.0.0", "T/X")), ("a.zip", Manifest("1.0.0", "T/X")), ("b.zip", Manifest("2.0.0", "T/X"))])
+            .Should().ContainKey("a.zip", "control: a bundle listed twice is still judged, and the rule does not fault");
+        ShippedPrebuiltBundles.SupersededEntries(
             [("a.zip", Manifest("1.0.0", "T/X")), ("b.zip", Manifest("1.0.1-ci.5", "T/X"))])
             .Should().ContainKey("a.zip", "control: a pre-release suffix still reads as its numeric version");
     }
@@ -142,7 +149,7 @@ public class ASupersededBundleEntryIsNotSeededTest(ITestOutputHelper output) : M
         }
         finally
         {
-            try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+            try { Directory.Delete(dir, recursive: true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
     }
 }
