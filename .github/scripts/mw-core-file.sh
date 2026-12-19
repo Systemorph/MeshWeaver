@@ -93,5 +93,12 @@ if [ ! -f "$root/.fetched" ]; then
   git -C "$root" update-ref refs/mw-core/at FETCH_HEAD
   : > "$root/.fetched"
 fi
-git -C "$root" show "refs/mw-core/at:$path" \
+# The fetch is blob-less: the TREE is local, the file's bytes are fetched on first read. So the two
+# questions are asked apart (#9262 family, measured 2026-12-19 on two review-answered reds): does the
+# path exist at the fetched commit (a tree lookup, no network) — and could its bytes be read. A lazy
+# blob fetch that timed out used to be reported as "does not exist … not infrastructure", a pin
+# defect that was not there.
+git -C "$root" rev-parse --verify -q "refs/mw-core/at:$path" >/dev/null \
   || { echo "mw-core-file: '$path' does not exist at '$ref' of Systemorph/MeshWeaver (the ref WAS fetched, so this is a pin older than the file, not infrastructure)" >&2; exit 3; }
+git -C "$root" show "refs/mw-core/at:$path" \
+  || { echo "mw-core-file: INFRASTRUCTURE — '$path' exists at '$ref' of Systemorph/MeshWeaver but its bytes could not be fetched (git's own line above names why: a network failure, GitHub refusing or throttling the read). This is not a fault in the caller's code or its pin." >&2; exit 1; }
