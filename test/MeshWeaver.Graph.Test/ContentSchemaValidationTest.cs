@@ -43,6 +43,7 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
     private const string RequiredType = "SchemaRequired";
     private const string BufferedType = "SchemaBuffered";
     private const string CompiledType = "SchemaCompiled";
+    private const string SelfRefusingType = "SchemaSelfRefusing";
 
     /// <summary>The declared content shape of the NodeType under test.</summary>
     public record SchemaGuardedContent
@@ -85,6 +86,31 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
         public IDictionary<string, JsonElement>? UnknownMembers { get; init; }
     }
 
+    /// <summary>
+    /// <see cref="Markdown.MarkdownContent"/>'s exact contract, member for member (#9252): NO
+    /// <c>required</c> member, a <c>[JsonExtensionData]</c> buffer, and an
+    /// <see cref="System.Text.Json.Serialization.IJsonOnDeserialized"/> hook that REFUSES to bind a
+    /// payload carrying no <see cref="Body"/> but a stray member — the body may be under it, so an
+    /// empty instance over it would hide the text. Content of that shape is stored and then reads as
+    /// no record at all.
+    /// </summary>
+    public record SelfRefusingContent : System.Text.Json.Serialization.IJsonOnDeserialized
+    {
+        /// <summary>The body — optional, as <c>MarkdownContent.Content</c> is since #5736.</summary>
+        public string? Body { get; init; }
+
+        /// <summary>Round-trip buffer for members this shape does not declare.</summary>
+        [System.Text.Json.Serialization.JsonExtensionData]
+        public IDictionary<string, JsonElement>? UnknownMembers { get; init; }
+
+        void System.Text.Json.Serialization.IJsonOnDeserialized.OnDeserialized()
+        {
+            if (Body is null && UnknownMembers is { Count: > 0 } stray
+                && stray.Keys.Any(k => !k.StartsWith('$')))
+                throw new JsonException("no 'body' but undeclared members — not bound as an empty document");
+        }
+    }
+
     /// <inheritdoc />
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
         => base.ConfigureMesh(builder)
@@ -99,6 +125,12 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
                 Name = "Schema Required",
                 HubConfiguration = config => config
                     .AddMeshDataSource(source => source.WithContentType<RequiredMemberContent>())
+            },
+            new MeshNode(SelfRefusingType)
+            {
+                Name = "Schema Self-Refusing",
+                HubConfiguration = config => config
+                    .AddMeshDataSource(source => source.WithContentType<SelfRefusingContent>())
             },
             new MeshNode(BufferedType)
             {
@@ -364,6 +396,70 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
             .Where(n => n is not null).FirstAsync().Timeout(60.Seconds())
             .Await(TestContext.Current.CancellationToken);
         stored.Content.Should().NotBeNull("the write must have landed with its content");
+    }
+
+    // ── Systemorph/MeshWeaver#9252: a buffered type that refuses its own bind ──────────────────
+
+    /// <summary>
+    /// 🚨 THE #9252 SHAPE: <c>{"markdown":"…"}</c> created on a type with
+    /// <see cref="Markdown.MarkdownContent"/>'s contract. The round-trip buffer used to exempt the
+    /// declared-member rule outright, although the type's own <c>OnDeserialized</c> refuses to bind
+    /// this payload — so the create answered Created and the node had no readable body from version 1
+    /// (an agent-created page exported as a PDF whose only text was the page number).
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task Create_OnABufferedTypeThatRefusesItsOwnBind_IsRefused_NamingTheMember()
+    {
+        var id = NewId();
+
+        var failure = await Record.ExceptionAsync(() =>
+            MeshService.CreateNode(Of(SelfRefusingType, id, """{"markdown":"# a whole document"}"""))
+                .Take(1).Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken));
+
+        failure.Should().NotBeNull(
+            "content the bound type itself refuses to bind is stored verbatim and then reads as a node "
+            + "with no body on every consumer — a buffer that preserves it does not make it readable (#9252)");
+        failure!.Message.Should().Contain("markdown", "the refusal must name the member that matched nothing");
+        failure.Message.Should().Contain("body", "…and say what the declared members are");
+    }
+
+    /// <summary>
+    /// The control for the rule above: the SAME type, created with its declared body (and with an
+    /// extra member beside it), binds and lands — the rule refuses only what the type cannot read.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task Create_OnABufferedTypeThatRefusesItsOwnBind_Lands_WhenTheBodyIsDeclared()
+    {
+        var id = NewId();
+        var path = $"{TestPartition}/{id}";
+
+        await MeshService.CreateNode(Of(SelfRefusingType, id, """{"body":"# a whole document","legacy":1}"""))
+            .Take(1).Should().Within(60.Seconds()).Emit(
+                "content that binds is admitted, extra members included — the buffer keeps them",
+                cancellationToken: TestContext.Current.CancellationToken);
+
+        var stored = await Mesh.GetWorkspace().GetMeshNodeStream(path)
+            .Where(n => n is not null).FirstAsync().Timeout(60.Seconds())
+            .Await(TestContext.Current.CancellationToken);
+        stored.Content.Should().NotBeNull("the write must have landed with its content");
+    }
+
+    /// <summary>
+    /// The production NodeType itself: a <c>Markdown</c> create carrying its text under
+    /// <c>markdown</c> instead of <c>content</c> is refused at the write boundary.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task Create_OfAMarkdownNode_WithItsTextUnderMarkdown_IsRefused()
+    {
+        var id = NewId();
+
+        var failure = await Record.ExceptionAsync(() =>
+            MeshService.CreateNode(Of("Markdown", id, """{"markdown":"# a whole document"}"""))
+                .Take(1).Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken));
+
+        failure.Should().NotBeNull(
+            "MarkdownContent refuses to bind {\"markdown\":…}; stored, the page and its export are empty (#9252)");
+        failure!.Message.Should().Contain("markdown");
     }
 
     // ── Systemorph/MeshWeaver.Plugins#3042: a `$type` that names NO type, and the Create verb's

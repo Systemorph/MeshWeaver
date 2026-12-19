@@ -185,6 +185,7 @@ public sealed class ContentSchemaValidator : INodeValidator
             return Ok;
 
         var options = _hub.JsonSerializerOptions;
+        var boundAsWhole = true;
         try
         {
             // Deserialise from the ELEMENT, not from GetRawText(): the raw text would allocate the
@@ -217,6 +218,7 @@ public sealed class ContentSchemaValidator : INodeValidator
             // member-counting rule below rather than returning Valid here: that rule is the half
             // that catches the `{"markdown":"…"}`-on-a-Markdown-node shape, and a content type with
             // a `required` member is exactly the case where the bind throws before it ever runs.
+            boundAsWhole = false;
             _logger.LogDebug(ex,
                 "ContentSchemaGuard: content of {Path} does not bind to {ContentType} as a whole "
                 + "(no member blamed) — not judged on the bind; the declared-member rule decides.",
@@ -236,7 +238,20 @@ public sealed class ContentSchemaValidator : INodeValidator
 
         // It bound (or failed as a whole, above) — but UnmappedMemberHandling.Skip means "bound"
         // can mean "carried nothing", and a type with a `required` member never gets that far.
-        if (HasExtensionDataBuffer(declared, options))
+        // 🚨 A round-trip buffer exempts the rule below ONLY while the buffered content still BINDS
+        // (Systemorph/MeshWeaver#9252). The buffer is the reason unknown members are preserved
+        // rather than dropped — but a type may refuse its own bind over them: MarkdownContent's
+        // OnDeserialized throws for `{"markdown":"…"}` (no `content`, a stray member — #4600/#5736),
+        // so that shape was admitted here, stored, and read as a node with no body from version 1
+        // (an agent-created Markdown node exported to a PDF whose only text was the page number).
+        // A CREATE of all-unknown content whose bind failed as a whole for any reason OTHER than a
+        // missing `required` member is the type itself refusing it, and falls through to the rule.
+        // Update keeps the buffer exemption: the partial-content update shape #4648 admits is a
+        // decision about existing nodes this fix does not reopen.
+        if (HasExtensionDataBuffer(declared, options)
+            && !(context.Operation == NodeOperation.Create
+                 && !boundAsWhole
+                 && !MissesARequiredMember(declared, content, options)))
             return Ok;
         var names = DeclaredMemberNames(declared, options);
         if (names is null)
@@ -449,6 +464,27 @@ public sealed class ContentSchemaValidator : INodeValidator
         catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException)
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="content"/> omits a member <paramref name="declared"/> marks
+    /// <c>required</c> — the ordinary partial-content reason a whole-document bind fails (#4648),
+    /// as opposed to the type refusing the payload itself. Unknown contract ⇒ true (judge nothing).
+    /// </summary>
+    private static bool MissesARequiredMember(Type declared, JsonElement content, JsonSerializerOptions options)
+    {
+        try
+        {
+            var present = content.EnumerateObject()
+                .Select(p => p.Name)
+                .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
+            return options.GetTypeInfo(declared).Properties
+                .Any(p => p.IsRequired && !present.Contains(p.Name));
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException)
+        {
+            return true;
         }
     }
 
