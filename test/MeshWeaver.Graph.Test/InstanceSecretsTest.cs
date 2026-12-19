@@ -6,6 +6,7 @@ using System.Collections.Immutable;
 using System.Linq;
 using System.Reactive.Linq;
 using System.Threading.Tasks;
+using MeshWeaver.Data;
 using MeshWeaver.Fixture;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting.Monolith.TestBase;
@@ -286,6 +287,64 @@ public class InstanceSecretsTest(ITestOutputHelper output) : MonolithMeshTestBas
         Assert.Equal(WebhookInbox.DeliveryStatus.SignatureInvalid, mismatch.Status);
 
         Assert.Equal(before, await InboxCount());
+    }
+
+    private static readonly LocalizableText Verified =
+        LocalizableText.Keyed("announcement verified as 'fabrikam'", "secret.use.announcementVerified", ("sender", "fabrikam"));
+
+    [Fact]
+    public void A_use_the_record_already_describes_is_not_worth_a_write()
+    {
+        var now = new DateTimeOffset(2026, 12, 19, 20, 0, 0, TimeSpan.Zero);
+        var stamped = new InstanceSecretContent
+        {
+            ConfigKey = $"{InboxKey}:fabrikam",
+            LastUsedAt = now.AddMinutes(-1),
+            LastUseOk = true,
+            // a stored sentence is a fresh deserialised instance: equal by value, never by reference
+            LastUseResult = LocalizableText.Keyed("announcement verified as 'fabrikam'", "secret.use.announcementVerified", ("sender", "fabrikam")),
+        };
+
+        // the heartbeat case: the same outcome 60 s later writes nothing
+        Assert.False(InstanceSecrets.UseWorthRecording(stamped, ok: true, Verified, verifiedWithCurrent: true, now));
+        // the first use, a changed outcome, a changed sentence, a completed rotation and a stale stamp all write
+        Assert.True(InstanceSecrets.UseWorthRecording(null, ok: true, Verified, verifiedWithCurrent: true, now));
+        Assert.True(InstanceSecrets.UseWorthRecording(stamped with { LastUsedAt = null }, ok: true, Verified, true, now));
+        Assert.True(InstanceSecrets.UseWorthRecording(stamped, ok: false, Verified, verifiedWithCurrent: false, now));
+        Assert.True(InstanceSecrets.UseWorthRecording(stamped, ok: true,
+            LocalizableText.Keyed("test signature verified as 'fabrikam'", "secret.use.testVerified", ("sender", "fabrikam")), true, now));
+        Assert.True(InstanceSecrets.UseWorthRecording(stamped with { PreviousEncryptedValue = "enc:old" }, ok: true, Verified, verifiedWithCurrent: true, now));
+        Assert.False(InstanceSecrets.UseWorthRecording(stamped with { PreviousEncryptedValue = "enc:old" }, ok: true, Verified, verifiedWithCurrent: false, now));
+        Assert.True(InstanceSecrets.UseWorthRecording(stamped, ok: true, Verified, true, now + InstanceSecrets.UseStampRefresh));
+        Assert.True(InstanceSecrets.UseWorthRecording(stamped with { LastUsedAt = now.AddMinutes(5) }, ok: true, Verified, true, now));
+    }
+
+    [Fact]
+    public async Task A_repeated_identical_use_does_not_rewrite_the_record_but_a_changed_outcome_does()
+    {
+        var key = SecretFingerprint.Generate();
+        await SetAs(PlatformAdmin, $"{InboxKey}:fabrikam", key);
+        await WaitForCatalog(c => c.Entry($"{InboxKey}:fabrikam")?.Current == key, "the issued key is live");
+
+        await InstanceSecrets.RecordUse(Mesh, $"{InboxKey}:fabrikam", ok: true, Verified)
+            .FirstAsync().Timeout(Budget).Await(TestContext.Current.CancellationToken);
+        await WaitForCatalog(c => c.Entry($"{InboxKey}:fabrikam")?.Content.LastUseOk == true, "the first use is recorded");
+        var first = await StoredNode($"{InboxKey}:fabrikam");
+        Assert.NotNull(first);
+
+        // every signed heartbeat verifies with the key — thirty identical uses must leave the record where it was
+        for (var i = 0; i < 30; i++)
+            await InstanceSecrets.RecordUse(Mesh, $"{InboxKey}:fabrikam", ok: true, Verified)
+                .FirstAsync().Timeout(Budget).Await(TestContext.Current.CancellationToken);
+        var after = await StoredNode($"{InboxKey}:fabrikam");
+        Assert.Equal(first!.Version, after!.Version);
+
+        // positive control: a FAILED use is news and is written
+        await InstanceSecrets.RecordUse(Mesh, $"{InboxKey}:fabrikam", ok: false, Verified)
+            .FirstAsync().Timeout(Budget).Await(TestContext.Current.CancellationToken);
+        await WaitForCatalog(c => c.Entry($"{InboxKey}:fabrikam")?.Content.LastUseOk == false, "a changed outcome is recorded");
+        var failed = await StoredNode($"{InboxKey}:fabrikam");
+        Assert.True(failed!.Version > first.Version);
     }
 
     [Fact]
