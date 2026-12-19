@@ -23,6 +23,7 @@
   "code.rerunCell": "Der Code hat sich seit dieser Ausgabe geändert — erneut ausführen",
   "code.kernelUnavailable": "Der interaktive Kernel ist hier nicht verfügbar",
   "code.kernelDisabledNotice": "Interaktive Code-Ausführung ist hier nicht verfügbar — diese Ansicht hat keinen zugehörigen Node, der den Kernel bereitstellen kann.",
+  "code.executionWithheldNotice": "Nicht automatisch ausgeführt — dieser Code kam erst nach dem ersten Aufbau der Seite hinzu und wird daher nur angezeigt, nicht ausgeführt.",
   "code.kernelStarting": "Interaktiver Kernel wird gestartet…",
   "code.saveFailed": "Speichern fehlgeschlagen",
   "code.codeFiles": "Code-Dateien",

@@ -360,6 +360,23 @@ public static class MarkdownViewLogic
         => ReplaceKernelAreaDivs(html, Notice("markdown-kernel-disabled", "code.kernelDisabledNotice", locale));
 
     /// <summary>
+    /// Replaces the kernel result areas with a static, NON-subscribing notice that execution was
+    /// WITHHELD for this content (<c>code.executionWithheldNotice</c>, in the VIEWER's language).
+    ///
+    /// <para>For an executable block in a control that opted in (<c>MarkdownControl.ExecutesCode</c>)
+    /// but that arrived AFTER the view's first render — a bound value any writer of that field
+    /// controls. The view has an owner and a kernel could run; it declines because the block was not
+    /// part of what the producer handed over. <see cref="DisableKernelPlaceholder(string,string?)"/>
+    /// says "this view has no owning node", which is untrue there (MeshWeaver.Plugins#6748). Same
+    /// shape as that notice: no <c>data-address</c>, so nothing subscribes.</para>
+    /// </summary>
+    /// <param name="html">The rendered markdown HTML.</param>
+    /// <param name="locale">The viewer's locale; <c>null</c> falls back to English.</param>
+    /// <returns>The HTML with every kernel result area replaced by the withheld notice.</returns>
+    public static string WithheldKernelPlaceholder(string html, string? locale)
+        => ReplaceKernelAreaDivs(html, Notice("markdown-kernel-withheld", "code.executionWithheldNotice", locale));
+
+    /// <summary>
     /// Replaces the executable-code-block result areas with a static, NON-subscribing "starting"
     /// notice while the per-view Activity is being created + brought online. This is the gap the
     /// subscribe-before-create storm used to live in: until <see cref="CreateActivityAndSubmit"/>
