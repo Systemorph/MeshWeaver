@@ -456,6 +456,11 @@ def executable_directives(rel: str, text: str) -> list[tuple[int, str, str | Non
     executable = False
     for i, raw in enumerate(lines, 1):
         line, depth = _unquote(raw, None if fence is None else fence_depth)
+        if fence is not None and depth < fence_depth:
+            # The blockquote that holds the fence ended, and CommonMark ends the fence with its container: a fence
+            # closes only at its opener's quote depth (#9692). Re-read the line unquoted as a possible opener.
+            fence = None
+            line, depth = _unquote(raw)
         if fence is None:
             m = CODE_FENCE.match(line)
             if m:
@@ -847,6 +852,15 @@ def _self_test() -> int:
         # …but a `>` INSIDE an unquoted fence is literal cell content, never a blockquote marker.
         open(md, "w").write('```csharp --render Z\n> #r "nuget:Markdig, 0.37.0"\n```\n')
         expect(fixture_problems(t) == [], "a '> #r' line in an unquoted fence is not a directive: green")
+        # #9692 — a blockquoted fence ends with its blockquote: an inert `> ```markdown` whose quote is abandoned
+        # mid-fence must not swallow a later, real executable fence as content (it was a false green).
+        open(md, "w").write('> ```markdown\n> an example\n\nprose\n```csharp --render R\n#r "nuget:Markdig, 0.37.0"\n```\n')
+        expect(any("Markdig" in p for p in fixture_problems(t)),
+               "RED: a fence after an abandoned blockquoted fence still executes (the quoted fence ended with its quote)")
+        # …and an unquoted ``` line after a blockquoted fence is no closer at the opener's depth: it opens a fence.
+        open(md, "w").write('> ```csharp --render Q\n> #r "nuget:Humanizer.Core, 2.14.1"\n> ```\n'
+                            '```markdown\n#r "nuget:Markdig, 0.37.0"\n```\n')
+        expect(fixture_problems(t) == [], "a markdown fence after a closed blockquoted fence is prose: green")
         # …and a ``` fence INSIDE an inert ~~~~markdown example is content, never an executable fence.
         open(md, "w").write('~~~~markdown\n```csharp --render X\n#r "nuget:Markdig, 0.37.0"\n```\n~~~~\n'
                             '```csharp --render ok\n#r "nuget:Humanizer.Core, 2.14.1"\n```\n')
