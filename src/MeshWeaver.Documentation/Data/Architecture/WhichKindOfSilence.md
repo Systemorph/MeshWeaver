@@ -346,6 +346,14 @@ their innermost 12 frames, the largest group first:
   time.
 - **When it cannot read stacks.** The line still prints and says why: no reader registered in this
   host, the capture failed (with the exception), or the dump held no pool worker.
+- **No dump above a 2 GiB managed heap** (`ThreadPoolStall.StackCaptureHeapLimitBytes`, MeshWeaver#9576).
+  The dump's suspension grows with the process: on memex-cloud a capture at a ~4.9 GiB heap suspended
+  the runtime 6.7 s (Orleans read it as a 6.7 s platform stall with 0 s of GC), and one on 2026-12-18
+  took 7.6 s. That freeze made query fan-ins miss their 15 s bound and disposal-stall verdicts count
+  the frozen seconds. Above the limit the line prints with `no stack dump was taken by policy (the managed heap
+  is N GiB …)` and no stacks — never `could NOT be read`, which stays reserved for a capture that
+  failed — and the census still names what the queue held. `ThreadPoolStallHeapLimitTest` pins both
+  triggers, with a small-heap negative control.
 - **A missing `[POOLSTALL]` line does NOT rule out starvation.** Three cases print none for a real
   stall: a capture already taken in the last 30 minutes (the cooldown), a capture still in flight,
   and a capture that hangs and never logs. Decide whether the pool made progress from the
