@@ -7,6 +7,7 @@ using System.Reactive.Subjects;
 using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Connection.Orleans;
+using MeshWeaver.Fixture;
 using MeshWeaver.Mesh.Threading;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -25,7 +26,7 @@ namespace MeshWeaver.Hosting.Orleans.Test;
 [Collection(nameof(ProcessDumping))]
 public class DisposeFlushBeforeLaneDisposalTest
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(10);
+    private static TimeSpan Budget => TestTimeouts.Convergence;
 
     private sealed class CapturingLogger : ILogger<IoPoolSiloTeardown>
     {
@@ -62,7 +63,7 @@ public class DisposeFlushBeforeLaneDisposalTest
     /// was queued. The flush must run; before the fix the stop disposed the lane at once and the flush
     /// was refused with <see cref="ObjectDisposedException"/>.
     /// </summary>
-    [Fact(Timeout = 30000)]
+    [Fact]
     public async Task Stop_LetsATrackedDisposeFlushWriteBeforeTheLaneIsDisposed()
     {
         var (registry, provider) = NewContainer();
@@ -106,7 +107,7 @@ public class DisposeFlushBeforeLaneDisposalTest
     /// A disposal that never settles must not hold the silo stop: past the budget the stop goes on,
     /// disposes the lanes and pools, and names the hub whose flush it could not wait for.
     /// </summary>
-    [Fact(Timeout = 30000)]
+    [Fact]
     public async Task Stop_ABoundedWaitForAHungDisposal_NamesItAndStillDrains()
     {
         var (registry, provider) = NewContainer();
@@ -132,7 +133,7 @@ public class DisposeFlushBeforeLaneDisposalTest
     }
 
     /// <summary>Control: with nothing tracked the stop does not wait at all.</summary>
-    [Fact(Timeout = 30000)]
+    [Fact]
     public async Task WhenTrackedDisposalsSettled_WithNothingTracked_AnswersAtOnce()
     {
         using var registry = new IoPoolRegistry();
@@ -141,7 +142,7 @@ public class DisposeFlushBeforeLaneDisposalTest
     }
 
     /// <summary>A FAULTED disposal is settled too: its entry is removed and nothing waits on it.</summary>
-    [Fact(Timeout = 30000)]
+    [Fact]
     public async Task TrackDisposalBeforeRelease_AFaultedDisposalSettles()
     {
         using var registry = new IoPoolRegistry();
@@ -165,5 +166,53 @@ public class DisposeFlushBeforeLaneDisposalTest
         registry.Dispose();
         registry.TrackDisposalBeforeRelease(new Subject<Unit>(), "Ops/Issue/late");
         registry.PendingDisposalCount.Should().Be(0);
+        registry.LateDisposalRegistrations.Should().Be(1);
+    }
+
+    /// <summary>
+    /// 🚨 THE SNAPSHOT RACE (review of #9657). A disposal registered while the stop is already waiting
+    /// on an earlier one must be waited for too: the wait used to snapshot the set ONCE, so a late
+    /// entry escaped it and its flush met the disposed lane exactly as before the fix.
+    /// </summary>
+    [Fact]
+    public async Task WhenTrackedDisposalsSettled_WaitsForADisposalRegisteredDuringTheWait()
+    {
+        using var registry = new IoPoolRegistry();
+        var first = new Subject<Unit>();
+        var second = new Subject<Unit>();
+        registry.TrackDisposalBeforeRelease(first, "Ops/Issue/first");
+
+        var settled = registry.WhenTrackedDisposalsSettled(Budget).Replay();
+        using var connection = settled.Connect();
+        var done = 0;
+        using var watch = settled.Subscribe(_ => Volatile.Write(ref done, 1));
+
+        // Registered AFTER the wait took its first look.
+        registry.TrackDisposalBeforeRelease(second, "Ops/Issue/second");
+        first.OnCompleted();
+        Volatile.Read(ref done).Should().Be(0,
+            "the second disposal is still running — the wait must not finish over its flush");
+
+        second.OnCompleted();
+        (await settled.RunAsync(TestContext.Current.CancellationToken)).Should().BeEmpty();
+        registry.PendingDisposalCount.Should().Be(0);
+        registry.LateDisposalRegistrations.Should().Be(0, "both were registered before the wait closed");
+    }
+
+    /// <summary>
+    /// Once the wait has closed, a registration can no longer be waited for: it records nothing and
+    /// is COUNTED, so the stop can name the flush nobody waited for instead of losing it silently.
+    /// </summary>
+    [Fact]
+    public async Task TrackDisposalBeforeRelease_AfterTheWaitClosed_IsCountedAsLate()
+    {
+        using var registry = new IoPoolRegistry();
+        (await registry.WhenTrackedDisposalsSettled(Budget).RunAsync(TestContext.Current.CancellationToken))
+            .Should().BeEmpty();
+
+        registry.TrackDisposalBeforeRelease(new Subject<Unit>(), "Ops/Issue/late");
+
+        registry.PendingDisposalCount.Should().Be(0);
+        registry.LateDisposalRegistrations.Should().Be(1);
     }
 }

@@ -216,6 +216,17 @@ public sealed class IoPoolSiloTeardown(
                     .Select(_ => true)
                     .Catch<bool, Exception>(_ => Observable.Return(false));
             })
+            .Do(_ =>
+            {
+                // A disposal that registered after the wait closed was waited for by nobody: its
+                // flush may have met a disposed lane. Count it loudly rather than lose it quietly.
+                var late = registry.LateDisposalRegistrations;
+                if (late > 0)
+                    logger.LogError(
+                        "IoPoolSiloTeardown: {Late} hub disposal(s) registered after the stop's wait had "
+                        + "closed — nothing waited for their dispose flush, which may have been refused",
+                        late);
+            })
             .SelectMany(joined => Report(joined, registry, budget))
             .FirstAsync()
             .ObserveCompletion(
