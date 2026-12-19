@@ -72,9 +72,16 @@ public sealed class ErrorSignatureCollector
         public bool IsPending =>
             ReportedCount == 0 || Count >= ReportedCount * 2 || Count >= ReportedCount + 100;
 
+        /// <summary>The exception's value-free code (a SQLSTATE), when it carried one — part of the
+        /// signature, so two codes at one site are two signatures (MeshWeaver#9678).</summary>
+        public string? ExceptionCode { get; init; }
+
         /// <summary>The wire shape of this entry.</summary>
         public ErrorSignature ToWire() => new(
-            Signature, Category, EventId, Level.ToString(), Template, ExceptionType, TopFrame, Count, FirstSeen, LastSeen);
+            Signature, Category, EventId, Level.ToString(), Template, ExceptionType, TopFrame, Count, FirstSeen, LastSeen)
+        {
+            ExceptionCode = ExceptionCode
+        };
     }
 
     /// <summary>
@@ -83,18 +90,33 @@ public sealed class ErrorSignatureCollector
     /// restarts — which is why it hashes the TEMPLATE and not the message.
     /// </summary>
     public static string ComputeSignature(string category, int eventId, string template, string? exceptionType, string? topFrame)
+        => ComputeSignature(category, eventId, template, exceptionType, topFrame, exceptionCode: null);
+
+    /// <summary>
+    /// <see cref="ComputeSignature(string, int, string, string?, string?)"/> with the exception's
+    /// value-free code joined in. A <c>null</c> code hashes EXACTLY as the five-field form, so every
+    /// signature that carries no code keeps the key it always had; a code makes a distinct signature
+    /// (a <c>57P01</c> restart and a <c>42883</c> query defect at one site are two findings — #9678).
+    /// </summary>
+    public static string ComputeSignature(string category, int eventId, string template, string? exceptionType, string? topFrame,
+        string? exceptionCode)
     {
         var material = string.Join('\n', category, eventId.ToString(System.Globalization.CultureInfo.InvariantCulture),
             template, exceptionType ?? "", topFrame ?? "");
+        if (exceptionCode is not null)
+            material += "\ncode:" + exceptionCode;
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(material)))[..16].ToLowerInvariant();
     }
 
     /// <summary>Folds one error record into the ledger. Never throws, never blocks.</summary>
     /// <param name="localShape">For a record whose text is withheld: the value-free shape that tells
     /// this site apart from the next. Hashed into the signature, never stored and never shipped.</param>
+    /// <param name="exceptionCode">The exception's value-free code (a SQLSTATE); anything not
+    /// <see cref="ErrorDigestPayloads.WellFormedCode"/> is dropped.</param>
     public void Record(string category, int eventId, LogLevel level, string template, string? exceptionType, string? topFrame, DateTimeOffset at,
-        string? localShape = null)
+        string? localShape = null, string? exceptionCode = null)
     {
+        var code = ErrorDigestPayloads.WellFormedCode(exceptionCode);
         // MASK, then clip: clipping first could cut a quoted credential in half and leave the half
         // that no quote-aware pattern matches any more. Masked text is clipped safely.
         var boundedTemplate = Clip(TelemetryRedaction.Mask(template), ErrorDigestPayloads.MaxTemplateLength);
@@ -102,7 +124,7 @@ public sealed class ErrorSignatureCollector
         var boundedException = exceptionType is null ? null : Clip(TelemetryRedaction.Mask(exceptionType), ErrorDigestPayloads.MaxFieldLength);
         var boundedFrame = topFrame is null ? null : Clip(TelemetryRedaction.Mask(topFrame), ErrorDigestPayloads.MaxFieldLength);
         var hashedTemplate = localShape is null ? boundedTemplate : boundedTemplate + '\n' + localShape;
-        var signature = ComputeSignature(boundedCategory, eventId, hashedTemplate, boundedException, boundedFrame);
+        var signature = ComputeSignature(boundedCategory, eventId, hashedTemplate, boundedException, boundedFrame, code);
 
         while (true)
         {
@@ -126,7 +148,7 @@ public sealed class ErrorSignatureCollector
             }
 
             var fresh = new SignatureEntry(signature, boundedCategory, eventId, level, boundedTemplate,
-                boundedException, boundedFrame, 1, at, at, 0);
+                boundedException, boundedFrame, 1, at, at, 0) { ExceptionCode = code };
             if (entries.TryAdd(signature, fresh))
                 return;
             // a concurrent record added the same signature first — give the slot back, fold into it
