@@ -274,6 +274,20 @@ public static class EmitPipeline
         => EmitCore(compilation, nodeName, nodePath, releaseDir, manifestResources, ct, captureFailure, embedDocumentation: true);
 
     /// <summary>
+    /// Applies the compilation's <see cref="SourceFileResolver.PathMap"/> (first matching prefix wins,
+    /// as csc's /pathmap does) to <paramref name="path"/>; unchanged when there is no map.
+    /// </summary>
+    internal static string MapPathPrefix(string path, SourceReferenceResolver? resolver)
+    {
+        if (resolver is not SourceFileResolver { PathMap.IsDefaultOrEmpty: false } fileResolver)
+            return path;
+        foreach (var (from, to) in fileResolver.PathMap)
+            if (path.StartsWith(from, StringComparison.Ordinal))
+                return to + path[from.Length..].Replace('\\', '/');
+        return path;
+    }
+
+    /// <summary>
     /// The verified emit itself. <paramref name="embedDocumentation"/> adds the compilation's XML docs as
     /// the manifest resource <c>{AssemblyName}.xml</c> (<see cref="WithEmbeddedDocumentation"/>) — on for a
     /// NodeType compile, whose dll is loaded from the assembly store or a bundle with no sidecar file; off
@@ -297,7 +311,10 @@ public static class EmitPipeline
 
         var emitOptions = new EmitOptions(
             debugInformationFormat: DebugInformationFormat.PortablePdb,
-            pdbFilePath: pdbPath);
+            // A compilation that carries a path map (a project build, #9292) gets it applied to the
+            // pdb path written into the DLL's debug directory too, exactly as csc applies /pathmap
+            // there; without one the path is the real file, as before.
+            pdbFilePath: MapPathPrefix(pdbPath, compilation.Options.SourceReferenceResolver));
 
         EmitResult emitResult;
         try
