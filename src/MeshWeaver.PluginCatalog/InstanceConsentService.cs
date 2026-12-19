@@ -6,6 +6,7 @@ using System.Text.Json;
 using MeshWeaver.Data;
 using MeshWeaver.Graph;
 using MeshWeaver.Graph.Configuration;
+using MeshWeaver.Markdown;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
@@ -109,6 +110,25 @@ public sealed class InstanceConsentService(IMessageHub hub, ILogger<InstanceCons
     internal static bool IsOperatorProvisioned(string? bootstrapKey, PluginRegistryReference registry) =>
         !string.IsNullOrWhiteSpace(bootstrapKey) || !string.IsNullOrWhiteSpace(registry.Token);
 
+    /// <summary>
+    /// The <see cref="TermsPath"/> node a fresh installation gets: a Markdown node whose content is
+    /// <see cref="MarkdownContent"/> — the type the Markdown NodeType declares — holding
+    /// <see cref="DefaultTerms"/>.
+    ///
+    /// <para>🚨 Never an anonymous object (<c>new { content = … }</c>). On the root mesh hub that
+    /// write happens to pass, but a write from a NODE hub serializes the content across the hub
+    /// boundary with the anonymous CLR name as its <c>$type</c>, which the static registry cannot
+    /// resolve, so <c>ContentDiscriminatorValidator</c> refuses the create — the failure the
+    /// privacy statement's seed hit for <c>Admin/Privacy</c> (MeshWeaver#9567).</para>
+    /// </summary>
+    public static MeshNode DefaultTermsNode() => new(TermsId, AdminPartition)
+    {
+        NodeType = "Markdown",
+        Name = "Platform Terms",
+        State = MeshNodeState.Active,
+        Content = new MarkdownContent { Content = DefaultTerms },
+    };
+
     /// <summary>Both texts, as shown — the privacy statement (null when none has been PUBLISHED on
     /// this installation: there is nothing to accept, and the app says so in the viewer's language)
     /// and the terms (created with <see cref="DefaultTerms"/> on first use). Emits once.</summary>
@@ -136,13 +156,7 @@ public sealed class InstanceConsentService(IMessageHub hub, ILogger<InstanceCons
             .Timeout(ReadTimeout)
             .SelectMany(nodes => nodes.Any()
                 ? Observable.Return(TermsPath)
-                : meshService.CreateNode(new MeshNode(TermsId, AdminPartition)
-                    {
-                        NodeType = "Markdown",
-                        Name = "Platform Terms",
-                        State = MeshNodeState.Active,
-                        Content = new { content = DefaultTerms },
-                    })
+                : meshService.CreateNode(DefaultTermsNode())
                     .Select(_ => TermsPath)
                     .Catch<string, Exception>(ex => IsAlreadyExists(ex)
                         ? Observable.Return(TermsPath)
