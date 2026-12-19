@@ -5,6 +5,7 @@ using System.Text.Json;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Hosting.Persistence;
 
@@ -84,17 +85,17 @@ public sealed class PersistenceService : IStorageAdapter
         // Surface the union of every provider's Changes feed so consumers
         // that subscribe to IStorageAdapter.Changes see writes from any
         // provider (per-node hub reconciliation in MeshDataSource etc.).
-        _changes = Observable.Merge(_allOrdered.Select(p => p.Adapter.Changes));
+        _changes = InlineRxOperators.MergeInline(_allOrdered.Select(p => p.Adapter.Changes));
         // …and the union of their declared gaps: a gap in ANY provider's cross-process feed is a
         // gap in this feed (Plugins#3000). A provider without one contributes Never.
-        _changeFeedGaps = Observable.Merge(_allOrdered.Select(p => p.Adapter.ChangeFeedGaps));
+        _changeFeedGaps = InlineRxOperators.MergeInline(_allOrdered.Select(p => p.Adapter.ChangeFeedGaps));
 
         // Probed once, replayed to every later consult (see LegacyPartitionExists).
         _legacyPartitionExists = Observable
             .Defer(() => _allOrdered.Count == 0
                 ? Observable.Return<bool?>(null)
-                : Observable
-                    .Merge(_allOrdered.Select(p =>
+                : InlineRxOperators
+                    .MergeInline(_allOrdered.Select(p =>
                         // 🚨 Defer + Take(1) + Timeout + Catch — the same shape as
                         // PartitionWriteGuardValidator, and every part of it is load-bearing on a
                         // READ path that a partition-root miss runs through:
@@ -242,7 +243,7 @@ public sealed class PersistenceService : IStorageAdapter
         => index >= _allOrdered.Count || remaining.IsEmpty
             ? Observable.Empty<MeshNode>()
             : Observable.Defer(() => _allOrdered[index].Adapter.ReadMany(remaining, options))
-                .Publish(answers => answers.Merge(
+                .Publish(answers => answers.MergeInline(
                     answers
                         .Aggregate(remaining, (rest, node) => rest.Remove(node.Path))
                         .SelectMany(rest => ReadManyFrom(rest, options, index + 1))));
@@ -350,7 +351,7 @@ public sealed class PersistenceService : IStorageAdapter
                 .SelectMany(existing => existing is null
                     ? Observable.Return(false)
                     : p.Adapter.Delete(path).Select(_ => true)))
-            .Merge()
+            .MergeInline()
             .Aggregate(false, (any, deleted) => any || deleted)
             .SelectMany(any => any
                 ? Observable.Return(path)
@@ -423,7 +424,7 @@ public sealed class PersistenceService : IStorageAdapter
             : _writable
                 .Select(p => p.Adapter.Read(path, JsonSerializerOptionsCache)
                     .Select(node => node is not null))
-                .Merge()
+                .MergeInline()
                 .Aggregate(false, (any, has) => any || has);
 
     private static string DescribeProvider(IPartitionStorageProvider provider)
@@ -449,7 +450,7 @@ public sealed class PersistenceService : IStorageAdapter
     public IObservable<bool> DeleteIfExists(string path)
         => _writable
             .Select(p => p.Adapter.DeleteIfExists(path))
-            .Merge()
+            .MergeInline()
             .Aggregate(false, (any, deleted) => any || deleted);
 
     /// <summary>
@@ -486,7 +487,7 @@ public sealed class PersistenceService : IStorageAdapter
         // the delete RUNS (see the interface default).
         => Observable.Defer(() => _writable
             .Select(p => p.Adapter.Read(path, options).Take(1).DefaultIfEmpty(null))
-            .Merge()
+            .MergeInline()
             .Any(stored => stored is not null
                 && (stored.Version > maxVersion
                     || (incarnation is { } expected && !StorageIncarnation.Matches(stored, expected))))
@@ -507,7 +508,7 @@ public sealed class PersistenceService : IStorageAdapter
                         .Take(1)
                         .DefaultIfEmpty(null)
                         .Select(stored => (Removed: false, Survives: stored is not null))))
-            .Merge()
+            .MergeInline()
             .Aggregate((Removed: false, Survives: false),
                 (acc, one) => (acc.Removed || one.Removed, acc.Survives || one.Survives))
             .Select(outcome => outcome.Removed && !outcome.Survives);
@@ -520,7 +521,7 @@ public sealed class PersistenceService : IStorageAdapter
     public IObservable<bool> Exists(string path)
         => _allOrdered
             .Select(p => p.Adapter.Exists(path))
-            .Merge()
+            .MergeInline()
             .Any(b => b);
 
     /// <inheritdoc />
@@ -536,7 +537,7 @@ public sealed class PersistenceService : IStorageAdapter
             ? Observable.Return(false)
             : _writable
                 .Select(p => p.Adapter.ExistsInWritableStorage(path))
-                .Merge()
+                .MergeInline()
                 .Any(b => b);
 
     /// <summary>
@@ -548,7 +549,7 @@ public sealed class PersistenceService : IStorageAdapter
         string fullPath, JsonSerializerOptions options)
         => _allOrdered
             .Select(p => p.Adapter.FindBestPrefixMatch(fullPath, options))
-            .Merge()
+            .MergeInline()
             .Aggregate(
                 seed: ((MeshNode?)null, MatchedSegments: 0),
                 accumulator: (best, current) =>
@@ -565,7 +566,7 @@ public sealed class PersistenceService : IStorageAdapter
         string fullPath, JsonSerializerOptions options)
         => _allOrdered
             .Select(p => p.Adapter.ResolvePath(fullPath, options))
-            .Merge()
+            .MergeInline()
             .Aggregate(
                 seed: ((MeshNode?)null, MatchedSegments: 0),
                 accumulator: (best, current) =>
@@ -616,7 +617,7 @@ public sealed class PersistenceService : IStorageAdapter
         => _writable
             .Select(p => p.Adapter.ListDescendantPaths(rootPath)
                 .RequireAnswer(DescribeProvider(p), rootPath))
-            .Merge()
+            .MergeInline()
             .Aggregate(
                 seed: new HashSet<string>(StringComparer.OrdinalIgnoreCase),
                 accumulator: (acc, paths) =>
@@ -630,7 +631,7 @@ public sealed class PersistenceService : IStorageAdapter
     public IObservable<IEnumerable<string>> ListPartitionSubPaths(string nodePath)
         => _allOrdered
             .Select(p => p.Adapter.ListPartitionSubPaths(nodePath))
-            .Merge()
+            .MergeInline()
             .Aggregate(
                 seed: new HashSet<string>(StringComparer.OrdinalIgnoreCase),
                 accumulator: (acc, paths) =>
@@ -661,14 +662,14 @@ public sealed class PersistenceService : IStorageAdapter
     public IObservable<Unit> DeletePartitionObjects(string nodePath, string? subPath = null)
         => _writable
             .Select(p => p.Adapter.DeletePartitionObjects(nodePath, subPath))
-            .Merge()
+            .MergeInline()
             .Aggregate(Unit.Default, (acc, _) => acc);
 
     /// <inheritdoc />
     public IObservable<DateTimeOffset?> GetPartitionMaxTimestamp(string nodePath, string? subPath = null)
         => _allOrdered
             .Select(p => p.Adapter.GetPartitionMaxTimestamp(nodePath, subPath))
-            .Merge()
+            .MergeInline()
             .Aggregate(default(DateTimeOffset?), (best, current) =>
                 current.HasValue && (!best.HasValue || current.Value > best.Value)
                     ? current

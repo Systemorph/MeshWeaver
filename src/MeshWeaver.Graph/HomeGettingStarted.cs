@@ -161,7 +161,7 @@ public static class HomeGettingStarted
                 $"The getting-started guide on '{host.Hub.Address}' has no node stream to bind to."));
         return ownNode
             .Select(change => StyleFor(change.Value.ContentAs<User>(options)))
-            .StartWith(HiddenStyle)
+            .StartWithInline(HiddenStyle)
             .DistinctUntilChanged();
     }
 

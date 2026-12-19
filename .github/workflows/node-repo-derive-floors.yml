@@ -122,7 +122,7 @@ jobs:
         run: |
           set -euo pipefail
           list="$UPSTREAM"
-          [ "$list" = "fleet" ] && list="${OWNER}/MeshWeaver.Plugins,${OWNER}/MeshWeaver.Reinsurance,${OWNER}/MeshWeaver.SocialMedia,${OWNER}/MeshWeaver.Manufacturing,${OWNER}/MeshWeaver.Education"
+          [ "$list" = "fleet" ] && list="${OWNER}/MeshWeaver.Plugins,${OWNER}/MeshWeaver.Reinsurance,${OWNER}/MeshWeaver.Education"
           names=""
           for r in ${list//,/ }; do
             [ "${r%%/*}" = "$OWNER" ] || { echo "::error::upstream ${r} is outside ${OWNER} — the App token reads only this organisation"; exit 1; }
@@ -166,8 +166,16 @@ jobs:
           head -c 400 "$RUNNER_TEMP/${g}" | grep -q "manifest.lock" || { echo "::error::the fetched ${g} at ${SCRIPTS_REF} does not look like itself"; exit 1; }
       - name: The derivation can derive, write and refuse (self-test)
         run: python3 "$RUNNER_TEMP/derive-requires-floors.py" --self-test
+      # 🚨 THE LOCK SETTLEMENT OWES NO FLOOR. Rule 1 derives a stale floor that reached main on EVERY pull
+      # request, and writing it onto the App's settle PR turned that PR red (its check accepts only locks and
+      # floor stamps), which held every unsettled package out of publication (MeshWeaver.Plugins#7622,
+      # 2026-12-18). The predicate and its cases live in the script (`settlement_reason`, run by the self-test above).
+      - name: Is this the lock settlement pull request?
+        id: settle
+        run: python3 "$RUNNER_TEMP/derive-requires-floors.py" --settlement-event "$GITHUB_EVENT_PATH" >> "$GITHUB_OUTPUT"
       - name: Derive on the merge ref
         id: plan
+        if: ${{ steps.settle.outputs.skip != 'true' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           UPSTREAM: ${{ steps.upstreams.outputs.repos }}
@@ -198,7 +206,7 @@ jobs:
           echo "red=$(cat "$plan.red" 2>/dev/null || echo 1)" >> "$GITHUB_OUTPUT"
           echo "derived $n edit(s); the gate's verdict on the merge ref: exit $rc"
       - name: Write the derived floors onto the pull request's head
-        if: ${{ steps.plan.outputs.edits != '0' }}
+        if: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.edits != '0' }}
         env:
           WRITE: ${{ steps.can.outputs.write }}
           WHY: ${{ steps.can.outputs.why }}
