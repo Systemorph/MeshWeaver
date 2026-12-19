@@ -299,7 +299,7 @@ bodies stay legal.
 
 | Layer | Refuses | When |
 |---|---|---|
-| `ContentSchemaValidator` (every Create/Update, every ingress) | a stringified record, with `content.schema.stringifiedRecord` | the NodeType's content type resolves through `IMeshContentTypeRegistry` and has an OBJECT contract (a record; not a string, not a type with its own converter) |
+| `ContentSchemaValidator` (every Create/Update, every ingress) | a stringified record, with `content.schema.stringifiedRecord` | the NodeType's content type resolves through `IMeshContentTypeRegistry` and has a contract a string cannot bind to — an object, a collection or a dictionary (a record, a `List<T>`, a `Dictionary<K,V>`; #9712). Only a converter-typed contract (a string, a type with its own converter) reads from a string; a type the hub's serializer options cannot describe is unresolved, logged, and not judged here |
 | MCP / REST / agent `create`, `update`, `patch` (`MeshOperations`) | a top-level `content` member that is a stringified record, naming the node and the remedy | unless the item's NodeType (for `patch`, the patched `nodeType` or else the stored node's) resolves to a content type that reads from a STRING — the same `StringifiedContent.ContractOf` rule as the boundary. An unresolved type is refused, so a type that is not yet activated is covered too |
 
 Both layers judge by ONE rule, `StringifiedContent.ContractOf`, so a NodeType whose content is a
