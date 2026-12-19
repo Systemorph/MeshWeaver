@@ -166,9 +166,9 @@ public static class SettingsMenuItemsExtensions
         if (host.IsPersonAppHub())
         {
             personAppLane = streams.Count;
-            // No seed: the `.StartWith([])` that stood here bound the collection expression to Rx's `params T[]` itself,
-            // so it emitted NOTHING. Dropped rather than turned into a real seed, to keep behaviour (MeshWeaver#9589).
-            streams.Add(ContributedPersonAppTabs(host)
+            // Seeded EMPTY so the other tabs render before the person-app contributions answer (MeshWeaver#9670).
+            // The `.StartWith([])` that stood here bound `[]` to Rx's `params T[]` itself and emitted NOTHING.
+            streams.Add(ContributedPersonAppTabs(host).StartWithInline([])
                 .Catch<IReadOnlyList<SettingsMenuItemDefinition>, Exception>(
                     _ => Observable.Return<IReadOnlyList<SettingsMenuItemDefinition>>([])));
         }

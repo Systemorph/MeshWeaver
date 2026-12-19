@@ -409,9 +409,9 @@ public sealed class IoPoolRegistry : IDisposable
         return pending
             .Select(p => p.Settled)
             .MergeInline()
+            // One signal: every pending disposal settled (the merge completed). The next pass looks again.
             .IgnoreElements()
-            .Select(_ => false)
-            .Concat(Observable.Return(true))
+            .Concat(Observable.Return(Unit.Default))
             .Timeout(remaining)
             .Take(1)
             .SelectMany(_ => SettlePass(elapsed, budget))

@@ -580,9 +580,9 @@ public static class CreateLayoutArea
         stack = stack.WithView((h, _) => h.Stream.GetDataStream<Dictionary<string, object?>>(formId)
             .Select(form => form?.GetValueOrDefault("type")?.ToString() ?? "")
             .CombineLatest(
-                // No seed: the `.StartWith([])` that stood here bound the collection expression to Rx's `params T[]` itself,
-                // so it emitted NOTHING. Dropped rather than turned into a real seed, to keep behaviour (MeshWeaver#9589).
-                h.Stream.GetDataStream<string[]>(partitionOwningTypesId),
+                // Seeded EMPTY: the field must render before the provider answers (MeshWeaver#9670). The
+                // `.StartWith([])` that stood here bound `[]` to Rx's `params T[]` itself and emitted NOTHING.
+                h.Stream.GetDataStream<string[]>(partitionOwningTypesId).StartWithInline([]),
                 (selectedType, owning) => (SelectedType: selectedType,
                     OwnsPartition: OwnsPartition(host, selectedType, owning)))
             .DistinctUntilChanged()
