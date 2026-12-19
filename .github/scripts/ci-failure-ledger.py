@@ -45,6 +45,10 @@ THE FIVE RULES, each covered by --self-test
   * `failure` + a matching OPEN issue    → APPEND an entry to its body. Never a second open issue.
   * `failure` + a matching issue CLOSED
     within the last REOPEN_WINDOW_DAYS   → REOPEN it and append (flapping: one story, one issue).
+    …but a `push`/`workflow_run` red not yet
+    REOPEN_AFTER_REDS reds in a row      → HOLD: leave it closed, no write, no event (MeshWeaver#8832 —
+                                           one red between greens is a flake; reopening on it flapped
+                                           core's ledger six times a day). An unreadable count reopens.
     Closed longer ago                    → CREATE a fresh one (its age is the outage's age, #3176).
   * `success` + a matching OPEN issue    → comment `green again: <run URL>` and CLOSE it.
     `success` + none                     → no-op, and NO event (nothing changed).
@@ -84,6 +88,16 @@ API = "https://api.github.com"
 DEFAULT_LABEL = "ci-main-red"
 DEFAULT_TITLE = "ci-main-red: main is red"
 DEFAULT_REOPEN_WINDOW_DAYS = 7
+# 🔁 A CLOSED ledger is reopened by a red `push` run only once main has been red for this many
+# CONSECUTIVE completed runs of the same workflow (this one included). One red between two greens is a
+# flake, and reopening on it flapped core's ledger six times in one day (MeshWeaver#8832, 2026-12-19):
+# every reopen fired the issue webhooks, a triage intake on the control instance and a comment, each
+# closed again by the next green minutes later. A red that PERSISTS is the signal. `workflow_run`
+# lanes that follow every main run (combo-verify, #4413) are debounced the same way; `schedule`,
+# `workflow_dispatch` and `repository_dispatch` runs are rare enough that their single red still
+# reopens. 1 restores the old rule. Read from LEDGER_REOPEN_AFTER_REDS / --reopen-after-reds.
+DEFAULT_REOPEN_AFTER_REDS = 2
+DEBOUNCED_TRIGGERS = ("push", "workflow_run")
 MAX_LEDGER_ENTRIES = 40          # ~500 bytes an entry; GitHub caps a body at 65,536 characters
 LEDGER_MARK = "<!-- ci-main-red ledger -->"  # the ownership mark: only an issue carrying it is ours
 FORBIDDEN_LABEL = "ci-failure"               # CD's label; the ledger never files under it
@@ -207,7 +221,7 @@ class Issue:
 
 @dataclass
 class Verdict:
-    action: str                  # create | append | reopen | close | noop
+    action: str                  # create | append | reopen | hold | close | noop
     issue: int | None
     reason: str
 
@@ -395,8 +409,13 @@ def validate_control_url(url: str, expected_host: str) -> str | None:
     return None
 
 
-def decide(outcome: str, matching: list[Issue], now: datetime, reopen_window_days: int) -> Verdict:
-    """The rule table above, over the issues this ledger OWNS (see `owns`)."""
+def decide(outcome: str, matching: list[Issue], now: datetime, reopen_window_days: int,
+           consecutive_reds: int | None = None, reopen_after_reds: int = 1) -> Verdict:
+    """The rule table above, over the issues this ledger OWNS (see `owns`).
+
+    `consecutive_reds` is how many completed runs in a row (this one included) were red; None means
+    NOT MEASURED, which never holds a reopen back — a red is never dropped on a read that failed.
+    Below `reopen_after_reds` a closed ledger is HELD closed (verdict `hold`: no write, no event)."""
     if outcome not in ("failure", "success"):
         raise Red(f"outcome must be `failure` or `success`, got {outcome!r}")
     open_ones = sorted((i for i in matching if i.state == "open"), key=lambda i: i.number)
@@ -411,10 +430,36 @@ def decide(outcome: str, matching: list[Issue], now: datetime, reopen_window_day
               if i.state == "closed" and i.closed_at and now - _parse_iso(i.closed_at) <= window]
     if recent:
         newest = max(recent, key=lambda i: _parse_iso(i.closed_at or ""))
+        if consecutive_reds is not None and consecutive_reds < reopen_after_reds:
+            return Verdict("hold", newest.number,
+                           f"#{newest.number} is closed and this is red run {consecutive_reds} of the "
+                           f"{reopen_after_reds} in a row that reopen it — one red between greens is a flake, "
+                           f"not an outage: leaving it closed (no write, no event)")
         return Verdict("reopen", newest.number,
                        f"#{newest.number} was closed {now - _parse_iso(newest.closed_at or ''):} ago (inside "
                        f"{reopen_window_days} d) — flapping: reopening it rather than filing a second story")
     return Verdict("create", None, "no ledger is open or recently closed — filing a fresh one")
+
+
+def count_consecutive_reds(runs: list[dict], run_id: str, created_at: str, limit: int) -> int:
+    """Pure half of `GitHub.consecutive_reds`: 1 (this red run) + the reds among `runs` created before
+    `created_at`, newest first, stopping at the first green or at `limit`."""
+    me = _parse_iso(created_at)
+    earlier = sorted((r for r in runs
+                      if str(r.get("id")) != str(run_id) and r.get("status") == "completed"
+                      and r.get("created_at") and _parse_iso(r["created_at"]) < me),
+                     key=lambda r: _parse_iso(r["created_at"]), reverse=True)
+    reds = 1
+    for r in earlier:
+        if reds >= limit:
+            break
+        conclusion = r.get("conclusion")
+        if conclusion == "success":
+            break
+        if conclusion in FAILED_CONCLUSIONS or conclusion == "startup_failure":
+            reds += 1
+        # cancelled / skipped / neutral / action_required: no verdict about main — passed over
+    return reds
 
 
 def never_started(jobs: tuple[dict, ...]) -> tuple[dict, ...]:
@@ -767,6 +812,25 @@ class GitHub:
     def comment(self, number: int, body: str) -> None:
         self.call("POST", f"issues/{number}/comments", body={"body": body})
 
+    def consecutive_reds(self, run_id: str, limit: int) -> int:
+        """How many completed runs of this run's workflow on its branch were red in a row, ending with
+        this (still running, red) one: 1 + the reds among the newest completed runs CREATED BEFORE it,
+        up to the first green. Runs still in progress and cancelled/skipped runs say nothing about the
+        commit and are passed over. Stops counting at `limit`."""
+        _, me = self.call("GET", f"actions/runs/{run_id}")
+        if not isinstance(me, dict) or not me.get("workflow_id") or not me.get("created_at"):
+            raise Red(f"actions/runs/{run_id} named no workflow_id/created_at")
+        params = {"status": "completed", "per_page": 30}
+        if me.get("head_branch"):
+            params["branch"] = me["head_branch"]
+        if me.get("event"):
+            params["event"] = me["event"]
+        _, data = self.call("GET", f"actions/workflows/{me['workflow_id']}/runs", params)
+        runs = (data or {}).get("workflow_runs") if isinstance(data, dict) else None
+        if not isinstance(runs, list):
+            raise Red(f"actions/workflows/{me['workflow_id']}/runs answered no workflow_runs list")
+        return count_consecutive_reds(runs, str(run_id), me["created_at"], limit)
+
     def failed_jobs_of_run(self, run_id: str) -> tuple[dict, ...]:
         """{name, url, step, neverStarted} for every job of the run that concluded failure/timed_out."""
         found: list[dict] = []
@@ -977,7 +1041,7 @@ def fold_duplicates(gh, matching: list[Issue], title: str, label: str) -> tuple[
 def apply(gh, run: Run, verdict: Verdict, title: str, label: str, now: datetime,
           reopen_window_days: int, severity: str = DEFAULT_SEVERITY) -> tuple[Issue | None, str | None]:
     """Perform the verdict. Returns (the issue touched, the event body to POST or None)."""
-    if verdict.action == "noop":
+    if verdict.action in ("noop", "hold"):
         return None, None
     if verdict.action == "close":
         assert verdict.issue is not None
@@ -1107,6 +1171,21 @@ def artifact_miss_ledger(gh, a, now: datetime) -> tuple[Verdict, Issue | None]:
     return verdict, issue
 
 
+def debounce_reopen(gh, a, matching: list[Issue], now: datetime, verdict: Verdict) -> Verdict:
+    """Re-decide a `reopen` of a red `push` run with the run's consecutive-red count (MeshWeaver#8832).
+    Reads GitHub only when the verdict is a reopen it could hold; an unreadable count reopens."""
+    if verdict.action != "reopen" or a.trigger not in DEBOUNCED_TRIGGERS or a.reopen_after_reds <= 1:
+        return verdict
+    try:
+        reds = gh.consecutive_reds(a.run_id, a.reopen_after_reds)
+    except (Red, ApiOutage) as e:
+        print(f"::warning title=ci-failure-ledger::the consecutive-red count was NOT MEASURED ({e}) — "
+              "reopening on this red rather than dropping it")
+        return verdict
+    print(f"consecutive red runs (this one included): {reds} — a closed ledger reopens at {a.reopen_after_reds}")
+    return decide(a.outcome, matching, now, a.reopen_window_days, reds, a.reopen_after_reds)
+
+
 def _emit_outputs(path: str | None, **kv) -> None:
     if not path:
         return
@@ -1131,6 +1210,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--severity", default=env("LEDGER_SEVERITY") or DEFAULT_SEVERITY,
                     help=f"the ledger issue's severity label (default {DEFAULT_SEVERITY}); one of {', '.join(SEVERITIES)}")
     ap.add_argument("--reopen-window-days", type=int, default=int(env("LEDGER_REOPEN_WINDOW_DAYS") or DEFAULT_REOPEN_WINDOW_DAYS))
+    ap.add_argument("--reopen-after-reds", type=int,
+                    default=int(env("LEDGER_REOPEN_AFTER_REDS") or DEFAULT_REOPEN_AFTER_REDS),
+                    help="consecutive red push runs needed to REOPEN a closed ledger (1 = every red reopens)")
     ap.add_argument("--event-out", default=env("LEDGER_EVENT_OUT"), help="file the exact event body is written to")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--check-url", help="validate this control-webhook-url and exit; nothing else runs")
@@ -1239,6 +1321,7 @@ def main(argv: list[str]) -> int:
         for n in folded:
             print(f"FOLDED  #{n} — a second open ledger for this check; its entries now sit in the oldest open one")
         verdict = decide(a.outcome, matching, now, a.reopen_window_days)
+        verdict = debounce_reopen(gh, a, matching, now, verdict)
         print(f"{verdict.action.upper():7} {verdict.reason} (label `{a.label}`, title {a.title!r}, "
               f"{len(matching)} owned issue(s), {len(foreign)} foreign)")
         issue, body = apply(gh, run, verdict, a.title, a.label, now, a.reopen_window_days, a.severity)
@@ -1311,6 +1394,14 @@ class _Fake:
         self.writes += 1
         i.labels = tuple(i.labels) + taxonomy(severity)
         return "labelled"
+
+    def consecutive_reds(self, run_id, limit):
+        # `reds` is the count to answer, or an exception to raise (the count NOT MEASURED).
+        self.reads = getattr(self, "reads", 0) + 1
+        value = getattr(self, "reds", 1)
+        if isinstance(value, Exception):
+            raise value
+        return min(value, limit)
 
     def failed_jobs_of_run(self, run_id):
         # The SAME transcription the real client uses, so the self-test proves the rule that runs.
@@ -1430,6 +1521,74 @@ def self_test() -> int:
     check("closed 2 d ago -> reopen the same issue", v.action == "reopen" and issue6 is not None and issue6.number == 7
           and issue6.state == "open" and len(gh6.issues) == 1)
     check("reopened body gained an entry", issue6 is not None and issue6.body.count("\n" + ENTRY_HEAD) == 2)
+
+    # 6b. 🔁 MeshWeaver#8832 — a closed ledger and ONE red push run between greens: HELD closed.
+    #     No write, no event, no reopen. The flake that flapped core's ledger six times in a day.
+    import argparse as _ap
+
+    def ns(trigger="push", after=DEFAULT_REOPEN_AFTER_REDS):
+        return _ap.Namespace(trigger=trigger, run_id="555", reopen_after_reds=after, reopen_window_days=7,
+                             outcome="failure")
+
+    def closed_ledger(number=70):
+        return Issue(number, title, "closed", new_body("o/r", 7) + "\n\n" + ENTRY_HEAD + "old — **failure** — [run 1](u)\n",
+                     f"https://github.com/o/r/issues/{number}", (label,),
+                     (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"), BOT_LOGIN, BOT_TYPE)
+
+    def debounced(gh, a):
+        m = owned_issues(gh, label, title)[0]
+        v = debounce_reopen(gh, a, m, now, decide("failure", m, now, 7))
+        issue, body = apply(gh, run("failure", [job]), v, title, label, now, 7)
+        return v, issue, body
+
+    gh6b = _Fake([closed_ledger()])
+    gh6b.reds = 1
+    v, i6b, b6b = debounced(gh6b, ns())
+    check("🔁 one red push run after a close -> HOLD: no reopen, zero writes, no triage event",
+          v.action == "hold" and gh6b.writes == 0 and b6b is None and i6b is None
+          and gh6b.issues[70].state == "closed" and not gh6b.comments, v.reason)
+
+    gh6c = _Fake([closed_ledger()])
+    gh6c.reds = 2
+    v, i6c, b6c = debounced(gh6c, ns())
+    check("🔁 two consecutive red push runs -> REOPEN the closed ledger and post the event",
+          v.action == "reopen" and i6c is not None and i6c.state == "open" and b6c is not None, v.reason)
+
+    gh6d = _Fake([closed_ledger()])
+    gh6d.reds = Red("actions/runs/555 answered HTTP 500")
+    v, i6d, _ = debounced(gh6d, ns())
+    check("🔁 a consecutive-red count that could not be read REOPENS — a red is never dropped on a failed read",
+          v.action == "reopen" and i6d is not None and i6d.state == "open")
+
+    gh6e = _Fake([closed_ledger()])
+    gh6e.reds = 1
+    v, i6e, _ = debounced(gh6e, ns(trigger="schedule"))
+    check("🔁 a SCHEDULED red still reopens on its own (daily lanes are not debounced) and reads nothing extra",
+          v.action == "reopen" and i6e is not None and getattr(gh6e, "reads", 0) == 0)
+
+    gh6f = _Fake([closed_ledger()])
+    gh6f.reds = 1
+    v, _, _ = debounced(gh6f, ns(after=1))
+    check("🔁 --reopen-after-reds 1 restores the old rule (every red reopens)", v.action == "reopen")
+
+    gh6g = _Fake()
+    gh6g.reds = 1
+    v, i6g, _ = debounced(gh6g, ns())
+    check("🔁 the debounce never holds a CREATE or an APPEND — only a reopen of a closed ledger",
+          v.action == "create" and i6g is not None and getattr(gh6g, "reads", 0) == 0)
+
+    def wr(i, minutes_ago, conclusion, status="completed"):
+        return {"id": i, "status": status, "conclusion": conclusion,
+                "created_at": (now - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    me_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    check("🔁 count: red right after a green is 1",
+          count_consecutive_reds([wr(1, 10, "success"), wr(2, 20, "failure")], "9", me_at, 5) == 1)
+    check("🔁 count: reds before me up to the first green; in-progress, cancelled and LATER runs passed over",
+          count_consecutive_reds([wr(1, 5, "failure"), wr(2, 8, None, "in_progress"), wr(3, 9, "cancelled"),
+                                  wr(4, 12, "timed_out"), wr(5, 15, "success"), wr(6, 20, "failure"),
+                                  wr(7, -5, "failure"), wr(9, 0, "failure")], "9", me_at, 9) == 3)
+    check("🔁 count: stops at the limit",
+          count_consecutive_reds([wr(i, i, "failure") for i in range(1, 10)], "99", me_at, 2) == 2)
 
     # 7. closed 9 days ago → a fresh issue
     closed_old = Issue(8, title, "closed", new_body("o/r", 7), "https://github.com/o/r/issues/8", (label,),

@@ -43,7 +43,9 @@ name: Node repo ci-failure ledger (reusable)
 #   outcome: failure   find the calling repo's issue labelled `ci-main-red` with the exact
 #                      `issue-title` and the ownership mark. Open → APPEND a dated ledger entry to its body (run URL, sha,
 #                      trigger, failed jobs with links, platform set). Closed within the last 7 days
-#                      → REOPEN it and append (flapping is one story). Otherwise CREATE it. Never a
+#                      → REOPEN it and append (flapping is one story) — for a `push`/`workflow_run` run only once
+#                      main has been red 2 runs in a row (LEDGER_REOPEN_AFTER_REDS; a single red
+#                      between greens is HELD: no write, no event — #8832). Otherwise CREATE it. Never a
 #                      second open issue. Then POST, signed, to `control-webhook-url`:
 #
 #        {"event":"ci-failure","repo":"<owner/name>","sha":"…","run":<id>,"runUrl":"…","trigger":"schedule",
