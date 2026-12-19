@@ -602,9 +602,18 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
         var (omitted, omittedRefused) = MergeLosingClaim(
             new OmittingGenerationShape(staleBase.Claim, 0),
             new OmittingGenerationShape(live.Claim, live.Generation),
-            new OmittingGenerationShape(stale.Claim, stale.Generation));
-        omittedRefused.Should().NotContain("generation", "NEGATIVE CONTROL: an omitted 0 gives the owner no conflict signal");
+            new OmittingGenerationShape(stale.Claim, stale.Generation), preAbsenceWriter: true);
+        omittedRefused.Should().NotContain("generation",
+            "NEGATIVE CONTROL: from a writer that predates the absence marker (#9600), an omitted 0 gives the owner no conflict signal");
         omitted.Deserialize<OmittingGenerationShape>(Web)!.Generation.Should().Be(1, "…and the fence moved backwards");
+
+        // #9600: a current writer marks the omitted generation absent-at-base, so the owner refuses it too.
+        var (marked, markedRefused) = MergeLosingClaim(
+            new OmittingGenerationShape(staleBase.Claim, 0),
+            new OmittingGenerationShape(live.Claim, live.Generation),
+            new OmittingGenerationShape(stale.Claim, stale.Generation));
+        markedRefused.Should().Contain("generation", "the absence marker is the conflict signal an omitted 0 lacked");
+        marked.Deserialize<OmittingGenerationShape>(Web)!.Generation.Should().Be(3, "the fence holds");
     }
 
     /// <summary>
@@ -772,8 +781,11 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
     /// already holds the winner's claim — exactly as <c>MeshNodePatchMerge</c> resolves it for a remote
     /// <c>Update</c>. Returns the owner's state after the merge and the leaves it refused.
     /// </summary>
+    /// <param name="preAbsenceWriter">Model a writer that predates #9600: its base carries no
+    /// absence markers, so a key the base omitted gives the owner no conflict signal. Such writers stay
+    /// on the wire through a mixed-version roll, which is why the lease shape must not rely on the marker.</param>
     private static (System.Text.Json.Nodes.JsonObject Live, System.Collections.Immutable.ImmutableList<string> Refused) MergeLosingClaim<T>(
-        T lapsed, T winner, T loser)
+        T lapsed, T winner, T loser, bool preAbsenceWriter = false)
     {
         var baseNode = System.Text.Json.JsonSerializer.SerializeToNode(lapsed, Web)!.AsObject();
         var live = System.Text.Json.JsonSerializer.SerializeToNode(winner, Web)!.AsObject();
@@ -784,9 +796,14 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
             if (!System.Text.Json.Nodes.JsonNode.DeepEquals(value, baseNode[key]))
                 patch[key] = value?.DeepClone();
         var refused = System.Collections.Immutable.ImmutableList<string>.Empty;
+        var baseValues = MeshWeaver.Data.Serialization.MeshNodePatchMerge.ExtractBaseValues(baseNode, patch);
+        if (preAbsenceWriter && baseValues is not null)
+        {
+            baseValues.Remove(MeshWeaver.Data.Serialization.MeshNodePatchMerge.AbsentKey);
+            baseValues.Remove(MeshWeaver.Data.Serialization.MeshNodePatchMerge.BaseVersionKey);
+        }
         MeshWeaver.Data.Serialization.MeshNodePatchMerge.Apply(
-            live, patch, MeshWeaver.Data.Serialization.MeshNodePatchMerge.ExtractBaseValues(baseNode, patch),
-            key => refused = refused.Add(key));
+            live, patch, baseValues, key => refused = refused.Add(key));
         return (live, refused);
     }
 
@@ -803,12 +820,18 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
         var winner = new SplitLeaseShape("aa11", t.AddHours(1), t, "silo-0");
         var loser = new SplitLeaseShape("bb22", t.AddHours(1.5), t.AddMinutes(30), "silo-1");
 
-        var (live, _) = MergeLosingClaim(new SplitLeaseShape("", DateTimeOffset.MinValue), winner, loser);
+        var (live, _) = MergeLosingClaim(new SplitLeaseShape("", DateTimeOffset.MinValue), winner, loser,
+            preAbsenceWriter: true);
 
         var merged = live.Deserialize<SplitLeaseShape>(Web)!;
         merged.Holder.Should().Be("aa11", "the holder strings overlap, so the loser's holder is refused");
         merged.Should().NotBe(winner,
-            "…but the leaves the merge does not see as conflicting land anyway: the lease is torn");
+            "…but from a writer that predates the absence marker (#9600) the leaves its base omitted land anyway: the lease is torn");
+
+        // #9600: a current writer marks the omitted leaves absent-at-base, so the owner refuses them too.
+        var (marked, markedRefused) = MergeLosingClaim(new SplitLeaseShape("", DateTimeOffset.MinValue), winner, loser);
+        markedRefused.Should().Contain("until", "the base omitted the default hold end, and the owner gained one");
+        marked.Deserialize<SplitLeaseShape>(Web).Should().Be(winner, "nothing of the losing claim lands");
     }
 
     /// <summary>
@@ -848,10 +871,15 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
         var winner = zeroLapsed with { Claim = PrebuiltBundleRetentionLease.ClaimFor(t.AddHours(1), 11) };
         var loser = zeroLapsed with { Claim = PrebuiltBundleRetentionLease.ClaimFor(t.AddHours(1.5), 22) };
 
-        var (live, refused) = MergeLosingClaim(zeroLapsed, winner, loser);
+        var (live, refused) = MergeLosingClaim(zeroLapsed, winner, loser, preAbsenceWriter: true);
 
-        refused.Should().BeEmpty("the base carries no claim leaf, so there is nothing to refuse");
+        refused.Should().BeEmpty("from a writer that predates the absence marker (#9600) the base carries no claim leaf, so there is nothing to refuse");
         live.Deserialize<PrebuiltBundleRetentionLeaseState>(Web)!.Holder.Should().Be(22,
             "the losing claim overwrote the winner's — the defect a non-default lapsed claim prevents");
+
+        // #9600: a current writer marks the omitted claim absent-at-base, so the owner refuses it.
+        var (marked, markedRefused) = MergeLosingClaim(zeroLapsed, winner, loser);
+        markedRefused.Should().Contain("claim", "the absence marker is the conflict signal the omitted 0 lacked");
+        marked.Deserialize<PrebuiltBundleRetentionLeaseState>(Web)!.Holder.Should().Be(11, "the winner keeps the lease");
     }
 }

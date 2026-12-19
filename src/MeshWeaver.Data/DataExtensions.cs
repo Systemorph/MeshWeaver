@@ -2331,7 +2331,7 @@ public static class DataExtensions
                 [Serialization.MeshNodePatchMerge.AbsentKey] = true
             };
             Serialization.MeshNodePatchMerge.RebaseOnto(baseValues, contentKey, baseContent);
-            baseContent = (System.Text.Json.Nodes.JsonObject)baseValues[contentKey]!;
+            baseContent = baseValues[contentKey] as System.Text.Json.Nodes.JsonObject ?? baseContent;
         }
         if (baseContent is null)
             return;
