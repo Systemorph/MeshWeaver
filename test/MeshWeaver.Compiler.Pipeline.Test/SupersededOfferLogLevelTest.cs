@@ -41,6 +41,11 @@ public class SupersededOfferLogLevelTest
     [InlineData("4.5.0")]               // same version: not older
     [InlineData("4.6.0")]               // NEWER offer whose fingerprint disagrees: a real stale bake
     [InlineData("221c6c286785ddf2")]    // a content hash: not a version, undecidable
+    [InlineData("12ab")]                // digits then letters: a word, undecidable
+    [InlineData(" ")]                   // blank: undecidable
+    [InlineData("4.5.0-ci.1")]          // CORE-ONLY: a pre-release of the adopted 4.5.0 compares equal, not older (#9508)
+    [InlineData("4.5.0.1")]             // four parts: not a SemVer core, undecidable
+    [InlineData("vv4.4.1")]             // ONE leading v, as MajorOf reads it: undecidable
     [InlineData(null)]
     public void OfferNotOlder_OrUndecidable_KeepsTheWarning(string? offered)
         => Assert.False(IsSupersededOffer(Verified(), offered, Live));
