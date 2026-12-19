@@ -566,7 +566,7 @@ public class EventSubscriptionRunnerTest(ITestOutputHelper output) : MonolithMes
         var final = await Mesh.GetWorkspace().GetMeshNodeStream(EventSubscriptionNodeType.Path(subscription.Id))
             .Select(n => n?.Content as EventSubscription)
             .Where(s => s is not null and not { Status: EventSubscriptionStatus.Pending })
-            .FirstAsync().Timeout(30.Seconds()).Await();
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await();
         Assert.True(final is { Status: EventSubscriptionStatus.Fired },
             $"moved timer ended {final?.Status}: {final?.LastError}");
     }
