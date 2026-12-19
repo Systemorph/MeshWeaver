@@ -105,7 +105,7 @@ public static class GlobalSettingsMenuItemsExtensions
             return Observable.Return<IReadOnlyList<GlobalSettingsMenuItemDefinition>>([]);
 
         return catalog.Contributions
-            .CombineLatest(host.Hub.IsGlobalAdmin().StartWith(false),
+            .CombineLatest(host.Hub.IsGlobalAdmin().StartWithInline(false),
                 UiContributionProjection.ProjectSettingsTabs);
     }
 

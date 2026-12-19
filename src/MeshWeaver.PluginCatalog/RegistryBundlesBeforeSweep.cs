@@ -159,7 +159,7 @@ public sealed class RegistryBundlesBeforeSweep : IBootBundleSource
                     return Observable.Return(true);
                 })
                 .Select(tracked => (record.Id, Tracked: tracked)))
-            .Merge()
+            .MergeInline()
             // ONE bound over the whole stage: what answered in time is kept, the rest reads tracked.
             .TakeUntil(Observable.Timer(TrackingBudget))
             .ToList()

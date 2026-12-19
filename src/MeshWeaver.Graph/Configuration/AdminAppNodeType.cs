@@ -138,7 +138,7 @@ public static class AdminAppNodeType
     public static IObservable<bool> LiveAdminVerdict(IMessageHub hub, string viewerId)
         => hub.IsGlobalAdmin(viewerId)
             .Catch<bool, Exception>(_ => Observable.Return(false))
-            .StartWith(false)
+            .StartWithInline(false)
             .DistinctUntilChanged();
 
     /// <summary>

@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using MeshWeaver.Mesh.Threading;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Mesh;
 
@@ -392,7 +393,7 @@ public sealed class BootProgress : IDisposable
         persistence = previous.Select(_ => Unit.Default)
             // StartWith: a change made while the previous record was being read is not lost —
             // the first sampled write carries whatever the snapshot holds by then.
-            .Concat(changed.StartWith(Unit.Default).Sample(PersistInterval)
+            .Concat(changed.StartWithInline(Unit.Default).Sample(PersistInterval)
                 .Select(_ => pool.InvokeBlocking(ct => Write(directory, file, Current, ct))
                     .Catch((Exception ex) =>
                     {

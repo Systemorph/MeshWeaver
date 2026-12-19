@@ -478,7 +478,7 @@ public static class PackageInstaller
             .ToArray();
         return leaves.Length == 0
             ? Observable.Return(System.Reactive.Unit.Default)
-            : Observable.Merge(leaves).ToList().Select(_ => System.Reactive.Unit.Default);
+            : InlineRxOperators.MergeInline(leaves).ToList().Select(_ => System.Reactive.Unit.Default);
     }
 
     /// <summary>
@@ -1062,7 +1062,7 @@ public static class PackageInstaller
             return Observable.Return(Unit.Default);
 
         return Observable
-            .Interval(TimeSpan.FromMilliseconds(100)).StartWith(0L)
+            .Interval(TimeSpan.FromMilliseconds(100)).StartWithInline(0L)
             .SelectMany(_ => persistence.Exists(marker))
             .Where(exists => exists)
             .FirstAsync()
@@ -3910,7 +3910,7 @@ public static class PackageInstaller
             persistence is null || paths.Length == 0
                 ? Observable.Return(System.Reactive.Unit.Default)
                 : paths.Select(path => Observable
-                        .Interval(TimeSpan.FromMilliseconds(100)).StartWith(0L)
+                        .Interval(TimeSpan.FromMilliseconds(100)).StartWithInline(0L)
                         .SelectMany(_ => persistence.Exists(path))
                         .Where(exists => exists)
                         .FirstAsync()
@@ -4168,7 +4168,7 @@ public static class PackageInstaller
                 || string.IsNullOrEmpty(root.NodeType)
                 ? Observable.Return(System.Reactive.Unit.Default)
                 : Observable
-                    .Interval(TimeSpan.FromMilliseconds(100)).StartWith(0L)
+                    .Interval(TimeSpan.FromMilliseconds(100)).StartWithInline(0L)
                     .SelectMany(_ => persistence.Read(root.Path, options))
                     .Where(n => n is not null
                         && string.Equals(n.NodeType, root.NodeType, StringComparison.Ordinal))
@@ -4720,7 +4720,7 @@ public static class PackageInstaller
             persistence is null || nodeTypePaths.Length == 0
                 ? Observable.Return(System.Reactive.Unit.Default)
                 : nodeTypePaths.Select(path => Observable
-                        .Interval(TimeSpan.FromMilliseconds(100)).StartWith(0L)
+                        .Interval(TimeSpan.FromMilliseconds(100)).StartWithInline(0L)
                         .SelectMany(_ => persistence.Exists(path))
                         .Where(exists => exists)
                         .FirstAsync()
@@ -5709,7 +5709,7 @@ public static class PackageInstaller
                     .Select(path => hub.ObserveNodeTypeRelease(path,
                         onError: msg => logger?.LogWarning(
                             "Release request for {Path} failed: {Msg}", path, msg)))
-                    .Merge()
+                    .MergeInline()
                     .ToList())
             .Select(_ => System.Reactive.Unit.Default)
             .Catch((Exception ex) =>

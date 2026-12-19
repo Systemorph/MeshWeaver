@@ -38,7 +38,9 @@ public sealed class GitHubSyncMenuProvider : INodeMenuProvider
         if (sync is null)
             return Observable.Return<IReadOnlyCollection<NodeMenuItemDefinition>>([]);
 
-        return sync.WatchConfigNodes(spacePath).StartWith([])
+        // No seed: the `.StartWith([])` that stood here bound the collection expression to Rx's `params T[]` itself,
+        // so it emitted NOTHING. Dropped rather than turned into a real seed, to keep behaviour (MeshWeaver#9589).
+        return sync.WatchConfigNodes(spacePath)
             .CombineLatest(
                 host.Hub.GetEffectivePermissions(spacePath),
                 host.Hub.IsGlobalAdmin(),

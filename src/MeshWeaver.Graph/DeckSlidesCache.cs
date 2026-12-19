@@ -211,7 +211,7 @@ public sealed class DeckSlidesCache : IDeckSlidesCache
         // node arrives (and stays on the fallback for any non-Deck parent, e.g. a Markdown deck).
         var parentManifest = parentNode
             .Select(parent => DeckManifestPaths(parent, parentPath, serializerOptions))
-            .StartWith((IReadOnlyList<string>?)null);
+            .StartWithInline((IReadOnlyList<string>?)null);
 
         return siblingSlides.CombineLatest(parentManifest, OrderSlides);
     }
