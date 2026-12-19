@@ -201,19 +201,38 @@ public static class ServedModuleBytes
         };
 
     /// <summary>
-    /// One sealed module bundle inflated into a servable module: its <c>meshweaver/modules/</c>
-    /// entries and its <c>meshweaver/moduleassets/</c> tree, read from the ARCHIVE rather than from
-    /// the manifest's claim — what lands is what the bundle contains (the #3221 rule). Null when the
-    /// archive turns out not to carry the entry after all, which is a reason to keep looking rather
-    /// than to fail the download.
+    /// One sealed module bundle as a servable module: its <c>meshweaver/modules/</c> entries and its
+    /// <c>meshweaver/moduleassets/</c> tree, read from the ARCHIVE rather than from the manifest's
+    /// claim — what lands is what the bundle contains (the #3221 rule). Null when the archive turns
+    /// out not to carry the entry after all, which is a reason to keep looking rather than to fail
+    /// the download.
+    ///
+    /// <para>🚨 <b>Only the central directory is read here (memex#1398).</b> This used to
+    /// <c>File.ReadAllBytes</c> the whole sealed bundle and then inflate EVERY entry into its own
+    /// <c>byte[]</c>, held by the returned closures until the response was written — per request,
+    /// so one download of a large module put its compressed AND its uncompressed weight on the
+    /// large-object heap at once, and a fleet of consumers landing bundles at boot drove the
+    /// registry's portal into gen-2 stalls. Now each entry is a <see cref="SealedBundleEntryStream"/>:
+    /// the archive is opened from disk when the entry is first READ and the entry is inflated
+    /// through it, so a serve holds one copy buffer rather than the bundle.</para>
     /// </summary>
     private static ServedModule? FromSealed(SealedModuleCandidate candidate, string moduleName, ILogger? logger)
     {
         try
         {
-            var bytes = File.ReadAllBytes(candidate.Path);
-            using var buffer = new MemoryStream(bytes, writable: false);
-            using var archive = new ZipArchive(buffer, ZipArchiveMode.Read);
+            var info = new FileInfo(candidate.Path);
+            var archiveLength = info.Length;
+            var archiveTicks = info.LastWriteTimeUtc.Ticks;
+            using var file = new FileStream(
+                candidate.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var archive = new ZipArchive(file, ZipArchiveMode.Read);
+
+            Func<Stream> Opener(ZipArchiveEntry entry)
+            {
+                var (name, length, crc) = (entry.FullName, entry.Length, entry.Crc32);
+                return () => new SealedBundleEntryStream(
+                    candidate.Path, archiveLength, archiveTicks, name, length, crc);
+            }
 
             var files = new List<ServedModuleFile>();
             var entryName = moduleName + ".dll";
@@ -226,13 +245,12 @@ public static class ServedModuleBytes
                 var name = entry.FullName[(NuGetPackageWriter.ModuleFolder.Length + 1)..];
                 if (name.Length == 0)
                     continue;
-                var content = Inflate(entry);
                 // Entry DLL FIRST, the order ModuleBundleSource.Collect guarantees and the consumer's
                 // landing relies on.
                 if (string.Equals(name, entryName, StringComparison.OrdinalIgnoreCase))
-                    files.Insert(0, new ServedModuleFile(name, () => new MemoryStream(content, writable: false)));
+                    files.Insert(0, new ServedModuleFile(name, Opener(entry)));
                 else
-                    files.Add(new ServedModuleFile(name, () => new MemoryStream(content, writable: false)));
+                    files.Add(new ServedModuleFile(name, Opener(entry)));
             }
 
             if (files.Count == 0
@@ -244,13 +262,7 @@ public static class ServedModuleBytes
                 .Where(e => e.FullName.StartsWith(assetPrefix, StringComparison.Ordinal))
                 .Where(e => e.FullName.Length > assetPrefix.Length)
                 .OrderBy(e => e.FullName, StringComparer.Ordinal)
-                .Select(e =>
-                {
-                    var content = Inflate(e);
-                    return new ServedModuleAsset(
-                        e.FullName[assetPrefix.Length..],
-                        () => new MemoryStream(content, writable: false));
-                })
+                .Select(e => new ServedModuleAsset(e.FullName[assetPrefix.Length..], Opener(e)))
                 .ToArray();
 
             // 🚨 The NATIVE section (#4126), read the same way and kept to the same layout rule.
@@ -264,12 +276,7 @@ public static class ServedModuleBytes
                 .Select(e => (Entry: e, Relative: e.FullName[nativePrefix.Length..]))
                 .Where(e => NuGetPackageWriter.IsModuleNativeLayout(e.Relative))
                 .OrderBy(e => e.Relative, StringComparer.Ordinal)
-                .Select(e =>
-                {
-                    var content = Inflate(e.Entry);
-                    return new ServedModuleAsset(
-                        e.Relative, () => new MemoryStream(content, writable: false));
-                })
+                .Select(e => new ServedModuleAsset(e.Relative, Opener(e.Entry)))
                 .ToArray();
 
             return new ServedModule(
@@ -289,14 +296,6 @@ public static class ServedModuleBytes
                 + "'{Module}'", candidate.Path, moduleName);
             return null;
         }
-    }
-
-    private static byte[] Inflate(ZipArchiveEntry entry)
-    {
-        using var source = entry.Open();
-        using var target = new MemoryStream();
-        source.CopyTo(target);
-        return target.ToArray();
     }
 
     /// <summary>
