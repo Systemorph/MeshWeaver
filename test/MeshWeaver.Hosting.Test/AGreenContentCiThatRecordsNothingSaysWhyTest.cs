@@ -94,6 +94,28 @@ public class AGreenContentCiThatRecordsNothingSaysWhyTest(ITestOutputHelper outp
     }
 
     [Fact(Timeout = 120_000)]
+    public async Task APayloadWithoutEitherBranch_NamesBothFields_InTheAnswerAndTheWarning()
+    {
+        // #9689: with BOTH fields absent the answer used to name only head_branch.
+        var outcome = await Deliver(Payload(ContentCi, trigger: "push", headBranch: null, defaultBranch: null), TestContext.Current.CancellationToken);
+
+        outcome.Updated.Should().Be(0);
+        outcome.Reason.Should().StartWith("branch:")
+            .And.Contain("head_branch and repository.default_branch are missing from the payload");
+        WarningsFor(Repo).Should().ContainSingle()
+            .Which.Should().Contain("head_branch and repository.default_branch are missing");
+    }
+
+    [Fact(Timeout = 120_000)]
+    public async Task APayloadWithoutTheHeadBranch_NamesOnlyThatField()
+    {
+        var outcome = await Deliver(Payload(ContentCi, trigger: "push", headBranch: null, defaultBranch: "main"), TestContext.Current.CancellationToken);
+
+        outcome.Reason.Should().StartWith("branch:").And.Contain("head_branch is missing from the payload")
+            .And.NotContain("default_branch is missing");
+    }
+
+    [Fact(Timeout = 120_000)]
     public async Task ARedRun_NamesTheConclusion_ButIsNoWarning_AndProcessStillAnswersACount()
     {
         var payload = Payload(ContentCi, trigger: "push", headBranch: "main", defaultBranch: "main", conclusion: "failure");
@@ -127,8 +149,9 @@ public class AGreenContentCiThatRecordsNothingSaysWhyTest(ITestOutputHelper outp
     }
 
     private static JsonElement Payload(
-        string workflowPath, string trigger, string headBranch, string? defaultBranch, string conclusion = "success")
+        string workflowPath, string trigger, string? headBranch, string? defaultBranch, string conclusion = "success")
     {
+        var head = headBranch is null ? "" : $"\"head_branch\": \"{headBranch}\",";
         var repository = defaultBranch is null
             ? $$"""{ "full_name": "{{Repo}}" }"""
             : $$"""{ "full_name": "{{Repo}}", "default_branch": "{{defaultBranch}}" }""";
@@ -137,7 +160,7 @@ public class AGreenContentCiThatRecordsNothingSaysWhyTest(ITestOutputHelper outp
           "action": "completed",
           "repository": {{repository}},
           "workflow_run": {
-            "conclusion": "{{conclusion}}", "head_branch": "{{headBranch}}",
+            "conclusion": "{{conclusion}}", {{head}}
             "head_sha": "eeee5555eeee5555eeee5555eeee5555eeee5555",
             "id": 1, "run_number": 1, "name": "CI", "event": "{{trigger}}",
             "path": "{{workflowPath}}", "updated_at": "2026-12-06T10:47:00Z"
