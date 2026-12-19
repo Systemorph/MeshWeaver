@@ -15,13 +15,39 @@ public class FileSystemStreamProvider(string basePath) : IStreamProvider
 
     private FileSystemWatcher? watcher;
 
+    /// <summary>
+    /// Maps a collection-relative path onto the file system and CONTAINS it: the combined path is
+    /// normalised with <see cref="Path.GetFullPath(string)"/> and refused unless it is the content
+    /// root itself or lies beneath it. Every read and write method goes through here, so a caller
+    /// that forwards an unvalidated path (dot segments, a rooted path) cannot reach a file outside
+    /// the collection — the guard is the provider's own, not each entry point's.
+    /// </summary>
+    /// <param name="path">The collection-relative path (a leading '/' is allowed).</param>
+    /// <param name="allowRooted">Honour an already-rooted path (still contained) — WriteStreamAsync's contract.</param>
+    /// <exception cref="UnauthorizedAccessException">The path resolves outside the content root.</exception>
+    private string Resolve(string path, bool allowRooted = false)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(string.IsNullOrEmpty(basePath) ? "." : basePath));
+        var relative = path.TrimStart('/');
+        var combined = allowRooted && Path.IsPathRooted(path)
+            ? path
+            : Path.Combine(root, relative);
+        var full = Path.GetFullPath(combined);
+        // A file-system root ("/", "C:\\") keeps its trailing separator after trimming.
+        var prefix = Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar;
+        if (string.Equals(Path.TrimEndingDirectorySeparator(full), root, StringComparison.Ordinal)
+            || full.StartsWith(prefix, StringComparison.Ordinal))
+            return full;
+        throw new UnauthorizedAccessException($"Path '{path}' resolves outside the content collection root.");
+    }
+
     /// <inheritdoc />
     public string ProviderType => SourceType;
 
     /// <inheritdoc />
     public Task<Stream?> GetStreamAsync(string reference, CancellationToken cancellationToken = default)
     {
-        var fullPath = Path.Combine(basePath, reference.TrimStart('/'));
+        var fullPath = Resolve(reference);
         if (!File.Exists(fullPath))
         {
             return Task.FromResult<Stream?>(null);
@@ -41,7 +67,7 @@ public class FileSystemStreamProvider(string basePath) : IStreamProvider
     /// <inheritdoc />
     public Task<(Stream? Stream, string Path, DateTime LastModified)> GetStreamWithMetadataAsync(string path, CancellationToken cancellationToken = default)
     {
-        var fullPath = Path.Combine(basePath, path.TrimStart('/'));
+        var fullPath = Resolve(path);
         if (!File.Exists(fullPath))
         {
             return Task.FromResult<(Stream? Stream, string Path, DateTime LastModified)>(default);
@@ -54,7 +80,8 @@ public class FileSystemStreamProvider(string basePath) : IStreamProvider
     /// <inheritdoc />
     public async Task WriteStreamAsync(string reference, Stream content, CancellationToken cancellationToken = default)
     {
-        var fullPath = Path.IsPathRooted(reference) ? reference : Path.Combine(basePath, reference.TrimStart('/'));
+        // A rooted reference is honoured only when it lies under the content root (Resolve checks).
+        var fullPath = Resolve(reference, allowRooted: true);
         var directory = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrEmpty(directory))
         {
@@ -107,7 +134,7 @@ public class FileSystemStreamProvider(string basePath) : IStreamProvider
         string path,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        var fullPath = Path.Combine(basePath, path.TrimStart('/'));
+        var fullPath = Resolve(path);
         if (!Directory.Exists(fullPath))
         {
             // The collection root not existing = a not-yet-created collection (brand-new Space):
@@ -134,7 +161,7 @@ public class FileSystemStreamProvider(string basePath) : IStreamProvider
         string path,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        var fullPath = Path.Combine(basePath, path.TrimStart('/'));
+        var fullPath = Resolve(path);
         if (!Directory.Exists(fullPath))
         {
             // See GetFolders: brand-new collection (root missing) → empty; a missing subpath under
@@ -157,7 +184,7 @@ public class FileSystemStreamProvider(string basePath) : IStreamProvider
     /// <inheritdoc />
     public async Task SaveFileAsync(string path, string fileName, Stream content, CancellationToken cancellationToken = default)
     {
-        var fullPath = Path.Combine(basePath, path.TrimStart('/'), fileName);
+        var fullPath = Resolve(Path.Combine(path.TrimStart('/'), fileName));
         var directory = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrEmpty(directory))
         {
@@ -174,7 +201,7 @@ public class FileSystemStreamProvider(string basePath) : IStreamProvider
     /// <inheritdoc />
     public Task CreateFolderAsync(string folderPath)
     {
-        var fullPath = Path.Combine(basePath, folderPath.TrimStart('/'));
+        var fullPath = Resolve(folderPath);
         if (!Directory.Exists(fullPath))
         {
             Directory.CreateDirectory(fullPath);
@@ -185,7 +212,7 @@ public class FileSystemStreamProvider(string basePath) : IStreamProvider
     /// <inheritdoc />
     public Task DeleteFolderAsync(string folderPath)
     {
-        var fullPath = Path.Combine(basePath, folderPath.TrimStart('/'));
+        var fullPath = Resolve(folderPath);
 
         if (Directory.Exists(fullPath))
         {
@@ -213,7 +240,7 @@ public class FileSystemStreamProvider(string basePath) : IStreamProvider
     /// <inheritdoc />
     public Task DeleteFileAsync(string filePath)
     {
-        var fullPath = Path.Combine(basePath, filePath.TrimStart('/'));
+        var fullPath = Resolve(filePath);
 
         if (File.Exists(fullPath))
         {
