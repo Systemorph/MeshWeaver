@@ -2184,6 +2184,11 @@ public static class DataExtensions
                 // written off a stale mirror base was silently refused and the user's compile
                 // request LOST (memex-cloud 2026-07-20 GitSync burst: every explicit Store/Plugin
                 // compile trigger was dropped while mirrors lagged the owner).
+                // #9600: absence markers say "the writer's base lacked this key". If the owner has
+                // not moved since that base (same version), nothing can have been gained since, so
+                // the markers are dropped before any resolution reads them.
+                Serialization.MeshNodePatchMerge.DropAbsenceIfUnmoved(baseValues,
+                    currentNode[jsonOpts.PropertyNamingPolicy?.ConvertName("Version") ?? "Version"]);
                 RebaseMonotonicTriggers(currentNode, patchNode, baseValues, jsonOpts, logger, hubPath);
                 // 🚨 …and the same resolution for the node's AUDIT STAMP, which is not caller data at
                 // all: MeshNodeStreamHandle stamps LastModified/LastModifiedBy onto EVERY cross-hub
@@ -2312,18 +2317,35 @@ public static class DataExtensions
             return;
         }
 
-        if (patchAt > liveAt
-            && baseValues[contentKey] is System.Text.Json.Nodes.JsonObject baseContent
-            && baseContent.TryGetPropertyValue(triggerKey, out var baseVal)
-            && baseVal is not null
-            && !System.Text.Json.Nodes.JsonNode.DeepEquals(baseVal, liveContent[triggerKey]))
+        if (patchAt <= liveAt)
+            return;
+        // The writer's base for the content: carried, or — when the base lacked the content object
+        // as a whole (#9600's absence marker) — synthesized so the rebase below can record the live
+        // trigger as the writer's base instead of leaving an "absent at base" conflict behind.
+        var baseContent = baseValues[contentKey] as System.Text.Json.Nodes.JsonObject;
+        if (baseContent is null
+            && Serialization.MeshNodePatchMerge.IsAbsentAtBase(baseValues, contentKey))
+        {
+            baseContent = new System.Text.Json.Nodes.JsonObject
+            {
+                [Serialization.MeshNodePatchMerge.AbsentKey] = true
+            };
+            Serialization.MeshNodePatchMerge.RebaseOnto(baseValues, contentKey, baseContent);
+            baseContent = baseValues[contentKey] as System.Text.Json.Nodes.JsonObject ?? baseContent;
+        }
+        if (baseContent is null)
+            return;
+        var baseHasTrigger = baseContent.TryGetPropertyValue(triggerKey, out var baseVal) && baseVal is not null;
+        if (baseHasTrigger
+                ? !System.Text.Json.Nodes.JsonNode.DeepEquals(baseVal, liveContent[triggerKey])
+                : Serialization.MeshNodePatchMerge.IsAbsentAtBase(baseContent, triggerKey))
         {
             logger?.LogInformation(
                 "[MergeGuard] {HubPath}: rebasing monotonic trigger {Key} — patch ({PatchAt:o}) is AHEAD of "
                 + "live ({LiveAt:o}) but the writer's base is stale; a strictly-increasing trigger merges "
                 + "monotonically (newest wins) instead of being refused as a scalar conflict.",
                 hubPath, triggerKey, patchAt, liveAt);
-            baseContent[triggerKey] = liveContent[triggerKey]!.DeepClone();
+            Serialization.MeshNodePatchMerge.RebaseOnto(baseContent, triggerKey, liveContent[triggerKey]);
         }
     }
 
@@ -2433,16 +2455,20 @@ public static class DataExtensions
 
         void Rebase(string key)
         {
-            if (!patchNode.ContainsKey(key)
-                || !baseValues.TryGetPropertyValue(key, out var baseVal)
-                || baseVal is null
-                || System.Text.Json.Nodes.JsonNode.DeepEquals(baseVal, currentNode[key]))
+            if (!patchNode.ContainsKey(key))
+                return;
+            // A base that LACKED the stamp (#9600's absence marker) is as stale as a base holding an
+            // older one: the stamp still merges newest-wins, never as an "absent at base" conflict.
+            var baseHasKey = baseValues.TryGetPropertyValue(key, out var baseVal) && baseVal is not null;
+            if (baseHasKey
+                    ? System.Text.Json.Nodes.JsonNode.DeepEquals(baseVal, currentNode[key])
+                    : !Serialization.MeshNodePatchMerge.IsAbsentAtBase(baseValues, key))
                 return;
             logger?.LogInformation(
                 "[MergeGuard] {HubPath}: rebasing audit field {Key} — the writer's base is stale but an "
                 + "audit stamp merges newest-wins rather than being refused as a scalar conflict.",
                 hubPath, key);
-            baseValues[key] = currentNode[key]?.DeepClone();
+            Serialization.MeshNodePatchMerge.RebaseOnto(baseValues, key, currentNode[key]);
         }
     }
 

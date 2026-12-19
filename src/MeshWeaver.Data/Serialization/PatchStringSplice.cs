@@ -12,7 +12,7 @@ namespace MeshWeaver.Data.Serialization;
 /// three-way-merge signal for that leaf O(1) instead of O(length).
 ///
 /// <para><b>Why.</b> A cross-hub <c>stream.Update</c> ships the changed leaf's WHOLE new value and
-/// — via <see cref="MeshNodePatchMerge.ExtractBaseValues"/> — its WHOLE old value. For a field that
+/// — via <see cref="MeshNodePatchMerge.ExtractBaseValues(JsonObject, JsonObject)"/> — its WHOLE old value. For a field that
 /// GROWS one chunk at a time (an agent response cell streaming tokens at
 /// <c>Sample(100&#160;ms)</c>) that makes the round's wire cost
 /// <c>O(ticks × final length)</c>: a 20&#160;kB answer re-ships ~20&#160;kB twice per tick, megabytes
