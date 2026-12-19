@@ -4,6 +4,7 @@ using System.Reactive;
 using System.Reactive.Concurrency;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Mesh.Services;
 
@@ -160,8 +161,8 @@ public sealed class PackageRootInstallLeases
     public IObservable<Unit> WhenDeferredOn(string rootPath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(rootPath);
-        return Observable.Defer(() => Observable
-            .Merge(
+        return Observable.Defer(() => InlineRxOperators
+            .MergeInline(
                 deferredChanged
                     .Where(path => string.Equals(path, rootPath, StringComparison.OrdinalIgnoreCase))
                     .Where(_ => DeferredOn(rootPath) > 0)
@@ -205,8 +206,8 @@ public sealed class PackageRootInstallLeases
     {
         if (string.IsNullOrWhiteSpace(rootPath))
             return Observable.Return(Unit.Default);
-        return Observable.Defer(() => Observable
-            .Merge(
+        return Observable.Defer(() => InlineRxOperators
+            .MergeInline(
                 released
                     .Where(path => string.Equals(path, rootPath, StringComparison.OrdinalIgnoreCase))
                     .Where(_ => !IsHeld(rootPath))

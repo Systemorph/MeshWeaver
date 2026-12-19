@@ -100,7 +100,7 @@ public static class InstanceGrantAdminSettingsTab
 
         stack = stack.WithView(host.Stream
             .GetDataStream<string>(ResultDataId)
-            .StartWith("")
+            .StartWithInline("")
             .Select(md => string.IsNullOrEmpty(md) ? (UiControl)Controls.Stack : Controls.Markdown(md)));
 
         stack = stack.WithView(GrantList(host));
@@ -161,7 +161,7 @@ public static class InstanceGrantAdminSettingsTab
             .WithView(row)
             .WithView(host.Stream
                 .GetDataStream<string>(PlanResultDataId)
-                .StartWith("")
+                .StartWithInline("")
                 .Select(md => string.IsNullOrEmpty(md) ? (UiControl)Controls.Stack : Controls.Markdown(md)))
             .WithStyle("padding: 16px; background: var(--neutral-layer-2); border-radius: 8px; "
                        + "gap: 12px; margin-bottom: 24px;");
@@ -236,7 +236,7 @@ public static class InstanceGrantAdminSettingsTab
             .WithView(MintForm(host))
             .WithView(host.Stream
                 .GetDataStream<string>(MintResultDataId)
-                .StartWith("")
+                .StartWithInline("")
                 .Select(md => string.IsNullOrEmpty(md) ? (UiControl)Controls.Stack : Controls.Markdown(md)))
             .WithView(KeyList(host))
             .WithStyle("margin-top: 24px; gap: 8px;");

@@ -415,8 +415,8 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
                 if (change.ChangeType is QueryChangeType.Initial or QueryChangeType.Reset)
                     unanswered.OnNext(change.SilentProviders ?? Array.Empty<string>());
             })
-            .Merge(externalChanges)
-            .Merge(feedRemovals);
+            .MergeInline(externalChanges)
+            .MergeInline(feedRemovals);
 
         // Fold change deltas into a path → MeshNode dictionary. The engine
         // already unions across all queries, so a single Initial seeds the
