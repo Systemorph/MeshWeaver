@@ -1281,9 +1281,23 @@ public static class ShippedPrebuiltBundles
             // so the IoPool work and every stamp write are still issued as System.
             return accessService.RunAsSystem(
                     () => pool
-                        .InvokeBlocking(enumerateBundles)
-                        .SelectMany(bundles =>
+                        // The listing and each bundle's manifest in one blocking leaf: the manifests
+                        // decide which entries a newer bundle supersedes (#7878) and are handed on, so
+                        // each manifest is still read once per pass.
+                        .InvokeBlocking(ct => WithManifests(enumerateBundles(ct), logger, ct))
+                        .SelectMany(read =>
                         {
+                            var bundles = read.Select(r => r.Bundle).ToList();
+                            var manifests = read
+                                .Where(r => r.Manifest is not null)
+                                .ToDictionary(r => r.Bundle, r => r.Manifest, StringComparer.Ordinal);
+                            var superseded = SupersededEntries(read);
+                            if (!superseded.IsEmpty)
+                                logger?.LogInformation(
+                                    "ShippedPrebuiltBundles: {Entries} bundle entry(ies) in {Bundles} bundle(s) "
+                                    + "under {Directory} are superseded by a newer module version of the same "
+                                    + "NodeType in another bundle of this pass — not seeded (#7878)",
+                                    superseded.Values.Sum(v => v.Count), superseded.Count, dir);
                             // 🚨 The two phases are timed APART: the share walk that LISTS the bundles
                             // and the pass that JUDGES them have different costs and different
                             // fixes, and one total hid which one ate a pod's boot for two releases.
@@ -1300,7 +1314,9 @@ public static class ShippedPrebuiltBundles
                                 .SelectMany(existing => bundles
                                     .Select(bundle => SeedBundle(
                                         mesh, pool, store, bundle, existing, logger, onCovered,
-                                        onMatched, context))
+                                        onMatched, context,
+                                        manifests.GetValueOrDefault(bundle),
+                                        superseded.GetValueOrDefault(bundle)))
                                     .Concat()
                                     .Aggregate(default(SeedTally), (total, one) => total + one)
                                     .Do(tally =>
@@ -1397,6 +1413,86 @@ public static class ShippedPrebuiltBundles
     ///
     /// <para>Emits the tally; folds its own faults to zero.</para>
     /// </summary>
+    /// <summary>Each listed bundle with its manifest, read on the calling blocking leaf. A bundle
+    /// whose manifest cannot be read carries null here and is read (and reported) again by
+    /// <see cref="SeedBundle"/>, exactly as before — this read only informs the supersession rule.</summary>
+    private static List<(string Bundle, Plugin.Packaging.BundleReader.Manifest? Manifest)> WithManifests(
+        List<string> bundles, ILogger? logger, CancellationToken cancellationToken)
+    {
+        var read = new List<(string, Plugin.Packaging.BundleReader.Manifest?)>(bundles.Count);
+        foreach (var bundle in bundles)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Plugin.Packaging.BundleReader.Manifest? manifest = null;
+            try
+            {
+                manifest = Plugin.Packaging.BundleReader.ReadManifest(bundle);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger?.LogDebug(ex,
+                    "ShippedPrebuiltBundles: manifest of {Bundle} unreadable before the pass — it takes "
+                    + "no part in the supersession rule", Path.GetFileName(bundle));
+            }
+            read.Add((bundle, manifest));
+        }
+        return read;
+    }
+
+    /// <summary>
+    /// 🚨 <b>A bundle entry SUPERSEDED by a newer module version of the same NodeType in this
+    /// pass</b> (MeshWeaver.Plugins#7878). One pass reads every sealed source under the identity in
+    /// ordinal order, and a package that MOVED between repositories leaves its old source's sealed
+    /// publication behind: the same NodeType is then named by the old source's bundle at the
+    /// version it had when it left and by the new source's bundle at the current one. The old
+    /// entry can only lose — the owner declines it before writing as soon as the live record names
+    /// the newer build (one Information line per type per pass), and that decline is handed to the
+    /// sync reconciler as if the type's own source were behind. This rule takes such an entry out
+    /// of the pass before it is attempted.
+    ///
+    /// <para>Superseded means: ANOTHER bundle that states a framework identity names the same node
+    /// path at a STRICTLY newer module version (<see cref="Plugin.Packaging.BundleReader.Manifest.ModuleVersionOf"/>).
+    /// An entry whose version, or every rival's, cannot be read is never superseded — unknown is
+    /// not older — and equal versions keep both, exactly as before. Pure: it reads only the
+    /// manifests it is given.</para>
+    /// </summary>
+    /// <param name="manifests">Every bundle of the pass with its manifest (null when unreadable).</param>
+    /// <returns>Bundle path → the node paths of that bundle a newer bundle supersedes. Bundles with
+    /// nothing superseded are absent.</returns>
+    internal static ImmutableDictionary<string, ImmutableHashSet<string>> SupersededEntries(
+        IReadOnlyList<(string Bundle, Plugin.Packaging.BundleReader.Manifest? Manifest)> manifests)
+    {
+        var stated = manifests
+            .Where(m => m.Manifest is { Assemblies: not null } man && !string.IsNullOrWhiteSpace(man.FrameworkMvid))
+            .SelectMany(m => m.Manifest!.Assemblies!
+                .Where(a => !string.IsNullOrEmpty(a.NodePath))
+                .Select(a => (m.Bundle, a.NodePath, Version: ComparableModuleVersion(m.Manifest.ModuleVersionOf(a)))))
+            .ToList();
+        var newest = stated
+            .Where(e => e.Version is not null)
+            .GroupBy(e => e.NodePath, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.Max(e => e.Version)!, StringComparer.OrdinalIgnoreCase);
+        return stated
+            .Where(e => e.Version is not null
+                && newest.TryGetValue(e.NodePath, out var top) && e.Version < top)
+            .GroupBy(e => e.Bundle, StringComparer.Ordinal)
+            .ToImmutableDictionary(
+                g => g.Key,
+                g => g.Select(e => e.NodePath).ToImmutableHashSet(StringComparer.OrdinalIgnoreCase),
+                StringComparer.Ordinal);
+    }
+
+    /// <summary>A module version as a comparable <see cref="Version"/> (<c>4.13.1</c>,
+    /// <c>4.13.1-ci.5</c> and <c>4.13.1+abc</c> all read as 4.13.1), or null when it is absent or
+    /// not a dotted number.</summary>
+    internal static Version? ComparableModuleVersion(string? version)
+    {
+        if (string.IsNullOrWhiteSpace(version))
+            return null;
+        var core = version.Trim().Split('-', '+')[0];
+        return Version.TryParse(core, out var parsed) ? parsed : null;
+    }
+
     private static IObservable<SeedTally> SeedBundle(
         IMessageHub mesh,
         IIoPool pool,
@@ -1406,10 +1502,13 @@ public static class ShippedPrebuiltBundles
         ILogger? logger,
         Action<string>? onCovered = null,
         Action<string>? onMatched = null,
-        AdoptionContext? context = null)
+        AdoptionContext? context = null,
+        Plugin.Packaging.BundleReader.Manifest? preRead = null,
+        ImmutableHashSet<string>? superseded = null)
         => pool
-            // atomic-blocking-leaf: one zip open and one manifest entry read from one bundle file
-            .InvokeBlocking(_ => Plugin.Packaging.BundleReader.ReadManifest(bundlePath))
+            // atomic-blocking-leaf: one zip open and one manifest entry read from one bundle file —
+            // skipped when the pass already read it for the supersession rule (#7878).
+            .InvokeBlocking(_ => preRead ?? Plugin.Packaging.BundleReader.ReadManifest(bundlePath))
             .SelectMany(manifest =>
             {
                 // 🚨 #7015 review — NO MANIFEST is HOLLOW, never a framework decline. A readable ZIP
@@ -1545,6 +1644,22 @@ public static class ShippedPrebuiltBundles
                 if (onMatched is not null)
                     foreach (var entry in present)
                         onMatched(entry.NodePath);
+
+                // 🚨 #7878 — an entry a newer bundle of this pass supersedes is not attempted: the
+                // owner would only decline it (and hand that decline to the sync reconciler). It is
+                // still witnessed above — the bytes WERE here; the newer bundle covers the type.
+                if (superseded is { Count: > 0 })
+                {
+                    var current = present.Where(a => !superseded.Contains(a.NodePath)).ToList();
+                    if (current.Count < present.Count)
+                        logger?.LogDebug(
+                            "ShippedPrebuiltBundles: bundle {Bundle}: {Superseded} NodeType(s) are "
+                            + "superseded by a newer module version in another bundle of this pass — not seeded",
+                            Path.GetFileName(bundlePath), present.Count - current.Count);
+                    if (current.Count == 0)
+                        return Observable.Return(default(SeedTally));
+                    present = current;
+                }
 
                 // Sequential (Concat, never Merge) for the same reason NodeTypeBakeStatus.Probe is:
                 // the store is typically a shared network volume or blob container, and a fan-out
