@@ -733,11 +733,13 @@ def evaluate(pr: dict, reviews: list, comments: list, waiver: Waiver, as_of: str
             # `generated` (this gate's own provenance read), never on the run's title alone.
             exempt = (generated_exempt_run([c for c in check_runs or () if not_after(c.get("completed_at"), as_of)], head)
                       if generated and head else None)
-            if exempt is not None:
-                notes.append(f"the reviewer's App exempted head {head[:10]}: `{DEGRADATION_CHECK_NAME}` "
-                             f"\"{GENERATED_EXEMPT_TITLE}\" (check run {exempt.get('id')})")
             if generated and (not_copilot or exempt is not None or any(k == "refused" for k, _ in kinds)
                               or (not mine and no_review_coming(pr, as_of))):
+                # The exemption is named only on the branch that acts on it, so no note can claim an
+                # exemption the verdict ignored (#9653 review).
+                if exempt is not None:
+                    notes.append(f"the reviewer's App exempted head {head[:10]}: `{DEGRADATION_CHECK_NAME}` "
+                                 f"\"{GENERATED_EXEMPT_TITLE}\" (check run {exempt.get('id')})")
                 notes.append(f"NOT OWED: {why}. {generated_why} — nothing to review (generated_only)")
             elif granted:
                 notes.append(f"WAIVED: {why}. {message}")
@@ -1158,14 +1160,19 @@ GENERATED_EXEMPT_TITLE = "Generated files only — no review owed"
 
 
 def generated_exempt_run(check_runs, sha: str) -> dict | None:
-    """The newest COMPLETED `internal-review` run of the reviewer's App on `sha` when it is the steward's
-    generated-only exemption (success, GENERATED_EXEMPT_TITLE); None otherwise. Pure.
+    """The newest COMPLETED `internal-review` run of the reviewer's App on `sha` that is the steward's
+    generated-only exemption (success, GENERATED_EXEMPT_TITLE); None when there is none. Pure.
+
+    ANY exemption on the head counts, not only the newest run: the exemption is decided on provenance
+    (who wrote which files), which cannot change for a fixed head, so a LATER run of the same App on that
+    head (a 'Review not completed' failure, a degradation) does not undo it (#9653 review).
 
     Measured (Plugins#7778): on floor-stamp #6721 the steward posted this run 7 s after the pull request
     opened, the gate did not read it, and the required context sat in the 15-minute review wait."""
-    run = newest_internal_review_run(internal_review_runs(check_runs, sha), None)
-    title = ((run or {}).get("output") or {}).get("title") or ""
-    return run if run is not None and run.get("conclusion") == "success" and title.strip() == GENERATED_EXEMPT_TITLE else None
+    exemptions = [c for c in internal_review_runs(check_runs, sha)
+                  if c.get("conclusion") == "success"
+                  and (((c.get("output") or {}).get("title") or "").strip() == GENERATED_EXEMPT_TITLE)]
+    return newest_internal_review_run(exemptions, None)
 
 
 def pr_diff_id(files) -> tuple[str | None, str]:
@@ -5113,6 +5120,10 @@ def self_test() -> int:
                  check_runs=[EXEMPT])
     verdict_case("floor stamp, steward's exemption, requested_reviewers unread -> GREEN at once", True,
                  gpr(created=JUST_OPENED), FLOOR, BOT_COMMITS, want_refused=False, reviews=[], check_runs=[EXEMPT])
+    verdict_case("steward's exemption, then a LATER failed internal-review run on the same head -> still GREEN", True,
+                 dict(gpr(created=JUST_OPENED), requested_reviewers=[]), LOCKS, BOT_COMMITS, want_refused=False, reviews=[],
+                 check_runs=[EXEMPT, _check_run(conclusion="failure", title="Review not completed", crid=7782, sha="a" * 40,
+                                                at="2026-09-14T12:45:00Z")])
     verdict_case("NEGATIVE CONTROL: a PERSON's lock PR carrying the exemption run -> RED", False,
                  dict(gpr(user=HUMAN, created=JUST_OPENED), requested_reviewers=[]), LOCKS, [{"author": HUMAN}], reviews=[],
                  check_runs=[EXEMPT])
