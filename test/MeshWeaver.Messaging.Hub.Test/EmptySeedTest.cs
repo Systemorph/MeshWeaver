@@ -72,10 +72,13 @@ public class EmptySeedTest
     public void No_source_in_the_repository_writes_the_trap()
     {
         var self = Path.GetFullPath(RepoPaths.Combine("test", "MeshWeaver.Messaging.Hub.Test", nameof(EmptySeedTest) + ".cs"));
-        var hits = new[] { "src", "test" }
-            .Select(d => RepoPaths.Combine(d))
-            .Where(Directory.Exists)
+        var roots = new[] { "src", "test" }.Select(d => RepoPaths.Combine(d)).ToList();
+        roots.Should().OnlyContain(d => Directory.Exists(d), "a guard that scans no tree passes vacuously");
+        var files = roots
             .SelectMany(d => Directory.EnumerateFiles(d, "*.cs", SearchOption.AllDirectories))
+            .ToList();
+        files.Count.Should().BeGreaterThan(1000, "the scan must actually read the repository's sources");
+        var hits = files
             .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}")
                         && !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}")
                         && !string.Equals(Path.GetFullPath(f), self, StringComparison.Ordinal))

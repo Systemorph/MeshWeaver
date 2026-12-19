@@ -58,8 +58,8 @@ public class AGrainWithoutTheIoPoolRegistryFailsTest(ITestOutputHelper output)
         var thrown = Construct();
 
         thrown.Should().BeOfType<InvalidOperationException>(
-            "an optional capture skipped the dispose tracking in silence; a required one refuses the activation");
-        thrown!.Message.Should().Contain(nameof(IoPoolRegistry));
+                "an optional capture skipped the dispose tracking in silence; a required one refuses the activation")
+            .Which.Message.Should().Contain(nameof(IoPoolRegistry));
     }
 }
 
