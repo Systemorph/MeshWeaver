@@ -508,12 +508,12 @@ public class OrleansRoutingService : IRoutingService, IDisposable
                 .Take(1)
                 .ObserveOn(Scheduler.Default)
                 .SelectMany(_ => membershipFeed is null
-                    ? RefusedReplyClaims(addressPath, refusedReplies).Merge(Observable.Return(InitialClaim))
+                    ? RefusedReplyClaims(addressPath, refusedReplies).MergeInline(Observable.Return(InitialClaim))
                     : membershipFeed.Changes
                         .Do(seq => OrleansRouteTrace.Write(
                             $"OrleansRoutingService.AttachPodHub REASSERT addr={addressPath} membershipChange={seq}"))
-                        .Merge(RefusedReplyClaims(addressPath, refusedReplies))
-                        .Merge(Observable.Return(InitialClaim))));
+                        .MergeInline(RefusedReplyClaims(addressPath, refusedReplies))
+                        .MergeInline(Observable.Return(InitialClaim))));
 
     /// <summary>
     /// 🚨 <b>The second event that invalidates a claim: a router told the owner that it could not

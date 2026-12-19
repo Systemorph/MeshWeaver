@@ -194,7 +194,7 @@ public static class SettingsLayoutArea
             .WithView(searchBox)
             .WithView(
                 (h, c) => h.GetDataStream<string>(searchDataId)
-                    .StartWith(string.Empty)
+                    .StartWithInline(string.Empty)
                     .Select(q => (UiControl)BuildNavMenu(title, hubAddress, hubPath, FilterMenuItems(items, q), selectedTab)),
                 "SettingsMenu");
     }

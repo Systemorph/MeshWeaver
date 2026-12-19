@@ -186,7 +186,7 @@ internal sealed class CreatableTypesProvider(
         // result-set produces zero emissions and the downstream CombineLatest
         // gate stays closed forever. Aggregate emits the final accumulator
         // exactly once at OnCompleted; for an empty stream that's the seed.
-        return Observable.Merge(observables)
+        return InlineRxOperators.MergeInline(observables)
             .SelectMany(change => change.Items)
             .Aggregate(
                 ImmutableDictionary<string, MeshNode>.Empty
@@ -302,7 +302,7 @@ internal sealed class CreatableTypesProvider(
             // fails closed on it so the create opt-out never lapses under load.
             () => Observable.Return((path, node: (MeshNode?)null, probed: false))));
 
-        return Observable.Merge(lookups)
+        return InlineRxOperators.MergeInline(lookups)
             .Aggregate(empty, (acc, x) => x.probed ? acc.SetItem(x.path, x.node) : acc);
     }
 

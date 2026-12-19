@@ -1141,7 +1141,7 @@ public static class InboxLayoutArea
         if (host.Hub.ServiceProvider.GetService<UiContributionCatalog>() is not { } catalog)
             return Observable.Return<IReadOnlyList<(string, string?, string, int, Permission)>>([]);
         var userPath = host.Hub.Address.ToString();
-        var userNode = host.Workspace.GetMeshNodeStream().Select(node => (MeshNode?)node).StartWith((MeshNode?)null);
+        var userNode = host.Workspace.GetMeshNodeStream().Select(node => (MeshNode?)node).StartWithInline((MeshNode?)null);
         return catalog.Contributions
             .CombineLatest(userNode, AdminAppNodeType.LiveAdminVerdict(host.Hub, owner), host.Hub.GetEffectivePermissions(userPath),
                 (contributions, node, isAdmin, permissions) => UiContributionProjection.FilterInboxAreas(

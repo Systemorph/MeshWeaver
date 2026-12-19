@@ -197,7 +197,7 @@ public sealed class RegistrationKeyService(
         var providers = hub.ServiceProvider.GetServices<IPartitionStorageProvider>().ToArray();
         var provisioned = providers.Length == 0
             ? Observable.Return(Unit.Default)
-            : Observable.Merge(providers.Select(p =>
+            : InlineRxOperators.MergeInline(providers.Select(p =>
                     p.EnsurePartitionProvisioned(MeshWeaverInstanceNodeType.IndexNamespace)))
                 .DefaultIfEmpty(Unit.Default)
                 .LastAsync();

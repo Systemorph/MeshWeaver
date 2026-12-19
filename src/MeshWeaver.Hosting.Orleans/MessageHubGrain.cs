@@ -631,7 +631,7 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
         // and (for a resolution served synchronously from PathResolutionService's value cache)
         // would race that emission past the merge.
         => pathResolverStream.Publish(authoritative =>
-            Observable.Merge(
+            InlineRxOperators.MergeInline(
                     authoritative,
                     ownAddressCacheStream.Catch<MeshNode, Exception>(ex =>
                     {

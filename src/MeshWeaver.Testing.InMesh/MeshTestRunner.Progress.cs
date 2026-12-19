@@ -10,6 +10,7 @@ using MeshWeaver.Layout.Composition;
 using MeshWeaver.Layout.DataGrid;
 using MeshWeaver.Mesh.Threading;
 using Microsoft.Extensions.DependencyInjection;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Testing.InMesh;
 
@@ -242,14 +243,14 @@ public static partial class MeshTestRunner
                 .Publish(verdicts =>
                 {
                     var over = verdicts.LastOrDefaultAsync();
-                    return Observable.Merge(
+                    return InlineRxOperators.MergeInline(
                         verdicts,
                         signals.TakeUntil(over),
                         Observable.Interval(interval).Select(_ => (RunEvent)new TickEvent()).TakeUntil(over));
                 })
                 .Concat(Observable.Return<RunEvent>(new DoneEvent()))
                 .Scan(initial, Apply)
-                .StartWith(initial)
+                .StartWithInline(initial)
                 .Where(state => state.Emit)
                 .Select(state => new TestRunSnapshot(state.Rows, state.Complete, DateTimeOffset.UtcNow - state.StartedAt));
         });

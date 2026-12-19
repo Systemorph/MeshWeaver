@@ -4,6 +4,7 @@ using System.Reactive.Concurrency;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Graph.Configuration;
 
@@ -81,7 +82,7 @@ internal static class CpuLaneBound
                 .SelectMany(_ => Observable.Timer(bound, clock))
                 .Select(_ => Expired(legName, nodePath, CpuLaneExpiryPhase.Emit, bound, laneState));
 
-            var expiry = Observable.Merge(prefixExpired, laneStalled, emitExpired)
+            var expiry = InlineRxOperators.MergeInline(prefixExpired, laneStalled, emitExpired)
                 .Take(1)
                 .Concat(Observable.Never<TimeoutException>())
                 .SelectMany(Observable.Throw<T>);
