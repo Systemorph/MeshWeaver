@@ -1338,8 +1338,9 @@ and the reporter's start. Two consequences, both built in now:
   fleet caller would have to grant (the roster in `.github/lane-caller-grants.yml` pairs them). The
   entry names the budget sentence to look for instead.
 - A **closed** `ci-main-red` ledger is reopened by a red `push` (or `workflow_run`, e.g. combo-verify) run only once `main` has been red
-  for **2 completed runs in a row** of the same workflow (`LEDGER_REOPEN_AFTER_REDS`, 1 = the old
-  rule). One red between two greens is HELD: no write, no event, nothing reaches triage. Measured
+  for **2 completed runs in a row** of the same workflow, on the same branch, under the same trigger
+  event (`LEDGER_REOPEN_AFTER_REDS`, 1 = the old rule) — a red of that workflow under another trigger
+  neither lengthens nor breaks the chain (#9768). One red between two greens is HELD: no write, no event, nothing reaches triage. Measured
   2026-12-19 on core (#8832): six reopen/close cycles in one day, each closed again by the next
   green within minutes, from five different tests failing once or twice each across shards — every cycle fired the issue
   webhooks, a triage intake on the control instance and a comment. A held red is still in the run's
