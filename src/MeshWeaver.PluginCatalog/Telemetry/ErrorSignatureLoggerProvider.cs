@@ -98,6 +98,44 @@ public sealed class ErrorSignatureLoggerProvider(ErrorSignatureCollector collect
         return first;
     }
 
+    /// <summary>
+    /// The value-free code of <paramref name="exception"/>: the SQLSTATE of the first database exception
+    /// on its chain (itself, its inner exceptions, the members of an <see cref="AggregateException"/>),
+    /// read through <see cref="System.Data.Common.DbException.SqlState"/> so this assembly needs no
+    /// provider reference — <c>PostgresException</c> answers its five-character code, a connection-level
+    /// <c>NpgsqlException</c> answers none. <c>null</c> when nothing on the chain carries a well-formed
+    /// code (MeshWeaver#9678). Never throws.
+    /// </summary>
+    /// <param name="exception">The logged exception, or null.</param>
+    internal static string? ExceptionCodeOf(Exception? exception)
+    {
+        var pending = new Stack<Exception>();
+        if (exception is not null) pending.Push(exception);
+        var visited = 0;
+        while (pending.Count > 0 && visited++ < 32)
+        {
+            var current = pending.Pop();
+            string? state = null;
+            try
+            {
+                if (current is System.Data.Common.DbException db)
+                    state = db.SqlState;
+            }
+            catch (Exception)
+            {
+                // A provider's SqlState getter is foreign code; a throw there costs only the code.
+            }
+            if (ErrorDigestPayloads.WellFormedCode(state) is { } code)
+                return code;
+            if (current is AggregateException aggregate)
+                foreach (var inner in aggregate.InnerExceptions.Reverse())
+                    pending.Push(inner);
+            else if (current.InnerException is { } innerException)
+                pending.Push(innerException);
+        }
+        return null;
+    }
+
     private sealed class SignatureLogger(ErrorSignatureCollector collector, string category) : ILogger
     {
         private readonly bool isOwn = category.StartsWith(OwnCategoryPrefix, StringComparison.Ordinal);
@@ -126,7 +164,7 @@ public sealed class ErrorSignatureLoggerProvider(ErrorSignatureCollector collect
                     template = exception?.GetType().FullName ?? "(no message)";
                 }
                 collector.Record(category, eventId.Id, logLevel, template, exception?.GetType().FullName,
-                    TopFrame(exception), DateTimeOffset.UtcNow, localShape);
+                    TopFrame(exception), DateTimeOffset.UtcNow, localShape, ExceptionCodeOf(exception));
             }
             catch (Exception)
             {

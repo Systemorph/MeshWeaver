@@ -53,6 +53,13 @@ every instance leaves, not a second inventory.
   a template word. Its value-free shape (`TelemetryRedaction.Normalize`: GUIDs, hex runs, quoted
   literals, paths and numbers become placeholders) is hashed into the signature so two such sites
   stay two signatures, and goes nowhere else.
+- **The exception CODE, when there is one.** A database exception's SQLSTATE
+  (`DbException.SqlState`, found on the exception or anywhere on its inner/aggregate chain) ships as
+  `exceptionCode` — five characters of `0-9`/`A-Z`, a class of failure and never data; anything else
+  is dropped on both the sender and the bound. It joins the signature hash only when present, so a
+  `57P01` restart and a `42883` query defect at one site are two findings, and every signature
+  without a code keeps the key it always had (MeshWeaver#9678). Optional on the wire: a receiver that
+  predates it ignores the member.
 - **No package names** in the summary — a count and a digest.
 - **Nothing from an instance that opted out** (below), and nothing from an instance that is not
   registered: an unregistered mesh has no key, so it has no channel.
