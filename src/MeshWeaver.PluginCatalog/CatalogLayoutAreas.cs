@@ -1122,7 +1122,9 @@ public static partial class CatalogLayoutAreas
             .Do(verdict =>
             {
                 var report = InstallCompleteness.DescribeLanding(verdict, pkg.ModuleVersion);
-                logger?.Log(report.Level, "{Landing}", report.Message);
+                // A fixed template per outcome, never the bare "{Landing}" (Plugins#7318): telemetry
+                // ships the template, so one property for a template was one blank signature.
+                logger?.Log(report.Level, InstallCompleteness.LandingTemplate(verdict), pkg.Id, report.Message);
             })
             .Select(verdict => (InstallCompletenessVerdict?)verdict)
             .Catch((Exception ex) =>
