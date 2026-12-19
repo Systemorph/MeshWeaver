@@ -71,12 +71,17 @@ public static class AccessControlLayoutArea
     /// <param name="nodePath">The scope the assignment is created at.</param>
     /// <returns>The resolved picker queries.</returns>
     public static string[] RoleQueries(string nodePath)
-    {
-        var rolesAttr = typeof(AccessAssignment).GetProperty(nameof(AccessAssignment.Roles))!
-            .GetCustomAttributes(typeof(MeshNodeCollectionAttribute), false)
-            .OfType<MeshNodeCollectionAttribute>().First();
-        return MeshNodeCollectionAttribute.ResolveQueries(rolesAttr.Queries, nodePath, nodePath);
-    }
+        => MeshNodeCollectionAttribute.ResolveQueries(RoleQueryTemplates, nodePath, nodePath);
+
+    /// <summary>The <see cref="AccessAssignment.Roles"/> picker templates, read by reflection ONCE (on
+    /// first use of this type) rather than on every dialog open. A missing attribute fails here, by name.</summary>
+    private static readonly string[] RoleQueryTemplates =
+        (typeof(AccessAssignment).GetProperty(nameof(AccessAssignment.Roles))
+            ?.GetCustomAttributes(typeof(MeshNodeCollectionAttribute), false)
+            .OfType<MeshNodeCollectionAttribute>().FirstOrDefault()
+         ?? throw new InvalidOperationException(
+             $"{nameof(AccessAssignment)}.{nameof(AccessAssignment.Roles)} carries no [{nameof(MeshNodeCollectionAttribute)}]: the role picker has no queries."))
+        .Queries;
 
     /// <summary>
     /// Shows a dialog to add a new access assignment.

@@ -99,6 +99,51 @@ public class RolePickerOffersPackageRolesTest(ITestOutputHelper output) : Monoli
         offered.Should().Contain($"{Team}/{ChainRoleId}", "the roles on the scope's own chain stay offered");
     }
 
+    /// <summary>
+    /// 🔒 The cross-partition leg is filtered by the VIEWER's read access (review of #9648): a viewer
+    /// who reads the team but not the package is offered the team's role and NOT the package's. The
+    /// control: the same queries under the admin identity offer the package role, so its absence for
+    /// the viewer is the permission filter, not index lag.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task APackageRoleTheViewerCannotRead_IsNotOffered()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await Seed(ct);
+        const string viewer = "rp-restricted-viewer";
+        var access = Mesh.ServiceProvider.GetRequiredService<AccessService>();
+        Task<MeshNode> user, grant;
+        using (access.ImpersonateAsSystem())
+        {
+            user = Create(new MeshNode(viewer)
+            {
+                NodeType = UserNodeType.NodeType, Name = viewer, State = MeshNodeState.Active,
+                Content = new User { FullName = viewer, Email = $"{viewer}@meshweaver.io" },
+            }, ct);
+        }
+        await user;
+        using (access.ImpersonateAsSystem())
+            grant = Create(AssignmentNodeFactory.UserRole(viewer, "Viewer", Team), ct);
+        await grant;
+
+        var asAdmin = await Offered(Scope, RolePath, ct);
+        asAdmin.Should().Contain(RolePath, "CONTROL: the package role is indexed and offered to an identity that reads it");
+
+        TestUsers.DevLogin(Mesh, new AccessContext { ObjectId = viewer, Name = viewer, Email = $"{viewer}@meshweaver.io" });
+        try
+        {
+            var asViewer = await Offered(Scope, $"{Team}/{ChainRoleId}", ct);
+            Output.WriteLine($"offered to {viewer} at {Scope}: {string.Join(", ", asViewer)}");
+            asViewer.Should().Contain($"{Team}/{ChainRoleId}", "the viewer reads the team, so its role is offered");
+            asViewer.Should().NotContain(RolePath,
+                "the viewer cannot read the package partition, so its role definition is not enumerated to them");
+        }
+        finally
+        {
+            TestUsers.DevLogin(Mesh);
+        }
+    }
+
     [Fact]
     public void ThePicker_DeclaresItsCrossPartitionReach()
     {
