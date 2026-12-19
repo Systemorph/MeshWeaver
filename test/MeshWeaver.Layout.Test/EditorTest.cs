@@ -69,6 +69,7 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
         public int Copies { get; init; } = 1;
 
         [ContentItem("attachments")]
+        [Required]
         public string? Attachment { get; init; }
     }
 
@@ -254,6 +255,7 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
         var field = parts.OfType<TextFieldControl>().Should().ContainSingle().Subject;
         field.Data.Should().BeOfType<JsonPointerReference>().Which.Pointer.Should().Be("attachment");
         field.AriaLabel.Should().NotBeNull("the generated input must carry its accessible name (#3863)");
+        field.Required.Should().Be(true, "a [Required] file reference keeps its required flag, as in the content editor");
         parts.OfType<ButtonControl>().Should().ContainSingle("the Browse button opens the collection's file browser");
 
         area.UpdatePointer("reports/q3.pdf", editor.DataContext!, new("attachment"));
@@ -281,7 +283,9 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
             "the [ContentItem] string renders the field + Browse row on the unskinned path too").Subject;
         var parts = await Task.WhenAll(row.Areas
             .Select(a => area.GetControlStream(a.Area.ToString()!).Should().Within(10.Seconds()).Match(x => x is not null)));
-        parts.OfType<TextFieldControl>().Should().ContainSingle().Which.Label.Should().Be("Attachment");
+        var toolbarField = parts.OfType<TextFieldControl>().Should().ContainSingle().Subject;
+        toolbarField.Label.Should().Be("Attachment");
+        toolbarField.Required.Should().Be(true);
         parts.OfType<ButtonControl>().Should().ContainSingle();
     }
 

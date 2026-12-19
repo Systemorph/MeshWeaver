@@ -577,7 +577,7 @@ public static class EditorExtensions
         // with the Browse button the content editor renders, never the bare text box below (#9327).
         if (ContentItemReferenceAttribute(propertyInfo) is { } contentItemAttribute)
             return editor.WithView((host, _) => ContentItemRow(host,
-                new TextFieldControl(jsonPointerReference) { Immediate = true, Label = label },
+                new TextFieldControl(jsonPointerReference) { Immediate = true, Label = label, Required = IsRequiredProperty(propertyInfo) },
                 contentItemAttribute.Collection));
         if (MeshNodeReferenceAttribute(propertyInfo) is { } meshNodeAttribute)
             return editor.WithView((host, _) => RenderMeshNodePicker(host, meshNodeAttribute, jsonPointerReference, label: label, accessibleName: null));
@@ -714,7 +714,7 @@ public static class EditorExtensions
         // #9327: a [ContentItem] string renders the field + Browse row — same rule as the unskinned dispatch.
         if (ContentItemReferenceAttribute(propertyInfo) is { } contentItemAttribute)
             return editor.WithView(Described((host, _) => ContentItemRow(host,
-                new TextFieldControl(jsonPointerReference) { Immediate = true, AriaLabel = propertySkinLabel },
+                new TextFieldControl(jsonPointerReference) { Immediate = true, AriaLabel = propertySkinLabel, Required = IsRequiredProperty(propertyInfo) },
                 contentItemAttribute.Collection)), skinConfiguration);
         if (MeshNodeReferenceAttribute(propertyInfo) is { } meshNodeAttribute)
             return editor.WithView(Described((host, _) => RenderMeshNodePicker(host, meshNodeAttribute, jsonPointerReference, label: null, accessibleName: propertySkinLabel)), skinConfiguration);
@@ -844,6 +844,11 @@ public static class EditorExtensions
     /// editors render as the field + Browse row (the value stored is the file's path in the collection).</summary>
     private static ContentItemAttribute? ContentItemReferenceAttribute(PropertyInfo propertyInfo)
         => propertyInfo.PropertyType == typeof(string) ? propertyInfo.GetCustomAttribute<ContentItemAttribute>() : null;
+
+    /// <summary>Whether <paramref name="propertyInfo"/> is required — the same rule the content
+    /// editor's <c>BuildEditControl</c> applies (a C# <c>required</c> member or <c>[Required]</c>).</summary>
+    private static bool IsRequiredProperty(PropertyInfo propertyInfo)
+        => propertyInfo.HasAttribute<RequiredMemberAttribute>() || propertyInfo.HasAttribute<RequiredAttribute>();
 
     /// <summary>
     /// The node picker for a <see cref="MeshNodeAttribute"/> property — the same control, queries
