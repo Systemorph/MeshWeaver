@@ -111,6 +111,10 @@ public static class ContentFileResolver
             return Observable.Return(
                 ContentFileResolutionResult.NotFound("Invalid content path"));
 
+        // 🚨 The viewer the node-folder gate decides for (MeshWeaver#9602), captured NOW: past the
+        // path resolution below the ambient identity is the delivering thread's.
+        var viewer = NodeFolderAccess.ViewerOf(hub, caller);
+
         // Cold: nothing is resolved and nothing is posted until somebody subscribes.
         return Observable.Defer(() => hub.ServiceProvider
             .GetRequiredService<IPathResolver>()
@@ -233,7 +237,22 @@ public static class ContentFileResolver
                         $"{resolution.Prefix}/{sourceConfig.Name}",
                         filePath,
                         targetAddress));
-                });
+                })
+                // 🚨 MeshWeaver#9602: a collection's folders can be DESCENDANT NODES (an inherited
+                // Space collection, a per-node mapping nested under its parent's). The owner's Read
+                // was decided by the config read above; a folder that is a node the caller may not
+                // read is answered exactly like an absent file — never served through the owner.
+                .SelectMany(result => result.Resolution is not { } found
+                    ? Observable.Return(result)
+                    : NodeFolderAccess.IsReadable(
+                            hub,
+                            found.Collection.Address?.ToString() ?? resolution.Prefix,
+                            found.FilePath,
+                            viewer)
+                        .Select(readable => readable
+                            ? result
+                            : ContentFileResolutionResult.NotFound(
+                                $"No content collection at '{resolution.Prefix}' serves '{resolution.Remainder}'")));
         });
     }
 
