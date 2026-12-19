@@ -106,7 +106,7 @@ public static class HomeConfigNodeType
             .Select(nodes => Effective(
                 nodes.FirstOrDefault(n => string.Equals(n.NodeType, NodeType, System.StringComparison.OrdinalIgnoreCase)),
                 options))
-            .StartWith(Defaults)
+            .StartWithInline(Defaults)
             .DistinctUntilChanged();
 
     /// <summary>

@@ -7,6 +7,7 @@ using MeshWeaver.Layout.Composition;
 using MeshWeaver.Mesh;
 using MeshWeaver.Utils;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.PluginCatalog;
 
@@ -465,7 +466,7 @@ public static partial class CatalogLayoutAreas
                 cfg?.SourceRef ?? "HEAD", cfg?.Description,
                 cfg?.SourceRepoPath is { Length: > 0 } p ? $"{p} @ {cfg.SourceRef}" : null))
             .Switch()
-            .StartWith(Loading);
+            .StartWithInline(Loading);
 
     /// <summary>
     /// The page's data from an arbitrary <paramref name="source"/>. The source's listing decides the

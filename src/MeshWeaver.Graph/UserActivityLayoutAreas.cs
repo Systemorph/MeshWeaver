@@ -706,7 +706,7 @@ public static class UserActivityLayoutAreas
                 HomeAppSource.ConfigKey, appSource, HomeAppSource.Directory);
         return HomeConfigNodeType.Observe(host.Workspace, options)
             .CombineLatest(
-                syncStream!.Select(change => change.Value.ContentAs<User>(options)).StartWith((User?)null),
+                syncStream!.Select(change => change.Value.ContentAs<User>(options)).StartWithInline((User?)null),
                 screen,
                 // 🚨 The render path performs NO app writes at all now. Seeding the platform
                 // defaults used to happen HERE, gated on the viewer's grid coming back EMPTY —
@@ -1701,7 +1701,7 @@ public static class UserActivityLayoutAreas
         var viewerId = viewer?.ObjectId;
         return isOwner || string.IsNullOrEmpty(viewerId) || viewer?.IsVirtual == true
             ? Observable.Return(isOwner)
-            : hub.IsGlobalAdmin(viewerId).StartWith(false).DistinctUntilChanged();
+            : hub.IsGlobalAdmin(viewerId).StartWithInline(false).DistinctUntilChanged();
     }
 
     /// <summary>

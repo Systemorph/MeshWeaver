@@ -2,6 +2,7 @@ using System.Reactive.Linq;
 using MeshWeaver.Data;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Layout;
 
@@ -32,7 +33,7 @@ public static class FeedBinding
             .WithBuildup((host, context, store) =>
             {
                 host.RegisterForDisposal(context.Area, markdown
-                    .StartWith(loading)
+                    .StartWithInline(loading)
                     .DistinctUntilChanged()
                     .Subscribe(
                         value => host.UpdateData(id, value),

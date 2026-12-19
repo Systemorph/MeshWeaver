@@ -1496,6 +1496,8 @@
   "instanceGrants.applying": "Saving…",
   "instanceGrants.granted": "Granted",
   "instanceGrants.revoked": "Withdrawn",
+  "instanceGrants.notRegistered": "No installation with this ID has registered yet — no installation received this grant. The entry is kept and takes effect once an installation registers with this ID:",
+  "instanceGrants.registrationUnknown": "Stored, but whether an installation with this ID has registered could not be checked:",
   "instanceGrants.registered": "Registered installations",
   "instanceGrants.noInstances": "No installations registered yet.",
   "instanceGrants.column.instance": "Instance",

@@ -33,11 +33,19 @@ public static class ControlLaneVerdict
     /// <summary>Well-formed and authentic, but refused (unknown operation, missing approval, …) → 422.</summary>
     public const string Refused = "refused";
 
+    /// <summary>
+    /// Admitted, but the store reached no verdict in time (a create that stalled, e.g. across a module
+    /// reload) → 503. Nothing REFUSED the event and whether the write lands later is unknown, so it is
+    /// an availability answer the sender retries — never a refusal (#9540).
+    /// </summary>
+    public const string Unavailable = "unavailable";
+
     /// <summary>The HTTP status a verdict is answered with.</summary>
     public static int StatusCodeOf(string verdict) => verdict switch
     {
         Accepted => 202,
         NotArmed => 503,
+        Unavailable => 503,
         SignatureInvalid => 401,
         Malformed => 400,
         WrongDeployment => 403,

@@ -3,6 +3,7 @@ using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
 using Microsoft.Extensions.DependencyInjection;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Hosting.Persistence.Query;
 
@@ -99,7 +100,7 @@ public static class SecuredQueryAccessFollow
             var gaps = feed is null
                 ? Observable.Never<DataChangeNotification>()
                 : feed.Gaps.Select(gap => Trigger($"invalidation-feed gap ({gap.Source})"));
-            return Observable.Merge(foldCommits, accessCommits, gaps);
+            return InlineRxOperators.MergeInline(foldCommits, accessCommits, gaps);
         });
     }
 

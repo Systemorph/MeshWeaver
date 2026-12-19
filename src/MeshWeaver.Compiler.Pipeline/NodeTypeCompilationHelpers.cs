@@ -1829,7 +1829,7 @@ internal static class NodeTypeCompilationHelpers
                         .Where(items => items.Any())
                         .Take(1)
                         .Select(_ => Unit.Default))
-                    .Merge()))
+                    .MergeInline()))
             .Switch();
 
     /// <summary>
@@ -2757,7 +2757,7 @@ internal static class NodeTypeCompilationHelpers
             // current set into the stage below. Nothing to watch ⇒ nothing subscribed.
             .Select(published => AdoptedIncludeArrivals(workspace, ownStream, accessService, hubPath)
                 .Select(_ => published)
-                .StartWith(published))
+                .StartWithInline(published))
             .Switch()
             // 🚨 #2948 — the CONTENT fingerprint now covers the `@@`-include closure, and resolving
             // that needs mesh READS, so it happens HERE (an observable step) rather than inside the
@@ -3565,7 +3565,7 @@ internal static class NodeTypeCompilationHelpers
                 .Select(path => hub.GetMeshNodeOutcome(path, onTimeout: ReadTimeoutBehavior.EmitNull)
                     .Take(1)
                     .Select(outcome => (Path: path, Outcome: outcome)))
-                .Merge()
+                .MergeInline()
                 .ToList())
             .SelectMany(reads =>
             {
@@ -4415,7 +4415,7 @@ internal static class NodeTypeCompilationHelpers
                             ? throw new InvalidOperationException(
                                 $"the install record '{record.Path}' answered no read, so the partition it targets is unknown")
                             : InstalledTargetOf(read[0], record.Path, record.Id, options)))
-                    .Merge()
+                    .MergeInline()
                     .ToList()
                     .Select(targets => targets
                         .OfType<string>()
@@ -4622,7 +4622,7 @@ internal static class NodeTypeCompilationHelpers
                 })
                 .DefaultIfEmpty(true)
                 .Select(tracked => (Partition: partition, Tracked: tracked)))
-            .Merge()
+            .MergeInline()
             .Where(answer => !answer.Tracked)
             .Select(answer => answer.Partition)
             .ToList()
@@ -6505,7 +6505,7 @@ internal static class NodeTypeCompilationHelpers
         var partitionProviders = hub.ServiceProvider.GetServices<IPartitionStorageProvider>().ToArray();
         var provisioned = partitionProviders.Length == 0 || string.IsNullOrEmpty(partition)
             ? Observable.Return(System.Reactive.Unit.Default)
-            : Observable.Merge(partitionProviders.Select(p => p.EnsurePartitionProvisioned(partition)))
+            : InlineRxOperators.MergeInline(partitionProviders.Select(p => p.EnsurePartitionProvisioned(partition)))
                 .ToList().Select(_ => System.Reactive.Unit.Default);
 
         // Cold, SHARED observable resolving to the activity path on a confirmed create,

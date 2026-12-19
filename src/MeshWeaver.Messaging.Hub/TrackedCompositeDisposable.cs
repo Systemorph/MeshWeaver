@@ -181,7 +181,7 @@ public sealed class TrackedCompositeDisposable : ICancelable, IReportsRunningDis
     /// </summary>
     /// <param name="entry">The entry to describe.</param>
     /// <returns>A one-line description; never null.</returns>
-    internal static string Describe(IDisposable entry)
+    public static string Describe(IDisposable entry)
     {
         var type = entry.GetType();
         var typeName = type.FullName ?? type.Name;

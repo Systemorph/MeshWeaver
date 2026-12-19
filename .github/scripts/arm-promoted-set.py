@@ -680,11 +680,15 @@ def control_first_retry(runs: list[dict], jobs_of: Callable[[dict], list[dict] |
 
 def read_public_with_retry(fetch: Callable[[str], tuple[int, str]], url: str, decide: Callable[[int, str], dict],
                            attempts: int = 4, sleep: Callable[[float], None] | None = None,
-                           delay: float = 20.0) -> dict:
+                           delay: float = 20.0, log: Callable[[str], None] = print) -> dict:
     """`decide(fetch(url))`, retried on a ValueError up to `attempts` times. A single garbled or failed
     read of control's `/api/version` (2026-12-06: a full-disk incoming gate appended its own 500 to the
     200 body) must not be the whole hand-over; a control that stays unreadable is still RED — the LAST
-    ValueError is raised, never "announce anyway"."""
+    ValueError is raised, never "announce anyway".
+
+    Each failed read is reported through `log` as a `::warning::` annotation. 🚨 The self-test passes
+    its own sink: its fixtures (`https://ctl/...`, a 2026-12-06 body) printed as real warnings on every
+    Arm job, and a reader of the job's annotations filed them as a live defect (MeshWeaver#9623)."""
     import time
     sleep = sleep or time.sleep
     last: ValueError | None = None
@@ -696,7 +700,7 @@ def read_public_with_retry(fetch: Callable[[str], tuple[int, str]], url: str, de
             return decide(code, body)
         except ValueError as e:
             last = e
-            print(f"::warning::{url} read {n + 1}/{attempts}: {e}")
+            log(f"::warning::{url} read {n + 1}/{attempts}: {e}")
     assert last is not None
     raise last
 
@@ -925,7 +929,10 @@ def select(records: list[dict], ladders: dict[int, str | None], control: dict, a
             lines.append(f"{rec['v_portal']}: not newer than the armed ci.{armed_max} — never backwards")
             continue
         state, text = judge(rec, ladders.get(n), control)
-        lines.append(f"{rec['v_portal']} ({rec['core_sha'][:9]}): {state} — {text}")
+        # The run that PROMOTED the set is named: several main-cd runs share one core sha, and a refusal
+        # read without its run was taken for a verdict on another run's ladder (MeshWeaver#9624).
+        run = f", run {rec['run_url']}" if rec.get("run_url") else ""
+        lines.append(f"{rec['v_portal']} ({rec['core_sha'][:9]}{run}): {state} — {text}")
         if state == "green":
             return rec, lines
     if resume:
@@ -2387,14 +2394,18 @@ def self_test() -> int:
     clean = '{"version":"4.0.0+0385a5658cee1e190a0b881fbbb5b277b197fa3b"}'
     answers = iter([(200, gate_garbled), (200, clean)])
     slept: list[float] = []
+    said: list[str] = []
     rows_ = read_public_with_retry(lambda u: next(answers), "https://ctl/api/version",
-                                   lambda c, b: control_line("4.0.15043", c, b), sleep=slept.append)
+                                   lambda c, b: control_line("4.0.15043", c, b), sleep=slept.append, log=said.append)
     check("control-line: ONE garbled gate answer (200 + the gate's own 500, measured 2026-12-06) is retried, not the "
           "whole hand-over", rows_["line_announce"] is True and len(slept) == 1, f"{rows_} {slept}")
+    check("control-line: the failed read is REPORTED through the given sink, once, as a warning",
+          len(said) == 1 and said[0].startswith("::warning::https://ctl/api/version read 1/4"), str(said))
+    said.clear()
     check("control-line: a control that STAYS unreadable is still RED after the bounded retries",
           _raises(lambda: read_public_with_retry(lambda u: (200, gate_garbled), "https://ctl/api/version",
                                                  lambda c, b: control_line("4.0.15043", c, b), attempts=3,
-                                                 sleep=lambda s: None)))
+                                                 sleep=lambda s: None, log=said.append)) and len(said) == 3, str(said))
     print(f"arm-promoted-set self-test: {failures} failure(s)")
     return 1 if failures else 0
 
