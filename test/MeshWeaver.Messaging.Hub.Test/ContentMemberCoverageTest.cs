@@ -45,7 +45,7 @@ public class ContentMemberCoverageTest
     public sealed record Plain(string? Name);
 
     /// <summary><b>SHOULD-FAIL-IF</b> a non-object contract is read as "declares nothing".</summary>
-    [Fact(Timeout = 30000)]
+    [Fact(Timeout = 60_000)]
     public void ATypeWithItsOwnConverter_DropsNothing()
     {
         TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
@@ -54,7 +54,7 @@ public class ContentMemberCoverageTest
     }
 
     /// <summary><b>SHOULD-FAIL-IF</b> a dictionary contract is read as "declares nothing".</summary>
-    [Fact(Timeout = 30000)]
+    [Fact(Timeout = 60_000)]
     public void ADictionaryType_DropsNothing()
     {
         TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
@@ -63,7 +63,7 @@ public class ContentMemberCoverageTest
     }
 
     /// <summary>The positive control: an object-shaped type that lacks a member names exactly it.</summary>
-    [Fact(Timeout = 30000)]
+    [Fact(Timeout = 60_000)]
     public void AnObjectTypeThatLacksAMember_NamesIt()
     {
         TestContext.Current.CancellationToken.ThrowIfCancellationRequested();

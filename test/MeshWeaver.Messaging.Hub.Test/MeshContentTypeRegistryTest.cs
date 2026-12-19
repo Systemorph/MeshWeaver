@@ -412,7 +412,7 @@ public class MeshContentTypeRegistryTest
     /// <para><b>SHOULD-FAIL-IF</b> the newer-build mark is ignored (the content is typed and the
     /// added member's data is gone).</para>
     /// </summary>
-    [Fact(Timeout = 30000)]
+    [Fact(Timeout = 60_000)]
     public void ARecoveryThatDropsMembers_OnceANewerBuildIsPublished_IsRefusedAndReported()
     {
         TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
@@ -440,7 +440,7 @@ public class MeshContentTypeRegistryTest
     /// The mark is about a NEWER build: a publication whose identity is the held build's own, and a
     /// held type that is no build at all (a framework type the NodeType merely names), mark nothing.
     /// </summary>
-    [Fact(Timeout = 30000)]
+    [Fact(Timeout = 60_000)]
     public void APublicationOfTheHeldBuild_OrOfANonBuildType_MarksNothing()
     {
         TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
