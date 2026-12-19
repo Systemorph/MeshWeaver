@@ -98,7 +98,7 @@ internal sealed class CellSurfaceAssemblyProvider(
                         ? Observable.Return<CellSurfaceAssembly?>(null)
                         : ResolveOne(node, definition, cacheService);
                 }))
-            .Merge()
+            .MergeInline()
             .Where(resolved => resolved is not null)
             .Select(resolved => resolved!));
     }

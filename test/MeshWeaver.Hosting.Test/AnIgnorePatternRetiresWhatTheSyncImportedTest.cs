@@ -39,6 +39,7 @@ public class AnIgnorePatternRetiresWhatTheSyncImportedTest(ITestOutputHelper out
     private const string RepoUrl = "https://github.com/test/ignore-after-import";
     private const string FirstSha = "1111111122223333444455556666777788889999";
     private const string SecondSha = "aaaaaaaabbbbccccddddeeeeffff000011112222";
+    private const string ThirdSha = "3333333344445555666677778888999900001111";
 
     private readonly ScriptedRepoClient repoClient = new();
 
@@ -427,6 +428,51 @@ public class AnIgnorePatternRetiresWhatTheSyncImportedTest(ITestOutputHelper out
             + "baseline advance past it, and the next import would delete it");
     }
 
+    /// <summary>
+    /// 🚨 #8953: on a repository carrying <c>manifest.lock</c>, an Ignore-only edit changes no module
+    /// hash, so every module was judged Unchanged and the import was a no-op — nothing under the new
+    /// pattern was ever retired. The Ignore change must reconcile ONCE (the imported node leaves),
+    /// and the next push of the same tree must be judged by hash again (the control: no reconcile
+    /// storm on every later push).
+    /// </summary>
+    [Fact(Timeout = 240_000)]
+    public async Task AnIgnoreOnlyEdit_OnAManifestRepository_RetiresWhatTheSyncImported_Once()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var space = await SetUpSpace(ct);
+        RepoFile[] tree =
+        [
+            new("manifest.lock", """{"module":"Ig","moduleVersion":"stated","files":{}}"""),
+            new("Api.md", "# Api\n\nContent of Api.\n"),
+            new("Other.md", "# Other\n\nContent of Other.\n"),
+        ];
+
+        repoClient.Serve(FirstSha, complete: true, tree);
+        var first = await Sync.ReimportAtCommit(space, FirstSha, UserId)
+            .Timeout(TestTimeouts.Convergence * 2).Await(ct);
+        Output.WriteLine($"{space} import 1: outcome={first.Outcome} written=[{string.Join(", ", first.WrittenPaths)}]");
+        first.WrittenPaths.Should().Contain($"{space}/Other", "precondition: the sync imported the node");
+
+        await SetIgnore(space, ["Other*"], ct);
+
+        repoClient.Serve(SecondSha, complete: true, tree);
+        var second = await Sync.ReimportAtCommit(space, SecondSha, UserId)
+            .Timeout(TestTimeouts.Convergence * 2).Await(ct);
+        Output.WriteLine($"{space} import 2: outcome={second.Outcome} pruned=[{string.Join(", ", second.PrunedPaths)}]");
+        second.PrunedPaths.Should().Contain($"{space}/Other",
+            "the module hash did not move, but the Ignore set did — the sync imported this node and the "
+            + "owner's pattern now excludes it");
+        second.PrunedPaths.Should().NotContain($"{space}/Api", "the repository still carries it");
+
+        repoClient.Serve(ThirdSha, complete: true, tree);
+        var third = await Sync.ReimportAtCommit(space, ThirdSha, UserId)
+            .Timeout(TestTimeouts.Convergence * 2).Await(ct);
+        Output.WriteLine($"{space} import 3: outcome={third.Outcome} written=[{string.Join(", ", third.WrittenPaths)}] pruned=[{string.Join(", ", third.PrunedPaths)}]");
+        third.WrittenPaths.Should().BeEmpty("the control: the Ignore set is unchanged since the landed import, "
+            + "so the module is judged by its hash again and nothing is re-imported");
+        third.PrunedPaths.Should().BeEmpty();
+    }
+
     /// <summary>Authoritative read of a node expected to exist; times out (fails) when it was deleted.</summary>
     private Task<MeshNode> ReadSurvivor(string path, CancellationToken ct)
         => Mesh.GetWorkspace().GetMeshNodeStream(path)
@@ -523,6 +569,10 @@ public class AnIgnorePatternRetiresWhatTheSyncImportedTest(ITestOutputHelper out
                 // the recursive-tree response — an HTTP 200 whose body is only part of the answer.
                 ListingIsComplete = complete,
             };
+
+        /// <summary>Scripts the next fetch with files carrying their own content (a manifest.lock).</summary>
+        public void Serve(string sha, bool complete, RepoFile[] files) =>
+            snapshot = new RepoSnapshot(sha, files) { ListingIsComplete = complete };
 
         public IObservable<RepoSnapshot> Fetch(
             string repositoryUrl, string commitish, string? subdirectory, string accessToken)

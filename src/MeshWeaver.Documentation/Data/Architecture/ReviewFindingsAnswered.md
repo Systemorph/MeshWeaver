@@ -1888,7 +1888,11 @@ It arms a pull request only when **all** of these hold, read on its **current he
    head whose newest run is **not** the neutral `Reviewer unavailable …` degradation. The degradation
    releases the *merge* gate's review condition (a down reviewer must not hold every pull request),
    but it is not a review — arming on it would land an unreviewed change nobody decided to merge, so
-   a person merges it by hand;
+   a person merges it by hand. Every other newest run must be a REVIEW by the allow-list `real_review_run`
+   (`No blocking findings`, `{n} blocking finding(s)`, `Review carried from …`): the steward's red
+   `Review not completed` exit, or any title the reviewer never posts, arms nothing. Until 2026-12-18
+   such a run fell through to "reviewed", which is the defect MeshWeaver.Plugins #7322 fixed in
+   `PrArming.ArmReadiness`;
 4. every thread the automatic reviewer opened has a reply from a person, following `in_reply_to_id`
    to the root, read from a provably complete listing — the **same** `reviewer_threads` /
    `listing_incomplete` predicate this gate uses, so the two can never disagree;

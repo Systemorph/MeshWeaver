@@ -2,6 +2,7 @@ using System.Reactive.Linq;
 using System.Text.Json;
 using MeshWeaver.GitSync;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.PluginCatalog;
 
@@ -40,7 +41,7 @@ public sealed class GitPackageSource(GitCli git, string repoPath, string subdir 
                     return Observable.Return<IReadOnlyList<PackageManifest>>([]);
                 return folders
                     .Select(folder => ReadManifest(gitRef, folder))
-                    .Merge()
+                    .MergeInline()
                     .Where(m => m is not null).Select(m => m!)
                     .ToList()
                     .Select(list => (IReadOnlyList<PackageManifest>)
@@ -88,7 +89,7 @@ public sealed class GitPackageSource(GitCli git, string repoPath, string subdir 
                     return Observable.Return<IReadOnlyList<PackageFile>>([]);
                 return paths
                     .Select(p => ShowFile(gitRef, p).Select(c => c is null ? null : new PackageFile(p, c)))
-                    .Merge()
+                    .MergeInline()
                     .Where(f => f is not null).Select(f => f!)
                     .ToList()
                     .Select(list => (IReadOnlyList<PackageFile>)list);

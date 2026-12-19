@@ -4,6 +4,7 @@ using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using MeshWeaver.Data;
 using MeshWeaver.Mesh.Services;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Mesh;
 
@@ -145,7 +146,7 @@ public static class StoreReachability
         var commits = feed.DurableCommits
             .Where(change => partition is null || InPartition(change.Path, partition))
             .Select(_ => false);
-        return commits.Merge(feed.Gaps.Select(_ => true));
+        return commits.MergeInline(feed.Gaps.Select(_ => true));
     }
 
     /// <summary>
@@ -257,9 +258,9 @@ public static class StoreReachability
             // answer then left an idle partition with nothing to start the next attempt.
             var evidence = EvidenceBySource(feed, partition);
             if (storeAnsweredBeforeSubscription)
-                evidence = evidence.Merge(Observable.Return(true));
+                evidence = evidence.MergeInline(Observable.Return(true));
             var events = outcomes.Select(x => (IsOutcome: true, x.ByGap, Outcome: (T?)x.Outcome))
-                .Merge(evidence.Select(byGap => (IsOutcome: false, ByGap: byGap, Outcome: default(T))));
+                .MergeInline(evidence.Select(byGap => (IsOutcome: false, ByGap: byGap, Outcome: default(T))));
 
             var subscription = events.Subscribe(e =>
             {

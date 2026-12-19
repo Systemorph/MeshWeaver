@@ -113,7 +113,7 @@ public static class WhatsNewRelease
         return newest
             .CombineLatest(lastSeen, (path, seen) => new WhatsNewReleaseState(path, IsUnseen(path, seen)))
             .DistinctUntilChanged()
-            .StartWith(WhatsNewReleaseState.None);
+            .StartWithInline(WhatsNewReleaseState.None);
     }
 
     /// <summary>

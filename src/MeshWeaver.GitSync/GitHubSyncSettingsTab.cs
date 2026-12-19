@@ -91,7 +91,7 @@ public static class GitHubSyncSettingsTab
             .DistinctUntilChanged()
             .Select(show => show ? (IReadOnlyList<SettingsMenuItemDefinition>)new[] { tab } : none)
             .Catch<IReadOnlyList<SettingsMenuItemDefinition>, Exception>(_ => Observable.Return(none))
-            .StartWith(none);
+            .StartWithInline(none);
     }
 
     /// <summary>The partition root for a node path — its first segment. Spaces are top-level (their
@@ -138,7 +138,7 @@ public static class GitHubSyncSettingsTab
             // query's empty pre-sync snapshot and showed "Not connected" right after connecting.)
             stack = stack.WithView((h, _) => creds.GetStream(userId)
                 .Select(c => (UiControl?)RenderConnect(creds, userId, currentPath, c, oauth.IsConfigured, locale: host.ViewerLocale()))
-                .StartWith(GitSyncViews.Hint(host.Localize("ui.gitSync.tab.checkingConnection"))));
+                .StartWithInline(GitSyncViews.Hint(host.Localize("ui.gitSync.tab.checkingConnection"))));
 
         // ── 2. Repository ─────────────────────────────────────────────────────
         // The GitHub settings ARE a mesh node ({space}/_GitSync, GitHubSyncConfig). Edit it through
@@ -156,13 +156,13 @@ public static class GitHubSyncSettingsTab
                 GitHubSyncService.ConfigPath(spacePath), typeof(GitHubSyncConfig)))
             .Catch<UiControl?, Exception>(ex => Observable.Return((UiControl?)ActionNotice.Error(
                 host.Localize("ui.gitSync.tab.initFailed", GitSyncRefusalException.Localize(ex, host.ViewerLocale()))).ToControl()))
-            .StartWith(GitSyncViews.Hint(host.Localize("ui.gitSync.loadingRepoSettings"))));
+            .StartWithInline(GitSyncViews.Hint(host.Localize("ui.gitSync.loadingRepoSettings"))));
 
         // Which hosting service the URL names (MeshWeaver#5248) — derived from the URL, live, so the
         // line follows an edit of the Repository URL above.
         stack = stack.WithView((h, _) => sync.WatchConfig(spacePath)
             .Select(cfg => (UiControl?)ProviderLine(h, cfg))
-            .StartWith((UiControl?)Controls.Stack.WithWidth("100%")));
+            .StartWithInline((UiControl?)Controls.Stack.WithWidth("100%")));
 
         // ── 3. Sync + re-import ───────────────────────────────────────────────
         // Every long-running GitHub op runs as an ACTIVITY (Doc/Architecture/ActivityControlPlane):
@@ -174,19 +174,19 @@ public static class GitHubSyncSettingsTab
         stack = stack.WithView((h, _) => sync.WatchConfig(spacePath)
             .Select(cfg => (UiControl?)BuildSyncButtons(spacePath, userId, sourceId: null,
                 cfg?.Direction ?? SyncDirection.Bidirectional, host.ViewerLocale()))
-            .StartWith((UiControl?)Controls.Stack.WithWidth("100%")));
+            .StartWithInline((UiControl?)Controls.Stack.WithWidth("100%")));
 
         // Live activity progress panel: binds to the running operation's activity node — its
         // Messages stream live, the terminal Status shows the outcome, and Cancel flips
         // RequestedStatus = Cancelled (Activity Control Plane). Empty until an op starts.
         stack = stack.WithView((h, _) => h.Stream.GetDataStream<string>(ActivityPathId)
             .Select(path => (UiControl?)BuildActivityPanel(path))
-            .StartWith((UiControl?)Controls.Stack.WithWidth("100%")));
+            .StartWithInline((UiControl?)Controls.Stack.WithWidth("100%")));
 
         // Last-synced status (live — re-renders after each sync via the authoritative cache stream).
         stack = stack.WithView((h, _) => sync.WatchConfig(spacePath)
             .Select(cfg => (UiControl?)GitSyncViews.Hint(LastSyncedText(cfg, h.ViewerLocale())))
-            .StartWith(GitSyncViews.Hint("…")));
+            .StartWithInline(GitSyncViews.Hint("…")));
 
         // Editable commit + re-import. Prefill from the Space's saved config once it arrives (same
         // synced-query empty-first-emission caveat as the repo form).
@@ -211,7 +211,7 @@ public static class GitHubSyncSettingsTab
         stack = stack.WithView(GitSyncViews.Hint(host.Localize("ui.gitSync.tab.additionalSourcesHint")));
         stack = stack.WithView((h, _) => sync.WatchConfigNodes(spacePath)
             .Select(nodes => (UiControl?)BuildAdditionalSources(h, sync, spacePath, userId, nodes))
-            .StartWith((UiControl?)Controls.Stack.WithWidth("100%")));
+            .StartWithInline((UiControl?)Controls.Stack.WithWidth("100%")));
         host.UpdateData(AddSourceFormId, new Dictionary<string, object?> { ["name"] = "" });
         stack = stack.WithView(BuildAddSourceForm(sync, spacePath, locale: host.ViewerLocale()));
 
@@ -225,20 +225,24 @@ public static class GitHubSyncSettingsTab
         // before they click.
         foreach (var control in BuildDraftPullRequest(host, prService, spacePath))
             stack = stack.WithView(control);
+        // 🚨 The refusal is caught INSIDE the per-config Select, as ProviderLine does (#8952): a
+        // Catch on the stream completed it on an ambiguous URL, so a later config edit was never
+        // observed until the tab was reopened.
         stack = stack.WithView((h, _) => sync.WatchConfig(spacePath)
-            .Select(cfg => sync.HostingProviders.Refuse(cfg?.RepositoryUrl, GitHostingOperation.PullRequest) is not null
-                ? (UiControl?)Controls.Markdown(h.Localize("ui.gitSync.pullRequestsNotOffered"))
-                : (UiControl?)Controls.Stack.WithWidth("100%"))
-            .Catch<UiControl?, GitSyncRefusalException>(ambiguous =>
-                Observable.Return((UiControl?)Controls.Markdown(ambiguous.Refusal.Render(h.ViewerLocale()))))
-            .StartWith((UiControl?)Controls.Stack.WithWidth("100%")));
+            .Select(cfg => PullRequestOffer(sync.HostingProviders, cfg?.RepositoryUrl) switch
+            {
+                { Ambiguous: { } ambiguous } => (UiControl?)Controls.Markdown(ambiguous.Render(h.ViewerLocale())),
+                { NotOffered: true } => (UiControl?)Controls.Markdown(h.Localize("ui.gitSync.pullRequestsNotOffered")),
+                _ => (UiControl?)Controls.Stack.WithWidth("100%"),
+            })
+            .StartWithInline((UiControl?)Controls.Stack.WithWidth("100%")));
 
         // The PR editor + status, bound to the draft path the button stashes. Re-renders whenever
         // PrPathId changes (a new draft) — the node-content editor itself live-binds to the node
         // stream for Title/Body, and the status/link row binds to the same node's content.
         stack = stack.WithView((h, _) => h.Stream.GetDataStream<string>(PrPathId)
             .Select(prPath => (UiControl?)BuildPullRequestEditor(prService, spacePath, prPath, userId, locale: host.ViewerLocale()))
-            .StartWith((UiControl?)Controls.Stack.WithWidth("100%")));
+            .StartWithInline((UiControl?)Controls.Stack.WithWidth("100%")));
 
         // ── Result area ───────────────────────────────────────────────────────
         stack = stack.WithView((h, _) => h.NoticeView(ResultId));
@@ -316,6 +320,27 @@ public static class GitHubSyncSettingsTab
     }
 
     // ── Provider (MeshWeaver#5248) ──
+
+    /// <summary>
+    /// Whether a source's hosting provider offers pull requests, for ONE config value: never throws,
+    /// so the notice stream that maps every config through it survives an ambiguous URL (#8952).
+    /// </summary>
+    /// <param name="providers">The registered hosting providers.</param>
+    /// <param name="repositoryUrl">The source's repository URL.</param>
+    /// <returns><c>NotOffered</c> when the claiming provider refuses pull requests; <c>Ambiguous</c>
+    /// carrying the refusal when two providers claim the URL.</returns>
+    internal static (bool NotOffered, GitSyncRefusal? Ambiguous) PullRequestOffer(
+        GitHostingProviders providers, string? repositoryUrl)
+    {
+        try
+        {
+            return (providers.Refuse(repositoryUrl, GitHostingOperation.PullRequest) is not null, null);
+        }
+        catch (GitSyncRefusalException ambiguous)
+        {
+            return (false, ambiguous.Refusal);
+        }
+    }
 
     /// <summary>
     /// One line naming the hosting service a source syncs with, derived from its repository URL
@@ -550,7 +575,7 @@ public static class GitHubSyncSettingsTab
         // from a stored field — use "Check status on GitHub" to read it live.
         stack = stack.WithView((h, _) => prService.WatchPullRequest(prPath)
             .Select(pr => (UiControl?)PullRequestLink(pr, locale))
-            .StartWith((UiControl?)Controls.Stack.WithWidth("100%")));
+            .StartWithInline((UiControl?)Controls.Stack.WithWidth("100%")));
         return stack;
     }
 

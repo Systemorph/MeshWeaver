@@ -3257,11 +3257,15 @@ public partial class MeshOperations
                         _ => null
                     };
                     var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
-                    if (sourceConfig == null) return (ContentCollectionConfig?)null;
-                    return sourceConfig.Borrowed(qualifiedCollectionName, targetAddress);
+                    if (sourceConfig == null) return (Config: (ContentCollectionConfig?)null, Owner: resolution.Prefix);
+                    // The node the collection BELONGS to — an inherited Space collection reports the
+                    // Space, whose folders the listing paths are relative to (MeshWeaver#9602).
+                    return (Config: sourceConfig.Borrowed(qualifiedCollectionName, targetAddress),
+                        Owner: sourceConfig.Address?.ToString() ?? resolution.Prefix);
                 })
-                .SelectMany(collectionConfig =>
+                .SelectMany(resolved =>
                 {
+                    var (collectionConfig, collectionOwner) = resolved;
                     if (collectionConfig == null)
                         return Observable.Return($"Error: collection '{collectionName}' not found on '{resolution.Prefix}'.");
                     if (!collectionConfig.IsEditable)
@@ -3271,46 +3275,63 @@ public partial class MeshOperations
                     if (contentService == null)
                         return Observable.Return("Error: content service not configured on the hub.");
 
-                    // Registered here only so the post-upload observers can read the file under the
-                    // qualified name — this hub never WRITES through it.
-                    contentService.AddConfiguration(collectionConfig);
-                    // 🚨 THE WRITE IS DECIDED WHERE IT IS COMMITTED (#6585). The bytes go to the
-                    // OWNING node's hub as the caller, and that hub's inbound gate evaluates Update
-                    // for the caller on the delivery that carries them — the gate every node write
-                    // passes. AuthorizeUpload above is an early answer only: a grant revoked after
-                    // it is refused here, and no path can store bytes without passing the owner.
-                    // A timeout from here on is the WRITE's, never the lookup's — the lookup has answered.
-                    return NamingTimeoutAs(hub.SaveContentFile(resolution.Prefix)
-                            .To(collectionName, filePath)
-                            .WithAccessContext(caller)
-                            .Post(bytes), UploadStep.Write)
-                        .Catch((DeliveryFailureException refused) =>
-                            refused.Failure?.ErrorType == ErrorType.Unauthorized
-                                ? OwnerRefusal(resolution.Prefix, resolvedPath, caller)
-                                    .Select(message => ImportContentResponse.Fail(message))
-                                : Observable.Throw<ImportContentResponse>(refused))
-                        .Select(answer =>
-                        {
-                            if (!answer.Success)
-                                return answer.Error!.StartsWith("Error:", StringComparison.Ordinal)
-                                    ? answer.Error
-                                    : $"Error: {answer.Error}";
-
-                            // Post-upload seam: notify registered observers (e.g. the content-indexing
-                            // pipeline) AFTER the save succeeds. Fire-and-forget — each observer starts its
-                            // own off-band work (an Activity), so the upload response returns immediately
-                            // and indexing never runs inline on this continuation. No-op when no
-                            // observer is registered; ContentCollections itself takes no indexing/AI/pg dep.
-                            hub.RaiseContentUploaded(qualifiedCollectionName, filePath);
-
-                            return ToolAnswerJson.Serialize(new
-                            {
-                                status = "Uploaded",
-                                path = $"{resolution.Prefix}/{collectionName}/{filePath}",
-                                bytes = bytes.Length,
-                            }, hub.JsonSerializerOptions);
-                        });
+                    // 🚨 MeshWeaver#9602: a folder that names a node is THAT node's content. Update on the
+                    // collection's owner does not license writing into a child the caller may not edit (or
+                    // not even read) — every node the file's folders name must grant Update too. A folder
+                    // that names no node inherits the owner's grants, which the pre-flight already decided.
+                    return NodeFolderAccess.MayWrite(hub, collectionOwner, filePath, NodeFolderAccess.ViewerOf(hub, caller))
+                        .SelectMany(mayWrite => mayWrite
+                            ? WriteUpload(resolution, collectionName, filePath, collectionConfig, contentService, qualifiedCollectionName, resolvedPath, bytes, caller)
+                            : Observable.Return(
+                                $"Error: Access denied: the folder of '{filePath}' in collection '{collectionName}' on "
+                                + $"'{resolution.Prefix}' is not writable for you. Nothing was written."));
                 });
+    }
+
+    /// <summary>The committing half of <see cref="SaveUpload"/>, reached once every gate admitted the write.</summary>
+    private IObservable<string> WriteUpload(
+        AddressResolution resolution, string collectionName, string filePath, ContentCollectionConfig collectionConfig,
+        IContentService contentService, string qualifiedCollectionName, string resolvedPath, byte[] bytes, AccessContext caller)
+    {
+        // Registered here only so the post-upload observers can read the file under the
+        // qualified name — this hub never WRITES through it.
+        contentService.AddConfiguration(collectionConfig);
+        // 🚨 THE WRITE IS DECIDED WHERE IT IS COMMITTED (#6585). The bytes go to the
+        // OWNING node's hub as the caller, and that hub's inbound gate evaluates Update
+        // for the caller on the delivery that carries them — the gate every node write
+        // passes. AuthorizeUpload above is an early answer only: a grant revoked after
+        // it is refused here, and no path can store bytes without passing the owner.
+        // A timeout from here on is the WRITE's, never the lookup's — the lookup has answered.
+        return NamingTimeoutAs(hub.SaveContentFile(resolution.Prefix)
+                .To(collectionName, filePath)
+                .WithAccessContext(caller)
+                .Post(bytes), UploadStep.Write)
+            .Catch((DeliveryFailureException refused) =>
+                refused.Failure?.ErrorType == ErrorType.Unauthorized
+                    ? OwnerRefusal(resolution.Prefix, resolvedPath, caller)
+                        .Select(message => ImportContentResponse.Fail(message))
+                    : Observable.Throw<ImportContentResponse>(refused))
+            .Select(answer =>
+            {
+                if (!answer.Success)
+                    return answer.Error!.StartsWith("Error:", StringComparison.Ordinal)
+                        ? answer.Error
+                        : $"Error: {answer.Error}";
+
+                // Post-upload seam: notify registered observers (e.g. the content-indexing
+                // pipeline) AFTER the save succeeds. Fire-and-forget — each observer starts its
+                // own off-band work (an Activity), so the upload response returns immediately
+                // and indexing never runs inline on this continuation. No-op when no
+                // observer is registered; ContentCollections itself takes no indexing/AI/pg dep.
+                hub.RaiseContentUploaded(qualifiedCollectionName, filePath);
+
+                return ToolAnswerJson.Serialize(new
+                {
+                    status = "Uploaded",
+                    path = $"{resolution.Prefix}/{collectionName}/{filePath}",
+                    bytes = bytes.Length,
+                }, hub.JsonSerializerOptions);
+            });
     }
 
     /// <summary>
@@ -3384,11 +3405,15 @@ public partial class MeshOperations
                         _ => null
                     };
                     var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
-                    if (sourceConfig == null) return (ContentCollectionConfig?)null;
-                    return sourceConfig.Borrowed(qualifiedCollectionName, targetAddress);
+                    if (sourceConfig == null) return (Config: (ContentCollectionConfig?)null, Owner: resolution.Prefix);
+                    // The node the collection BELONGS to — an inherited Space collection reports the
+                    // Space, whose folders the listing paths are relative to (MeshWeaver#9602).
+                    return (Config: sourceConfig.Borrowed(qualifiedCollectionName, targetAddress),
+                        Owner: sourceConfig.Address?.ToString() ?? resolution.Prefix);
                 })
-                .SelectMany(collectionConfig =>
+                .SelectMany(resolved =>
                 {
+                    var (collectionConfig, collectionOwner) = resolved;
                     if (collectionConfig == null)
                         return Observable.Return($"Error: collection '{collectionName}' not found on '{resolution.Prefix}'.");
 
@@ -3409,8 +3434,19 @@ public partial class MeshOperations
                             if (ContentStaging.IsStagingPath(dir))
                                 return Observable.Return($"Error: Folder not found: {dir}");
 
-                            return collection.GetCollectionItems(dir)
+                            // 🚨 MeshWeaver#9602: a folder named after a node the caller may not read is
+                            // not listed, and listing INSIDE one answers like an absent folder — the
+                            // owner's Read decides only the folders that are not nodes.
+                            var viewer = NodeFolderAccess.ViewerOf(hub, caller);
+                            return NodeFolderAccess.IsReadable(hub, collectionOwner, dir, viewer)
+                                .SelectMany(readable => !readable
+                                    ? Observable.Return($"Error: Folder not found: {dir}")
+                                    : collection.GetCollectionItems(dir)
                                 .Where(item => !ContentStaging.IsStagingPath(item.Path?.TrimStart('/')))
+                                .ToList()
+                                .SelectMany(listed => NodeFolderAccess.Filter(hub, collectionOwner,
+                                    listed.ToList(), item => item.Path, viewer, item => item is FileItem))
+                                .SelectMany(listed => listed)
                                 .Select(item => item switch
                                 {
                                     FolderItem f => (object)new { kind = "folder", name = f.Name, path = f.Path, itemCount = f.ItemCount },
@@ -3424,7 +3460,7 @@ public partial class MeshOperations
                                     path = dir,
                                     editable = collectionConfig.IsEditable,
                                     items,
-                                }, hub.JsonSerializerOptions));
+                                }, hub.JsonSerializerOptions)));
                         });
                 });
         })
@@ -4345,7 +4381,7 @@ public partial class MeshOperations
 
                         // 4. Gather file bytes OFF the hub (the collections' own IO pools), then
                         //    5. build the ZIP on the pool (pure CPU/memory) — never on the action block.
-                        return GatherContentFiles(targets)
+                        return GatherContentFiles(targets, callerUserId)
                             .SelectMany(files =>
                                 pool.InvokeBlocking(ct => BuildExportZip(root, nodes, files, ct)));
                     });
@@ -4659,7 +4695,7 @@ public partial class MeshOperations
     /// (ancestor) node that reported it.
     /// </summary>
     private IObservable<List<ExportedFile>> GatherContentFiles(
-        IReadOnlyList<(string NodePath, ContentCollectionConfig Config)> targets)
+        IReadOnlyList<(string NodePath, ContentCollectionConfig Config)> targets, string callerUserId)
     {
         var contentService = hub.ServiceProvider.GetService<IContentService>();
         if (contentService is null || targets.Count == 0)
@@ -4679,6 +4715,13 @@ public partial class MeshOperations
                     .SelectMany(collection => collection is null
                         ? Observable.Empty<ExportedFile>()
                         : EnumerateAllFiles(collection, string.Empty)
+                            // 🚨 MeshWeaver#9602: a folder of an inherited or nested collection can be a
+                            // DESCENDANT NODE the caller may not read — its files are not exported with
+                            // the owner's, exactly as the node itself is left out of the node list.
+                            .ToList()
+                            .SelectMany(all => NodeFolderAccess.Filter(hub,
+                                config.Address?.ToString() ?? nodePath, all.ToList(), file => file.Path, callerUserId, _ => true))
+                            .SelectMany(readable => readable)
                             .Where(file => seen.Add((config.BasePath ?? qualified) + "|" + file.Path.TrimStart('/')))
                             .Select(file => collection.GetContentBytes(file.Path)
                                 .Where(bytes => bytes is not null)

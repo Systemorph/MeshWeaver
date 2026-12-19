@@ -261,6 +261,35 @@ public class SettingsByOwnerTest(ITestOutputHelper output) : MonolithMeshTestBas
         AdminAppNodeType.InstanceName(configuration).Should().Be(expected);
     }
 
+    [Theory]
+    [InlineData("acme-control", "https://portal.example.com", "acme-control")]
+    [InlineData("  acme-control ", null, "acme-control")]
+    [InlineData("", "https://portal.example.com", "portal.example.com")]
+    [InlineData("   ", null, null)]
+    public void TheConfiguredInstanceName_WinsOverThePublicHost(string? configuredName, string? portalBaseUrl, string? expected)
+    {
+        var values = new Dictionary<string, string?> { [AdminAppNodeType.InstanceNameKey] = configuredName };
+        if (portalBaseUrl is not null) values["Portal:BaseUrl"] = portalBaseUrl;
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+
+        AdminAppNodeType.InstanceName(configuration).Should().Be(expected);
+    }
+
+    [Fact]
+    public void TheAdminRoot_IsNamedAfterTheInstance_AndKeepsItsPath()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { [AdminAppNodeType.InstanceNameKey] = "acme-control" })
+            .Build();
+
+        var named = AdminAppNodeType.CreateRootNode(configuration);
+        named.Name.Should().Be("acme-control", "navigation and breadcrumbs say which instance this is");
+        named.Path.Should().Be(AdminAppNodeType.Path, "the partition path never changes");
+
+        AdminAppNodeType.CreateRootNode(null).Name.Should().Be("Admin", "no configuration keeps the generic label");
+        AdminAppNodeType.CreateRootNode().Name.Should().Be("Admin");
+    }
+
     [Fact]
     public void ThePersonAppHref_IsBuiltLikeItsTabLinks()
         => PersonApp.TabHref("alice", "Profile").Should().StartWith(PersonApp.Href("alice") + "/");

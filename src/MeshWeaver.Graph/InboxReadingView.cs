@@ -142,7 +142,7 @@ public static class InboxReadingView
         // Remote images stay blocked until the viewer asks (a remote image is a tracking pixel); the
         // choice lives in this area's data, so asking re-renders the same read, never re-reads the mail.
         host.UpdateData(ImagesShownId, false);
-        var imagesShown = host.Stream.GetDataStream<bool>(ImagesShownId).StartWith(false).DistinctUntilChanged();
+        var imagesShown = host.Stream.GetDataStream<bool>(ImagesShownId).StartWithInline(false).DistinctUntilChanged();
         // The template at once, the content when the read answers (Doc/GUI/DataBinding → "Templates
         // first, data later").
         // Opening an unread item marks it read AT ITS SOURCE, as a mail client does (MarkReadOnOpen) — once

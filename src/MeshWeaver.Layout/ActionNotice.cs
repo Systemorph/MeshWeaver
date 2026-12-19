@@ -1,5 +1,6 @@
 using System.Reactive.Linq;
 using MeshWeaver.Layout.Composition;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Layout;
 
@@ -63,5 +64,5 @@ public static class ActionNoticeExtensions
             .Select(notice => notice is null || string.IsNullOrEmpty(notice.Text)
                 ? (UiControl?)Controls.Stack.WithWidth("100%")
                 : notice.ToControl())
-            .StartWith((UiControl?)Controls.Stack.WithWidth("100%"));
+            .StartWithInline((UiControl?)Controls.Stack.WithWidth("100%"));
 }

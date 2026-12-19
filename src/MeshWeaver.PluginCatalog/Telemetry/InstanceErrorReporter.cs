@@ -160,7 +160,7 @@ public sealed class InstanceErrorReporter(
                 var body = JsonSerializer.Serialize(request, ErrorDigestPayloads.Json);
                 return stores
                     .Select(store => DeliverToStore(store, resolver, body))
-                    .Merge()
+                    .MergeInline()
                     .ToList()
                     .Select(deliveries =>
                     {
