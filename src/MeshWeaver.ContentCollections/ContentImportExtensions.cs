@@ -183,8 +183,8 @@ public static class ContentImportExtensions
     }
 
     /// <summary>The delete of <see cref="HandleDeleteContent"/>, decided off this hub's own configuration.</summary>
-    internal static IObservable<DeleteContentResponse> DeleteOne(
-        IMessageHub hub, IContentService? contentService, DeleteContentRequest request, string? folderWriter = null)
+    private static IObservable<DeleteContentResponse> DeleteOne(
+        IMessageHub hub, IContentService? contentService, DeleteContentRequest request, string? folderWriter)
     {
         if (contentService is null)
             return Observable.Return(DeleteContentResponse.Ok(0));
