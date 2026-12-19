@@ -244,8 +244,14 @@ public class LockingRxOverloadsAreBannedTest(ITestOutputHelper output)
         {
             Volatile.Write(ref release, 1);
             holder.Join(TimeSpan.FromSeconds(20));
-            SpinWait.SpinUntil(() => done.All(d => Volatile.Read(ref d) == 1), TimeSpan.FromSeconds(20));
-            output.WriteLine($"{cases.Length} case(s) probed; every blocked one finished after the release");
+            // Worded off what the bounded wait OBSERVED, never assumed (MeshWeaver#9686): the wait can time out
+            // with a probe still parked, and the line must then say so rather than report a release that did
+            // not happen. Not an assertion — a throw from this finally would mask the test's own failure.
+            SpinWait.SpinUntil(() => Enumerable.Range(0, done.Length).All(i => Volatile.Read(ref done[i]) == 1), TimeSpan.FromSeconds(20));
+            var unfinished = cases.Where((_, i) => Volatile.Read(ref done[i]) == 0).Select(c => c.Name).ToImmutableArray();
+            output.WriteLine(unfinished.IsEmpty
+                ? $"{cases.Length} case(s) probed; every blocked one finished after the release"
+                : $"{cases.Length} case(s) probed; {unfinished.Length} still unfinished 20 s after the release: {string.Join(" | ", unfinished)}");
         }
     }
 

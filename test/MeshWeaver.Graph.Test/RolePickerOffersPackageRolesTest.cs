@@ -152,4 +152,20 @@ public class RolePickerOffersPackageRolesTest(ITestOutputHelper output) : Monoli
         new QueryParser().Parse(AccessAssignment.PackageRolesQuery).IsSufficientlySpecified().Should().BeTrue(
             "an unanchored read must say partitions:all out loud, or the mesh refuses it");
     }
+
+    /// <summary>
+    /// MeshWeaver#9693: a property without <c>[MeshNodeCollection]</c> fails BY NAME as a plain
+    /// <see cref="InvalidOperationException"/> — never wrapped in a <see cref="TypeInitializationException"/>
+    /// that would break the whole layout-area type for the process. The control: the real property reads.
+    /// </summary>
+    [Fact]
+    public void AMissingCollectionAttribute_FailsByName_NotAsATypeInitializationError()
+    {
+        var bare = typeof(AccessAssignment).GetProperty(nameof(AccessAssignment.DisplayName))!;
+        var failure = Record.Exception(() => AccessControlLayoutArea.ReadRoleQueryTemplates(bare));
+        failure.Should().BeOfType<InvalidOperationException>();
+        failure!.Message.Should().Contain("carries no [MeshNodeCollectionAttribute]");
+
+        AccessControlLayoutArea.ReadRoleQueryTemplates().Should().NotBeEmpty("the real Roles property declares its picker queries");
+    }
 }
