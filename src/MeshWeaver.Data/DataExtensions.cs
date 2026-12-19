@@ -4527,8 +4527,10 @@ public static class DataExtensions
         // 🛡️ A "." or ".." segment is never a content key (review of #9645): a store that combines
         // the remainder onto its root (FileSystem) would otherwise list or read OUTSIDE the
         // collection — `content/..` listed the parent of the content root through the folder arm.
-        // It answers exactly as an absent key does.
-        if (remainingPath.Split('/').Any(segment => segment is "." or ".."))
+        // It answers exactly as an absent key does. A backslash is a separator to Path.Combine on
+        // Windows, and a percent-encoded dot may be decoded by a store, so both are judged on the
+        // decoded remainder split on either separator — never on the raw '/' segments alone.
+        if (Uri.UnescapeDataString(remainingPath).Split('/', '\\').Any(segment => segment is "." or ".."))
             return Observable.Return(new GetDataResponse(null, 0)
             {
                 Error = $"File '{remainingPath}' not found in collection '{DefaultContentCollectionName}'"

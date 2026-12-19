@@ -77,6 +77,9 @@ public class ContentFolderOneLevelBelowRootListsTest : HubTestBase
     [InlineData("content/reports/..")]
     [InlineData("content/reports/../..")]
     [InlineData("content/../readme.md")]
+    [InlineData("content/reports\\..\\..")]
+    [InlineData("content/%2e%2e")]
+    [InlineData("content/reports/%2E%2E/%2e%2e")]
     public async Task ADotSegment_AnswersNotFound_NeverListsOutsideTheRoot(string path)
     {
         var response = await Read(path, TestContext.Current.CancellationToken);
