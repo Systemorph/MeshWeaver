@@ -22,12 +22,33 @@ namespace MeshWeaver.Data.Serialization;
 ///     writes are not mergeable. This SUBSUMES the <c>RequestedReleaseAt</c> monotonic guard: a
 ///     flapped-back older trigger is simply a refused stale scalar.</item>
 /// </list>
-/// <para>When the writer's base lacks a leaf (a field it ADDED, or no base was carried) there is no
-/// conflict signal, so the patch value applies — which preserves the legacy merge for any sender that
-/// does not ship base values.</para>
+/// <para>When no base was carried for a leaf there is no conflict signal, so the patch value applies —
+/// which preserves the legacy merge for any sender that does not ship base values. A leaf the writer's
+/// base provably LACKED is different (#9600): <see cref="ExtractBaseValues(JsonObject, JsonObject)"/> lists it under the
+/// reserved <see cref="AbsentKey"/> member, and the owner then treats "live now holds a value that is
+/// neither the default nor the patch value" as a conflict — the owner gained the field after the writer
+/// read, so the writer's value must not silently replace it.</para>
 /// </summary>
 public static class MeshNodePatchMerge
 {
+    /// <summary>
+    /// Reserved member of a base-values object listing the keys (at that object level) that the
+    /// writer's base did NOT hold (#9600). Its value is an array of key names, or <c>true</c> for
+    /// "every key at this level" (a nested object the base lacked as a whole). Owners that predate it
+    /// look base values up by PATCH key only, and no patch carries this key, so they ignore it.
+    /// </summary>
+    public const string AbsentKey = "$absentAtBase";
+
+    /// <summary>
+    /// Reserved top-level member of a base-values object carrying the VERSION of the node the writer
+    /// diffed against, shipped whenever an <see cref="AbsentKey"/> marker is. An owner whose live
+    /// version still equals it has not moved since the writer read, so nothing can have been GAINED
+    /// since the base and the absence markers are dropped (<see cref="DropAbsenceIfUnmoved"/>). That
+    /// keeps a representational difference — one side holding an explicit default the other's
+    /// serializer omits — from ever being read as a conflict once the writer's copy is current.
+    /// </summary>
+    public const string BaseVersionKey = "$baseVersion";
+
     /// <summary>
     /// Applies <paramref name="patch"/> (a full-value RFC&#160;7396 merge patch) onto
     /// <paramref name="live"/> IN PLACE, resolving conflicts against <paramref name="baseValues"/> (the
@@ -45,9 +66,12 @@ public static class MeshNodePatchMerge
             var key = kvp.Key;
             var patchVal = kvp.Value;
             var liveVal = live[key];
+            if (key == AbsentKey || key == BaseVersionKey)
+                continue; // never a field — a marker that only base values carry
             var hasBase = baseValues is not null
                 && baseValues.TryGetPropertyValue(key, out var baseRaw) && baseRaw is not null;
             var baseVal = hasBase ? baseValues![key] : null;
+            var absentAtBase = !hasBase && IsAbsentAtBase(baseValues, key);
 
             // SPLICED string leaf — resolved before every other branch: its patch value is a marker
             // object, not the field's value, so no generic rule below may touch it.
@@ -60,12 +84,34 @@ public static class MeshNodePatchMerge
             // Nested object on patch AND live → recurse (deep three-way merge).
             if (patchVal is JsonObject patchObj && liveVal is JsonObject liveObj)
             {
-                Apply(liveObj, patchObj, baseVal as JsonObject, onRefuse);
+                // A nested object the writer's base lacked as a WHOLE: every leaf under it was absent
+                // at base, so the recursion carries that fact down instead of "no base at all".
+                Apply(liveObj, patchObj,
+                    baseVal as JsonObject ?? (absentAtBase ? AllAbsent() : null), onRefuse);
                 continue;
             }
 
-            // No base signal (writer-added field / no base carried), OR field UNCHANGED since base →
-            // no conflict → apply the writer's value (null patch value removes the key, per RFC 7396).
+            // 🚨 The writer's base provably LACKED this field (#9600). Without the marker this was
+            // the "no base signal" branch below, so a value the OWNER gained after the writer read —
+            // a hand correction, another writer's add — was overwritten with no conflict and no
+            // re-run of the writer's lambda. Absent ≡ default (the serializer suppresses defaults),
+            // so a live value that is still absent or default-like has not moved since the base;
+            // only a live value that is neither default nor the patch value is a conflict.
+            if (absentAtBase && !IsDefaultLike(liveVal) && !JsonNode.DeepEquals(patchVal, liveVal))
+            {
+                // Arrays merge by element identity against an EMPTY base: both sides' additions land.
+                if (patchVal is JsonArray addedArr && liveVal is JsonArray gainedArr)
+                {
+                    live[key] = MergeArray(gainedArr, addedArr, []);
+                    continue;
+                }
+                onRefuse?.Invoke(key);
+                continue;
+            }
+
+            // No base signal (no base carried / base absent and live unmoved), OR field UNCHANGED
+            // since base → no conflict → apply the writer's value (null patch value removes the key,
+            // per RFC 7396).
             if (!hasBase || JsonNode.DeepEquals(liveVal, baseVal))
             {
                 if (patchVal is null)
@@ -384,12 +430,69 @@ public static class MeshNodePatchMerge
     /// every write, leaving the round <c>O(ticks × length)</c>.</para>
     /// </summary>
     public static JsonObject? ExtractBaseValues(JsonObject baseNode, JsonObject patch)
+        => ExtractBaseValues(baseNode, patch, versionKey: null);
+
+    /// <summary>
+    /// <see cref="ExtractBaseValues(JsonObject, JsonObject)"/> for a top-level node whose version is
+    /// held under <paramref name="versionKey"/>: when any key is marked absent at base, the base's
+    /// version travels too (<see cref="BaseVersionKey"/>), so the owner can tell "gained since the
+    /// writer read" from "the writer's copy is current".
+    /// </summary>
+    public static JsonObject? ExtractBaseValues(JsonObject baseNode, JsonObject patch, string? versionKey)
+    {
+        var extracted = ExtractLevel(baseNode, patch);
+        if (extracted is not null
+            && versionKey is not null
+            && HasAbsence(extracted)
+            && baseNode.TryGetPropertyValue(versionKey, out var version)
+            && version is not null)
+            extracted[BaseVersionKey] = version.DeepClone();
+        return extracted;
+    }
+
+    /// <summary>
+    /// Owner side of <see cref="BaseVersionKey"/>: when the writer's base version equals the live
+    /// version, the owner has not changed since the writer read it, so every absence marker is
+    /// dropped (an absent key then applies as before). Returns <c>true</c> when markers were dropped.
+    /// </summary>
+    public static bool DropAbsenceIfUnmoved(JsonObject baseValues, JsonNode? liveVersion)
+    {
+        if (!baseValues.TryGetPropertyValue(BaseVersionKey, out var baseVersion)
+            || baseVersion is null
+            || liveVersion is null
+            || !JsonNode.DeepEquals(baseVersion, liveVersion))
+            return false;
+        DropAbsence(baseValues);
+        return true;
+
+        static void DropAbsence(JsonObject level)
+        {
+            level.Remove(AbsentKey);
+            foreach (var (_, child) in level.ToArray())
+                if (child is JsonObject nested)
+                    DropAbsence(nested);
+        }
+    }
+
+    private static bool HasAbsence(JsonObject level) =>
+        level.ContainsKey(AbsentKey)
+        || level.Any(kv => kv.Value is JsonObject nested && HasAbsence(nested));
+
+    private static JsonObject? ExtractLevel(JsonObject baseNode, JsonObject patch)
     {
         var result = new JsonObject();
+        JsonArray? absent = null;
         foreach (var (key, patchVal) in patch)
         {
             if (!baseNode.TryGetPropertyValue(key, out var baseVal) || baseVal is null)
-                continue; // base lacked this field → no conflict signal
+            {
+                // Base lacked this field: no old value to compare, but the ABSENCE is itself the
+                // signal the owner needs to tell "unchanged since base" from "gained since" (#9600).
+                // An RFC 7396 removal of an absent key is a no-op and needs no marker.
+                if (patchVal is not null)
+                    (absent ??= new JsonArray()).Add(key);
+                continue;
+            }
             if (PatchStringSplice.TryDecode(patchVal, out _) && TryGetString(baseVal, out var spliceBase))
             {
                 result[key] = PatchStringSplice.EncodeBase(spliceBase);
@@ -397,15 +500,70 @@ public static class MeshNodePatchMerge
             }
             if (patchVal is JsonObject patchObj && baseVal is JsonObject baseObj)
             {
-                var sub = ExtractBaseValues(baseObj, patchObj);
+                var sub = ExtractLevel(baseObj, patchObj);
                 if (sub is not null)
                     result[key] = sub;
                 continue;
             }
             result[key] = baseVal.DeepClone();
         }
+        if (absent is not null)
+            result[AbsentKey] = absent;
         return result.Count > 0 ? result : null;
     }
+
+    /// <summary>
+    /// Marks <paramref name="key"/> in <paramref name="baseValues"/> as carrying the LIVE value, so the
+    /// three-way merge sees "unchanged since base". Used by the owner's monotonic resolutions
+    /// (release trigger, audit stamp) whose conflicts are mergeable newest-wins — including when the
+    /// writer's base lacked the field altogether.
+    /// </summary>
+    public static void RebaseOnto(JsonObject baseValues, string key, JsonNode? liveValue)
+    {
+        baseValues[key] = liveValue?.DeepClone();
+        if (baseValues[AbsentKey] is JsonArray list)
+        {
+            foreach (var el in list.ToArray())
+                if (el is JsonValue v && v.TryGetValue<string>(out var name) && name == key)
+                    list.Remove(el);
+        }
+    }
+
+    /// <summary>True when the writer's base values record <paramref name="key"/> as absent at base.</summary>
+    public static bool IsAbsentAtBase(JsonObject? baseValues, string key)
+    {
+        if (baseValues is null || !baseValues.TryGetPropertyValue(AbsentKey, out var marker))
+            return false;
+        if (marker is JsonValue all && all.TryGetValue<bool>(out var every))
+            return every;
+        return marker is JsonArray list
+            && list.Any(el => el is JsonValue v && v.TryGetValue<string>(out var name) && name == key);
+    }
+
+    private static JsonObject AllAbsent() => new() { [AbsentKey] = true };
+
+    /// <summary>
+    /// A value indistinguishable from ABSENT on the wire: the serializer suppresses defaults, so a
+    /// field the base did not carry may simply have held its default. Such a live value has not
+    /// moved since the base and is no conflict.
+    /// </summary>
+    private static bool IsDefaultLike(JsonNode? node) => node switch
+    {
+        null => true,
+        JsonArray a => a.Count == 0,
+        JsonObject => false,
+        JsonValue v when v.TryGetValue<bool>(out var b) => !b,
+        JsonValue v when v.TryGetValue<string>(out var s) =>
+            s.Length == 0
+            || s == "00000000-0000-0000-0000-000000000000"
+            || s.StartsWith("0001-01-01T00:00:00", StringComparison.Ordinal),
+        // Number kind regardless of the CLR type the node was built from (a parsed element, an int, a
+        // double): JsonValue.TryGetValue<double> refuses an int-backed value, so compare the text.
+        JsonValue v when v.GetValueKind() == System.Text.Json.JsonValueKind.Number =>
+            decimal.TryParse(v.ToJsonString(), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var d) && d == 0,
+        _ => false,
+    };
 
     private static bool TryGetString(JsonNode? node, out string value)
     {

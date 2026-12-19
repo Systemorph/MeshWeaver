@@ -62,6 +62,28 @@ public static class AccessControlLayoutArea
     }
 
     /// <summary>
+    /// The queries the Add Assignment dialog's role picker issues for a grant at
+    /// <paramref name="nodePath"/>, resolved from the <see cref="AccessAssignment.Roles"/> property's
+    /// <see cref="MeshNodeCollectionAttribute"/>: root roles, roles on the scope's chain, and every
+    /// readable <c>Role</c> in any partition — so a package-declared role is offered on a node outside
+    /// the package (MeshWeaver#9530).
+    /// </summary>
+    /// <param name="nodePath">The scope the assignment is created at.</param>
+    /// <returns>The resolved picker queries.</returns>
+    public static string[] RoleQueries(string nodePath)
+        => MeshNodeCollectionAttribute.ResolveQueries(RoleQueryTemplates, nodePath, nodePath);
+
+    /// <summary>The <see cref="AccessAssignment.Roles"/> picker templates, read by reflection ONCE (on
+    /// first use of this type) rather than on every dialog open. A missing attribute fails here, by name.</summary>
+    private static readonly string[] RoleQueryTemplates =
+        (typeof(AccessAssignment).GetProperty(nameof(AccessAssignment.Roles))
+            ?.GetCustomAttributes(typeof(MeshNodeCollectionAttribute), false)
+            .OfType<MeshNodeCollectionAttribute>().FirstOrDefault()
+         ?? throw new InvalidOperationException(
+             $"{nameof(AccessAssignment)}.{nameof(AccessAssignment.Roles)} carries no [{nameof(MeshNodeCollectionAttribute)}]: the role picker has no queries."))
+        .Queries;
+
+    /// <summary>
     /// Shows a dialog to add a new access assignment.
     /// Captures both Subject (user/group) AND Role in one dialog.
     /// </summary>
@@ -81,11 +103,7 @@ public static class AccessControlLayoutArea
         // into {node.namespace}, scoping the group search to the node instead of its partition.
         var subjectQueries = AccessSubjectQueries.ForScope(nodePath);
 
-        // Resolve queries for Role from [MeshNodeCollection] attribute
-        var rolesAttr = typeof(AccessAssignment).GetProperty(nameof(AccessAssignment.Roles))!
-            .GetCustomAttributes(typeof(MeshNodeCollectionAttribute), false)
-            .OfType<MeshNodeCollectionAttribute>().First();
-        var roleQueries = MeshNodeCollectionAttribute.ResolveQueries(rolesAttr.Queries, nodePath, nodePath);
+        var roleQueries = RoleQueries(nodePath);
 
         var formContent = Controls.Stack.WithStyle("gap: 16px; padding: 16px;")
             .WithView(new MeshNodePickerControl(new JsonPointerReference("accessObject"))

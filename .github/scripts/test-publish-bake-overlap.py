@@ -3340,6 +3340,44 @@ def run_scope_none_delivery_cases(h: "Harness", work: Path) -> None:
           r.returncode != 0 and "carries no modules/_index" in (r.stdout + r.stderr) and not push_args.exists()
           and tag_now() == stale, f"rc={r.returncode}; tag {tag_now()}; {tail(r)}")
 
+    # MeshWeaver#8930 (review of #7545): bake-scope.sh decides `none` WITHOUT the lock, and this
+    # script delivered the FIRST target's publication. A sibling publisher that sealed NEWER content
+    # on target B after that read (and failed on A) left the targets disagreeing, and the repair still
+    # delivered A's commit. Under the held locks every target is re-read; a disagreement is RED.
+    second = f"{ACCOUNT}/{SHARE}-b"
+    second_dest = h.shelf_root / ACCOUNT / f"{SHARE}-b" / DEST
+    second_meta = h.shelf_root / ".meta" / ACCOUNT / f"{SHARE}-b" / DEST
+
+    def mirror_to_second() -> None:
+        for root, dest in ((share_dest, second_dest), (meta_dest, second_meta)):
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.copytree(root, dest)
+
+    gen_dir, gen = seal_live()
+    mirror_to_second()
+    r = deliver(stale, "9312", BAKE_PUBLISH_TARGETS=f"{TARGET} {second}")
+    check("NEGATIVE CONTROL: two targets serving the SAME publication still deliver it, byte for byte",
+          r.returncode == 0 and tree(delivered) == tree(gen_dir) and tag_now() == f"{live_sha} 2 2",
+          f"rc={r.returncode}; tag {tag_now()}; {tail(r)}")
+    gen_dir, gen = seal_live()
+    mirror_to_second()
+    (second_dest / gen / "source-commit.txt").write_text("c" * 40 + "\n")
+    r = deliver(stale, "9313", BAKE_PUBLISH_TARGETS=f"{TARGET} {second}")
+    check("targets that DISAGREE on the sealed commit under the lock are RED: nothing pushed, the tag not moved",
+          r.returncode != 0 and "publish targets DISAGREE" in (r.stdout + r.stderr) and not push_args.exists()
+          and tag_now() == stale, f"rc={r.returncode}; tag {tag_now()}; {tail(r)}")
+    gen_dir, gen = seal_live()
+    mirror_to_second()
+    (second_dest / gen / SENTINEL).write_text(f"{BUNDLES[0]}\n")
+    r = deliver(stale, "9314", BAKE_PUBLISH_TARGETS=f"{TARGET} {second}")
+    check("targets that disagree on the sealed LISTING (same commit) are RED as well",
+          r.returncode != 0 and "publish targets DISAGREE" in (r.stdout + r.stderr) and not push_args.exists(),
+          f"rc={r.returncode}; {tail(r)}")
+    for dest in (second_dest, second_meta):
+        if dest.exists():
+            shutil.rmtree(dest)
+
     gen_dir, gen = seal_live()
     r = deliver(stale, "9307", MOCK_REGISTRY_UNREADABLE="1")
     check("a registry that cannot be READ is red and nothing is pushed — never 'absent', never repaired blind",
