@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reactive.Linq;
 using System.Text.Json;
 using MeshWeaver.Graph;
@@ -60,9 +61,7 @@ public class TheAbandonedInFlightWatchdogCountsLandedRaisesTest
         var observed = Abandoned();
         var budget = new AbandonedInFlightWatchdog.RaiseBudget(AbandonedInFlightWatchdog.MaxRaisesPerActivation);
 
-        var outcome = AbandonedInFlightWatchdog
-            .Raise(ReRunningWrite(Node(observed), runs: 3), observed, Now, Options, budget)
-            .Pipe(Drain).Should().ContainSingle().Which;
+        var outcome = Drain(AbandonedInFlightWatchdog.Raise(ReRunningWrite(Node(observed), runs: 3), observed, Now, Options, budget)).Should().ContainSingle().Which;
 
         outcome.Should().Be(AbandonedInFlightWatchdog.RaiseOutcome.Raised,
             "one landed write is one raise, however many times the write path ran its lambda");
@@ -77,14 +76,11 @@ public class TheAbandonedInFlightWatchdogCountsLandedRaisesTest
         var outcomes = new AbandonedInFlightWatchdog.RaiseOutcome[AbandonedInFlightWatchdog.MaxRaisesPerActivation];
 
         for (var i = 0; i < outcomes.Length; i++)
-            outcomes[i] = AbandonedInFlightWatchdog
-                .Raise(ReRunningWrite(Node(observed), runs: 3), observed, Now, Options, budget)
-                .Pipe(Drain).Should().ContainSingle().Which;
+            outcomes[i] = Drain(AbandonedInFlightWatchdog.Raise(ReRunningWrite(Node(observed), runs: 3), observed, Now, Options, budget)).Should().ContainSingle().Which;
 
-        outcomes.Should().Equal(
-            AbandonedInFlightWatchdog.RaiseOutcome.Raised,
-            AbandonedInFlightWatchdog.RaiseOutcome.Raised,
-            AbandonedInFlightWatchdog.RaiseOutcome.RaisedAndExhausted);
+        var expected = Enumerable.Repeat(AbandonedInFlightWatchdog.RaiseOutcome.Raised, outcomes.Length - 1)
+            .Append(AbandonedInFlightWatchdog.RaiseOutcome.RaisedAndExhausted);
+        outcomes.Should().Equal(expected, "every landed raise counts once and only the Max-th one exhausts the budget");
         budget.Exhausted.Should().BeTrue();
 
         budget.Reset();
@@ -100,9 +96,7 @@ public class TheAbandonedInFlightWatchdogCountsLandedRaisesTest
         // re-verify must leave it alone.
         var moved = Node(observed with { LastCompileStartedAt = Now.AddSeconds(-5) });
 
-        var outcome = AbandonedInFlightWatchdog
-            .Raise(ReRunningWrite(moved, runs: 2), observed, Now, Options, budget)
-            .Pipe(Drain).Should().ContainSingle().Which;
+        var outcome = Drain(AbandonedInFlightWatchdog.Raise(ReRunningWrite(moved, runs: 2), observed, Now, Options, budget)).Should().ContainSingle().Which;
 
         outcome.Should().Be(AbandonedInFlightWatchdog.RaiseOutcome.NotRaised);
         budget.Exhausted.Should().BeFalse();
@@ -117,10 +111,8 @@ public class TheAbandonedInFlightWatchdogCountsLandedRaisesTest
         var budget = new AbandonedInFlightWatchdog.RaiseBudget(1);
         var ran = 0;
 
-        AbandonedInFlightWatchdog
-            .Raise(lambda => { lambda(Node(observed)); ran++; return Observable.Empty<MeshNode>(); },
-                observed, Now, Options, budget)
-            .Pipe(Drain)
+        Drain(AbandonedInFlightWatchdog.Raise(lambda => { lambda(Node(observed)); ran++; return Observable.Empty<MeshNode>(); },
+                observed, Now, Options, budget))
             .Should().BeEmpty("a write that did not land is no raise");
         ran.Should().Be(1);
         budget.Exhausted.Should().BeFalse("a budget of ONE is untouched by a raise that never landed");
@@ -130,18 +122,19 @@ public class TheAbandonedInFlightWatchdogCountsLandedRaisesTest
     public void TheRaiseMovesTheRequestForwardOnly()
     {
         var observed = Abandoned();
-        AbandonedInFlightWatchdog.RaiseIfStillAbandoned(Node(observed), observed, Now, Options)
-            .ContentAs<NodeTypeDefinition>(Options)!.RequestedReleaseAt.Should().Be(Now);
+        RequestedReleaseAt(AbandonedInFlightWatchdog.RaiseIfStillAbandoned(Node(observed), observed, Now, Options))
+            .Should().Be(Now);
 
         var later = Now.AddMinutes(5);
         var withNewer = observed with { RequestedReleaseAt = later };
-        AbandonedInFlightWatchdog.RaiseIfStillAbandoned(Node(withNewer), withNewer, Now, Options)
-            .ContentAs<NodeTypeDefinition>(Options)!.RequestedReleaseAt
+        RequestedReleaseAt(AbandonedInFlightWatchdog.RaiseIfStillAbandoned(Node(withNewer), withNewer, Now, Options))
             .Should().Be(later, "a newer standing request is never moved backwards");
     }
-}
 
-internal static class WatchdogRaiseTestPipe
-{
-    public static TResult Pipe<T, TResult>(this T value, Func<T, TResult> f) => f(value);
+    private static DateTimeOffset? RequestedReleaseAt(MeshNode node)
+    {
+        var def = node.ContentAs<NodeTypeDefinition>(Options);
+        def.Should().NotBeNull("the raise keeps the record a NodeTypeDefinition");
+        return def is { } d ? d.RequestedReleaseAt : null;
+    }
 }
