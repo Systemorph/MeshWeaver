@@ -18,7 +18,9 @@ namespace MeshWeaver.Hosting.Persistence.Query;
 /// <list type="bullet">
 ///   <item>the value of a field whose last segment names contact data (<c>email</c>,
 ///     <c>emailAddress</c>, <c>e-mail</c>, <c>mail</c>, <c>phone</c>, <c>phoneNumber</c>,
-///     <c>mobile</c>), whether it is bare, quoted or a list;</item>
+///     <c>mobile</c>, <c>mobileNumber</c>), joined, hyphenated or snake_case
+///     (<c>e_mail</c>, <c>email_address</c>, <c>phone_number</c>), whether the value is bare,
+///     quoted or a list;</item>
 ///   <item>any bare e-mail address anywhere in the text, such as a typed autocomplete prefix.</item>
 /// </list>
 ///
@@ -45,10 +47,16 @@ internal static partial class QueryTextRedaction
     // `key` is a field path whose LAST segment names contact data, up to and including its colon.
     // - The lookbehind rules out a match inside a word (`hotmail:`, `x.gmail:`).
     // - The keyword must be followed directly by the colon, so `emailVerified:` is not contact data.
+    // - The keyword's parts may be joined, hyphenated or underscored (`phoneNumber`, `e-mail`,
+    //   `phone_number`): no naming convention may carry a value past the redaction.
     // `value` is one of: a double- or single-quoted string, a parenthesised or bracketed list, or a
     // bare token that runs up to the next whitespace, closing parenthesis or quote.
+    // The bare token runs THROUGH a pipe on purpose: inside a value a pipe is the value
+    // alternation (`path:A|B|C`, see MeshQuery.MergeQueryNamespaces), so stopping there would
+    // leave every alternative after the first in the text. The fan-in joins queries with " | ",
+    // and those spaces end the token.
     [GeneratedRegex(
-        @"(?<![\w.])(?<key>(?:[A-Za-z_][\w-]*\.)*(?:e-?mail(?:address)?|mail|phone(?:number)?|mobile):)(?<value>""[^""]*""|'[^']*'|\([^)]*\)|\[[^\]]*\]|[^\s)'""]+)",
+        @"(?<![\w.])(?<key>(?:[A-Za-z_][\w-]*\.)*(?:e[-_]?mail(?:[-_]?address)?|mail|phone(?:[-_]?number)?|mobile(?:[-_]?number)?):)(?<value>""[^""]*""|'[^']*'|\([^)]*\)|\[[^\]]*\]|[^\s)'""]+)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PersonalPredicate();
 

@@ -35,6 +35,12 @@ public class QueryTextRedactionHelperTest
     [InlineData("email:someone@example.com", "email:<redacted>")]
     [InlineData("content.phone:12345", "content.phone:<redacted>")]
     [InlineData("content.mobile:0790000000", "content.mobile:<redacted>")]
+    [InlineData("content.phone_number:12345", "content.phone_number:<redacted>")]
+    [InlineData("content.Phone_Number:12345", "content.Phone_Number:<redacted>")]
+    [InlineData("content.e_mail:someone@example.com", "content.e_mail:<redacted>")]
+    [InlineData("content.email_address:'someone@example.com'", "content.email_address:<redacted>")]
+    [InlineData("content.mobileNumber:0790000000", "content.mobileNumber:<redacted>")]
+    [InlineData("content.phone:12345|67890 nodeType:User", "content.phone:<redacted> nodeType:User")]
     [InlineData(
         "content.email:a@example.com | content.email:b@example.org",
         "content.email:<redacted> | content.email:<redacted>")]
@@ -55,6 +61,7 @@ public class QueryTextRedactionHelperTest
     [InlineData("path:@/Doc/Architecture nodeType:Markdown")]
     [InlineData("content.emailVerified:true nodeType:User")]
     [InlineData("content.mailbox:archive content.hotmail:x")]
+    [InlineData("content.email_verified:true content.mail_server:smtp")]
     public void AQueryWithoutPersonalData_IsUnchanged(string query)
         => Assert.Equal(query, QueryTextRedaction.Redact(query));
 
