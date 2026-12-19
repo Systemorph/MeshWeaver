@@ -49,6 +49,19 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
 {
 
     private ModulesAssemblyLoadContext? loadContext;
+
+    // The mesh's pool registry, captured at construction while the container is provably alive:
+    // OnDeactivateAsync hands it this hub's disposal so the silo's stop lets the dispose flush finish
+    // before it disposes the write lanes (MeshWeaver#9543). Never resolved at deactivation — on an
+    // aborted startup the container may already be gone by then (#1898).
+    //
+    // 🚨 REQUIRED, never optional (MeshWeaver#9684). Every mesh container registers it (MeshBuilder →
+    // AddIoPools), and an optional capture meant a missing registry SILENTLY skipped the tracking below:
+    // no entry, nothing for the silo stop to wait for or name, and the dispose flush met a disposed lane
+    // exactly as before #9543. A grain on a container without it now fails its activation, loudly. It is
+    // the FIRST resolve, so that failure names this registry and nothing else.
+    private readonly MeshWeaver.Mesh.Threading.IoPoolRegistry ioPools =
+        meshHub.ServiceProvider.GetRequiredService<MeshWeaver.Mesh.Threading.IoPoolRegistry>();
     private readonly IMeshNodeStreamCache streamCache =
         meshHub.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
 
@@ -64,13 +77,6 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
     // The fault-injection harness's hold on the hub build (#7470). Never registered in production,
     // where it is null and the build runs exactly as it always did — see IHubBuildSeam.
     private readonly IHubBuildSeam? buildSeam = meshHub.ServiceProvider.GetService<IHubBuildSeam>();
-
-    // The mesh's pool registry, captured at construction while the container is provably alive:
-    // OnDeactivateAsync hands it this hub's disposal so the silo's stop lets the dispose flush finish
-    // before it disposes the write lanes (MeshWeaver#9543). Never resolved at deactivation — on an
-    // aborted startup the container may already be gone by then (#1898).
-    private readonly MeshWeaver.Mesh.Threading.IoPoolRegistry? ioPools =
-        meshHub.ServiceProvider.GetService<MeshWeaver.Mesh.Threading.IoPoolRegistry>();
 
     /// <summary>
     /// Hub-ready signal — a <see cref="ReplaySubject{T}"/>(buffer=1) wrapped in
@@ -1933,7 +1939,7 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
                 // this the flush was refused and the hub's pending state lost (MeshWeaver#9543).
                 // Registering only records the signal; nothing here waits.
                 // The owner is the HUB ADDRESS (what the stop's Error line names), not the grain key.
-                ioPools?.TrackDisposalBeforeRelease(hub.DisposalCompleted, hub.Address.ToString());
+                ioPools.TrackDisposalBeforeRelease(hub.DisposalCompleted, hub.Address.ToString());
 
                 // 🚨 SUBSCRIBE — do not await. A grain turn is a single-threaded scheduler, so
                 // awaiting here parks it, and the disposal we are waiting for may itself need a

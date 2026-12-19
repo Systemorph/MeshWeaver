@@ -731,6 +731,28 @@ that was 38 s for 71 bundles and 179 entries. Making it O(1) would need an adopt
 framework identity. That is a separate change, and it should only be made if the phase timing above
 shows the bundle pass dominating.
 
+### A newer module version of the same NodeType supersedes an older bundle entry
+
+A package that moves from one repository to another leaves its old source's sealed publication on
+the share. The identity directory then holds two sources that both name the package's NodeTypes:
+the old one at the version it had when it moved, the new one at the current version. The walk
+lists both, because selection is per SOURCE name. Before this rule the bundle pass tried the old
+entry too. The owner declined it before writing, because the live record already named the newer
+build. That decline cost one Information line per type per pass (`Prebuilt assembly for … DECLINED
+before writing (#2813)`), and the sync reconciler received it as if the type's own source were
+behind.
+
+The pass now reads every bundle's manifest once, before the bundle pass, and hands each manifest on,
+so a manifest is still read only once (`ShippedPrebuiltBundles.SupersededEntries`). An entry is
+skipped when another bundle that states a framework identity names the same node path at a strictly
+newer module version. The comparison is numeric, so `4.13.1` is newer than `4.0.10`. An unknown
+version is never treated as older, and equal versions keep both entries, so those cases behave as
+before. One Information line per pass reports how many entries were superseded.
+
+This does not retire the old publication. Its bundles stay on the share and are still listed, and
+the registry's `SealedLaneBundles.Locate` still picks by source name. Dropping or unsealing a moved
+package's publication is a separate, deliberate retirement. Test: `ASupersededBundleEntryIsNotSeededTest`.
+
 ## Adopt, then compile on demand — the boot bake is retired everywhere
 
 **Adoption and its coverage report are unconditional; only compiling is configurable.** Every boot

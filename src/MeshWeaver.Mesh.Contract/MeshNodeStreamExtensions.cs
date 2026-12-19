@@ -2483,7 +2483,9 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // Carry the writer's BASE value at exactly the changed leaves so the OWNER can
                             // THREE-WAY merge a reordered/stale patch (string edits splice-merge, conflicting
                             // scalars are refused) instead of blindly flapping a field — see MeshNodePatchMerge.
-                            var baseValues = MeshNodePatchMerge.ExtractBaseValues(currentNode, patch);
+                            var baseValues = MeshNodePatchMerge.ExtractBaseValues(currentNode, patch,
+                                jsonOpts.PropertyNamingPolicy?.ConvertName(nameof(MeshNode.Version))
+                                    ?? nameof(MeshNode.Version));
 
                             var capturedContext = capturedContextAtEntry;
                             // 🚨 NOT posted here any more (#2882). The old shape was

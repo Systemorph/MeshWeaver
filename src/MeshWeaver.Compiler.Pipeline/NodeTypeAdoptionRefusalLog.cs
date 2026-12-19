@@ -68,6 +68,33 @@ public sealed class NodeTypeAdoptionRefusalLog(IServiceProvider services)
     public bool FirstHeldBuildRefusal(string nodeTypePath, string? heldMvid, string? incomingMvid)
         => heldRefusals.TryAdd((nodeTypePath, heldMvid ?? string.Empty, incomingMvid ?? string.Empty), 0);
 
+    private readonly ConcurrentDictionary<StaleSourceDeclineKey, byte> staleSourceDeclines = new();
+
+    /// <summary>
+    /// 🚨 MeshWeaver#9463 — whether a source-fingerprint decline (#2813) of exactly these coordinates
+    /// was already JUDGED on this process and left the live build in place. Every activation of a
+    /// type re-runs the on-demand adoption pass, and the same bundle is offered to the same live
+    /// sources on every one of them: measured 1,063 "DECLINED before writing" Warnings in 24 h on
+    /// the public instance, each followed by a store probe and a partition-tracking read, none of
+    /// which could answer differently while nothing in the key moved. A key that moves — the live
+    /// sources (the sync landed), the offer (a new bake or version) or the build the record holds —
+    /// is a new fact and is judged again.
+    /// </summary>
+    /// <param name="key">The decline's coordinates.</param>
+    /// <returns><see langword="true"/> when this exact decline was already judged and remembered.</returns>
+    public bool IsRememberedStaleSourceDecline(StaleSourceDeclineKey key)
+        => staleSourceDeclines.ContainsKey(key);
+
+    /// <summary>
+    /// Remembers a source-fingerprint decline that left the live build in place, so
+    /// <see cref="IsRememberedStaleSourceDecline"/> answers it without re-judging. Only that outcome
+    /// is remembered: an adoption or a dispatched compile changes the record (and so the key), and an
+    /// unservable decline is said again because nothing on this process serves the type.
+    /// </summary>
+    /// <param name="key">The decline's coordinates.</param>
+    public void RememberStaleSourceDecline(StaleSourceDeclineKey key)
+        => staleSourceDeclines.TryAdd(key, 0);
+
     /// <summary>
     /// Whether a refusal on this mesh is healed here by a local compile — the inverse of
     /// <see cref="PrebuiltAssemblySeeder.RequirePrebuilt(IServiceProvider?)"/>, read at report time
@@ -116,3 +143,20 @@ public sealed class NodeTypeAdoptionRefusalLog(IServiceProvider services)
         return true;
     }
 }
+
+/// <summary>
+/// The coordinates of one source-fingerprint decline (MeshWeaver#9463): the NodeType, what was
+/// offered (module version and the producer's source fingerprint), what the instance's live sources
+/// are, and the build the record holds. If any of them moves, the decline is judged again.
+/// </summary>
+/// <param name="NodeTypePath">The NodeType the bundle was offered to.</param>
+/// <param name="OfferedModuleVersion">The bundle's recorded module version ("" when none).</param>
+/// <param name="ProducerFingerprint">The source fingerprint the bundle was baked from.</param>
+/// <param name="LiveFingerprint">The live source fingerprint on this instance.</param>
+/// <param name="HeldMvid">The MVID of the build the record names ("" when none).</param>
+public readonly record struct StaleSourceDeclineKey(
+    string NodeTypePath,
+    string OfferedModuleVersion,
+    string ProducerFingerprint,
+    string LiveFingerprint,
+    string HeldMvid);

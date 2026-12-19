@@ -135,11 +135,28 @@ public sealed class GitHubWebhookProcessor
     /// payload without an issue, or an unmatched repo all emit <c>0</c>.
     /// </summary>
     public IObservable<int> Process(string eventType, JsonElement payload)
+        => ProcessWithOutcome(eventType, payload).Select(outcome => outcome.Updated);
+
+    /// <summary>
+    /// <see cref="Process"/>, plus WHY a delivery recorded nothing (MeshWeaver#9506). A
+    /// <c>workflow_run</c> delivery that records no build carries the refusing guard in
+    /// <see cref="WebhookOutcome.Reason"/>, so the HTTP answer can name it instead of a bare
+    /// <c>"updated":0</c>. Other events carry a <c>null</c> reason.
+    /// </summary>
+    /// <param name="eventType">The <c>X-GitHub-Event</c> header.</param>
+    /// <param name="payload">The verified payload.</param>
+    /// <returns>One outcome: the count <see cref="Process"/> emits and, when nothing was recorded, why.</returns>
+    public IObservable<WebhookOutcome> ProcessWithOutcome(string eventType, JsonElement payload)
+    {
+        if (string.Equals(eventType, "workflow_run", StringComparison.OrdinalIgnoreCase))
+            return ProcessWorkflowRun(payload);
+        return ProcessOther(eventType, payload).Select(updated => new WebhookOutcome(updated, null));
+    }
+
+    private IObservable<int> ProcessOther(string eventType, JsonElement payload)
     {
         if (string.Equals(eventType, "push", StringComparison.OrdinalIgnoreCase))
             return ProcessPush(payload);
-        if (string.Equals(eventType, "workflow_run", StringComparison.OrdinalIgnoreCase))
-            return ProcessWorkflowRun(payload);
         var isIssues = string.Equals(eventType, "issues", StringComparison.OrdinalIgnoreCase);
         var isComment = string.Equals(eventType, "issue_comment", StringComparison.OrdinalIgnoreCase);
         if (!isIssues && !isComment)
@@ -1186,14 +1203,38 @@ public sealed class GitHubWebhookProcessor
     /// is the verified HMAC signature), so an ambient-identity write would be refused on an
     /// access-gated portal. Same identity model as the issue upsert and the push auto-update.</para>
     /// </summary>
-    private IObservable<int> ProcessWorkflowRun(JsonElement payload)
+    private IObservable<WebhookOutcome> ProcessWorkflowRun(JsonElement payload)
     {
-        if (!string.Equals(GetString(payload, "action"), "completed", StringComparison.OrdinalIgnoreCase))
-            return Observable.Return(0);
+        var action = GetString(payload, "action");
+        if (!string.Equals(action, "completed", StringComparison.OrdinalIgnoreCase))
+            return Refused("action", $"the delivery's action is '{action}', not 'completed'");
         if (!payload.TryGetProperty("workflow_run", out var run) || run.ValueKind != JsonValueKind.Object)
-            return Observable.Return(0);
-        if (!string.Equals(GetString(run, "conclusion"), "success", StringComparison.OrdinalIgnoreCase))
-            return Observable.Return(0);
+        {
+            // A signed, completed delivery with no run object is a malformed payload, not a routine
+            // refusal — nothing can be recorded and nothing else will say so (#9506).
+            logger?.LogWarning(
+                "workflow_run webhook: a completed delivery carried no 'workflow_run' object — no build record.");
+            return Refused("payload", "the delivery carries no 'workflow_run' object");
+        }
+        var conclusion = GetString(run, "conclusion");
+        if (!string.Equals(conclusion, "success", StringComparison.OrdinalIgnoreCase))
+            return Refused("conclusion", $"the run concluded '{conclusion}', not 'success'");
+
+        // 🚨 #9506: the two guards below refused at Debug, so an instance logging at Warning showed
+        // nothing when a green run of the repository's OWN content CI on its default branch recorded
+        // no build. Refusing other workflows, or the content CI on another branch, is routine and stays
+        // at Debug; refusing THIS shape — or a payload whose branch cannot be read — is not.
+        var hasRepoUrl = TryGetRepoUrl(payload, out var repoUrl);
+        var headBranch = GetString(run, "head_branch") ?? "";
+        var defaultBranch = payload.TryGetProperty("repository", out var repoElement)
+                            && repoElement.ValueKind == JsonValueKind.Object
+            ? GetString(repoElement, "default_branch") ?? ""
+            : "";
+        // Evaluated only where the trigger guard refuses: every admitted delivery parses its target once, below.
+        bool IsContentCiOnDefaultBranch() => hasRepoUrl
+            && IsDefaultBranchBuild(headBranch, defaultBranch)
+            && GitHubRepoIdentityResolver.Parse(repoUrl) is { } guardTarget
+            && IsRepositoryContentWorkflow(guardTarget, GetString(run, "path"), contentWorkflows);
 
         // 🚨 The run must be a build of THE DEFAULT BRANCH'S OWN TREE, expressed as an ALLOW-LIST of
         // triggers (see PublishSignalTriggers) — never a deny-list. `workflow_run` fires for far more
@@ -1207,15 +1248,28 @@ public sealed class GitHubWebhookProcessor
         var runEvent = GetString(run, "event") ?? "";
         if (!IsPublishSignalTrigger(runEvent))
         {
-            logger?.LogDebug(
-                "workflow_run webhook: green '{Workflow}' run was triggered by '{Event}', which is not a "
-                + "build of the default branch's own tree (admitted: {Admitted}) — not a publish signal.",
-                GetString(run, "name"), runEvent, PublishSignalTriggerList);
-            return Observable.Return(0);
+            var reason = $"the run was triggered by '{runEvent}', which is not a publish trigger "
+                         + $"(admitted: {PublishSignalTriggerList})";
+            if (IsContentCiOnDefaultBranch())
+                logger?.LogWarning(
+                    "workflow_run webhook for {Repo}: green content-CI run '{Workflow}' on the default branch "
+                    + "'{Branch}' records NO build — refused by the trigger guard: {Reason}.",
+                    repoUrl, GetString(run, "name"), headBranch, reason);
+            else
+                logger?.LogDebug(
+                    "workflow_run webhook: green '{Workflow}' run was triggered by '{Event}', which is not a "
+                    + "build of the default branch's own tree (admitted: {Admitted}) — not a publish signal.",
+                    GetString(run, "name"), runEvent, PublishSignalTriggerList);
+            return Refused("trigger", reason);
         }
 
-        if (!TryGetRepoUrl(payload, out var repoUrl))
-            return Observable.Return(0);
+        if (!hasRepoUrl)
+        {
+            logger?.LogWarning(
+                "workflow_run webhook: green '{Workflow}' run carried no readable repository "
+                + "(full_name / html_url) — no build record.", GetString(run, "name"));
+            return Refused("repository", "the delivery carries no readable repository full_name or html_url");
+        }
 
         // 🚨 Only the DEFAULT branch's green builds are publishable — the SECOND, INDEPENDENT guard,
         // deliberately not folded into the trigger check above. A PR-branch run is green UNMERGED
@@ -1225,24 +1279,39 @@ public sealed class GitHubWebhookProcessor
         // read must not become an update either. This is also what discriminates the one admitted
         // trigger that can target any ref (`workflow_dispatch`), and what already rejects a
         // merge-queue run, whose head_branch is the temporary `gh-readonly-queue/…` ref.
-        var headBranch = GetString(run, "head_branch") ?? "";
-        var defaultBranch = payload.TryGetProperty("repository", out var repoElement)
-                            && repoElement.ValueKind == JsonValueKind.Object
-            ? GetString(repoElement, "default_branch") ?? ""
-            : "";
         if (!IsDefaultBranchBuild(headBranch, defaultBranch))
         {
-            logger?.LogDebug(
-                "workflow_run webhook for {Repo}: green build on '{Branch}' is not the default branch "
-                + "('{Default}') — not publishable, no build record.", repoUrl, headBranch, defaultBranch);
-            return Observable.Return(0);
+            var unreadable = headBranch.Length == 0 || defaultBranch.Length == 0;
+            // Name EVERY unreadable field (#9689): with both absent, naming only the first sends the
+            // reader to fix one field and find the refusal unchanged.
+            var missing = (headBranch.Length == 0, defaultBranch.Length == 0) switch
+            {
+                (true, true) => "head_branch and repository.default_branch are",
+                (true, false) => "head_branch is",
+                _ => "repository.default_branch is",
+            };
+            var reason = unreadable
+                ? $"the run cannot be matched to the default branch: {missing} missing from the payload"
+                : $"the run's head_branch '{headBranch}' is not the repository's default branch '{defaultBranch}'";
+            if (unreadable)
+                // Unreadable is the absence of evidence, never a routine refusal.
+                logger?.LogWarning(
+                    "workflow_run webhook for {Repo}: green '{Workflow}' run cannot be matched to the default "
+                    + "branch — head_branch '{Branch}', repository.default_branch '{Default}' ({Missing} "
+                    + "missing from the payload) — no build record.",
+                    repoUrl, GetString(run, "name"), headBranch, defaultBranch, missing);
+            else
+                logger?.LogDebug(
+                    "workflow_run webhook for {Repo}: green build on '{Branch}' is not the default branch "
+                    + "('{Default}') — not publishable, no build record.", repoUrl, headBranch, defaultBranch);
+            return Refused("branch", reason);
         }
 
         var headSha = GetString(run, "head_sha") ?? "";
         if (headSha.Length == 0)
         {
             logger?.LogWarning("workflow_run webhook for {Repo} carried no head_sha — ignoring.", repoUrl);
-            return Observable.Return(0);
+            return Refused("head_sha", "the run carries no head_sha");
         }
 
         if (GitHubRepoIdentityResolver.Parse(repoUrl) is not { } target)
@@ -1250,7 +1319,7 @@ public sealed class GitHubWebhookProcessor
             logger?.LogWarning(
                 "workflow_run webhook carried a repository url that cannot be parsed to owner/repo: '{Repo}'.",
                 repoUrl);
-            return Observable.Return(0);
+            return Refused("repository", $"the repository url '{repoUrl}' cannot be parsed to owner/repo");
         }
         var (owner, repo) = (target.Owner, target.Repo);
 
@@ -1271,11 +1340,13 @@ public sealed class GitHubWebhookProcessor
                     "workflow_run webhook for {Repo}: green '{Workflow}' run carried no workflow path, "
                     + "so it cannot be verified as the repository content CI at '{Expected}' — no build record.",
                     repoUrl, GetString(run, "name"), declaration.Path);
-                return Observable.Return(0);
+                return Refused("workflow", $"the run carries no workflow path, so it cannot be verified "
+                                           + $"as the content CI at '{declaration.Path}'");
             }
             return ReportRefusedWorkflow(
                     target, repoUrl, GetString(run, "name"), workflowPath, declaration)
-                .Select(_ => 0);
+                .Select(_ => new WebhookOutcome(0,
+                    $"workflow: '{workflowPath}' is not this repository's content CI '{declaration.Path}'"));
         }
 
         var completion = new BuildCompletion
@@ -1347,16 +1418,20 @@ public sealed class GitHubWebhookProcessor
                     // change the delivery's outcome, and a non-2xx is the redelivery storm the
                     // comment above exists to avoid.
                     return RecordMissedBuildFact(target, completion, d.Message.Error)
-                        .Select(_ => 0);
+                        .Select(_ => new WebhookOutcome(0, $"write: recording the build failed: {d.Message.Error}"));
                 }
                 // 🚨 The build record is a FACT for its consumers (the plugin catalog). It no longer
                 // triggers an import (policy sources-sync-on-push): the PUSH that started this build
                 // already brought the sources, and a green build of an OLDER commit finishing after a
                 // newer push had landed would have moved the Space backwards. A red build therefore
                 // holds nothing either — see ProcessPush.
-                return Observable.Return(1);
+                return Observable.Return(new WebhookOutcome(1, null));
             });
     }
+
+    /// <summary>A <c>workflow_run</c> refusal: nothing recorded, and the guard that said no.</summary>
+    private static IObservable<WebhookOutcome> Refused(string guard, string detail)
+        => Observable.Return(new WebhookOutcome(0, $"{guard}: {detail}"));
 
     /// <summary>
     /// Keeps a green build the mesh refused to record, at
@@ -1910,3 +1985,12 @@ public sealed class GitHubWebhookProcessor
         return builder.ToImmutable();
     }
 }
+
+/// <summary>
+/// What one verified webhook delivery did (MeshWeaver#9506): how many nodes it updated — the count
+/// <see cref="GitHubWebhookProcessor.Process"/> emits — and, for a <c>workflow_run</c> that recorded
+/// no build, which guard refused it or which step failed, as <c>"&lt;guard&gt;: &lt;detail&gt;"</c>.
+/// </summary>
+/// <param name="Updated">Nodes updated; <c>0</c> when nothing was recorded.</param>
+/// <param name="Reason">Why nothing was recorded, or <c>null</c> when something was (or the event carries no reason).</param>
+public sealed record WebhookOutcome(int Updated, string? Reason);

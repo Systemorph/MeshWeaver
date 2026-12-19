@@ -31,10 +31,13 @@ public class ContentBulkWriteAnnouncementTest(ITestOutputHelper output) : HubTes
     private readonly string sourcePath = Path.Combine(
         AppContext.BaseDirectory, "Files", "BulkWriteAnnouncement", Guid.NewGuid().ToString("N")[..8], "source");
 
+    private readonly string filesPath = Path.Combine(
+        AppContext.BaseDirectory, "Files", "BulkWriteAnnouncement", Guid.NewGuid().ToString("N")[..8], "files");
+
     private static readonly Type[] WireTypes =
     [
         typeof(SyncContentFilesRequest), typeof(InlineContentFile), typeof(ImportContentResponse),
-        typeof(ImportContentRequest),
+        typeof(ImportContentRequest), typeof(SaveContentFileRequest),
     ];
 
     // The observer is MESH-scoped, as the content index's is in production: a sync is announced by its
@@ -53,11 +56,21 @@ public class ContentBulkWriteAnnouncementTest(ITestOutputHelper output) : HubTes
     {
         Directory.CreateDirectory(contentPath);
         Directory.CreateDirectory(sourcePath);
+        Directory.CreateDirectory(filesPath);
         return base.ConfigureHost(configuration)
             .WithTypes(WireTypes)
             .AddContentCollections()
             .AddFileSystemContentCollection("content", _ => contentPath)
-            .AddFileSystemContentCollection("source", _ => sourcePath);
+            .AddFileSystemContentCollection("source", _ => sourcePath)
+            // The verb writes only into an EDITABLE collection this node owns (SaveContentFile refuses the rest).
+            .AddContentCollection(_ => new ContentCollectionConfig
+            {
+                Name = "files",
+                SourceType = "FileSystem",
+                BasePath = filesPath,
+                Address = configuration.Address,
+                IsEditable = true,
+            });
     }
 
     protected override MessageHubConfiguration ConfigureClient(MessageHubConfiguration configuration)
@@ -192,6 +205,48 @@ public class ContentBulkWriteAnnouncementTest(ITestOutputHelper output) : HubTes
 
         recorder.Written.Select(w => $"{w.FilePaths.Single()}|{w.ObjectId}").Order(StringComparer.Ordinal)
             .Should().Equal(["first/alice.md|alice", "first/bob.md|bob"]);
+    }
+
+    [Fact]
+    public async Task A_SaveContentFile_write_is_announced_once_by_the_owner_as_its_writer()
+    {
+        // MeshWeaver.Plugins#7873: a kernel script's SaveContentFile stored the bytes and answered success,
+        // and the file never got a Document — the verb announced nothing; only the MCP upload raised the
+        // seam, from its own side. The OWNER announces now, for every writer of the verb.
+        var response = await GetClient().SaveContentFile(NodePath)
+            .WithAccessContext(new AccessContext { ObjectId = "scripter", Name = "Scripter" })
+            .To("files", "reports/plan.pdf")
+            .Post("%PDF-1.7 probe"u8.ToArray())
+            .Timeout(TestTimeouts.Convergence)
+            .FirstAsync().Await(TestContext.Current.CancellationToken);
+        response.Success.Should().BeTrue(response.Error ?? string.Empty);
+        File.Exists(Path.Combine(filesPath, "reports", "plan.pdf")).Should().BeTrue("the write itself committed");
+
+        var announcement = recorder.Written.Should().ContainSingle(
+            "a committed SaveContentFile write is announced exactly once, by the owning hub").Which;
+        announcement.CollectionPath.Should().Be($"{NodePath}/files",
+            "keyed exactly as an upload, a sync and a delete of the same file are");
+        announcement.FilePaths.Should().Equal(["reports/plan.pdf"]);
+        announcement.ObjectId.Should().Be("scripter",
+            "what the index derives from the file is attributed to the identity the write was admitted for");
+        recorder.Uploaded.Should().BeEmpty("the verb announces once — never a second, per-file upload notification");
+    }
+
+    [Fact]
+    public async Task A_refused_SaveContentFile_announces_nothing()
+    {
+        // The control: an unsafe path is refused before a byte is written, so there is nothing to index.
+        var response = await GetClient().SaveContentFile(NodePath)
+            .To("files", "../escape.pdf")
+            .Post("no"u8.ToArray())
+            .Timeout(TestTimeouts.Convergence)
+            .FirstAsync()
+            .Await(TestContext.Current.CancellationToken);
+
+        // The REFUSAL itself, never a timeout folded into a failure: otherwise an empty recorder proves nothing.
+        response.Success.Should().BeFalse();
+        (response.Error ?? string.Empty).Should().Contain("Unsafe content file path");
+        recorder.Written.Should().BeEmpty("only a COMMITTED write is announced");
     }
 
     [Fact]

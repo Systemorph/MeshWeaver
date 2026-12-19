@@ -1974,6 +1974,15 @@ public partial class MeshOperations
     }
 
     /// <summary>
+    /// The string-content contract of <paramref name="nodeType"/>'s declared content type — the same
+    /// rule the write boundary applies (<see cref="MeshWeaver.Graph.Security.StringifiedContent.Contract"/>),
+    /// so a type whose content reads from a string keeps a JSON-shaped string body here too.
+    /// </summary>
+    private MeshWeaver.Graph.Security.StringifiedContent.Contract StringContentContract(string? nodeType)
+        => MeshWeaver.Graph.Security.StringifiedContent.ContractOf(
+            hub.ServiceProvider.GetService<IMeshContentTypeRegistry>(), hub.JsonSerializerOptions, nodeType, logger, out _);
+
+    /// <summary>
     /// Deserialises a single MeshNode from JSON (repairing common LLM JSON defects), validates its
     /// identity and content schema, then creates it in the mesh.
     /// </summary>
@@ -1990,19 +1999,21 @@ public partial class MeshOperations
             // the bound type does not declare, and only the raw JSON still names what was dropped
             // — or what `$type` the caller claimed (see ValidateCreatedContent).
             JsonObject? rawContent;
+            JsonNode? rawNode;
             try
             {
                 var sanitized = RepairJson(node);
                 meshNode = JsonSerializer.Deserialize<MeshNode>(sanitized, hub.JsonSerializerOptions);
                 // The same JSON syntax the typed read above accepted (comments, trailing commas): adding
                 // validation must not narrow what the verb takes.
-                rawContent = (JsonNode.Parse(
+                rawNode = JsonNode.Parse(
                     sanitized,
                     documentOptions: new JsonDocumentOptions
                     {
                         CommentHandling = hub.JsonSerializerOptions.ReadCommentHandling,
                         AllowTrailingCommas = hub.JsonSerializerOptions.AllowTrailingCommas,
-                    }) as JsonObject)?["content"] as JsonObject;
+                    });
+                rawContent = (rawNode as JsonObject)?["content"] as JsonObject;
             }
             catch (JsonException ex)
             {
@@ -2013,6 +2024,10 @@ public partial class MeshOperations
 
             if (meshNode == null)
                 return Observable.Return("Invalid node: deserialized to null.");
+
+            // A record sent as a JSON STRING has no members for any check below to see (#9514).
+            if (MeshWeaver.Graph.Security.StringifiedContent.Refusal("create", rawNode, StringContentContract) is { } stringified)
+                return Observable.Return(stringified);
 
             // 🚨 The id is written AS GIVEN — slashes included. See NormalizeNamespace's note.
             meshNode = NormalizeNamespace(meshNode);
@@ -2103,113 +2118,147 @@ public partial class MeshOperations
             {
                 return Observable.Return($"Invalid JSON: {ex.Message}");
             }
-
-            if (nodeList == null || nodeList.Count == 0)
-                return Observable.Return("No nodes provided.");
-
-            // Validate each node up-front and spawn per-node UpdateNode observables for the rest.
-            // Per-node outputs combine in input order via Concat so the caller sees a deterministic
-            // result string even for batches.
-            var perNode = ImmutableList<IObservable<string>>.Empty;
-            for (var index = 0; index < nodeList.Count; index++)
-            {
-                var rawNode = nodeList[index];
-                if (rawNode == null)
-                {
-                    perNode = perNode.Add(Observable.Return(
-                        "Error: array contained a null entry. Each array element must be a complete MeshNode JSON object."));
-                    continue;
-                }
-
-                // 🚨 The id is written AS GIVEN — slashes included. See NormalizeNamespace's note.
-                var meshNode = NormalizeNamespace(rawNode);
-
-                var identityError = ValidateNodeIdentity(meshNode, "update");
-                if (identityError != null)
-                {
-                    perNode = perNode.Add(Observable.Return(identityError));
-                    continue;
-                }
-
-                if (meshNode.Content == null)
-                {
-                    perNode = perNode.Add(BuildNullContentError(meshNode.Path, meshNode.NodeType!));
-                    continue;
-                }
-
-                // 🚨 Same silent drop as Patch: a content member the bound type does not declare is
-                // lost by the typed deserialisation above, and the landed-write check could never
-                // see it, so "Updated:" was reported for a field that was never written. Refuse it.
-                if ((rawArray is not null && index < rawArray.Count ? rawArray[index] : null) is JsonObject rawElement
-                    && rawElement["content"] is JsonObject rawContent
-                    && UnknownContentMembers(rawContent, meshNode.Content, hub.JsonSerializerOptions)
-                        is { Count: > 0 } unknownMembers)
-                {
-                    perNode = perNode.Add(Observable.Return(UnknownContentMembersMessage(
-                        "update", meshNode.Path, meshNode.NodeType, meshNode.Content.GetType(), unknownMembers)));
-                    continue;
-                }
-
-                var versionBefore = meshNode.Version;
-                var currentPath = meshNode.Path;
-                var nodeForCapture = meshNode;
-                // 🚨 The sync CLAIM is ownership metadata, not authorable content: a caller that
-                // does not NAME `syncBehavior` has not decided it. Deserialising the omitted key
-                // yields the default (Include), so a full-entity update by an agent that sent
-                // back the content it meant to change silently RELEASED the node's claim — and
-                // the next static-repo import pruned a runtime record as "absent from the repo"
-                // (MeshWeaver.Plugins#2803: a triage item's verdict write, v3 of
-                // Hosting/Triage/ci-failure/systemorph-meshweaver-36988365138). Carry the live
-                // node's claim unless the caller states one; an explicit value — including
-                // Include, the "resume sync" decision — is written as given.
-                var claimRead = NamesSyncBehavior(
-                        rawArray is not null && index < rawArray.Count ? rawArray[index] as JsonObject : null)
-                    ? null
-                    : FetchNode(currentPath, caller);
-                perNode = perNode.Add(
-                    ValidateContentWithSchema(nodeForCapture).SelectMany(validationError =>
-                        validationError != null
-                            ? Observable.Return(validationError)
-                            : (claimRead is null
-                                ? Observable.Return(NodeReadOutcome.Found(nodeForCapture))
-                                : claimRead.Take(1).Select(outcome => outcome.IsUnavailable || outcome.Node is not { } live
-                                    ? outcome
-                                    : NodeReadOutcome.Found(nodeForCapture with { SyncBehavior = live.SyncBehavior })))
-                            .SelectMany(claimed => claimed.IsUnavailable
-                                ? Observable.Return(UnavailableMessage(currentPath, claimed.UnavailableReason!))
-                                : mesh.UpdateNode(claimed.Node ?? nodeForCapture)
-                                // UpdateNode emits only on the owner's commit verdict and faults
-                                // on every refusal — that IS the confirmation (#6635; see
-                                // ConfirmCommitted). Never re-read the caller's values from the
-                                // live node: a field another writer consumes is not a lost write.
-                                .SelectMany(committed => ConfirmCommitted(currentPath, committed)
-                                    .Select(after =>
-                                    {
-                                        OnNodeChange?.Invoke(new NodeChangeEntry
-                                        {
-                                            Path = after.Path,
-                                            Operation = "Updated",
-                                            VersionBefore = versionBefore,
-                                            VersionAfter = after.Version,
-                                            NodeType = after.NodeType,
-                                            NodeName = after.Name
-                                        });
-                                        return $"Updated: {after.Path}";
-                                    }))
-                                .Catch((Exception ex) =>
-                                    Observable.Return($"Error: updating {currentPath}: {ex.Message}")))));
-            }
-
-            return perNode
+            // A record sent as a JSON STRING has no members for any check below to see (#9514). The
+            // whole batch is refused before anything is written — EXCEPT an item that re-sends the
+            // string its node ALREADY stores (StringifiedContent.ReassertsStored, the boundary's own
+            // exemption): a node stored that way before this rule existed must stay updatable in its
+            // other fields. Only items the rule would refuse are read; a batch without one reads nothing.
+            // Each candidate carries its node and its own refusal, bound by pattern match — no index
+            // back into a nullable list.
+            var stringifiedItems = rawArray is { } raw && nodeList is { } list
+                ? Enumerable.Range(0, Math.Min(raw.Count, list.Count))
+                    .SelectMany(index => raw[index] is JsonObject item && list[index] is { } candidate
+                        && MeshWeaver.Graph.Security.StringifiedContent.Refusal("update", item, StringContentContract) is { } refusal
+                            ? [(Node: candidate, Refusal: refusal)]
+                            : Array.Empty<(MeshNode Node, string Refusal)>())
+                    .ToImmutableList()
+                : ImmutableList<(MeshNode Node, string Refusal)>.Empty;
+            if (stringifiedItems.IsEmpty)
+                return Write();
+            return stringifiedItems
+                .Select(candidate => FetchNode(NormalizeNamespace(candidate.Node).Path, caller)
+                    .CarryAccessContext(hub.ServiceProvider, caller)
+                    .Take(1)
+                    .Select(outcome => MeshWeaver.Graph.Security.StringifiedContent.ReassertsStored(
+                        outcome.Node?.Content, candidate.Node.Content)
+                        ? null
+                        : candidate.Refusal))
                 .ToObservable()
                 .Concat()
                 .ToList()
-                .Select(lines => string.Join("\n", lines))
-                .Catch((Exception ex) =>
+                .SelectMany(verdicts => verdicts.FirstOrDefault(v => v is not null) is { } refused
+                    ? Observable.Return(refused)
+                    : Write());
+
+            IObservable<string> Write()
+            {
+                if (nodeList == null || nodeList.Count == 0)
+                    return Observable.Return("No nodes provided.");
+
+                // Validate each node up-front and spawn per-node UpdateNode observables for the rest.
+                // Per-node outputs combine in input order via Concat so the caller sees a deterministic
+                // result string even for batches.
+                var perNode = ImmutableList<IObservable<string>>.Empty;
+                for (var index = 0; index < nodeList.Count; index++)
                 {
-                    logger.LogWarning(ex, "Error updating nodes");
-                    return Observable.Return($"Error: {ex.Message}");
-                });
+                    var rawNode = nodeList[index];
+                    if (rawNode == null)
+                    {
+                        perNode = perNode.Add(Observable.Return(
+                            "Error: array contained a null entry. Each array element must be a complete MeshNode JSON object."));
+                        continue;
+                    }
+
+                    // 🚨 The id is written AS GIVEN — slashes included. See NormalizeNamespace's note.
+                    var meshNode = NormalizeNamespace(rawNode);
+
+                    var identityError = ValidateNodeIdentity(meshNode, "update");
+                    if (identityError != null)
+                    {
+                        perNode = perNode.Add(Observable.Return(identityError));
+                        continue;
+                    }
+
+                    if (meshNode.Content == null)
+                    {
+                        perNode = perNode.Add(BuildNullContentError(meshNode.Path, meshNode.NodeType!));
+                        continue;
+                    }
+
+                    // 🚨 Same silent drop as Patch: a content member the bound type does not declare is
+                    // lost by the typed deserialisation above, and the landed-write check could never
+                    // see it, so "Updated:" was reported for a field that was never written. Refuse it.
+                    if ((rawArray is not null && index < rawArray.Count ? rawArray[index] : null) is JsonObject rawElement
+                        && rawElement["content"] is JsonObject rawContent
+                        && UnknownContentMembers(rawContent, meshNode.Content, hub.JsonSerializerOptions)
+                            is { Count: > 0 } unknownMembers)
+                    {
+                        perNode = perNode.Add(Observable.Return(UnknownContentMembersMessage(
+                            "update", meshNode.Path, meshNode.NodeType, meshNode.Content.GetType(), unknownMembers)));
+                        continue;
+                    }
+
+                    var versionBefore = meshNode.Version;
+                    var currentPath = meshNode.Path;
+                    var nodeForCapture = meshNode;
+                    // 🚨 The sync CLAIM is ownership metadata, not authorable content: a caller that
+                    // does not NAME `syncBehavior` has not decided it. Deserialising the omitted key
+                    // yields the default (Include), so a full-entity update by an agent that sent
+                    // back the content it meant to change silently RELEASED the node's claim — and
+                    // the next static-repo import pruned a runtime record as "absent from the repo"
+                    // (MeshWeaver.Plugins#2803: a triage item's verdict write, v3 of
+                    // Hosting/Triage/ci-failure/systemorph-meshweaver-36988365138). Carry the live
+                    // node's claim unless the caller states one; an explicit value — including
+                    // Include, the "resume sync" decision — is written as given.
+                    var claimRead = NamesSyncBehavior(
+                            rawArray is not null && index < rawArray.Count ? rawArray[index] as JsonObject : null)
+                        ? null
+                        : FetchNode(currentPath, caller);
+                    perNode = perNode.Add(
+                        ValidateContentWithSchema(nodeForCapture).SelectMany(validationError =>
+                            validationError != null
+                                ? Observable.Return(validationError)
+                                : (claimRead is null
+                                    ? Observable.Return(NodeReadOutcome.Found(nodeForCapture))
+                                    : claimRead.Take(1).Select(outcome => outcome.IsUnavailable || outcome.Node is not { } live
+                                        ? outcome
+                                        : NodeReadOutcome.Found(nodeForCapture with { SyncBehavior = live.SyncBehavior })))
+                                .SelectMany(claimed => claimed.IsUnavailable
+                                    ? Observable.Return(UnavailableMessage(currentPath, claimed.UnavailableReason!))
+                                    : mesh.UpdateNode(claimed.Node ?? nodeForCapture)
+                                    // UpdateNode emits only on the owner's commit verdict and faults
+                                    // on every refusal — that IS the confirmation (#6635; see
+                                    // ConfirmCommitted). Never re-read the caller's values from the
+                                    // live node: a field another writer consumes is not a lost write.
+                                    .SelectMany(committed => ConfirmCommitted(currentPath, committed)
+                                        .Select(after =>
+                                        {
+                                            OnNodeChange?.Invoke(new NodeChangeEntry
+                                            {
+                                                Path = after.Path,
+                                                Operation = "Updated",
+                                                VersionBefore = versionBefore,
+                                                VersionAfter = after.Version,
+                                                NodeType = after.NodeType,
+                                                NodeName = after.Name
+                                            });
+                                            return $"Updated: {after.Path}";
+                                        }))
+                                    .Catch((Exception ex) =>
+                                        Observable.Return($"Error: updating {currentPath}: {ex.Message}")))));
+                }
+
+                return perNode
+                    .ToObservable()
+                    .Concat()
+                    .ToList()
+                    .Select(lines => string.Join("\n", lines))
+                    .Catch((Exception ex) =>
+                    {
+                        logger.LogWarning(ex, "Error updating nodes");
+                        return Observable.Return($"Error: {ex.Message}");
+                    });
+            }
         });
     }
 
@@ -2303,6 +2352,16 @@ public partial class MeshOperations
                 // can recover on the next call without guessing.
                 if (jsonObj.ContainsKey("content") && jsonObj["content"] is null)
                     return BuildNullContentError(existing.Path, existing.NodeType!);
+
+                // A record sent as a JSON STRING (#9514), judged against the type the node will have:
+                // the patched nodeType when the fields name one, else the stored node's.
+                // Re-sending the string ALREADY stored is not a new write of it (the boundary's own
+                // exemption, StringifiedContent.ReassertsStored): a node stored that way before this
+                // rule existed must stay patchable in its other fields.
+                if (!MeshWeaver.Graph.Security.StringifiedContent.ReassertsStored(existing.Content, jsonObj["content"])
+                    && MeshWeaver.Graph.Security.StringifiedContent.Refusal(
+                        "patch", jsonObj, nodeType => StringContentContract(nodeType ?? existing.NodeType)) is { } stringified)
+                    return Observable.Return(stringified);
 
                 // 🚨 Deep-merge content (RFC 7396), never wholesale-replace it. A bare
                 // `jsonObj["content"]` carries ONLY the keys the caller sent, so
@@ -2708,7 +2767,7 @@ public partial class MeshOperations
             _ => null
         };
         if (raw is null
-            || JsonNode.Parse(raw, new JsonNodeOptions { PropertyNameCaseInsensitive = true }) is not JsonObject payload)
+            || JsonNode.Parse(raw, UntypedMarkdownNodeOptions) is not JsonObject payload)
             return null;
         if (TextMember(payload, "content") is { } declared)
             return ("content", declared, payload);
@@ -2749,6 +2808,9 @@ public partial class MeshOperations
     }
 
     private static readonly JsonSerializerOptions UntypedMarkdownReadOptions = new(JsonSerializerDefaults.Web);
+
+    /// <summary>The parse options of <see cref="UntypedMarkdownSource"/>: case-insensitive like <see cref="UntypedMarkdownReadOptions"/>. Read-only to the parser, so one instance is shared.</summary>
+    private static readonly JsonNodeOptions UntypedMarkdownNodeOptions = new() { PropertyNameCaseInsensitive = true };
 
     /// <summary>
     /// The pure anchored-edit transition (#1716): extracts the text from the LIVE node, verifies
@@ -3233,11 +3295,15 @@ public partial class MeshOperations
                         _ => null
                     };
                     var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
-                    if (sourceConfig == null) return (ContentCollectionConfig?)null;
-                    return sourceConfig.Borrowed(qualifiedCollectionName, targetAddress);
+                    if (sourceConfig == null) return (Config: (ContentCollectionConfig?)null, Owner: resolution.Prefix);
+                    // The node the collection BELONGS to — an inherited Space collection reports the
+                    // Space, whose folders the listing paths are relative to (MeshWeaver#9602).
+                    return (Config: sourceConfig.Borrowed(qualifiedCollectionName, targetAddress),
+                        Owner: sourceConfig.Address?.ToString() ?? resolution.Prefix);
                 })
-                .SelectMany(collectionConfig =>
+                .SelectMany(resolved =>
                 {
+                    var (collectionConfig, collectionOwner) = resolved;
                     if (collectionConfig == null)
                         return Observable.Return($"Error: collection '{collectionName}' not found on '{resolution.Prefix}'.");
                     if (!collectionConfig.IsEditable)
@@ -3247,46 +3313,61 @@ public partial class MeshOperations
                     if (contentService == null)
                         return Observable.Return("Error: content service not configured on the hub.");
 
-                    // Registered here only so the post-upload observers can read the file under the
-                    // qualified name — this hub never WRITES through it.
-                    contentService.AddConfiguration(collectionConfig);
-                    // 🚨 THE WRITE IS DECIDED WHERE IT IS COMMITTED (#6585). The bytes go to the
-                    // OWNING node's hub as the caller, and that hub's inbound gate evaluates Update
-                    // for the caller on the delivery that carries them — the gate every node write
-                    // passes. AuthorizeUpload above is an early answer only: a grant revoked after
-                    // it is refused here, and no path can store bytes without passing the owner.
-                    // A timeout from here on is the WRITE's, never the lookup's — the lookup has answered.
-                    return NamingTimeoutAs(hub.SaveContentFile(resolution.Prefix)
-                            .To(collectionName, filePath)
-                            .WithAccessContext(caller)
-                            .Post(bytes), UploadStep.Write)
-                        .Catch((DeliveryFailureException refused) =>
-                            refused.Failure?.ErrorType == ErrorType.Unauthorized
-                                ? OwnerRefusal(resolution.Prefix, resolvedPath, caller)
-                                    .Select(message => ImportContentResponse.Fail(message))
-                                : Observable.Throw<ImportContentResponse>(refused))
-                        .Select(answer =>
-                        {
-                            if (!answer.Success)
-                                return answer.Error!.StartsWith("Error:", StringComparison.Ordinal)
-                                    ? answer.Error
-                                    : $"Error: {answer.Error}";
-
-                            // Post-upload seam: notify registered observers (e.g. the content-indexing
-                            // pipeline) AFTER the save succeeds. Fire-and-forget — each observer starts its
-                            // own off-band work (an Activity), so the upload response returns immediately
-                            // and indexing never runs inline on this continuation. No-op when no
-                            // observer is registered; ContentCollections itself takes no indexing/AI/pg dep.
-                            hub.RaiseContentUploaded(qualifiedCollectionName, filePath);
-
-                            return ToolAnswerJson.Serialize(new
-                            {
-                                status = "Uploaded",
-                                path = $"{resolution.Prefix}/{collectionName}/{filePath}",
-                                bytes = bytes.Length,
-                            }, hub.JsonSerializerOptions);
-                        });
+                    // 🚨 MeshWeaver#9602: a folder that names a node is THAT node's content. Update on the
+                    // collection's owner does not license writing into a child the caller may not edit (or
+                    // not even read) — every node the file's folders name must grant Update too. A folder
+                    // that names no node inherits the owner's grants, which the pre-flight already decided.
+                    return NodeFolderAccess.MayWrite(hub, collectionOwner, filePath, NodeFolderAccess.ViewerOf(hub, caller))
+                        .SelectMany(mayWrite => mayWrite
+                            ? WriteUpload(resolution, collectionName, filePath, collectionConfig, contentService, resolvedPath, bytes, caller)
+                            : Observable.Return(
+                                $"Error: Access denied: the folder of '{filePath}' in collection '{collectionName}' on "
+                                + $"'{resolution.Prefix}' is not writable for you. Nothing was written."));
                 });
+    }
+
+    /// <summary>The committing half of <see cref="SaveUpload"/>, reached once every gate admitted the write.</summary>
+    private IObservable<string> WriteUpload(
+        AddressResolution resolution, string collectionName, string filePath, ContentCollectionConfig collectionConfig,
+        IContentService contentService, string resolvedPath, byte[] bytes, AccessContext caller)
+    {
+        // Registered on this hub under the qualified name for the readers that follow the upload —
+        // this hub never WRITES through it.
+        contentService.AddConfiguration(collectionConfig);
+        // 🚨 THE WRITE IS DECIDED WHERE IT IS COMMITTED (#6585). The bytes go to the
+        // OWNING node's hub as the caller, and that hub's inbound gate evaluates Update
+        // for the caller on the delivery that carries them — the gate every node write
+        // passes. AuthorizeUpload above is an early answer only: a grant revoked after
+        // it is refused here, and no path can store bytes without passing the owner.
+        // A timeout from here on is the WRITE's, never the lookup's — the lookup has answered.
+        return NamingTimeoutAs(hub.SaveContentFile(resolution.Prefix)
+                .To(collectionName, filePath)
+                .WithAccessContext(caller)
+                .Post(bytes), UploadStep.Write)
+            .Catch((DeliveryFailureException refused) =>
+                refused.Failure?.ErrorType == ErrorType.Unauthorized
+                    ? OwnerRefusal(resolution.Prefix, resolvedPath, caller)
+                        .Select(message => ImportContentResponse.Fail(message))
+                    : Observable.Throw<ImportContentResponse>(refused))
+            .Select(answer =>
+            {
+                if (!answer.Success)
+                    return answer.Error!.StartsWith("Error:", StringComparison.Ordinal)
+                        ? answer.Error
+                        : $"Error: {answer.Error}";
+
+                // No post-upload raise here: the OWNING hub announces the committed write to the
+                // content observers itself (SaveContentFile → ContentCollection.AnnounceWritten), for
+                // every writer of the verb alike. Raising it again from this caller indexed the same
+                // file twice (MeshWeaver.Plugins#7873).
+
+                return ToolAnswerJson.Serialize(new
+                {
+                    status = "Uploaded",
+                    path = $"{resolution.Prefix}/{collectionName}/{filePath}",
+                    bytes = bytes.Length,
+                }, hub.JsonSerializerOptions);
+            });
     }
 
     /// <summary>
@@ -3360,11 +3441,15 @@ public partial class MeshOperations
                         _ => null
                     };
                     var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
-                    if (sourceConfig == null) return (ContentCollectionConfig?)null;
-                    return sourceConfig.Borrowed(qualifiedCollectionName, targetAddress);
+                    if (sourceConfig == null) return (Config: (ContentCollectionConfig?)null, Owner: resolution.Prefix);
+                    // The node the collection BELONGS to — an inherited Space collection reports the
+                    // Space, whose folders the listing paths are relative to (MeshWeaver#9602).
+                    return (Config: sourceConfig.Borrowed(qualifiedCollectionName, targetAddress),
+                        Owner: sourceConfig.Address?.ToString() ?? resolution.Prefix);
                 })
-                .SelectMany(collectionConfig =>
+                .SelectMany(resolved =>
                 {
+                    var (collectionConfig, collectionOwner) = resolved;
                     if (collectionConfig == null)
                         return Observable.Return($"Error: collection '{collectionName}' not found on '{resolution.Prefix}'.");
 
@@ -3385,8 +3470,19 @@ public partial class MeshOperations
                             if (ContentStaging.IsStagingPath(dir))
                                 return Observable.Return($"Error: Folder not found: {dir}");
 
-                            return collection.GetCollectionItems(dir)
+                            // 🚨 MeshWeaver#9602: a folder named after a node the caller may not read is
+                            // not listed, and listing INSIDE one answers like an absent folder — the
+                            // owner's Read decides only the folders that are not nodes.
+                            var viewer = NodeFolderAccess.ViewerOf(hub, caller);
+                            return NodeFolderAccess.IsReadable(hub, collectionOwner, dir, viewer)
+                                .SelectMany(readable => !readable
+                                    ? Observable.Return($"Error: Folder not found: {dir}")
+                                    : collection.GetCollectionItems(dir)
                                 .Where(item => !ContentStaging.IsStagingPath(item.Path?.TrimStart('/')))
+                                .ToList()
+                                .SelectMany(listed => NodeFolderAccess.Filter(hub, collectionOwner,
+                                    listed.ToList(), item => item.Path, viewer, item => item is FileItem))
+                                .SelectMany(listed => listed)
                                 .Select(item => item switch
                                 {
                                     FolderItem f => (object)new { kind = "folder", name = f.Name, path = f.Path, itemCount = f.ItemCount },
@@ -3400,7 +3496,7 @@ public partial class MeshOperations
                                     path = dir,
                                     editable = collectionConfig.IsEditable,
                                     items,
-                                }, hub.JsonSerializerOptions));
+                                }, hub.JsonSerializerOptions)));
                         });
                 });
         })
@@ -4321,7 +4417,7 @@ public partial class MeshOperations
 
                         // 4. Gather file bytes OFF the hub (the collections' own IO pools), then
                         //    5. build the ZIP on the pool (pure CPU/memory) — never on the action block.
-                        return GatherContentFiles(targets)
+                        return GatherContentFiles(targets, callerUserId)
                             .SelectMany(files =>
                                 pool.InvokeBlocking(ct => BuildExportZip(root, nodes, files, ct)));
                     });
@@ -4635,7 +4731,7 @@ public partial class MeshOperations
     /// (ancestor) node that reported it.
     /// </summary>
     private IObservable<List<ExportedFile>> GatherContentFiles(
-        IReadOnlyList<(string NodePath, ContentCollectionConfig Config)> targets)
+        IReadOnlyList<(string NodePath, ContentCollectionConfig Config)> targets, string callerUserId)
     {
         var contentService = hub.ServiceProvider.GetService<IContentService>();
         if (contentService is null || targets.Count == 0)
@@ -4655,6 +4751,13 @@ public partial class MeshOperations
                     .SelectMany(collection => collection is null
                         ? Observable.Empty<ExportedFile>()
                         : EnumerateAllFiles(collection, string.Empty)
+                            // 🚨 MeshWeaver#9602: a folder of an inherited or nested collection can be a
+                            // DESCENDANT NODE the caller may not read — its files are not exported with
+                            // the owner's, exactly as the node itself is left out of the node list.
+                            .ToList()
+                            .SelectMany(all => NodeFolderAccess.Filter(hub,
+                                config.Address?.ToString() ?? nodePath, all.ToList(), file => file.Path, callerUserId, _ => true))
+                            .SelectMany(readable => readable)
                             .Where(file => seen.Add((config.BasePath ?? qualified) + "|" + file.Path.TrimStart('/')))
                             .Select(file => collection.GetContentBytes(file.Path)
                                 .Where(bytes => bytes is not null)

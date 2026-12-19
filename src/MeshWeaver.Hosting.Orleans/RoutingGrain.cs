@@ -1964,7 +1964,8 @@ internal class RoutingGrain(
     /// grain delivery that re-invokes <paramref name="grainCall"/> on each TRANSIENT rejection (so Orleans
     /// re-resolves placement, activating a fresh instance where one is needed), throws the last exception
     /// once retries are exhausted / on a non-transient fault, and otherwise emits the grain's result. Split
-    /// out so tests can <c>await … .ToTask()</c> it deterministically.
+    /// out so tests can drive it deterministically through the one sanctioned bridge, <c>.Await(ct)</c>
+    /// (never <c>.ToTask()</c>, which is banned in <c>src/</c> and <c>test/</c> alike).
     ///
     /// <para>Grain-type agnostic by construction (<paramref name="grainCall"/> is a bare
     /// <c>Func&lt;Task&lt;IMessageDelivery&gt;&gt;</c>), so <see cref="BuildGrainRoute"/> uses it for

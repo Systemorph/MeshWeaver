@@ -39,6 +39,7 @@ public class KernelPlaceholdersFollowTheViewerGuard
 {
     private const string DisabledKey = "code.kernelDisabledNotice";
     private const string StartingKey = "code.kernelStarting";
+    private const string WithheldKey = "code.executionWithheldNotice";
 
     /// <summary>
     /// One executable block's rendered result area, in the shape
@@ -97,6 +98,28 @@ public class KernelPlaceholdersFollowTheViewerGuard
     }
 
     /// <summary>
+    /// MeshWeaver.Plugins#6748: a late block in an opted-in view is WITHHELD, not ownerless. Its notice
+    /// must be its own (own class, own key) and must not say "no owning node" — the disabled notice's
+    /// text is the negative control, so reusing it for this case fails here.
+    /// </summary>
+    [Fact]
+    public void WithheldNotice_IsItsOwn_InTheViewersLanguage_AndNeverTheNoOwnerSentence()
+    {
+        var html = RenderedKernelHtml();
+        foreach (var locale in new[] { "en", "de" })
+        {
+            var rendered = MarkdownViewLogic.WithheldKernelPlaceholder(html, locale);
+            rendered.Should().Contain("markdown-kernel-withheld");
+            rendered.Should().Contain(Rendered(WithheldKey, locale));
+            rendered.Should().NotContain(Rendered(DisabledKey, locale),
+                "the withheld case has an owner — the 'no owning node' sentence is untrue there");
+            rendered.Should().NotContain(ExecutableCodeBlockRenderer.KernelAddressPlaceholder,
+                "the notice must not subscribe: no kernel address survives");
+        }
+        MarkdownViewLogic.WithheldKernelPlaceholder(html, "de").Should().NotContain(Rendered(WithheldKey, "en"));
+    }
+
+    /// <summary>
     /// The two Blazor views do not call the leaf helpers — they call
     /// <c>RenderKernelResultAreas</c>, which is where a dropped locale would actually happen. This
     /// is the same omission that made a Code node page render "Run" to a German viewer while a code
@@ -135,6 +158,7 @@ public class KernelPlaceholdersFollowTheViewerGuard
     [Theory]
     [InlineData(DisabledKey)]
     [InlineData(StartingKey)]
+    [InlineData(WithheldKey)]
     public void EachNoticeKey_IsActuallyInTheCatalog_InEveryShippedLanguage(string key)
     {
         var english = LocalizationCatalog.Get(key, Locales.Default);

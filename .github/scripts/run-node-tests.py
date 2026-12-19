@@ -329,6 +329,11 @@ def sibling_plugin_refs(refs: dict) -> tuple[dict, int]:
             name = os.path.basename(dll)
             if not is_own(dll):
                 continue                       # only an assembly's OWN output may displace core's
+            stem = os.path.splitext(name)[0]
+            if stem in cc.MODULE_REFS_NOT_IN_IMAGE and (ROOT / "src" / stem / f"{stem}.csproj").is_file():
+                # The tree under test builds it (#9677): discover_module_refs alone decides, with its
+                # staleness check — also when this sibling IS the tree under test (base == ROOT).
+                continue
             cur = refs.get(name)
             # own-ness first, mtime only as the tie-break — the same order discover_refs uses. A
             # bystander copy in someone's bin can be NEWER than the real build and must still lose,
@@ -983,9 +988,18 @@ def self_test() -> int:
                    and isinstance(node.value, ast.Name) and node.value.id == "cc"})
     # The sibling-Plugins checkouts and the single target framework are one definition shared with
     # the gate; a rename would otherwise surface only on a developer's first real run.
+    # The DEFAULT guesses are asserted, so an exported MW_PLUGINS_CHECKOUTS (which replaces them,
+    # MeshWeaver#9629) is set aside for this one read and restored — the case is a function of the
+    # canonical's code, never of the caller's shell.
+    _saved_checkouts = os.environ.pop("MW_PLUGINS_CHECKOUTS", None)
+    try:
+        _default_checkouts = cc.sibling_plugins_checkouts()
+    finally:
+        if _saved_checkouts is not None:
+            os.environ["MW_PLUGINS_CHECKOUTS"] = _saved_checkouts
     case("compile-check exposes TARGET_FRAMEWORK and sibling_plugins_checkouts (positive)",
          isinstance(getattr(cc, "TARGET_FRAMEWORK", None), str)
-         and any(p.name == "MeshWeaver.Plugins" for p in cc.sibling_plugins_checkouts()))
+         and any(p.name == "MeshWeaver.Plugins" for p in _default_checkouts))
     case("no hardcoded net11.0 glob left in this file's discovery (negative)",
          ('cfg / "net' + '11.0"') not in Path(__file__).read_text(encoding="utf-8"))
     case("this file's own `cc.<name>` references could be collected (the list is derived, not kept)",
@@ -1335,11 +1349,13 @@ def main() -> int:
     # looks like fifteen NodeTypes breaking, named against the CONTENT. This harness had only its own
     # best-effort `sibling_plugin_refs` overlay, so the same short set reported those as broken
     # NodeType source, on the very content the gate compiles clean. Same discovery, same refusal.
-    module_refs = cc.discover_module_refs(search_roots)
+    module_stale: dict = {}
+    module_refs = cc.discover_module_refs(search_roots, tree=ROOT, stale=module_stale)
     for name, path in module_refs.items():
         refs.setdefault(name, path)   # never clobber a copy the reference set already carries
     missing_modules = [m for m in cc.MODULE_REFS_NOT_IN_IMAGE if f"{m}.dll" not in refs]
     if missing_modules:
+        print(cc.module_stale_lines(missing_modules, module_stale), end="")
         print("\n✗ the reference set is missing "
               f"{len(missing_modules)} module assembl{'y' if len(missing_modules) == 1 else 'ies'} "
               "that the platform image no longer ships:\n"

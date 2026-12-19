@@ -150,8 +150,13 @@ scheduler-free `Merge` as blocking.
 ITSELF and so emits nothing. This was measured on an `IObservable<string[]>` and on an
 `IObservable<IReadOnlyList<T>>`. Three sites wrote it, each expecting an empty first value:
 `GitHubSyncMenuProvider`, `SettingsMenuItemsExtensions` (the person-app lane) and `CreateLayoutArea`
-(the partition-owning types). The migration removed them rather than turning them into real seeds, so
-nothing changes in behaviour. Whether those views should seed is a separate decision.
+(the partition-owning types). The #9589 migration removed them to keep behaviour; #9670 then made each a
+real seed, `.StartWithInline([])`, so each view renders before its provider answers. `StartWithInline`
+takes ONE value and has no `params` form, so `[]` is converted to the element type and is emitted once.
+`EmptySeedTest` (MeshWeaver.Messaging.Hub.Test) pins both halves: Rx's `StartWith([])` emits nothing,
+and `StartWithInline([])` emits exactly one empty value. In `src/` the ban already makes the trap a build
+error. A repository that does not carry the ban (an in-mesh source, a satellite) has to watch for the
+literal `.StartWith([])` itself.
 
 In-mesh NodeType sources are not covered: they compile live against the portal image, not under this
 `Directory.Build.props`.

@@ -2231,7 +2231,11 @@ internal static class NodeTypeCompilationHelpers
         // record says WHICH rule refused the bytes and by how much, so a reader of the type does not
         // have to infer it from two version fields. (A MAJOR-bump refusal on a compiling mesh keeps
         // its pre-#668 shape: the dispatched compile's own verdict is the next thing it reads.)
-        return canCompileLocally
+        // 🚨 #8936 — the refusal sentence is written HERE, outside the Pending-only gate settle that
+        // stamps the keyed form, and on a mesh that cannot compile the record settles straight to
+        // Unavailable and never passes that settle. So the keyed text is stamped on this write too,
+        // against the same bound, or a German viewer reads the whole notice in English.
+        return BuildDeliveryHold.StampErrorText(canCompileLocally
             ? refused with
             {
                 // The exact pair HasUsableBuild reads, plus the served-build identity - leaving the
@@ -2263,7 +2267,7 @@ internal static class NodeTypeCompilationHelpers
                 DeliveryHoldReason = tooFarBehind
                     ? BuildDeliveryHold.TooFarBehindNotice(refused, maxMinorVersionsBehind, RequirePrebuiltGateReason)
                     : BuildDeliveryHold.IncompatibleNotice(refused, RequirePrebuiltGateReason),
-            };
+            }, gateReason: null, gateText: null, maxMinorVersionsBehind);
     }
 
     /// <summary>The gate a <c>Modules:RequirePrebuilt</c> hold names in its

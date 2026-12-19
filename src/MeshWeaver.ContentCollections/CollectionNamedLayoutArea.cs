@@ -70,12 +70,27 @@ public static class CollectionNamedLayoutArea
                     return Observable.Return<UiControl?>(
                         new MarkdownControl($"'{path}' not found in collection '{collectionName}'."));
 
+                // 🚨 MeshWeaver#9602: a folder named after a node the viewer may not read is answered
+                // exactly like an absent path — the collection owner's Read does not decide it.
+                var owner = contentService.GetCollectionConfig(collectionName)?.Address?.ToString()
+                    ?? host.Hub.Address.ToString();
                 // Type the target by listing its parent folder — the same listing the browser
                 // itself performs — so folders and files are told apart by the provider, not by
                 // an extension heuristic.
                 var lastSlash = path.LastIndexOf('/');
                 var parent = lastSlash < 0 ? "/" : $"/{path[..lastSlash]}";
-                return collection.GetCollectionItems(parent)
+                return NodeFolderAccess.IsReadable(host.Hub, owner, path, NodeFolderAccess.ViewerOf(host.Hub, host.ViewerContext))
+                    .SelectMany(readable => readable
+                        ? TypedTarget(host, contentService, collection, collectionName, path, parent)
+                        : Observable.Return<UiControl?>(
+                            new MarkdownControl($"'{path}' not found in collection '{collectionName}'.")));
+            });
+    }
+
+    private static IObservable<UiControl?> TypedTarget(
+        LayoutAreaHost host, IContentService contentService, ContentCollection collection,
+        string collectionName, string path, string parent)
+        => collection.GetCollectionItems(parent)
                     // Item paths can carry '\' separators on Windows (FileSystem provider).
                     .Where(item => string.Equals(item.Path.Replace('\\', '/').Trim('/'), path, StringComparison.OrdinalIgnoreCase))
                     .FirstOrDefaultAsync()
@@ -87,8 +102,6 @@ public static class CollectionNamedLayoutArea
                         _ => Observable.Return<UiControl?>(
                             new MarkdownControl($"'{path}' not found in collection '{collectionName}'.")),
                     });
-            });
-    }
 
     /// <summary>
     /// The file browser scoped to <paramref name="path"/>, mirroring navigation back into this
