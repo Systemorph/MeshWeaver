@@ -235,10 +235,15 @@ internal static class PackageUpdateReconciler
         // of the ORIGIN gate below by design: the requirements live in the hashed index.json, so a
         // candidate at this hash — from whichever origin — declares exactly what the installed bytes
         // declare; it can make the record agree with its own content and with nothing else.
+        // 🚨 …and a hold on a record AT the candidate's content names another candidate (#9295):
+        // every stamp site is reached only when record ≠ candidate, so once the served candidate
+        // equals the installed content the hold is stale — and this gate returns before any path
+        // that clears one. Measured on memex 2026-12-19: MyAi, Publish, Video held 17–22 days.
         if (string.Equals(record.ModuleVersion, pkg.ModuleVersion, StringComparison.Ordinal))
-            return DeclaresAsTheCandidate(record, pkg)
-                ? Observable.Return(Unit.Default)
-                : HealDeclarations(hub, accessService, pkg, record, recordPath, logger);
+            return ClearHoldAtCandidate(hub, accessService, pkg, record, recordPath, logger)
+                .SelectMany(_ => DeclaresAsTheCandidate(record, pkg)
+                    ? Observable.Return(Unit.Default)
+                    : HealDeclarations(hub, accessService, pkg, record, recordPath, logger));
 
         // 🚨 THE ORIGIN gate (MeshWeaver#6526), before anything is written or told: a candidate from
         // a repository the package was not installed from is not an update of THIS install. After
@@ -720,6 +725,43 @@ internal static class PackageUpdateReconciler
                     pkg.Id, recordPath);
                 return Observable.Return(Unit.Default);
             });
+
+    /// <summary>Whether <paramref name="record"/> carries a hold although it is AT the candidate's
+    /// content — a hold decided for another candidate, stale now (pure, #9295).</summary>
+    internal static bool HoldsForAnotherCandidate(PackageManifest record, PackageManifest pkg) =>
+        !string.IsNullOrEmpty(record.HeldUpdate)
+        && !string.IsNullOrEmpty(pkg.ModuleVersion)
+        && string.Equals(record.ModuleVersion, pkg.ModuleVersion, StringComparison.Ordinal);
+
+    private static IObservable<Unit> ClearHoldAtCandidate(
+        IMessageHub hub, AccessService accessService, PackageManifest pkg, PackageManifest record,
+        string recordPath, ILogger? logger)
+    {
+        if (!HoldsForAnotherCandidate(record, pkg))
+            return Observable.Return(Unit.Default);
+        logger?.LogInformation(
+            "Package update: {Id} is at the served content ({Hash}) but its record still says '{Held}'; "
+            + "the hold named another candidate and is cleared.", pkg.Id, pkg.ModuleVersion, record.HeldUpdate);
+        return accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
+                // Re-checked on the owner's current value: a record that moved keeps its hold.
+                .Update<PackageManifest>(current => HoldsForAnotherCandidate(current, pkg)
+                    ? current with
+                    {
+                        HeldUpdate = null,
+                        HeldUpdateDispatch = null,
+                        HeldUpdateDispatchedAt = null,
+                        HeldSince = null,
+                    }
+                    : current))
+            .Take(1)
+            .Select(_ => Unit.Default)
+            .DefaultIfEmpty(Unit.Default)
+            .Catch((Exception ex) =>
+            {
+                logger?.LogWarning(ex, "Package update: clearing the stale hold on {Path} failed.", recordPath);
+                return Observable.Return(Unit.Default);
+            });
+    }
 
     /// <summary>The hold sentence for a sync-owned package whose sync has NOT landed the
     /// candidate yet (pure) — what the record and the fleet view say instead of a silent reminder.</summary>
