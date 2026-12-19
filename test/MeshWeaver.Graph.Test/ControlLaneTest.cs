@@ -479,6 +479,18 @@ public class ControlLaneTest(ITestOutputHelper output) : MonolithMeshTestBase(ou
         stalled.StatusCode.Should().Be(503);
         stalled.RequestId.Should().Be("e1");
 
+        // The shape a REAL stall reaches Store in: the create handler answers its stalled verdict as a
+        // failed response typed Unavailable, and the create surface throws it through ToException —
+        // an InvalidOperationException with the typed reason on Data, not a TimeoutException.
+        var handlerAnswer = CreateNodeResponse
+            .Fail("CreateNode of 'X/_Inbox/e' reached no verdict within 30s: it was still waiting at stage 'write'.",
+                NodeCreationRejectionReason.Unavailable)
+            .ToException("X/_Inbox/e");
+        handlerAnswer.Should().NotBeOfType<TimeoutException>("the create surface does not rethrow a stall as a timeout");
+        var answered = ControlLaneEvents.ReceiptForStoreFault(handlerAnswer, "e3");
+        answered.Verdict.Should().Be(ControlLaneVerdict.Unavailable, "the handler typed the stall Unavailable");
+        answered.StatusCode.Should().Be(503);
+
         var other = ControlLaneEvents.ReceiptForStoreFault(new InvalidOperationException("validator said no"), "e2");
         other.Verdict.Should().Be(ControlLaneVerdict.Refused, "a genuine store fault still refuses");
         other.StatusCode.Should().Be(422);
