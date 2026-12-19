@@ -1282,17 +1282,24 @@ public sealed class GitHubWebhookProcessor
         if (!IsDefaultBranchBuild(headBranch, defaultBranch))
         {
             var unreadable = headBranch.Length == 0 || defaultBranch.Length == 0;
+            // Name EVERY unreadable field (#9689): with both absent, naming only the first sends the
+            // reader to fix one field and find the refusal unchanged.
+            var missing = (headBranch.Length == 0, defaultBranch.Length == 0) switch
+            {
+                (true, true) => "head_branch and repository.default_branch are",
+                (true, false) => "head_branch is",
+                _ => "repository.default_branch is",
+            };
             var reason = unreadable
-                ? $"the run cannot be matched to the default branch: {(headBranch.Length == 0 ? "head_branch" : "repository.default_branch")} "
-                  + "is missing from the payload"
+                ? $"the run cannot be matched to the default branch: {missing} missing from the payload"
                 : $"the run's head_branch '{headBranch}' is not the repository's default branch '{defaultBranch}'";
             if (unreadable)
                 // Unreadable is the absence of evidence, never a routine refusal.
                 logger?.LogWarning(
                     "workflow_run webhook for {Repo}: green '{Workflow}' run cannot be matched to the default "
-                    + "branch — head_branch '{Branch}', repository.default_branch '{Default}' (one is missing "
-                    + "from the payload) — no build record.",
-                    repoUrl, GetString(run, "name"), headBranch, defaultBranch);
+                    + "branch — head_branch '{Branch}', repository.default_branch '{Default}' ({Missing} "
+                    + "missing from the payload) — no build record.",
+                    repoUrl, GetString(run, "name"), headBranch, defaultBranch, missing);
             else
                 logger?.LogDebug(
                     "workflow_run webhook for {Repo}: green build on '{Branch}' is not the default branch "
