@@ -12,8 +12,11 @@
 #
 # So, under the prefix lock:
 #   1. resolve the LIVE share publication by the reader's rules (`_current`, else the prefix) on
-#      the first target in the canonical lock order — bake-scope.sh returns `none` only when every
-#      target holds the same sealed commit and listing — and read its source-commit.txt;
+#      EVERY target, and refuse unless all of them hold the same sealed commit and listing. The
+#      scope decision (bake-scope.sh) read that agreement WITHOUT the lock, so a sibling publisher
+#      can have sealed newer content on one target (and failed on another) since; re-reading it
+#      here, under the held locks, is what lets the first target in the canonical lock order stand
+#      for all of them (MeshWeaver#8930). Read its source-commit.txt;
 #   2. ask check-registry-names-live.sh --probe whether the tag names that commit IN THE CURRENT
 #      LAYOUT, or a newer commit containing it. The SAME decision the superseded path's guard makes,
 #      so "a same-commit tag of an older layout is not verified" holds here by construction. This is
@@ -54,15 +57,14 @@ POINTER="_current"
 SIDECARS="source-commit.txt repository.txt architecture.txt platform-surface.json sealed-packages.json platform-set.json"
 
 # shellcheck disable=SC2086 # whitespace-separated targets, split on purpose (bake-publication-lock.sh does the same)
-target=$(printf '%s\n' $BAKE_PUBLISH_TARGETS | sed '/^[[:space:]]*$/d' | LC_ALL=C sort -u | head -n 1)
-account="${target%%/*}"; rest="${target#*/}"; share="${rest%%/*}"; base=""
-case "$rest" in */*) base="${rest#*/}";; esac
-if [ -z "$account" ] || [ -z "$share" ] || [ "$account" = "$target" ]; then
-  echo "::error::malformed BAKE_PUBLISH_TARGETS entry '$target' — expected <account>/<share>[/<base-path>]"
-  exit 1
-fi
-prefix="${base:+$base/}prebuilt-bundles/$IDENTITY/$SOURCE"
-AZ=(--account-name "$account" --share-name "$share" --auth-mode login --backup-intent --only-show-errors)
+targets=$(printf '%s\n' $BAKE_PUBLISH_TARGETS | sed '/^[[:space:]]*$/d' | LC_ALL=C sort -u)
+for t in $targets; do
+  t_account="${t%%/*}"; t_rest="${t#*/}"
+  if [ -z "$t_account" ] || [ -z "${t_rest%%/*}" ] || [ "$t_account" = "$t" ]; then
+    echo "::error::malformed BAKE_PUBLISH_TARGETS entry '$t' — expected <account>/<share>[/<base-path>]"
+    exit 1
+  fi
+done
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -70,6 +72,17 @@ trap 'rm -rf "$WORK"' EXIT
 sha256_of() { # <file> — hex digest, portable across the CI runner and a developer's macOS
   if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi
 }
+
+# Points account/share/prefix/AZ at one target. The first target in the canonical order is the one
+# delivered from; every other target is only READ, to prove it holds the same publication.
+select_target() { # <target>
+  target="$1"
+  account="${target%%/*}"; rest="${target#*/}"; share="${rest%%/*}"; base=""
+  case "$rest" in */*) base="${rest#*/}";; esac
+  prefix="${base:+$base/}prebuilt-bundles/$IDENTITY/$SOURCE"
+  AZ=(--account-name "$account" --share-name "$share" --auth-mode login --backup-intent --only-show-errors)
+}
+
 exists_file() { # <path> → true|false; any other answer is a refusal, never a "false"
   local answer
   answer=$(az storage file exists "${AZ[@]}" --path "$1" --query exists -o tsv) || answer="<the call failed>"
@@ -85,32 +98,57 @@ exists_file() { # <path> → true|false; any other answer is a refusal, never a 
 # Every existence answer is ASSIGNED before it is tested, so errexit reaches a failed call: inside
 # `[ "$(…)" = true ]` a refusal would read as "absent" — and an unreadable pointer would then
 # silently send this script to the flat prefix, possibly an OLDER publication than the one served.
-live="$prefix"
-pointer_exists=$(exists_file "$prefix/$POINTER")
-if [ "$pointer_exists" = "true" ]; then
-  az storage file download "${AZ[@]}" --path "$prefix/$POINTER" --dest "$WORK/pointer" > /dev/null
-  named=$(sed -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//' "$WORK/pointer" | sed -n '/./{p;q;}')
-  case "$named" in
-    ''|.|..|*/*|*\\*) echo "::warning::$prefix/$POINTER names '$named', which is not a single directory name — reading $prefix as its own publication directory." ;;
-    *) dir_exists=$(az storage directory exists "${AZ[@]}" --name "$prefix/$named" --query exists -o tsv) || dir_exists="<the call failed>"
-       # Only a confirmed `false` falls back: a refused answer read as "absent" would send this
-       # script to the flat prefix, possibly an OLDER publication than the generation served.
-       case "$dir_exists" in
-         true) live="$prefix/$named" ;;
-         false) echo "::warning::$prefix/$POINTER names generation '$named', which is not on the share — reading $prefix as its own publication directory." ;;
-         *) echo "::error::az could not say whether generation $account/$share/$prefix/$named exists (answered '$dir_exists') — the live publication cannot be resolved."; exit 1 ;;
-       esac ;;
+# Sets `live`, `live_commit` and `live_listing` (the sealed `_complete`) for the selected target.
+resolve_live() {
+  live="$prefix"
+  pointer_exists=$(exists_file "$prefix/$POINTER")
+  if [ "$pointer_exists" = "true" ]; then
+    az storage file download "${AZ[@]}" --path "$prefix/$POINTER" --dest "$WORK/pointer" > /dev/null
+    named=$(sed -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//' "$WORK/pointer" | sed -n '/./{p;q;}')
+    case "$named" in
+      ''|.|..|*/*|*\\*) echo "::warning::$account/$share/$prefix/$POINTER names '$named', which is not a single directory name — reading $prefix as its own publication directory." ;;
+      *) dir_exists=$(az storage directory exists "${AZ[@]}" --name "$prefix/$named" --query exists -o tsv) || dir_exists="<the call failed>"
+         # Only a confirmed `false` falls back: a refused answer read as "absent" would send this
+         # script to the flat prefix, possibly an OLDER publication than the generation served.
+         case "$dir_exists" in
+           true) live="$prefix/$named" ;;
+           false) echo "::warning::$account/$share/$prefix/$POINTER names generation '$named', which is not on the share — reading $prefix as its own publication directory." ;;
+           *) echo "::error::az could not say whether generation $account/$share/$prefix/$named exists (answered '$dir_exists') — the live publication cannot be resolved."; exit 1 ;;
+         esac ;;
+    esac
+  fi
+  sealed=$(exists_file "$live/$SENTINEL")
+  [ "$sealed" = "true" ] \
+    || { echo "::error::$account/$share holds no SEALED publication under $live — yet this run's scope decision read one. Nothing to deliver, and the registry cannot be shown to carry what the shares serve. Refusing to go green."; exit 1; }
+  az storage file download "${AZ[@]}" --path "$live/source-commit.txt" --dest "$WORK/live-commit" > /dev/null \
+    || { echo "::error::$account/$share/$live/source-commit.txt could not be read — the live publication's content cannot be named."; exit 1; }
+  live_commit=$(tr -d '[:space:]' < "$WORK/live-commit")
+  case "$live_commit" in
+    ''|unknown) echo "::error::$account/$share/$live/source-commit.txt records '${live_commit:-<nothing>}' — the live publication's content cannot be named, so neither the tag nor a delivery can be checked against it."; exit 1 ;;
   esac
-fi
-sealed=$(exists_file "$live/$SENTINEL")
-[ "$sealed" = "true" ] \
-  || { echo "::error::$account/$share holds no SEALED publication under $live — yet this run's scope decision read one. Nothing to deliver, and the registry cannot be shown to carry what the shares serve. Refusing to go green."; exit 1; }
-az storage file download "${AZ[@]}" --path "$live/source-commit.txt" --dest "$WORK/live-commit" > /dev/null \
-  || { echo "::error::$account/$share/$live/source-commit.txt could not be read — the live publication's content cannot be named."; exit 1; }
-live_commit=$(tr -d '[:space:]' < "$WORK/live-commit")
-case "$live_commit" in
-  ''|unknown) echo "::error::$live/source-commit.txt records '${live_commit:-<nothing>}' — the live publication's content cannot be named, so neither the tag nor a delivery can be checked against it."; exit 1 ;;
-esac
+  az storage file download "${AZ[@]}" --path "$live/$SENTINEL" --dest "$WORK/live-listing" > /dev/null \
+    || { echo "::error::$account/$share/$live/$SENTINEL could not be read — the live publication's listing cannot be compared."; exit 1; }
+  live_listing=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' "$WORK/live-listing" | LC_ALL=C sort)
+}
+
+# 🚨 Every target, under the held locks (MeshWeaver#8930). The `none` this run acts on was decided
+# WITHOUT the lock; a sibling publisher that has since sealed NEWER content on one target and failed
+# on another leaves the targets disagreeing, and delivering the first one's commit would put a tag on
+# the registry that names what only SOME shares serve. Read every target's sealed commit and listing
+# again and refuse when they disagree — the next run's scope decision sees the disagreement and bakes.
+first_target=""
+for t in $targets; do
+  select_target "$t"
+  resolve_live
+  if [ -z "$first_target" ]; then
+    first_target="$t"; first_commit="$live_commit"; first_listing="$live_listing"; first_live="$live"
+  elif [ "$live_commit" != "$first_commit" ] || [ "$live_listing" != "$first_listing" ]; then
+    echo "::error::the publish targets DISAGREE under the lock: $first_target serves $first_live (source $first_commit) and $t serves $live (source $live_commit)$([ "$live_listing" != "$first_listing" ] && echo ', with a different listing'). The scope decision read them before the lock was held; a publisher has moved one since. Refusing to deliver either to the registry — the next run's scope decision reads the disagreement and bakes."
+    exit 1
+  fi
+done
+select_target "$first_target"
+live="$first_live"; live_commit="$first_commit"
 tag="$BUNDLE_REGISTRY/plugins/$SOURCE:$IDENTITY"
 echo "live share publication: $account/$share/$live (source $live_commit)"
 

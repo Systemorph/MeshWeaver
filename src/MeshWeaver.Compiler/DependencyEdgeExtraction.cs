@@ -665,11 +665,11 @@ public static class DependencyEdgeExtraction
             foreach (var unreachable in ConstantUnreachableBranches(root, () => model ??= compilation.GetSemanticModel(tree), ct))
                 foreach (var inner in unreachable.DescendantNodesAndSelf())
                 {
+                    // A simple name is recorded by the name pass below AND bound here: its VALUE can
+                    // carry an implicit user-defined conversion owned by another module, which no name
+                    // spells (#8930 — `int n = Imported;` with Imported from A and its conversion from B).
                     if (inner is SimpleNameSyntax simpleName)
-                    {
                         erased.Add(simpleName);
-                        continue;
-                    }
                     if (pending.Count == 0)
                         continue;
                     model ??= compilation.GetSemanticModel(tree);
@@ -725,7 +725,7 @@ public static class DependencyEdgeExtraction
     /// </summary>
     /// <remarks>
     /// Only a condition that CAN be constant is bound — one built solely from literals, names, member
-    /// accesses, parentheses, casts, <c>default</c>, <c>sizeof</c>, an opaque <c>nameof</c>, <c>?:</c> and
+    /// accesses, parentheses, casts, <c>default</c>, <c>sizeof</c>, an opaque <c>nameof</c>, <c>?:</c>, interpolated strings and
     /// unary/binary operators (no other call, no assignment, no element access, no pattern) — so the cost stays local bindings, never a second full binding
     /// pass. <paramref name="model"/> is created on first need.
     /// </remarks>
@@ -787,6 +787,9 @@ public static class DependencyEdgeExtraction
                 or ArrayTypeSyntax or ArrayRankSpecifierSyntax or OmittedArraySizeExpressionSyntax or NullableTypeSyntax => true,
             MemberAccessExpressionSyntax access => access.IsKind(SyntaxKind.SimpleMemberAccessExpression),
             PrefixUnaryExpressionSyntax => true,
+            // A constant interpolated string (C# 10): its holes are held to this same whitelist by the
+            // descent, and GetConstantValue decides whether the whole is constant (#8930).
+            InterpolatedStringExpressionSyntax or InterpolatedStringTextSyntax or InterpolationSyntax => true,
             BinaryExpressionSyntax binary => !binary.IsKind(SyntaxKind.CoalesceExpression)
                                              && !binary.IsKind(SyntaxKind.IsExpression)
                                              && !binary.IsKind(SyntaxKind.AsExpression),

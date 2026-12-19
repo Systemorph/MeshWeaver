@@ -127,7 +127,7 @@ public static class LocalizationCatalog
         var culture = CultureOf(resolved);
         return NamedPlaceholder.Replace(text, match =>
             args.TryGetValue(match.Groups[1].Value, out var value)
-                ? FormatArgument(value, culture)
+                ? FormatArgument(value, resolved, culture)
                 // An unknown name stays visible as `{name}` rather than becoming a blank: a gap in a
                 // transcript should read as a gap, not as text that was never there.
                 : match.Value);
@@ -148,12 +148,12 @@ public static class LocalizationCatalog
     /// came back from storage is JSON, and <c>(string)value</c> on it is the silent-null trap
     /// AGENTS.md bans. Anything <see cref="IFormattable"/> is rendered in the VIEWER's culture.
     /// </summary>
-    private static string FormatArgument(object? value, System.Globalization.CultureInfo culture) =>
+    private static string FormatArgument(object? value, string locale, System.Globalization.CultureInfo culture) =>
         value switch
         {
             null => string.Empty,
-            string s => s,
-            JsonElement { ValueKind: JsonValueKind.String } e => e.GetString() ?? string.Empty,
+            string s => ResolveKeyedArgument(s, locale),
+            JsonElement { ValueKind: JsonValueKind.String } e => ResolveKeyedArgument(e.GetString() ?? string.Empty, locale),
             JsonElement { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined } => string.Empty,
             JsonElement { ValueKind: JsonValueKind.Number } e =>
                 e.TryGetInt64(out var l)
@@ -163,6 +163,30 @@ public static class LocalizationCatalog
             IFormattable f => f.ToString(null, culture),
             _ => value.ToString() ?? string.Empty,
         };
+
+    /// <summary>
+    /// The marker that makes a persisted argument VALUE a catalog key of its own (#8936). A fact
+    /// that is MISSING — a record without a module version or a source fingerprint — has no value to
+    /// bind, so the sentence shows a placeholder word such as "(unknown)". Bound as a literal, that
+    /// word stays English inside a German sentence. Bound through <see cref="KeyedArgument"/>, it is
+    /// looked up in the viewer's language like the sentence around it. A reader that predates the
+    /// marker renders it raw, which no longer reproduces the stored English, so the self-validating
+    /// <c>KeyedTexts.Localize</c> falls back to the English verbatim rather than show the marker.
+    /// </summary>
+    private const string KeyedArgumentPrefix = "\u0001key:";
+
+    /// <summary>
+    /// An argument value that renders as <paramref name="key"/> in the viewer's language (#8936).
+    /// For words the platform composes (placeholders), never for user data.
+    /// </summary>
+    /// <param name="key">A catalog key whose text has no placeholders.</param>
+    /// <returns>The persisted argument value.</returns>
+    public static string KeyedArgument(string key) => KeyedArgumentPrefix + key;
+
+    private static string ResolveKeyedArgument(string value, string locale)
+        => value.StartsWith(KeyedArgumentPrefix, StringComparison.Ordinal)
+            ? Lookup(value[KeyedArgumentPrefix.Length..], locale)
+            : value;
 
     /// <summary>
     /// The viewer's culture, derived EXPLICITLY from their resolved language tag. Never

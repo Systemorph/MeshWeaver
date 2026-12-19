@@ -601,6 +601,8 @@ public class DependencyEdgeExtractionTest
             ("DepGraphProbeTernaryCondition", "DepGraphProbe.TernaryCondition", "PTerCond"),
             ("DepGraphProbeNameofCondition", "DepGraphProbe.NameofCondition", "PNameof"),
             ("DepGraphProbeSizeofCondition", "DepGraphProbe.SizeofCondition", "PSizeof"),
+            // #8930 (2): a constant INTERPOLATED string in the condition.
+            ("DepGraphProbeInterpolatedCondition", "DepGraphProbe.InterpolatedCondition", "PInterp"),
         };
         var dead = deadShapes.Select(s => Ext(s.Assembly, s.Ns, s.Method))
             // A use NO name spells: a foreach over an int binds this module's extension GetEnumerator.
@@ -637,6 +639,7 @@ public class DependencyEdgeExtractionTest
                 using DepGraphProbe.TernaryCondition;
                 using DepGraphProbe.NameofCondition;
                 using DepGraphProbe.SizeofCondition;
+                using DepGraphProbe.InterpolatedCondition;
                 using DepGraphProbe.ImplicitForeach;
                 using DepGraphProbe.IfTrue;
                 using DepGraphProbe.RuntimeFlag;
@@ -654,6 +657,7 @@ public class DependencyEdgeExtractionTest
                     public static void TC() { if (true ? false : true) { "x".PTerCond(); } }
                     public static void N() { if (nameof(P) == "Other") { "x".PNameof(); } }
                     public static void S() { if (sizeof(int) == 8) { "x".PSizeof(); } }
+                    public static void IS() { if ($"{nameof(P)}" == "Other") { "x".PInterp(); } }
                     public static void Fe() { if (false) { foreach (var i in 3) { } } }
                     public static void L() { if (true) { "x".PLive(); } }
                     public static void R() { if (Flag) { "x".PFlag(); } }
@@ -690,6 +694,71 @@ public class DependencyEdgeExtractionTest
             }
             droppedSomewhere.Should().Contain("DepGraphProbeIfFalse",
                 "precondition: the compiler really discards an if (false) body, so the image alone would miss that module");
+        }
+        finally
+        {
+            foreach (var path in all)
+            {
+                try { Directory.Delete(Path.GetDirectoryName(path)!, recursive: true); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    /// <summary>
+    /// #8930 (1): a SIMPLE NAME in constant-unreachable code can bind more than its own symbol — an
+    /// implicit user-defined conversion of its value. Here the statically imported member comes from
+    /// one module and the conversion operator from ANOTHER; both are bound by the consumer, and the
+    /// compiler discards the branch, so the image names neither. Both modules must be edges.
+    /// Negative control: the conversion's module is edged ONLY because the dead name converts.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public void AConversionOfASimpleNameInConstantUnreachableCode_EdgesTheConversionsModule()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var conversions = EmitModule("DepGraphProbeConversionOwner", """
+            namespace DepGraphProbe.ConversionOwner;
+            /// <summary>A value with an implicit conversion to int.</summary>
+            public readonly struct Wrapped
+            {
+                /// <summary>Discarded with its branch.</summary>
+                public static implicit operator int(Wrapped value) => 0;
+            }
+            """);
+        var members = EmitModule("DepGraphProbeImportedMember", """
+            namespace DepGraphProbe.ImportedMember;
+            /// <summary>Exposes a value of the other module's type.</summary>
+            public static class Source
+            {
+                /// <summary>Imported through using static.</summary>
+                public static DepGraphProbe.ConversionOwner.Wrapped Imported => default;
+            }
+            """, conversions);
+        var all = new[] { conversions, members };
+        try
+        {
+            var references = CompileReferences.Default.Concat(all.Select(p => (MetadataReference)MetadataReference.CreateFromFile(p))).ToList();
+            var tree = CSharpSyntaxTree.ParseText("""
+                using static DepGraphProbe.ImportedMember.Source;
+                public static class P
+                {
+                    public static int D() { if (false) { int n = Imported; return n; } return 0; }
+                }
+                """, cancellationToken: ct);
+            var classes = DependencyReferenceClasses.Of(references, all, new Dictionary<string, string>());
+            var compilation = CSharpCompilation.Create("DeadConversionProbe", [tree], references,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            var image = new MemoryStream();
+            var emit = compilation.Emit(image, cancellationToken: ct);
+            emit.Success.Should().BeTrue(string.Join("\n", emit.Diagnostics));
+
+            var modules = DependencyEdgeExtraction.Extract(compilation, [tree], "App/P", [], null, classes,
+                    () => new MemoryStream(image.ToArray(), writable: false), ct: ct)
+                .Edges.Where(e => e.Kind == DependencyEdgeKinds.Module).Select(e => e.Target).ToList();
+
+            modules.Should().Equal(["DepGraphProbeConversionOwner", "DepGraphProbeImportedMember"],
+                "the dead name binds the imported member AND the other module's implicit conversion");
         }
         finally
         {
@@ -1275,12 +1344,13 @@ public class DependencyEdgeExtractionTest
     }
 
     /// <summary>Emits a small module assembly to its own temp directory and returns its path.</summary>
-    private static string EmitModule(string name, string code)
+    private static string EmitModule(string name, string code, params string[] referencedModules)
     {
         var directory = Path.Combine(Path.GetTempPath(), "mw-depedges-module-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, name + ".dll");
-        var result = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(code)], CompileReferences.Default,
+        var result = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(code)],
+                CompileReferences.Default.Concat(referencedModules.Select(p => (MetadataReference)MetadataReference.CreateFromFile(p))),
                 new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
             .Emit(path, cancellationToken: TestContext.Current.CancellationToken);
         result.Success.Should().BeTrue(string.Join("\n", result.Diagnostics));
