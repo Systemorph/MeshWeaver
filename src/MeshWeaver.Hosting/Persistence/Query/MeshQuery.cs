@@ -874,7 +874,7 @@ public partial class MeshQuery : IMeshQueryCore
         // 🚨 EffectiveQueries, not Query: a multi-query request carries its text in Queries and
         // leaves Query null, so logging Query would print an empty string in the one line an
         // operator reads to find out WHICH query is failing to reach the database.
-        var requestQuery = string.Join(" | ", request.EffectiveQueries);
+        var requestQuery = QueryTextRedaction.Redact(string.Join(" | ", request.EffectiveQueries));
         observables = observables
             .Select(t => (t.Stream.RetryTransientConnect(
                     onRetry: (ex, attempt, delay) => Logger?.LogWarning(ex,
@@ -1021,7 +1021,7 @@ public partial class MeshQuery : IMeshQueryCore
                                     + "Initial that names it, so nothing hangs and nothing caches this as a real "
                                     + "answer. Fix the provider: every Query<T> observable must emit exactly one "
                                     + "Initial.",
-                                    singleProviderName, singleProbeQuery, singleProbeUser);
+                                    singleProviderName, QueryTextRedaction.Redact(singleProbeQuery), singleProbeUser);
                                 sawInitial = true;
                                 singleProbe.MarkSeen(0);
                                 singleEmitter.OnNext(new QueryResultChange<T>
@@ -1289,7 +1289,7 @@ public partial class MeshQuery : IMeshQueryCore
                                 "Query provider {Provider} completed WITHOUT emitting an Initial for query '{Query}' "
                                 + "(user '{UserId}') — contract violation; counting as empty so the merged query can "
                                 + "proceed. Fix the provider: every Query<T> observable must emit exactly one Initial.",
-                                providerName, request.Query, request.UserId);
+                                providerName, QueryTextRedaction.Redact(request.Query), request.UserId);
                             initialSeen[idx] = true;
                             initialCount++;
                             // NAME it on the merged frame. The log line below says this happened;
@@ -1460,6 +1460,10 @@ public partial class MeshQuery : IMeshQueryCore
             Action<TimeoutTerminal> reportTimeout,
             Action<QueryProviderStalledException, Action> onStalled)
         {
+            // The attribution below names the query's SHAPE, never the value of a personal
+            // predicate. This text reaches the fault's message and Query, the timeout report and
+            // the warning, and all of them leave the process (QueryTextRedaction).
+            query = QueryTextRedaction.Redact(query);
             var sub = Observable.Timer(delay).Subscribe(_ =>
             {
                 var missing = MissingOrNull();
