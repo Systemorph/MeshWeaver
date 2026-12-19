@@ -1974,6 +1974,15 @@ public partial class MeshOperations
     }
 
     /// <summary>
+    /// The string-content contract of <paramref name="nodeType"/>'s declared content type — the same
+    /// rule the write boundary applies (<see cref="MeshWeaver.Graph.Security.StringifiedContent.ContractOf"/>),
+    /// so a type whose content reads from a string keeps a JSON-shaped string body here too.
+    /// </summary>
+    private MeshWeaver.Graph.Security.StringifiedContent.Contract StringContentContract(string? nodeType)
+        => MeshWeaver.Graph.Security.StringifiedContent.ContractOf(
+            hub.ServiceProvider.GetService<IMeshContentTypeRegistry>(), hub.JsonSerializerOptions, nodeType, out _);
+
+    /// <summary>
     /// Deserialises a single MeshNode from JSON (repairing common LLM JSON defects), validates its
     /// identity and content schema, then creates it in the mesh.
     /// </summary>
@@ -1990,19 +1999,21 @@ public partial class MeshOperations
             // the bound type does not declare, and only the raw JSON still names what was dropped
             // — or what `$type` the caller claimed (see ValidateCreatedContent).
             JsonObject? rawContent;
+            JsonNode? rawNode;
             try
             {
                 var sanitized = RepairJson(node);
                 meshNode = JsonSerializer.Deserialize<MeshNode>(sanitized, hub.JsonSerializerOptions);
                 // The same JSON syntax the typed read above accepted (comments, trailing commas): adding
                 // validation must not narrow what the verb takes.
-                rawContent = (JsonNode.Parse(
+                rawNode = JsonNode.Parse(
                     sanitized,
                     documentOptions: new JsonDocumentOptions
                     {
                         CommentHandling = hub.JsonSerializerOptions.ReadCommentHandling,
                         AllowTrailingCommas = hub.JsonSerializerOptions.AllowTrailingCommas,
-                    }) as JsonObject)?["content"] as JsonObject;
+                    });
+                rawContent = (rawNode as JsonObject)?["content"] as JsonObject;
             }
             catch (JsonException ex)
             {
@@ -2013,6 +2024,10 @@ public partial class MeshOperations
 
             if (meshNode == null)
                 return Observable.Return("Invalid node: deserialized to null.");
+
+            // A record sent as a JSON STRING has no members for any check below to see (#9514).
+            if (MeshWeaver.Graph.Security.StringifiedContent.Refusal("create", rawNode, StringContentContract) is { } stringified)
+                return Observable.Return(stringified);
 
             // 🚨 The id is written AS GIVEN — slashes included. See NormalizeNamespace's note.
             meshNode = NormalizeNamespace(meshNode);
@@ -2103,6 +2118,9 @@ public partial class MeshOperations
             {
                 return Observable.Return($"Invalid JSON: {ex.Message}");
             }
+            // A record sent as a JSON STRING has no members for any check below to see (#9514).
+            if (MeshWeaver.Graph.Security.StringifiedContent.Refusal("update", rawArray, StringContentContract) is { } stringified)
+                return Observable.Return(stringified);
 
             if (nodeList == null || nodeList.Count == 0)
                 return Observable.Return("No nodes provided.");
@@ -2303,6 +2321,12 @@ public partial class MeshOperations
                 // can recover on the next call without guessing.
                 if (jsonObj.ContainsKey("content") && jsonObj["content"] is null)
                     return BuildNullContentError(existing.Path, existing.NodeType!);
+
+                // A record sent as a JSON STRING (#9514), judged against the type the node will have:
+                // the patched nodeType when the fields name one, else the stored node's.
+                if (MeshWeaver.Graph.Security.StringifiedContent.Refusal(
+                        "patch", jsonObj, nodeType => StringContentContract(nodeType ?? existing.NodeType)) is { } stringified)
+                    return Observable.Return(stringified);
 
                 // 🚨 Deep-merge content (RFC 7396), never wholesale-replace it. A bare
                 // `jsonObj["content"]` carries ONLY the keys the caller sent, so

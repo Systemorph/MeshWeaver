@@ -1023,7 +1023,16 @@ TARGET_FRAMEWORK = "net11.0"
 def sibling_plugins_checkouts():
     """Candidate MeshWeaver.Plugins checkouts beside this one — where the registry-served module
     projects (MODULE_REFS_NOT_IN_IMAGE) are built since they left core's src/. One list, shared by
-    discover_module_refs and run-node-tests.py's sibling_plugin_refs."""
+    discover_module_refs and run-node-tests.py's sibling_plugin_refs.
+
+    `MW_PLUGINS_CHECKOUTS` (os.pathsep-separated) REPLACES the guesses; set to the empty string it
+    means "no sibling at all". The exit-code self-test sets it empty: without that, a developer
+    machine with a built ~/code/MeshWeaver.Plugins satisfies the "reference set missing the
+    registry-served modules" fixture from the HOST, the refusal never fires, and the self-test is
+    red on exactly the machines the sibling search was added for (MeshWeaver#9629)."""
+    override = os.environ.get("MW_PLUGINS_CHECKOUTS")
+    if override is not None:
+        return [Path(p) for p in override.split(os.pathsep) if p.strip()]
     return [
         ROOT.parent / "MeshWeaver.Plugins",
         ROOT.parent.parent / "MeshWeaver.Plugins",
@@ -2413,6 +2422,33 @@ def _self_test() -> int:
                                 "MeshWeaver.Plugins checkout")
             if "MeshWeaver.Maps.dll" in found:
                 failures.append("  module-refs discovery took a dll from a foreign target-framework folder")
+            # MW_PLUGINS_CHECKOUTS replaces the guessed siblings: set to the fixture, discovery
+            # (on its DEFAULT candidates, no plugins_roots) finds the fixture's build; set EMPTY it
+            # takes nothing from any sibling — whatever this host has built. The only module dlls
+            # it may still report then come from this repo's own src/ build.
+            saved = os.environ.get("MW_PLUGINS_CHECKOUTS")
+            try:
+                os.environ["MW_PLUGINS_CHECKOUTS"] = str(Path(tmp) / "work" / "MeshWeaver.Plugins")
+                if sibling_plugins_checkouts() != [Path(tmp) / "work" / "MeshWeaver.Plugins"]:
+                    failures.append("  MW_PLUGINS_CHECKOUTS did not replace the sibling guesses")
+                via_env = discover_module_refs([])
+                if not str(via_env.get("MeshWeaver.AI.dll", "")).startswith(str(Path(tmp))):
+                    failures.append("  MW_PLUGINS_CHECKOUTS=<fixture>: discovery did not take "
+                                    "MeshWeaver.AI.dll from the fixture's build")
+                os.environ["MW_PLUGINS_CHECKOUTS"] = ""
+                if sibling_plugins_checkouts():
+                    failures.append("  MW_PLUGINS_CHECKOUTS='' must mean no sibling checkout at all")
+                own_src = str(ROOT / "src")
+                leaked = sorted(n for n, pth in discover_module_refs([]).items()
+                                if not str(pth).startswith(own_src))
+                if leaked:
+                    failures.append(f"  MW_PLUGINS_CHECKOUTS='': discovery still took {leaked} "
+                                    "from outside this repo's own build")
+            finally:
+                if saved is None:
+                    os.environ.pop("MW_PLUGINS_CHECKOUTS", None)
+                else:
+                    os.environ["MW_PLUGINS_CHECKOUTS"] = saved
 
 
     # 🚨 THE SCOPE MUST SELECT EXACTLY THE UNIT AND REFUSE EVERYTHING ELSE. `--modules` turns
@@ -3181,7 +3217,10 @@ def _self_test_exit_codes(failures: list) -> None:
 
         def run(repo: Path, *argv: str) -> tuple[int, str]:
             env = {k: v for k, v in os.environ.items() if k not in ("CI", "GITHUB_ACTIONS")}
-            env.update(MW_REPO_ROOT=str(repo), MW_ALLOW_FILE=str(tmp / "none.allow"))
+            # No sibling MeshWeaver.Plugins: each case is a function of its fixture alone, never
+            # of what happens to be built on this host (MeshWeaver#9629).
+            env.update(MW_REPO_ROOT=str(repo), MW_ALLOW_FILE=str(tmp / "none.allow"),
+                       MW_PLUGINS_CHECKOUTS="")
             p = subprocess.run([sys.executable, str(Path(__file__).resolve()), *argv],
                                env=env, capture_output=True, text=True, timeout=120)
             return p.returncode, p.stdout + p.stderr
