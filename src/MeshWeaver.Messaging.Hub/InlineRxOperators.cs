@@ -65,4 +65,15 @@ public static class InlineRxOperators
     /// <returns>The elements of all of them, as they arrive.</returns>
     public static IObservable<T> MergeInline<T>(this IEnumerable<IObservable<T>> sources) =>
         sources.Select(source => Observable.Return(source)).Concat().Merge();
+
+    /// <summary>
+    /// Merges <paramref name="sources"/>. Equivalent to <c>Observable.Merge(a, b, …)</c> without the process-wide
+    /// lock (see the type remarks). The sources are subscribed synchronously, in order.
+    /// </summary>
+    /// <typeparam name="T">The element type.</typeparam>
+    /// <param name="sources">The sequences to merge.</param>
+    /// <returns>The elements of all of them, as they arrive.</returns>
+    public static IObservable<T> MergeInline<T>(params IObservable<T>[] sources) =>
+        ((IEnumerable<IObservable<T>>)sources).MergeInline();
+
 }

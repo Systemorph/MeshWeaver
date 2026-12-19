@@ -245,14 +245,18 @@ public class ObservableAssertions<T>
         ArgumentNullException.ThrowIfNull(settled);
         // Merge subscribes the subject first, then the signal — so an emission of the subject that
         // the step caused is seen even when the signal is produced on the same thread right after.
-        var firstOfEither = _subject
+        // Return(..).Concat(Return(..)).Merge() is Merge(a, b) without Rx's process-wide SystemClock lock
+        // (MeshWeaver#9589; BannedSymbols.RxProcessWideLock.txt) — same order: the subject first.
+        var subjectSide = _subject
             .Select(value => (Emitted: true, Value: value))
             // The subject ending without a value is "nothing was emitted" (NotEmit's semantics), so
             // it must neither end the race nor fault it: the verdict is still owed by the signal.
             .Materialize()
             .Where(n => n.Kind == System.Reactive.NotificationKind.OnNext)
-            .Dematerialize()
-            .Merge(settled.Select(_ => (Emitted: false, Value: default(T)!)))
+            .Dematerialize();
+        var firstOfEither = Observable.Return(subjectSide)
+            .Concat(Observable.Return(settled.Select(_ => (Emitted: false, Value: default(T)!))))
+            .Merge()
             .FirstAsync()
             .Timeout(_timeout, Observable.Defer(() =>
                 Observable.Throw<(bool Emitted, T Value)>(new AssertionWaitTimeoutException())));

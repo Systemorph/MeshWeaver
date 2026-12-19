@@ -157,10 +157,10 @@ public record CatalogSearch
         var section = Filters()
             .CombineLatest(typed.DistinctUntilChanged(),
                 // A silent condition hides the "+" — it never holds back the results.
-                (CreateWhen?.StartWith(false) ?? Observable.Return(true)).DistinctUntilChanged(),
+                (CreateWhen?.StartWithInline(false) ?? Observable.Return(true)).DistinctUntilChanged(),
                 (filter, text, create) => (filter, text, create))
             .Select(t => Render(t.filter, t.text, t.create, categoryLabel, sole, refused));
-        return ComputedFilter is null ? section : section.StartWith(Loading());
+        return ComputedFilter is null ? section : section.StartWithInline(Loading());
     }
 
     /// <summary>What a computed section shows until its filter first answers: the platform's
@@ -389,7 +389,7 @@ public record CatalogApp(string? Title = null)
                 host.UpdateData(QueryDataId, "");
             typed = host.Stream.GetDataStream<string>(QueryDataId)
                 .Select(text => text ?? "")
-                .StartWith("")
+                .StartWithInline("")
                 .DistinctUntilChanged();
         }
         else
@@ -534,7 +534,7 @@ public record CatalogApp(string? Title = null)
     /// false, so it never holds back the rest. Re-emitted when one category's presence changes.</summary>
     public IObservable<ImmutableList<CatalogCategory>> VisibleCategories() =>
         Categories
-            .Select(c => (c.When?.StartWith(false) ?? Observable.Return(true)).DistinctUntilChanged().Select(on => on ? c : null))
+            .Select(c => (c.When?.StartWithInline(false) ?? Observable.Return(true)).DistinctUntilChanged().Select(on => on ? c : null))
             .CombineLatest()
             .Select(cs => cs.Where(c => c is not null).Select(c => c!).ToImmutableList());
 

@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Reactive;
 using System.Text.Json;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Mesh.Services;
 
@@ -66,7 +67,7 @@ public interface IStorageAdapter
     /// search) become ONE PG query instead of N.</para>
     /// </summary>
     IObservable<MeshNode> ReadMany(IReadOnlyCollection<string> paths, JsonSerializerOptions options)
-        => System.Reactive.Linq.Observable.Merge(
+        => InlineRxOperators.MergeInline(
             paths.Select(p => System.Reactive.Linq.Observable.Select(
                 System.Reactive.Linq.Observable.Where(Read(p, options), n => n is not null),
                 n => n!)));
@@ -411,7 +412,7 @@ public interface IStorageAdapter
                 if (recurseInto.Count == 0)
                     return System.Reactive.Linq.Observable.Return(nodes);
                 return System.Reactive.Linq.Observable.Aggregate(
-                    System.Reactive.Linq.Observable.Merge(
+                    InlineRxOperators.MergeInline(
                         recurseInto.Select(child => WalkDescendantPaths(adapter, child))),
                     nodes,
                     (acc, sub) => acc.Union(sub));

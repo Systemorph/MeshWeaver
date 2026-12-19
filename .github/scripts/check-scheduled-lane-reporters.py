@@ -339,13 +339,15 @@ def success_condition_problem(job: dict) -> str | None:
     return None
 
 
-# What a failure reporter's predicate may read: the guard identifiers plus its needs' results.
-_REPORTER_IDENT = re.compile(_GUARD_IDENT.pattern[:-2] + r"|needs\.[\w\-]+\.result)$")
+# What a failure reporter's predicate may read: the guard identifiers plus its needs' results, and
+# `failure()` — rewritten to the placeholder FAILURE_FN, whose value depends on the combination (#8919).
+FAILURE_FN = "status.failure"
+_REPORTER_IDENT = re.compile(_GUARD_IDENT.pattern[:-2] + r"|needs\.[\w\-]+\.result|status\.failure)$")
 
 
 # A reporter's direct needs are enumerated JOINTLY over every result a red run can give them; past this
-# many the 3^n combinations are not enumerated and the predicate is refused as unprovable.
-MAX_ENUMERATED_NEEDS = 10
+# many the 4^n combinations are not enumerated and the predicate is refused as unprovable.
+MAX_ENUMERATED_NEEDS = 8
 
 
 def possible_results(job: dict) -> tuple[str, ...]:
@@ -353,13 +355,16 @@ def possible_results(job: dict) -> tuple[str, ...]:
     no `if:` always runs, so it ends 'success' or 'failure'; any other job can also end 'skipped' — a
     red ancestor skips a job that keeps the implicit success() (#7458: `a → b → reporter` with `a` red
     leaves `b` SKIPPED, never 'failure'). An `if:` that is exactly `always()` or `!cancelled()` runs on
-    every run that is not cancelled, so a red cannot skip it (combo-verify.yml's `verdict`)."""
+    every run that is not cancelled, so a red cannot skip it (combo-verify.yml's `verdict`).
+    EVERY job can also end 'cancelled' (#8919): a job cut at its timeout-minutes (the 360-minute
+    default when none is set) concludes `cancelled` — ci-failure-ledger.py's LISTED_CONCLUSIONS — on a
+    run that is otherwise not cancelled, so a reporter must fire on it too."""
     cond = re.sub(r"\s+", "", if_text(job))
     if cond.startswith("${{") and cond.endswith("}}"):
         cond = cond[3:-2]
     if cond in ("always()", "!cancelled()") or not (needs_of(job) or cond):
-        return ("success", "failure")
-    return ("success", "failure", "skipped")
+        return ("success", "failure", "cancelled")
+    return ("success", "failure", "skipped", "cancelled")
 
 
 def fire_condition_problem(job: dict, jobs: dict | None = None) -> str | None:
@@ -378,8 +383,14 @@ def fire_condition_problem(job: dict, jobs: dict | None = None) -> str | None:
         raw = raw[3:-2]
     if not raw.strip():
         return None  # survives_failure reports the implicit success() on its own line
-    text = re.sub(r"\balways\(\)|\bfailure\(\)", "true", raw)
-    text = re.sub(r"\bcancelled\(\)|\bsuccess\(\)", "false", text)
+    # always() is true and success() false on any non-green combination. cancelled() reads the WORKFLOW
+    # (a run cancelled as a whole reports nothing by design), so a need cut at its timeout leaves it
+    # false. failure() is true when an ANCESTOR failed: certainly when a direct need did, but on a
+    # combination of only skipped/cancelled needs the cause may be a timeout or a false `if:` upstream,
+    # so it is evaluated under BOTH values there (#8919) — a reporter must not rely on it.
+    text = re.sub(r"\balways\s*\(\s*\)", "true", raw, flags=re.I)
+    text = re.sub(r"\bfailure\s*\(\s*\)", FAILURE_FN, text, flags=re.I)
+    text = re.sub(r"\b(?:cancelled|success)\s*\(\s*\)", "false", text, flags=re.I)
     tokens = _tokens(text)
     if tokens is None:
         return f"`if: {raw.strip()}` is not an expression this guard can read"
@@ -390,16 +401,19 @@ def fire_condition_problem(job: dict, jobs: dict | None = None) -> str | None:
     for combo in itertools.product(*(possible_results(jobs.get(n) or {}) for n in direct)):
         if all(r == "success" for r in combo):
             continue
-        ctx = dict(SCHEDULED)
-        ctx.update({f"needs.{n}.result": r for n, r in zip(direct, combo)})
-        try:
-            fires = _eval_guard(tokens, ctx, _REPORTER_IDENT)
-        except ValueError:
-            return (f"`if: {raw.strip()}` reads something beyond status functions, event/ref guards and "
-                    "needs.<n>.result — this guard cannot prove it fires on every red")
-        if not fires:
-            state = ", ".join(f"needs.{n}.result == '{r}'" for n, r in zip(direct, combo))
-            return f"its `if:` stays false on a scheduled run where {state} — that red is never reported"
+        for failed in ((True,) if "failure" in combo else (True, False)):
+            ctx = dict(SCHEDULED)
+            ctx.update({f"needs.{n}.result": r for n, r in zip(direct, combo)})
+            ctx[FAILURE_FN] = failed
+            try:
+                fires = _eval_guard(tokens, ctx, _REPORTER_IDENT)
+            except ValueError:
+                return (f"`if: {raw.strip()}` reads something beyond status functions, event/ref guards and "
+                        "needs.<n>.result — this guard cannot prove it fires on every red")
+            if not fires:
+                state = ", ".join(f"needs.{n}.result == '{r}'" for n, r in zip(direct, combo))
+                tail = "" if failed else " and failure() false (no ancestor FAILED: a timeout or a false `if:` upstream)"
+                return f"its `if:` stays false on a scheduled run where {state}{tail} — that red is never reported"
     return None
 
 
@@ -683,13 +697,15 @@ jobs:
             "  red:\n    needs: [a, b]\n    if: always() && (needs.a.result != 'success' || needs.b.result != 'success')").replace(
             "  green:\n    needs: [b]\n    if: always() && needs.b.result == 'success'",
             "  green:\n    needs: [a, b]\n    if: always() && needs.a.result == 'success' && needs.b.result == 'success'"), "", False),
-        ("#7458.2 control: `== 'failure'` on an `if: always()` verdict that a red cannot skip", pair.replace(
+        # Was a CONTROL until #8919: an `if: always()` verdict cannot be skipped, but it CAN be cut at its
+        # timeout, and `== 'failure'` is silent on the `cancelled` that leaves.
+        ("#7458.2/#8919 `== 'failure'` on an `if: always()` verdict silent on its timeout", pair.replace(
             "  b: {needs: [a], runs-on: x, timeout-minutes: 5, steps: [{run: echo}]}",
             "  b: {needs: [a], if: always(), runs-on: x, timeout-minutes: 5, steps: [{run: echo}]}").replace(
             "  red:\n    needs: [b]\n    if: always() && needs.b.result != 'success'",
             "  red:\n    needs: [a, b]\n    if: always() && (needs.a.result != 'success' || needs.b.result == 'failure')").replace(
             "  green:\n    needs: [b]\n    if: always() && needs.b.result == 'success'",
-            "  green:\n    needs: [a, b]\n    if: always() && needs.a.result == 'success' && needs.b.result == 'success'"), "", False),
+            "  green:\n    needs: [a, b]\n    if: always() && needs.a.result == 'success' && needs.b.result == 'success'"), "", True),
         # Copilot on #7512 — `&&` binds tighter than `||`: no top-level `&&` conjunct of a disjunction is required.
         ("#7512 intermediate `success() && true || <schedule>` runs b after a's red", pair.replace(
             "  b: {needs: [a], runs-on: x, timeout-minutes: 5, steps: [{run: echo}]}",
@@ -710,6 +726,20 @@ jobs:
         ("#7512 control: intermediate `success( ) && guard` still propagates", pair.replace(
             "  b: {needs: [a], runs-on: x, timeout-minutes: 5, steps: [{run: echo}]}",
             "  b: {needs: [a], if: \"success( ) && github.ref == 'refs/heads/main'\", runs-on: x, timeout-minutes: 5, steps: [{run: echo}]}"), "", False),
+        # #8919 — a need cut at its timeout concludes `cancelled`, and failure() can be false then:
+        ("#8919 control: `!= 'success'` also reports the cancelled need", pair.replace(
+            "  b: {needs: [a], runs-on: x, timeout-minutes: 5, steps: [{run: echo}]}",
+            "  b: {needs: [a], if: always(), runs-on: x, timeout-minutes: 5, steps: [{run: echo}]}").replace(
+            "  red:\n    needs: [b]\n    if: always() && needs.b.result != 'success'",
+            "  red:\n    needs: [a, b]\n    if: always() && (needs.a.result != 'success' || needs.b.result != 'success')").replace(
+            "  green:\n    needs: [b]\n    if: always() && needs.b.result == 'success'",
+            "  green:\n    needs: [a, b]\n    if: always() && needs.a.result == 'success' && needs.b.result == 'success'"), "", False),
+        ("#8919 red `failure()` alone silent when b only skipped/cancelled", pair.replace(
+            "if: always() && needs.b.result != 'success'", "if: failure()"), "", True),
+        ("#8919 red `!cancelled() && failure()` silent on a timeout", pair.replace(
+            "if: always() && needs.b.result != 'success'", "if: ${{ !cancelled() && failure() }}"), "", True),
+        ("#8919 control: `failure() || needs.b.result != 'success'`", pair.replace(
+            "if: always() && needs.b.result != 'success'", "if: failure() || needs.b.result != 'success'"), "", False),
         ("`on:` as a list with schedule, no reporter","on: [schedule, push]\njobs:\n  a: {runs-on: x, timeout-minutes: 5, steps: [{run: echo}]}\n", "", True),
     ]
     failures = 0

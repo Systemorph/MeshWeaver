@@ -1496,6 +1496,8 @@
   "instanceGrants.applying": "Wird gespeichert…",
   "instanceGrants.granted": "Erteilt",
   "instanceGrants.revoked": "Entzogen",
+  "instanceGrants.notRegistered": "Unter dieser ID hat sich noch keine Installation registriert — keine Installation hat diese Freigabe erhalten. Der Eintrag bleibt gespeichert und gilt, sobald sich eine Installation mit dieser ID registriert:",
+  "instanceGrants.registrationUnknown": "Gespeichert, aber ob sich eine Installation mit dieser ID registriert hat, konnte nicht geprüft werden:",
   "instanceGrants.registered": "Registrierte Installationen",
   "instanceGrants.noInstances": "Noch keine Installationen registriert.",
   "instanceGrants.column.instance": "Instanz",
