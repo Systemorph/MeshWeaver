@@ -58,14 +58,41 @@ public sealed record ThreadPoolStacks(IReadOnlyList<string> Workers, IReadOnlyLi
 /// every time; this makes the next one name it.</para>
 ///
 /// <para><b>Cost.</b> One <c>Normal</c> minidump (thread stacks and module data, no heap) suspends the
-/// process for about a second; it runs at most once per <see cref="CaptureCooldown"/>, and only on a
-/// tick whose pool already made no progress for a whole period, i.e. while the process is not serving
-/// anyway.</para>
+/// process for about a second on a small process; it runs at most once per <see cref="CaptureCooldown"/>,
+/// and only on a tick whose pool already made no progress for a whole period. 🚨 The suspension GROWS with
+/// the process: on memex-cloud on 2026-12-10 a capture at a ~4.9 GiB heap wrote 540 MB and suspended the
+/// runtime 6.7 s (Orleans: "Runtime Platform stalled for 00:00:06.7", 0 s of it GC), queries missed their
+/// 15 s bound right after and disposal-stall verdicts counted the frozen seconds; on 2026-12-18 one took
+/// 7.6 s. The queue-delay trigger fires on a pool that IS serving, so above
+/// <see cref="StackCaptureHeapLimitBytes"/> the line is written WITHOUT stacks, saying why
+/// (<see cref="StackCaptureRefusal"/>, MeshWeaver#9576).</para>
 /// </summary>
 public static class ThreadPoolStall
 {
     /// <summary>The least time between two captures in one process. A stall that persists is one stall.</summary>
     public static readonly TimeSpan CaptureCooldown = TimeSpan.FromMinutes(30);
+
+    /// <summary>The managed heap above which no stack dump is taken: the dump's suspension grows with the
+    /// process (≈1 s at well under 1 GiB, 6.7 s at ~4.9 GiB), and a multi-second freeze of a serving
+    /// process costs more than the stacks are worth (MeshWeaver#9576).</summary>
+    public const long StackCaptureHeapLimitBytes = 2L * 1024 * 1024 * 1024;
+
+    /// <summary>
+    /// Why the workers' stacks must NOT be captured at <paramref name="heapBytes"/>, or null when they may.
+    /// The text becomes the line's <c>failure</c>, so a skipped capture is said, never silent.
+    /// </summary>
+    /// <param name="heapBytes">The managed heap at the capture (<see cref="ProcessLivenessSample.HeapBytes"/>).</param>
+    /// <returns>The refusal, or null to capture.</returns>
+    public static string? StackCaptureRefusal(long heapBytes) =>
+        heapBytes <= StackCaptureHeapLimitBytes
+            ? null
+            : string.Create(CultureInfo.InvariantCulture,
+                $"{RefusalPrefix}the managed heap is {heapBytes / (1024.0 * 1024 * 1024):0.00} GiB, above the {StackCaptureHeapLimitBytes / (1024 * 1024 * 1024)} GiB at which a dump suspends the process for seconds (MeshWeaver#9576)");
+
+    /// <summary>Opens every <see cref="StackCaptureRefusal"/>, so <see cref="Render"/> prints a capture the
+    /// policy REFUSED apart from one that was attempted and failed: an operator counting "could NOT be read"
+    /// lines counts capture failures only.</summary>
+    private const string RefusalPrefix = "not captured: ";
 
     /// <summary>How many of a worker's innermost frames decide which group it belongs to.</summary>
     public const int FramesPerGroup = 12;
@@ -212,6 +239,11 @@ public static class ThreadPoolStall
     private static string Render(
         StringBuilder line, IReadOnlyList<string>? stacks, string? failure, IReadOnlyList<string>? otherThreads)
     {
+        if (stacks is null && failure is not null && failure.StartsWith(RefusalPrefix, StringComparison.Ordinal))
+            return line
+                .Append(" — no stack dump was taken by policy (")
+                .Append(failure, RefusalPrefix.Length, failure.Length - RefusalPrefix.Length)
+                .Append("), so this line cannot name the frame that held the pool.").ToString();
         if (stacks is null)
             return line
                 .Append(" — the workers' stacks could NOT be read (")
