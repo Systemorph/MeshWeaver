@@ -44,7 +44,8 @@ public class ASharedSourceSyncEditRebuildsItsConsumerTest(ITestOutputHelper outp
 
     private readonly StagedRepoClient repoClient = new();
 
-    private static string UserId => TestUsers.Admin.ObjectId!;
+    private static string UserId => TestUsers.Admin.ObjectId
+        ?? throw new InvalidOperationException("the test admin carries no object id");
 
     private string Space = "";
     private string TypePath => $"{Space}/App/Run";
@@ -95,15 +96,14 @@ public class ASharedSourceSyncEditRebuildsItsConsumerTest(ITestOutputHelper outp
                  && !string.Equals(d.LatestAssemblyPath, n.LatestAssemblyPath, StringComparison.Ordinal),
             "the sync of a shared-source-only commit must release the shared= consumer into a NEW build", ct);
         Output.WriteLine($"build N1: {n1.LatestAssemblyPath}");
-        n1.LatestAssemblyPath.Should().NotBe(n.LatestAssemblyPath);
     }
 
     private Task<NodeTypeDefinition> DefinitionWhere(
         Func<NodeTypeDefinition, bool> predicate, string because, CancellationToken ct)
         => Mesh.GetWorkspace().GetMeshNodeStream(TypePath)
             .Select(node => node?.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions))
-            .Where(d => d is not null && predicate(d))
-            .Select(d => d!)
+            .OfType<NodeTypeDefinition>()
+            .Where(predicate)
             .Take(1)
             .Should().Within(Step).Emit(because, cancellationToken: ct);
 
@@ -146,9 +146,9 @@ public class ASharedSourceSyncEditRebuildsItsConsumerTest(ITestOutputHelper outp
             .SaveConfig(Space, RepoUrl, "main", null, createBranchIfMissing: false, createRepoIfMissing: false)
             .Timeout(TestTimeouts.Convergence).Await(ct);
         var credentials = Mesh.ServiceProvider.GetRequiredService<GitHubCredentialService>();
-        foreach (var owner in new[] { configNode.CreatedBy, UserId }.Where(o => !string.IsNullOrEmpty(o)).Distinct())
+        foreach (var owner in new[] { configNode.CreatedBy, UserId }.OfType<string>().Where(o => o.Length > 0).Distinct())
             await credentials
-                .Save(owner!, new GitHubToken("ghp_test_token", null, "bearer", "repo", null), "octocat")
+                .Save(owner, new GitHubToken("ghp_test_token", null, "bearer", "repo", null), "octocat")
                 .Timeout(TestTimeouts.Convergence).Await(ct);
     }
 
