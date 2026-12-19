@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
+using MeshWeaver.Mesh.Services;
 
 namespace MeshWeaver.Graph.Security;
 
@@ -29,37 +31,72 @@ public static class StringifiedContent
         => TextOf(content) is { } text && ParsesAsRecord(text);
 
     /// <summary>
-    /// The refusal for a JSON write argument — one node (<c>create</c>), an array of nodes
-    /// (<c>update</c>) or a fields object (<c>patch</c>) — or <c>null</c> when no top-level
-    /// <c>content</c> member is a stringified record. Unparseable input is not judged here: the
-    /// caller's own JSON check owns it. Pure.
+    /// What a NodeType's declared content type says about string content — the ONE rule both the
+    /// write boundary (<c>ContentSchemaValidator</c>) and the agent/MCP/REST verbs judge by, so the
+    /// two layers cannot disagree about a resolved type.
     /// </summary>
-    /// <param name="operation">The verb being refused, named in the answer.</param>
-    /// <param name="json">The verb's JSON argument as the caller sent it.</param>
-    public static string? Refusal(string operation, string? json)
+    public enum Contract
     {
-        if (string.IsNullOrWhiteSpace(json))
-            return null;
-        JsonNode? root;
+        /// <summary>No content type resolves for the NodeType here (none given, or not yet activated).</summary>
+        Unresolved,
+        /// <summary>The declared content type has an OBJECT contract: a string can never bind to it.</summary>
+        Record,
+        /// <summary>The declared content type reads from a string (a string type, its own converter).</summary>
+        NotRecord,
+    }
+
+    /// <summary>The <see cref="Contract"/> of <paramref name="nodeType"/>'s declared content type. Pure.</summary>
+    /// <param name="contentTypes">The mesh-wide content-type registry, or null when the host has none.</param>
+    /// <param name="options">The serializer options whose type info decides the contract.</param>
+    /// <param name="nodeType">The NodeType path, or null.</param>
+    /// <param name="declared">The declared content type, when it resolves.</param>
+    public static Contract ContractOf(
+        IMeshContentTypeRegistry? contentTypes, JsonSerializerOptions options, string? nodeType, out Type? declared)
+    {
+        declared = null;
+        if (string.IsNullOrEmpty(nodeType) || contentTypes is null
+            || !contentTypes.TryResolveByNodeType(nodeType, out var resolved))
+            return Contract.Unresolved;
+        declared = resolved;
         try
         {
-            root = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions
-            {
-                AllowTrailingCommas = true,
-                CommentHandling = JsonCommentHandling.Skip,
-            });
+            return options.GetTypeInfo(resolved).Kind == JsonTypeInfoKind.Object ? Contract.Record : Contract.NotRecord;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException)
         {
-            return null;
+            return Contract.NotRecord;
         }
+    }
 
+    /// <summary>
+    /// The refusal for a write verb's parsed JSON argument — one node (<c>create</c>), an array of
+    /// nodes (<c>update</c>) or a fields object (<c>patch</c>) — or <c>null</c> when no top-level
+    /// <c>content</c> member is a stringified record the item's type cannot take. Judged on the DOM
+    /// the verb already built from its repaired input, so the argument is parsed once and a payload
+    /// only the repair makes readable is judged too. Pure.
+    ///
+    /// <para><paramref name="contractOf"/> maps an item's <c>nodeType</c> member (null when absent)
+    /// to its <see cref="Contract"/>. A <see cref="Contract.NotRecord"/> type keeps its string — a
+    /// code cell whose source is a JSON object stays writable. <see cref="Contract.Record"/> and
+    /// <see cref="Contract.Unresolved"/> are refused: the verbs cover a type that is not yet
+    /// activated, which the boundary cannot judge.</para>
+    /// </summary>
+    /// <param name="operation">The verb being refused, named in the answer.</param>
+    /// <param name="root">The verb's JSON argument, parsed.</param>
+    /// <param name="contractOf">The contract of an item's NodeType.</param>
+    public static string? Refusal(string operation, JsonNode? root, Func<string?, Contract> contractOf)
+    {
+        if (root is null)
+            return null;
         var items = root is JsonArray array ? array.ToArray() : [root];
         for (var index = 0; index < items.Length; index++)
         {
             if (items[index] is not JsonObject item
                 || Member(item, "content") is not JsonValue content
                 || !IsStringifiedRecord(content))
+                continue;
+            var nodeType = Member(item, "nodeType") is JsonValue typeValue && typeValue.TryGetValue<string>(out var t) && t.Length > 0 ? t : null;
+            if (contractOf(nodeType) == Contract.NotRecord)
                 continue;
             var id = Member(item, "id") is JsonValue idValue && idValue.TryGetValue<string>(out var s) && s.Length > 0 ? s : null;
             var which = id is not null
@@ -81,6 +118,9 @@ public static class StringifiedContent
         _ => null,
     };
 
+    /// <summary>The nesting depth up to which a stringified record is recognised.</summary>
+    internal const int MaxRecordDepth = 1024;
+
     private static bool ParsesAsRecord(string text)
     {
         var trimmed = text.AsSpan().Trim();
@@ -88,7 +128,9 @@ public static class StringifiedContent
             return false;
         try
         {
-            using var document = JsonDocument.Parse(text);
+            // A raised depth: a deeply nested record must be RECOGNISED, never fall through the
+            // default 64-level limit as "not JSON" and be stored as a string after all.
+            using var document = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = MaxRecordDepth });
             var root = document.RootElement;
             return root.ValueKind == JsonValueKind.Object
                    || (root.ValueKind == JsonValueKind.Array

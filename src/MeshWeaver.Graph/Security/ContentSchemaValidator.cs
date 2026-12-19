@@ -3,7 +3,6 @@ using System.Reactive.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
-using System.Text.Json.Serialization.Metadata;
 
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
@@ -321,20 +320,11 @@ public sealed class ContentSchemaValidator : INodeValidator
     private Verdict JudgeStringified(NodeValidationContext context)
     {
         var node = context.Node;
-        if (string.IsNullOrEmpty(node.NodeType))
+        if (StringifiedContent.ContractOf(
+                _hub.ServiceProvider.GetService<IMeshContentTypeRegistry>(), _hub.JsonSerializerOptions,
+                node.NodeType, out var declared) != StringifiedContent.Contract.Record
+            || declared is null)
             return Ok;
-        var contentTypes = _hub.ServiceProvider.GetService<IMeshContentTypeRegistry>();
-        if (contentTypes is null || !contentTypes.TryResolveByNodeType(node.NodeType!, out var declared))
-            return Ok;
-        try
-        {
-            if (_hub.JsonSerializerOptions.GetTypeInfo(declared).Kind != JsonTypeInfoKind.Object)
-                return Ok;
-        }
-        catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException)
-        {
-            return Ok;
-        }
 
         if (context.Operation == NodeOperation.Update
             && context.ExistingNode?.Content is { } stored

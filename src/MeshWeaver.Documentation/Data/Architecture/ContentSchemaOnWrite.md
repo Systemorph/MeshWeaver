@@ -300,7 +300,13 @@ bodies stay legal.
 | Layer | Refuses | When |
 |---|---|---|
 | `ContentSchemaValidator` (every Create/Update, every ingress) | a stringified record, with `content.schema.stringifiedRecord` | the NodeType's content type resolves through `IMeshContentTypeRegistry` and has an OBJECT contract (a record; not a string, not a type with its own converter) |
-| MCP / REST / agent `create`, `update`, `patch` (`MeshOperations`) | a top-level `content` member that is a stringified record, naming the node and the remedy | always — the verbs need no content type, so a type that is not yet activated is covered too |
+| MCP / REST / agent `create`, `update`, `patch` (`MeshOperations`) | a top-level `content` member that is a stringified record, naming the node and the remedy | unless the item's NodeType (for `patch`, the patched `nodeType` or else the stored node's) resolves to a content type that reads from a STRING — the same `StringifiedContent.ContractOf` rule as the boundary. An unresolved type is refused, so a type that is not yet activated is covered too |
+
+Both layers judge by ONE rule, `StringifiedContent.ContractOf`, so a NodeType whose content is a
+string (a code cell whose source happens to be a JSON object) stays writable through every ingress.
+The verbs judge the DOM they already parsed from the repaired input, so the argument is parsed once
+and a payload only the JSON repair makes readable is judged too. A record nested deeper than the
+default 64 levels is still recognised (`MaxDepth` 1024).
 
 An Update that re-asserts the SAME string a node already stores is admitted, so a node written before
 this guard can still be moved and repaired. Pinned by `ContentSchemaValidationTest`

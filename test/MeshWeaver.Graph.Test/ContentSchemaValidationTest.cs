@@ -44,6 +44,7 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
     private const string RequiredType = "SchemaRequired";
     private const string BufferedType = "SchemaBuffered";
     private const string CompiledType = "SchemaCompiled";
+    private const string StringBodyType = "SchemaStringBody";
 
     /// <summary>The declared content shape of the NodeType under test.</summary>
     public record SchemaGuardedContent
@@ -111,6 +112,9 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
             // carries a runtime-compile SOURCE, which is what makes ContentDiscriminatorValidator
             // exempt it (its content types live on its own hub only). The delegate stands in for
             // the compiled configuration so the test needs no compiler.
+            // A NodeType whose content IS a string (registered below as `string`): a JSON-shaped
+            // body is its legitimate content, the code-cell-whose-source-is-JSON case.
+            new MeshNode(StringBodyType) { Name = "Schema String Body" },
             new MeshNode(CompiledType)
             {
                 Name = "Schema Compiled",
@@ -783,6 +787,41 @@ public class ContentSchemaValidationTest(ITestOutputHelper output) : MonolithMes
         answer.Should().StartWith("Created:");
     }
 
-    private static string NodeJson(string id, string contentJson)
-        => $$"""{"id":"{{id}}","namespace":"{{TestPartition}}","name":"Guarded","nodeType":"{{CompiledType}}","content":{{contentJson}}}""";
+    /// <summary>
+    /// The control for the type-aware verbs: a NodeType whose declared content type reads from a
+    /// STRING keeps a JSON-shaped string body — create and patch answer success, as the boundary does.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task McpCreateAndPatch_WithAJsonShapedStringOnAStringContentType_AreWritten()
+    {
+        Mesh.ServiceProvider.GetRequiredService<IMeshContentTypeRegistry>().Register(typeof(string), StringBodyType);
+        var id = NewId();
+        var operations = new MeshOperations(Mesh);
+
+        var created = await operations
+            .Create(NodeJson(id, Stringified, StringBodyType))
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        Output.WriteLine($"create answered: {created}");
+        created.Should().StartWith("Created:", "a string content type's body may be any text, JSON included");
+
+        var otherBody = StringifiedJson("{\"source\":\"other\"}");
+        var patched = await operations
+            .Patch($"{TestPartition}/{id}", $$"""{"content":{{otherBody}}}""")
+            .FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        Output.WriteLine($"patch answered: {patched}");
+        patched.Should().StartWith("Patched:", "the patch is judged against the stored node's type");
+    }
+
+    /// <summary>A record nested deeper than the default 64-level JSON limit is still recognised.</summary>
+    [Fact]
+    public void ADeeplyNestedStringifiedRecord_IsStillRecognised()
+    {
+        const int depth = 200;
+        var deep = string.Concat(Enumerable.Repeat("{\"a\":", depth)) + "1" + new string('}', depth);
+        Security.StringifiedContent.IsStringifiedRecord(deep).Should().BeTrue(
+            "past depth 64 the default parse throws, and an unrecognised record would be stored as a string");
+    }
+
+    private static string NodeJson(string id, string contentJson, string nodeType = CompiledType)
+        => $$"""{"id":"{{id}}","namespace":"{{TestPartition}}","name":"Guarded","nodeType":"{{nodeType}}","content":{{contentJson}}}""";
 }
