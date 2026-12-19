@@ -124,8 +124,12 @@ path is `{spacePath}/content`.
 
 ## What a bulk write announces
 
-An upload is announced per file (`IContentUploadObserver.OnUploaded`, raised by the caller —
-`MeshOperations.Upload`, the file browser, mail-copy attachments). The paths that write MANY files at
+An upload through the file browser is announced per file (`IContentUploadObserver.OnUploaded`, raised by
+the caller). A write through the gated `SaveContentFile` verb — the MCP/API `upload`, a kernel script, the
+chat composer, a cloud sync, the image editor, mail-copy attachments — is announced by the OWNING hub once
+the file committed (table below), so no writer of the verb can forget it. Until 2026-12 only
+`MeshOperations.Upload` raised the seam, from its own side, and every other `SaveContentFile` writer stored
+bytes that never got a `Document` (MeshWeaver.Plugins#7873). The paths that write MANY files at
 once announce **once per write** instead, through `IContentUploadObserver.OnFilesWritten(collectionPath,
 filePaths)`, raised by the collection after everything has committed and under the writer's identity:
 
@@ -134,6 +138,7 @@ filePaths)`, raised by the collection after everything has committed and under t
 | Collection→collection import (`ImportContentRequest`) | the import handler, after the last copy | every file the import copied |
 | Repository/GitSync content mirror (`SyncContentFilesRequest`) | the producer (`SyncContentFilesBuilder.Post`), once its last delivery answered success — the shape `MeshOperations.Upload` already has | every file the SYNC carried, however many deliveries the producer split it into; the paths travel on no delivery, so the announcement costs no payload budget |
 | `IFileContentProvider.SaveFileContent` (AI file writes, data-extension writes) | `FileContentProvider`, after the save | the one file |
+| `SaveContentFile` (`SaveContentFileRequest`, inline or staged) | the owning hub's handler, after the file committed, as the delivery's identity | the one file |
 | A node picture (`NodeImageUpload.Replace`) | after the node points at it | the one new picture (every upload is a fresh generated name) |
 
 🚨 **Once per write, never once per file.** A boot re-import re-sends every content file of a
