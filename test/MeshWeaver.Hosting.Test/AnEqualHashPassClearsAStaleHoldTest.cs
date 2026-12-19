@@ -13,10 +13,10 @@ using Xunit;
 namespace MeshWeaver.Hosting.Test;
 
 /// <summary>
-/// 🚨 #9295 — a sync hold ("landed X, not Y") stamped while the registry served Y stood for weeks after
-/// the registry served X itself: the equal-hash gate returned before any path that clears a hold.
-/// Measured on memex 2026-12-19 (MyAi, Publish, Video: moduleVersion = servedModuleVersion, held since
-/// 2026-11-27 / 12-02).
+/// #9295 - a sync hold ("landed X, not Y") stamped while the registry served Y stood for weeks after
+/// the registry served X itself: Decide's equal-hash gate returned before any path that clears a hold.
+/// Measured on memex 2026-12-19 (Ops/Modules/memex v4397): MyAi, Publish and Video had
+/// moduleVersion = servedModuleVersion and were still held since 2026-11-27 / 2026-12-02.
 /// </summary>
 public class AnEqualHashPassClearsAStaleHoldTest(ITestOutputHelper output)
     : MeshWeaver.Hosting.Monolith.TestBase.MonolithMeshTestBase(output)
@@ -31,8 +31,11 @@ public class AnEqualHashPassClearsAStaleHoldTest(ITestOutputHelper output)
         Kind = PackageKind.NodeRepo, ModuleVersion = hash, UpdatePolicy = PackageUpdatePolicy.Auto,
     };
 
-    private const string StaleHold = "held: 4.0.2 — 'MyAi' is kept by its sync source, which has landed x1, "
+    private const string StaleHold = "held: 4.0.2 - 'MyAi' is kept by its sync source, which has landed x1, "
         + "not y1; converges when the sync lands it (the seal for this platform)";
+
+    private const string PluginsRepo = "Systemorph/MeshWeaver.Plugins";
+    private const string OtherRepo = "Systemorph/SomeOtherRepository";
 
     private sealed class SilentSource : IPackageSource
     {
@@ -44,7 +47,16 @@ public class AnEqualHashPassClearsAStaleHoldTest(ITestOutputHelper output)
                 new InvalidOperationException("an equal-hash pass must fetch nothing"));
     }
 
-    /// <summary>Negative control (pure): a hold on a record at OTHER content than the candidate is not stale.</summary>
+    private System.Threading.Tasks.Task<PackageManifest> Live(string id, Func<PackageManifest, bool> until,
+        System.Threading.CancellationToken ct) =>
+        Mesh.GetMeshNodeStream(RecordPath(id))
+            .Select(n => n?.ContentAs<PackageManifest>(Mesh.JsonSerializerOptions))
+            .OfType<PackageManifest>()
+            .Where(until)
+            .Take(1)
+            .Timeout(TestTimeouts.Convergence).Await(ct);
+
+    /// <summary>Negative control (pure): only a hold on a record AT the candidate's content is stale.</summary>
     [Fact]
     public void OnlyAHoldAtTheCandidatesContent_IsStale()
     {
@@ -54,7 +66,20 @@ public class AnEqualHashPassClearsAStaleHoldTest(ITestOutputHelper output)
         Assert.False(PackageUpdateReconciler.HoldsForAnotherCandidate(record with { HeldUpdate = null }, Manifest("MyAi", "x1")));
     }
 
-    /// <summary>THE reproduction: fails on main (the hold survives), passes with the fix.</summary>
+    /// <summary>Negative control (pure): only a pass that speaks for the record's origin clears it -
+    /// the unbound registry lane, or a pass bound to the origin the record was installed from.</summary>
+    [Fact]
+    public void OnlyAPassForTheRecordsOrigin_ClearsIt()
+    {
+        Assert.True(PackageUpdateReconciler.SpeaksForTheRecord(PluginsRepo, passOrigin: null));
+        Assert.True(PackageUpdateReconciler.SpeaksForTheRecord(null, passOrigin: null));
+        Assert.True(PackageUpdateReconciler.SpeaksForTheRecord(PluginsRepo, PluginsRepo));
+        Assert.False(PackageUpdateReconciler.SpeaksForTheRecord(PluginsRepo, OtherRepo));
+        Assert.False(PackageUpdateReconciler.SpeaksForTheRecord(null, PluginsRepo));
+    }
+
+    /// <summary>THE reproduction, over the real reconciler on a real mesh: fails on main (the hold
+    /// survives the equal-hash gate), passes with the fix.</summary>
     [Fact(Timeout = 120_000)]
     public async System.Threading.Tasks.Task AnEqualHashPass_ClearsTheHoldAndItsSince()
     {
@@ -66,18 +91,20 @@ public class AnEqualHashPassClearsAStaleHoldTest(ITestOutputHelper output)
             }, PackageRecordWriteIntent.CreateAllowed, NullLogger.Instance)
             .Timeout(TestTimeouts.Convergence).Await(ct);
 
+        // The precondition: the stored record carries the hold before the pass, so a write path that
+        // dropped holds could not make this test pass on main.
+        var stored = await Live(record.Id, _ => true, ct);
+        Assert.Equal(StaleHold, stored.HeldUpdate);
+        Assert.NotNull(stored.HeldSince);
+
         await Mesh.ServiceProvider.GetRequiredService<AccessService>().RunAsSystem(() =>
                 PackageUpdateReconciler.ReconcileInstalled(Mesh, new SilentSource(), "HEAD",
                     [Manifest("StaleHoldPkg", "x1")], "test", NullLogger.Instance))
             .Timeout(TestTimeouts.Convergence).Await(ct);
 
-        var live = await Mesh.GetMeshNodeStream(RecordPath(record.Id))
-            .Select(n => n?.ContentAs<PackageManifest>(Mesh.JsonSerializerOptions))
-            .OfType<PackageManifest>()
-            .Where(m => m.HeldUpdate is null)
-            .Take(1)
-            .Timeout(TestTimeouts.Convergence).Await(ct);
+        var live = await Live(record.Id, m => m.HeldUpdate is null, ct);
         Assert.Null(live.HeldSince);
+        Assert.Null(live.HeldUpdateDispatch);
         Assert.Equal("x1", live.ModuleVersion);
     }
 }

@@ -240,7 +240,11 @@ internal static class PackageUpdateReconciler
         // equals the installed content the hold is stale — and this gate returns before any path
         // that clears one. Measured on memex 2026-12-19: MyAi, Publish, Video held 17–22 days.
         if (string.Equals(record.ModuleVersion, pkg.ModuleVersion, StringComparison.Ordinal))
-            return ClearHoldAtCandidate(hub, accessService, pkg, record, recordPath, logger)
+            // Only a pass that speaks for the record's origin clears it (the unbound registry lane, or
+            // a pass bound to the origin the record was installed from): a foreign watched repository
+            // listing the same content did not decide the hold, and clearing it there would let the
+            // lane that did re-stamp it with a new since-when on its next pass.
+            return ClearHoldAtCandidate(binding, hub, accessService, pkg, record, recordPath, logger)
                 .SelectMany(_ => DeclaresAsTheCandidate(record, pkg)
                     ? Observable.Return(Unit.Default)
                     : HealDeclarations(hub, accessService, pkg, record, recordPath, logger));
@@ -733,18 +737,30 @@ internal static class PackageUpdateReconciler
         && !string.IsNullOrEmpty(pkg.ModuleVersion)
         && string.Equals(record.ModuleVersion, pkg.ModuleVersion, StringComparison.Ordinal);
 
+    /// <summary>Whether a pass may clear a hold on the record it reconciles (pure, #9295): an unbound
+    /// pass (the registry lane, <paramref name="passOrigin"/> null) always may; a bound pass only when
+    /// the record names an origin and the pass is bound to it (<see cref="InstallOrigin.Decide"/> is
+    /// <see cref="OriginVerdict.Bound"/>), the origin gate every other clear sits behind.</summary>
+    /// <param name="recordOrigin">The install record's origin, or null.</param>
+    /// <param name="passOrigin">The origin the pass is bound to, or null for an unbound pass.</param>
+    internal static bool SpeaksForTheRecord(string? recordOrigin, string? passOrigin) =>
+        passOrigin is null
+        || (!string.IsNullOrEmpty(recordOrigin)
+            && InstallOrigin.Decide(recordOrigin, passOrigin, null) == OriginVerdict.Bound);
+
     private static IObservable<Unit> ClearHoldAtCandidate(
+        InstallOriginBinding? binding,
         IMessageHub hub, AccessService accessService, PackageManifest pkg, PackageManifest record,
         string recordPath, ILogger? logger)
     {
-        if (!HoldsForAnotherCandidate(record, pkg))
+        if (!HoldsForAnotherCandidate(record, pkg) || !SpeaksForTheRecord(record.Origin, binding?.Origin))
             return Observable.Return(Unit.Default);
         logger?.LogInformation(
             "Package update: {Id} is at the served content ({Hash}) but its record still says '{Held}'; "
             + "the hold named another candidate and is cleared.", pkg.Id, pkg.ModuleVersion, record.HeldUpdate);
         return accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
                 // Re-checked on the owner's current value: a record that moved keeps its hold.
-                .Update<PackageManifest>(current => HoldsForAnotherCandidate(current, pkg)
+                .Update<PackageManifest>(current => HoldsForAnotherCandidate(current, pkg) && SpeaksForTheRecord(current.Origin, binding?.Origin)
                     ? current with
                     {
                         HeldUpdate = null,
