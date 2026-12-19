@@ -55,9 +55,11 @@ public class AQuietSystemCellRunHoldsItsActivationTest(ITestOutputHelper output)
 
     /// <summary>
     /// 🚨 THE PIN. The Activity's last subscriber goes while the script is parked: the activation must
-    /// not be retired under the run, the run then ends Succeeded, and once it has ended the retirement
-    /// that fell due is taken. On unfixed code the Activity hub is disposed moments after the release
-    /// and the first assertion fails.
+    /// not be retired under the run, and the released run then ends Succeeded. On unfixed code the
+    /// Activity hub is disposed moments after the release and the first assertion fails. (That the
+    /// deferred retirement is taken once the hold ends is #6623's own rule, pinned for a held step by
+    /// <see cref="AModuleReloadStepHoldsItsActivationTest"/>; here the test's own read of the
+    /// Activity keeps a subscriber, so this test does not assert it.)
     /// </summary>
     [Fact(Timeout = 120_000)]
     public async Task ARetirementDueDuringTheRun_WaitsForIt_AndTheRunSucceeds()
