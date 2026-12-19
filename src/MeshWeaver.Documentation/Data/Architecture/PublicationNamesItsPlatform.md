@@ -134,6 +134,30 @@ at or below it), so it composes as pinned, with a warning naming both sets. It t
 callers pass no digests (and `platform-ceiling` on a pull request). A pin OLDER than the
 publication's set is RED from the start: that is exactly the declined case.
 
+### The publish-bake lane: a superseded upstream wake bakes nothing
+
+`node-repo-publish-bake.yml` reads the same record on a `meshweaver-upstream-published` wake
+(MeshWeaver#9246). The wake names the platform its upstream publication was sealed on, and the
+lane composes its host on that image. The seed, however, is the upstream's live publication for
+the framework identity, and one identity spans many platform patch builds.
+
+Measured on 2026-11-18: four wakes from one upstream arrived together (4.0.13492 to 4.0.13523). The
+oldest wake composed the 4.0.13523 publication on the 4.0.13492 image. The install refused a package
+whose floor was 4.0.13502 (`PackagePlatformFloorException`), and every package that required it
+failed after it. The three newer wakes baked green.
+
+The job `wake-currency` (`.github/scripts/superseded-wake.py`) runs before `publish-bake`. It reads
+each composed upstream's record at the identity the wake's version addresses:
+
+- If a record is newer than the wake, the wake is superseded. `publish-bake` does not run, and a
+  notice names both versions. The newer publication's own wake bakes the content.
+- If every record is at or below the wake's version, the bake runs as before. An upstream with no
+  publication, or with one sealed before records existed, counts as no newer publication.
+- If the wake's version or a record's set cannot be read or ordered, the job is red.
+
+The script, `publication-platform.py` and the declaration are read at core `main`, the vintage of
+the lane file every caller floats on.
+
 ## What this does not cover
 
 - The CI platform volume (`/opt/platform`) keeps the newest sealed sets and each subscribed
@@ -157,6 +181,7 @@ publication's set is RED from the start: that is exactly the declined case.
 | the writer's cases | `.github/scripts/test-publish-bake-overlap.py` ("platform record") |
 | the registry index field | MeshWeaver.Plugins `PluginBundleEndpoints.PrebuiltIndex` |
 | the gate's decision and re-check | `.github/scripts/publication-platform.py`, `node-repo-gate.yml` step `publication-platform` and the seed step |
+| the superseded-wake decision | `.github/scripts/superseded-wake.py`, `node-repo-publish-bake.yml` job `wake-currency` |
 
 ## A follower on an older patch serves a newer patch's bundle - measured, not compared
 

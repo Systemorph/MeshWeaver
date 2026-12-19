@@ -3029,6 +3029,12 @@ jobs:
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/publication-platform.py --self-test
 
+    # The publish-bake half of the same set discipline (MeshWeaver#9246): an upstream wake whose
+    # platform is OLDER than the live publication it would compose is superseded and bakes nothing.
+    - name: "A superseded upstream wake bakes nothing; an unreadable version is red (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/superseded-wake.py --self-test
+
     # The recorder that writes a DEAD test host into its own trx (#2495) — here and, from the
     # platform checkout, in every satellite's suite loop. Its reason to exist is the host that wrote
     # nothing, which is also the host whose results DIRECTORY was never created (MeshWeaver.Plugins,
