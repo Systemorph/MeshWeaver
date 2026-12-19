@@ -1323,6 +1323,14 @@ public static class ProjectBuild
             .WithPlatform(Platform.AnyCpu)
             .WithAllowUnsafe(model.AllowUnsafe)
             .WithDeterministic(true)
+            // #9292: the workspace's ABSOLUTE paths must not reach the bytes. Without a path map the
+            // PDB's document names, every [CallerFilePath] constant and the DLL's CodeView pdb path
+            // carried the checkout and output directories, so one source built in two workspaces gave
+            // two content hashes and two MVIDs: per-module reuse and the clean-build comparison
+            // (BuildQueue 7.2/7.4) read the same build as two. The same map an SDK build applies under
+            // ContinuousIntegrationBuild=true: the source root becomes `/_/`.
+            .WithSourceReferenceResolver(new SourceFileResolver(
+                ImmutableArray<string>.Empty, Path.GetDirectoryName(model.ProjectPath), WorkspacePathMap(graph.SourceRoot, workRoot)))
             .WithConcurrentBuild(true)
             .WithGeneralDiagnosticOption(model.TreatWarningsAsErrors ? ReportDiagnostic.Error : ReportDiagnostic.Default)
             .WithSpecificDiagnosticOptions(specific.ToImmutable());
@@ -1991,6 +1999,24 @@ public static class ProjectBuild
         }
         var target = Path.Combine(outputDirectory, $"{model.AssemblyName}.xml");
         File.Move(emitted, target, overwrite: true);
+    }
+
+    /// <summary>
+    /// The deterministic path map for one build (#9292): the output root to <c>/_out/</c> and the source
+    /// root to <c>/_/</c>, the more specific prefix first (an output directory inside the checkout must
+    /// not be mapped as source). Each key ends in a directory separator so a sibling directory that
+    /// merely shares a prefix (<c>/ws</c> vs <c>/ws2</c>) is never mapped.
+    /// </summary>
+    internal static ImmutableArray<KeyValuePair<string, string>> WorkspacePathMap(string sourceRoot, string workRoot)
+    {
+        static string Dir(string path) =>
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)) + Path.DirectorySeparatorChar;
+        var map = new List<KeyValuePair<string, string>>();
+        if (!string.IsNullOrEmpty(workRoot))
+            map.Add(new(Dir(workRoot), "/_out/"));
+        if (!string.IsNullOrEmpty(sourceRoot))
+            map.Add(new(Dir(sourceRoot), "/_/"));
+        return [.. map.OrderByDescending(e => e.Key.Length)];
     }
 
     private static string Render(Diagnostic diagnostic)
