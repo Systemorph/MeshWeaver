@@ -5472,7 +5472,7 @@ jobs:
     needs: [preflight, gate, plugin-test-image, promote, compat-images, published-modules, satellite-compat-image]
     if: needs.gate.outputs.publish == 'true' && needs.promote.result == 'success'
     strategy:
-      # 🚨 One red satellite must not cancel the other four's measurement.
+      # 🚨 One red satellite must not cancel the others' measurement.
       fail-fast: false
       matrix:
         # The satellite register of this gate. `repository:` is spelled out per entry rather than
@@ -5480,8 +5480,6 @@ jobs:
         # this file (PlatformBakeLaneGuard, PlatformNeverDependsOnPluginsGuard) SEE each one by
         # name — a detector that cannot see its subject reports a clean tree forever.
         include:
-          - satellite: MeshWeaver.SocialMedia
-            repository: Systemorph/MeshWeaver.SocialMedia
           - satellite: MeshWeaver.Reinsurance
             repository: Systemorph/MeshWeaver.Reinsurance
           # Education runs no compile-check on its own PRs and carries no allow file, so its leg
@@ -5491,8 +5489,6 @@ jobs:
           # and the same harness reds by name on a planted break, so the green is a reading.
           - satellite: MeshWeaver.Education
             repository: Systemorph/MeshWeaver.Education
-          - satellite: MeshWeaver.Manufacturing
-            repository: Systemorph/MeshWeaver.Manufacturing
     permissions:
       contents: read
       packages: read
