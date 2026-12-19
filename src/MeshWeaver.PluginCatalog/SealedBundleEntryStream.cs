@@ -28,6 +28,7 @@ public sealed class SealedBundleEntryStream : Stream
     private readonly long archiveTicks;
     private readonly string entryName;
     private readonly long length;
+    private readonly uint crc32;
     private FileStream? file;
     private ZipArchive? archive;
     private Stream? inner;
@@ -49,6 +50,7 @@ public sealed class SealedBundleEntryStream : Stream
         this.archiveTicks = archiveTicks;
         this.entryName = entryName;
         this.length = length;
+        this.crc32 = crc32;
         ContentIdentity = string.Join('|',
             "sealed", archivePath,
             archiveLength.ToString(CultureInfo.InvariantCulture),
@@ -83,10 +85,16 @@ public sealed class SealedBundleEntryStream : Stream
             try
             {
                 zip = new ZipArchive(opened, ZipArchiveMode.Read, leaveOpen: true);
-                var stream = (zip.GetEntry(entryName)
-                              ?? throw new FileNotFoundException(
-                                  $"the sealed bundle no longer carries '{entryName}'", archivePath))
-                    .Open();
+                var entry = zip.GetEntry(entryName)
+                            ?? throw new FileNotFoundException(
+                                $"the sealed bundle no longer carries '{entryName}'", archivePath);
+                // The entry's own length and CRC-32 must still be the ones the identity was taken
+                // from: a same-length republish inside one mtime tick is caught here, and the
+                // inflater's end-of-entry CRC check then holds the bytes to that same CRC.
+                if (entry.Length != length || entry.Crc32 != crc32)
+                    throw new FileNotFoundException(
+                        $"the sealed bundle's '{entryName}' changed after it was resolved", archivePath);
+                var stream = entry.Open();
                 // Assigned only once everything opened, so a failed open leaves nothing half-held.
                 file = opened;
                 archive = zip;

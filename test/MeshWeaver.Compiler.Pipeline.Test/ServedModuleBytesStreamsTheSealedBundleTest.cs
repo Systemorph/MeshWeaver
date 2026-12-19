@@ -1,5 +1,3 @@
-#pragma warning disable CS1591
-
 using System.IO.Compression;
 using System.Text;
 using MeshWeaver.Compiler;
@@ -126,6 +124,24 @@ public class ServedModuleBytesStreamsTheSealedBundleTest : IDisposable
         Assert.Throws<FileNotFoundException>(() => stream.ReadByte());
     }
 
+    [Fact]
+    public void ASameLengthRepublishInsideOneMtimeTickIsStillAMiss()
+    {
+        Seal();
+        var served = Resolve();
+        var length = new FileInfo(BundlePath).Length;
+        var stamp = File.GetLastWriteTimeUtc(BundlePath);
+
+        // Other bytes, the same archive length and the same timestamp: only the entry's own CRC
+        // can tell the two apart.
+        Seal(seed: 2026);
+        File.SetLastWriteTimeUtc(BundlePath, stamp);
+        Assert.Equal(length, new FileInfo(BundlePath).Length);
+
+        using var stream = served.Assets.Single(a => a.RelativePath == "wwwroot/big.bin").Open();
+        Assert.Throws<FileNotFoundException>(() => stream.ReadByte());
+    }
+
     /// <summary>
     /// 🚨 NEGATIVE CONTROL — the pre-fix shape (whole file, then each entry inflated into its own
     /// array) through the SAME instrument allocates at least the bundle's size. If this ever passes
@@ -206,14 +222,14 @@ public class ServedModuleBytesStreamsTheSealedBundleTest : IDisposable
 
     /// <summary>Writes the sealed publication: one module bundle carrying the entry DLL and a large
     /// incompressible asset, its module index, and the seal's completion sentinel.</summary>
-    private byte[] Seal()
+    private byte[] Seal(int seed = 1398)
     {
         var source = Path.Combine(PublishedRootPath, Identity, Source);
         var modules = Path.Combine(source, PublishedBundleCatalogue.ModulesDirectoryName);
         Directory.CreateDirectory(modules);
 
         var large = new byte[LargeAssetSize];
-        new Random(1398).NextBytes(large);
+        new Random(seed).NextBytes(large);
 
         using (var file = File.Create(BundlePath))
         using (var zip = new ZipArchive(file, ZipArchiveMode.Create))
@@ -237,7 +253,7 @@ public class ServedModuleBytesStreamsTheSealedBundleTest : IDisposable
 
     private static void Write(ZipArchive zip, string entry, byte[] bytes)
     {
-        using var stream = zip.CreateEntry(entry, CompressionLevel.Fastest).Open();
+        using var stream = zip.CreateEntry(entry, CompressionLevel.NoCompression).Open();
         stream.Write(bytes);
     }
 
