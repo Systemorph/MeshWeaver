@@ -4524,6 +4524,16 @@ public static class DataExtensions
         if (string.IsNullOrEmpty(remainingPath))
             return ListCollectionItems(hub, DefaultContentCollectionName, "/");
 
+        // 🛡️ A "." or ".." segment is never a content key (review of #9645): a store that combines
+        // the remainder onto its root (FileSystem) would otherwise list or read OUTSIDE the
+        // collection — `content/..` listed the parent of the content root through the folder arm.
+        // It answers exactly as an absent key does.
+        if (remainingPath.Split('/').Any(segment => segment is "." or ".."))
+            return Observable.Return(new GetDataResponse(null, 0)
+            {
+                Error = $"File '{remainingPath}' not found in collection '{DefaultContentCollectionName}'"
+            });
+
         var slashIndex = remainingPath.IndexOf('/');
 
         // Single segment: a file in the default "content" collection, the name of a collection to list,
@@ -4531,6 +4541,8 @@ public static class DataExtensions
         // only ever turns a former "not found" into a listing: it never shadows a file or a named
         // collection. It accepts a NON-EMPTY listing only — a blob store has no folders, so an absent
         // prefix lists empty, and that must still answer "not found" rather than an empty folder.
+        // The price, deliberately paid: an EXISTING but empty directory on a file-backed store
+        // (FileSystem) answers "not found" here too, since an empty listing cannot tell the two apart.
         if (slashIndex < 0)
         {
             var single = remainingPath;

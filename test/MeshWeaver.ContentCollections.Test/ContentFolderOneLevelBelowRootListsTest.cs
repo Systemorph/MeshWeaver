@@ -67,6 +67,24 @@ public class ContentFolderOneLevelBelowRootListsTest : HubTestBase
         string.Join(",", Names(response).Order()).Should().Be("2024,overview.md");
     }
 
+    /// <summary>
+    /// 🛡️ Review of #9645: a "." or ".." segment never reaches the store. On a FileSystem source the
+    /// folder arm would otherwise list the PARENT of the content root for <c>content/..</c>.
+    /// </summary>
+    [Theory(Timeout = 60_000)]
+    [InlineData("content/..")]
+    [InlineData("content/.")]
+    [InlineData("content/reports/..")]
+    [InlineData("content/reports/../..")]
+    [InlineData("content/../readme.md")]
+    public async Task ADotSegment_AnswersNotFound_NeverListsOutsideTheRoot(string path)
+    {
+        var response = await Read(path, TestContext.Current.CancellationToken);
+        Output.WriteLine($"{path}: error={response.Error} items={string.Join(", ", Names(response))}");
+        response.Error.Should().Contain("not found in collection 'content'");
+        Names(response).Should().BeEmpty("nothing outside (or beside) the content root is listed");
+    }
+
     [Fact(Timeout = 60_000)]
     public async Task TheNeighbours_StillResolveAsBefore()
     {
