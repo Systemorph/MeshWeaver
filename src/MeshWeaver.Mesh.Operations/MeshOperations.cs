@@ -2079,6 +2079,56 @@ public partial class MeshOperations
     }
 
     /// <summary>
+    /// Judges the stringified items of an <see cref="Update"/> batch against what each node ALREADY
+    /// stores, and answers exactly once: the first refusal, or <c>null</c> when every item re-sends
+    /// its stored string (the boundary's own exemption, <c>StringifiedContent.ReassertsStored</c>).
+    ///
+    /// <para>🚨 FAIL-CLOSED on every shape of the pre-read (MeshWeaver#9713). The verdict of an item
+    /// whose read faults — synchronously while composing it or as an <c>OnError</c> — or answers
+    /// UNAVAILABLE is "unknown whether this node exists", answered with the retryable unavailable
+    /// message and never written; an item whose read completes WITHOUT an outcome keeps its refusal.
+    /// Before this, a faulting read faulted the whole <see cref="Update"/> (no per-item string), and
+    /// an empty read contributed no verdict, so the batch proceeded to the write with that item
+    /// unjudged.</para>
+    /// </summary>
+    internal static IObservable<string?> JudgeStringifiedItems(
+        IReadOnlyList<(MeshNode Node, string Refusal)> items,
+        Func<MeshNode, IObservable<NodeReadOutcome>> readStored,
+        Func<MeshNode, string> pathOf,
+        ILogger logger)
+    {
+        return items
+            .Select(candidate => Observable.Defer(() => readStored(candidate.Node))
+                .Take(1)
+                .Select(outcome => outcome.IsUnavailable
+                    ? UnavailableMessage(SafePath(candidate.Node), outcome.UnavailableReason ?? "the read reached no verdict")
+                    : MeshWeaver.Graph.Security.StringifiedContent.ReassertsStored(
+                        outcome.Node?.Content, candidate.Node.Content)
+                        ? null
+                        : candidate.Refusal)
+                // Completed with no outcome: nothing proves the item re-asserts its stored string.
+                .DefaultIfEmpty(candidate.Refusal)
+                .Catch((Exception ex) =>
+                {
+                    logger.LogWarning(ex,
+                        "Update pre-read for a stringified item at {Path} faulted — the item is answered UNAVAILABLE, nothing is written",
+                        SafePath(candidate.Node));
+                    return Observable.Return<string?>(UnavailableMessage(
+                        SafePath(candidate.Node), $"the pre-read faulted: {ex.GetType().Name}: {ex.Message}"));
+                }))
+            .ToObservable()
+            .Concat()
+            .ToList()
+            .Select(verdicts => verdicts.FirstOrDefault(v => v is not null));
+
+        string SafePath(MeshNode node)
+        {
+            try { return pathOf(node); }
+            catch (Exception) { return node.Id ?? "(unnamed)"; }
+        }
+    }
+
+    /// <summary>
     /// Full-replacement update of one or more existing nodes from a JSON array. Each node is validated and
     /// written independently (results combine in input order); a read-your-writes barrier ensures a
     /// following read sees the reconciled state.
@@ -2135,18 +2185,13 @@ public partial class MeshOperations
                 : ImmutableList<(MeshNode Node, string Refusal)>.Empty;
             if (stringifiedItems.IsEmpty)
                 return Write();
-            return stringifiedItems
-                .Select(candidate => FetchNode(NormalizeNamespace(candidate.Node).Path, caller)
-                    .CarryAccessContext(hub.ServiceProvider, caller)
-                    .Take(1)
-                    .Select(outcome => MeshWeaver.Graph.Security.StringifiedContent.ReassertsStored(
-                        outcome.Node?.Content, candidate.Node.Content)
-                        ? null
-                        : candidate.Refusal))
-                .ToObservable()
-                .Concat()
-                .ToList()
-                .SelectMany(verdicts => verdicts.FirstOrDefault(v => v is not null) is { } refused
+            return JudgeStringifiedItems(
+                    stringifiedItems,
+                    node => FetchNode(NormalizeNamespace(node).Path, caller)
+                        .CarryAccessContext(hub.ServiceProvider, caller),
+                    node => NormalizeNamespace(node).Path ?? node.Id ?? "(unnamed)",
+                    logger)
+                .SelectMany(refused => refused is not null
                     ? Observable.Return(refused)
                     : Write());
 
