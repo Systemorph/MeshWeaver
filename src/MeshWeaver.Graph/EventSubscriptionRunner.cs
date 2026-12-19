@@ -63,6 +63,9 @@ public sealed class EventSubscriptionRunner(
     private readonly HashSet<string> migratedLegacyIds = [];
     // Live one-shot timers, keyed by subscription id — instance (never static), disposed on fire, on the
     // subscription leaving the pending set, and on runner stop. No leak.
+    // Each entry is an ArmedTimer that REMEMBERS the FireAt it was armed for, so a pending-set emission
+    // carrying a different FireAt re-arms it (MeshWeaver.Plugins#7988) instead of being swallowed as
+    // "already scheduled".
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, IDisposable> timerSubs = new();
     // Live NodeStatus watches, same lifecycle contract as timerSubs.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, IDisposable> statusSubs = new();
@@ -828,11 +831,37 @@ public sealed class EventSubscriptionRunner(
     /// </summary>
     private void ScheduleTimer(EventSubscription subscription)
     {
-        if (timerSubs.ContainsKey(subscription.Id))
-            return;
-        var slot = new System.Reactive.Disposables.SingleAssignmentDisposable();
+        // 🚨 "Already scheduled" means scheduled FOR THIS SLOT. Until MeshWeaver.Plugins#7988 an existing
+        // entry short-circuited on the id alone, so a subscription whose FireAt was moved EARLIER kept its
+        // in-memory timer at the OLD, later slot: a post re-slotted from tomorrow 06:00 to two minutes from
+        // now sat Pending, with the node showing the new FireAt, until tomorrow 06:00. (A slot moved LATER
+        // was already caught at fire time by DecideTimerFiring's re-arm; one moved earlier has no such
+        // moment.) The node is the schedule — a moved FireAt disposes the stale timer and arms the new one.
+        // Re-entry contract for the two lost-race recursions below: each one happens only because ANOTHER
+        // emission changed this id's entry in between, so the recursive call compares against that newer
+        // entry — and returns when it is armed for the same slot, or replaces it once. It never spins on
+        // its own write.
+        if (timerSubs.TryGetValue(subscription.Id, out var existing))
+        {
+            if (existing is ArmedTimer armedFor && armedFor.FireAt == subscription.FireAt)
+                return;
+            if (!timerSubs.TryRemove(new KeyValuePair<string, IDisposable>(subscription.Id, existing)))
+            {
+                ScheduleTimer(subscription);   // another emission replaced it meanwhile — compare against that one
+                return;
+            }
+            existing.Dispose();
+            logger?.LogInformation(
+                "Timer {Id} moved to {FireAt:o} — re-arming (was {Previous:o}).",
+                subscription.Id, subscription.FireAt, (existing as ArmedTimer)?.FireAt);
+        }
+        var slot = new ArmedTimer(subscription.FireAt);
         if (!timerSubs.TryAdd(subscription.Id, slot))
-            return;   // lost the race — another emission just scheduled this id
+        {
+            // Lost the race — another emission just armed this id. Re-check its slot rather than assume it is ours.
+            ScheduleTimer(subscription);
+            return;
+        }
         var delay = subscription.FireAt!.Value - DateTimeOffset.UtcNow;
         if (delay < TimeSpan.Zero)
             delay = TimeSpan.Zero;
@@ -850,10 +879,13 @@ public sealed class EventSubscriptionRunner(
             //     value from arming time.
             // A scheduled job that ignores every edit made after it was scheduled is not a schedule,
             // it is a recording.
-            .SelectMany(_ => AsSystem(() => hub.GetWorkspace()
-                    .GetMeshNodeStream(EventSubscriptionNodeType.Path(subscription.Id)))
-                .Take(1)
-                .Select(node => node?.ContentAs<EventSubscription>(hub.JsonSerializerOptions))
+            //
+            // 🚨 …and re-read it from its OWNER, not from this hub's workspace copy (MeshWeaver.Plugins#7988).
+            // The workspace stream's first emission can still be the version BEFORE the edit that armed this
+            // very timer: a slot moved earlier armed a timer here, the timer fired at once, the cached read
+            // answered with the OLD, later FireAt, and the "slot moved on" branch below re-armed for the old
+            // slot — the move was undone by a stale read. The owner read is the subscription as it is now.
+            .SelectMany(_ => ReadSubscriptionNow(subscription.Id)
                 .Catch<EventSubscription?, Exception>(ex =>
                 {
                     // Unreadable at fire time: fall back to the snapshot rather than silently skip.
@@ -871,14 +903,40 @@ public sealed class EventSubscriptionRunner(
             .SelectMany(current => DecideTimerFiring(subscription, current ?? subscription))
             .Subscribe(decision =>
             {
-                if (timerSubs.TryRemove(subscription.Id, out var d))
-                    d.Dispose();
+                // Remove THIS timer only — never a newer one armed for a moved slot under the same id.
+                if (timerSubs.TryRemove(new KeyValuePair<string, IDisposable>(subscription.Id, slot)))
+                    slot.Dispose();
                 if (decision.Fire is { } fire)
                     Execute(fire, fire.SubjectId ?? "");
                 else if (decision.Reschedule is { Status: EventSubscriptionStatus.Pending, FireAt: not null } next)
                     ScheduleTimer(next);
             });
     }
+
+    /// <summary>One armed one-shot timer and the <see cref="EventSubscription.FireAt"/> it was armed for —
+    /// the slot <see cref="ScheduleTimer"/> compares a pending-set emission against.</summary>
+    private sealed class ArmedTimer(DateTimeOffset? fireAt) : IDisposable
+    {
+        private readonly SingleAssignmentDisposable inner = new();
+
+        /// <summary>The slot this timer was armed for.</summary>
+        public DateTimeOffset? FireAt { get; } = fireAt;
+
+        /// <summary>The timer chain; assigned once.</summary>
+        public IDisposable? Disposable
+        {
+            get => inner.Disposable;
+            set => inner.Disposable = value;
+        }
+
+        /// <inheritdoc />
+        public void Dispose() => inner.Dispose();
+    }
+
+    /// <summary>Test seam: the slot the in-memory timer for <paramref name="subscriptionId"/> is armed for,
+    /// or null when none is armed.</summary>
+    internal DateTimeOffset? ArmedSlot(string subscriptionId) =>
+        timerSubs.TryGetValue(subscriptionId, out var d) && d is ArmedTimer armed ? armed.FireAt : null;
 
     /// <summary>What a timer that reached its slot does: fire the subscription, or re-arm for a later slot.</summary>
     private readonly record struct TimerDecision(EventSubscription? Fire, EventSubscription? Reschedule)
