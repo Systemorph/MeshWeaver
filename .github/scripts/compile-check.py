@@ -1040,7 +1040,21 @@ def sibling_plugins_checkouts():
     ]
 
 
-def discover_module_refs(search_roots, include_repo_build: bool = True, plugins_roots=None):
+def _newest_source_mtime(project_dir: Path) -> float:
+    """Newest mtime of any file under a project directory, its bin/ and obj/ output excluded."""
+    newest = 0.0
+    for dirpath, dirnames, filenames in os.walk(project_dir):
+        dirnames[:] = [d for d in dirnames if d not in ("bin", "obj")]
+        for f in filenames:
+            try:
+                newest = max(newest, os.path.getmtime(os.path.join(dirpath, f)))
+            except OSError:
+                pass
+    return newest
+
+
+def discover_module_refs(search_roots, include_repo_build: bool = True, plugins_roots=None,
+                         tree=None, stale=None):
     """Locate the MODULE assemblies that are no longer in the platform image. CI supplies them in
        the flat `--refs` dir (unpacked from the run's module bundles); locally they come from this
        repo's own `src/<Module>/bin/{Release,Debug}/net11.0/`, since all three are built HERE.
@@ -1049,8 +1063,21 @@ def discover_module_refs(search_roots, include_repo_build: bool = True, plugins_
 
        `include_repo_build=False` restricts the search to `search_roots`, so the result is a
        function of the argument alone — what the self-test needs to prove the guard can fire on a
-       short reference set even on a machine whose src/ HAS been built."""
+       short reference set even on a machine whose src/ HAS been built.
+
+       🚨 A module the TREE UNDER TEST owns (`<tree>/src/<Module>/<Module>.csproj`) is taken only
+       from that tree's own bin, or from a flat reference dir (CI's module artifacts) — never from a
+       sibling checkout or a bystander bin, and never when that own build is OLDER than the module's
+       sources (MeshWeaver#9677: a worktree with no AI build silently compiled against the primary
+       checkout's three-week-old MeshWeaver.AI.dll and reported two false reds). Such a module is left
+       out, so the caller's missing-module refusal fires and prints the build command; `stale`, when
+       a dict, receives {name.dll: why} for each one left out. `tree` defaults to ROOT when
+       `include_repo_build`, else no tree owns anything (the result is a function of the arguments)."""
     found = {}   # name -> (path, release, mtime)
+    if tree is None and include_repo_build:
+        tree = ROOT
+    owned = {name for name in MODULE_REFS_NOT_IN_IMAGE
+             if tree is not None and (Path(tree) / "src" / name / f"{name}.csproj").is_file()}
 
     def consider(dll, release):
         n = os.path.basename(dll)
@@ -1065,10 +1092,11 @@ def discover_module_refs(search_roots, include_repo_build: bool = True, plugins_
             found[n] = (dll, release, mt)
 
     # This repo's own build output first — the three projects live in src/ here.
-    if include_repo_build:
+    if include_repo_build or tree is not None:
+        own_root = Path(tree) if tree is not None else ROOT
         for name in MODULE_REFS_NOT_IN_IMAGE:
             for cfg in ("Release", "Debug"):
-                for dll in glob.glob(str(ROOT / "src" / name / "bin" / cfg / TARGET_FRAMEWORK / f"{name}.dll")):
+                for dll in glob.glob(str(own_root / "src" / name / "bin" / cfg / TARGET_FRAMEWORK / f"{name}.dll")):
                     consider(dll, cfg == "Release")
     # …and the sibling MeshWeaver.Plugins checkout, where these projects now live. `plugins_roots`
     # overrides the candidates (the self-test passes its fixture, so no host build can leak in).
@@ -1076,6 +1104,8 @@ def discover_module_refs(search_roots, include_repo_build: bool = True, plugins_
         plugins_roots = sibling_plugins_checkouts() if include_repo_build else []
     for base in plugins_roots:
         for name in MODULE_REFS_NOT_IN_IMAGE:
+            if name in owned:
+                continue                   # the tree under test builds it: a sibling's copy is another tree
             for cfg in ("Release", "Debug"):
                 for dll in glob.glob(str(Path(base) / "src" / name / "bin" / cfg / TARGET_FRAMEWORK / f"{name}.dll")):
                     consider(dll, cfg == "Release")
@@ -1087,10 +1117,28 @@ def discover_module_refs(search_roots, include_repo_build: bool = True, plugins_
         for name in MODULE_REFS_NOT_IN_IMAGE:
             for dll in glob.glob(str(root / f"{name}.dll")):
                 consider(dll, True)
+            if name in owned:
+                continue                   # a flat dir is an artifact set; a bin under it is someone's build
             for cfg in ("Release", "Debug"):
                 for dll in glob.glob(str(root / "**" / "bin" / cfg / TARGET_FRAMEWORK / f"{name}.dll"),
                                      recursive=True):
                     consider(dll, cfg == "Release")
+    # An owned module's own build must not be older than its sources (a flat artifact is exempt: it
+    # carries no source to compare against, and CI builds it from this very tree).
+    for name in sorted(owned):
+        own_bin = (Path(tree) / "src" / name / "bin").resolve()
+        hit = found.get(f"{name}.dll")
+        if hit is None:
+            if isinstance(stale, dict):
+                stale[f"{name}.dll"] = f"the tree under test owns src/{name} but has no build of it"
+            continue
+        if Path(hit[0]).resolve().is_relative_to(own_bin):
+            newest = _newest_source_mtime(Path(tree) / "src" / name)
+            if hit[2] < newest:
+                del found[f"{name}.dll"]
+                if isinstance(stale, dict):
+                    stale[f"{name}.dll"] = (f"{hit[0]} is older than the newest source under src/{name} "
+                                            "— rebuild it")
     # Absolutize — these become <HintPath>s in a csproj that `dotnet build` runs from a TEMP dir.
     return {n: os.path.abspath(p) for n, (p, _, _) in found.items()}
 
@@ -2592,6 +2640,7 @@ def _self_test() -> int:
     _self_test_exit_codes(failures)
     _self_test_parallel(failures)
     _self_test_no_temp_leak(failures)
+    _self_test_owned_module_refs(failures)
     _self_test_verdict_cache(failures)
     _self_test_upstream_sources(failures)
     _self_test_case_exact_namespace(failures)
@@ -2754,6 +2803,62 @@ def _self_test_upstream_sources(failures: list) -> None:
     check("a type without unresolved specs keeps its verdict", result["Uw/Other"] == ("ok", []))
     verdict = evaluate_gate(result, {}, {"Uw/Sub": frozenset(), "Uw/Other": frozenset()})
     check(f"the gate reports it as a NEW break, got {verdict['new_breaks']}", verdict["new_breaks"] == ["Uw/Sub"])
+
+
+def _self_test_owned_module_refs(failures: list) -> None:
+    """MeshWeaver#9677: a module the tree under test OWNS is taken from that tree's own, current build
+    (or a flat artifact dir) and never from a sibling checkout — a missing or stale own build is left
+    out and named, so the missing-module refusal fires instead of a false red against old code."""
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        tree, sib, flat = base / "worktree", base / "MeshWeaver.Plugins", base / "flat"
+        name = "MeshWeaver.AI"
+        proj = tree / "src" / name
+        proj.mkdir(parents=True)
+        (proj / f"{name}.csproj").write_text("<Project />")
+        (proj / "Agent.cs").write_text("class A {}")
+        sib_bin = sib / "src" / name / "bin" / "Release" / TARGET_FRAMEWORK
+        sib_bin.mkdir(parents=True)
+        (sib_bin / f"{name}.dll").write_bytes(b"")
+        os.utime(proj / "Agent.cs", (1_000_000, 1_000_000))
+        os.utime(proj / f"{name}.csproj", (1_000_000, 1_000_000))
+        os.utime(sib_bin / f"{name}.dll", (2_000_000, 2_000_000))   # the sibling copy is NEWER than the source
+
+        def run(**kw):
+            stale: dict = {}
+            got = discover_module_refs([], include_repo_build=False, plugins_roots=[sib], stale=stale, **kw)
+            return got.get(f"{name}.dll"), stale.get(f"{name}.dll", "")
+
+        # NEGATIVE CONTROL: no tree owns the module -> the sibling's build is taken (unchanged behaviour).
+        got, _ = run()
+        if got != os.path.abspath(sib_bin / f"{name}.dll"):
+            failures.append(f"  owned-module refs: with no owning tree the sibling build must be taken, got {got}")
+        # The tree owns it and has NO build -> nothing is taken, and the reason is named.
+        got, why = run(tree=tree)
+        if got is not None or "no build" not in why:
+            failures.append(f"  owned-module refs: a sibling copy stood in for the tree's missing build ({got!r}, {why!r})")
+        # The tree's own build is current -> it is taken over the (newer) sibling copy.
+        own_bin = proj / "bin" / "Debug" / TARGET_FRAMEWORK
+        own_bin.mkdir(parents=True)
+        (own_bin / f"{name}.dll").write_bytes(b"")
+        os.utime(own_bin / f"{name}.dll", (1_500_000, 1_500_000))
+        got, why = run(tree=tree)
+        if got != os.path.abspath(own_bin / f"{name}.dll") or why:
+            failures.append(f"  owned-module refs: the tree's current own build was not taken ({got!r}, {why!r})")
+        # A source newer than the own build -> STALE: left out, named.
+        os.utime(proj / "Agent.cs", (1_800_000, 1_800_000))
+        got, why = run(tree=tree)
+        if got is not None or "older than the newest source" not in why:
+            failures.append(f"  owned-module refs: a stale own build was used ({got!r}, {why!r})")
+        # A flat artifact dir (CI's module bundles) still supplies an owned module.
+        flat.mkdir()
+        (flat / f"{name}.dll").write_bytes(b"")
+        stale2: dict = {}
+        got = discover_module_refs([str(flat)], include_repo_build=False, plugins_roots=[sib], tree=tree,
+                                   stale=stale2).get(f"{name}.dll")
+        if got != os.path.abspath(flat / f"{name}.dll"):
+            failures.append(f"  owned-module refs: a flat artifact dir must still supply an owned module, got {got!r}")
 
 
 def _self_test_no_temp_leak(failures: list) -> None:
@@ -3435,11 +3540,15 @@ def main() -> int:
     # bundles into the flat --refs dir; locally they come from src/<Module>/bin. Either way they
     # must be PRESENT, because their absence does not look like an absence — it looks like fifteen
     # NodeTypes breaking (see MODULE_REFS_NOT_IN_IMAGE). Refuse with the real cause instead.
-    module_refs = discover_module_refs(ref_roots)
+    module_stale: dict = {}
+    module_refs = discover_module_refs(ref_roots, stale=module_stale)
     for name, path in module_refs.items():
         refs.setdefault(name, path)   # never clobber a copy the reference set already carries
     missing_modules = [m for m in MODULE_REFS_NOT_IN_IMAGE if f"{m}.dll" not in refs]
     if missing_modules:
+        for m in missing_modules:
+            if f"{m}.dll" in module_stale:
+                print(f"  {m}.dll: {module_stale[f'{m}.dll']} (no sibling checkout's copy is used for it)")
         print("\nerror: the reference set is missing "
               f"{len(missing_modules)} module assembl{'y' if len(missing_modules) == 1 else 'ies'} "
               "that the platform image no longer ships:\n"
