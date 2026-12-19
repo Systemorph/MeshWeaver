@@ -126,9 +126,9 @@ public class AStandingModuleSetRefusalIsLoggedOncePerChangeTest : IDisposable
         (await Refuse(landing, Ai, ContentOnly("Essentials", "AI@^4.13.0"))).Repeat.Should().BeFalse();
         Count(Refused, LogLevel.Error).Should().Be(2, "a changed requirement is news");
 
-        // The refusal clears (a judged pass with nothing unmet) …
-        await landing.ProposeCheckedModuleSet([Ai]).Timeout(TestTimeouts.Convergence)
-            .Await(TestContext.Current.CancellationToken);
+        // The refusal clears (a pass that JUDGED Essentials and found its floor met) …
+        await landing.ProposeCheckedModuleSet([Ai, ContentOnly("Essentials", "AI@^4.0.0")])
+            .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
         // … and returns: news again.
         (await Refuse(landing, Ai, ContentOnly("Essentials", "AI@^4.12.0"))).Repeat.Should().BeFalse();
         Count(Refused, LogLevel.Error).Should().Be(3, "a refusal that cleared and came back is reported again");
@@ -147,6 +147,27 @@ public class AStandingModuleSetRefusalIsLoggedOncePerChangeTest : IDisposable
 
         (await Refuse(landing, Ai, essentials)).Repeat.Should().BeTrue();
         Count(Refused, LogLevel.Error).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task ALaneThatDidNotJudgeTheDependent_DoesNotMakeItsRefusalNewsAgain()
+    {
+        // Review of #9765: two lanes judge slightly different record sets. A pass that never judged
+        // Essentials (its record absent from that read) proposes clean — and says nothing about
+        // whether Essentials' refusal still stands, so the next refusal of it is still a repeat.
+        using var landing = new ModuleLandingService(log, root);
+        await Land(landing, AiModule, "AI", "4.0.13");
+        var essentials = ContentOnly("Essentials", "AI@^4.12.0");
+        await Refuse(landing, Ai, essentials);
+
+        for (var wave = 0; wave < 3; wave++)
+        {
+            await landing.ProposeCheckedModuleSet([Ai]).Timeout(TestTimeouts.Convergence)
+                .Await(TestContext.Current.CancellationToken);
+            (await Refuse(landing, Ai, essentials)).Repeat.Should().BeTrue(
+                "a lane that did not judge Essentials cannot have seen its refusal clear");
+        }
+        Count(Refused, LogLevel.Error).Should().Be(1, "alternating lanes must not re-arm the Error every other wave");
     }
 
     [Fact]

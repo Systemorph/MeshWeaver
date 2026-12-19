@@ -18,8 +18,8 @@ namespace MeshWeaver.PluginCatalog;
 /// <para><b>The key</b> is the refusal's own sentence (<see cref="UnmetDependencyFloor.Describe"/>
 /// names both packages and both versions) plus the platform identity the replica runs. A refusal
 /// whose dependent, requirement, loaded build or platform moved is a new key and is reported at the
-/// original level again. A judged pass in which the family has nothing standing clears it, so a
-/// refusal that cleared and later returns is reported again too.</para>
+/// original level again. A pass that judged the dependent and no longer finds the fact retires it,
+/// so a refusal that cleared and later returns is reported again too.</para>
 ///
 /// <para>An INSTANCE owned by the landing service (its lifetime is the mesh's; no static state).</para>
 /// </summary>
@@ -32,38 +32,61 @@ internal sealed class ModuleSetRefusalLogMemo
     public const string HoldBack = "hold-back";
 
     private readonly object gate = new();
-    private ImmutableDictionary<string, ImmutableHashSet<string>> reported =
-        ImmutableDictionary<string, ImmutableHashSet<string>>.Empty;
+
+    /// <summary>Per family: every reported key and the dependent package it speaks about.</summary>
+    private ImmutableDictionary<string, ImmutableDictionary<string, string>> reported =
+        ImmutableDictionary<string, ImmutableDictionary<string, string>>.Empty;
 
     /// <summary>
-    /// Adds <paramref name="keys"/> to what the family has reported and answers which of them are
-    /// news. A key stays reported until <see cref="Clear"/> — so two lanes that judge slightly different
-    /// record sets (with and without the selection about to install) cannot make one fact news on
-    /// every other wave.
+    /// Adds <paramref name="facts"/> to what the family has reported and answers which keys are news.
+    /// A key stays reported until a pass that JUDGED its dependent no longer finds it
+    /// (<see cref="Retire"/>).
     /// </summary>
     /// <param name="family">The family (<see cref="Refusal"/> or <see cref="HoldBack"/>).</param>
-    /// <param name="keys">This pass's keys.</param>
+    /// <param name="facts">This pass's facts: the key and the dependent package it speaks about.</param>
     /// <returns>The keys that are news.</returns>
-    public ImmutableHashSet<string> Advance(string family, IEnumerable<string> keys)
+    public ImmutableHashSet<string> Advance(string family, IEnumerable<(string Key, string Dependent)> facts)
     {
-        var current = keys.ToImmutableHashSet(StringComparer.Ordinal);
         lock (gate)
         {
-            var previous = reported.GetValueOrDefault(family) ?? ImmutableHashSet<string>.Empty;
-            var news = current.Except(previous);
-            if (!news.IsEmpty)
-                reported = reported.SetItem(family, previous.Union(news));
-            return news;
+            var previous = reported.GetValueOrDefault(family) ?? ImmutableDictionary<string, string>.Empty;
+            var news = ImmutableHashSet.CreateBuilder<string>(StringComparer.Ordinal);
+            var next = previous;
+            foreach (var (key, dependent) in facts)
+            {
+                if (next.ContainsKey(key))
+                    continue;
+                news.Add(key);
+                next = next.SetItem(key, dependent);
+            }
+            if (!ReferenceEquals(next, previous))
+                reported = reported.SetItem(family, next);
+            return news.ToImmutable();
         }
     }
 
-    /// <summary>Forgets what the family reported: a judged pass found nothing of it standing, so the
-    /// next refusal of it — even the same fact returning — is news again.</summary>
+    /// <summary>
+    /// Forgets the family's keys about a dependent THIS pass judged (<paramref name="judgedDependents"/>)
+    /// that the pass no longer found standing (<paramref name="standing"/>): that refusal cleared, so
+    /// its return is news again. 🚨 Only JUDGED dependents retire — two lanes judge slightly different
+    /// record sets (with and without the selection about to install; an eventually consistent record
+    /// read), and a lane that did not judge a dependent says nothing about whether its refusal still
+    /// stands. Clearing the whole family there re-armed the Error on every other wave.
+    /// </summary>
     /// <param name="family">The family.</param>
-    public void Clear(string family)
+    /// <param name="judgedDependents">The package ids whose records this pass judged.</param>
+    /// <param name="standing">The family's keys this pass found standing.</param>
+    public void Retire(string family, IReadOnlySet<string> judgedDependents, IReadOnlySet<string> standing)
     {
         lock (gate)
-            reported = reported.Remove(family);
+        {
+            if (!reported.TryGetValue(family, out var previous))
+                return;
+            var next = previous.RemoveRange(previous
+                .Where(kv => judgedDependents.Contains(kv.Value) && !standing.Contains(kv.Key))
+                .Select(kv => kv.Key));
+            reported = next.IsEmpty ? reported.Remove(family) : reported.SetItem(family, next);
+        }
     }
 
     /// <summary>The level a line is logged at: <paramref name="first"/> when it is news, Debug when the

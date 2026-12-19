@@ -351,8 +351,9 @@ lines a day on one instance's three pods. The landing service remembers each ref
 and the platform identity (`ModuleSetRefusalLogMemo`): the first sighting is logged at Error, the
 same fact on later waves at Debug, and the fault it throws (`ModuleSetRefusedException.Repeat`)
 lets the callers log their own line at Debug too. A new dependent, requirement, loaded build or
-platform is news again, and so is a refusal that cleared (a judged pass with nothing unmet) and came
-back. Hold-backs follow the same rule at Warning. The refusal itself is unchanged.
+platform is news again, and so is a refusal that cleared and came back — "cleared" meaning a pass
+that JUDGED that dependent's record no longer finds it (a lane whose record read did not include the
+dependent says nothing about it, and the unchecked registry-publish proposal judges nothing). Hold-backs follow the same rule at Warning. The refusal itself is unchanged.
 
 🚨 **A dependent that lands a module of its own HOLDS ITSELF BACK; it does not refuse the wave
 (2026-11-23).** Measured on the control instance: OpenAI's record required `AI@^4.1.0` while the
