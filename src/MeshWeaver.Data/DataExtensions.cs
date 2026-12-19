@@ -4557,9 +4557,23 @@ public static class DataExtensions
         if (string.IsNullOrEmpty(remainingPath))
             return ListCollectionItems(hub, DefaultContentCollectionName, "/");
 
+        // 🛡️ A remainder that escapes the content root is never a content key (review of #9645).
+        // It answers exactly as an absent key does.
+        if (EscapesContentRoot(remainingPath))
+            return Observable.Return(new GetDataResponse(null, 0)
+            {
+                Error = $"File '{remainingPath}' not found in collection '{DefaultContentCollectionName}'"
+            });
+
         var slashIndex = remainingPath.IndexOf('/');
 
-        // Single segment: a file in the default "content" collection, or the name of a collection to list.
+        // Single segment: a file in the default "content" collection, the name of a collection to list,
+        // or a FOLDER at the root of the default collection (#9535). The folder arm comes LAST, so it
+        // only ever turns a former "not found" into a listing: it never shadows a file or a named
+        // collection. It accepts a NON-EMPTY listing only — a blob store has no folders, so an absent
+        // prefix lists empty, and that must still answer "not found" rather than an empty folder.
+        // The price, deliberately paid: an EXISTING but empty directory on a file-backed store
+        // (FileSystem) answers "not found" here too, since an empty listing cannot tell the two apart.
         if (slashIndex < 0)
         {
             var single = remainingPath;
@@ -4567,7 +4581,13 @@ public static class DataExtensions
                 .SelectMany(fileResult => fileResult.Error == null
                     ? Observable.Return(fileResult)
                     : ListCollectionItems(hub, single, "/")
-                        .Select(listResult => listResult.Error == null ? listResult : fileResult));
+                        .SelectMany(listResult => listResult.Error == null
+                            ? Observable.Return(listResult)
+                            : ListCollectionItems(hub, DefaultContentCollectionName, "/" + single)
+                                .Select(folderResult => folderResult.Error == null
+                                    && folderResult.Data is System.Collections.ICollection { Count: > 0 }
+                                        ? folderResult
+                                        : fileResult)));
         }
 
         var (namedCollection, namedFile) = SplitContentCollectionSegment(remainingPath, slashIndex);
@@ -4578,6 +4598,32 @@ public static class DataExtensions
                 ? Observable.Return(defaultResult)
                 : ReadFileOrListFolder(hub, namedCollection, namedFile, numberOfRows)
                     .Select(namedResult => namedResult.Error == null ? namedResult : defaultResult));
+    }
+
+    /// <summary>
+    /// 🛡️ Whether a content remainder would make a store that combines it onto its root (FileSystem:
+    /// <c>Path.Combine(basePath, path.TrimStart('/'))</c>) read or list OUTSIDE the collection (review of
+    /// #9645). Two shapes do: a <c>.</c> or <c>..</c> segment (<c>content/..</c> listed the parent of the
+    /// content root through the folder arm), and a segment that is a ROOT — a drive (<c>C:</c>,
+    /// <c>C:\Windows</c>) or a UNC/backslash root (<c>\\server\share</c>) — which <c>Path.Combine</c>
+    /// returns verbatim on Windows, discarding the base. A backslash is a separator to <c>Path.Combine</c>
+    /// on Windows and a store may percent-decode, so the DECODED remainder is judged, split on either
+    /// separator; and the rooted shapes are matched literally rather than by <c>Path.IsPathRooted</c>, so
+    /// the answer is the same on every OS the mesh runs on.
+    /// </summary>
+    internal static bool EscapesContentRoot(string remainingPath)
+    {
+        var decoded = Uri.UnescapeDataString(remainingPath);
+        // Windows strips TRAILING spaces and dots from every path component, so '.. ', '. .' and
+        // '...' resolve as '..', '.' or an empty component there: any segment made only of dots and
+        // spaces (with at least one dot) is a dot segment on some OS the mesh runs on.
+        if (decoded.Split('/', '\\').Any(segment => segment.Contains('.') && segment.TrimEnd(' ', '.').Length == 0))
+            return true;
+        // Every '/'-segment is a path a store may combine onto its root (the whole remainder, or the
+        // file after a named collection), so a root at the start of ANY of them escapes.
+        return decoded.Split('/').Any(segment =>
+            segment.StartsWith('\\')
+            || (segment.Length >= 2 && char.IsAsciiLetter(segment[0]) && segment[1] == ':'));
     }
 
     /// <summary>
