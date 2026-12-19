@@ -1349,7 +1349,7 @@ internal class MeshNodeCompilationService(
                     return (Owner: owner,
                         IsCellSurface: ownerNode.ContentAs<NodeTypeDefinition>(JsonOptions)?.CellSurface == true);
                 }))
-            .Merge()
+            .MergeInline()
             .Where(t => t.IsCellSurface)
             .ToList()
             .SelectMany(violations =>

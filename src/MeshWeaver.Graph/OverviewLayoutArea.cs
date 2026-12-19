@@ -386,7 +386,7 @@ public static class OverviewLayoutArea
         return Controls.Stack
             .WithView((h, ctx) =>
                 editStateStream
-                    .StartWith(false)
+                    .StartWithInline(false)
                     .DistinctUntilChanged()
                     .Select(isEditing =>
                         isEditing && canEdit
@@ -424,7 +424,7 @@ public static class OverviewLayoutArea
         return Controls.Stack
             .WithView((h, ctx) =>
                 editStateStream
-                    .StartWith(false)
+                    .StartWithInline(false)
                     .DistinctUntilChanged()
                     .Select(isEditing => isEditing && canEdit
                         ? BuildTitleEditView(h, nodePath, editStateId)

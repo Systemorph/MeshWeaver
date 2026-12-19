@@ -217,8 +217,14 @@ fallback clock keys on the PULL REQUEST's creation, not the head.
 **The required verdict agrees (Plugins #3044).** `Automatic review answered` now consults the same
 `generated_only` rule. For a generated-only App pull request, condition 1 ("the review landed") is
 NOT OWED once a TERMINAL signal says that no review is coming. The log then says
-`NOT OWED: … — nothing to review (generated_only)`. There are two such signals:
+`NOT OWED: … — nothing to review (generated_only)`. There are three such signals:
 - the reviewer's REFUSAL;
+- the steward's own exemption on the head: an `internal-review` run of the reviewer's App, `success`,
+  titled `Generated files only — no review owed` (Plugins `GeneratedOnlyPullRequest`). The reviewer has
+  decided it will not review, so the verdict is green at the first read. It counts only together with
+  this gate's own `generated_only` read, never on the title alone, and it is never a review (it does not
+  carry). Measured before this (Plugins#7778): floor stamp #6721 carried that run 7 s after it opened,
+  and the context still sat the full 15-minute review wait;
 - no automatic review requested at all `GENERATED_SETTLE_MINUTES` (10) after the pull request
   opened. The automatic review is requested at open, and it does not reach the App's own pull
   requests. Measured on Plugins settle #3191: no requested reviewer and no review 20 minutes in, so a

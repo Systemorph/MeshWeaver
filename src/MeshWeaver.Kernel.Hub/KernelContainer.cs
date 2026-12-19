@@ -123,7 +123,7 @@ public class KernelContainer(IServiceProvider serviceProvider)
                         // the kernel view has "no opinion" until its own area dictionary
                         // actually owns the requested area; the script's control still
                         // flows the moment it lands in the dictionary.
-                        .StartWith((UiControl?)null)
+                        .StartWithInline((UiControl?)null)
                 )
             )
             .WithServices(services => services.AddScoped(CreateAreaStream))

@@ -76,7 +76,7 @@ internal sealed class UiContributionFileActions : IFileActionSource
                             onUndetermined?.Invoke(address, reason);
                     })
                     .Select(outcome => outcome.IsGranted)
-                    .StartWith(false))
+                    .StartWithInline(false))
             .ToList();
         return verdicts.CombineLatest()
             .Select(granted => (IReadOnlyList<UiContributionProjection.FileActionEntry>)

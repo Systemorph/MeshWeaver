@@ -485,7 +485,7 @@ public static class NotificationService
                     .ToList();
                 return legs.Count == 0
                     ? Observable.Return(ImmutableList<NotificationChannelResult>.Empty)
-                    : legs.Merge().ToList().Select(results => results.ToImmutableList());
+                    : legs.MergeInline().ToList().Select(results => results.ToImmutableList());
             }));
     }
 
@@ -558,7 +558,7 @@ public static class NotificationService
                         return Observable.Return(NotificationChannelResult.Skipped(channel,
                             $"{d.GetType().Name} failed — {ex.Message}"));
                     }))
-                .Merge()
+                .MergeInline()
                 .ToList()
                 // Several deliverers for one channel: delivered when ANY delivered.
                 .Select(results => results.FirstOrDefault(r => r.Delivered)

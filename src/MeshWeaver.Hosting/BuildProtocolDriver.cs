@@ -659,7 +659,7 @@ public static class BuildProtocolDriver
         var go = mesh.ReadBuildGo(fingerprint, logger)
             .Where(g => g is not null)
             .Select(g => g!)
-            .Merge(mesh.ObserveBuildGo(fingerprint))
+            .MergeInline(mesh.ObserveBuildGo(fingerprint))
             .Select(g => (Go: (BuildGo?)g, Granted: false));
 
         // Door 2 — the build fell free and the arbiter granted it to us. Re-subscribing here also
@@ -678,7 +678,7 @@ public static class BuildProtocolDriver
             .Take(1)
             .Select(state => (Go: GoOn(state, fingerprint), Granted: true));
 
-        return go.Merge(granted)
+        return go.MergeInline(granted)
             .Take(1)
             .SelectMany(end => end.Granted
                 ? OnGranted(mesh, holder, fingerprint, end.Go, definitions, store, bake, logger)

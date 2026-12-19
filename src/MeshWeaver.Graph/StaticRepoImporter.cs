@@ -2788,7 +2788,7 @@ public static class StaticRepoImporter
             .ToArray();
         return leaves.Length == 0
             ? Observable.Return(System.Reactive.Unit.Default)
-            : Observable.Merge(leaves).ToList().Select(_ => System.Reactive.Unit.Default);
+            : InlineRxOperators.MergeInline(leaves).ToList().Select(_ => System.Reactive.Unit.Default);
     }
 
     /// <summary>

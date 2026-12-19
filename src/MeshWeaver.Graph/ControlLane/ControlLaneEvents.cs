@@ -208,11 +208,38 @@ public static class ControlLaneEvents
                     .Timeout(MeshReading.DefaultBudget)
                     .Select(_ => new ControlLaneReceipt(ControlLaneVerdict.Accepted, null, evt.EventId));
             })
-            .Catch((Exception ex) => Observable.Return(ex.IsNodeAlreadyExists()
-                ? new ControlLaneReceipt(ControlLaneVerdict.Replayed, $"event {evt.EventId} was already received — a forwarded event is single use", evt.EventId)
-                : new ControlLaneReceipt(ControlLaneVerdict.Refused,
-                    $"the event could not be stored ({ex.GetType().Name}: {ex.Message})", evt.EventId)));
+            .Catch((Exception ex) => Observable.Return(ReceiptForStoreFault(ex, evt.EventId)));
     }
+
+    /// <summary>
+    /// The receipt for a store that FAULTED: a replay for an inbox node that already exists; an
+    /// <see cref="ControlLaneVerdict.Unavailable"/> when the create reached no verdict — nothing refused
+    /// the event and whether it lands later is unknown, so the sender retries rather than reading a 422
+    /// (#9540); a refusal otherwise. Pure.
+    ///
+    /// <para>A stall arrives in TWO shapes, and both are matched. The create HANDLER answers its own
+    /// stalled verdict (and a write withdrawn from a congested lane, and an unreachable store) as a
+    /// failed response typed <see cref="NodeCreationRejectionReason.Unavailable"/>, which the create
+    /// surface throws as an <see cref="InvalidOperationException"/> carrying that reason on
+    /// <see cref="Exception.Data"/> (<see cref="NodeCreationFailure.ToException(CreateNodeResponse, string)"/>)
+    /// — NOT as a <see cref="TimeoutException"/>. Only when no response arrives at all does this
+    /// store's own bound fire, and that one is a <see cref="TimeoutException"/>.</para>
+    /// </summary>
+    /// <param name="ex">The fault.</param>
+    /// <param name="eventId">The event's id.</param>
+    public static ControlLaneReceipt ReceiptForStoreFault(Exception ex, string eventId) =>
+        ex.IsNodeAlreadyExists()
+            ? new ControlLaneReceipt(ControlLaneVerdict.Replayed, $"event {eventId} was already received — a forwarded event is single use", eventId)
+            : IsUnavailable(ex)
+                ? new ControlLaneReceipt(ControlLaneVerdict.Unavailable,
+                    $"the event's store reached no verdict in time ({ex.Message}); nothing refused it — retry", eventId)
+                : new ControlLaneReceipt(ControlLaneVerdict.Refused,
+                    $"the event could not be stored ({ex.GetType().Name}: {ex.Message})", eventId);
+
+    // Typed first (the handler's own answer), then the bound that fired when no answer arrived.
+    private static bool IsUnavailable(Exception ex) =>
+        ex.Data[NodeCreationFailure.RejectionReasonKey] is NodeCreationRejectionReason.Unavailable
+        || ex is TimeoutException;
 
     /// <summary>
     /// The listing that establishes whether <paramref name="target"/> exists: its parent's

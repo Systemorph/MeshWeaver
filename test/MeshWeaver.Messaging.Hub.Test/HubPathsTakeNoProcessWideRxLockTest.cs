@@ -25,6 +25,7 @@ namespace MeshWeaver.Messaging.Hub.Test;
 /// lock is released. The negative control is Rx's own <c>StartWith</c>, which must NOT complete while the
 /// lock is held, so a green run cannot come from a hold that did not take effect.</para>
 /// </summary>
+[Collection(nameof(RxSystemClockLockHolders))]
 public class HubPathsTakeNoProcessWideRxLockTest(ITestOutputHelper output) : HubTestBase(output)
 {
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(20);

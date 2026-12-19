@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Compiler;
 
@@ -494,8 +495,8 @@ public static class NodeCompileShaping
         IObservable<SourceSnapshot> directProbe,
         IObservable<SourceSnapshot> cachedFirst)
         => directProbe
-            .Merge(cachedFirst)
-            .Publish(shared => Observable.Merge(
+            .MergeInline(cachedFirst)
+            .Publish(shared => InlineRxOperators.MergeInline(
                 // A real set — wins the instant it arrives, from either leg.
                 shared.Where(static s => s.IsEstablished && s.Sources.Count > 0),
                 // "I could not read the sources" — consulted only once BOTH legs have had

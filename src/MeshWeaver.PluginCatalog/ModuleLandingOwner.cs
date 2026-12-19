@@ -376,7 +376,7 @@ public static class ModuleLandingOwner
             () => workspace.GetMeshNodeStream()
                 .Select(node => Head(node, options))
                 .DistinctUntilChanged()
-                .Merge(unanswered.Take(1).SelectMany(ex => Observable.Throw<OperationHead>(ex))),
+                .MergeInline(unanswered.Take(1).SelectMany(ex => Observable.Throw<OperationHead>(ex))),
             head =>
             {
                 if (head.ExecutingKey is { } key && head.Executing is { } operation)

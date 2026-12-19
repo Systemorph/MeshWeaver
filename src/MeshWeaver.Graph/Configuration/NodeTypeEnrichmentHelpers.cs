@@ -1100,7 +1100,7 @@ internal static class NodeTypeEnrichmentHelpers
         // `Observed` is false only for the synthetic StartWith arm: nothing has been READ yet.
         var inFlightLevel = typeStream
             .Select(t => (Node: t, InFlight: IsCompileInFlight(t, opts), Observed: true))
-            .StartWith((Node: (MeshNode)null!, InFlight: false, Observed: false)) // armed from subscribe (Phase A)
+            .StartWithInline((Node: (MeshNode)null!, InFlight: false, Observed: false)) // armed from subscribe (Phase A)
             // only transitions restart/cancel the budget — and the FIRST read is one (see below)
             .DistinctUntilChanged(x => (x.InFlight, x.Observed));
 
@@ -1148,7 +1148,7 @@ internal static class NodeTypeEnrichmentHelpers
         // The deadline timer never emits OnNext (only OnError), so the values flowing through
         // Merge are the settled node and the grace-elapsed in-flight node. Take(1) then
         // unsubscribes the still-armed timers on the happy path.
-        return settled.Merge(noProgressDeadline).Merge(inFlightOverlay).Take(1);
+        return settled.MergeInline(noProgressDeadline).MergeInline(inFlightOverlay).Take(1);
     }
 
     /// <summary>
@@ -3279,8 +3279,8 @@ internal static class NodeTypeEnrichmentHelpers
 
         var healed = 0;
         var heal = advanced
-            .Merge(graced)
-            .Merge(reEvaluated)
+            .MergeInline(graced)
+            .MergeInline(reEvaluated)
             .Take(1)
             // Spacing, not suppression: the heal signal is DEFERRED to the budget's earliest
             // instant, never dropped. A first heal is un-delayed; a pair that keeps re-overlaying
@@ -3830,7 +3830,7 @@ internal static class NodeTypeEnrichmentHelpers
             return withOverview.WithView(
                 ctx => !withOverview.HasNamedRenderer(ctx.Area),
                 (host, ctx) => Progress(host, RedirectTarget(ctx.Area))
-                    .StartWith((UiControl?)null));
+                    .StartWithInline((UiControl?)null));
 
             string RedirectTarget(string? area) => string.IsNullOrEmpty(area)
                 ? $"/{instancePath}"

@@ -476,7 +476,7 @@ public static class DataExtensions
             sub.Dispose();
         }
 
-        sub.Disposable = Observable.Merge(hubAddedSignals)
+        sub.Disposable = InlineRxOperators.MergeInline(hubAddedSignals)
             .Where(h => (h.Address with { Host = null }).Equals(syncTargetNoHost))
             .Take(1)
             .Timeout(grace)
