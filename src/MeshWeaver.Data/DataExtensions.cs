@@ -4614,7 +4614,10 @@ public static class DataExtensions
     internal static bool EscapesContentRoot(string remainingPath)
     {
         var decoded = Uri.UnescapeDataString(remainingPath);
-        if (decoded.Split('/', '\\').Any(segment => segment is "." or ".."))
+        // Windows strips TRAILING spaces and dots from every path component, so '.. ', '. .' and
+        // '...' resolve as '..', '.' or an empty component there: any segment made only of dots and
+        // spaces (with at least one dot) is a dot segment on some OS the mesh runs on.
+        if (decoded.Split('/', '\\').Any(segment => segment.Contains('.') && segment.TrimEnd(' ', '.').Length == 0))
             return true;
         // Every '/'-segment is a path a store may combine onto its root (the whole remainder, or the
         // file after a named collection), so a root at the start of ANY of them escapes.

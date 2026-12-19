@@ -16,6 +16,11 @@ public class ContentRemainderEscapesRootTest
     [InlineData("reports/../..")]
     [InlineData("reports\\..\\..")]
     [InlineData("%2e%2e")]
+    [InlineData("..%20")]
+    [InlineData(".. ")]
+    [InlineData("...")]
+    [InlineData(". .")]
+    [InlineData("reports/.. /secrets")]
     [InlineData("C:")]
     [InlineData("C:\\Windows")]
     [InlineData("c:/Windows")]
@@ -34,6 +39,8 @@ public class ContentRemainderEscapesRootTest
     [InlineData("collection@partition/file.md")]
     [InlineData("notes..md")]
     [InlineData(".hidden")]
+    [InlineData("my notes.md")]
+    [InlineData("v1.. ")]
     [InlineData("2024-01-01T10:00.md")]
     public void AnOrdinaryKey_DoesNotEscape(string remainder)
         => DataExtensions.EscapesContentRoot(remainder).Should().BeFalse();
