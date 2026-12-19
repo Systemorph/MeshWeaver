@@ -557,7 +557,7 @@ public sealed class InstanceRebootAgent
                 .Select(change => (change.Path, Committed: change.Version));
         var open = started.SelectMany(_ => OpenRequests(meshHub)).SelectMany(paths => paths)
             .Select(path => (Path: path, Committed: 0L));
-        meshHub.RegisterForDisposal(started.SelectMany(_ => heard).Merge(open)
+        meshHub.RegisterForDisposal(started.SelectMany(_ => heard).MergeInline(open)
             .Select(heardOf => Handle(meshHub, heardOf.Path, heardOf.Committed)
                 .Catch((Exception ex) =>
                 {
@@ -729,7 +729,7 @@ public sealed class NodeTypeBakeRebootCheck : IInstanceRebootCheck
         if (state is null)
             return Observable.Return(InstanceReboot.CheckOf(Name, InstanceRebootCheckOutcome.NotMeasured,
                 RebootText.Of("reboot.check.notRegistered", ("component", nameof(NodeTypeBakeGateState)))));
-        return Observable.Interval(SettlePoll).StartWith(0L)
+        return Observable.Interval(SettlePoll).StartWithInline(0L)
             .Select(_ => state.Phase)
             .Where(phase => phase is not (BakePhase.NotStarted or BakePhase.Running))
             .Take(1)

@@ -106,7 +106,7 @@ internal static class NodeTypeDataModelAreas
         return stream
             .Select(change => change.Value.As<SchemaInfo>(host.Hub.JsonSerializerOptions))
             .Select(info => (UiControl?)Controls.Markdown(RenderSchemaMarkdown(info, typeName, host.Hub.Address.Path, locale)))
-            .StartWith(Controls.Body(host.Localize("ui.resolvingDataModel"))
+            .StartWithInline(Controls.Body(host.Localize("ui.resolvingDataModel"))
                 .WithStyle("color: var(--neutral-foreground-hint); font-style: italic; padding: 8px 0;"));
     }
 
@@ -232,7 +232,7 @@ internal static class NodeTypeDataModelAreas
             .WithView(
                 (h, c) => GetInstanceModelStream(host)
                     .Select(model => RenderOverviewBody(model, linkBase))
-                    .StartWith(Controls.Body(host.Localize("ui.resolvingDataModel"))
+                    .StartWithInline(Controls.Body(host.Localize("ui.resolvingDataModel"))
                         .WithStyle("color: var(--neutral-foreground-hint); font-style: italic; padding: 8px 0;")),
                 "DataModelSection");
     }

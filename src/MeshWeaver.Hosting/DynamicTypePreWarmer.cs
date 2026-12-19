@@ -2169,7 +2169,7 @@ public static class DynamicTypePreWarmer
                                     return Observable.Empty<PreWarmOutcome>();
                                 });
 
-                            return Observable.Merge(settled, trigger).Take(1);
+                            return InlineRxOperators.MergeInline(settled, trigger).Take(1);
                         });
                 })
             .Catch<PreWarmOutcome, Exception>(ex => Observable.Return(
@@ -2546,7 +2546,7 @@ public static class DynamicTypePreWarmer
                             // Whichever witness answers first. The local one needs no freshness
                             // heuristic — the compile happened here, after this subscription, so
                             // it cannot be a replayed older success the way a record read can.
-                            .Merge(localBuilds is null
+                            .MergeInline(localBuilds is null
                                 ? Observable.Never<string>()
                                 : localBuilds.Built
                                     .Where(p => string.Equals(
@@ -2696,7 +2696,7 @@ public static class DynamicTypePreWarmer
                     "compiled on this process; its shared stamp waits for this bake's verdict"));
         // The local witness is subscribed FIRST (Merge subscribes in argument order), so a compile
         // that settles during the activation's own subscribe cannot fire before anything listens.
-        return builtHere.Merge(accessService.RunAsSystem(
+        return builtHere.MergeInline(accessService.RunAsSystem(
                 () => workspace.GetMeshNodeStream(typePath)
                     // Unavailable is terminal too — a driver already gave up determining
                     // the state, so waiting out the rest of the budget for a write that

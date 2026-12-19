@@ -54,7 +54,7 @@ internal sealed class ClusterDrainAnnouncer(
             // and does not replay, so a peer that turns Active between the initial peer snapshot and a
             // later subscription would otherwise never be told (#6875 review). The pod-hub claim's
             // ClaimTriggers composes its triggers the same way.
-            .SelectMany(_ => membershipChanges.Merge(Observable.Return(Unit.Default)))
+            .SelectMany(_ => membershipChanges.MergeInline(Observable.Return(Unit.Default)))
             .SelectMany(_ => AnnounceToEveryPeer(membership, local.SiloAddress))
             .Subscribe(
                 _ => { },
@@ -96,7 +96,7 @@ internal sealed class ClusterDrainAnnouncer(
                         peer);
                     return Observable.Return(false);
                 }))
-            .Merge()
+            .MergeInline()
             .Select(_ => Unit.Default);
     }
 

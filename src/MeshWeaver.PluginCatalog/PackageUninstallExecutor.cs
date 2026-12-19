@@ -430,7 +430,7 @@ public static class PackageUninstallExecutor
                 .ToList();
             var storeExists = stores.Count == 0
                 ? Observable.Return<bool?>(null)
-                : stores.Merge().ToList().Select(a => a.Any(x => x == true) ? true : a.Any(x => x == false) ? false : (bool?)null);
+                : stores.MergeInline().ToList().Select(a => a.Any(x => x == true) ? true : a.Any(x => x == false) ? false : (bool?)null);
             return storage.ListDescendantPaths(partition).Take(1)
                 .Select(paths => paths.Append(partition).Distinct(StringComparer.OrdinalIgnoreCase).ToImmutableList())
                 .SelectMany(paths => paths.Count > MaxInspectedNodes

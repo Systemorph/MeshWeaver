@@ -445,7 +445,7 @@ public sealed class AppDirectory
         var services = hub.ServiceProvider;
         var declared = moduleVersions
             .Select(_ => 0L)
-            .StartWith(0L)
+            .StartWithInline(0L)
             .Select(_ => SafeReadCatalogs(services))
             .DistinctUntilChanged();
         return Roots()
@@ -631,7 +631,7 @@ public sealed class AppDirectory
                     "[AppDirectory] user node of {Viewer} unreadable; the Settings tile keeps its plain label", viewer);
                 return Observable.Return<PersonTile?>(null);
             })
-            .StartWith((PersonTile?)null)
+            .StartWithInline((PersonTile?)null)
             .DistinctUntilChanged();
     }
 

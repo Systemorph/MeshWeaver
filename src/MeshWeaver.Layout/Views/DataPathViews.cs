@@ -5,6 +5,7 @@ using MeshWeaver.Data;
 using MeshWeaver.Layout.Composition;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Layout.Views;
 
@@ -102,7 +103,7 @@ public static class DataPathViews
     {
         var options = host.Hub.JsonSerializerOptions;
         var noData = host.Localize("data.none");
-        var showFullStream = host.GetDataStream<DataViewState>(showFullKey).StartWith(new DataViewState());
+        var showFullStream = host.GetDataStream<DataViewState>(showFullKey).StartWithInline(new DataViewState());
 
         // The loading line is the first value of the SAME subscription that later carries the
         // data, so it can never overwrite a value that arrived first.
@@ -116,7 +117,7 @@ public static class DataPathViews
                 : host.Localize("data.streamUnavailable", localPath)));
 
         host.RegisterForDisposal(ctx.Area, projection
-            .StartWith(DataViewModel.Message(host.Localize("ui.mdLoading")))
+            .StartWithInline(DataViewModel.Message(host.Localize("ui.mdLoading")))
             .Subscribe(
                 view => host.UpdateData(viewId, view),
                 ex =>

@@ -1,0 +1,13 @@
+// MeshWeaver#9589 (follow-up to #5799 / #5388). Each overload below builds on ImmediateScheduler's
+// recursive Schedule, which constructs an AsyncLockScheduler per SUBSCRIPTION; its LocalScheduler
+// constructor registers under ONE process-wide Monitor (System.Reactive.PlatformServices.SystemClock.Register).
+// Measured on System.Reactive 7.0.0 by subscribing each overload while another thread held that lock
+// (test/MeshWeaver.Messaging.Hub.Test/LockingRxOverloadsAreBannedTest.cs): these block; Concat, Prepend,
+// Return, the Merge of an IObservable<IObservable<T>> (with or without maxConcurrent) do not.
+// Replacements: MeshWeaver.Messaging.InlineRxOperators (StartWithInline / MergeInline).
+M:System.Reactive.Linq.Observable.StartWith``1(System.IObservable{``0},``0[]);Takes Rx's process-wide SystemClock lock on every subscription (MeshWeaver#9589). Use MeshWeaver.Messaging.InlineRxOperators.StartWithInline.
+M:System.Reactive.Linq.Observable.StartWith``1(System.IObservable{``0},System.Collections.Generic.IEnumerable{``0});Takes Rx's process-wide SystemClock lock on every subscription (MeshWeaver#9589). Use MeshWeaver.Messaging.InlineRxOperators.StartWithInline.
+M:System.Reactive.Linq.Observable.Merge``1(System.IObservable{``0},System.IObservable{``0});Takes Rx's process-wide SystemClock lock on every subscription (MeshWeaver#9589). Use MeshWeaver.Messaging.InlineRxOperators.MergeInline.
+M:System.Reactive.Linq.Observable.Merge``1(System.IObservable{``0}[]);Takes Rx's process-wide SystemClock lock on every subscription (MeshWeaver#9589). Use MeshWeaver.Messaging.InlineRxOperators.MergeInline.
+M:System.Reactive.Linq.Observable.Merge``1(System.Collections.Generic.IEnumerable{System.IObservable{``0}});Takes Rx's process-wide SystemClock lock on every subscription (MeshWeaver#9589). Use MeshWeaver.Messaging.InlineRxOperators.MergeInline.
+M:System.Reactive.Linq.Observable.Merge``1(System.Collections.Generic.IEnumerable{System.IObservable{``0}},System.Int32);Takes Rx's process-wide SystemClock lock on every subscription (MeshWeaver#9589). Use MeshWeaver.Messaging.BoundedMergeExtensions.MergeBounded (stack-safe as well).

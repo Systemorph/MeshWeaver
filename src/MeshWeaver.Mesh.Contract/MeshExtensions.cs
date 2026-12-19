@@ -5106,9 +5106,9 @@ public static class MeshExtensions
                                             // Every removal is progress the caller is told about.
                                             .Do(removed => requestProgress.OnNext($"removed {removed}"))
                                             .Select(_ => (IReadOnlyList<string>?)null)
-                                            .Merge(queueCredit)
+                                            .MergeInline(queueCredit)
                                             .Select(_ => (IReadOnlyList<string>?)null)
-                                            .Merge(DeleteSubtreeUntilDrained(
+                                            .MergeInline(DeleteSubtreeUntilDrained(
                                                     meshHub, issuingHub, storage, path, collected.ToDelete,
                                                     capturedRequest, executionContext,
                                                     recentlyDeleted, logger, collectedMessages,

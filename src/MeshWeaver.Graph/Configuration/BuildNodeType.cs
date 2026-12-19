@@ -264,7 +264,7 @@ public static class BuildNodeType
                 .SelectMany(key => Observable
                     .Timer(GrantSettleWindow + TimeSpan.FromSeconds(1))
                     .Select(_ => key)
-                    .StartWith(key)),
+                    .StartWithInline(key)),
             _ => TryArbitrate(),
             logger,
             "build claim arbiter");
