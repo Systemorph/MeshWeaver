@@ -118,6 +118,58 @@ public class PlatformFileReaderGuard
         }
     }
 
+    /// <summary>The fetch is blob-less, so a path that EXISTS at the fetched ref has its bytes fetched on
+    /// first read. When that lazy fetch fails (the origin stops answering after the ref was fetched —
+    /// measured as a 300 s connect timeout on three review-answered reds, 2026-12-19) the reader must say
+    /// INFRASTRUCTURE (exit 1), never "does not exist … a pin older than the file" (exit 3), which named a
+    /// pin defect that was not there. A path that is truly absent stays exit 3 even with the origin
+    /// gone: that answer needs only the local tree.</summary>
+    [Fact]
+    public void ABlobFetchThatFails_IsInfrastructure_NeverAMissingPath()
+    {
+        var work = Directory.CreateTempSubdirectory("mw-core-file-blob-");
+        try
+        {
+            var origin = Path.Combine(work.FullName, "origin");
+            Directory.CreateDirectory(Path.Combine(origin, ".github", "scripts"));
+            Git(origin, "init", "-q", "-b", "main");
+            Git(origin, "config", "user.email", "guard@example.invalid");
+            Git(origin, "config", "user.name", "guard");
+            Git(origin, "config", "commit.gpgsign", "false");
+            Git(origin, "config", "uploadpack.allowFilter", "true");
+            Git(origin, "config", "uploadpack.allowAnySHA1InWant", "true");
+            File.WriteAllText(Path.Combine(origin, ".github", "scripts", "x.py"), "x\n");
+            File.WriteAllText(Path.Combine(origin, ".github", "scripts", "y.py"), "y\n");
+            Git(origin, "add", "-A");
+            Git(origin, "commit", "-q", "-m", "one");
+
+            var temp = Path.Combine(work.FullName, "runner-temp");
+            Directory.CreateDirectory(temp);
+            var url = new Uri(origin).AbsoluteUri;
+            // The ref is fetched (trees only) and one blob read…
+            var first = Read(temp, url, "main", ".github/scripts/x.py");
+            Assert.True(first.Exit == 0, first.Stderr);
+            // …then the origin stops answering before the second file's bytes are fetched.
+            Directory.Move(origin, origin + "-gone");
+
+            var unreadable = Read(temp, url, "main", ".github/scripts/y.py");
+            Assert.Equal(1, unreadable.Exit);
+            Assert.Equal("", unreadable.Stdout);
+            Assert.Contains("INFRASTRUCTURE", unreadable.Stderr, StringComparison.Ordinal);
+            Assert.DoesNotContain("does not exist", unreadable.Stderr, StringComparison.Ordinal);
+
+            // A path that is NOT in the tree is still the caller's pin, answered from the local tree alone.
+            var absent = Read(temp, url, "main", ".github/scripts/absent.py");
+            Assert.Equal(3, absent.Exit);
+            Assert.Contains("does not exist", absent.Stderr, StringComparison.Ordinal);
+            Assert.DoesNotContain("INFRASTRUCTURE", absent.Stderr, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { work.Delete(recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
     /// <summary>The budget mode runs as the FIRST step of every job that installs the reader, so a
     /// parser or warning regression would break every lane: driven offline against a stubbed
     /// <c>curl</c> — a normal reading, the 80 % boundary (below and at), an unanswered request and no

@@ -1936,6 +1936,59 @@ def _remove_work_dir(work: Path) -> None:
         shutil.rmtree(work, onerror=warn)
 
 
+_WORK_PREFIX = "compile-check-"
+_LEGACY_ORPHAN_AGE_S = 24 * 3600
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError):
+        return True     # it exists (another user's) or cannot be probed: never sweep what may be live
+    return True
+
+
+def sweep_orphan_work_dirs(tmp_root: "Path | None" = None, now: "float | None" = None) -> int:
+    """Remove the work directories of compile-check runs that are no longer alive (#9305).
+
+    The `finally` in compile_sets cleans every exit Python sees, but a run that is KILLED (SIGKILL,
+    SIGTERM from a harness or an agent stopping a background job, a host sleep that loses the
+    process) runs no `finally`: one such run on a Mac left 18 directories of ~240 MB at once. Each
+    directory names its owner's pid (`compile-check-p<pid>-…`), so the next run removes exactly the
+    directories whose owner is gone and never touches a concurrent run's. A directory from before the
+    pid naming is removed only once it is a day old — no run lasts that long."""
+    import time
+    import tempfile
+    root = Path(tmp_root or tempfile.gettempdir())
+    now = time.time() if now is None else now
+    removed = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for d in entries:
+        if not d.name.startswith(_WORK_PREFIX) or not d.is_dir() or d.is_symlink():
+            continue
+        m = re.match(rf"{re.escape(_WORK_PREFIX)}p(\d+)-", d.name)
+        if m:
+            if int(m.group(1)) == os.getpid() or _pid_alive(int(m.group(1))):
+                continue
+        else:
+            try:
+                if now - d.stat().st_mtime < _LEGACY_ORPHAN_AGE_S:
+                    continue
+            except OSError:
+                continue
+        _remove_work_dir(d)
+        removed += 0 if d.exists() else 1
+    if removed:
+        print(f"  compile-check: removed {removed} work director(y/ies) left by killed run(s) in {root}",
+              file=sys.stderr)
+    return removed
+
+
 def compile_sets(ordered, ref_xml: str, ai_available: bool, impl_frameworks: bool, workers: int,
                  cache: "Path | None" = None, refs_digest: str = "", toolchain: str = "",
                  stats: "dict | None" = None, cache_write: bool = False, trusted: "list | None" = None,
@@ -1979,10 +2032,11 @@ def compile_sets(ordered, ref_xml: str, ai_available: bool, impl_frameworks: boo
     dirs = queue.Queue()
     restored = {}
     made = []   # every work directory minted here — removed on EVERY exit (success, failure, abandoned generator)
+    sweep_orphan_work_dirs()   # …and what a KILLED run could not remove (#9305)
     try:
         # Only as many work directories (and restores) as the MISSES can use: a cached set never borrows one.
         for _ in range(min(len(ordered) - len(cached), max(1, workers))):
-            work = Path(tempfile.mkdtemp(prefix="compile-check-"))
+            work = Path(tempfile.mkdtemp(prefix=f"{_WORK_PREFIX}p{os.getpid()}-"))
             made.append(work)   # registered BEFORE the restore, so a restore that raises still leaves nothing
             restored[work] = restore_dir(work, ref_xml, impl_frameworks) is None
             dirs.put(work)
@@ -2953,8 +3007,31 @@ def _self_test_no_temp_leak(failures: list) -> None:
             failures.append(f"  temp leak: {label} {'did not raise' if must_raise else 'raised'} as the case requires")
         if left:
             failures.append(f"  temp leak: {label} left {left} work director(y/ies) behind")
+    # #9305: a KILLED run runs no `finally`; the next run sweeps exactly the dead owners' directories.
+    import subprocess as _sp
+    with tempfile.TemporaryDirectory() as sandbox:
+        root = Path(sandbox)
+        dead = _sp.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        live = _sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            for name in (f"{_WORK_PREFIX}p{dead.pid}-a", f"{_WORK_PREFIX}p{live.pid}-b",
+                         f"{_WORK_PREFIX}p{os.getpid()}-c", f"{_WORK_PREFIX}legacyold", f"{_WORK_PREFIX}legacynew",
+                         "unrelated-dir"):
+                (root / name / "obj").mkdir(parents=True)
+            os.utime(root / f"{_WORK_PREFIX}legacyold", (0, 0))
+            removed = sweep_orphan_work_dirs(root)
+            left = sorted(p.name for p in root.iterdir())
+        finally:
+            live.kill()
+            live.wait()
+        want = sorted([f"{_WORK_PREFIX}p{live.pid}-b", f"{_WORK_PREFIX}p{os.getpid()}-c",
+                       f"{_WORK_PREFIX}legacynew", "unrelated-dir"])
+        if removed != 2 or left != want:
+            failures.append(f"  temp leak: the orphan sweep removed {removed} (want 2: the dead pid's and the "
+                            f"day-old legacy directory) and left {left} (want {want})")
     if not any("temp leak" in f for f in failures):
-        print("\u2713 no temp leak: a successful run, a build that raises, a restore that raises and an abandoned generator each remove every compile-check work directory")
+        print("\u2713 no temp leak: a successful run, a build that raises, a restore that raises and an abandoned generator each remove every compile-check work directory; a KILLED run's are swept by the next run (dead pid, day-old legacy), a live run's never (#9305)")
 
 
 def _self_test_verdict_cache(failures: list) -> None:
