@@ -201,7 +201,7 @@ private static IObservable<IReadOnlyCollection<NodeMenuItemDefinition>> DefaultN
 
 Three rules every snapshot-set provider must follow:
 
-1. **Always emit at least an empty collection — never `Observable.Empty`.** The aggregator `CombineLatest`s every provider in the context, seeding each slice with `.StartWith([])`, so silence does not literally wedge the combine — but it makes "contributes nothing for this node" indistinguishable from "has not loaded yet", and it breaks the moment a caller composes the provider without that seed. Emit `[]`, not silence.
+1. **Always emit at least an empty collection — never `Observable.Empty`.** The aggregator `CombineLatest`s every provider in the context, seeding each slice with an empty value (`.StartWithInline([])`, never Rx's `.StartWith([])`, which binds `[]` to its `params` array and emits nothing — [Rx StartWith and Merge Take a Process-Wide Lock](/Doc/Architecture/RxStartWithProcessWideLock)), so silence does not literally wedge the combine — but it makes "contributes nothing for this node" indistinguishable from "has not loaded yet", and it breaks the moment a caller composes the provider without that seed. Emit `[]`, not silence.
 2. **Each emission is the full set, not a delta.** The aggregator replaces the provider's slice on every emission and re-merges.
 3. **Compose live streams, never snapshot.** `GetEffectivePermissions` emits `seed.Concat(enriched)` — the static/claim seed first, then the synced-AccessAssignment-backed enrichment. Project off it with `.Select` so the menu self-corrects the instant a runtime grant propagates. Snapshotting the first emission is the exact access race this pattern exists to kill.
 
