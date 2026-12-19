@@ -999,6 +999,32 @@ public static class PrebuiltAssemblySeeder
         return CompareVersionCore(offeredModuleVersion, observed.AdoptedModuleVersion) is < 0;
     }
 
+    /// <summary>
+    /// 🚨 MeshWeaver#9463 — whether a fingerprint-mismatched offer is AHEAD of the instance's synced
+    /// source: the offer's MAJOR.MINOR is strictly above the live source's. The live source states
+    /// only its series (<c>4.1</c>), so a same-series offer (<c>4.1.19</c> over <c>4.1</c>) is NOT
+    /// decidable as ahead and keeps the stale-bake Warning; so does anything that does not parse.
+    /// Measured: Hosting 4.15.23 offered over a live 4.1 whose sync was held by its platform floor.
+    /// </summary>
+    /// <param name="offeredModuleVersion">The bundle's recorded module version.</param>
+    /// <param name="currentModuleVersion">The live source's module version.</param>
+    public static bool IsOfferAheadOfSyncedSource(string? offeredModuleVersion, string? currentModuleVersion)
+    {
+        var offered = CompareVersionCore(offeredModuleVersion, "0.0.0") is null ? null : SeriesOf(offeredModuleVersion);
+        var current = CompareVersionCore(currentModuleVersion, "0.0.0") is null ? null : SeriesOf(currentModuleVersion);
+        return offered is { } o && current is { } c && CompareVersionCore(o, c) is > 0;
+
+        static string? SeriesOf(string? v)
+        {
+            var text = v!.Trim().TrimStart('v', 'V');
+            var end = text.IndexOfAny(['-', '+']);
+            if (end >= 0)
+                text = text[..end];
+            var parts = text.Split('.');
+            return parts.Length >= 2 ? $"{parts[0]}.{parts[1]}" : null;
+        }
+    }
+
     /// <summary>Compares the numeric MAJOR.MINOR.PATCH cores of two SemVer-ish strings; null when
     /// either does not parse (a content hash, a word). Reads what <see cref="ModuleVersionCompatibility.MajorOf"/>
     /// reads — surrounding whitespace and a leading <c>v</c> dropped, a <c>-</c>/<c>+</c> suffix cut —
@@ -1565,6 +1591,26 @@ public static class PrebuiltAssemblySeeder
                 moduleVersion, observed.CurrentModuleVersion, staleBound);
             var distance = StaleAdoptionBound.DescribeDistance(moduleVersion, observed.CurrentModuleVersion);
             var boundText = StaleAdoptionBound.DescribeBound(staleBound);
+            // 🚨 MeshWeaver#9463 — a decline of EXACTLY these coordinates already judged on this
+            // process is not judged again: every activation re-runs the on-demand adoption pass and
+            // re-offers the same bundle to the same live sources (1,063 Warnings in 24 h on the
+            // public instance). Nothing in the answer can differ until the live sources, the offer
+            // or the held build moves, and each of those is in the key.
+            var declineLedger = hub.ServiceProvider.GetService<NodeTypeAdoptionRefusalLog>();
+            var declineKey = new StaleSourceDeclineKey(
+                nodeTypePath, moduleVersion ?? string.Empty, producerFingerprint, liveFingerprint,
+                observed.LatestAssemblyMvid ?? string.Empty);
+            if (declineLedger?.IsRememberedStaleSourceDecline(declineKey) == true)
+            {
+                logger?.LogDebug(
+                    "Prebuilt assembly for {NodeTypePath} DECLINED before writing (#2813): the bundle "
+                    + "(module version {Offered}, source fingerprint {Producer}) was already declined on "
+                    + "this process against the same live sources ({Live}) and the same held build — "
+                    + "not re-judged until one of them moves (MeshWeaver#9463).",
+                    nodeTypePath, ModuleVersionCompatibility.Display(moduleVersion), producerFingerprint,
+                    liveFingerprint);
+                return Observable.Return(SeedOutcome.DeclinedStaleSources);
+            }
             // MeshWeaver#9045 — an offer OLDER than a build already verified on the live sources is
             // superseded, not stale: nothing is wrong and nothing is to be done, so it is said at
             // Debug and without the rebake advice (824 Warning lines in 6 h on the public
@@ -1577,6 +1623,22 @@ public static class PrebuiltAssemblySeeder
                     + "to do.",
                     nodeTypePath, ModuleVersionCompatibility.Display(moduleVersion), producerFingerprint,
                     ModuleVersionCompatibility.Display(observed.AdoptedModuleVersion), liveFingerprint);
+            // 🚨 MeshWeaver#9463 — an offer AHEAD of the live source (its MAJOR.MINOR above the
+            // synced source's) is not a stale bake: the bundle was published from a newer commit
+            // than this instance's sync has landed (a sync held by a platform floor, or not yet
+            // run). There is nothing to rebake; the offer waits for the sync, and the moved live
+            // fingerprint that the sync brings is what re-judges it. Said at Information, without
+            // the rebake advice — the sync record (_GitSync, lastSyncNote) is the loud place for a
+            // held sync.
+            else if (IsOfferAheadOfSyncedSource(moduleVersion, observed.CurrentModuleVersion))
+                logger?.LogInformation(
+                    "Prebuilt assembly for {NodeTypePath} DECLINED before writing (#2813): the bundle "
+                    + "(module version {Offered}, source fingerprint {Producer}) is AHEAD of this "
+                    + "instance's synced source (current {Current}, fingerprint {Live}) — the source "
+                    + "sync has not landed that version here. Nothing to rebake: the offer waits for "
+                    + "the sync and is judged again when the live sources move (MeshWeaver#9463).",
+                    nodeTypePath, ModuleVersionCompatibility.Display(moduleVersion), producerFingerprint,
+                    ModuleVersionCompatibility.Display(observed.CurrentModuleVersion), liveFingerprint);
             else
                 logger?.LogWarning(
                     "Prebuilt assembly for {NodeTypePath} DECLINED before writing (#2813): the bundle "
@@ -1599,6 +1661,7 @@ public static class PrebuiltAssemblySeeder
             // compile of the current source, and nothing was ever unservable).
             return AfterStaleDeclineObserved(
                 hub, workspace, store, observed, nodeTypePath, logger,
+                onLiveBuildKept: () => declineLedger?.RememberStaleSourceDecline(declineKey),
                 // Memex#668 — the refusal keeps its REASON: a same-MAJOR bundle past the bound is
                 // not "MAJOR-incompatible", and the unservable diagnosis must not say it is.
                 pastBound: verdict is not ModuleVersionVerdict.Incompatible && tooFarBehind
@@ -1983,6 +2046,8 @@ public static class PrebuiltAssemblySeeder
     /// <param name="observed">The owner's current definition.</param>
     /// <param name="nodeTypePath">The type.</param>
     /// <param name="logger">Diagnostics.</param>
+    /// <param name="onLiveBuildKept">MeshWeaver#9463 — called when the decline kept a live build
+    /// that resolves here, the outcome the caller remembers so the same offer is not re-judged.</param>
     /// <param name="adoptAnyway">#3583 — what to do when NO build resolves here and this mesh
     /// will NOT compile the type (RequirePrebuilt, or a module partition nothing syncs): null
     /// means the bytes are incompatible and nothing can serve (Critical, unservable); otherwise
@@ -1993,6 +2058,7 @@ public static class PrebuiltAssemblySeeder
     private static IObservable<SeedOutcome> AfterStaleDeclineObserved(
         IMessageHub hub, IWorkspace workspace, IAssemblyStore store,
         NodeTypeDefinition observed, string nodeTypePath, ILogger? logger,
+        Action onLiveBuildKept,
         string? pastBound,
         Func<IObservable<SeedOutcome>>? adoptAnyway)
     {
@@ -2051,6 +2117,11 @@ public static class PrebuiltAssemblySeeder
             switch (action)
             {
                 case StaleDeclineAction.KeepLiveBuild:
+                    // MeshWeaver#9463 — the one outcome that is remembered: the live build serves
+                    // and nothing was written, so the same offer cannot be answered differently
+                    // until a coordinate in the key moves.
+                    onLiveBuildKept();
+                    return Observable.Return(SeedOutcome.DeclinedStaleSources);
                 case StaleDeclineAction.LeaveRecord:
                     return Observable.Return(SeedOutcome.DeclinedStaleSources);
                 case StaleDeclineAction.AdoptBundle:

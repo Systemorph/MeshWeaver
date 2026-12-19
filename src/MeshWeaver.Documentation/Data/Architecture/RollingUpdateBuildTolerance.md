@@ -138,3 +138,19 @@ older platform build is the bound working, not a fingerprint fault.
 - A type that compiles every 15–30 s with alternating `-s…-` tags in its `Release/` artifacts is a **generation overlap**, not a source problem. Read `kubectl get rs` and the pods' `framework identity` log line before touching the type.
 - An instance already on the *"did not settle"* fallback stays there until it is recycled (its self-heal is version-gated on the type record). **Recycle the instance**; do not recompile the type.
 - `Prebuilt assembly … DECLINED … Incompatible` with a 16-hex "module version" was the classifier defect above; after this change the same bundle reads Unknown and is adopted.
+
+## A declined offer is judged once, and an offer ahead of the sync waits (MeshWeaver#9463)
+
+**Measured 2026-12-18:** 1,063 `DECLINED before writing (#2813)` Warnings in 24 h on the public instance, 353 on the build instance, 199 on the company instance. Two shapes:
+
+- **The offer is AHEAD of the synced source.** Example: Hosting `4.15.23` offered over a live `4.1`. The Hosting sync on that instance is held: its `_GitSync` reads `lastSyncOutcome: Declined` with the platform-floor reason (`package-min-mesh-version`). The last landed sync was 2026-11-17, and no attempt has been recorded since 2026-11-24. Store shows the same shape: its sync was declined on 2026-12-19 because the module declares platform ≥ `4.0.16080` and the instance runs `4.0.15794`. The bundle is not stale. The source the instance holds is older, so there is nothing to rebake.
+- **The same offer is re-judged on every activation.** Each activation of a type runs the on-demand adoption pass (`NodeTypeCompilationHelpers` → `SeedForTypes`). That pass re-offered the same bundle to the same live sources. It repeated the store probe and the partition-tracking read each time, and wrote the Warning each time.
+
+**The rule (implemented):**
+
+1. **A decline is remembered per process.** The key is (type, offered module version, producer fingerprint, live fingerprint, held build MVID), held in `NodeTypeAdoptionRefusalLog.IsRememberedStaleSourceDecline`. Only a decline that kept a live build that resolves here is remembered. That outcome writes nothing, so it cannot answer differently while the key stands. A repeat returns `DeclinedStaleSources` at Debug, with no probe and no Warning. Every way the answer could change moves a coordinate in the key: the sync lands (the live fingerprint moves), a new bake or version arrives (the offer moves), or the record's build changes. Adoptions, dispatched compiles and unservable declines are never remembered.
+2. **An offer ahead of the sync waits for it.** This is `PrebuiltAssemblySeeder.IsOfferAheadOfSyncedSource`, which compares the offer's MAJOR.MINOR with the live source's. When the offer is strictly higher, the decline is said at Information, without the rebake advice: *"AHEAD of this instance's synced source … the offer waits for the sync"*. The moved live fingerprint that the sync brings re-opens the judgement. A same-series offer (`4.1.19` over `4.1`), an older one, or one that cannot be parsed keeps the stale-bake Warning. The live source states only its series, so "ahead" is not decidable within a series.
+
+The held sync itself is reported by the sync record (`_GitSync.lastSyncNote`), not by the adoption log.
+
+Tests: `ADeclinedOfferIsRememberedUntilSomethingMovesTest`. It covers the pure ahead rule with its negative controls, and a real-mesh arm: the measured shape said once at Information, the repeat at Debug only, and a new offer judged again with its Warning. With the ledger short-circuit disabled, the repeat assertion goes red.
