@@ -47,10 +47,13 @@ THE RULES (over every workflow under `.github/workflows/`)
      twin stays SILENT whenever a direct need is `cancelled`. (Whether a reporter ALSO fires on a run
      cancelled as a whole is its own design — the template guards its clause with `!cancelled()` so a
      superseded run stays silent; a scheduled lane under `always()` may report one. Not judged here.) Evaluated over every value of any free identifier (`needs.<n>.outputs.*`, `vars.*`,
-     `github.event.*`) drawn from the literals the expression compares it with, on `push` and `schedule`.
+     `github.event.*`) drawn from the literals the expression compares it with, on every event the
+     workflow's own `on:` admits that can carry a red main (`main_events()`: `push`, `schedule`,
+     `workflow_dispatch`, `repository_dispatch`, `workflow_call`).
 
   B. A step that ends a verdict early with success on a `cancelled` result (`exit 0` / `sys.exit(0)`
-     within four lines of a line that TESTS for `cancelled`) must read, in its `env:`, the result of a
+     within four lines of a line that TESTS for `cancelled`) must read, in its `env:`, the result — or
+     an output, which is empty exactly when the companion was skipped (#9315) — of a
      job of the same workflow whose `if:` REQUIRES `cancelled()` (alone, or `&&`-narrowed) — and that job must be one of its
      job's direct needs. `job.status` does not count (measured above).
 
@@ -333,8 +336,11 @@ def verdict_step_problem(step: dict, job: dict | None = None, jobs: dict | None 
     companions = direct & companion_jobs(jobs or {})
     # Env names bound to a companion's result: the early exit must CONSULT one of them (review on #9007 —
     # naming it in `env:` while the exit ignores it proves nothing).
+    # A companion's OUTPUTS discriminate as well as its result (#9315): it is skipped, so they are
+    # empty, exactly when the run was NOT cancelled.
     bound = {str(k) for k, v in (env.items() if isinstance(env, dict) else [])
-             if any(f"needs.{c}.result" in re.sub(r"\s+", "", str(v)) for c in companions)}
+             if any(f"needs.{c}.result" in re.sub(r"\s+", "", str(v))
+                    or f"needs.{c}.outputs." in re.sub(r"\s+", "", str(v)) for c in companions)}
     for i, line in enumerate(lines):
         code = line.strip()
         if not code or code.startswith("#") or code.startswith("echo") or not _CANCELLED_TEST.search(code):
@@ -472,6 +478,14 @@ def self_test() -> int:
     check("the same early success in a Python heredoc is refused", len(p) == 1 and "run-cancelled" in p[0], p)
     p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, FIXED_VERDICT, js))
     check("the early exit is accepted once the step reads the companion's result", p == [], p)
+    # #9315: the companion's OUTPUTS discriminate too — empty exactly when it was skipped.
+    outputs_verdict = FIXED_VERDICT.replace('[ "$RUN_CANCELLED" = success ]', '[ -n "$RUN_CANCELLED" ]')
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, outputs_verdict,
+                 {"RUN_CANCELLED": "${{ needs.run-cancelled.outputs.cancelled }}"}))
+    check("the early exit is accepted when the step reads the companion's OUTPUT", p == [], p)
+    p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, outputs_verdict,
+                 {"RUN_CANCELLED": "${{ needs.test-repos.outputs.cancelled }}"}))
+    check("an output of a job that is NOT a cancelled() companion does not count", len(p) == 1, p)
     # MEASURED (2026-12-17): job.status read `success` on a cancelled run too, so it excuses nothing.
     p = _run(_wf(FIXED_FAILURE, FIXED_SUCCESS, PRE_FIX_VERDICT, {"JOB_STATUS": "${{ job.status }}"}))
     check("job.status is NOT accepted as the discriminator (it reads `success` on a cancelled run)", len(p) == 1, p)

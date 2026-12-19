@@ -1224,13 +1224,26 @@ def check_source_split(root: Path) -> int:
     return 0
 
 
+def _expected_red(check_fn, *args, **kwargs) -> int:
+    """Run a checker over a MUTATION that must fail, keeping its per-scenario output out of the log (#9273).
+
+    A mutation run is SUPPOSED to print `[FAIL]` and `::error::` lines — that is the guard firing. Left
+    in the log they made every green self-test carry 74-83 `::error::` annotations, and a reader took
+    `[FAIL] landing: a verdict kind this lane cannot classify` for a broken self-test. The caller prints
+    one line per mutation instead; a mutation that is NOT caught still fails the self-test loudly."""
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        return check_fn(*args, **kwargs)
+
+
 def self_test(root: Path) -> int:
     """Each part must be shown to FIRE on its own defect. An unproven guard is no guard."""
     gutted = {"assert": 'echo "Every external input is present"; exit 0',
               "roster": ('echo "slots=[]" >>"$GITHUB_OUTPUT"; '
                          'echo "count=0" >>"$GITHUB_OUTPUT"; '
                          'echo "0 instance(s) will be verified"; exit 0')}
-    preflight_failures = check(gutted)
+    preflight_failures = _expected_red(check, gutted)
     if preflight_failures == 0:
         print("::error::--self-test: a preflight that asserts nothing passed every scenario, so "
               "this guard proves nothing about the real one.")
@@ -1244,7 +1257,7 @@ def self_test(root: Path) -> int:
                   'patch_code=$(curl -X POST "$BASE_URL/api/mesh/patch" '
                   '-H "Authorization: Bearer $ADMIN_TOKEN" -d x)\n'
                   'jq -n --slurpfile p policy\n\n')
-    lander_failures = check_lander(old_lander, run_it=False)
+    lander_failures = _expected_red(check_lander, old_lander, run_it=False)
     if lander_failures == 0:
         print("::error::--self-test: the credential-holding lander passed part two, so part two "
               "proves nothing about the real one.")
@@ -1253,14 +1266,14 @@ def self_test(root: Path) -> int:
     # The real lander with the bearer header stripped: it still mints, so only the send check can
     # catch it.
     unsent = read_lander(root).replace('-H "Authorization: Bearer $TOKEN" ', "")
-    unsent_failures = check_lander(unsent, run_it=False)
+    unsent_failures = _expected_red(check_lander, unsent, run_it=False)
     if unsent_failures == 0:
         print("::error::--self-test: a lander that mints a token and never sends it passed part two.")
         return 1
     print(f"--self-test: the lander that never sends its token failed {unsent_failures} check(s).")
     # #4413: the lander as it shipped until 2026-11-29 handed the tool the FIXED ceiling.
     fixed = read_lander(root).replace('--gate-timeout "$gate_budget"', '--gate-timeout "$GATE_TIMEOUT"')
-    fixed_failures = check_lander(fixed, run_it=False)
+    fixed_failures = _expected_red(check_lander, fixed, run_it=False)
     if fixed_failures == 0:
         print("::error::--self-test: a lander that hands the tool a fixed budget passed part two, "
               "so the job-clock check proves nothing.")
@@ -1274,7 +1287,7 @@ def self_test(root: Path) -> int:
     real = read_preflight(root)
     # The roster step as it shipped until 2026-10-10: the roster itself, as an output.
     leaking = real["roster"] + '\necho "instances=$(jq -c . <<<"$INSTANCES")" >>"$GITHUB_OUTPUT"\n'
-    leak_failures = check({**real, "roster": leaking})
+    leak_failures = _expected_red(check, {**real, "roster": leaking})
     if leak_failures == 0:
         print("::error::--self-test: a roster step that publishes the roster as an output passed, "
               "so the masked-output check proves nothing.")
@@ -1283,7 +1296,7 @@ def self_test(root: Path) -> int:
           "scenario(s) — the dropped-output shape is detected.")
 
     gutted_verdict = 'echo "verified=true" >>"$GITHUB_OUTPUT"; echo "Every derived instance"; exit 0'
-    verdict_failures = check_verdict(gutted_verdict)
+    verdict_failures = _expected_red(check_verdict, gutted_verdict)
     if verdict_failures == 0:
         print("::error::--self-test: a verdict that always says verified passed every scenario.")
         return 1
@@ -1295,7 +1308,7 @@ def self_test(root: Path) -> int:
                        "", real["verdict"], count=1, flags=re.S | re.M)
     uncounted = re.sub(r'^if \[ "\$PASSED" -ne "\$COUNT" \]; then\n.*?^fi\n',
                        "", uncounted, count=1, flags=re.S | re.M)
-    if uncounted == real["verdict"] or check_verdict(uncounted) == 0:
+    if uncounted == real["verdict"] or _expected_red(check_verdict, uncounted) == 0:
         print("::error::--self-test: a verdict that never counts the per-instance jobs passed "
               "every scenario (or the count arms could not be located to remove).")
         return 1
@@ -1310,7 +1323,7 @@ def self_test(root: Path) -> int:
         if mutant == ledger_block:
             print(f"::error::--self-test: the ledger mutation '{what}' could not be applied — the guard did not follow the lander.")
             return 1
-        if check_ledger(mutant) == 0:
+        if _expected_red(check_ledger, mutant) == 0:
             print(f"::error::--self-test: {what} passed every ledger scenario, so the ledger check proves nothing.")
             return 1
         print(f"--self-test: {what} fails the ledger scenarios.")
@@ -1438,7 +1451,7 @@ def self_test(root: Path) -> int:
             print(f"::error::--self-test: could not build the mutation '{label}' — the up-front "
                   "block changed shape and this self-test did not follow.")
             return 1
-        if check_upfront(block) == 0:
+        if _expected_red(check_upfront, block) == 0:
             print(f"::error::--self-test: {label} passed every up-front scenario.")
             return 1
     print(f"--self-test: {len(upfront_mutations)} up-front mutation(s) each fail a scenario.")
@@ -1473,7 +1486,7 @@ def self_test(root: Path) -> int:
             print(f"::error::--self-test: could not build the mutation '{label}' — land_verdict "
                   "changed shape and this self-test did not follow.")
             return 1
-        if check_landing(block) == 0:
+        if _expected_red(check_landing, block) == 0:
             print(f"::error::--self-test: {label} passed every landing scenario.")
             return 1
     print(f"--self-test: {len(landing_mutations)} landing mutation(s) each fail a scenario.")

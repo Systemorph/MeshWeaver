@@ -1364,7 +1364,9 @@ def main() -> int:
                 "  binds one fails CS0246/CS0103 naming the CONTENT — which reads as this repo\n"
                 "  breaking when the real fault is a short reference set. Refusing to run suites\n"
                 "  against it, exactly as compile-check.py refuses to report those as breaks.\n"
-                "\n  Build them once in the framework checkout, then re-run:\n"
+                "\n  They live in the MeshWeaver.Plugins checkout, not in core (#9302). Rebuild the host\n"
+                "  set with `build-host-reference-set.py --plugins <MeshWeaver.Plugins>` (it adds them),\n"
+                "  or build them once there, then re-run:\n"
               + "".join(f"    dotnet build <MeshWeaver.Plugins>/src/{m} -c Release "
                         "-p:MeshWeaverRoot=$HOME/code/MeshWeaver/\n" for m in missing_modules))
         return 2
