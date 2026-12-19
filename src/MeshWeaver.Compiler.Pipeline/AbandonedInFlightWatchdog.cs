@@ -42,6 +42,9 @@ public sealed record AbandonedInFlightWatchdogOptions(TimeSpan Interval)
 /// type reaching <c>Ok</c> in between. The <c>Unavailable</c> settle a raise itself causes does NOT reset
 /// the count — that is the watchdog's own effect, not a compile that finished — so a compile that dies
 /// every time is retried a few times and then said at Error, never re-run every floor forever.</para>
+/// <para>Counted on the LANDED write, never inside the write lambda: the write path re-runs a lambda
+/// (a deferred commit, a Conflict re-enqueue), so a count there counted attempts and exhausted the budget
+/// after one real raise (MeshWeaver#9725).</para>
 /// </summary>
 public static class AbandonedInFlightWatchdog
 {
@@ -70,8 +73,7 @@ public static class AbandonedInFlightWatchdog
             ?? AbandonedInFlightWatchdogOptions.Default).Interval;
         var hubPath = hub.Address.Path;
         var ownStream = workspace.GetMeshNodeStream();
-        // Written from the stream's emission and from the owner's write lambda: Interlocked, never a bare int.
-        var raises = 0;
+        var budget = new RaiseBudget(MaxRaisesPerActivation);
 
         return ActivityControlPlaneExtensions.SubscribeHubWatcher(
             hub,
@@ -86,7 +88,7 @@ public static class AbandonedInFlightWatchdog
                     if (def.CompilationStatus is not (CompilationStatus.Pending or CompilationStatus.Compiling))
                     {
                         if (def.CompilationStatus is CompilationStatus.Ok)
-                            Interlocked.Exchange(ref raises, 0);
+                            budget.Reset();
                         return Observable.Empty<long>();
                     }
                     return Observable.Interval(interval);
@@ -98,7 +100,7 @@ public static class AbandonedInFlightWatchdog
 
         void Check()
         {
-            if (Volatile.Read(ref raises) >= MaxRaisesPerActivation)
+            if (budget.Exhausted)
                 return;
             ownStream.Take(1)
                 .Select(node => node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions))
@@ -106,45 +108,116 @@ public static class AbandonedInFlightWatchdog
                 {
                     var now = DateTimeOffset.UtcNow;
                     if (def is null || StaleSince(def, now) is not { } since)
-                        return Observable.Empty<MeshNode>();
+                        return Observable.Empty<RaiseOutcome>();
                     return NodeTypeCompilationHelpers.CompileOwnerIsLive(hub, def, now)
                         .SelectMany(live => live
-                            ? Observable.Empty<MeshNode>()
-                            : access.RunAsSystem(() => workspace.GetMeshNodeStream().Update(curr =>
-                            {
-                                // Re-verify inside the owner's write: the very episode observed (the same key the
-                                // clock is restarted on), still abandoned.
-                                if (curr.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions) is not { } cur
-                                    || cur.CompilationStatus != def.CompilationStatus
-                                    || cur.LastCompileStartedAt != def.LastCompileStartedAt
-                                    || cur.LastReleaseRequestHandledAt != def.LastReleaseRequestHandledAt
-                                    || StaleSince(cur, now) is null)
-                                    return curr;
-                                if (Interlocked.Increment(ref raises) >= MaxRaisesPerActivation)
-                                    logger?.LogError(
-                                        "[AbandonedInFlightWatchdog] {HubPath}: raised the {Max}th release request for an "
-                                        + "abandoned {Status} status without the type reaching Ok in between — the watchdog "
-                                        + "stops for this activation; a Compile or a recycle retries (MeshWeaver#9425)",
-                                        hubPath, MaxRaisesPerActivation, cur.CompilationStatus);
-                                logger?.LogWarning(
-                                    "[AbandonedInFlightWatchdog] {HubPath}: {Status} since {Since:u} and no live compile owns "
-                                    + "it (activity {Activity}); raising a release request so the abandoned state is settled "
-                                    + "and re-dispatched (MeshWeaver#9425)",
-                                    hubPath, cur.CompilationStatus, since, cur.LastCompilationActivityPath ?? "none");
-                                // Monotonic, like every writer of the trigger: never move a newer request backwards.
-                                return curr with
-                                {
-                                    Content = cur with
-                                    {
-                                        RequestedReleaseAt = cur.RequestedReleaseAt is { } r && r > now ? r : now,
-                                    }
-                                };
-                            })));
+                            ? Observable.Empty<RaiseOutcome>()
+                            : Raise(
+                                write => access.RunAsSystem(() => workspace.GetMeshNodeStream().Update(write)),
+                                def, now, hub.JsonSerializerOptions, budget))
+                        .Do(outcome =>
+                        {
+                            if (outcome == RaiseOutcome.NotRaised)
+                                return;
+                            logger?.LogWarning(
+                                "[AbandonedInFlightWatchdog] {HubPath}: {Status} since {Since:u} and no live compile owns "
+                                + "it (activity {Activity}); raised a release request so the abandoned state is settled "
+                                + "and re-dispatched (MeshWeaver#9425)",
+                                hubPath, def.CompilationStatus, since, def.LastCompilationActivityPath ?? "none");
+                            if (outcome == RaiseOutcome.RaisedAndExhausted)
+                                logger?.LogError(
+                                    "[AbandonedInFlightWatchdog] {HubPath}: raised the {Max}th release request for an "
+                                    + "abandoned {Status} status without the type reaching Ok in between — the watchdog "
+                                    + "stops for this activation; a Compile or a recycle retries (MeshWeaver#9425)",
+                                    hubPath, MaxRaisesPerActivation, def.CompilationStatus);
+                        });
                 })
                 .Subscribe(
                     _ => { },
                     ex => logger?.LogWarning(ex,
                         "[AbandonedInFlightWatchdog] {HubPath}: could not check or raise for an in-flight status", hubPath));
         }
+    }
+
+    /// <summary>What one raise attempt did, judged on the LANDED write.</summary>
+    internal enum RaiseOutcome
+    {
+        /// <summary>The episode moved on (or was no longer abandoned) inside the owner's write: nothing raised.</summary>
+        NotRaised,
+        /// <summary>A release request landed; the budget has raises left.</summary>
+        Raised,
+        /// <summary>A release request landed and it was the last one this activation may raise.</summary>
+        RaisedAndExhausted,
+    }
+
+    /// <summary>
+    /// The per-activation raise budget, counted on LANDED raises only (MeshWeaver#9725). A write lambda is
+    /// re-run by the write path — a commit deferred behind a delete seal or an active-deletion scope, a
+    /// Conflict/OwnerDisposing re-enqueue — so a count or a log inside it counts ATTEMPTS: one raise whose
+    /// lambda ran three times exhausted the budget and logged the Error three times in the same
+    /// millisecond, and the watchdog stopped after a single real request.
+    /// </summary>
+    internal sealed class RaiseBudget(int max)
+    {
+        private int landed;
+
+        /// <summary>True once <c>max</c> raises have landed without the type reaching Ok.</summary>
+        public bool Exhausted => Volatile.Read(ref landed) >= max;
+
+        /// <summary>The type reached Ok: the next abandoned episode starts a fresh budget.</summary>
+        public void Reset() => Interlocked.Exchange(ref landed, 0);
+
+        /// <summary>Records one landed raise; true for exactly the raise that exhausts the budget.</summary>
+        public bool Landed() => Interlocked.Increment(ref landed) == max;
+    }
+
+    /// <summary>
+    /// Raises ONE release request on the observed abandoned episode through <paramref name="write"/> and
+    /// counts it once, after the write LANDED. The lambda handed to <paramref name="write"/> is pure — it
+    /// may be re-run any number of times — and only records whether its LAST run raised.
+    /// </summary>
+    internal static IObservable<RaiseOutcome> Raise(
+        Func<Func<MeshNode, MeshNode>, IObservable<MeshNode>> write,
+        NodeTypeDefinition observed,
+        DateTimeOffset now,
+        System.Text.Json.JsonSerializerOptions options,
+        RaiseBudget budget)
+        => Observable.Defer(() =>
+        {
+            var lastRunRaised = 0;
+            return write(curr =>
+                {
+                    var next = RaiseIfStillAbandoned(curr, observed, now, options);
+                    Volatile.Write(ref lastRunRaised, ReferenceEquals(next, curr) ? 0 : 1);
+                    return next;
+                })
+                .Take(1)
+                .Select(_ => Volatile.Read(ref lastRunRaised) == 0
+                    ? RaiseOutcome.NotRaised
+                    : budget.Landed() ? RaiseOutcome.RaisedAndExhausted : RaiseOutcome.Raised);
+        });
+
+    /// <summary>
+    /// The owner-side write of one raise. Pure: re-verifies inside the owner's write that the record is
+    /// still the very episode observed (the same key the clock restarts on) and still abandoned, and only
+    /// then moves <c>RequestedReleaseAt</c> forward; otherwise returns <paramref name="curr"/> unchanged.
+    /// </summary>
+    internal static MeshNode RaiseIfStillAbandoned(
+        MeshNode curr, NodeTypeDefinition observed, DateTimeOffset now, System.Text.Json.JsonSerializerOptions options)
+    {
+        if (curr.ContentAs<NodeTypeDefinition>(options) is not { } cur
+            || cur.CompilationStatus != observed.CompilationStatus
+            || cur.LastCompileStartedAt != observed.LastCompileStartedAt
+            || cur.LastReleaseRequestHandledAt != observed.LastReleaseRequestHandledAt
+            || StaleSince(cur, now) is null)
+            return curr;
+        // Monotonic, like every writer of the trigger: never move a newer request backwards.
+        return curr with
+        {
+            Content = cur with
+            {
+                RequestedReleaseAt = cur.RequestedReleaseAt is { } r && r > now ? r : now,
+            }
+        };
     }
 }
