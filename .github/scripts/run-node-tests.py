@@ -330,9 +330,10 @@ def sibling_plugin_refs(refs: dict) -> tuple[dict, int]:
             if not is_own(dll):
                 continue                       # only an assembly's OWN output may displace core's
             stem = os.path.splitext(name)[0]
-            if (stem in cc.MODULE_REFS_NOT_IN_IMAGE and (ROOT / "src" / stem / f"{stem}.csproj").is_file()
-                    and Path(base).resolve() != ROOT):
-                continue                       # the tree under test builds it (#9677): discover_module_refs decides
+            if stem in cc.MODULE_REFS_NOT_IN_IMAGE and (ROOT / "src" / stem / f"{stem}.csproj").is_file():
+                # The tree under test builds it (#9677): discover_module_refs alone decides, with its
+                # staleness check — also when this sibling IS the tree under test (base == ROOT).
+                continue
             cur = refs.get(name)
             # own-ness first, mtime only as the tie-break — the same order discover_refs uses. A
             # bystander copy in someone's bin can be NEWER than the real build and must still lose,
@@ -1354,9 +1355,7 @@ def main() -> int:
         refs.setdefault(name, path)   # never clobber a copy the reference set already carries
     missing_modules = [m for m in cc.MODULE_REFS_NOT_IN_IMAGE if f"{m}.dll" not in refs]
     if missing_modules:
-        for m in missing_modules:
-            if f"{m}.dll" in module_stale:
-                print(f"  {m}.dll: {module_stale[f'{m}.dll']} (no sibling checkout's copy is used for it)")
+        print(cc.module_stale_lines(missing_modules, module_stale), end="")
         print("\n✗ the reference set is missing "
               f"{len(missing_modules)} module assembl{'y' if len(missing_modules) == 1 else 'ies'} "
               "that the platform image no longer ships:\n"

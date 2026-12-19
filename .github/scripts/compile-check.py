@@ -1078,6 +1078,7 @@ def discover_module_refs(search_roots, include_repo_build: bool = True, plugins_
         tree = ROOT
     owned = {name for name in MODULE_REFS_NOT_IN_IMAGE
              if tree is not None and (Path(tree) / "src" / name / f"{name}.csproj").is_file()}
+    owned_candidates: dict = {}   # name.dll -> [(path, release, mtime)] — own bin + flat artifacts only
 
     def consider(dll, release):
         n = os.path.basename(dll)
@@ -1086,6 +1087,9 @@ def discover_module_refs(search_roots, include_repo_build: bool = True, plugins_
         try:
             mt = os.path.getmtime(dll)
         except OSError:
+            return
+        if os.path.splitext(n)[0] in owned:
+            owned_candidates.setdefault(n, []).append((dll, release, mt))   # judged below, never by mtime alone
             return
         cur = found.get(n)
         if cur is None or (release and not cur[1]) or (release == cur[1] and mt > cur[2]):
@@ -1124,23 +1128,34 @@ def discover_module_refs(search_roots, include_repo_build: bool = True, plugins_
                                      recursive=True):
                     consider(dll, cfg == "Release")
     # An owned module's own build must not be older than its sources (a flat artifact is exempt: it
-    # carries no source to compare against, and CI builds it from this very tree).
+    # carries no source to compare against, and CI builds it from this very tree). A stale own build
+    # is dropped BEFORE choosing, so a usable flat artifact still wins over it whatever their mtimes.
     for name in sorted(owned):
         own_bin = (Path(tree) / "src" / name / "bin").resolve()
-        hit = found.get(f"{name}.dll")
-        if hit is None:
-            if isinstance(stale, dict):
-                stale[f"{name}.dll"] = f"the tree under test owns src/{name} but has no build of it"
-            continue
-        if Path(hit[0]).resolve().is_relative_to(own_bin):
-            newest = _newest_source_mtime(Path(tree) / "src" / name)
-            if hit[2] < newest:
-                del found[f"{name}.dll"]
-                if isinstance(stale, dict):
-                    stale[f"{name}.dll"] = (f"{hit[0]} is older than the newest source under src/{name} "
-                                            "— rebuild it")
+        newest = None
+        usable, dropped = [], None
+        for cand in owned_candidates.get(f"{name}.dll", []):
+            if Path(cand[0]).resolve().is_relative_to(own_bin):
+                if newest is None:
+                    newest = _newest_source_mtime(Path(tree) / "src" / name)
+                if cand[2] < newest:
+                    dropped = cand[0]
+                    continue
+            usable.append(cand)
+        if usable:
+            found[f"{name}.dll"] = max(usable, key=lambda c: (c[1], c[2]))
+        elif isinstance(stale, dict):
+            stale[f"{name}.dll"] = (f"{dropped} is older than the newest source under src/{name} — rebuild it"
+                                    if dropped else f"the tree under test owns src/{name} but has no build of it")
     # Absolutize — these become <HintPath>s in a csproj that `dotnet build` runs from a TEMP dir.
     return {n: os.path.abspath(p) for n, (p, _, _) in found.items()}
+
+
+def module_stale_lines(missing_modules, stale: dict) -> str:
+    """Why each missing registry-served module was left out (discover_module_refs' `stale`), one line
+    each — shared by compile-check and run-node-tests so the two refusals say the same thing."""
+    return "".join(f"  {m}.dll: {stale[f'{m}.dll']} (a sibling checkout's copy is never used for it)\n"
+                   for m in missing_modules if f"{m}.dll" in stale)
 
 
 def discover_ai_refs(search_roots):
@@ -2839,7 +2854,7 @@ def _self_test_owned_module_refs(failures: list) -> None:
         if got is not None or "no build" not in why:
             failures.append(f"  owned-module refs: a sibling copy stood in for the tree's missing build ({got!r}, {why!r})")
         # The tree's own build is current -> it is taken over the (newer) sibling copy.
-        own_bin = proj / "bin" / "Debug" / TARGET_FRAMEWORK
+        own_bin = proj / "bin" / "Release" / TARGET_FRAMEWORK
         own_bin.mkdir(parents=True)
         (own_bin / f"{name}.dll").write_bytes(b"")
         os.utime(own_bin / f"{name}.dll", (1_500_000, 1_500_000))
@@ -2851,9 +2866,17 @@ def _self_test_owned_module_refs(failures: list) -> None:
         got, why = run(tree=tree)
         if got is not None or "older than the newest source" not in why:
             failures.append(f"  owned-module refs: a stale own build was used ({got!r}, {why!r})")
-        # A flat artifact dir (CI's module bundles) still supplies an owned module.
+        # A flat artifact dir (CI's module bundles) still supplies an owned module — also when it is
+        # OLDER than a stale own build (the stale build is dropped before choosing, never after).
         flat.mkdir()
         (flat / f"{name}.dll").write_bytes(b"")
+        os.utime(flat / f"{name}.dll", (1_200_000, 1_200_000))   # older than own (1_500_000), own is stale
+        stale1: dict = {}
+        got = discover_module_refs([str(flat)], include_repo_build=False, plugins_roots=[sib], tree=tree,
+                                   stale=stale1).get(f"{name}.dll")
+        if got != os.path.abspath(flat / f"{name}.dll") or stale1:
+            failures.append(f"  owned-module refs: an older flat artifact must replace a stale own build, got {got!r} {stale1!r}")
+        os.utime(flat / f"{name}.dll", None)
         stale2: dict = {}
         got = discover_module_refs([str(flat)], include_repo_build=False, plugins_roots=[sib], tree=tree,
                                    stale=stale2).get(f"{name}.dll")
@@ -3546,9 +3569,7 @@ def main() -> int:
         refs.setdefault(name, path)   # never clobber a copy the reference set already carries
     missing_modules = [m for m in MODULE_REFS_NOT_IN_IMAGE if f"{m}.dll" not in refs]
     if missing_modules:
-        for m in missing_modules:
-            if f"{m}.dll" in module_stale:
-                print(f"  {m}.dll: {module_stale[f'{m}.dll']} (no sibling checkout's copy is used for it)")
+        print(module_stale_lines(missing_modules, module_stale), end="")
         print("\nerror: the reference set is missing "
               f"{len(missing_modules)} module assembl{'y' if len(missing_modules) == 1 else 'ies'} "
               "that the platform image no longer ships:\n"
