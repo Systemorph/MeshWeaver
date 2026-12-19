@@ -75,6 +75,40 @@ The same reasoning rules out the other two reflexes:
   becomes reachable again, so a caller told "this will resolve itself" waits forever. `Unavailable`
   says *retry is meaningful*, not *a retry will happen*.
 
+## Every fan-in leg carries the retry (#9087)
+
+The ladder holds only if its first rung is on every road to the terminal arm. When a render fails
+on an unreachable store, `LayoutAreaHost` logs that "the query fan-in's bounded transient-connect
+retry did not recover it". Until #9087 that was true of one fan-in only:
+
+| Surface | Fan-in | Retry before #9087 |
+|---|---|---|
+| `Query<T>(MeshQueryRequest)`, `IMeshQueryCore.Query<T>` (the change streams) | `MergeProviderObservables` | yes (#2521) |
+| `Query(MeshQueryRequest)` (the snapshot surface `IMeshService.Query` forwards to) | `CombineAnswers` | **no** |
+
+So one connection-class SQLSTATE on a provider's first snapshot read (`57P01` from a failover)
+failed the whole query on its first subscription. A view that reads the snapshot surface with no
+`Catch` of its own (the Data Model Explorer's Overview, Category, Plugin and Uml areas) then failed
+its render, and the line claimed a retry that never ran.
+
+The snapshot legs now compose the same `RetryTransientConnect` through one helper,
+`MeshQuery.WithTransientConnectRetry`, which the change-stream merge uses too: the same predicate,
+the same 3 retries at 250 → 500 → 1000 ms, the same pre-first-emission rule and the same Warning.
+No budget, predicate or window was added. An outage longer than the budget still ends at `Error`,
+as the ladder says it must.
+
+`Autocomplete` and `Select<T>` still compose no retry. In core their callers are the completion
+providers and one test, not a layout render, so a fault there cannot write the area line. Giving
+them the retry is a separate decision.
+
+Evidence: `MeshQueryTransientRetryTest` (MeshWeaver.Hosting.Test).
+
+| Test | What it shows |
+|---|---|
+| `MeshQuery_SnapshotQuery_TransientConnectBlip_HealsWithinTheBoundedRetry` | One `57P01`, then an answer: the consumer gets the answer after one retry. Without the change it fails with the `DbException` after one subscription. |
+| `MeshQuery_SnapshotQuery_PersistentConnectFailure_SurfacesTheErrorAfterTheBudget` | A lasting outage still surfaces the error, after 1 + 3 subscriptions. |
+| `MeshQuery_SnapshotQuery_NonTransientFault_FailsAtOnce` | Negative control: `42P01` is never retried. |
+
 ## What the node operations answer
 
 `NodeCreationRejectionReason.Unavailable` already existed for a different unreachable dependency —

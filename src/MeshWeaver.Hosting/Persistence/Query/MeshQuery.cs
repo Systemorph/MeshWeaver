@@ -498,7 +498,15 @@ public partial class MeshQuery : IMeshQueryCore
             // AND tracked, so teardown's DrainAll cancel+joins the subscribe before the scope disposes.
             : QueryPool.SubscribeThroughPool(WithMembers(matched => CombineAnswers(
             matched,
-            p => p.Query(request, Options),
+            // The fan-in's bounded transient-connect retry on EVERY snapshot leg (MeshWeaver#9087).
+            // CombineAnswers ends the whole fan-out on a leg's first error, so without it one
+            // connection-class SQLSTATE on a provider's first read (57P01 on a failover) failed this
+            // query on its first subscription, and a view reading it with no Catch of its own logged
+            // LayoutAreaHost's "bounded transient-connect retry did not recover it" for a retry that
+            // never ran. The same helper, predicate, budget and Warning as the change-stream merge.
+            p => WithTransientConnectRetry(
+                p.Query(request, Options), p.Name,
+                QueryTextRedaction.Redact(string.Join(" | ", request.EffectiveQueries))),
             MergeSnapshots,
             string.Join(" | ", request.EffectiveQueries),
             request.UserId)));
@@ -855,6 +863,28 @@ public partial class MeshQuery : IMeshQueryCore
             () => new QueryMembers(platformOnly ? providers.Where(p => p is not ModuleQueryProvider).ToList() : providers),
             members => fanOut(members.Providers));
 
+    /// <summary>
+    /// The query fan-in's bounded transient-connect retry on ONE provider leg
+    /// (<c>TransientStorageFaults.RetryTransientConnect</c>, #2521), with the one Warning that names
+    /// the provider and the query on every scheduled retry. Every fan-in whose leg reads storage
+    /// before its first emission composes it through here: the change-stream merge
+    /// (<c>MergeProviderObservables</c>) and the snapshot surface (<c>Query(MeshQueryRequest)</c>,
+    /// MeshWeaver#9087), so the two cannot drift apart. <c>LayoutAreaHost</c>'s storage-unavailable
+    /// line asserts that this retry ran before a render failed.
+    /// </summary>
+    /// <typeparam name="TItem">The leg's element type.</typeparam>
+    /// <param name="leg">The provider's cold observable; each resubscription re-runs its read.</param>
+    /// <param name="provider">The provider's name, for the Warning.</param>
+    /// <param name="redactedQuery">The query text, already redacted (<c>QueryTextRedaction</c>).</param>
+    private IObservable<TItem> WithTransientConnectRetry<TItem>(
+        IObservable<TItem> leg, string provider, string? redactedQuery)
+        => leg.RetryTransientConnect(
+            onRetry: (ex, attempt, delay) => Logger?.LogWarning(ex,
+                "Query provider {Provider} hit a transient storage connect fault on query "
+                + "'{Query}' — retry {Attempt}/{Max} in {Delay}ms",
+                provider, redactedQuery, attempt,
+                TransientStorageFaults.DefaultMaxRetries, delay.TotalMilliseconds));
+
     private IObservable<QueryResultChange<T>> MergeProviderObservables<T>(
         List<(IObservable<QueryResultChange<T>> Stream, string Provider)> observables,
         MeshQueryRequest request)
@@ -876,13 +906,7 @@ public partial class MeshQuery : IMeshQueryCore
         // operator reads to find out WHICH query is failing to reach the database.
         var requestQuery = QueryTextRedaction.Redact(string.Join(" | ", request.EffectiveQueries));
         observables = observables
-            .Select(t => (t.Stream.RetryTransientConnect(
-                    onRetry: (ex, attempt, delay) => Logger?.LogWarning(ex,
-                        "Query provider {Provider} hit a transient storage connect fault on query "
-                        + "'{Query}' — retry {Attempt}/{Max} in {Delay}ms",
-                        t.Provider, requestQuery, attempt,
-                        TransientStorageFaults.DefaultMaxRetries, delay.TotalMilliseconds)),
-                t.Provider))
+            .Select(t => (WithTransientConnectRetry(t.Stream, t.Provider, requestQuery), t.Provider))
             .ToList();
 
         if (observables.Count == 1)

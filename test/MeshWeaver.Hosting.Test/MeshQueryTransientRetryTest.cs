@@ -318,4 +318,133 @@ public class MeshQueryTransientRetryTest
         await act.Should().ThrowAsync<DbException>();
         subscribeCount.Should().Be(1 + TransientStorageFaults.DefaultMaxRetries);
     }
+
+    // ————————————————————————— through the SNAPSHOT fan-in (MeshWeaver#9087)
+
+    /// <summary>
+    /// A provider whose SNAPSHOT surface (<c>IMeshQueryProvider.Query(MeshQueryRequest, options)</c>,
+    /// the one <c>MeshQuery.Query(MeshQueryRequest)</c> fans in through <c>CombineAnswers</c>) is
+    /// scripted by <c>snapshot</c>; its change stream answers an empty Initial.
+    /// </summary>
+    private sealed class FakeSnapshotProvider(
+        string name, Func<IObservable<IReadOnlyCollection<QueryResult>>> snapshot) : IMeshQueryProvider
+    {
+        public string Name => name;
+
+        public bool Matches(IReadOnlyList<string> queryNamespaces) => true;
+
+        public IObservable<QueryResultChange<T>> Query<T>(MeshQueryRequest request, JsonSerializerOptions options)
+            => Observable.Return(new QueryResultChange<T>
+            {
+                ChangeType = QueryChangeType.Initial,
+                Items = Array.Empty<T>(),
+                Timestamp = DateTimeOffset.UtcNow,
+            });
+
+        public IObservable<IReadOnlyCollection<QueryResult>> Query(MeshQueryRequest request, JsonSerializerOptions options)
+            => snapshot();
+
+        public IObservable<IReadOnlyCollection<QueryResult>> Autocomplete(
+            string basePath, string prefix, JsonSerializerOptions options,
+            AutocompleteMode mode = AutocompleteMode.RelevanceFirst, int limit = 10,
+            string? contextPath = null, string? context = null)
+            => Observable.Return((IReadOnlyCollection<QueryResult>)Array.Empty<QueryResult>());
+
+        public IObservable<T?> Select<T>(string path, string property, JsonSerializerOptions options)
+            => Observable.Return<T?>(default);
+    }
+
+    private static readonly IReadOnlyCollection<QueryResult> NoRows = Array.Empty<QueryResult>();
+
+    /// <summary>What a failover answers an open session with: SQLSTATE 57P01, admin_shutdown.</summary>
+    private static DbException AdminShutdown() =>
+        new FakeDbException("terminating connection due to administrator command", sqlState: "57P01");
+
+    private static MeshQueryRequest SnapshotRequest() => new() { Query = "nodeType:Markdown", Limit = 10 };
+
+    /// <summary>
+    /// MeshWeaver#9087. The snapshot surface (<c>MeshQuery.Query(MeshQueryRequest)</c>, which
+    /// <c>IMeshService.Query(MeshQueryRequest)</c> forwards to, and which the Data Model Explorer's
+    /// areas read with no Catch) fans in through <c>CombineAnswers</c>. That fan-in composed no
+    /// transient-connect retry: one 57P01 on a provider's first read failed the whole query on the
+    /// FIRST subscription, and <c>LayoutAreaHost</c> logged that the bounded retry did not recover it
+    /// although none had run. Here the provider's first subscription dies with 57P01 and its second
+    /// answers: the consumer must get the answer, after exactly one retry. Without the retry on the
+    /// snapshot legs this fails with the <c>DbException</c> after one subscription.
+    /// </summary>
+    [Fact(Timeout = 30_000)]
+    public async Task MeshQuery_SnapshotQuery_TransientConnectBlip_HealsWithinTheBoundedRetry()
+    {
+        var subscribeCount = 0;
+        var flaky = new FakeSnapshotProvider("flaky", () => Observable.Defer(() =>
+            ++subscribeCount == 1
+                ? Observable.Throw<IReadOnlyCollection<QueryResult>>(AdminShutdown())
+                : Observable.Return(NoRows)));
+
+        var query = new MeshQuery([flaky], hub: null!);
+
+        var answer = await query
+            .Query(SnapshotRequest())
+            .FirstAsync()
+            .Timeout(TimeSpan.FromSeconds(10))
+            .Await(TestContext.Current.CancellationToken);
+
+        subscribeCount.Should().Be(2,
+            "the snapshot fan-in retries the transient connect fault once, as the change-stream fan-in does");
+        answer.Should().BeEmpty("the answer is the provider's second subscription, which has no rows");
+    }
+
+    /// <summary>
+    /// A lasting outage exhausts the SAME budget the change-stream fan-in has, and the consumer sees
+    /// the real error: never silence, never an empty answer. Without the retry on the snapshot legs
+    /// this fails on the subscription count (1, not 1 + DefaultMaxRetries).
+    /// </summary>
+    [Fact(Timeout = 30_000)]
+    public async Task MeshQuery_SnapshotQuery_PersistentConnectFailure_SurfacesTheErrorAfterTheBudget()
+    {
+        var subscribeCount = 0;
+        var down = new FakeSnapshotProvider("down", () => Observable.Defer(() =>
+        {
+            subscribeCount++;
+            return Observable.Throw<IReadOnlyCollection<QueryResult>>(AdminShutdown());
+        }));
+
+        var query = new MeshQuery([down], hub: null!);
+
+        var act = () => query
+            .Query(SnapshotRequest())
+            .FirstAsync()
+            .Timeout(TimeSpan.FromSeconds(15))
+            .Await(TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<DbException>();
+        subscribeCount.Should().Be(1 + TransientStorageFaults.DefaultMaxRetries);
+    }
+
+    /// <summary>
+    /// Negative control of the predicate on the snapshot surface: a real schema error (42P01,
+    /// undefined_table) is a defect and is never retried: one subscription, the error at once.
+    /// </summary>
+    [Fact(Timeout = 30_000)]
+    public async Task MeshQuery_SnapshotQuery_NonTransientFault_FailsAtOnce()
+    {
+        var subscribeCount = 0;
+        var broken = new FakeSnapshotProvider("broken", () => Observable.Defer(() =>
+        {
+            subscribeCount++;
+            return Observable.Throw<IReadOnlyCollection<QueryResult>>(
+                new FakeDbException("relation does not exist", sqlState: "42P01"));
+        }));
+
+        var query = new MeshQuery([broken], hub: null!);
+
+        var act = () => query
+            .Query(SnapshotRequest())
+            .FirstAsync()
+            .Timeout(TimeSpan.FromSeconds(10))
+            .Await(TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<DbException>();
+        subscribeCount.Should().Be(1, "a real query/schema error is a defect, never retried");
+    }
 }
