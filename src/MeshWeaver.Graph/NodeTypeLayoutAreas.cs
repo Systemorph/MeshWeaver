@@ -64,6 +64,22 @@ public static class NodeTypeLayoutAreas
     /// </summary>
     public const string ProgressArea = "Progress";
 
+    /// <summary>
+    /// The areas a NodeType definition node's OWN page serves (<see cref="AddNodeTypeView"/>, plus the
+    /// framework <c>$</c> areas every node carries). Navigation's type-node un-shadowing
+    /// (<c>PathResolutionService.RewriteTypeNodeShadow</c>) hands <c>/{parent}/{Type}/{rest}</c> to the
+    /// PARENT so a parent area named like the type keeps working — but a <c>{rest}</c> naming one of
+    /// THESE areas belongs to the type node itself: its side menu links there (Configuration, Data
+    /// model, Releases, Instances, the Sources/Tests trees). Re-parenting those turned every link but
+    /// Overview into a 404 on the parent (MeshWeaver#9415: <c>/{type}/$Model</c>).
+    /// </summary>
+    public static readonly System.Collections.Immutable.ImmutableHashSet<string> OwnAreas =
+        System.Collections.Immutable.ImmutableHashSet.Create(StringComparer.Ordinal,
+            OverviewArea, ConfigurationArea, HubConfigViewArea, HubConfigEditArea, ReleasesArea,
+            CodeArea, ProgressArea, SearchArea,
+            MeshNodeLayoutAreas.DataArea, MeshNodeLayoutAreas.SchemaArea, MeshNodeLayoutAreas.ModelArea,
+            MeshNodeLayoutAreas.ContentArea);
+
     // Data keys for data section
     private const string CodeNodesDataId = "codeNodes";
 
@@ -167,7 +183,7 @@ public static class NodeTypeLayoutAreas
                     .LogWarning(ex, "Compile-sweep query failed — progress page renders without sweep context");
                 return Observable.Return<IEnumerable<MeshNode>>([]);
             })
-            .StartWith((IEnumerable<MeshNode>)[]);
+            .StartWithInline((IEnumerable<MeshNode>)[]);
 
         return typeNodeStream.CombineLatest(sweepStream, ViewerCompilePermission(host, nodeTypePath),
             (node, sweepNodes, compile) =>
@@ -805,7 +821,7 @@ public static class NodeTypeLayoutAreas
             : host.Hub.ObserveCompilePermission(nodeTypePath, userId);
         return verdict
             .Select(outcome => (MeshWeaver.Mesh.Security.PermissionCheckOutcome?)outcome)
-            .StartWith((MeshWeaver.Mesh.Security.PermissionCheckOutcome?)null)
+            .StartWithInline((MeshWeaver.Mesh.Security.PermissionCheckOutcome?)null)
             .DistinctUntilChanged();
     }
 
@@ -861,7 +877,7 @@ public static class NodeTypeLayoutAreas
         // credential, never a server one). Live: a new answer when the viewer connects GitHub.
         return files.Read(codePath, host.ViewerContext)
             .Select(read => (UiControl?)CodeSourceView(host, codePath, read))
-            .StartWith(Controls.Markdown($"*{host.Localize("ui.code.github.loading")}*")
+            .StartWithInline(Controls.Markdown($"*{host.Localize("ui.code.github.loading")}*")
                 .WithStyle("padding: 24px;"));
     }
 

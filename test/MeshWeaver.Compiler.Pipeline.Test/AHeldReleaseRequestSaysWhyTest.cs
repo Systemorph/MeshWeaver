@@ -86,10 +86,17 @@ public class AHeldReleaseRequestSaysWhyTest(ITestOutputHelper output) : Monolith
         using (Mesh.ServiceProvider.GetRequiredService<MeshWeaver.Messaging.AccessService>().ImpersonateAsSystem())
             await MeshService.CreateNode(node).Should().Within(TestTimeouts.Convergence)
                 .Emit(cancellationToken: TestContext.Current.CancellationToken);
+        // 🚨 #9475 — wait for the record, never for the hold reason being ABSENT. A record created
+        // dirty (sourceMovedPastTheBuild) is judged by the compile watcher the moment it lands, and on
+        // an untracked partition that judgement is the delivery hold — which writes its reason. When
+        // the watcher wins the race with this read, "reason == null" is a state the record has
+        // already left, and the wait can never match (measured: 1 in 20 under CPU load locally, and
+        // CI run of 2026-12-04 on PR #8764). Only a SEEDED reason is a precondition worth waiting for.
         await Mesh.GetMeshNodeStream(path).Should().Within(TestTimeouts.Convergence)
             .Match(n => n.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions) is { } d
                         && string.Equals(d.LatestAssemblyMvid, StaleMvid, StringComparison.Ordinal)
-                        && string.Equals(d.DeliveryHoldReason, seededHoldReason, StringComparison.Ordinal),
+                        && (seededHoldReason is null
+                            || string.Equals(d.DeliveryHoldReason, seededHoldReason, StringComparison.Ordinal)),
                 cancellationToken: TestContext.Current.CancellationToken);
     }
 

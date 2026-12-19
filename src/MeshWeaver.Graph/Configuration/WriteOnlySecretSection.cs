@@ -6,6 +6,7 @@ using MeshWeaver.Layout;
 using MeshWeaver.Layout.Composition;
 using MeshWeaver.Layout.DataGrid;
 using MeshWeaver.Mesh.Security;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Graph.Configuration;
 
@@ -122,21 +123,21 @@ public static class WriteOnlySecretSection
 
         stack = stack.WithView((h, _) => spec.Status
             .Select(s => (UiControl?)Controls.Markdown(StatusMarkdown(s, (k, a) => h.Localize(k, a))))
-            .StartWith((UiControl?)Controls.Markdown("")), "Status");
+            .StartWithInline((UiControl?)Controls.Markdown("")), "Status");
         if (spec.Detail is not null)
             stack = stack.WithView((_, _) => spec.Detail
                 .Select(d => (UiControl?)Controls.Markdown(d ?? ""))
-                .StartWith((UiControl?)Controls.Markdown("")), "Detail");
+                .StartWithInline((UiControl?)Controls.Markdown("")), "Detail");
 
         var canChange = spec.CanChange ?? Observable.Return(true);
         stack = stack.WithView((h, _) => canChange
             .CombineLatest(spec.Status, (may, status) => (may, status))
             .Select(t => (UiControl?)(t.may ? Editor(h, spec, t.status) : Controls.Stack))
-            .StartWith((UiControl?)Controls.Stack), "Editor");
+            .StartWithInline((UiControl?)Controls.Stack), "Editor");
 
         stack = stack.WithView((h, _) => h.Stream.GetDataStream<string>(ResultId(spec.Id))
             .Select(msg => (UiControl?)(string.IsNullOrEmpty(msg) ? Controls.Stack : Controls.Markdown(msg)))
-            .StartWith((UiControl?)Controls.Stack), "Result");
+            .StartWithInline((UiControl?)Controls.Stack), "Result");
         return stack;
     }
 

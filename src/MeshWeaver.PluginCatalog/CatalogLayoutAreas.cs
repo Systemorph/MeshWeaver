@@ -296,7 +296,7 @@ public static partial class CatalogLayoutAreas
         var changed = landing?.ActivationChanged ?? Observable.Empty<System.Reactive.Unit>();
 
         return changed
-            .StartWith(System.Reactive.Unit.Default)
+            .StartWithInline(System.Reactive.Unit.Default)
             // Switch, not SelectMany: two landings in quick succession must not race their reads
             // into the view out of order. The newest read wins and an in-flight stale one is
             // dropped — which is right for a view whose only job is to show the CURRENT state.
@@ -314,7 +314,7 @@ public static partial class CatalogLayoutAreas
             .Switch()
             // So the catalog renders immediately instead of waiting on a file read — never a
             // Take(1) anywhere here: this feeds a live data-bound view.
-            .StartWith(new ModuleActivationReport([]));
+            .StartWithInline(new ModuleActivationReport([]));
     }
 
     /// <summary>
@@ -343,7 +343,7 @@ public static partial class CatalogLayoutAreas
             return Observable.Return(false);
         return host.Hub.IsGlobalAdmin(viewerId)
             .Catch<bool, Exception>(_ => Observable.Return(false))
-            .StartWith(false)
+            .StartWithInline(false)
             // After StartWith, so the evaluator's own seeded false does not re-render the view.
             .DistinctUntilChanged();
     }
@@ -382,7 +382,7 @@ public static partial class CatalogLayoutAreas
                 Logger(host)?.LogWarning(ex, "Catalog: failed to list packages @ {Ref}", sourceRef);
                 return Observable.Return((Packages: (IReadOnlyList<PackageManifest>)[], Answered: true));
             })
-            .StartWith((Packages: (IReadOnlyList<PackageManifest>)[], Answered: false));
+            .StartWithInline((Packages: (IReadOnlyList<PackageManifest>)[], Answered: false));
     }
 
     // Selects the git-based package source for a repo path/subdir (delegates to the shared factory so
@@ -478,7 +478,7 @@ public static partial class CatalogLayoutAreas
     // Folds a query's change stream into the current path-keyed set, seeded empty so the page never
     // waits on the registry's first frame.
     private static IObservable<IReadOnlyList<MeshNode>> FoldInstalled(IObservable<QueryResultChange<MeshNode>> changes) =>
-        FoldInstalledAnswers(changes).StartWith((IReadOnlyList<MeshNode>)[]);
+        FoldInstalledAnswers(changes).StartWithInline((IReadOnlyList<MeshNode>)[]);
 
     // The same fold WITHOUT the seed: every emission is the registry's answer (its Initial, then
     // each change), so an empty list means empty — never "not answered yet".

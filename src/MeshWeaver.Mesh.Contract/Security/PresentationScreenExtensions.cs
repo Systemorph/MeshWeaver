@@ -168,7 +168,7 @@ public static class PresentationScreenExtensions
     public static IObservable<PresentationScreen> Seeded(this IObservable<PresentationScreen> screen)
     {
         ArgumentNullException.ThrowIfNull(screen);
-        return screen.StartWith(PresentationScreen.Off);
+        return screen.StartWithInline(PresentationScreen.Off);
     }
 
     /// <summary>

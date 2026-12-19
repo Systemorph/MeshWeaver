@@ -422,7 +422,8 @@ internal class PathResolutionService : IPathResolver, IDisposable
         if (resolution is null
             || string.IsNullOrEmpty(resolution.Remainder)
             || !string.Equals(resolution.Node?.NodeType, "NodeType", StringComparison.Ordinal)
-            || !resolution.Prefix.Contains('/'))
+            || !resolution.Prefix.Contains('/')
+            || NamesTypeNodeOwnArea(resolution.Remainder))
             return Observable.Return(resolution);
         var lastSlash = resolution.Prefix.LastIndexOf('/');
         var parent = resolution.Prefix[..lastSlash];
@@ -431,6 +432,19 @@ internal class PathResolutionService : IPathResolver, IDisposable
             .Select(parentResolution => parentResolution is null || !string.IsNullOrEmpty(parentResolution.Remainder)
                 ? resolution
                 : parentResolution with { Remainder = $"{shadowed}/{resolution.Remainder}" });
+    }
+
+    /// <summary>
+    /// True when <paramref name="remainder"/> addresses one of the type node's OWN areas
+    /// (<see cref="MeshWeaver.Graph.NodeTypeLayoutAreas.OwnAreas"/>), in any URL form the area parser reads
+    /// (<c>$Model</c>, <c>model/…</c>, <c>area/Configuration</c>, a trailing query). Such a URL is a
+    /// visit to the type's page, never a shadowed parent area — re-parenting it made the NodeType
+    /// side menu's links 404 (MeshWeaver#9415). Pure.
+    /// </summary>
+    internal static bool NamesTypeNodeOwnArea(string? remainder)
+    {
+        var (area, _) = MeshWeaver.Markdown.LayoutAreaMarkdownParser.ParseAreaAndId(remainder);
+        return area is not null && MeshWeaver.Graph.NodeTypeLayoutAreas.OwnAreas.Contains(area);
     }
 
     private IObservable<AddressResolution?> RewriteLegacyUserHome(AddressResolution? resolution)

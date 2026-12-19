@@ -1137,7 +1137,7 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
         IEnumerable<TSource> items, Func<TSource, IObservable<TResult>> leaf)
         => items
             .Chunk(WalkConcurrency)
-            .Select(chunk => chunk.Select(item => Observable.Defer(() => leaf(item))).Merge())
+            .Select(chunk => chunk.Select(item => Observable.Defer(() => leaf(item))).MergeInline())
             .Concat();
 
     private IObservable<string> WalkLevel(string? parent, bool recursive, ReadCompleteness? completeness)
