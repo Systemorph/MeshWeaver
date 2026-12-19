@@ -14,6 +14,7 @@ using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
 using Microsoft.Extensions.Logging;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Graph;
 
@@ -231,7 +232,7 @@ public static class MarkdownOverviewLayoutArea
             streams.Add(stream
                 // Always emit, immediately: the stream is CombineLatest'd with the node and
                 // permission streams, so one that stayed silent would hold the whole page back.
-                .StartWith((NodeNavigation?)null)
+                .StartWithInline((NodeNavigation?)null)
                 .Catch((Exception ex) =>
                 {
                     logger?.LogWarning(ex, "Navigation provider {Provider} faulted for {Path} — using the default child list",

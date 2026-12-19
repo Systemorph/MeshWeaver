@@ -862,7 +862,7 @@ public static class MeshNodeLayoutAreas
             .GetControlStream(MenuControl.GetMenuArea(NodeMenuItemsExtensions.NodeMenuContext))
             .OfType<MenuControl>()
             .Select(menu => menu.Items)
-            .StartWith((IReadOnlyList<NodeMenuItemDefinition>)[])
+            .StartWithInline((IReadOnlyList<NodeMenuItemDefinition>)[])
             .DistinctUntilChanged(MenuItemsSequenceComparer.Instance)
             .Select(items => (UiControl?)BuildMoreActions(ArrangeMoreActions(items, editShown), nodePath, more));
     }

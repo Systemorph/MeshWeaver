@@ -1007,7 +1007,7 @@ public static class SpaceDeletion
                 .Timeout(MeshReading.DefaultBudget)
                 .DefaultIfEmpty(null)
                 .Catch((Exception _) => Observable.Return<bool?>(null)))
-            .Merge()
+            .MergeInline()
             .ToList()
             .Select(FoldStore);
     }

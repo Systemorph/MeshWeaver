@@ -58,7 +58,7 @@ public static class PullRequestLayoutAreas
                 prService, spacePath, prPath, userId, locale, ActivityPathId, ResultId))
             .WithView((h, _) => h.Stream.GetDataStream<string>(ActivityPathId)
                 .Select(path => (UiControl?)GitHubSyncSettingsTab.BuildActivityPanel(path))
-                .StartWith((UiControl?)Controls.Stack.WithWidth("100%")))
+                .StartWithInline((UiControl?)Controls.Stack.WithWidth("100%")))
             .WithView((h, _) => h.NoticeView(ResultId));
         return Observable.Return<UiControl?>(stack);
     }

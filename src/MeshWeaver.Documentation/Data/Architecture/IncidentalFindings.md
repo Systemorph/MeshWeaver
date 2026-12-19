@@ -77,6 +77,17 @@ designs.
 node on the **control instance**; it reaches the **triage agent** and may
 become a GitHub issue *from there*, in the owning repository.
 
+**Which instance that is.** The control instance is `https://control.net.meshweaver.cloud`, reached
+through the MCP server named `control`. It is NOT the company instance (`systemorph`,
+`https://systemorph.net.meshweaver.cloud`) and NOT the public instance (`memex`); the older control
+host `memex.systemorph.com` is retired and answers nothing. **An agent with no connection to the
+control instance files the same `Feedback/Feedback` node, in its own `{user}/Feedback` namespace, on
+the instance it IS connected to.** Every portal that carries the Feedback app relocates a submitted
+record into `Feedback/_Submissions` and hands a technical one (a bug, an idea, a question) to the
+control instance's pooled triage inbox as one signed `feedback` event, so it reaches the same triage
+agent; the `get` back by exact path is still the verdict. Only a portal without the Feedback app
+cannot take it — then say so to the person you are working for rather than dropping the finding.
+
 **Why it is not merely a different button.** Triage decides the repository, the priority, and whether
 the finding becomes a ticket at all. You are not placed to decide any of those — you have seen one
 defect, not the queue it belongs in. A ticket an agent opens directly bypasses the pool and lands in

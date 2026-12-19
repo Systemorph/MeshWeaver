@@ -2967,7 +2967,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                     .Where(change => DeclaredPointRead.AffectsRead(change, inputs.Scopes))
                     .Select(_ => true);
             var gaps = feed is null ? Observable.Never<bool>() : feed.Gaps.Select(_ => true);
-            var signals = Observable.Merge(foldCommits, accessCommits, gaps);
+            var signals = InlineRxOperators.MergeInline(foldCommits, accessCommits, gaps);
 
             var lifetime = new CompositeDisposable();
             // 🚨 The admission's verdict is NOT where the follow starts: a revocation that committed
@@ -3114,7 +3114,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// <param name="signals">The access signals; <c>true</c> when the re-check must bypass the verdict cache.</param>
     /// <returns>The serialized triggers, the initial one emitted after the signals are attached.</returns>
     internal static IObservable<bool> ReDecisionTriggers(IObservable<bool> signals)
-        => Observable.Merge(signals, Observable.Return(false));
+        => InlineRxOperators.MergeInline(signals, Observable.Return(false));
 
     /// <summary>One settled (or, as <see cref="Pending"/>, in-flight) re-check of a followed standing Read.</summary>
     /// <param name="Outcome">The verdict; <c>null</c> while a re-check is in flight.</param>
