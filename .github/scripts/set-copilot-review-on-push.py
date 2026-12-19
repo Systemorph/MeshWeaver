@@ -55,7 +55,7 @@ import tempfile
 
 OWNER = "Systemorph"
 FLEET = ("MeshWeaver", "MeshWeaver.Plugins", "Memex", "MeshWeaver.Education",
-         "MeshWeaver.Reinsurance", "MeshWeaver.SocialMedia", "MeshWeaver.Manufacturing", "MeshWeaver.FundReporting",
+         "MeshWeaver.Reinsurance", "MeshWeaver.FundReporting",
          "MeshWeaver.Deploy")
 RULE = "copilot_code_review"
 # The in-force value (policy `review-on-real-change`). Change it only with the policy.

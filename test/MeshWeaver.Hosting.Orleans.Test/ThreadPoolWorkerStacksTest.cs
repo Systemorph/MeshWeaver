@@ -75,7 +75,12 @@ public class ThreadPoolWorkerStacksTest
                 TimeSpan.FromSeconds(10));
             var line = ThreadPoolStall.Describe(reading, held, null);
             var group = line.Split("  ×", StringSplitOptions.None)[1];
-            group.Should().StartWith($"{Held}:", "the parked workers share one stack shape");
+            // 🚨 The split this guards against has been seen twice ("3:" in #9213, "2:" in #9575) and both
+            // reports carried only the largest group, so which frame differed between the parked workers was
+            // never read. A failure prints the whole line AND every captured stack, so the next one names it.
+            group.Should().StartWith($"{Held}:",
+                "the parked workers share one stack shape; the line was:{0}{1}{0}and the {2} captured stacks were:{0}{3}",
+                Environment.NewLine, line, Held, string.Join(Environment.NewLine + "--" + Environment.NewLine, held));
             group.Should().Contain(nameof(HeldInTheParkedLeaf), "the group names the frame that held the workers");
         }
         finally

@@ -392,8 +392,8 @@ public class PlatformBakeLaneGuard
     /// core's side by measurement, which is the decision, not a side effect.</para>
     ///
     /// <para>So the register is asserted POSITIVELY below rather than the rule relaxed: exactly the
-    /// five satellites, only inside that job, and OUTSIDE it the only repository is still Plugins.
-    /// A sixth repository, a satellite named by another job, or a matrix that lost one is a new
+    /// satellites listed below, only inside that job, and OUTSIDE it the only repository is still Plugins.
+    /// An added repository, a satellite named by another job, or a matrix that lost one is a new
     /// decision and fails here by name.</para>
     /// </summary>
     [Fact]
@@ -421,11 +421,11 @@ public class PlatformBakeLaneGuard
         // the deployment image at all (measured 2026-08-26: every push run failed at the version
         // step and nothing published until this was restored).
         //
-        // The `satellite-compat` job (2026-09-12) is the enumerated exception: it names the five
+        // The `satellite-compat` job (2026-09-12) is the enumerated exception: it names the
         // satellites in its matrix and hands them to node-repo-compile-check.yml as
         // `content-repository: ${{ matrix.repository }}`. Both halves are asserted — the matrix
-        // lists exactly the five, and OUTSIDE that job the only repository named is Plugins — so a
-        // sixth satellite, a satellite named by another job, or a matrix that silently lost one all
+        // lists exactly the expected set, and OUTSIDE that job the only repository named is Plugins — so an
+        // extra satellite, a satellite named by another job, or a matrix that silently lost one all
         // fail here by name. (`${{` is the matrix expression itself, seen through the same regex.)
         var lines = File.ReadAllLines(Path.Combine(RepoPaths.Root, Workflow));
         var (compatStart, compatEnd) = JobRange(lines, "satellite-compat");
@@ -440,9 +440,7 @@ public class PlatformBakeLaneGuard
             new[]
             {
                 "Systemorph/MeshWeaver.Education",
-                "Systemorph/MeshWeaver.Manufacturing",
                 "Systemorph/MeshWeaver.Reinsurance",
-                "Systemorph/MeshWeaver.SocialMedia",
             },
             satellites);
         Assert.Contains("content-repository: ${{ matrix.repository }}", compat, StringComparison.Ordinal);
