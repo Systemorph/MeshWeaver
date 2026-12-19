@@ -302,13 +302,8 @@ public static class PluginRegistryPayloads
     /// that is absent (an old registry) or not a full sha parses as <c>null</c>.</summary>
     /// <param name="json">The response body.</param>
     /// <returns>The files and the served commit, when named.</returns>
-    public static PackageFetch ParseFiles(string json)
-    {
-        var parsed = JsonSerializer.Deserialize<FilesResponse>(json, Json);
-        return new PackageFetch(
-            parsed?.Files ?? [],
-            PackageFetch.IsCommitSha(parsed?.Commit) ? parsed!.Commit : null);
-    }
+    public static PackageFetch ParseFiles(string json) =>
+        FromResponse(JsonSerializer.Deserialize<FilesResponse>(json, Json));
 
     /// <summary>Parses the fetch-files response <see cref="Files(PackageFetch)"/> wrote straight off
     /// a UTF-8 stream (MeshWeaver#9673): the same answer as <see cref="ParseFiles(string)"/>, without
@@ -319,10 +314,14 @@ public static class PluginRegistryPayloads
     public static async Task<PackageFetch> ParseFilesAsync(Stream utf8Json, CancellationToken ct)
     {
         var parsed = await JsonSerializer.DeserializeAsync<FilesResponse>(utf8Json, Json, ct).ConfigureAwait(false);
-        return new PackageFetch(
-            parsed?.Files ?? [],
-            PackageFetch.IsCommitSha(parsed?.Commit) ? parsed!.Commit : null);
+        return FromResponse(parsed);
     }
+
+    /// <summary>The one projection both parses share: no files reads as none, and a commit that is
+    /// absent or not a full sha reads as <c>null</c>. Pure.</summary>
+    private static PackageFetch FromResponse(FilesResponse? parsed) =>
+        new(parsed?.Files ?? [],
+            parsed?.Commit is { } commit && PackageFetch.IsCommitSha(commit) ? commit : null);
 
     private sealed record FilesResponse(ImmutableList<PackageFile>? Files, string? Commit);
 }
