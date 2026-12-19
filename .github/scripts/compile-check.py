@@ -2938,6 +2938,27 @@ def _self_test_owned_module_refs(failures: list) -> None:
             failures.append(f"  owned-module refs: a flat artifact dir must still supply an owned module, got {got!r}")
 
 
+_DEAD_PID_TRIES = 5
+
+
+def _spawn_exited_pid() -> int:
+    """Start a child that exits at once, reap it, and return its (now dead) pid."""
+    import subprocess as _sp
+    child = _sp.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    return child.pid
+
+
+def _obtain_dead_pid(live_pid: int, spawn, alive, tries: int = _DEAD_PID_TRIES) -> int | None:
+    """A pid that is not `live_pid` and not alive, or None when `tries` spawns yield none (#9757).
+    A recycled pid would make the "dead" directory look alive and flake the sweep count (#9754)."""
+    for _ in range(tries):
+        pid = spawn()
+        if pid != live_pid and not alive(pid):
+            return pid
+    return None
+
+
 def _self_test_no_temp_leak(failures: list) -> None:
     """compile_sets mints its work directories with mkdtemp and must remove every one on EVERY exit.
 
@@ -3007,6 +3028,11 @@ def _self_test_no_temp_leak(failures: list) -> None:
             failures.append(f"  temp leak: {label} {'did not raise' if must_raise else 'raised'} as the case requires")
         if left:
             failures.append(f"  temp leak: {label} left {left} work director(y/ies) behind")
+    # #9757: the dead-pid search has an exhaustion path - every spawn live's pid or still alive -> None.
+    if _obtain_dead_pid(7, lambda: 7, lambda _: False) is not None \
+            or _obtain_dead_pid(7, lambda: 8, lambda _: True) is not None \
+            or _obtain_dead_pid(7, lambda: 8, lambda _: False) != 8:
+        failures.append("  temp leak: the dead-pid search does not report exhaustion (or does not find a dead pid)")
     # #9305: a KILLED run runs no `finally`; the next run sweeps exactly the dead owners' directories.
     import subprocess as _sp
     with tempfile.TemporaryDirectory() as sandbox:
@@ -3014,13 +3040,16 @@ def _self_test_no_temp_leak(failures: list) -> None:
         # The live owner first, then a dead pid that is NOT live's and not reused by now (review on
         # #9754: a recycled pid would make the "dead" directory look alive and flake the count).
         live = _sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-        for _ in range(5):
-            dead = _sp.Popen([sys.executable, "-c", "pass"])
-            dead.wait()
-            if dead.pid != live.pid and not _pid_alive(dead.pid):
-                break
+        dead_pid = _obtain_dead_pid(live.pid, _spawn_exited_pid, _pid_alive)
+        if dead_pid is None:
+            # #9757: say WHY the check could not run, instead of reading as a broken sweep.
+            live.kill()
+            live.wait()
+            failures.append(f"  temp leak: could not obtain a dead pid after {_DEAD_PID_TRIES} tries "
+                            "- the orphan-sweep case did not run")
+            return
         try:
-            for name in (f"{_WORK_PREFIX}p{dead.pid}-a", f"{_WORK_PREFIX}p{live.pid}-b",
+            for name in (f"{_WORK_PREFIX}p{dead_pid}-a", f"{_WORK_PREFIX}p{live.pid}-b",
                          f"{_WORK_PREFIX}p{os.getpid()}-c", f"{_WORK_PREFIX}legacyold", f"{_WORK_PREFIX}legacynew",
                          "unrelated-dir"):
                 (root / name / "obj").mkdir(parents=True)

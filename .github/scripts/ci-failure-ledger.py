@@ -89,7 +89,9 @@ DEFAULT_LABEL = "ci-main-red"
 DEFAULT_TITLE = "ci-main-red: main is red"
 DEFAULT_REOPEN_WINDOW_DAYS = 7
 # 🔁 A CLOSED ledger is reopened by a red `push` run only once main has been red for this many
-# CONSECUTIVE completed runs of the same workflow (this one included). One red between two greens is a
+# CONSECUTIVE completed runs of the same workflow, branch AND trigger event (this one included): a red
+# under another trigger of the same workflow neither lengthens nor breaks the chain (#9768; with no
+# head_branch the count widens to every branch, never narrows). One red between two greens is a
 # flake, and reopening on it flapped core's ledger six times in one day (MeshWeaver#8832, 2026-12-19):
 # every reopen fired the issue webhooks, a triage intake on the control instance and a comment, each
 # closed again by the next green minutes later. A red that PERSISTS is the signal. `workflow_run`
@@ -822,7 +824,8 @@ class GitHub:
         self.call("POST", f"issues/{number}/comments", body={"body": body})
 
     def consecutive_reds(self, run_id: str, limit: int) -> int:
-        """How many completed runs of this run's workflow on its branch were red in a row, ending with
+        """How many completed runs of this run's workflow on its branch AND under its trigger event
+        (`event` — a red `schedule` run never counts toward a `push` chain, #9768) were red in a row, ending with
         this red one (still running for a `push` lane inside the workflow, already completed for a
         `workflow_run` lane — the id and strictly-earlier filters cover both): 1 + the reds among the newest completed runs CREATED BEFORE it,
         up to the first green. Runs still in progress and cancelled/skipped runs say nothing about the

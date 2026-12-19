@@ -83,7 +83,12 @@ public class ProjectBuildDeterminismTest : IDisposable
         }).Await(TestContext.Current.CancellationToken);
         report.FatalError.Should().BeNull();
         report.ExitCode.Should().Be(0);
-        var dll = report.Projects.Single().Result!.AssemblyPath!;
+        // Compiler-checked narrowing, no `!` (#9758): Assert.Fail is [DoesNotReturn].
+        if (report.Projects.Single().Result is not { AssemblyPath: { } dll })
+        {
+            Assert.Fail("a green build must report its emitted assembly path");
+            return default;
+        }
         var pdb = Path.ChangeExtension(dll, ".pdb");
         File.Exists(pdb).Should().BeTrue("the builder emits a portable PDB beside the DLL");
         return (workspaceRoot, await File.ReadAllBytesAsync(dll, TestContext.Current.CancellationToken),
@@ -122,8 +127,8 @@ public class ProjectBuildDeterminismTest : IDisposable
     public void WorkspacePathMap_MapsTheMoreSpecificPrefixFirst_AndNeverASiblingDirectory(
         string sourceRoot, string workRoot, string path, string expected)
     {
-        if (OperatingSystem.IsWindows())
-            return; // the cases are POSIX paths
+        // Reported SKIPPED on Windows, never a silent green (#9758): the cases are POSIX paths.
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "the InlineData are POSIX paths; they cannot match Windows-built keys");
         var resolver = new Microsoft.CodeAnalysis.SourceFileResolver(
             [], null, ProjectBuild.WorkspacePathMap(sourceRoot, workRoot));
         resolver.NormalizePath(path, baseFilePath: null).Should().Be(expected);
