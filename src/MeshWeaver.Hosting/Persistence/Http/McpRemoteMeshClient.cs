@@ -237,9 +237,9 @@ public sealed class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDisposable
         // so one restart of a remote became three Error signatures in the instance's telemetry
         // (Plugins#7427, #7428, #7711). An unreachable remote is not an error of THIS process: the caller owns
         // the verdict (the instance-sync worker logs it at Warning and backs off), and this client re-dials on
-        // the next call. So the SDK's loggers are capped at Warning, the failure is reported once below naming
-        // the endpoint, and the client introduces itself by name instead of the host assembly's.
-        var sdkLogs = new WarningCappedLoggerFactory(_loggerFactory);
+        // the next call. So WHILE THE HANDSHAKE RUNS the SDK's Error records are written at Debug and the
+        // failure is reported once below, with the exception; after it, the SDK's records keep their level.
+        var sdkLogs = new ConnectPhaseLoggerFactory(_loggerFactory);
         var transport = new HttpClientTransport(
             new HttpClientTransportOptions
             {
@@ -256,12 +256,18 @@ public sealed class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDisposable
                 sdkLogs,
                 ct).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        // The CALLER's cancellation is not a failure to report; an HttpClient timeout surfaces as a
+        // TaskCanceledException with the caller's token untouched, and that IS an unreachable remote.
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            _loggerFactory.CreateLogger<McpRemoteMeshClient>().LogWarning(
+            _loggerFactory.CreateLogger<McpRemoteMeshClient>().LogWarning(ex,
                 "[RemoteMesh] the remote mesh {Endpoint} could not be reached ({Error}: {Message}); the next call dials again",
                 _endpoint.GetLeftPart(UriPartial.Authority), ex.GetType().Name, ex.Message);
             throw;
+        }
+        finally
+        {
+            sdkLogs.EndConnect();
         }
     }
 

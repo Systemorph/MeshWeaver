@@ -39,6 +39,8 @@ public class McpRemoteMeshClientUnreachableTest
         var warning = logs.Records.Where(r => r.Category == typeof(McpRemoteMeshClient).FullName && r.Level == LogLevel.Warning)
             .Should().ContainSingle().Subject;
         warning.Message.Should().Contain($"127.0.0.1:{port}");
+        logs.Records.Where(r => r.Level >= LogLevel.Warning).Should().ContainSingle(
+            "the client's Warning is the one record a failed connect leaves at Warning or above");
     }
 
     [Fact]
@@ -58,20 +60,36 @@ public class McpRemoteMeshClientUnreachableTest
     }
 
     [Theory]
-    [InlineData(LogLevel.Critical, LogLevel.Warning)]
-    [InlineData(LogLevel.Error, LogLevel.Warning)]
+    [InlineData(LogLevel.Critical, LogLevel.Debug)]
+    [InlineData(LogLevel.Error, LogLevel.Debug)]
     [InlineData(LogLevel.Warning, LogLevel.Warning)]
     [InlineData(LogLevel.Information, LogLevel.Information)]
     [InlineData(LogLevel.Debug, LogLevel.Debug)]
-    public void TheCap_LowersOnlyErrorAndCritical(LogLevel written, LogLevel recorded)
+    public void DuringTheConnect_OnlyErrorAndCriticalAreLowered(LogLevel written, LogLevel recorded)
     {
         var logs = new RecordingLoggerProvider();
         using var inner = LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Trace).AddProvider(logs));
-        var capped = new WarningCappedLoggerFactory(inner).CreateLogger("ModelContextProtocol.Client.McpClient");
+        var sdk = new ConnectPhaseLoggerFactory(inner).CreateLogger("ModelContextProtocol.Client.McpClient");
 
-        capped.Log(written, new EventId(1), "{EndpointName} client initialization error.", "x");
+        sdk.Log(written, new EventId(1), "{EndpointName} client initialization error.", "x");
 
         logs.Records.Should().ContainSingle().Which.Level.Should().Be(recorded);
+    }
+
+    [Theory]
+    [InlineData(LogLevel.Critical)]
+    [InlineData(LogLevel.Error)]
+    public void AfterTheConnect_AnSdkErrorKeepsItsLevel(LogLevel written)
+    {
+        var logs = new RecordingLoggerProvider();
+        using var inner = LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Trace).AddProvider(logs));
+        var phase = new ConnectPhaseLoggerFactory(inner);
+        var sdk = phase.CreateLogger("ModelContextProtocol.Client.McpClient");
+
+        phase.EndConnect();
+        sdk.Log(written, new EventId(2), "a protocol error in the session");
+
+        logs.Records.Should().ContainSingle().Which.Level.Should().Be(written);
     }
 
     private static int RefusedPort()
