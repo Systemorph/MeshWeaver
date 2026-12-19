@@ -708,6 +708,46 @@ def execution_host_refusal(layout: str, host: str) -> str | None:
             f"  Refusing rather than reporting {host} as a content failure.")
 
 
+# The native-library search-path variable of each OS: the dynamic loader reads it when the runtime
+# dlopen()s a P/Invoke target by bare name.
+_NATIVE_PATH_VAR = {"darwin": "DYLD_LIBRARY_PATH", "linux": "LD_LIBRARY_PATH", "win32": "PATH"}
+_NATIVE_SUFFIXES = (".dylib", ".so")
+
+
+def native_library_dirs(roots, rid: str) -> list:
+    """The directories of the reference set that hold NATIVE libraries the runtime must find.
+
+    🚨 `--refs` feeds MANAGED assemblies to the compile as HintPaths, and the build copies those to
+    the output directory. A native library next to them (libSkiaSharp.dylib, libe_sqlite3.dylib,
+    libHarfBuzzSharp.dylib, libsodium.dylib in a host-built set) is no reference, so nothing copies
+    it and nothing tells the runtime where it is: P/Invoke probed only the shared-runtime directory
+    and every case touching SkiaSharp died with DllNotFoundException 'libSkiaSharp' inside a
+    TypeInitializationException — reported as a failing TEST against content that passes with the
+    loader pointed at the set (MeshWeaver#9583). Each root counts if it holds a native file itself,
+    and so does its `runtimes/<rid>/native` folder (the NuGet layout)."""
+    found = []
+    for root in roots:
+        root = Path(root)
+        for d in (root, root / "runtimes" / rid / "native"):
+            if d.is_dir() and d not in found and any(
+                    f.is_file() and (f.suffix in _NATIVE_SUFFIXES or ".so." in f.name)
+                    for f in d.iterdir()):
+                found.append(d)
+    return found
+
+
+def native_search_env(dirs, base: dict, sys_platform: str) -> dict:
+    """`base` with the loader's search path PREFIXED by `dirs` (an existing value is kept after them).
+    Unchanged when there is nothing to add or the OS has no known variable."""
+    var = next((v for k, v in _NATIVE_PATH_VAR.items() if sys_platform.startswith(k)), None)
+    env = dict(base)
+    if not dirs or var is None:
+        return env
+    parts = [str(d) for d in dirs] + ([env[var]] if env.get(var) else [])
+    env[var] = os.pathsep.join(parts)
+    return env
+
+
 def exit_code_reading(code: int) -> str:
     """`dotnet run`'s exit status, said in words."""
     if code in _SIGNALS:
@@ -718,7 +758,7 @@ def exit_code_reading(code: int) -> str:
     return f"exit {code}, with no compiler diagnostic to attribute it to"
 
 
-def run_set(work: Path, sources, refs_xml, analyzers, cc, ai_available, list_only, restored):
+def run_set(work: Path, sources, refs_xml, analyzers, cc, ai_available, list_only, restored, env=None):
     """Compile and run ONE NodeType's source set.
 
     Returns (tally|None, build_errors, raw_tail, unverifiable). `unverifiable` is True when the set
@@ -743,7 +783,7 @@ def run_set(work: Path, sources, refs_xml, analyzers, cc, ai_available, list_onl
     if restored:
         cmd.append("--no-restore")
     cmd += ["--"] + (["--list"] if list_only else [])
-    proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True, env=env)
     out = proc.stdout
 
     if BEGIN not in out:
@@ -1131,6 +1171,44 @@ def self_test() -> int:
          re.fullmatch(r"(linux|osx|win|[a-z0-9]+)-(x64|arm64|[a-z0-9]+)", host_rid()) is not None,
          f"got {host_rid()!r}")
 
+    # 🚨 A NATIVE LIBRARY IN THE REFERENCE SET IS REACHABLE AT RUN TIME (MeshWeaver#9583): the set
+    # feeds managed HintPaths only, so without a loader path every SkiaSharp case died with
+    # DllNotFoundException 'libSkiaSharp' on a Mac although the set carried libSkiaSharp.dylib.
+    print("── the reference set's native libraries are on the loader path (#9583) ──")
+    with tempfile.TemporaryDirectory() as td:
+        refs_dir, managed_only = Path(td) / "refs", Path(td) / "managed"
+        (refs_dir / "runtimes" / "linux-x64" / "native").mkdir(parents=True)
+        managed_only.mkdir()
+        (refs_dir / "libSkiaSharp.dylib").write_bytes(b"")
+        (refs_dir / "SkiaSharp.dll").write_bytes(b"")
+        (refs_dir / "runtimes" / "linux-x64" / "native" / "libe_sqlite3.so").write_bytes(b"")
+        (managed_only / "MeshWeaver.Mesh.dll").write_bytes(b"")
+        dirs = native_library_dirs([refs_dir, managed_only], "linux-x64")
+        case("a set holding a native library is a native search directory, and so is its "
+             "runtimes/<rid>/native folder; a managed-only set is not",
+             dirs == [refs_dir, refs_dir / "runtimes" / "linux-x64" / "native"], f"got {dirs}")
+        mac = native_search_env([refs_dir], {"DYLD_LIBRARY_PATH": "/keep"}, "darwin")
+        case("on macOS the set leads DYLD_LIBRARY_PATH and an existing value is kept after it",
+             mac.get("DYLD_LIBRARY_PATH") == os.pathsep.join([str(refs_dir), "/keep"]),
+             f"got {mac.get('DYLD_LIBRARY_PATH')!r}")
+        lin = native_search_env([refs_dir], {}, "linux")
+        case("on Linux the set is LD_LIBRARY_PATH", lin.get("LD_LIBRARY_PATH") == str(refs_dir),
+             f"got {lin.get('LD_LIBRARY_PATH')!r}")
+        case("no native directory leaves the environment as it was",
+             native_search_env([], {"A": "1"}, "darwin") == {"A": "1"})
+    # …and the env reaches the child: `run_set` must hand it to `dotnet run`, and `main` must pass it.
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    run_set_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_set")
+    main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    passes_env = any(isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "run"
+                     and any(k.arg == "env" and isinstance(k.value, ast.Name) and k.value.id == "env"
+                             for k in n.keywords) for n in ast.walk(run_set_fn))
+    main_wires = any(isinstance(n, ast.Call) and getattr(n.func, "id", "") == "run_set"
+                     and any(isinstance(a, ast.Name) and a.id == "run_env" for a in n.args)
+                     for n in ast.walk(main_fn))
+    case("run_set hands its env to `dotnet run`, and main passes the native search env to run_set",
+         passes_env and main_wires, f"run_set passes env={passes_env}, main wires run_env={main_wires}")
+
     print(f"\n{'✓ self-test green' if not failures else '✗ ' + str(len(failures)) + ' self-test case(s) FAILED'}")
     return 0 if not failures else 1
 
@@ -1313,6 +1391,12 @@ def main() -> int:
         f'    <Reference Include="{Path(p).stem}"><HintPath>{p}</HintPath></Reference>'
         for p in sorted(refs.values()))
 
+    # The set's NATIVE libraries are no references, so give the loader a path into them (#9583).
+    native_dirs = native_library_dirs(search_roots, host)
+    run_env = native_search_env(native_dirs, dict(os.environ), sys.platform)
+    if native_dirs:
+        print(f"  native libraries: {', '.join(str(d) for d in native_dirs)}")
+
     work = Path(tempfile.mkdtemp(prefix=f"node-tests-{args.module.lower()}-"))
     total = {"suites": 0, "cases": 0, "passed": 0, "failed": 0, "skipped": 0}
     build_failed: list[tuple[str, list[str]]] = []
@@ -1344,7 +1428,7 @@ def main() -> int:
                 continue
 
             tally, errors, tail, unverifiable = run_set(
-                work, sources, refs_xml, analyzers, cc, ai_available, args.list, restored)
+                work, sources, refs_xml, analyzers, cc, ai_available, args.list, restored, run_env)
             restored = True
             if tally is None and unverifiable:
                 # Every diagnostic is the absent Microsoft.Extensions.AI assemblies, which the mesh
