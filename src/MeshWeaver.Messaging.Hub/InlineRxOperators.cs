@@ -44,7 +44,6 @@ public static class InlineRxOperators
     public static IObservable<T> StartWithInline<T>(this IObservable<T> source, T first) =>
         Observable.Return(first).Concat(source);
 
-
     /// <summary>
     /// Merges two sequences. Equivalent to <c>first.Merge(second)</c> without the process-wide lock (see the
     /// type remarks). Both are subscribed synchronously, <paramref name="first"/> first.

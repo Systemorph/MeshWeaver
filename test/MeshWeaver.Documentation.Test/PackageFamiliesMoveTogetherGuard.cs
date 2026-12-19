@@ -61,7 +61,7 @@ public class PackageFamiliesMoveTogetherGuard
     /// </summary>
     private static readonly (string Prefix, string Why)[] Families =
     [
-        ("Microsoft.CodeAnalysis.",
+        (RoslynPrefix,
             "Roslyn: .Features and .Scripting pin .CSharp and .Common EXACTLY — a split is NU1107"),
         // 🚨 Not a member despite the prefix: the roslyn-analyzers packages (ids ending in
         // "Analyzers", e.g. Microsoft.CodeAnalysis.BannedApiAnalyzers, MeshWeaver#9589). They ship on
@@ -140,11 +140,17 @@ public class PackageFamiliesMoveTogetherGuard
     }
 
     /// <summary>
-    /// Membership of a prefix family. An analyzer-only package (id ending in <c>Analyzers</c>) is not a
-    /// member: it has its own version line and no dependencies (see the remark at <see cref="Families"/>).
+    /// Membership of a prefix family. The ONE carve-out is the Roslyn family's: an analyzer-only package
+    /// (<c>Microsoft.CodeAnalysis.*Analyzers</c>) is not a member, because it has its own version line and
+    /// no dependencies (see the remark at <see cref="Families"/>). Every other family keeps an id ending in
+    /// <c>Analyzers</c> as a member, so no undocumented exclusion can let a pin escape its family's check.
     /// </summary>
     private static bool IsMember(string prefix, string id) =>
-        id.StartsWith(prefix, StringComparison.Ordinal) && !id.EndsWith("Analyzers", StringComparison.Ordinal);
+        id.StartsWith(prefix, StringComparison.Ordinal)
+        && !(prefix == RoslynPrefix && id.EndsWith("Analyzers", StringComparison.Ordinal));
+
+    /// <summary>The Roslyn family's prefix — the only family with an analyzer carve-out.</summary>
+    private const string RoslynPrefix = "Microsoft.CodeAnalysis.";
 
     [Fact]
     public void EveryPinnedFamilyAgreesOnOneBaseVersion()
