@@ -1337,6 +1337,14 @@ and the reporter's start. Two consequences, both built in now:
   does not read the annotation: that needs `checks: read`, which the lane does not demand and every
   fleet caller would have to grant (the roster in `.github/lane-caller-grants.yml` pairs them). The
   entry names the budget sentence to look for instead.
+- A **closed** `ci-main-red` ledger is reopened by a red `push` (or `workflow_run`, e.g. combo-verify) run only once `main` has been red
+  for **2 completed runs in a row** of the same workflow (`LEDGER_REOPEN_AFTER_REDS`, 1 = the old
+  rule). One red between two greens is HELD: no write, no event, nothing reaches triage. Measured
+  2026-12-19 on core (#8832): six reopen/close cycles in one day, each closed again by the next
+  green within minutes, from five different tests failing once or twice each across shards — every cycle fired the issue
+  webhooks, a triage intake on the control instance and a comment. A held red is still in the run's
+  log (`HOLD …`); the count is read from the Actions API, and when that read fails the ledger
+  REOPENS rather than drop the red. Scheduled and dispatched runs are not debounced.
 - The instrument that sees a refusal **as it happens** runs outside the refused repository's
   Actions: the control instance's **Repo Health** scan (`Hosting/RepoHealth` in MeshWeaver.Plugins)
   reads every fleet repository's `main` runs through the `systemorph-com` App, which holds
