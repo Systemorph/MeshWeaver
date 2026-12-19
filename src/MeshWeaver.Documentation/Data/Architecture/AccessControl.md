@@ -2084,6 +2084,8 @@ The Access Control layout area (`AccessControlLayoutArea`, Settings → Access C
 
 The subject picker binds the canonical queries from **`AccessSubjectQueries`** (`MeshWeaver.Mesh.Contract`): users at the root namespace (served by the `auth` lookup mirror via `UserNodeType`'s routing rule) plus groups in the scope's partition subtree. It loads the subject set once (capped at 500) and filters it in-memory, diacritic-insensitively (`SearchText`); beyond the cap, typed text falls back to the server-side search and the union is shown. Hand-rolled subject queries are forbidden — the legacy `namespace:User` / `namespace:Group` shapes target dropped schemas and silently return zero rows (issue #213). See [Granting Access](/Doc/Architecture/GrantingAccess) for the UI walkthrough and MCP recipes.
 
+The role picker binds the queries declared on `AccessAssignment.Roles` (`AccessControlLayoutArea.RoleQueries`): the root roles, the roles declared on the scope's own chain, and **every `Role` node the viewer can read in any partition** (`AccessAssignment.PackageRolesQuery`, declared `partitions:all`). The last leg is what offers a role a package declares in its own partition (`Acme/Roles/SampleOperator`) on a node outside that package: a grant names such a role by its PATH (`RoleResolution`), and the picker stores the picked node's path, so a role the permission fold honours is one the dialog can offer (MeshWeaver#9530). Listing a role grants nothing; the write still needs the grant right at the scope. Pinned by `RolePickerOffersPackageRolesTest`.
+
 ---
 
 # Partition access control
