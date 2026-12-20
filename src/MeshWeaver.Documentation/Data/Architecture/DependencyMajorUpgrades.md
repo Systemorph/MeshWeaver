@@ -25,7 +25,7 @@ For a major bump it is close to worthless, for five independent reasons:
 | **Authored CONTENT** | A parser bump changes how *data already in the tree* is read. Nothing compiles that data, so nothing fails when it starts parsing differently. |
 | **The satellite repositories** | `MeshWeaver.Plugins` has **no `Directory.Packages.props` of its own**. Its `src/Directory.Packages.props` IMPORTS core's, at the commit named by `MW_PLATFORM_REF`. A one-line edit here therefore chooses what *another repository* compiles against — and core CI is green by construction, because nothing here references what broke. |
 | **Behaviour behind an unchanged signature** | The shape no surface detector can see. The method below attacks it with a corpus and with the library's own compatibility baseline, not with a diff. |
-| **Rules an ANALYZER would have enforced** | A new major can ship analyzers — and your build may never load them (folder convention, `ExcludeAssets`, `PrivateAssets`). Then the build is green about nothing: the rules were never evaluated, and the green reads exactly like a pass. Rx 7 is a live instance; see step 6 and the ledger. |
+| **Rules an ANALYZER would have enforced** | A new major can ship analyzers — and your build may never load them (`ExcludeAssets`, `PrivateAssets`, a suppressed `/analyzer:` argument). Then the build is green about nothing: the rules were never evaluated, and the green reads exactly like a pass. The instrument matters as much as the question — a static `-getItem:Analyzer` misses every package analyzer; see step 6. |
 
 🚨 The `Satellite package pins (removal declared)` gate does **not** cover this. It fires on a
 `PackageVersion` being **removed**, not bumped — a bump keeps the `Include` and so never trips it.
@@ -213,11 +213,24 @@ hash also tells you *which* TFM asset you resolved.
 🚨 **If the new major ships an ANALYZER, prove your build actually runs it before you read the green
 as evidence.** A package can ship analyzers your compilation never loads — wrong folder convention,
 `ExcludeAssets`, a `PrivateAssets` default — and then a clean `-warnaserror` build says nothing
-whatever about the rules that analyzer enforces. `dotnet build <proj> -getItem:Analyzer` lists what
-csc is actually handed; **demand a positive control**, because an empty list means "the instrument
-is broken" just as readily as "no analyzer". If it turns out inert, say so and make the real
-argument separately from source — do not let an unrelated green stand in for it. Rx 7 is exactly
-this case (see the ledger), and the mistake is one-directional: it reads as reassurance.
+whatever about the rules that analyzer enforces. 🚨 **Read the csc command line, not a static
+item list.** A bare `dotnet msbuild <proj> -getItem:Analyzer` evaluates the project WITHOUT running
+any target, and package analyzers are only added to `@(Analyzer)` by the SDK's
+`ResolveLockFileAnalyzers` target during the build — so it lists the SDK's own analyzers and **none**
+that arrive through a package, xunit's and Rx's included (measured 2026-12-20, SDK 11.0.100, on
+`MeshWeaver.Data.Contract`: 2 entries, both `Microsoft.CodeAnalysis.*NetAnalyzers`). Two instruments
+that do see them:
+
+- `dotnet msbuild <proj> -t:ResolveLockFileAnalyzers -getItem:Analyzer` after a restore — same
+  project, 5 entries including `System.Reactive.Analyzers.dll` and the `BannedApiAnalyzers` pair;
+- the real compile: `dotnet build <proj> --no-incremental -v:d` (or `-bl` and the binlog's `Csc`
+  task) and read the `/analyzer:` arguments csc was actually handed. This is the authoritative one.
+
+**Demand a positive control** either way — an empty list means "the instrument is broken" just as
+readily as "no analyzer" — and for the analyzer's RULES, not just its loading, make one: a scratch
+project that commits the violation and shows the diagnostic. Only then does a clean `-warnaserror`
+build count as evidence about those rules. This page once got exactly this wrong about Rx 7 (see the
+ledger), and the mistake is one-directional: it reads as reassurance.
 
 Then run the **full** suites, not a filter. A major bump is exactly where a filtered run lies.
 
@@ -308,26 +321,36 @@ conclude either that the diff was broken or that the break was ours. (The nine p
 `.PlatformServices`, `.Providers`, `.Experimental`, `.Compatibility`, `.Runtime.Remoting`,
 `.Windows.Threading` — are frozen at 6.1.0; no 7.0.0 of them exists. We reference none.)
 
-🚨 **The package now ships a Roslyn analyzer — and it is INERT here, which is not the same as
-passing.** Rx 7 adds `analyzers/dotnet/System.Reactive.Analyzers.dll` (6.1.0 ships none), emitting
-**RXNET0001–RXNET0004** at Warning, which `-warnaserror` would promote to errors. It is the single
-most likely thing to bite a warnings-as-errors build, so it was checked directly rather than
-inferred from the build being green — and the check says csc never loads it. In
-`project.assets.json` the analyzer appears **only** in the `libraries` file manifest, never in a
-`targets` entry, and `dotnet build <proj> -getItem:Analyzer` on a project that references Rx returns
-**zero** Rx analyzer entries while still returning the .NET analyzers, so the instrument
-discriminates. The package places the assembly directly under `analyzers/dotnet/` with no language
-subfolder, which is not where NuGet selects a C# analyzer from.
+🚨 **The package now ships a Roslyn analyzer, and csc LOADS it.** Rx 7 adds
+`analyzers/dotnet/System.Reactive.Analyzers.dll` (6.1.0 ships none), emitting **RXNET0001–RXNET0004**
+at Warning, which `-warnaserror` would promote to errors. An earlier version of this entry called it
+INERT — "csc never loads it" — on the strength of a static `-getItem:Analyzer` returning no Rx entry
+and of the analyzer appearing only in `project.assets.json`'s `libraries` file manifest. Both
+observations are true and neither means anything: the static item list misses every package
+analyzer (step 6), and NuGet never lists analyzers under `targets` — the SDK reads them from the
+`libraries` file list, and `analyzers/dotnet/` with no language subfolder means "every language", not
+"no language". **Measured 2026-12-20** (SDK 11.0.100, core `main`, `MeshWeaver.Data.Contract`, `dotnet
+build -c Release -warnaserror --no-incremental -v:d`): the `Csc` command line carries
+`/analyzer:…/system.reactive/7.0.0/analyzers/dotnet/System.Reactive.Analyzers.dll`, and the build is
+`0 Warning(s) 0 Error(s)`.
 
-**So a clean `-warnaserror` build is NOT evidence that this codebase satisfies RXNET0001–0004.** The
-evidence for that is separate and is a source sweep: the repository declares no Windows-flavoured
-target framework at all (zero `*-windows*` TFMs in any `.csproj` or `.props`), and references none of
-the Windows UI types the four rules fire on (0 hits), swept against a positive control of the **581**
-`.cs` files under `src/` and `test/` that *do* contain `IObservable` — so the sweep is not looking at
-an empty corpus. No pre-6.x Rx facade package is referenced either. Both facts are
-needed; neither substitutes for the other. If upstream ever fixes the analyzer's path, the rules
-become live for every consumer at once — and a satellite that grows a WPF or WinForms surface would
-meet them as build errors.
+**What the rules fire on, with a positive control.** The four rules name only the Windows UI surface
+that moved to `System.Reactive.Wpf` / `.WindowsForms` / `.WindowsRuntime` / `.Uwp`
+(`DispatcherScheduler`, `ControlScheduler`, `CoreDispatcherScheduler`, `ObserveOnDispatcher`,
+`SubscribeOnDispatcher`, `WindowsObservable`, …). A scratch `net11.0` project referencing only
+`System.Reactive` 7.0.0 that calls `Observable.Return(1).ObserveOnDispatcher()` reports
+`error CS1061` **and** `warning RXNET0002: The 'ObserveOnDispatcher()' extension method has moved. Add
+a reference to the System.Reactive.Wpf NuGet package.` So the analyzer is live, and it is a hint that
+rides on a compile error: on a non-Windows target the API it names is absent from the reference
+assembly, so any code that would trip RXNET0001–0004 already fails with `CS0246`/`CS1061`.
+
+**So a clean `-warnaserror` build IS evidence that this codebase trips none of RXNET0001–0004** — the
+analyzer ran and said nothing. The source sweep stays as a second, independent reading: the
+repository declares no Windows-flavoured target framework (zero `*-windows*` TFMs in any `.csproj` or
+`.props`) and references none of the Windows UI types the four rules name (0 hits), swept against a
+positive control of the **581** `.cs` files under `src/` and `test/` that *do* contain `IObservable`.
+No pre-6.x Rx facade package is referenced either. A satellite that grows a WPF or WinForms surface
+would meet these rules as build errors.
 
 **Behaviour: no change found.** The four things that would be correctness changes here — scheduler
 defaults, `ObserveOn`/`SubscribeOn` semantics, error-propagation timing, and completion/disposal
