@@ -484,7 +484,9 @@ def rebuild_lane_findings(cd_text: str) -> list[str]:
     arrival, whose one-pending-slot rule replaced a pending rebuild request with a run that carries
     `rebuild=false` — so a portal-host change in MeshWeaver.Plugins went unbuilt whenever the
     surviving core commit changed no image input, while both lanes read green."""
-    m = re.search(r"^concurrency:\s*\n(?:[ \t]+#.*\n|[ \t]*\n)*[ \t]+group:\s*(?P<v>.+?)\s*$", cd_text, re.MULTILINE)
+    # Only the WORKFLOW-level block: job-level `concurrency:` groups live under `jobs:` and are not it.
+    head = re.split(r"^jobs:", cd_text, maxsplit=1, flags=re.MULTILINE)[0]
+    m = re.search(r"^concurrency:\s*\n(?:[ \t]+#.*\n|[ \t]*\n)*[ \t]+group:\s*(?P<v>.+?)\s*$", head, re.MULTILINE)
     if not m:
         return [f"{CD_WORKFLOW}: no workflow-level concurrency group found — this guard cannot see the rebuild lane"]
     if not REBUILD_ARM.search(m.group("v")):
@@ -753,6 +755,8 @@ def self_test() -> int:
     negated = cd_text.replace("&& inputs.rebuild) && format('rebuild-{0}'", "&& !inputs.rebuild) && format('rebuild-{0}'", 1)
     expect("guard: a NEGATED rebuild arm is caught",
            negated != cd_text and bool(rebuild_lane_findings(negated)))
+    expect("guard: a job-level group (under jobs:) is never read as the workflow-level one",
+           bool(rebuild_lane_findings("on: {}\njobs:\n  x:\nconcurrency:\n  group: (github.event_name == 'workflow_dispatch' && inputs.rebuild) && format('rebuild-{0}', github.ref_name)\n")))
     expect("guard: a file with no workflow-level group is caught",
            bool(rebuild_lane_findings("on: {}\njobs: {}\n")))
     cd_doc = {"on": {"workflow_run": {"branches": ["main"]}, "push": {"branches": ["main3"]},
