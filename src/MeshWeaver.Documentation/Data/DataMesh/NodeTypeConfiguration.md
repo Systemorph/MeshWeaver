@@ -160,6 +160,9 @@ public sealed class SubmissionStatusRule(IMessageHub hub) : INodeValidator
 
 When a process loads a build of the type (its compile, a cache hit, or the hydration of a stored build),
 the compiler records the attributed validators against the type's path (`NodeTypeValidatorRegistry`).
+A compile and a cache hit both yield the current build of the type's sources, so either one REPLACES
+what is recorded; the hydration of a stored build only fills a type with nothing recorded yet, so it
+never moves the entry back to an older release.
 The create chain appends them after the DI-registered validators, for nodes whose `NodeType` is that
 type only, and constructs each one against the executing hub's services. A declared validator that
 cannot be constructed refuses the create as *unavailable*, naming itself.
