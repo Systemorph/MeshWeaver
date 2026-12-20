@@ -128,6 +128,15 @@ public sealed record GateOptions
     /// Doc/Architecture/NodeRepoGateSharding for why the lane fans out at all.
     /// </summary>
     public GateShard? Shard { get; init; }
+
+    /// <summary>
+    /// Whether the gate mesh serves a CLOSED type set (<see cref="MeshWeaver.Mesh.ClosedTypeSet"/>) —
+    /// set from the image's own <c>Mesh__ClosedTypeSet</c> at the console boundary
+    /// (<see cref="GateClosedTypeSet.FromProcessEnvironment"/>), so a closed image is gated as the
+    /// closed mesh it serves (MeshWeaver#9313). Off by default: every node repo's own gate and every
+    /// user portal's image are open.
+    /// </summary>
+    public bool ClosedTypeSet { get; init; }
 }
 
 /// <summary>
@@ -157,7 +166,7 @@ public static class PluginGateRunner
     public static IObservable<GateReport> Run(GateOptions options) =>
         Observable.Defer(() =>
         {
-            var harness = GateMesh.Create(options.Output, options.Seed, options.ExternalModules);
+            var harness = GateMesh.Create(options.Output, options.Seed, options.ExternalModules, options.ClosedTypeSet);
             var pool = harness.ServiceProvider.GetRequiredService<IoPoolRegistry>()
                 .Get("plugin-test:files");
             return LocalNodeRepo.Load(options.RepoRoot, pool)
@@ -614,6 +623,19 @@ public static class PluginGateRunner
         GateMesh harness, GateOptions options, NodeTypeUnderTest type)
     {
         var result = new NodeTypeResult(type.Path, type.Package);
+        // 🚨 A CLOSED type set activates only the NodeTypes the image registers in code
+        // (MeshWeaver#9313): the installer withheld this row, so there is no record to wait on, and
+        // the instance never compiles, renders or tests it. Answered at once, before the floor rule
+        // — on a closed image a type is not served whatever its package floor says.
+        if (harness.Mesh.ServiceProvider.IsClosedTypeSet())
+        {
+            var inCode = harness.Mesh.ServiceProvider.FindServedStaticNode(type.Path)
+                is { HubConfiguration: not null };
+            options.Output.WriteLine(
+                $"   -   {type.Path} [not served on a closed type set: "
+                + (inCode ? "the image registers its own type here]" : "in-mesh type]"));
+            return Observable.Return(GateClosedTypeSet.NotServed(result, inCode));
+        }
         // 🚨 A type whose package floor this mesh does not meet can NEVER bind (#8504): the mesh
         // refuses its load (DependencyFloorUnmetException → Unavailable), yet its record can
         // still read Ok from the bake, so the render and Tests probes below used to wait out
@@ -1017,7 +1039,7 @@ public static class PluginGateRunner
         /// <param name="seed">The bake this run consumes, or null to compile the content itself.</param>
         public static GateMesh Create(
             TextWriter output, BakeSeed? seed = null,
-            IReadOnlyList<string>? externalModules = null)
+            IReadOnlyList<string>? externalModules = null, bool closedTypeSet = false)
         {
             var services = new ServiceCollection();
             services.AddSingleton<IConfiguration>(new ConfigurationBuilder().Build());
@@ -1234,6 +1256,10 @@ public static class PluginGateRunner
                     ? s
                     : s.AddSingleton<IPrebuiltAssemblyConsumer>(seedConsumer))
                 .ConfigureHub(c => c.WithRequestTimeout(TimeSpan.FromSeconds(120)));
+            // The image's type-set property, as the image serves it (MeshWeaver#9313).
+            if (closedTypeSet)
+                builder = builder.WithClosedTypeSet();
+            output.WriteLine(GateClosedTypeSet.Describe(closedTypeSet));
             services.AddSingleton(builder.BuildHub);
 
             if (seed is not null)
