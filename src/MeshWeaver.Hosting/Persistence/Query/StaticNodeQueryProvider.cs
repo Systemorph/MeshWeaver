@@ -520,7 +520,7 @@ public class StaticNodeQueryProvider : IMeshQueryProvider, IDisposable
         }
         _logger?.LogDebug(
             "[StaticNodeQueryProvider] Query query='{Query}' parsedPath='{Path}' parsedNodeType='{NodeType}' -> {Count} item(s)",
-            string.Join(" | ", effective), parsedQuery.Path ?? "(null)",
+            QueryTextRedaction.Redact(string.Join(" | ", effective)), parsedQuery.Path ?? "(null)",
             (parsedQuery.Filter as MeshWeaver.Mesh.QueryComparison)?.Condition.Values is { } vs
                 ? string.Join("|", vs) : "(complex)",
             items.Count);
