@@ -1135,7 +1135,13 @@ internal static class NodeTypeCompilationHelpers
                             void Next(bool? covered, bool settled)
                             {
                                 var step = NextStepAfterCoveredSettle(
-                                    covered, settled, hub.IsShuttingDown, Volatile.Read(ref coveredRejudges) > 0);
+                                    covered, settled, hub.IsShuttingDown, alreadyRejudged: false);
+                                // Claimed atomically: of two settles racing for the one rejudge this Pending
+                                // allows, exactly one takes the gate again; the other stands.
+                                if (step == CoveredSettleStep.Rejudge
+                                    && Interlocked.CompareExchange(ref coveredRejudges, 1, 0) != 0)
+                                    step = NextStepAfterCoveredSettle(
+                                        covered, settled, hub.IsShuttingDown, alreadyRejudged: true);
                                 switch (step)
                                 {
                                     case CoveredSettleStep.Settled:
@@ -1148,7 +1154,6 @@ internal static class NodeTypeCompilationHelpers
                                         // Not covered after all (a write landed between the wait and the
                                         // re-ask, or the record could not be read): the gate decides again —
                                         // compile, hold or park — rather than leave the Pending standing.
-                                        Interlocked.Increment(ref coveredRejudges);
                                         logger?.LogWarning(
                                             "Compile watcher: {HubPath}'s adoption gate completed without an answer, "
                                             + "but the record is {State} — judging it at the gate again "
@@ -1156,7 +1161,13 @@ internal static class NodeTypeCompilationHelpers
                                             hubPath, covered is null ? "unreadable" : "not covered by this process's adoption");
                                         DispatchOrPark();
                                         return;
-                                    case CoveredSettleStep.Stand when !hub.IsShuttingDown:
+                                    case CoveredSettleStep.Stand when hub.IsShuttingDown:
+                                        logger?.LogInformation(
+                                            "Compile watcher: {HubPath} is going down while its covered Pending was "
+                                            + "being settled - the next activation judges the persisted Pending "
+                                            + "(MeshWeaver#9793).", hubPath);
+                                        return;
+                                    case CoveredSettleStep.Stand:
                                         logger?.LogWarning(
                                             "Compile watcher: {HubPath}'s Pending stands for the abandoned-in-flight "
                                             + "watchdog: {Why} (MeshWeaver#9425, #9793).",
