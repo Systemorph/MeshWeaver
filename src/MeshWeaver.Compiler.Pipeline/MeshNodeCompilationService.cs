@@ -1542,8 +1542,9 @@ internal class MeshNodeCompilationService(
                     _ => OnThreadPool(() =>
                         CompileResultFromAssembly(
                             node, assemblyLocation, log, snapshot, attempt.InputDigest,
-                            // This IS the publish: the emit that produced assemblyLocation just
-                            // finished, so its context supersedes the older generations (#4013).
+                            // This IS the publish: assemblyLocation is the build of THIS source
+                            // snapshot — just emitted, or a disk-cache hit whose producing digest
+                            // matched it — so its context supersedes the older generations (#4013).
                             publishesTheBuild: true,
                             dependencyEdges: attempt.Edges)),
                     _cacheOptions.AssemblyLoadTimeout, "assembly-load", node.Path))
@@ -1966,9 +1967,11 @@ internal class MeshNodeCompilationService(
     /// no <c>CompiledSources</c>, which is why stamping it would be catastrophic and nothing
     /// does). Null simply leaves the record without a content key; the toolchain entry still
     /// governs.</para></param>
-    /// <param name="publishesTheBuild">🚨 True on the POST-EMIT path only — the compile that just
-    /// produced <paramref name="assemblyLocation"/>, i.e. the one moment a new generation of this
-    /// NodeType exists and the older ones are genuinely superseded. False on the
+    /// <param name="publishesTheBuild">🚨 True on the COMPILE path only
+    /// (<see cref="CompileAndGetConfigurations"/>), for BOTH of its outcomes: a fresh emit, and a
+    /// disk-cache hit whose producing digest matched this exact source snapshot — the same
+    /// generation of this NodeType, so the older ones are genuinely superseded either way (and a
+    /// declared-validator entry an older hydration left behind is replaced, MeshWeaver#9805). False on the
     /// assembly-HYDRATION shortcut (<see cref="GetConfigurationsFromExistingAssembly"/>), which is
     /// a READER of bytes an <c>IAssemblyStore</c> handed over. Reads must not re-order generations:
     /// a hydration scan that superseded a concurrently published rebuild is half of the
