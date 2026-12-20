@@ -82,11 +82,13 @@ public sealed class NodeTypeValidatorRegistry
     /// implement <see cref="INodeValidator"/> and carry the attribute. Pure over the given types.
     /// </summary>
     /// <param name="types">The assembly's types.</param>
-    /// <returns>The declared validator types, in declaration order.</returns>
+    /// <returns>The declared validator types, ordered by full name (ordinal) — the order they join the
+    /// create chain in, so it must not depend on reflection's enumeration order.</returns>
     public static ImmutableArray<Type> Discover(IEnumerable<Type> types) =>
         types
             .Where(t => t is { IsClass: true, IsAbstract: false }
                         && typeof(INodeValidator).IsAssignableFrom(t)
                         && t.GetCustomAttribute<NodeTypeValidatorAttribute>(inherit: false) is not null)
+            .OrderBy(t => t.FullName ?? t.Name, StringComparer.Ordinal)
             .ToImmutableArray();
 }

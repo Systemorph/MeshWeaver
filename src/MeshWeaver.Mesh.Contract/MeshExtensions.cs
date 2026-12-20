@@ -8089,9 +8089,9 @@ public static class MeshExtensions
     internal static IEnumerable<INodeValidator> DeclaredNodeTypeValidators(IMessageHub hub, MeshNode node)
     {
         var registry = hub.ServiceProvider.GetService<NodeTypeValidatorRegistry>();
-        if (registry is null || string.IsNullOrEmpty(node.NodeType))
+        if (registry is null || node.NodeType is not { Length: > 0 } nodeType)
             return [];
-        if (!registry.TryGet(node.NodeType, out var declared))
+        if (!registry.TryGet(nodeType, out var declared))
         {
             hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(MeshExtensions))
                 .LogDebug(
@@ -8102,7 +8102,7 @@ public static class MeshExtensions
         }
         if (declared.IsDefaultOrEmpty)
             return [];
-        return declared.Select(type => ConstructDeclaredValidator(hub.ServiceProvider, type, node.NodeType!)).ToList();
+        return declared.Select(type => ConstructDeclaredValidator(hub.ServiceProvider, type, nodeType)).ToList();
     }
 
     private static INodeValidator ConstructDeclaredValidator(IServiceProvider services, Type type, string nodeType)

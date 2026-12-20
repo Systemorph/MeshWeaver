@@ -1938,12 +1938,12 @@ internal class MeshNodeCompilationService(
     /// </summary>
     private void RecordDeclaredValidators(
         string nodeTypePath, IReadOnlyList<NodeTypeConfiguration> configurations,
-        System.Reflection.Assembly assembly, bool publishesTheBuild)
+        IReadOnlyList<Type> assemblyTypes, bool publishesTheBuild)
     {
         var registry = hub.ServiceProvider.GetService<NodeTypeValidatorRegistry>();
         if (registry is null)
             return;
-        var declared = NodeTypeValidatorRegistry.Discover(assembly.GetTypes());
+        var declared = NodeTypeValidatorRegistry.Discover(assemblyTypes);
         foreach (var path in configurations.Select(c => c.NodeType).Append(nodeTypePath)
                      .Where(p => !string.IsNullOrEmpty(p))
                      .Distinct(StringComparer.OrdinalIgnoreCase))
@@ -2061,7 +2061,11 @@ internal class MeshNodeCompilationService(
                 }
 
                 var configurations = new List<NodeTypeConfiguration>();
-                foreach (var type in assembly.GetTypes())
+                // Enumerated ONCE, inside this try: a build whose types cannot all load throws here and
+                // the catch below records no assembly (CompilationStatus Error), so nothing downstream —
+                // the provider scan nor the declared-validator scan — reflects over a half-loadable build.
+                var assemblyTypes = assembly.GetTypes();
+                foreach (var type in assemblyTypes)
                 {
                     if (typeof(MeshNodeProviderAttribute).IsAssignableFrom(type) && !type.IsAbstract)
                     {
@@ -2096,7 +2100,7 @@ internal class MeshNodeCompilationService(
                 // process-wide registry, keyed by the NodeType path the build serves. Only the published
                 // generation replaces an entry; a hydration (possibly an older pinned release) only
                 // fills a missing one.
-                RecordDeclaredValidators(node.Path, configurations, assembly, publishesTheBuild);
+                RecordDeclaredValidators(node.Path, configurations, assemblyTypes, publishesTheBuild);
 
                 // The per-type DEPENDENCY RECORD (#1707 slice 2), read off the EMITTED assembly's
                 // AssemblyRef table — Roslyn emits a ref only for assemblies the produced code
