@@ -53,9 +53,12 @@ public class OrleansClientLateMessageGuardTest(ITestOutputHelper output)
             var guarded = (Delegate)OrleansClientLateMessageGuard.HandlerField.GetValue(center)!;
             Assert.NotSame(unguarded, guarded);
 
+            // The proof is that this call RETURNS where the unguarded one threw. The process-wide count
+            // is only a lower bound: other classes' teardowns install the same guard and may drop
+            // concurrently, so an exact delta would be a flake.
             var before = OrleansClientLateMessageGuard.Dropped;
             guarded.DynamicInvoke(late);
-            Assert.Equal(before + 1, OrleansClientLateMessageGuard.Dropped);
+            Assert.True(OrleansClientLateMessageGuard.Dropped >= before + 1, "the guarded dispatch dropped and counted the late request");
         }
         finally
         {
@@ -66,19 +69,22 @@ public class OrleansClientLateMessageGuardTest(ITestOutputHelper output)
     [Fact]
     public void TheGuard_DropsOnlyTheDisposedClient_AndPassesEverythingElseThrough()
     {
-        var before = OrleansClientLateMessageGuard.Dropped;
-        OrleansClientLateMessageGuard.Wrap<string>(_ => throw new ObjectDisposedException(OrleansClientLateMessageGuard.DisposedClientName))("m");
-        Assert.Equal(before + 1, OrleansClientLateMessageGuard.Dropped);
+        // Counted per wrapper, never by a delta of the process-wide count other teardowns also move.
+        var dropped = 0;
+        void Count() => dropped++;
+        OrleansClientLateMessageGuard.Wrap<string>(_ => throw new ObjectDisposedException(OrleansClientLateMessageGuard.DisposedClientName), Count)("m");
+        Assert.Equal(1, dropped);
 
         var other = Assert.Throws<ObjectDisposedException>(() =>
-            OrleansClientLateMessageGuard.Wrap<string>(_ => throw new ObjectDisposedException("SomethingElse"))("m"));
+            OrleansClientLateMessageGuard.Wrap<string>(_ => throw new ObjectDisposedException("SomethingElse"), Count)("m"));
         Assert.Equal("SomethingElse", other.ObjectName);
         Assert.Throws<InvalidOperationException>(() =>
-            OrleansClientLateMessageGuard.Wrap<string>(_ => throw new InvalidOperationException("a real defect"))("m"));
+            OrleansClientLateMessageGuard.Wrap<string>(_ => throw new InvalidOperationException("a real defect"), Count)("m"));
 
         var seen = new List<string>();
-        OrleansClientLateMessageGuard.Wrap<string>(seen.Add)("delivered");
+        OrleansClientLateMessageGuard.Wrap<string>(seen.Add, Count)("delivered");
         Assert.Equal(["delivered"], seen);
+        Assert.Equal(1, dropped);
     }
 
     /// <summary>

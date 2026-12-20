@@ -88,7 +88,7 @@ internal static class OrleansClientLateMessageGuard
             if (HandlerField.GetValue(center) is not Delegate handler)
                 return;
             var messageType = HandlerField.FieldType.GetGenericArguments()[0];
-            HandlerField.SetValue(center, WrapDefinition.MakeGenericMethod(messageType).Invoke(null, [handler]));
+            HandlerField.SetValue(center, WrapDefinition.MakeGenericMethod(messageType).Invoke(null, [handler, null]));
             Guarded.Add(center, center);
         }
     }
@@ -97,7 +97,10 @@ internal static class OrleansClientLateMessageGuard
     /// <paramref name="inner"/>, except that a dispatch into the disposed client is dropped and
     /// counted instead of escaping onto the pool thread. Generic because Orleans' <c>Message</c> is internal.
     /// </summary>
-    internal static Action<TMessage> Wrap<TMessage>(Action<TMessage> inner) => message =>
+    /// <param name="inner">The dispatch delegate being guarded.</param>
+    /// <param name="onDropped">Called once per dropped message, beside the process-wide <see cref="Dropped"/>
+    /// (which every concurrently tearing-down cluster also moves) — so a test can count its own wrapper.</param>
+    internal static Action<TMessage> Wrap<TMessage>(Action<TMessage> inner, Action? onDropped = null) => message =>
     {
         try
         {
@@ -105,6 +108,7 @@ internal static class OrleansClientLateMessageGuard
         }
         catch (ObjectDisposedException ex) when (ex.ObjectName == DisposedClientName)
         {
+            onDropped?.Invoke();
             var n = Interlocked.Increment(ref dropped);
             Console.Error.WriteLine(
                 $"[OrleansLateClientMessage] dropped a message dispatched into a disposed Orleans client "
