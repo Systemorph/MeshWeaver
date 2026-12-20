@@ -136,7 +136,7 @@ public class StorageAdapterFaultLogRedactsQueryTest
         lines.Should().HaveCount(2, "each query writes its debug line, or nothing below was exercised");
         string.Join("\n", lines).Should().NotContain(Address,
             "neither the echoed query nor the echoed parsed value may carry a person's address");
-        lines[1].Should().Contain("parsedNodeType='User'", "a nodeType condition's value is shape, and is kept");
+        lines[1].Should().Contain("parsedCondition='User'", "a nodeType condition's value is shape, and is kept");
     }
 
     /// <summary>Control: a query without personal data is echoed unchanged.</summary>
