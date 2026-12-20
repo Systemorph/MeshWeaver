@@ -217,7 +217,10 @@ public class MainRunsAreNeverCancelledGuard
     /// </summary>
     [Theory]
     // The shipped pair: silent.
-    [InlineData("false", "main-cd-${{ (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.rebuild)) && format('reconcile-{0}', github.ref_name) || github.ref }}", "")]
+    [InlineData("false", "main-cd-${{ (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.rebuild)) && format('reconcile-{0}', github.ref_name) || (github.event_name == 'workflow_dispatch' && inputs.rebuild) && format('rebuild-{0}', github.ref_name) || github.ref }}", "")]
+    // 🚨 The pre-#9321 shape: a `rebuild` dispatch falls to the ref arm, the PUSH lane, where a
+    // workflow_run arrival replaces it while it is pending and the survivor carries rebuild=false.
+    [InlineData("false", "main-cd-${{ (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.rebuild)) && format('reconcile-{0}', github.ref_name) || github.ref }}", "#9321")]
     // The flag flipped, as a literal and as an expression that spares only the reconcile.
     [InlineData("true", "main-cd-${{ (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.rebuild)) && format('reconcile-{0}', github.ref_name) || github.ref }}", "run in flight")]
     [InlineData("${{ github.event_name != 'schedule' }}", "main-cd-${{ (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.rebuild)) && format('reconcile-{0}', github.ref_name) || github.ref }}", "run in flight")]
@@ -380,6 +383,17 @@ public class MainRunsAreNeverCancelledGuard
                 + $"lane ('{rebuildDispatch}') — the next schedule tick replaces it in the single "
                 + "pending slot, the survivor carries rebuild=false and no-ops on a complete set, so "
                 + "the explicit rebuild is dropped SILENTLY while the button reports success (#2622)");
+
+        // 🚨 …and NOT in the push lane either (MeshWeaver#9321). There it shares the single pending
+        // slot with every workflow_run arrival: a core merge landing while the rebuild waits replaces
+        // it, and the survivor carries rebuild=false — measured 2026-12-19/20, three rebuild
+        // dispatches cancelled with zero jobs that way. When the surviving commit changes no image
+        // input, the Plugins host change the rebuild asked for is never built.
+        if (rebuildDispatch == firstDelivery)
+            problems.Add(
+                $"group '{groupExpression}' puts an operator's `rebuild` dispatch in the push lane "
+                + $"('{rebuildDispatch}') — a workflow_run arrival replaces it in the single pending slot, "
+                + "the survivor carries rebuild=false, and a host-only change goes unbuilt (#9321)");
 
         // ── the second line: `main3` delivers beside `main`, from its own branch ──
         var main3Push = GroupFor("push", "cccccccccccc", "1006", line: "main3");
