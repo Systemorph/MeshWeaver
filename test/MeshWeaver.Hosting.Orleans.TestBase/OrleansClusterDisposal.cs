@@ -85,6 +85,10 @@ internal static class OrleansClusterDisposal
         if (cluster is null)
             return;
 
+        // A dispatch already queued to the pool can still land after the client disposed itself — no
+        // order of stop calls reaches it (MeshWeaver#9225); guard it before anything stops.
+        OrleansClientLateMessageGuard.Install(ClientServices(cluster));
+
         // Ordered: client stop → silo stop → dispose. Each leg runs on the I/O pool (off the
         // teardown thread, ConfigureAwait(false) inside the pool); each Catch-swallows its own
         // stop-race so a failed leg can't skip the ones that follow. SelectMany sequences them.
@@ -111,6 +115,9 @@ internal static class OrleansClusterDisposal
 
         var cluster = host.Cluster;
         var clientHost = host.ClientHost;
+        // See the TestCluster overload: a late dispatch into the disposed client (MeshWeaver#9225).
+        OrleansClientLateMessageGuard.Install(clientHost?.Services);
+        OrleansClientLateMessageGuard.Install(ClientServices(cluster));
 
         Enqueue(
             RunVoid(() => clientHost is null ? Task.CompletedTask : clientHost.StopAsync())
@@ -121,6 +128,23 @@ internal static class OrleansClusterDisposal
                     return Task.CompletedTask;
                 }))
                 .SelectMany(_ => RunVoid(() => cluster.DisposeAsync().AsTask())));
+    }
+
+    /// <summary>
+    /// The services of the cluster's OWN Orleans client, or null when it has none — a cluster deployed
+    /// with <c>InitializeClientOnDeploy = false</c>, or one whose client already stopped, answers
+    /// <see cref="TestCluster.Client"/> with <see cref="InvalidOperationException"/>.
+    /// </summary>
+    private static IServiceProvider? ClientServices(TestCluster cluster)
+    {
+        try
+        {
+            return cluster.Client.ServiceProvider;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
