@@ -1028,6 +1028,8 @@ static async Task<int> RunGate(string[] args)
         Seed = seed,
         ExternalModules = externalModules,
         Shard = shard,
+        // The image's own type-set property (MeshWeaver#9313) — the control image closes it.
+        ClosedTypeSet = GateClosedTypeSet.FromProcessEnvironment(),
     };
 
     Console.WriteLine($"mw-plugin-test: gating node repos under '{Path.GetFullPath(options.RepoRoot)}'");
