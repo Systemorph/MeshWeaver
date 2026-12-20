@@ -245,9 +245,8 @@ concurrency:
   # entry can reproduce. Moving it here would put it in the single pending slot, where the next
   # schedule tick replaces it and the request is silently dropped: the tick that survives takes
   # `rebuild=false`, finds the set complete and no-ops, so the operator's button would appear to
-  # work and do nothing. Keeping it in the ref lane is not an endorsement of that lane — it is
-  # leaving an unrelated path exactly as it was rather than regressing it in passing. (Caught in
-  # review.) One consequence stays true and is NOT fixed here: a `rebuild` dispatch can still
+  # work and do nothing. The ref lane had the same flaw one step removed (see below), so it now has a
+  # lane of its own. One consequence stays true and is NOT fixed here: a `rebuild` dispatch can still
   # overlap a scheduled reconcile, which is the case the seal step's claim-then-rank workaround
   # exists for — so that workaround is narrowed, never removed. Do not delete it.
   #
@@ -260,7 +259,20 @@ concurrency:
   # default branch's hourly tick sends). Not on `github.event.repository.default_branch`: a schedule
   # payload need not carry the repository, and a group that silently fell to another string would
   # be the starvation this block exists to prevent.
-  group: main-cd-${{ (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.rebuild)) && format('reconcile-{0}', github.ref_name) || github.ref }}
+  #
+  # 🚨 `rebuild: true` HAS ITS OWN LANE TOO (MeshWeaver#9321). It used to fall to the `github.ref` arm
+  # — the PUSH lane, shared with every `workflow_run` arrival — so a core merge landing while a
+  # rebuild request sat pending REPLACED it, and the run that survived was a `workflow_run` with
+  # `rebuild=false`. Measured 2026-12-19/20: rebuild dispatches 50533297844, 50536904080 and
+  # 50593193138 were each cancelled with zero jobs by a `workflow_run` arrival (50534454752,
+  # 50538079743, 50593825448). That is harmless only when the surviving commit happens to change an
+  # image input; when it does not (`delivered` by the newest set, MeshWeaver#8066) the host change the
+  # rebuild asked for waits for an unrelated image-relevant build while both lanes read green — the
+  # exact shape #9321 reported. In its own group a rebuild is replaced only by a NEWER rebuild, which
+  # resolves a newer Plugins HEAD and so loses nothing. The cost is that a rebuild may now overlap a
+  # push-lane run as it already overlapped a reconcile — the case the seal step's claim-then-rank
+  # and the never-behind-the-newest-set check exist for. `cd-line.py check-workflow` holds this arm.
+  group: main-cd-${{ (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.rebuild)) && format('reconcile-{0}', github.ref_name) || (github.event_name == 'workflow_dispatch' && inputs.rebuild) && format('rebuild-{0}', github.ref_name) || github.ref }}
   cancel-in-progress: false
 
 env:
