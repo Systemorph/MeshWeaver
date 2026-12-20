@@ -23,13 +23,14 @@ using Xunit;
 namespace MeshWeaver.Hosting.Test;
 
 /// <summary>
-/// A store that writes each partition through ONE <see cref="SerialWriteLane"/> — the partitioned
-/// Postgres backend's shape — and lets a test (a) occupy a partition's lane with a HOT-ROW write of
+/// A store that writes each partition through ONE <see cref="SerialWriteLane"/> — or, with
+/// <c>lanePerSubtree</c>, each top-level subtree of a partition through one, the partitioned Postgres
+/// backend's shape since MeshWeaver.Plugins#6607 — and lets a test (a) occupy a partition's lane with a HOT-ROW write of
 /// a chosen duration, as a large singleton row whose statement runs into the command timeout does in
 /// production, and (b) make the insert of chosen paths itself slow. Every other member forwards to a
 /// real <see cref="InMemoryStorageAdapter"/>.
 /// </summary>
-internal sealed class HotRowLaneStorageAdapter(InMemoryStorageAdapter inner) : IStorageAdapter, IDisposable
+internal sealed class HotRowLaneStorageAdapter(InMemoryStorageAdapter inner, bool lanePerSubtree = false) : IStorageAdapter, IDisposable
 {
     private readonly IoPool _budget = new(16);
     private readonly ConcurrentDictionary<string, SerialWriteLane> _lanes = new(StringComparer.OrdinalIgnoreCase);
@@ -45,9 +46,9 @@ internal sealed class HotRowLaneStorageAdapter(InMemoryStorageAdapter inner) : I
 
     private SerialWriteLane LaneOf(string path)
     {
-        var slash = path.IndexOf('/');
-        var partition = slash < 0 ? path : path[..slash];
-        return _lanes.GetOrAdd(partition, p => new SerialWriteLane($"test:{p}", _budget));
+        var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var key = lanePerSubtree && segments.Length >= 2 ? $"{segments[0]}/{segments[1]}" : segments[0];
+        return _lanes.GetOrAdd(key, k => new SerialWriteLane($"test:{k}", _budget));
     }
 
     /// <summary>
