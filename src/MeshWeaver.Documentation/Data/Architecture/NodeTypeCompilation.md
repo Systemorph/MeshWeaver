@@ -413,6 +413,22 @@ re-run every ten minutes forever. Pinned by
 watchdog the abandoned scenario times out at `Compiling`). Not established by that change: what
 abandons the compile in the first place.
 
+### 🚨 …and the adoption gate never ends a Pending without an answer (#9425, #9725)
+
+One thing that DID abandon it: the compile watcher's untracked-module gate. For module content it
+first waits for this process's in-flight adoptions (`AfterInFlightAdoptions`, #8440), and that wait
+completes EMPTY when this process's own prebuilt adoption covers the type — "do not park over a
+build that landed". The watcher subscribed only to the answer, so an empty completion ended the
+Pending it was called for: no compile, no hold, no `Ok`, no line above Information. A release
+request that is not forced keeps the record naming the adopted build when it flips `Pending`, so it
+is covered — and that includes the watchdog's own raise after its `Unavailable` settle. The raise
+walked into the same empty completion every time, and after three raises the watchdog stopped at
+Error. Now a covered Pending is settled `Ok` as the adopted build, through the same settle as #4413,
+when the record names a usable, clean build. Otherwise a Warning names it. A gate whose tracking or
+install-record read completes without an answer compiles, as an unreadable read already did. Pinned by
+`AnAdoptionIsCoveredByIdentityNotByVersionTest.APendingFlipOverACoveredAdoption_SettlesOk_InsteadOfStandingPending`
+(negative control: without the settle the record is still `Pending` after the cross-silo window).
+
 ### Source and test queries — and naming them
 
 Which Code nodes feed a compile is declared on `NodeTypeDefinition.Sources` /

@@ -173,6 +173,64 @@ public class AnAdoptionIsCoveredByIdentityNotByVersionTest(ITestOutputHelper out
             + "adoption no longer covers the type and the untracked-module gate judges it");
     }
 
+    /// <summary>
+    /// MeshWeaver#9425 / #9725: a release request (here the abandoned-in-flight watchdog's, which is not
+    /// forced) flips an ADOPTED type Pending through the one Pending door, which keeps the record naming
+    /// the adopted build. The gate finds the adoption covering it and does not park — and before the fix
+    /// that was the end of it: the Pending stood with no compile owning it, every later request was
+    /// filtered out behind it, and the watchdog's re-dispatch walked into the same empty completion until
+    /// it gave up. The adoption IS the build, so the Pending must settle as it.
+    /// </summary>
+    [Fact]
+    public async Task APendingFlipOverACoveredAdoption_SettlesOk_InsteadOfStandingPending()
+    {
+        const string path = "untracked/Ledger";
+        await CreateModuleType(path);
+        var hold = Adoptions.HoldBootSeeding();
+        try
+        {
+            var observed = (await Mesh.GetMeshNodeStream(path).Should().Within(TestTimeouts.Convergence)
+                .Match(n => n is not null, cancellationToken: TestContext.Current.CancellationToken)).Version;
+            var stamp = AdoptedStampOf(path, "bundlefingerprint0000000");
+            await Update(path, d => d with
+            {
+                CompilationStatus = CompilationStatus.Ok,
+                LatestAssemblyCollection = stamp.LatestAssemblyCollection,
+                LatestAssemblyPath = stamp.LatestAssemblyPath,
+                LatestAssemblyMvid = stamp.LatestAssemblyMvid,
+                LastCompiledVersion = stamp.LastCompiledVersion,
+                CurrentSourceFingerprint = "bundlefingerprint0000000",
+            });
+            Adoptions.RecordAdopted(path, observed, stamp);
+
+            // What the release watcher commits for a non-forced request over a settled-but-not-Ok
+            // record (the watchdog's Unavailable settle): Pending through the door, coordinates kept.
+            await Update(path, d => NodeTypeCompilationHelpers.DispatchPending(d, (string?)null) with
+            {
+                RequestedReleaseAt = DateTimeOffset.UtcNow,
+                LastReleaseRequestHandledAt = DateTimeOffset.UtcNow,
+            });
+        }
+        finally
+        {
+            hold.Dispose();
+        }
+
+        var settled = await Mesh.GetMeshNodeStream(path)
+            .Select(n => n?.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)?.CompilationStatus)
+            .Where(status => status is CompilationStatus.Ok or CompilationStatus.Error)
+            .Take(1)
+            .Timeout(TestTimeouts.CrossSilo)
+            .Catch((TimeoutException _) => Observable.Return<CompilationStatus?>(CompilationStatus.Pending))
+            .ObserveCompletion(
+                ex => FileOutput.WriteLine($"late fault reading {path}: {ex}"),
+                TestContext.Current.CancellationToken);
+        settled.Should().Be(CompilationStatus.Ok,
+            "the adoption covers the type and the record names that build, so its Pending is settled as "
+            + "the adopted build — never left standing with no compile owning it, and never parked");
+        Parks.IsParked(path).Should().BeFalse();
+    }
+
     // ---- the identity rule itself, pure ------------------------------------------------------------
 
     private static NodeTypeAdoptionRegistry Recorded(string path, NodeTypeDefinition stamp)
