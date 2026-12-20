@@ -1,5 +1,7 @@
 using System.Collections;
 using MeshWeaver.Mesh;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace MeshWeaver.PluginTester;
 
@@ -24,8 +26,9 @@ namespace MeshWeaver.PluginTester;
 ///
 /// <para>Read ONCE, at the console boundary, from the process environment the image gave the
 /// container — and only this one key: the gate does not import the image's whole configuration.
-/// The parse is the platform's: <see cref="ClosedTypeSetExtensions.IsClosedTypeSet"/> treats an
-/// absent or unparsable value as OPEN, and so does this.</para>
+/// The parse IS the platform's: the value is handed to
+/// <see cref="ClosedTypeSetExtensions.IsClosedTypeSet"/> through a one-key configuration, so the gate
+/// and the instance cannot disagree about a value (an absent or unparsable one is OPEN on both).</para>
 /// </summary>
 public static class GateClosedTypeSet
 {
@@ -34,8 +37,8 @@ public static class GateClosedTypeSet
 
     /// <summary>
     /// Whether <paramref name="environment"/> closes the type set. Names compare case-insensitively,
-    /// as configuration's do; a name present twice modulo case resolves last-wins. Absent or not a
-    /// boolean ⇒ open.
+    /// as configuration's do; a name present twice modulo case resolves last-wins. The value is
+    /// judged by the platform's own <see cref="ClosedTypeSetExtensions.IsClosedTypeSet"/>.
     /// </summary>
     /// <param name="environment">The process environment as name/value pairs.</param>
     public static bool FromEnvironment(IEnumerable<KeyValuePair<string, string?>> environment)
@@ -44,7 +47,13 @@ public static class GateClosedTypeSet
         foreach (var (name, v) in environment)
             if (string.Equals(name, EnvironmentVariable, StringComparison.OrdinalIgnoreCase))
                 value = v;
-        return bool.TryParse(value?.Trim(), out var closed) && closed;
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection([new KeyValuePair<string, string?>(ClosedTypeSet.ConfigKey, value)])
+            .Build();
+        using var services = new ServiceCollection()
+            .AddSingleton<IConfiguration>(configuration)
+            .BuildServiceProvider();
+        return services.IsClosedTypeSet();
     }
 
     /// <summary><see cref="FromEnvironment"/> over this process's environment.</summary>

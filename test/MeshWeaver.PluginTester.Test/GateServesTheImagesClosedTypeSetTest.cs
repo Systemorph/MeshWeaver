@@ -50,6 +50,8 @@ public class GateServesTheImagesClosedTypeSetTest(ITestOutputHelper output)
         GateClosedTypeSet.FromEnvironment([Env("Mesh__ClosedTypeSet", "yes")]).Should().BeFalse(
             "closing the set withdraws types, so it is never inferred from a value nobody meant");
         GateClosedTypeSet.FromEnvironment([Env("Mesh__ClosedTypeSet", null)]).Should().BeFalse();
+        GateClosedTypeSet.FromEnvironment([Env("Mesh__ClosedTypeSet", "1")]).Should().BeFalse(
+            "the platform's IsClosedTypeSet reads '1' as unparsable, so the gate must too");
     }
 
     [Fact]
@@ -136,7 +138,9 @@ public class GateServesTheImagesClosedTypeSetTest(ITestOutputHelper output)
     private static void Write(string root, string relative, string content)
     {
         var full = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
-        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        var directory = Path.GetDirectoryName(full)
+            ?? throw new ArgumentException($"'{relative}' names no directory", nameof(relative));
+        Directory.CreateDirectory(directory);
         File.WriteAllText(full, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
     }
 }
