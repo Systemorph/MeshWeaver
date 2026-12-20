@@ -142,7 +142,32 @@ route runs the `INodeValidator`s registered in dependency injection, so a compil
 with `services.AddSingleton<INodeValidator, TValidator>()` and matches the node's `NodeType` inside
 `Validate`. `NodeTypeConfiguration.ValidatorTypes` and `WithValidator<T>()` were never read by any route,
 so a validator added there never ran; both are `[Obsolete]` (a warning) and kept only so existing callers
-still compile (MeshWeaver#8932). A node type compiled in the mesh has no way to add a validator yet.
+still compile (MeshWeaver#8932).
+
+**A node type compiled in the mesh declares a create validator in its own `Source/`** (MeshWeaver#9803).
+Mark an `INodeValidator` class with `[NodeTypeValidator]` (namespace `MeshWeaver.Mesh.Services`):
+
+```csharp
+[NodeTypeValidator]
+public sealed class SubmissionStatusRule(IMessageHub hub) : INodeValidator
+{
+    public IReadOnlyCollection<NodeOperation> SupportedOperations { get; } = [NodeOperation.Create];
+
+    public IObservable<NodeValidationResult> Validate(NodeValidationContext context) =>
+        Observable.Return(/* your rule */ NodeValidationResult.Valid());
+}
+```
+
+When a process loads a build of the type (its compile, a cache hit, or the hydration of a stored build),
+the compiler records the attributed validators against the type's path (`NodeTypeValidatorRegistry`).
+The create chain appends them after the DI-registered validators, for nodes whose `NodeType` is that
+type only, and constructs each one against the executing hub's services. A declared validator that
+cannot be constructed refuses the create as *unavailable*, naming itself.
+
+Limits, stated: only **create** consults them (update and delete do not yet); and a process that has
+not loaded a build of the type yet does not consult them for that create (it logs that at Debug). The
+create path does not compile or hydrate a build itself, because a package import creates instances
+before all of its type's sources may be present.
 
 ---
 
