@@ -428,6 +428,12 @@ when the record names a usable, clean build. Otherwise a Warning names it. A gat
 install-record read completes without an answer compiles, as an unreadable read already did. Pinned by
 `AnAdoptionIsCoveredByIdentityNotByVersionTest.APendingFlipOverACoveredAdoption_SettlesOk_InsteadOfStandingPending`
 (negative control: without the settle the record is still `Pending` after the cross-silo window).
+The settle asks the registry again on the current record rather than trusting the wait's emptiness
+(#9793). On a live hub, a NOT-covered answer (a write landed between the wait and the re-ask) or an
+own stream that completed without a record sends the type through the gate once more, which ends in
+a compile, a hold or a park. A second such answer for the same `Pending`, or a hub going down, leaves
+it for the watchdog with a Warning that says which case it is (`NextStepAfterCoveredSettle`, pinned by
+`ACoveredSettleNeverLeavesALivePendingStandingTest`).
 
 ### Source and test queries — and naming them
 

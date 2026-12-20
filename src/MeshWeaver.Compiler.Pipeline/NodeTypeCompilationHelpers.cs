@@ -350,6 +350,9 @@ internal static class NodeTypeCompilationHelpers
                     // DispatchOrPark, to tell "the bake is here and was refused" from "the bake has
                     // not landed" (MeshWeaver#3583). Written from the seeder's pool threads.
                     var offered = 0;
+                    // MeshWeaver#9793: how often this Pending went back through the gate after a covered
+                    // settle found the type NOT covered (bounded, see NextStepAfterCoveredSettle).
+                    var coveredRejudges = 0;
                     void OnOffered(string path)
                     {
                         if (string.Equals(path, hubPath, StringComparison.OrdinalIgnoreCase))
@@ -1099,6 +1102,7 @@ internal static class NodeTypeCompilationHelpers
                             // The wait's emptiness is not taken as the covering decision: it also completes
                             // empty for a hub going down. The registry's own verdict on the CURRENT record
                             // is asked again, and only a covered record is settled.
+                            var answered = false;
                             settle.Disposable = ownStream.OfType<MeshNode>().Take(1)
                                 .Select(current => adoptionRegistry is not null
                                     && (adoptionRegistry.StampSuperseding(hubPath, current.Version) is not null
@@ -1113,24 +1117,58 @@ internal static class NodeTypeCompilationHelpers
                                 .Subscribe(
                                     outcome =>
                                     {
-                                        if (outcome.Settled)
-                                            logger?.LogInformation(
-                                                "Compile watcher: {HubPath} is covered by this process's prebuilt "
-                                                + "adoption and names that build - its Pending is settled Ok without "
-                                                + "a Roslyn pass (MeshWeaver#9425).", hubPath);
-                                        else
-                                            logger?.LogWarning(
-                                                "Compile watcher: {HubPath}'s adoption gate completed without an answer "
-                                                + "(covered by this process's adoption: {Covered}), and its record does "
-                                                + "not name a usable, clean build, so its Pending is not settled Ok here; "
-                                                + "the adoption stamp's release or the abandoned-in-flight watchdog "
-                                                + "decides it (MeshWeaver#9425).",
-                                                hubPath, outcome.Covered);
+                                        Volatile.Write(ref answered, true);
+                                        Next(outcome.Covered, outcome.Settled);
                                     },
                                     ex => logger?.LogWarning(ex,
                                         "Compile watcher: settling {HubPath}'s covered Pending failed or did not "
                                         + "answer within {Budget}s - it stays Pending for the abandoned-in-flight "
-                                        + "watchdog (MeshWeaver#9425).", hubPath, OnDemandAdoptionBudget.TotalSeconds));
+                                        + "watchdog (MeshWeaver#9425).", hubPath, OnDemandAdoptionBudget.TotalSeconds),
+                                    // MeshWeaver#9793: the own stream completed without a record — no outcome,
+                                    // no error. Judged like a not-covered answer, never left silent.
+                                    () =>
+                                    {
+                                        if (!Volatile.Read(ref answered))
+                                            Next(covered: null, settled: false);
+                                    });
+
+                            void Next(bool? covered, bool settled)
+                            {
+                                var step = NextStepAfterCoveredSettle(
+                                    covered, settled, hub.IsShuttingDown, Volatile.Read(ref coveredRejudges) > 0);
+                                switch (step)
+                                {
+                                    case CoveredSettleStep.Settled:
+                                        logger?.LogInformation(
+                                            "Compile watcher: {HubPath} is covered by this process's prebuilt "
+                                            + "adoption and names that build - its Pending is settled Ok without "
+                                            + "a Roslyn pass (MeshWeaver#9425).", hubPath);
+                                        return;
+                                    case CoveredSettleStep.Rejudge:
+                                        // Not covered after all (a write landed between the wait and the
+                                        // re-ask, or the record could not be read): the gate decides again —
+                                        // compile, hold or park — rather than leave the Pending standing.
+                                        Interlocked.Increment(ref coveredRejudges);
+                                        logger?.LogWarning(
+                                            "Compile watcher: {HubPath}'s adoption gate completed without an answer, "
+                                            + "but the record is {State} — judging it at the gate again "
+                                            + "(MeshWeaver#9793).",
+                                            hubPath, covered is null ? "unreadable" : "not covered by this process's adoption");
+                                        DispatchOrPark();
+                                        return;
+                                    case CoveredSettleStep.Stand when !hub.IsShuttingDown:
+                                        logger?.LogWarning(
+                                            "Compile watcher: {HubPath}'s Pending stands for the abandoned-in-flight "
+                                            + "watchdog: {Why} (MeshWeaver#9425, #9793).",
+                                            hubPath,
+                                            covered == true
+                                                ? "it is covered by this process's adoption, but its record does not name "
+                                                  + "a usable, clean build, so it is not settled Ok on the ledger's word"
+                                                : "the gate was already taken again once for this Pending and the type is "
+                                                  + "still not covered");
+                                        return;
+                                }
+                            }
                         }
 
                         // #8619 — true when the registry's retired declaration covers this type's partition:
@@ -5189,6 +5227,36 @@ internal static class NodeTypeCompilationHelpers
                 _ => false,
             });
     }
+
+    /// <summary>What happens to a Pending after the adoption gate completed with no answer and the
+    /// covered settle asked the registry again (MeshWeaver#9425, #9793).</summary>
+    internal enum CoveredSettleStep
+    {
+        /// <summary>Covered and settled Ok as the adopted build.</summary>
+        Settled,
+        /// <summary>Not covered, or unreadable, on a live hub: the gate judges the type again.</summary>
+        Rejudge,
+        /// <summary>Left Pending for the abandoned-in-flight watchdog: a hub going down, a covered record
+        /// that names no usable build, or a second not-covered answer for the same Pending.</summary>
+        Stand,
+    }
+
+    /// <summary>
+    /// The decision after a covered settle (MeshWeaver#9793). A not-covered or unreadable answer on a live
+    /// hub never leaves the Pending standing on its first occurrence: the gate is taken again, which ends
+    /// in a compile, a hold or a park. Taken again at most once per Pending, so two contradicting reads
+    /// cannot loop. Pure.
+    /// </summary>
+    /// <param name="covered">The registry's verdict on the current record; <c>null</c> when no record was read.</param>
+    /// <param name="settled">Whether the covered settle wrote Ok.</param>
+    /// <param name="shuttingDown">Whether the hub is going down.</param>
+    /// <param name="alreadyRejudged">Whether this Pending already went back through the gate once.</param>
+    internal static CoveredSettleStep NextStepAfterCoveredSettle(
+        bool? covered, bool settled, bool shuttingDown, bool alreadyRejudged)
+        => shuttingDown ? CoveredSettleStep.Stand
+            : covered == true ? (settled ? CoveredSettleStep.Settled : CoveredSettleStep.Stand)
+            : alreadyRejudged ? CoveredSettleStep.Stand
+            : CoveredSettleStep.Rejudge;
 
     internal static bool IsSatisfiedByInFlightCompile(NodeTypeDefinition def, string requestedToken)
         => !def.RequestedReleaseForce
