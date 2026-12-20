@@ -68,6 +68,7 @@ public class BakeFailureNamesItsFrameTest(ITestOutputHelper output)
             var unresolvable = Assert.Single(report.Types, t => t.NodePath == "Widget/Unresolvable");
             Assert.False(syntax.Success);
             Assert.False(unresolvable.Success);
+            Assert.NotNull(syntax.Error);
             Assert.StartsWith("CompilationException:", syntax.Error, StringComparison.Ordinal);
             var error = unresolvable.Error;
             Assert.NotNull(error);
