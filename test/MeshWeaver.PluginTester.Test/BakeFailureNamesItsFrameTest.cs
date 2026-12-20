@@ -68,9 +68,11 @@ public class BakeFailureNamesItsFrameTest(ITestOutputHelper output)
             var unresolvable = Assert.Single(report.Types, t => t.NodePath == "Widget/Unresolvable");
             Assert.False(syntax.Success);
             Assert.False(unresolvable.Success);
-            Assert.StartsWith("CompilationException:", syntax.Error);
+            Assert.StartsWith("CompilationException:", syntax.Error, StringComparison.Ordinal);
+            var error = unresolvable.Error;
+            Assert.NotNull(error);
             Assert.False(
-                unresolvable.Error!.StartsWith("CompilationException:", StringComparison.Ordinal),
+                error.StartsWith("CompilationException:", StringComparison.Ordinal),
                 "the unresolvable package must fail with an exception the compiler does not raise on purpose: " + unresolvable.Error);
 
             var lines = log.ToString().Split('\n').Select(l => l.TrimEnd('\r')).ToList();
@@ -81,7 +83,7 @@ public class BakeFailureNamesItsFrameTest(ITestOutputHelper output)
             Assert.DoesNotContain(syntaxBlock, l => l.StartsWith("   stack of ", StringComparison.Ordinal));
 
             // Anything else: the same lines as before, then the stack - a header naming the exception's type, then its frames.
-            var failureType = unresolvable.Error.Split(':')[0];
+            var failureType = error.Split(':')[0];
             var block = BlockOf(lines, "Widget/Unresolvable");
             var header = block.IndexOf($"   stack of {failureType}:");
             Assert.True(header >= 0, $"no 'stack of {failureType}:' line in the failing type's block:\n" + string.Join("\n", block));
@@ -110,7 +112,9 @@ public class BakeFailureNamesItsFrameTest(ITestOutputHelper output)
     private static void Write(string root, string relative, string content)
     {
         var full = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
-        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        var directory = Path.GetDirectoryName(full);
+        Assert.NotNull(directory);
+        Directory.CreateDirectory(directory);
         File.WriteAllText(full, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
     }
 
