@@ -372,6 +372,28 @@ comment stay exactly where they were, searchable; the next failure files a **fre
 and its age is its own outage's age. Closing also hands the reconciler a **fresh heal budget** — the
 same effect the `🛑 Automatic healing STOPPED` comment asks a human for.
 
+🚨 **The comment is fatal, the close is a warning**, and the asymmetry is reasoned rather than
+convenient (AGENTS.md's test is *what does a failure here hide?*). A lost heal **comment** hides the
+delivery record. A failed **close** hides nothing: the issue simply stays open — which is the
+behaviour that shipped for months — and the very next successful heal finds the same open issue and
+closes it, so a transient 403 is self-correcting. Making the close fatal would instead red
+`verify-images`, which both `delivery-verdict` and `alert-on-failure` read as a broken delivery: an
+alert about the alerting, on a run that delivered.
+
+The step carries `id: heal` and takes every value through `env:`, because
+`.github/scripts/test-cd-steps.py` **extracts it from the workflow and executes it** against a
+stubbed `gh`. Its cases assert on the recorded `gh` invocations rather than on stdout — a step that
+prints the word *closing* and calls no `gh issue close` is the defect, not the fix, and the two are
+identical in a log. The harness refuses to run at all if the step stops calling `gh issue close`.
+
+**It cannot publish an untested tree.** The `workflow_run` path still requires
+`event == 'push' && head_branch == 'main'` — that gate is what stops a **fork's** `pull_request` run
+(whose `head_branch` can also be `"main"`) from publishing untrusted code with this repo's secrets,
+so it must never be relaxed. The reconcile paths do not read the event payload at all: they resolve
+the target as the tip of *this* repo's `main` through the API and re-check `Consolidate test results`
+on it. A fork's code can never be the tip of `Systemorph/MeshWeaver`'s `main`, so the safety property
+is preserved by a stronger check rather than by a proxy.
+
 ### 🚨 One open issue per CAUSE, not one per run (2026-12-20)
 
 The close above has a cost the two-rule design did not price: a cause that an image heal does **not**
@@ -396,28 +418,6 @@ is not). A freeze with neither alert issue open is filed like any other cause, n
 several `ci-failure` issues can now be open at once, the heal closes **every** open one, not `--limit 1`.
 The filer's `--self-test` proves each row; `--self-test --legacy` runs the same cases against the old
 rule and fails 8 of 17.
-
-🚨 **The comment is fatal, the close is a warning**, and the asymmetry is reasoned rather than
-convenient (AGENTS.md's test is *what does a failure here hide?*). A lost heal **comment** hides the
-delivery record. A failed **close** hides nothing: the issue simply stays open — which is the
-behaviour that shipped for months — and the very next successful heal finds the same open issue and
-closes it, so a transient 403 is self-correcting. Making the close fatal would instead red
-`verify-images`, which both `delivery-verdict` and `alert-on-failure` read as a broken delivery: an
-alert about the alerting, on a run that delivered.
-
-The step carries `id: heal` and takes every value through `env:`, because
-`.github/scripts/test-cd-steps.py` **extracts it from the workflow and executes it** against a
-stubbed `gh`. Its cases assert on the recorded `gh` invocations rather than on stdout — a step that
-prints the word *closing* and calls no `gh issue close` is the defect, not the fix, and the two are
-identical in a log. The harness refuses to run at all if the step stops calling `gh issue close`.
-
-**It cannot publish an untested tree.** The `workflow_run` path still requires
-`event == 'push' && head_branch == 'main'` — that gate is what stops a **fork's** `pull_request` run
-(whose `head_branch` can also be `"main"`) from publishing untrusted code with this repo's secrets,
-so it must never be relaxed. The reconcile paths do not read the event payload at all: they resolve
-the target as the tip of *this* repo's `main` through the API and re-check `Consolidate test results`
-on it. A fork's code can never be the tip of `Systemorph/MeshWeaver`'s `main`, so the safety property
-is preserved by a stronger check rather than by a proxy.
 
 ### 🚨 The third state the reconciler cannot see — a SUPPRESSED trigger
 
