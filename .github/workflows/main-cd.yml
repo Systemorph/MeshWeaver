@@ -6397,7 +6397,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # Job-level permissions REPLACE the workflow-level map for this job: the default GITHUB_TOKEN
-    # here only needs to read/write issues (no checkout, no OIDC).
+    # here writes issues and reads only what cd-failure-filer.py needs — a sparse checkout of the
+    # script and this file, the run's jobs and their check-run annotations (no OIDC).
     permissions:
       issues: write
       contents: read   # the sparse checkout of cd-failure-filer.py + main-cd.yml (its job-name map)
