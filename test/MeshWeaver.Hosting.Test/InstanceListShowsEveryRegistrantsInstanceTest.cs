@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Immutable;
 using System.Linq;
 using System.Reactive.Linq;
 using System.Threading.Tasks;
@@ -16,27 +15,29 @@ using Xunit;
 namespace MeshWeaver.Hosting.Test;
 
 /// <summary>
-/// <b>What the registered-instances list shows a global admin who is NOT the registrant</b> (#9424).
+/// <b>The registered-instances grid shows a global admin every registrant's installation</b> (#9424).
 ///
-/// <para>An instance record lives in its REGISTRANT's partition (<c>{owner}/MeshWeaverInstance/{id}</c>),
-/// and the grid on Admin ▸ Instance grants reads <c>MeshWideQuery.OfType("MeshWeaverInstance")</c> under
-/// the VIEWER's identity (<c>InstanceGrantAdminSettingsTab.GrantRowsFeed</c>) — while its siblings that
-/// need every instance (<c>FindInstancePath</c>, <c>SetPlan</c>) read as System. A global admin is a
-/// platform admin, not a data superuser, so whether the grid shows the registrant's record to the admin
-/// depends on one thing: does the admin hold Read on that path?</para>
+/// <para>An instance record lives in its REGISTRANT's partition (<c>{owner}/MeshWeaverInstance/{id}</c>;
+/// an <c>mwr_</c> or open registration is created under the key's minting admin), and
+/// Doc/Architecture/InstanceTelemetry names its readers: the owner, and a global admin through the
+/// registry's Instance grants admin tab. That tab's grid is fed by
+/// <c>InstanceGrantAdminSettingsTab.GrantRowsFeed</c>; these tests drive that very method, subscribed
+/// under the viewer's identity - not a copy of its query and fold.</para>
 ///
-/// <para>The viewer here is a DISTINCT identity holding Admin on the Admin partition only (the ambient
-/// test identity Roland holds a root Admin grant, so a list read under it would pass vacuously). Three
-/// facts, three readings: the premise (the viewer holds no Read on the record), the defect-shaped
-/// assertion (the list shows the record to that viewer), and the negative control (the registrant's own
-/// list shows it). The three together decide the cause: premise holds + assertion fails + control
-/// passes = the grid reads under the viewer's identity.</para>
+/// <para>The viewer is a DISTINCT identity holding Admin on the Admin partition only: the ambient test
+/// identity holds a root Admin grant, so a read under it would pass vacuously. A global admin is a
+/// platform admin, not a data superuser - the premise test pins that the viewer holds no Read on the
+/// registrant's record, and it must stay green: the grid's reach comes from the admin gate, never from
+/// a wider read of the record.</para>
 /// </summary>
 public class InstanceListShowsEveryRegistrantsInstanceTest(ITestOutputHelper output) : MonolithMeshTestBase(output)
 {
     private const string Registrant = "Alice";
     private const string Viewer = "list-viewer";
     private const string InstanceId = "their-install";
+
+    private static readonly InstanceGrantAdminSettingsTab.LastSeenStrings Wording =
+        new("never", "online {0} {1}", "offline {0} {1}");
 
     private static string RecordPath => $"{Registrant}/{MeshWeaverInstanceNodeType.NodeType}/{InstanceId}";
 
@@ -61,33 +62,20 @@ public class InstanceListShowsEveryRegistrantsInstanceTest(ITestOutputHelper out
             .Emit($"seeding {RecordPath}", cancellationToken: TestContext.Current.CancellationToken);
     }
 
-    /// <summary>The feed's own query and fold (<c>GrantRowsFeed</c>), settled on its first quiet frame,
-    /// run under <paramref name="viewer"/>'s identity, projected through the grid's own <c>Rows</c>.</summary>
-    private async Task<string[]> InstanceIdsListedTo(string viewer)
+    /// <summary>The instance ids the grid's OWN feed (<c>InstanceGrantAdminSettingsTab.GrantRowsFeed</c>)
+    /// shows on its first settled frame, subscribed under <paramref name="viewer"/>'s identity.</summary>
+    private async Task<string[]> InstanceIdsTheGridShows(string viewer)
     {
-        IObservable<ImmutableDictionary<string, MeshNode>> Feed() =>
-            Mesh.ServiceProvider.GetRequiredService<IMeshService>()
-                .Query<MeshNode>(new MeshQueryRequest
-                {
-                    Query = MeshWideQuery.OfType(MeshWeaverInstanceNodeType.NodeType),
-                })
-                .Scan(ImmutableDictionary<string, MeshNode>.Empty, CouponAdminSettingsTab.Accumulate)
-                .Throttle(TimeSpan.FromMilliseconds(300))
-                .Take(1);
-
-        var map = await Access.RunAs(new AccessContext { ObjectId = viewer, Name = viewer }, () => Feed())
+        var rows = await Access.RunAs(new AccessContext { ObjectId = viewer, Name = viewer },
+                () => InstanceGrantAdminSettingsTab.GrantRowsFeed(Mesh, zoneId: null, Wording).Take(1))
             .Should().Within(TestTimeouts.Convergence)
-            .Emit($"the instance list as {viewer}", cancellationToken: TestContext.Current.CancellationToken);
-
-        var rows = InstanceGrantAdminSettingsTab.Rows(
-            map.Values, Mesh.JsonSerializerOptions, DateTimeOffset.UtcNow, zoneId: null,
-            new InstanceGrantAdminSettingsTab.LastSeenStrings("never", "online {0} {1}", "offline {0} {1}"));
+            .Emit($"the registered-instances grid as {viewer}", cancellationToken: TestContext.Current.CancellationToken);
         return rows.Select(row => row.InstanceId).ToArray();
     }
 
-    /// <summary>PREMISE: the viewer — a global admin who is not the registrant — holds no Read on the
-    /// registrant's instance record. (If this fails, the viewer CAN read it and the list hypothesis is
-    /// refuted.)</summary>
+    /// <summary>PREMISE, and the guard on the fix: the viewer - a global admin who is not the registrant -
+    /// holds no Read on the registrant's instance record. The grid must reach the record through the admin
+    /// gate, not through a wider read of the record, so this stays green after the fix.</summary>
     [Fact]
     public async Task AGlobalAdminWhoIsNotTheRegistrant_HoldsNoReadOnTheRecord()
     {
@@ -96,34 +84,34 @@ public class InstanceListShowsEveryRegistrantsInstanceTest(ITestOutputHelper out
         var permission = await Mesh.GetPermissionAsync(RecordPath, Viewer, TestContext.Current.CancellationToken);
 
         Assert.False(permission.HasFlag(Permission.Read),
-            $"{Viewer} holds {permission} on {RecordPath}, so a list read under their identity CAN see it");
+            $"{Viewer} holds {permission} on {RecordPath}: the record's own read was widened");
     }
 
-    /// <summary>THE DEFECT SHAPE: the registered-instances list, as that global admin, shows the
-    /// registrant's installation.</summary>
+    /// <summary>THE DEFECT (#9424): the registered-instances grid of a global admin lists an installation
+    /// another user registered.</summary>
     [Fact]
-    public async Task TheInstanceList_ShowsAnInstallationTheViewerDidNotRegister()
+    public async Task TheRegisteredInstancesGrid_ShowsAGlobalAdminAnInstallationTheyDidNotRegister()
     {
         await SeedRegistrantsInstance();
 
-        var listed = await InstanceIdsListedTo(Viewer);
+        var listed = await InstanceIdsTheGridShows(Viewer);
 
         Assert.True(listed.Contains(InstanceId),
-            $"the registered-instances list shows [{string.Join(", ", listed)}] to {Viewer}, "
-            + $"but the record {RecordPath} exists");
+            $"the registered-instances grid shows [{string.Join(", ", listed)}] to the global admin {Viewer}, "
+            + $"but {RecordPath} is registered");
     }
 
-    /// <summary>NEGATIVE CONTROL: the registrant's own list shows the record, so the query, the fold and
-    /// <c>Rows</c> work when Read is held.</summary>
+    /// <summary>CONTROL: the registrant's own grid lists the record, so the feed, its fold and <c>Rows</c>
+    /// work where the viewer holds Read.</summary>
     [Fact]
-    public async Task TheInstanceList_ShowsTheRegistrantTheirOwnInstallation()
+    public async Task TheRegisteredInstancesGrid_ShowsTheRegistrantTheirOwnInstallation()
     {
         await SeedRegistrantsInstance();
 
-        var listed = await InstanceIdsListedTo(Registrant);
+        var listed = await InstanceIdsTheGridShows(Registrant);
 
         Assert.True(listed.Contains(InstanceId),
-            $"the registered-instances list shows [{string.Join(", ", listed)}] to its own registrant {Registrant}, "
-            + $"but the record {RecordPath} exists");
+            $"the registered-instances grid shows [{string.Join(", ", listed)}] to its own registrant {Registrant}, "
+            + $"but {RecordPath} is registered");
     }
 }
