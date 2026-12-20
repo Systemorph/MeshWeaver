@@ -6404,7 +6404,9 @@ jobs:
       actions: read    # the run's jobs list — which direct need went red
       checks: read     # each red job's ::error annotations — the cause signature
     steps:
+      # Never fatal: without the script the filing step below falls back to the plain issue.
       - uses: actions/checkout@v7
+        continue-on-error: true
         with:
           sparse-checkout: |
             .github/scripts/cd-failure-filer.py
@@ -6484,10 +6486,20 @@ jobs:
           # different failing job or ::error signature still opens one (its --self-test proves both).
           failed=$(jq -r 'to_entries | map(select(.value.result == "failure") | .key) | join(",")' <<< "$NEEDS_JSON")
           printf '%s' "$body" > "$RUNNER_TEMP/cd-failure-body.md"
-          python3 .github/scripts/cd-failure-filer.py --self-test
-          python3 .github/scripts/cd-failure-filer.py --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL" \
+          # No --self-test here: it is gated on every PR (dotnet-test.yml), and a red self-test on
+          # this path would suppress the very alarm it exists for. For the same reason a filer that
+          # FAILS (API error, a drifted input) falls back to filing the plain per-run issue — a
+          # duplicate is recoverable, a lost alarm is not.
+          if ! python3 .github/scripts/cd-failure-filer.py --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL" \
             --head-sha "$HEAD_SHA" --failed-needs "$failed" --major "${MAJOR:-}" \
-            --body-file "$RUNNER_TEMP/cd-failure-body.md"
+            --body-file "$RUNNER_TEMP/cd-failure-body.md"; then
+            echo "::warning::cd-failure-filer.py failed — filing the plain per-run issue so the alarm is not lost"
+            url=$(gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "CD failed on main: run ${GITHUB_RUN_ID}" \
+              --label ci-failure --body "$body")
+            gh issue edit "${url##*/}" --repo "$GITHUB_REPOSITORY" --add-label "bug,sev:H" >/dev/null \
+              || echo "::warning::could not stamp bug + sev:H on ${url} — the issue-taxonomy lane will name it"
+          fi
 
   # ─────────────────────────────── NO DEPLOY JOB ─────────────────────────────
   # Deployment is PULL-BASED, not push. CI's job ends at "publish the image to ACR" (the image
