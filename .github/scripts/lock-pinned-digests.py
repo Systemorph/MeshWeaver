@@ -1296,11 +1296,14 @@ class Registry:
         self._tag_detail_cache: dict[str, tuple[list["Tag"] | None, str]] = {}
         # The registry's OWN HTTP API, for the one read that runs thousands of times (#7991).
         # `http` is the seam the self-test drives: `(method, url, headers, body) -> (status,
-        # bytes)`, raising `OSError` for a transport fault. The ACR refresh token is taken ONCE per
-        # run and each repository's pull token once; both live on this instance only.
+        # bytes)`, raising `OSError` for a transport fault. A SUCCESSFUL ACR refresh token is taken
+        # ONCE per run and each repository's pull token once; both live on this instance only. A
+        # FAILED exchange is never cached (#9191): it makes only the read that met it
+        # INDETERMINATE, and the next read asks again, so one transient AAD/network hiccup cannot
+        # turn every later index read of the run indeterminate.
         self._http = http or _urllib_http
         self._token_lock = threading.Lock()
-        self._refresh_token: tuple[str | None, str] | None = None
+        self._refresh_token: str | None = None
         self._pull_tokens: dict[str, str] = {}
 
     # -- reads ----------------------------------------------------------------------------------
@@ -1400,26 +1403,27 @@ class Registry:
         return f"{self.name}.azurecr.io"
 
     def _refresh(self) -> tuple[str | None, str]:
-        """The run's ACR refresh token (`az acr login --expose-token`), taken once. Never printed."""
+        """The run's ACR refresh token (`az acr login --expose-token`). Never printed. A success is
+        taken once and reused; a failure is answered for THIS read only and never cached, so the
+        next read retries the exchange (#9191)."""
         with self._token_lock:
-            if self._refresh_token is None:
-                rc, out, err = consistency.az(
-                    ["acr", "login", "--name", self.name, "--expose-token", "-o", "json"])
-                token = ""
-                if rc == 0:
-                    try:
-                        token = (json.loads(out) or {}).get("accessToken") or ""
-                    except (json.JSONDecodeError, AttributeError):
-                        token = ""
-                if token:
-                    self._refresh_token = (token, "")
-                elif rc != 0:
-                    self._refresh_token = (None, "could not take an ACR token (`az acr login "
-                                           "--expose-token`): " + public_diagnostic(err, 300))
-                else:
-                    self._refresh_token = (None, "`az acr login --expose-token` answered 0 with no "
-                                           "accessToken")
-            return self._refresh_token
+            if self._refresh_token is not None:
+                return self._refresh_token, ""
+            rc, out, err = consistency.az(
+                ["acr", "login", "--name", self.name, "--expose-token", "-o", "json"])
+            token = ""
+            if rc == 0:
+                try:
+                    token = (json.loads(out) or {}).get("accessToken") or ""
+                except (json.JSONDecodeError, AttributeError):
+                    token = ""
+            if token:
+                self._refresh_token = token
+                return token, ""
+            if rc != 0:
+                return None, ("could not take an ACR token (`az acr login --expose-token`): "
+                              + public_diagnostic(err, 300))
+            return None, "`az acr login --expose-token` answered 0 with no accessToken"
 
     def _pull_token(self, acr_repo: str, renew: bool = False) -> tuple[str | None, str]:
         """A PULL-scoped access token for one repository, exchanged from the refresh token."""
@@ -6948,6 +6952,28 @@ image:
         children, detail = registry_8d.index_children("x", _digest_8d)
         check(children is None and "3 attempts" in detail,
               "ARM 8d: a registry that kept answering 503 was smoothed into a verdict")
+
+        # A FAILED exchange is answered for that read only, never cached (#9191): the next read on
+        # the SAME registry asks again and succeeds, so one hiccup cannot poison the whole run.
+        _az_calls_9191: list[int] = []
+
+        def _az_fails_once(args):
+            _az_calls_9191.append(1)
+            if len(_az_calls_9191) == 1:
+                return 1, "", "ERROR: transient AAD failure"
+            return _az_8d(args)
+        consistency.az = _az_fails_once
+        http, _ = _http_8d(_healthy)
+        registry_9191 = Registry(REGISTRY_DEFAULT, http=http)
+        registry_9191.retry_pause = 0
+        first, first_detail = registry_9191.index_children("x", _digest_8d)
+        second, _ = registry_9191.index_children("x", _digest_8d)
+        check(first is None and "could not take an ACR token" in first_detail,
+              "ARM 8d (#9191): a failed ACR login did not make THAT read INDETERMINATE")
+        check(second == [_child_a, _child_b] and len(_az_calls_9191) == 2,
+              "ARM 8d (#9191): a failed refresh-token exchange was cached — the next read did not "
+              "retry the login, so one transient failure poisons every later index read")
+        consistency.az = _az_8d
 
         # No token ⇒ INDETERMINATE naming why; and NO diagnostic ever carries a token.
         consistency.az = lambda _args: (1, "", "ERROR: AADSTS700016 the identity cannot log in")
