@@ -394,6 +394,31 @@ the target as the tip of *this* repo's `main` through the API and re-check `Cons
 on it. A fork's code can never be the tip of `Systemorph/MeshWeaver`'s `main`, so the safety property
 is preserved by a stronger check rather than by a proxy.
 
+### 🚨 One open issue per CAUSE, not one per run (2026-12-20)
+
+The close above has a cost the two-rule design did not price: a cause that an image heal does **not**
+end is closed under it anyway, and the next red files it again. Measured 2026-12-16 … 12-20: **40**
+`CD failed on main: run <id>` issues, almost all the `arm` job's `FLEET DELIVERY FROZEN ON CONTROL`
+— every image published and healed, so each issue was closed by the heal about 20 minutes after it
+opened, the next run filed the next one, and each was then closed by hand as a duplicate of the open
+`control-lag` issue that already tracked the freeze.
+
+`alert-on-failure` now runs `.github/scripts/cd-failure-filer.py`. A **cause** is one failed direct
+need plus the normalized signature of its `::error` annotations (shas, numbers, versions, timestamps
+and URLs masked; the generic *Process completed with exit code N* dropped beside a specific error):
+
+| the red | where it goes |
+|---|---|
+| `arm` with `FLEET DELIVERY FROZEN ON …` | a comment on the open `control-lag` issue (frozen on control) or this major's open `fleet-unarmed` issue — never a `ci-failure` issue, which a heal would close under it |
+| a cause an open `ci-failure` issue carries the mark of | a comment on that issue |
+| a cause no open issue tracks — a different job, or the same job with a different signature | a **new** issue, carrying its mark |
+
+Only issues the Actions bot opened are targets (a label or a hidden mark is a public field; the author
+is not). A freeze with neither alert issue open is filed like any other cause, never dropped. And since
+several `ci-failure` issues can now be open at once, the heal closes **every** open one, not `--limit 1`.
+The filer's `--self-test` proves each row; `--self-test --legacy` runs the same cases against the old
+rule and fails 8 of 17.
+
 ### 🚨 The third state the reconciler cannot see — a SUPPRESSED trigger
 
 The paragraph above distinguishes two readings of an absent conclusion: *running* and *never ran*.

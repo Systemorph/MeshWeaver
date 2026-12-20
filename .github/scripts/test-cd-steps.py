@@ -1358,6 +1358,16 @@ def run_heal_cases(root, case) -> None:
          rc == 0 and "issue close" not in joined and "issue comment" not in joined,
          f"rc={rc} calls={calls} log={log}")
 
+    # ── ARM 2b: one issue PER CAUSE (cd-failure-filer.py) ⇒ a heal closes EVERY open one. ──
+    # `alert-on-failure` no longer funnels every cause into the one open issue, so two can be open
+    # at once; a `--limit 1` heal would leave the other open over a filled delivery hole.
+    calls = []
+    rc, log, _ = run_step(body, {**env, "GH_ISSUE_RESULT": "3176\n3177"}, None, calls_out=calls)
+    joined = "\n".join(calls)
+    case("a heal closes EVERY open ci-failure issue, not only the newest",
+         rc == 0 and "gh issue close 3176" in joined and "gh issue close 3177" in joined,
+         f"rc={rc} calls={calls} log={log}")
+
     # ── ARM 3: a failed CLOSE must not red a run that DELIVERED. ────────────────────
     # `verify-images` is a delivery leg: `delivery-verdict` refuses a publish whose legs did not all
     # succeed, and `alert-on-failure` files an issue on any failure. So a 403 on the close would
