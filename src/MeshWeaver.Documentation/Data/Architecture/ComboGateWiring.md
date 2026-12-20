@@ -1192,10 +1192,50 @@ What the gate does now (`ImageBootModules`, called from `DockerImageGate.Execute
    landed modules.
 
 An image environment that cannot be read is an instrument failure: no container runs and the
-verdict is `NotVerifiable`, never a gate that silently activates nothing. Only the module list is
-read from the image's configuration. Other image settings, such as `Mesh__ClosedTypeSet` on the
-control image, are not applied to the gate. Pinned by `ComboGateActivatesTheImagesBootModulesTest`,
-whose guard fails on the gate without this step.
+verdict is `NotVerifiable`, never a gate that silently activates nothing. Pinned by
+`ComboGateActivatesTheImagesBootModulesTest`, whose guard fails on the gate without this step.
+
+### A closed image is gated as a closed mesh (#9313)
+
+The module list is not the only property the image carries. The control image also sets
+`Mesh__ClosedTypeSet=true` in its container environment (`Doc/Architecture/ClosedTypeSet`): it
+activates only the NodeTypes it registers in code. The tester built its mesh on an empty
+configuration, so it gated that image as an OPEN mesh. Every control-slot run then read Red for
+two causes, and both came from the instrument:
+
+- **Seven installs refused.** The installer withholds a package's NodeType rows only on a closed
+  set (`ClosedTypeSetPackageRows`, #6627). On the open gate mesh it wrote them and met the control
+  image's code-registered types at the same paths (`Store/Plugin`, `Feedback/Feedback`,
+  `Benchmarks/Cockpit`, …), so it refused `Store`, `Benchmarks`, `Essentials`, `Explorer`,
+  `Feedback`, `Hosting.Instance` and `Spaces` as static/durable collisions. The live control
+  instance installs the same packages and records the withheld rows in each install record's
+  `withheldFiles`. Measured on combo-verify run 50676273003 (candidate 4.0.16296), slot 1:
+  `43 passed, 9 failed`.
+- **In-mesh types judged although the instance never serves them.** The gate compiled, rendered
+  and tested every package NodeType as an open portal would. On control each of them is refused
+  at activation with the closed-set refusal. The two remaining Reds of that run, `Chess` and
+  `RolePlay` (`NOT LOADABLE … requires Training@^1.0.0 / AI@^1.0.0`), are verdicts on types that
+  control does not serve on any version.
+
+What the gate does now:
+
+1. The tester reads `Mesh__ClosedTypeSet` from the process environment the image gives the
+   container (`GateClosedTypeSet.FromProcessEnvironment`, at the console boundary), and only that
+   key. An absent or unparsable value is OPEN, the platform's own rule. A node repo's own gate
+   image declares nothing, so its gate is unchanged.
+2. On a closed set the gate mesh registers `ClosedTypeSet.Closed`, so the installer withholds the
+   NodeType rows exactly as the instance does, and nothing is compiled or adopted onto a
+   database type.
+3. The type sweep answers each package NodeType at once with every check **Skipped**, never
+   Failed and never Passed. The reason is in the compile detail: the closed-set refusal for an
+   in-mesh type, or "registered in code by the image" for a path the image serves itself, which
+   the image's own build verifies. The run log says which type set it gated
+   (`closed type set: ON|off`).
+
+So the control slot now judges what control serves: that each installed package's content
+installs against the candidate image and its code-registered types. Pinned by
+`GateServesTheImagesClosedTypeSetTest`. Its real gate run on a closed mesh fails without step 3,
+with `No node found at 'Widget/Thing'`: the gate waits for a row the installer withheld.
 
 ## The combo bakes first, then gates the bake (#4413)
 
