@@ -5,9 +5,14 @@ namespace MeshWeaver.Hosting.Persistence.Query;
 
 /// <summary>
 /// The query text the fan-in echoes for ATTRIBUTION, with the VALUE of every personal predicate
-/// replaced by <see cref="Placeholder"/>. Three places take their query text from here: the stall
+/// replaced by <see cref="Placeholder"/>. These places take their query text from here: the stall
 /// terminal's fault (its message and its <c>Query</c>), the timeout report handed to every
-/// <c>ITimeoutTerminalObserver</c>, and the fan-in's warnings.
+/// <c>ITimeoutTerminalObserver</c>, the fan-in's warnings, and the storage adapter provider's
+/// "pipeline threw" / "stopped" lines (MeshWeaver.Plugins#6931).
+///
+/// <para>Public so that a store provider built outside this assembly (the PostgreSQL, SQLite and
+/// Cosmos hosts) redacts the query text it echoes the same way, instead of growing its own
+/// pattern that drifts from this one.</para>
 ///
 /// <para>That text leaves the process. A log line is shipped to the log store, and a fault message
 /// reaches error telemetry and the issues filed from it. A directory lookup shaped
@@ -27,7 +32,7 @@ namespace MeshWeaver.Hosting.Persistence.Query;
 /// <para>Never interpolate a raw query into a log line or a fault message: pass it through
 /// <see cref="Redact"/> first.</para>
 /// </summary>
-internal static partial class QueryTextRedaction
+public static partial class QueryTextRedaction
 {
     /// <summary>What a redacted value reads as in the echoed text.</summary>
     public const string Placeholder = "<redacted>";
