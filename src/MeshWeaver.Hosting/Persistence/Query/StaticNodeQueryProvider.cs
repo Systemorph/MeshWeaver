@@ -519,7 +519,7 @@ public class StaticNodeQueryProvider : IMeshQueryProvider, IDisposable
             }
         }
         _logger?.LogDebug(
-            "[StaticNodeQueryProvider] Query query='{Query}' parsedPath='{Path}' parsedNodeType='{NodeType}' -> {Count} item(s)",
+            "[StaticNodeQueryProvider] Query query='{Query}' parsedPath='{Path}' parsedCondition='{Condition}' -> {Count} item(s)",
             QueryTextRedaction.Redact(string.Join(" | ", effective)),
             QueryTextRedaction.Redact(parsedQuery.Path) ?? "(null)",
             // Only a nodeType condition's values are echoed: any other single condition (a
