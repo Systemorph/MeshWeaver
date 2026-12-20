@@ -72,7 +72,7 @@ public class StorageAdapterFaultLogRedactsQueryTest
             .Should().Within(TestTimeouts.Convergence).Emit("Initial", cancellationToken: ct);
         fault.ArrivalCount.Should().Be(2, "both read faults must actually have been injected");
 
-        var warning = logger.Messages.SingleOrDefault(m => m.Contains("pipeline threw", StringComparison.Ordinal));
+        var warning = logger.Messages.FirstOrDefault(m => m.Contains("pipeline threw", StringComparison.Ordinal));
         warning.Should().NotBeNull("the injected read fault must reach the provider's 'pipeline threw' warning");
         return warning!;
     }
@@ -88,6 +88,55 @@ public class StorageAdapterFaultLogRedactsQueryTest
         warning.Should().Contain("content.email:" + QueryTextRedaction.Placeholder,
             "the query's shape (the field that was matched) is what an operator needs, and it is kept");
         warning.Should().Contain("nodeType:User", "the rest of the query stays verbatim");
+    }
+
+    /// <summary>Records every formatted message (Debug included) of every logger it creates.</summary>
+    private sealed class RecordingLoggerFactory : ILoggerFactory, ILogger
+    {
+        private ImmutableList<string> _messages = ImmutableList<string>.Empty;
+        public ImmutableList<string> Messages => _messages;
+
+        public ILogger CreateLogger(string categoryName) => this;
+        public void AddProvider(ILoggerProvider provider) { }
+        public void Dispose() { }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+            => ImmutableInterlocked.Update(ref _messages, l => l.Add(formatter(state, exception)));
+    }
+
+    private sealed class NoStaticNodes : IStaticNodeProvider
+    {
+        public System.Collections.Generic.IEnumerable<MeshNode> GetStaticNodes() => [];
+    }
+
+    /// <summary>
+    /// The static provider's per-query debug line echoes the query text AND the parsed single
+    /// condition's values. For a contact-field lookup those values ARE the address, so neither may
+    /// reach the log; a nodeType condition's values (the shape) are still echoed.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task StaticProviderDebugLine_EchoesNeitherTheAddressNorItsParsedValue()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var factory = new RecordingLoggerFactory();
+        using var provider = new StaticNodeQueryProvider([new NoStaticNodes()], _ => true,
+            new MeshConfiguration([]), factory);
+
+        await provider.Query<MeshNode>(
+                new MeshQueryRequest { Query = $"path:{Base} content.email:{Address}" }, Options)
+            .Should().Within(TestTimeouts.Convergence).Emit("the lookup's Initial", cancellationToken: ct);
+        await provider.Query<MeshNode>(new MeshQueryRequest { Query = $"path:{Base} nodeType:User" }, Options)
+            .Should().Within(TestTimeouts.Convergence).Emit("the nodeType query's Initial", cancellationToken: ct);
+
+        var lines = factory.Messages.Where(m => m.Contains("[StaticNodeQueryProvider] Query", StringComparison.Ordinal))
+            .ToImmutableList();
+        lines.Should().HaveCount(2, "each query writes its debug line, or nothing below was exercised");
+        string.Join("\n", lines).Should().NotContain(Address,
+            "neither the echoed query nor the echoed parsed value may carry a person's address");
+        lines[1].Should().Contain("parsedNodeType='User'", "a nodeType condition's value is shape, and is kept");
     }
 
     /// <summary>Control: a query without personal data is echoed unchanged.</summary>
