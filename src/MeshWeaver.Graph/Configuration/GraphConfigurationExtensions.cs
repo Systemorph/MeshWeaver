@@ -612,6 +612,9 @@ public static class GraphConfigurationExtensions
                     // for callers that need the concrete CompileAndGetConfigurations entry point.
                     services.AddSingleton<MeshNodeCompilationService>();
                     services.AddSingleton<IMeshNodeCompilationService>(sp => sp.GetRequiredService<MeshNodeCompilationService>());
+                    // MeshWeaver#9803 — the validators a compiled NodeType declares ([NodeTypeValidator]),
+                    // written by the compiler when it loads a build, read by the create chain.
+                    services.TryAddSingleton<NodeTypeValidatorRegistry>();
                     // 🅿️ Mesh-scoped park registry — one shared instance across every per-NodeType
                     // hub. Contains a broken NodeType: a terminal compile failure parks (bounded +
                     // terminal) so it can't drive an unbounded recompile storm, and emits one

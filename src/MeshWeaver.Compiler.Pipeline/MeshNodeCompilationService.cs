@@ -1931,6 +1931,29 @@ internal class MeshNodeCompilationService(
         });
     }
 
+    /// <summary>
+    /// Records the <see cref="NodeTypeValidatorAttribute"/> validators a loaded build declares, against
+    /// the NodeType path it was compiled for and every NodeType path its provider attributes serve
+    /// (MeshWeaver#9803). A no-op when the mesh registers no <see cref="NodeTypeValidatorRegistry"/>.
+    /// </summary>
+    private void RecordDeclaredValidators(
+        string nodeTypePath, IReadOnlyList<NodeTypeConfiguration> configurations,
+        IReadOnlyList<Type> assemblyTypes, bool publishesTheBuild)
+    {
+        var registry = hub.ServiceProvider.GetService<NodeTypeValidatorRegistry>();
+        if (registry is null)
+            return;
+        var declared = NodeTypeValidatorRegistry.Discover(assemblyTypes);
+        foreach (var path in configurations.Select(c => c.NodeType).Append(nodeTypePath)
+                     .Where(p => !string.IsNullOrEmpty(p))
+                     .Distinct(StringComparer.OrdinalIgnoreCase))
+            registry.Record(path, declared, publishesTheBuild);
+        if (declared.Length > 0)
+            logger.LogInformation(
+                "NodeType {NodeTypePath} declares {Count} create validator(s): {Validators}",
+                nodeTypePath, declared.Length, string.Join(", ", declared.Select(t => t.Name)));
+    }
+
     /// <param name="generatedInputDigest">The stage-1 CONTENT KEY digest of the compile that
     /// produced these bytes (#1707 slice 4). A fresh emit takes it inline; a disk-cache hit
     /// RESTORES it from beside the bytes (<see cref="GeneratedInputDigestFile"/>, #3892), so the
@@ -2038,7 +2061,11 @@ internal class MeshNodeCompilationService(
                 }
 
                 var configurations = new List<NodeTypeConfiguration>();
-                foreach (var type in assembly.GetTypes())
+                // Enumerated ONCE, inside this try: a build whose types cannot all load throws here and
+                // the catch below records no assembly (CompilationStatus Error), so nothing downstream —
+                // the provider scan nor the declared-validator scan — reflects over a half-loadable build.
+                var assemblyTypes = assembly.GetTypes();
+                foreach (var type in assemblyTypes)
                 {
                     if (typeof(MeshNodeProviderAttribute).IsAssignableFrom(type) && !type.IsAbstract)
                     {
@@ -2066,6 +2093,14 @@ internal class MeshNodeCompilationService(
 
                 logger.LogDebug("Extracted {Count} NodeTypeConfigurations from {AssemblyLocation}",
                     configurations.Count, assemblyLocation);
+
+                // MeshWeaver#9803 — the validators this build DECLARES for its NodeType
+                // ([NodeTypeValidator] INodeValidator classes in its Source/). A node-native package has
+                // no DI container to register them in, so the create chain reads them from this
+                // process-wide registry, keyed by the NodeType path the build serves. Only the published
+                // generation replaces an entry; a hydration (possibly an older pinned release) only
+                // fills a missing one.
+                RecordDeclaredValidators(node.Path, configurations, assemblyTypes, publishesTheBuild);
 
                 // The per-type DEPENDENCY RECORD (#1707 slice 2), read off the EMITTED assembly's
                 // AssemblyRef table — Roslyn emits a ref only for assemblies the produced code

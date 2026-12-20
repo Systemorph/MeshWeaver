@@ -8069,6 +8069,71 @@ public static class MeshExtensions
         // that localizes renders it in the writer's locale before handing it back.
         => message is { Length: > 0 } ? LocalizableText.Verbatim(message) : null;
 
+    /// <summary>
+    /// The validators the new node's OWN NodeType declares (<see cref="NodeTypeValidatorAttribute"/> in its
+    /// compiled <c>Source/</c>), constructed against the executing hub's services exactly as a scoped DI
+    /// validator is (MeshWeaver#9803). They run AFTER the registered validators, so RLS and the structural
+    /// guards still answer first.
+    ///
+    /// <para>A node-native package has no DI container in which to register a validator, and the create
+    /// executes on a hub that is not the new node's — so without this, nothing such a package declared could
+    /// ever refuse a create. Empty when the NodeType declares none, when the mesh has no
+    /// <see cref="NodeTypeValidatorRegistry"/>, and when this process has not loaded a build of the NodeType
+    /// yet (logged at Debug: loading one here would compile or hydrate inside every create — see the
+    /// attribute's remarks).</para>
+    ///
+    /// <para>🚨 A declared validator that cannot be CONSTRUCTED is not skipped: it becomes a validator that
+    /// refuses the create as <see cref="NodeRejectionReason.Unavailable"/>, naming it. The NodeType said this
+    /// rule guards its creates; a rule that could not be asked is not consent.</para>
+    /// </summary>
+    internal static IEnumerable<INodeValidator> DeclaredNodeTypeValidators(IMessageHub hub, MeshNode node)
+    {
+        var registry = hub.ServiceProvider.GetService<NodeTypeValidatorRegistry>();
+        if (registry is null || node.NodeType is not { Length: > 0 } nodeType)
+            return [];
+        if (!registry.TryGet(nodeType, out var declared))
+        {
+            hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(MeshExtensions))
+                .LogDebug(
+                    "Create of {Path}: no loaded build of NodeType {NodeType} in this process, so its declared "
+                    + "create validators (if any) are not consulted (MeshWeaver#9803).",
+                    node.Path, node.NodeType);
+            return [];
+        }
+        if (declared.IsDefaultOrEmpty)
+            return [];
+        return declared.Select(type => ConstructDeclaredValidator(hub.ServiceProvider, type, nodeType)).ToList();
+    }
+
+    private static INodeValidator ConstructDeclaredValidator(IServiceProvider services, Type type, string nodeType)
+    {
+        try
+        {
+            return (INodeValidator)ActivatorUtilities.CreateInstance(services, type);
+        }
+        catch (Exception ex)
+        {
+            return new UnconstructibleDeclaredValidator(type, nodeType, ex);
+        }
+    }
+
+    /// <summary>
+    /// Stands in for a declared validator whose construction threw: refuses every create it is asked about
+    /// as <see cref="NodeRejectionReason.Unavailable"/>, naming the validator, the NodeType and the cause.
+    /// </summary>
+    private sealed class UnconstructibleDeclaredValidator(Type type, string nodeType, Exception cause) : INodeValidator
+    {
+        public IReadOnlyCollection<NodeOperation> SupportedOperations { get; } = [NodeOperation.Create];
+
+        public IObservable<NodeValidationResult> Validate(NodeValidationContext context)
+            => Observable.Return(NodeValidationResult.Unavailable(
+                $"Creating '{context.Node.Path}' was refused: NodeType '{nodeType}' declares the create "
+                + $"validator {type.Name}, which could not be constructed ({cause.GetType().Name}: "
+                + $"{cause.Message}). Nothing was written."));
+
+        public override string ToString() => type.Name;
+    }
+
     private static IObservable<(LocalizableText? Refusal, NodeCreationRejectionReason Reason)?> RunCreationValidatorsObs(
         IMessageHub hub,
         MeshNode node,
@@ -8091,6 +8156,7 @@ public static class MeshExtensions
         };
 
         var validators = hub.ServiceProvider.GetServices<INodeValidator>()
+            .Concat(DeclaredNodeTypeValidators(hub, node))
             .Where(v => v.SupportedOperations.Count == 0
                         || v.SupportedOperations.Contains(NodeOperation.Create))
             .ToList();
