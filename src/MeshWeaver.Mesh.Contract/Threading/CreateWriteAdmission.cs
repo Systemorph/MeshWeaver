@@ -225,7 +225,7 @@ public sealed class CreateWriteAdmission
                     if (!Withdraw(partition, waiter))
                         return;
                     if (Interlocked.CompareExchange(ref state, 2, 0) == 0)
-                        RunIn(context, () => observer.OnError(new CreateWriteNotAdmittedException(partition, InFlightPerPartition, lane ?? "")));
+                        RunIn(context, () => observer.OnError(new CreateWriteNotAdmittedException(partition, InFlightPerPartition, lane ?? "", lane is null ? 0 : InFlightPerSubtree)));
                 });
 
             return Disposable.Create(() =>
@@ -345,11 +345,13 @@ public sealed class CreateWriteAdmission
 /// <param name="partition">The partition whose write slots were taken.</param>
 /// <param name="inFlight">How many writes the partition admits at once.</param>
 /// <param name="lane">The subtree the write went to (<see cref="CreateWriteAdmission.LaneOf"/>); empty for the partition root.</param>
-public sealed class CreateWriteNotAdmittedException(string partition, int inFlight, string lane = "")
+/// <param name="inFlightPerSubtree">How many writes one subtree admits at once; 0 when the write named no subtree.</param>
+public sealed class CreateWriteNotAdmittedException(string partition, int inFlight, string lane = "", int inFlightPerSubtree = 0)
     : Exception($"The write stage of partition '{partition}'"
         + (string.IsNullOrEmpty(lane) ? "" : $" (subtree '{lane}')")
-        + $" stayed saturated (up to {inFlight} writes in flight and "
-        + "more waiting ahead of this one), so this write never started")
+        + $" stayed saturated ({inFlight} writes in flight per partition"
+        + (inFlightPerSubtree > 0 ? $", {inFlightPerSubtree} per subtree" : "")
+        + ", and more waiting ahead of this one), so this write never started")
 {
     /// <summary>The partition whose write slots were taken.</summary>
     public string Partition { get; } = partition;

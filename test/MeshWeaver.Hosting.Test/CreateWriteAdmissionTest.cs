@@ -159,9 +159,14 @@ public class CreateWriteAdmissionTest
         inboxStarted.Should().BeTrue("a quiet subtree is not queued behind a hot one");
         refusal.Should().BeNull();
 
-        // The hot subtree's waiters are still refused at their cutoff — with a definite answer.
+        // The hot subtree's waiters are still refused at their cutoff — with a definite answer that
+        // names the subtree and the cap that bound it.
+        var refusals = new List<Exception>();
+        gate.Run("Hosting", "Triage", At(25), () => Observable.Never<int>()).Subscribe(_ => { }, refusals.Add);
         _clock.AdvanceTo(TimeSpan.FromSeconds(26).Ticks);
         gate.Read("Hosting").Should().Be((2, 0));
+        refusals.Should().ContainSingle().Which.Message.Should()
+            .Contain("subtree 'Triage'").And.Contain("2 per subtree").And.Contain("stayed saturated");
     }
 
     [Fact]
