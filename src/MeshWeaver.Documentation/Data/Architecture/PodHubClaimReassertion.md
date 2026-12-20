@@ -536,6 +536,47 @@ the whole fault-injection suite (76) passed.
 path to the same state. The fix does not depend on the path. Any refused reply to a live, claimed hub
 re-asserts the claim.
 
+## #9133: a per-node hub can briefly run on two silos when its directory owner leaves
+
+The leave in #7842 has a second face, and it affects per-node hubs (`MessageHubGrain`) as well as pod
+hubs. While the flaky test `ARemoteStreamOpenedDuringADirectoryLeaveLoadsTest` was being fixed (#8029, which landed as
+#8031), instrumented red runs showed this: a node's directory entry sat on a silo that was
+leaving gracefully, a reader on another silo found no entry, and Orleans started a **second**
+activation of the node's hub on the reader's silo. 4 of 4 instrumented red runs showed the second
+startup, and about 19 of 29 local runs went red.
+
+**Why it happens (Orleans 10.4.2 `LocalGrainDirectory`, from the decompiled runtime):**
+
+1. A silo's directory ring (`CreateDirectoryMembership`) holds only `Active` silos. Once a silo applies
+   the snapshot in which the partition owner is `ShuttingDown`, its lookups go to the ring successor.
+   The successor holds no entry, because the local directory hands nothing over. `[PreferLocalPlacement]`
+   then places a new activation on the asking silo and registers it with the successor.
+2. Each silo applies that snapshot itself. In `ApplyMembershipSnapshotCore` → `ProcessSiloStatusChanges`
+   → `OnSiloStatusChange`, a silo deactivates every LOCAL activation whose directory partition was on
+   the terminating silo, with the reason *"…was responsible for this activation's grain directory
+   registration"*. This is how the old activation ends, and why the test found the node hosted only on
+   the reader's silo afterwards.
+3. Nothing orders step 1 on the reader's silo before step 2 on the hosting silo. **The two
+   activations therefore overlap** from the moment the reader's silo has applied the snapshot until the
+   hosting silo has both applied it and finished deactivating. The overlap is bounded by the skew in
+   membership propagation between the two silos plus the old hub's deactivation. It is never permanent.
+
+So the single-writer guarantee for a node's hub holds only between membership changes on this
+directory. During a graceful leave, two hubs of one node can serve it for that window. Writes to the
+durable store still go through `MonotonicWriteGuardStorageAdapter`, so a stale writer gets a conflict
+rather than a silent overwrite. In-memory state the two hubs hold apart is not reconciled.
+
+This is a property of `LocalGrainDirectory`, the same directory decision as Part 1 above, which
+considered the directory only for pod hubs. `DistributedGrainDirectory` hands partitions over on a
+graceful leave and removes this window, and a rolling migration to it introduces duplicates of its own
+(Part 1, points 3 and 4).
+
+**Not established:** whether the overlap happens in production rolls and how long it lasts there; whether
+any write during it was lost, duplicated or refused (no fault-injection case writes from both sides
+yet); and whether a hub-level fence would close it more cheaply than a directory change (for example,
+a newly activated node hub that waits for its own registration to be confirmed by a membership version
+newer than the leave).
+
 ## What this does not fix
 
 Re-assertion repairs a lost mapping at the next membership change, or at the first refused REPLY to
