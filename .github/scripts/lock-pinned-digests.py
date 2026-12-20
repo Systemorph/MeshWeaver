@@ -1298,12 +1298,17 @@ class Registry:
         # `http` is the seam the self-test drives: `(method, url, headers, body) -> (status,
         # bytes)`, raising `OSError` for a transport fault. A SUCCESSFUL ACR refresh token is taken
         # ONCE per run and each repository's pull token once; both live on this instance only. A
-        # FAILED exchange is never cached (#9191): it makes only the read that met it
+        # FAILED exchange is not cached at first (#9191): it makes only the read that met it
         # INDETERMINATE, and the next read asks again, so one transient AAD/network hiccup cannot
-        # turn every later index read of the run indeterminate.
+        # turn every later index read of the run indeterminate. After REFRESH_FAILURE_BUDGET
+        # consecutive failures the outage is taken as sustained and the failure is reused.
         self._http = http or _urllib_http
         self._token_lock = threading.Lock()
         self._refresh_token: str | None = None
+        # Consecutive failed exchanges; past REFRESH_FAILURE_BUDGET the last failure IS cached, so a
+        # sustained AAD outage costs a few `az` calls, not one per read (thousands per run).
+        self._refresh_failures = 0
+        self._refresh_failure: str | None = None
         self._pull_tokens: dict[str, str] = {}
 
     # -- reads ----------------------------------------------------------------------------------
@@ -1402,13 +1407,18 @@ class Registry:
     def login_server(self) -> str:
         return f"{self.name}.azurecr.io"
 
+    REFRESH_FAILURE_BUDGET = 3
+
     def _refresh(self) -> tuple[str | None, str]:
         """The run's ACR refresh token (`az acr login --expose-token`). Never printed. A success is
-        taken once and reused; a failure is answered for THIS read only and never cached, so the
-        next read retries the exchange (#9191)."""
+        taken once and reused. A failure is answered for THIS read only and the next read retries
+        the exchange (#9191) — up to REFRESH_FAILURE_BUDGET consecutive failures, after which the
+        last failure is reused for the rest of the run, so a sustained outage stays fast."""
         with self._token_lock:
             if self._refresh_token is not None:
                 return self._refresh_token, ""
+            if self._refresh_failure is not None:
+                return None, self._refresh_failure
             rc, out, err = consistency.az(
                 ["acr", "login", "--name", self.name, "--expose-token", "-o", "json"])
             token = ""
@@ -1419,11 +1429,19 @@ class Registry:
                     token = ""
             if token:
                 self._refresh_token = token
+                self._refresh_failures = 0
                 return token, ""
             if rc != 0:
-                return None, ("could not take an ACR token (`az acr login --expose-token`): "
-                              + public_diagnostic(err, 300))
-            return None, "`az acr login --expose-token` answered 0 with no accessToken"
+                why = ("could not take an ACR token (`az acr login --expose-token`): "
+                       + public_diagnostic(err, 300))
+            else:
+                why = "`az acr login --expose-token` answered 0 with no accessToken"
+            self._refresh_failures += 1
+            if self._refresh_failures >= self.REFRESH_FAILURE_BUDGET:
+                self._refresh_failure = (why + f" ({self._refresh_failures} consecutive failed "
+                                         "exchanges — not retried again this run)")
+                return None, self._refresh_failure
+            return None, why
 
     def _pull_token(self, acr_repo: str, renew: bool = False) -> tuple[str | None, str]:
         """A PULL-scoped access token for one repository, exchanged from the refresh token."""
@@ -6973,6 +6991,21 @@ image:
         check(second == [_child_a, _child_b] and len(_az_calls_9191) == 2,
               "ARM 8d (#9191): a failed refresh-token exchange was cached — the next read did not "
               "retry the login, so one transient failure poisons every later index read")
+        # ...but a SUSTAINED outage is not retried once per read: after the budget of consecutive
+        # failures the failure is reused, so thousands of reads cost a few `az` calls, not thousands.
+        _az_calls_outage: list[int] = []
+
+        def _az_down(args):
+            _az_calls_outage.append(1)
+            return 1, "", "ERROR: AAD unreachable"
+        consistency.az = _az_down
+        registry_outage = Registry(REGISTRY_DEFAULT, http=http)
+        registry_outage.retry_pause = 0
+        outage_reads = [registry_outage.index_children("x", _digest_8d) for _ in range(10)]
+        check(all(c is None and "could not take an ACR token" in d for c, d in outage_reads)
+              and len(_az_calls_outage) == Registry.REFRESH_FAILURE_BUDGET,
+              "ARM 8d (#9191): a sustained ACR login outage was retried once per read "
+              f"({len(_az_calls_outage)} az calls for 10 reads) instead of within the failure budget")
         consistency.az = _az_8d
 
         # No token ⇒ INDETERMINATE naming why; and NO diagnostic ever carries a token.
