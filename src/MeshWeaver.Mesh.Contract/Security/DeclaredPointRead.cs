@@ -584,7 +584,8 @@ public static class DeclaredPointRead
     /// <summary>
     /// What <paramref name="declaration"/> admits on a node whose content is <paramref name="content"/>,
     /// at <paramref name="now"/>: the subject and the instant the admission ends; null when it admits
-    /// nobody (no subject, revoked, no expiry where one is declared, or already expired). Pure.
+    /// nobody (no subject, revoked, no expiry where one is declared, or already expired). An expiry
+    /// that carries no offset is read as UTC, never in the host's zone. Pure.
     /// </summary>
     /// <param name="declaration">The type's declaration.</param>
     /// <param name="content">The node's content as JSON.</param>
@@ -603,8 +604,12 @@ public static class DeclaredPointRead
         {
             if (!(body.TryGetProperty(declaration.ExpiresProperty!, out var expires)
                   && expires.ValueKind == JsonValueKind.String
+                  // An expiry written without an offset is a UTC instant (every stored instant is
+                  // UTC). DateTimeStyles.None would read it in the HOST's zone, so the same node
+                  // admitted on a UTC pod and was refused, already expired, on a host east of UTC
+                  // in the hour after its midnight (MeshWeaver#9205).
                   && DateTimeOffset.TryParse(expires.GetString(), System.Globalization.CultureInfo.InvariantCulture,
-                      System.Globalization.DateTimeStyles.None, out var at)
+                      System.Globalization.DateTimeStyles.AssumeUniversal, out var at)
                   && now < at))
                 return null;
             until = at;
