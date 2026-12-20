@@ -26,8 +26,9 @@ COMMANDS
   platform-major PROPS         the platform MAJOR a line's commit declares: `<PlatformVersion>` in the
                                given Directory.Build.props. Absent or ambiguous is exit 1 — a line's
                                set selection is never handed a guessed major.
-  check-workflow ROOT          the guard: no hard-coded `main` meaning "the line" in main-cd.yml, and
-                               the triggers of main-cd.yml and dotnet-test.yml agree with the lines.
+  check-workflow ROOT          the guard: no hard-coded `main` meaning "the line" in main-cd.yml, the
+                               triggers of main-cd.yml and dotnet-test.yml agree with the lines, and a
+                               `rebuild: true` dispatch has a concurrency lane of its own (#9321).
   --self-test                  every refusal and every answer above, against fabricated events.
 
 Exit codes: 0 answered · 1 refused / guard red · 2 usage or an unreadable declaration.
@@ -472,6 +473,30 @@ def concurrency_findings(doc: dict, test_text: str) -> list[str]:
     return out
 
 
+REBUILD_ARM = re.compile(
+    r"\(\s*github\.event_name\s*==\s*'workflow_dispatch'\s*&&\s*inputs\.rebuild\s*\)\s*&&\s*"
+    r"format\(\s*'rebuild-\{0\}'\s*,\s*github\.ref_name\s*\)")
+
+
+def rebuild_lane_findings(cd_text: str) -> list[str]:
+    """main-cd's workflow-level concurrency group gives a `rebuild: true` dispatch a lane of its OWN
+    (MeshWeaver#9321). In the `github.ref` arm it shared the push lane with every `workflow_run`
+    arrival, whose one-pending-slot rule replaced a pending rebuild request with a run that carries
+    `rebuild=false` — so a portal-host change in MeshWeaver.Plugins went unbuilt whenever the
+    surviving core commit changed no image input, while both lanes read green."""
+    # Only the WORKFLOW-level block: job-level `concurrency:` groups live under `jobs:` and are not it.
+    head = re.split(r"^jobs:", cd_text, maxsplit=1, flags=re.MULTILINE)[0]
+    m = re.search(r"^concurrency:\s*\n(?:[ \t]+#.*\n|[ \t]*\n)*[ \t]+group:\s*(?P<v>.+?)\s*$", head, re.MULTILINE)
+    if not m:
+        return [f"{CD_WORKFLOW}: no workflow-level concurrency group found — this guard cannot see the rebuild lane"]
+    if not REBUILD_ARM.search(m.group("v")):
+        return [f"{CD_WORKFLOW}: the workflow-level concurrency group has no own arm for a `rebuild: true` "
+                "dispatch — `(github.event_name == 'workflow_dispatch' && inputs.rebuild) && "
+                "format('rebuild-{0}', github.ref_name)`. Without it the request falls to the push lane, where "
+                "a workflow_run arrival replaces it while it is pending (MeshWeaver#9321)"]
+    return []
+
+
 def check_workflow(root: Path) -> list[str]:
     sys.path.insert(0, str(HERE))
     import workflow_yaml  # noqa: PLC0415 — the shared extractor; needs PyYAML, as every harness does
@@ -479,7 +504,8 @@ def check_workflow(root: Path) -> list[str]:
     text = (root / CD_WORKFLOW).read_text(encoding="utf-8")
     return (literal_findings(text)
             + trigger_findings(doc, workflow_yaml.load(root / CD_WORKFLOW), workflow_yaml.load(root / TEST_WORKFLOW))
-            + concurrency_findings(doc, (root / TEST_WORKFLOW).read_text(encoding="utf-8")))
+            + concurrency_findings(doc, (root / TEST_WORKFLOW).read_text(encoding="utf-8"))
+            + rebuild_lane_findings(text))
 
 
 # ─────────────────────────────── self-test ───────────────────────────────
@@ -719,6 +745,20 @@ def self_test() -> int:
     dropped = test_text.replace(" || github.ref == 'refs/heads/main3'", "", 1)
     expect("guard: main3 dropped from the per-commit group is caught",
            dropped != test_text and any("concurrency group" in f for f in concurrency_findings(doc, dropped)))
+    cd_text = (root / CD_WORKFLOW).read_text(encoding="utf-8")
+    expect("guard: main-cd gives a rebuild dispatch its own lane (shipped file)",
+           rebuild_lane_findings(cd_text) == [], "; ".join(rebuild_lane_findings(cd_text)))
+    pre_9321 = re.sub(r" \|\| \(github\.event_name == 'workflow_dispatch' && inputs\.rebuild\) && "
+                      r"format\('rebuild-\{0\}', github\.ref_name\)", "", cd_text, count=1)
+    expect("guard: the pre-#9321 group (rebuild falls to the push lane) is caught",
+           pre_9321 != cd_text and any("rebuild" in f for f in rebuild_lane_findings(pre_9321)))
+    negated = cd_text.replace("&& inputs.rebuild) && format('rebuild-{0}'", "&& !inputs.rebuild) && format('rebuild-{0}'", 1)
+    expect("guard: a NEGATED rebuild arm is caught",
+           negated != cd_text and bool(rebuild_lane_findings(negated)))
+    expect("guard: a job-level group (under jobs:) is never read as the workflow-level one",
+           bool(rebuild_lane_findings("on: {}\njobs:\n  x:\nconcurrency:\n  group: (github.event_name == 'workflow_dispatch' && inputs.rebuild) && format('rebuild-{0}', github.ref_name)\n")))
+    expect("guard: a file with no workflow-level group is caught",
+           bool(rebuild_lane_findings("on: {}\njobs: {}\n")))
     cd_doc = {"on": {"workflow_run": {"branches": ["main"]}, "push": {"branches": ["main3"]},
                      "schedule": [{}], "workflow_dispatch": {}}, "jobs": {"reconcile-lines": {}}}
     test_doc = {"on": {"push": {"branches": ["main", "main3"]}}}

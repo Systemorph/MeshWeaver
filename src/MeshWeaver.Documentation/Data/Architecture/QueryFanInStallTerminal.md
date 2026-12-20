@@ -846,6 +846,28 @@ collection sweep, but no line names the trigger. What the 78 workers were runnin
 built: the dump that would have named them was refused unread. Whether the 18:29 queries would have
 met the bound without the 6.7 s capture suspension.
 
+## The echoed query carries its shape, never a person's data (2026-12-19/20, Plugins#6931)
+
+The terminal, its timeout report and the fan-in's warnings echo the query they served, for
+attribution, and that text leaves the process: log lines reach the log store, fault messages reach
+error telemetry and the issues filed from it. A directory lookup shaped
+`nodeType:User partitions:all content.email:<value>` therefore copied a person's address into all of
+them. Every site that echoes a query now passes it through **`QueryTextRedaction.Redact`**
+(`MeshWeaver.Hosting.Persistence.Query`): the value of a contact field (`email`, `mail`, `phone`,
+`mobile`, with their joined/hyphenated/snake_case variants) and any bare e-mail address become
+`<redacted>`; node type, partitions and field names stay, because that shape is what finds the
+stalled provider.
+
+- Covered: the stall fault (`Message` and `Query`), the `ITimeoutTerminalObserver` report, the
+  fan-in's retry and "completed WITHOUT an Initial" warnings (MeshWeaver#9731), and the storage
+  adapter provider's "pipeline threw" / "stopped" lines plus the static provider's debug line.
+- The helper is **public** so a store host outside this assembly (PostgreSQL, SQLite, Cosmos in
+  MeshWeaver.Plugins) redacts with the same pattern instead of growing its own.
+- Rule: never interpolate a raw query into a log line or a fault message.
+
+Pinned by `QueryTextRedactionTest`, `QueryTextRedactionHelperTest` and
+`StorageAdapterFaultLogRedactsQueryTest` (test/MeshWeaver.Hosting.Test).
+
 ## See also
 
 - [Access Control](../AccessControl) → "The fold can produce NO answer, and that is a third outcome",

@@ -1091,13 +1091,13 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
         if (IsTeardownCancellation(ex))
             logger?.LogDebug(
                 "[StorageAdapterMeshQueryProvider.{Site}] stopped — the adapter's I/O pool was drained (mesh teardown) query=[{Query}] basePath={BasePath}",
-                site, string.Join(" | ", request.EffectiveQueries), basePath);
+                site, QueryTextRedaction.Redact(string.Join(" | ", request.EffectiveQueries)), basePath);
         else
         {
             completeness?.RecordDroppedRead();
             logger?.LogWarning(ex,
                 "[StorageAdapterMeshQueryProvider.{Site}] pipeline threw query=[{Query}] basePath={BasePath}",
-                site, string.Join(" | ", request.EffectiveQueries), basePath);
+                site, QueryTextRedaction.Redact(string.Join(" | ", request.EffectiveQueries)), basePath);
         }
         return Observable.Empty<T>();
     }

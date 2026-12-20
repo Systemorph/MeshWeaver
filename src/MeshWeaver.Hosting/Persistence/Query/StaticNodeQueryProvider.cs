@@ -520,9 +520,15 @@ public class StaticNodeQueryProvider : IMeshQueryProvider, IDisposable
         }
         _logger?.LogDebug(
             "[StaticNodeQueryProvider] Query query='{Query}' parsedPath='{Path}' parsedNodeType='{NodeType}' -> {Count} item(s)",
-            string.Join(" | ", effective), parsedQuery.Path ?? "(null)",
-            (parsedQuery.Filter as MeshWeaver.Mesh.QueryComparison)?.Condition.Values is { } vs
-                ? string.Join("|", vs) : "(complex)",
+            QueryTextRedaction.Redact(string.Join(" | ", effective)),
+            QueryTextRedaction.Redact(parsedQuery.Path) ?? "(null)",
+            // Only a nodeType condition's values are echoed: any other single condition (a
+            // content.email lookup, say) carries the very value the query text above redacts.
+            (parsedQuery.Filter as MeshWeaver.Mesh.QueryComparison)?.Condition is { } condition
+                ? string.Equals(condition.Selector, "nodeType", StringComparison.OrdinalIgnoreCase)
+                    ? string.Join("|", condition.Values)
+                    : "(not a nodeType filter)"
+                : "(complex)",
             items.Count);
         QueryResultChange<T> Initial(List<T> visible) => new()
         {
