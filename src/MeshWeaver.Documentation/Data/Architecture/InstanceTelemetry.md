@@ -59,7 +59,10 @@ every instance leaves, not a second inventory.
   is dropped on both the sender and the bound. It joins the signature hash only when present, so a
   `57P01` restart and a `42883` query defect at one site are two findings, and every signature
   without a code keeps the key it always had (MeshWeaver#9678). Optional on the wire: a receiver that
-  predates it ignores the member.
+  predates it ignores the member. The registry's filer (`InstanceErrorDigestFiler`, MeshWeaver.Plugins#8013)
+  filters it again and files it on the submission: in the message's Exception line as
+  ``(SQLSTATE `53200`)`` and in its context as `exceptionCode=53200`. A submission without a code reads
+  as before.
 - **No package names** in the summary — a count and a digest.
 - **Nothing from an instance that opted out** (below), and nothing from an instance that is not
   registered: an unregistered mesh has no key, so it has no channel.
