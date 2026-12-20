@@ -525,6 +525,98 @@ public class EventSubscriptionRunnerTest(ITestOutputHelper output) : MonolithMes
             .FirstAsync().Timeout(10.Seconds()).Await();
     }
 
+    /// <summary>
+    /// MeshWeaver.Plugins#7988: a timer whose <see cref="EventSubscription.FireAt"/> is moved EARLIER after
+    /// the runner armed it must fire at the NEW slot. The runner used to treat any armed id as
+    /// "already scheduled", so the in-memory timer kept waiting for the old, later slot (a re-slotted post
+    /// sat Pending until the original time). Negative control: the same move to a slot five hours further out
+    /// re-arms for that slot and does NOT fire.
+    /// </summary>
+    [Fact(Timeout = 60000)]
+    public async Task TimerMovedEarlier_FiresAtTheNewSlot_NotTheOldOne()
+    {
+        var meshService = Mesh.ServiceProvider.GetRequiredService<IMeshService>();
+        var changeFeed = Mesh.ServiceProvider.GetRequiredService<IMeshChangeFeed>();
+        var accessService = Mesh.ServiceProvider.GetRequiredService<AccessService>();
+
+        var far = DateTimeOffset.UtcNow.AddHours(10);
+        var subscription = new EventSubscription
+        {
+            TriggerType = EventTriggerType.Timer,
+            FireAt = far,
+            ContinuationType = EventContinuationType.GrantSpaceAccess,
+            SubjectId = InviteeId,
+            TargetPath = Space,
+            Role = "Editor",
+        };
+        await EventSubscriptionOps.CreateSubscription(meshService, subscription).Should().Emit(cancellationToken: TestContext.Current.CancellationToken);
+
+        using var runner = new EventSubscriptionRunner(Mesh, changeFeed, meshService, accessService,
+            Mesh.ServiceProvider.GetService<Microsoft.Extensions.Logging.ILogger<EventSubscriptionRunner>>());
+        await runner.StartAsync(default);
+
+        // The runner armed the far slot — so the move below lands on an ALREADY-armed timer, the case that broke.
+        await ArmedSlotReaches(runner, subscription.Id, far);
+
+        // Moved to a slot that has already passed: the stale 10 h timer must be replaced and fire now.
+        await EventSubscriptionOps.CreateSubscription(meshService,
+                subscription with { FireAt = DateTimeOffset.UtcNow.AddSeconds(-1) })
+            .Should().Emit(cancellationToken: TestContext.Current.CancellationToken);
+
+        var final = await Mesh.GetWorkspace().GetMeshNodeStream(EventSubscriptionNodeType.Path(subscription.Id))
+            .Select(n => n?.Content as EventSubscription)
+            .Where(s => s is not null and not { Status: EventSubscriptionStatus.Pending })
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await();
+        Assert.True(final is { Status: EventSubscriptionStatus.Fired },
+            $"moved timer ended {final?.Status}: {final?.LastError}");
+    }
+
+    /// <summary>Negative control of <see cref="TimerMovedEarlier_FiresAtTheNewSlot_NotTheOldOne"/>: a slot moved
+    /// LATER re-arms the in-memory timer for the later slot and leaves the subscription Pending.</summary>
+    [Fact(Timeout = 60000)]
+    public async Task TimerMovedLater_ReArmsForTheNewSlot_AndStaysPending()
+    {
+        var meshService = Mesh.ServiceProvider.GetRequiredService<IMeshService>();
+        var changeFeed = Mesh.ServiceProvider.GetRequiredService<IMeshChangeFeed>();
+        var accessService = Mesh.ServiceProvider.GetRequiredService<AccessService>();
+
+        var first = DateTimeOffset.UtcNow.AddHours(10);
+        var later = first.AddHours(5);
+        var subscription = new EventSubscription
+        {
+            TriggerType = EventTriggerType.Timer,
+            FireAt = first,
+            ContinuationType = EventContinuationType.GrantSpaceAccess,
+            SubjectId = InviteeId,
+            TargetPath = Space,
+            Role = "Editor",
+        };
+        await EventSubscriptionOps.CreateSubscription(meshService, subscription).Should().Emit(cancellationToken: TestContext.Current.CancellationToken);
+
+        using var runner = new EventSubscriptionRunner(Mesh, changeFeed, meshService, accessService,
+            Mesh.ServiceProvider.GetService<Microsoft.Extensions.Logging.ILogger<EventSubscriptionRunner>>());
+        await runner.StartAsync(default);
+        await ArmedSlotReaches(runner, subscription.Id, first);
+
+        await EventSubscriptionOps.CreateSubscription(meshService, subscription with { FireAt = later })
+            .Should().Emit(cancellationToken: TestContext.Current.CancellationToken);
+        await ArmedSlotReaches(runner, subscription.Id, later);
+
+        var stored = await Mesh.GetWorkspace().GetMeshNodeStream(EventSubscriptionNodeType.Path(subscription.Id))
+            .Select(n => n?.Content as EventSubscription)
+            .Where(s => s is not null)
+            .FirstAsync().Timeout(10.Seconds()).Await();
+        Assert.Equal(EventSubscriptionStatus.Pending, stored?.Status);
+    }
+
+    /// <summary>Waits until the runner's in-memory timer for <paramref name="id"/> is armed for <paramref name="slot"/>.</summary>
+    private static Task ArmedSlotReaches(EventSubscriptionRunner runner, string id, DateTimeOffset slot) =>
+        Observable.Interval(TimeSpan.FromMilliseconds(50))
+            .Select(_ => runner.ArmedSlot(id))
+            .FirstAsync(armed => armed == slot)
+            .Timeout(20.Seconds())
+            .Await();
+
     [Fact(Timeout = 60000)]
     public async Task NodeStatusSubscription_FiresWhenWatchedNodeReachesResting()
     {
