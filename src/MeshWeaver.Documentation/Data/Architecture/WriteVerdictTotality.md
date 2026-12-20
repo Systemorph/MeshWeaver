@@ -943,7 +943,8 @@ is running — the deadline could say nothing but "unknown". Any caller that flo
 **The rule.** Between `nodetype-resolution` and `write` a create now passes stage `write-admission`
 (`CreateWriteAdmission`, mesh-scoped, registered by `AddIoPools`): at most
 `MeshOperationOptions.CreateWritesInFlightPerPartition` (default 8) creates of one partition — its
-first path segment — write at once, the rest wait in FIFO order, and a slot passes on at the write's
+first path segment — write at once (and at most `CreateWritesInFlightPerSubtree` of one subtree,
+see "One hot subtree" below), the rest wait in FIFO order, and a slot passes on at the write's
 first answer (the committed row), so the post-creation leg never holds one. A create not admitted by
 its cutoff — one rung inside the deadline, `deadline − (Timeout − Nest(Timeout))`, i.e. 25 s into a
 30 s budget, which leaves an admitted write the last 5 s — is refused BEFORE anything of it reached
@@ -956,7 +957,7 @@ and a flood larger than `budget ÷ per-write cost` is still partly refused — n
 promptly, instead of an unknown one at the deadline. It does not re-drive the refused creates; the
 caller decides whether to retry. And a write that was ADMITTED and then goes silent in the store is
 answered by the deadline at stage `write` — as "nothing was written" when it was still queued in the
-store's lane (next section), as "outcome unknown" when the store had started it.
+store's lane ("Queued in the store at the deadline" below), as "outcome unknown" when the store had started it.
 
 Pinned by `BulkCreateFloodGetsAKnownOutcomeTest` (MeshWeaver.Hosting.Test): 1,000 creates posted at
 once into one partition whose store commits one insert per 10 ms against a 3 s budget. Before the fix
@@ -965,6 +966,40 @@ partition's inserts at once; after it, none stalls, every refusal is `Unavailabl
 written", the store holds at most 8, every Ok row is stored and no refused one is, the partition still
 commits about 170 rows, and a create into another partition during the flood succeeds.
 `CreateWriteAdmissionTest` pins the gate itself on a virtual clock.
+
+### One hot subtree may not take the whole partition (#9339)
+
+**The incident.** On the control instance (2026-12-17/18) the `Hosting` partition's write stage read
+"8 writing, 162 waiting" for hours: review-verdict, triage and webhook-inbox creates were refused
+"the write stage of partition 'Hosting' stayed saturated" (#9339, MeshWeaver.Plugins#7879), 7,513
+creates in 24 h were withdrawn while still queued in a store lane (#9337), and single inbox creates
+stalled at stage `write` (#9572). The Postgres backend had already given every top-level subtree
+of a partition its own serial lane (MeshWeaver.Plugins#6607), so in the STORE a hot subtree held
+back only itself. The admission in front of the store did not know that: it counted slots per
+partition, a hot subtree's creates took all eight — queued one behind the other in that subtree's
+single lane, each holding its slot while it waited — and every create into a quiet subtree waited
+behind them until its cutoff refused it. The head-of-line block the per-subtree lane removed was
+rebuilt one layer up.
+
+**The rule.** A create also needs a slot of its SUBTREE — the path's second segment
+(`CreateWriteAdmission.LaneOf`; `Hosting/Triage`, `Hosting/PlatformBuilds`) — at most
+`MeshOperationOptions.CreateWritesInFlightPerSubtree` (default 2) of the partition's
+`CreateWritesInFlightPerPartition`. A freed slot goes to the FIRST waiter whose subtree has room:
+FIFO within a subtree, never a block across subtrees. Two per subtree keep one write running and the
+next ready in its serial lane, which is all such a lane can use, and leave the other slots to the
+partition's other subtrees. The refusal names the subtree:
+"the write stage of partition 'Hosting' (subtree 'Triage') stayed saturated …".
+
+**What it does not do.** It does not make a hot subtree faster: its creates are still refused with
+"nothing was written" once its lane cannot take them in time, and the writer that floods it must
+still be bounded (the round backoff of MeshWeaver.Plugins#7423, the write-embedding cap of
+MeshWeaver.Plugins#7834). It stops that flood from refusing everybody else's creates.
+
+Pinned by `HotSubtreeDoesNotStarveItsPartitionTest` (MeshWeaver.Hosting.Test): a store with one
+serial lane per subtree, six creates into one subtree whose inserts each run past the 3 s budget, a
+partition cap of 4 — and a create into a sibling subtree commits at once. Without the subtree cap it
+is refused "stayed saturated" after about 1.5 s. `CreateWriteAdmissionTest` pins the grant order on a
+virtual clock.
 
 ### Queued in the store at the deadline: withdrawn, nothing written (#7464)
 
