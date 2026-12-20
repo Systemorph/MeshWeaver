@@ -955,11 +955,11 @@ internal static class NodeTypeCompilationHelpers
                         // in-flight watchdog's re-dispatch walked into the same empty completion each
                         // time until it gave up. "Covered" means the adoption IS the build — so the
                         // Pending is settled as that build (the #4413 settle), never left standing.
-                        var gateReached = 0;
-                        var decided = 0;
+                        var gateReached = false;
+                        var decided = false;
                         tracking.Disposable = AfterInFlightAdoptions(
                                 hub, adoptionRegistry, hubPath, ownStream, guards, logger)
-                            .Do(_ => Volatile.Write(ref gateReached, 1))
+                            .Do(_ => Volatile.Write(ref gateReached, true))
                             .SelectMany(_ => PartitionTracksSources(hub, hubPath)
                                 .Timeout(OnDemandAdoptionBudget))
                             // The install-record read is asked only where it can change the verdict:
@@ -985,7 +985,7 @@ internal static class NodeTypeCompilationHelpers
                             .Subscribe(
                                 answer =>
                                 {
-                                    Volatile.Write(ref decided, 1);
+                                    Volatile.Write(ref decided, true);
                                     // Re-asked here: the registry's listing may have been read while
                                     // the adoption wait above ran (#8619).
                                     if (SkipRetired())
@@ -1064,14 +1064,14 @@ internal static class NodeTypeCompilationHelpers
                                         + "not be read within {Budget}s — compiling, as this mesh did before "
                                         + "the gate existed (a stranded type is worse than a redundant compile).",
                                         hubPath, OnDemandAdoptionBudget.TotalSeconds);
-                                    Volatile.Write(ref decided, 1);
+                                    Volatile.Write(ref decided, true);
                                     Dispatch();
                                 },
                                 () =>
                                 {
-                                    if (Volatile.Read(ref decided) == 1 || hub.IsShuttingDown)
+                                    if (Volatile.Read(ref decided) || hub.IsShuttingDown)
                                         return;
-                                    if (Volatile.Read(ref gateReached) == 1)
+                                    if (Volatile.Read(ref gateReached))
                                     {
                                         // The gate was reached but a read under it answered nothing
                                         // (an empty tracking or install-record read): the same rule as
@@ -1096,23 +1096,41 @@ internal static class NodeTypeCompilationHelpers
                         {
                             var settle = new SingleAssignmentDisposable();
                             onDemandAdoptionSubs.Add(settle);
-                            settle.Disposable = SettleAdoptedPending(hubPath)
+                            // The wait's emptiness is not taken as the covering decision: it also completes
+                            // empty for a hub going down. The registry's own verdict on the CURRENT record
+                            // is asked again, and only a covered record is settled.
+                            settle.Disposable = ownStream.OfType<MeshNode>().Take(1)
+                                .Select(current => adoptionRegistry is not null
+                                    && (adoptionRegistry.StampSuperseding(hubPath, current.Version) is not null
+                                        || adoptionRegistry.StampNaming(hubPath,
+                                            current.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions, logger),
+                                            FrameworkVersion) is not null))
+                                .SelectMany(covered => covered
+                                    ? SettleAdoptedPending(hubPath).Select(settled => (Covered: true, Settled: settled))
+                                    : Observable.Return((Covered: false, Settled: false)))
+                                .Timeout(OnDemandAdoptionBudget)
                                 .Finally(() => onDemandAdoptionSubs.Remove(settle))
-                                .Subscribe(settled =>
-                                {
-                                    if (settled)
-                                        logger?.LogInformation(
-                                            "Compile watcher: {HubPath} is covered by this process's prebuilt "
-                                            + "adoption and names that build - its Pending is settled Ok without "
-                                            + "a Roslyn pass (MeshWeaver#9425).", hubPath);
-                                    else
-                                        logger?.LogWarning(
-                                            "Compile watcher: {HubPath} is covered by this process's prebuilt "
-                                            + "adoption, but its record does not name a usable, clean build, so "
-                                            + "its Pending is not settled Ok here; the adoption stamp's release or "
-                                            + "the abandoned-in-flight watchdog decides it (MeshWeaver#9425).",
-                                            hubPath);
-                                });
+                                .Subscribe(
+                                    outcome =>
+                                    {
+                                        if (outcome.Settled)
+                                            logger?.LogInformation(
+                                                "Compile watcher: {HubPath} is covered by this process's prebuilt "
+                                                + "adoption and names that build - its Pending is settled Ok without "
+                                                + "a Roslyn pass (MeshWeaver#9425).", hubPath);
+                                        else
+                                            logger?.LogWarning(
+                                                "Compile watcher: {HubPath}'s adoption gate completed without an answer "
+                                                + "(covered by this process's adoption: {Covered}), and its record does "
+                                                + "not name a usable, clean build, so its Pending is not settled Ok here; "
+                                                + "the adoption stamp's release or the abandoned-in-flight watchdog "
+                                                + "decides it (MeshWeaver#9425).",
+                                                hubPath, outcome.Covered);
+                                    },
+                                    ex => logger?.LogWarning(ex,
+                                        "Compile watcher: settling {HubPath}'s covered Pending failed or did not "
+                                        + "answer within {Budget}s - it stays Pending for the abandoned-in-flight "
+                                        + "watchdog (MeshWeaver#9425).", hubPath, OnDemandAdoptionBudget.TotalSeconds));
                         }
 
                         // #8619 — true when the registry's retired declaration covers this type's partition:
