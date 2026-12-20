@@ -5765,20 +5765,24 @@ jobs:
           PORTAL_VERSION: ${{ needs.portal-image.outputs.version }}
         run: |
           set -euo pipefail
-          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --label ci-failure --state open \
-            --limit 1 --json number --jq '.[0].number // empty')
-          if [ -z "$issue" ]; then
+          # EVERY open one, not `--limit 1`: `alert-on-failure` keeps one issue PER CAUSE
+          # (cd-failure-filer.py), so more than one can be open, and a heal fills the hole for all.
+          issues=$(gh issue list --repo "$GITHUB_REPOSITORY" --label ci-failure --state open \
+            --limit 20 --json number --jq '.[].number')
+          if [ -z "$issues" ]; then
             echo "No open ci-failure issue — delivery was never recorded as broken, so there is no ledger to close."
             exit 0
           fi
-          # printf, not a multi-line string literal: this whole step is a YAML block scalar, so a
-          # body line starting at column 1 would end the block — and indenting it would bury the
-          # text in a markdown code fence. Same reasoning as the ledger writes in `gate`.
-          gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$(printf '%s\n\n%s' \
-            "✅ **Healed \`$SHORT_SHA\`** ([run]($RUN_URL)) — main's HEAD now has the complete image set (portal \`$PORTAL_VERSION\`), verified against ACR. Installs pick it up on the build-completion event, or within one safety-net check interval if that event never reaches them (#2494)." \
-            "**Closing this issue**, because the delivery hole it records is filled. A later failure files a FRESH \`ci-failure\` issue rather than appending here (#3176), so an alert's title names its own cause and its age is the outage's age. Reopening is never needed — and closing also hands the reconciler a fresh heal budget.")"
-          gh issue close "$issue" --repo "$GITHUB_REPOSITORY" \
-            || echo "::warning::could not close ci-failure issue #$issue (the heal comment above is written, so the record is intact; the issue stays open and the next successful heal closes it)"
+          for issue in $issues; do
+            # printf, not a multi-line string literal: this whole step is a YAML block scalar, so a
+            # body line starting at column 1 would end the block — and indenting it would bury the
+            # text in a markdown code fence. Same reasoning as the ledger writes in `gate`.
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$(printf '%s\n\n%s' \
+              "✅ **Healed \`$SHORT_SHA\`** ([run]($RUN_URL)) — main's HEAD now has the complete image set (portal \`$PORTAL_VERSION\`), verified against ACR. Installs pick it up on the build-completion event, or within one safety-net check interval if that event never reaches them (#2494)." \
+              "**Closing this issue**, because the delivery hole it records is filled. A later failure files a FRESH \`ci-failure\` issue rather than appending here (#3176), so an alert's title names its own cause and its age is the outage's age. Reopening is never needed — and closing also hands the reconciler a fresh heal budget.")"
+            gh issue close "$issue" --repo "$GITHUB_REPOSITORY" \
+              || echo "::warning::could not close ci-failure issue #$issue (the heal comment above is written, so the record is intact; the issue stays open and the next successful heal closes it)"
+          done
 
   # ───────────────────────────── FAILURE ALERTING ────────────────────────────
   # A red CD after a green merge is otherwise INVISIBLE (nobody watches the Actions tab), and the
@@ -6396,7 +6400,16 @@ jobs:
     # here only needs to read/write issues (no checkout, no OIDC).
     permissions:
       issues: write
+      contents: read   # the sparse checkout of cd-failure-filer.py + main-cd.yml (its job-name map)
+      actions: read    # the run's jobs list — which direct need went red
+      checks: read     # each red job's ::error annotations — the cause signature
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github/scripts/cd-failure-filer.py
+            .github/workflows/main-cd.yml
+          sparse-checkout-cone-mode: false
       # The satellite verdicts, if any leg wrote one (same-run artifacts need no extra scope). A
       # matching-nothing pattern downloads nothing, and the step below then simply has no
       # compatibility lines to add — the alert is still filed.
@@ -6417,6 +6430,10 @@ jobs:
           COMPAT_RESULT: ${{ needs.satellite-compat.result }}
           VERSION: ${{ needs.portal-image.outputs.version }}
           VERDICTS: ${{ runner.temp }}/satellite-compat
+          # Which DIRECT needs failed — the cause is one of them plus its ::error signature
+          # (cd-failure-filer.py). Through env, never an expression inside the body.
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          MAJOR: ${{ needs.line.outputs.major }}
         run: |
           set -euo pipefail
           # One line per satellite whose verdict says RED: the satellite, the set, the first three
@@ -6455,21 +6472,22 @@ jobs:
           * image-closure-record: every image IS published - what failed is recording portal-ai's closure as mesh data on the control instance (#4066, Doc/Architecture/ImageClosureAsMeshData). Read the job's ::error:: line: a 404 means the control record does not yet allowlist the inbox target Admin/ImageClosures with secretConfigKey Hosting:PlatformWebhookSecret; a 401 a secret mismatch; an unverified 2xx a target declared without a secret key. No image and no publication is missing.
           * satellite-compat (a matrix leg) / satellite-compat-image: the set IS published and the release event WAS sent - what failed is the per-build measurement that a satellite's NodeTypes still compile against it (the counterweight to the daily rebuild, 2026-09-12). A red leg means THIS BUILD BROKE that satellite: its types compiled against the set the fleet is on and do not against this one (a satellite that was already broken, or an unestablished baseline, is an advisory on the run page, never a red). The lines under Compatibility below name the types. No image and no publication is missing.
 
-          The hourly reconciler will re-attempt main's HEAD on its own (bounded at 3 attempts per commit, logged here); you do NOT need to force a merge to trigger delivery. This issue CLOSES ITSELF when a CD run reports a successful heal (#3176) - a later failure files a fresh issue rather than appending here, so this one's title and age stay true to its own cause.${compat}"
-          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --label ci-failure --state open \
-            --limit 1 --json number --jq '.[0].number // empty')
-          if [ -n "$existing" ]; then
-            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
-          else
-            url=$(gh issue create --repo "$GITHUB_REPOSITORY" \
-              --title "CD failed on main: run ${GITHUB_RUN_ID}" \
-              --label ci-failure --body "$body")
-            # 🏷️ TYPE + SEVERITY (Doc/Architecture/IssueTaxonomy): a bug; sev:H — main's delivery is a
-            # primary path, and every self-updating install stays on the previous image while it is open.
-            # Non-fatal by this file's label rule: the issue is the alarm, never the label.
-            gh issue edit "${url##*/}" --repo "$GITHUB_REPOSITORY" --add-label "bug,sev:H" >/dev/null \
-              || echo "::warning::could not stamp bug + sev:H on ${url} — the issue-taxonomy lane will name it"
-          fi
+          The hourly reconciler will re-attempt main's HEAD on its own (bounded at 3 attempts per commit, logged here); you do NOT need to force a merge to trigger delivery. This issue CLOSES ITSELF when a CD run reports a successful heal (#3176). While it is open, a later red with the SAME failing job and ::error signature is commented here; a different cause files its own issue, and an arm freeze is commented on the open control-lag / fleet-unarmed issue instead.${compat}"
+          # 🚨 ONE OPEN ISSUE PER CAUSE, never one per run. This used to comment on whichever
+          # `ci-failure` issue was open and file `CD failed on main: run <id>` when none was — and
+          # `verify-images` closes every open `ci-failure` issue on a heal (#3176). A cause an image
+          # heal does not end (the `arm` job's FLEET DELIVERY FROZEN ON CONTROL above all) was
+          # therefore re-filed as a fresh sev:H issue on EVERY run: 40 in four days (2026-12-16…20),
+          # each closed by hand as a duplicate of the open control-lag issue. The filer routes a
+          # freeze onto the open control-lag / fleet-unarmed issue, comments any other cause on the
+          # open issue carrying its mark, and opens an issue only for a cause none tracks — a
+          # different failing job or ::error signature still opens one (its --self-test proves both).
+          failed=$(jq -r 'to_entries | map(select(.value.result == "failure") | .key) | join(",")' <<< "$NEEDS_JSON")
+          printf '%s' "$body" > "$RUNNER_TEMP/cd-failure-body.md"
+          python3 .github/scripts/cd-failure-filer.py --self-test
+          python3 .github/scripts/cd-failure-filer.py --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL" \
+            --head-sha "$HEAD_SHA" --failed-needs "$failed" --major "${MAJOR:-}" \
+            --body-file "$RUNNER_TEMP/cd-failure-body.md"
 
   # ─────────────────────────────── NO DEPLOY JOB ─────────────────────────────
   # Deployment is PULL-BASED, not push. CI's job ends at "publish the image to ACR" (the image
