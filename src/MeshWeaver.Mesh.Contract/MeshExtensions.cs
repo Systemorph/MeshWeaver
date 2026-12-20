@@ -1660,8 +1660,13 @@ public static class MeshExtensions
                                 return Write();
                             EnterCreateStage(CreateStageWriteAdmission);
                             var partition = CreateWriteAdmission.PartitionOf(newNode.Path);
+                            // 🚨 Per SUBTREE as well (MeshWeaver#9339): a hot subtree whose writes
+                            // queue one behind the other in its store lane may take only a few of
+                            // the partition's slots, never all of them, so a create into a quiet
+                            // subtree is not refused behind it.
+                            var subtree = CreateWriteAdmission.LaneOf(newNode.Path);
                             var admitBy = deadline - (createBudget - operationOptions.Nest(createBudget));
-                            return admission.Run(partition, admitBy, Write)
+                            return admission.Run(partition, subtree, admitBy, Write)
                                 .Catch<(string mode, MeshNode node), CreateWriteNotAdmittedException>(notAdmitted =>
                                 {
                                     hub.NoteRequestStage(request.Id, $"CREATE_STAGE {CreateStageWriteAdmission} refused");
@@ -1671,6 +1676,7 @@ public static class MeshExtensions
                                     Respond(CreateNodeResponse.FailWith(
                                         LocalizableText.Keyed(
                                             $"Creating '{newNode.Path}' did not start: the write stage of partition '{partition}' "
+                                            + (subtree.Length == 0 ? "" : $"(subtree '{subtree}') ")
                                             + "stayed saturated by earlier creates until this one's turn could no longer come in time, "
                                             + "so nothing was written. Retrying is safe.",
                                             CreateWriteNotAdmittedKey,

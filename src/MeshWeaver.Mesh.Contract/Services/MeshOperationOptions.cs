@@ -147,6 +147,31 @@ public sealed record MeshOperationOptions
     } = 8;
 
     /// <summary>
+    /// How many of a partition's <see cref="CreateWritesInFlightPerPartition"/> slots ONE subtree of it
+    /// (its second path segment — <c>Hosting/Triage</c>, <c>Hosting/PlatformBuilds</c>) may hold at
+    /// once (MeshWeaver#9339). Defaults to 2. Must be at least 1; a value at or above the partition cap
+    /// leaves the partition cap alone.
+    ///
+    /// <para><b>Why.</b> The Postgres backend writes each top-level subtree through a SERIAL lane of its
+    /// own (MeshWeaver.Plugins#6607), so a write admitted into a busy subtree waits in that lane while
+    /// it holds its partition slot. Admitted by the partition cap alone, one hot subtree took all
+    /// eight slots with writes queued one behind the other, and creates into every other subtree of
+    /// the partition were refused "stayed saturated" behind them (control, 12-18: 8 writing, 162
+    /// waiting; webhook inbox creates refused while the triage threads' subtree was hot). Two per
+    /// subtree keep one write running and the next ready in its lane — all a serial lane can use — and
+    /// leave the rest of the partition's slots to its other subtrees.</para>
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is below 1.</exception>
+    public int CreateWritesInFlightPerSubtree
+    {
+        get;
+        init => field = value >= 1
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value,
+                "CreateWritesInFlightPerSubtree must be at least 1 (MeshWeaver#9339).");
+    } = 2;
+
+    /// <summary>
     /// The satellite segments whose rows are RECORDS. A record needs no per-node hub to be deleted:
     /// no type-specific validator registered on its own hub, and no post-deletion handler. A
     /// recursive delete validates rows under these segments in-process and removes them in
