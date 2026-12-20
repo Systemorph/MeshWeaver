@@ -915,6 +915,20 @@ public static class TreeBake
                     : null;
                 log.Add($"   RED {candidate.Node.Path}");
                 log.Add(ex.Message);
+                // DIAGNOSTICS ONLY (Systemorph/MeshWeaver#9387): the failing type's verdict, its Error text,
+                // the exit code and every classification are untouched. The line above is the exception's
+                // MESSAGE and nothing else - for a NullReferenceException that names no stage and no frame,
+                // so which line dereferenced null could not be read from any CI log. A CompilationException
+                // (Roslyn's own diagnostics) is already a complete message and stays as short as it was;
+                // anything else - and any exception that wraps a cause - also logs its stack, each exception
+                // of the chain under its own header line.
+                if (ex is not global::MeshWeaver.Compiler.CompilationException || ex.InnerException is not null)
+                    for (Exception? failure = ex; failure is not null; failure = failure.InnerException)
+                    {
+                        log.Add($"   stack of {failure.GetType().Name}:");
+                        foreach (var frame in (failure.StackTrace ?? string.Empty).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+                            log.Add(frame.TrimEnd('\r'));
+                    }
                 if (gap is not null)
                     log.Add($"   {gap}");
                 return new TypeOutcome(
