@@ -202,13 +202,19 @@ public static class GitHubActivityExtensions
             .SelectMany(ok => ok
                 ? AsSystem()
                 : Observable.Throw<string>(new UnauthorizedAccessException(requiresCommitAuthority
-                    && !string.Equals(operation, "commit", StringComparison.Ordinal)
+                    && string.Equals(operation, "reimport", StringComparison.Ordinal)
                     ? LocalizationCatalog.Get("gitsync.trigger.reimportNeedsCommitAuthority", locale, spacePath)
-                    : requiresCommitAuthority
+                    : requiresCommitAuthority && string.Equals(operation, "commit", StringComparison.Ordinal)
                     ? $"Access denied: committing '{spacePath}' to GitHub needs Update permission on " +
                       "the Space or a platform admin. The Space is system-owned (GitSynced), so " +
                       "per-space write grants do not exist — ask a platform admin, or change the " +
                       "repo and sync."
+                    // The pull-request operations (branch, pull request, merge) write to the
+                    // repository as commit does, so they need the same authority (#8928).
+                    : requiresCommitAuthority
+                    ? $"Access denied: GitHub {operation} on '{spacePath}' needs Update permission on " +
+                      "the Space or a platform admin. The Space is system-owned (GitSynced), so " +
+                      "per-space write grants do not exist — ask a platform admin."
                     : $"Access denied: GitHub {operation} on '{spacePath}' needs Read permission on " +
                       "the Space (or a platform admin), which the caller does not hold.")));
     }
@@ -1138,53 +1144,57 @@ public static class GitHubActivityExtensions
             .WithKey("activity.gitsync.prunedNodes",
                 ("count", result.PrunedPaths.Count), ("paths", string.Join(", ", result.PrunedPaths)));
 
-    /// <summary>Create a branch from a base ref on the configured repo.</summary>
+    /// <summary>Create a branch from a base ref on the configured repo. The caller's click authorizes (Update on the Space, or a platform admin) and the activity executes as System, like commit: a synced Space is system-owned, so a caller-identity create of the activity was refused for everyone (#8928).</summary>
     public static IObservable<string> CreateBranchOnGitHub(
         this IMessageHub hub, string spacePath, string newBranch, string baseRef, string userId,
         Action<string>? onActivityCreated = null)
     {
         var pr = hub.ServiceProvider.GetRequiredService<PullRequestService>();
-        return hub.RunActivity(spacePath, ActivityCategory.DataUpdate,
-            new LogMessage($"Create branch {newBranch}", LogLevel.Information)
-                .WithKey("activity.gitsync.branch.title", ("branch", newBranch)),
-            ctx =>
-            {
-                ctx.Log(new LogMessage(
-                        $"Creating branch '{newBranch}' from '{baseRef}' on GitHub…", LogLevel.Information)
-                    .WithKey("activity.gitsync.branch.creating",
-                        ("branch", newBranch), ("baseRef", baseRef)));
-                return pr.CreateBranch(spacePath, newBranch, baseRef, userId).Select(b =>
+        var sync = hub.ServiceProvider.GetRequiredService<GitHubSyncService>();
+        return TriggerAuthorizedAsSystem(hub, sync, spacePath, sourceId: null, "branch", requiresCommitAuthority: true,
+            () => hub.RunActivity(spacePath, ActivityCategory.DataUpdate,
+                new LogMessage($"Create branch {newBranch}", LogLevel.Information)
+                    .WithKey("activity.gitsync.branch.title", ("branch", newBranch)),
+                ctx =>
                 {
-                    var sha = b.CommitSha[..Math.Min(8, b.CommitSha.Length)];
-                    ctx.Log(new LogMessage($"Branch '{b.Branch}' created at {sha}.", LogLevel.Information)
-                        .WithKey("activity.gitsync.branch.created", ("branch", b.Branch), ("sha", sha)));
-                    return Unit.Default;
-                });
-            }, onActivityCreated);
+                    ctx.Log(new LogMessage(
+                            $"Creating branch '{newBranch}' from '{baseRef}' on GitHub…", LogLevel.Information)
+                        .WithKey("activity.gitsync.branch.creating",
+                            ("branch", newBranch), ("baseRef", baseRef)));
+                    return pr.CreateBranch(spacePath, newBranch, baseRef, userId).Select(b =>
+                    {
+                        var sha = b.CommitSha[..Math.Min(8, b.CommitSha.Length)];
+                        ctx.Log(new LogMessage($"Branch '{b.Branch}' created at {sha}.", LogLevel.Information)
+                            .WithKey("activity.gitsync.branch.created", ("branch", b.Branch), ("sha", sha)));
+                        return Unit.Default;
+                    });
+                }, onActivityCreated));
     }
 
-    /// <summary>Submit (open) the draft pull request at <paramref name="prPath"/> on GitHub.</summary>
+    /// <summary>Submit (open) the draft pull request at <paramref name="prPath"/> on GitHub. The caller's click authorizes (Update on the Space, or a platform admin) and the activity executes as System, like commit: a synced Space is system-owned, so a caller-identity create of the activity was refused for everyone (#8928).</summary>
     public static IObservable<string> OpenPullRequestOnGitHub(
         this IMessageHub hub, string spacePath, string prPath, string userId,
         Action<string>? onActivityCreated = null)
     {
         var pr = hub.ServiceProvider.GetRequiredService<PullRequestService>();
-        return hub.RunActivity(spacePath, ActivityCategory.DataUpdate,
-            new LogMessage("Open pull request", LogLevel.Information)
-                .WithKey("activity.gitsync.pr.title"),
-            ctx =>
-            {
-                ctx.Log(new LogMessage("Opening the pull request on GitHub…", LogLevel.Information)
-                    .WithKey("activity.gitsync.pr.opening"));
-                return pr.Submit(spacePath, prPath, userId).Select(info =>
+        var sync = hub.ServiceProvider.GetRequiredService<GitHubSyncService>();
+        return TriggerAuthorizedAsSystem(hub, sync, spacePath, sourceId: null, "pull request", requiresCommitAuthority: true,
+            () => hub.RunActivity(spacePath, ActivityCategory.DataUpdate,
+                new LogMessage("Open pull request", LogLevel.Information)
+                    .WithKey("activity.gitsync.pr.title"),
+                ctx =>
                 {
-                    ctx.Log(new LogMessage(
-                            $"Pull request #{info.Number} opened — {info.Url}", LogLevel.Information)
-                        .WithKey("activity.gitsync.pr.opened",
-                            ("number", info.Number), ("url", info.Url)));
-                    return Unit.Default;
-                });
-            }, onActivityCreated);
+                    ctx.Log(new LogMessage("Opening the pull request on GitHub…", LogLevel.Information)
+                        .WithKey("activity.gitsync.pr.opening"));
+                    return pr.Submit(spacePath, prPath, userId).Select(info =>
+                    {
+                        ctx.Log(new LogMessage(
+                                $"Pull request #{info.Number} opened — {info.Url}", LogLevel.Information)
+                            .WithKey("activity.gitsync.pr.opened",
+                                ("number", info.Number), ("url", info.Url)));
+                        return Unit.Default;
+                    });
+                }, onActivityCreated));
     }
 
     /// <summary>
@@ -1255,50 +1265,56 @@ public static class GitHubActivityExtensions
     }
 
     /// <summary>Sync the configured repo's issues into <c>{space}/_Issue/{number}</c> nodes.
-    /// <paramref name="state"/> optionally filters to open/closed (null = all).</summary>
+    /// <paramref name="state"/> optionally filters to open/closed (null = all). Like update, it converges
+    /// the Space to the repository, so Read on the Space (or a platform admin) authorizes it and the
+    /// activity executes as System (#8928).</summary>
     public static IObservable<string> SyncIssuesFromGitHub(
         this IMessageHub hub, string spacePath, string userId, GitHubIssueState? state = null,
         Action<string>? onActivityCreated = null)
     {
         var issues = hub.ServiceProvider.GetRequiredService<IssueService>();
-        return hub.RunActivity(spacePath, ActivityCategory.Import,
-            new LogMessage($"Sync issues of {spacePath}", LogLevel.Information)
-                .WithKey("activity.gitsync.issues.title", ("space", spacePath)),
-            ctx =>
-            {
-                ctx.Log(new LogMessage(
-                        "Listing issues on GitHub and mirroring them into the Space…", LogLevel.Information)
-                    .WithKey("activity.gitsync.issues.listing"));
-                return issues.SyncIssues(spacePath, userId, state).Select(count =>
+        var sync = hub.ServiceProvider.GetRequiredService<GitHubSyncService>();
+        return TriggerAuthorizedAsSystem(hub, sync, spacePath, sourceId: null, "issues", requiresCommitAuthority: false,
+            () => hub.RunActivity(spacePath, ActivityCategory.Import,
+                new LogMessage($"Sync issues of {spacePath}", LogLevel.Information)
+                    .WithKey("activity.gitsync.issues.title", ("space", spacePath)),
+                ctx =>
                 {
-                    ctx.Log(new LogMessage($"Synced {count} issue(s).", LogLevel.Information)
-                        .WithKey("activity.gitsync.issues.synced", ("count", count)));
-                    return Unit.Default;
-                });
-            }, onActivityCreated);
+                    ctx.Log(new LogMessage(
+                            "Listing issues on GitHub and mirroring them into the Space…", LogLevel.Information)
+                        .WithKey("activity.gitsync.issues.listing"));
+                    return issues.SyncIssues(spacePath, userId, state).Select(count =>
+                    {
+                        ctx.Log(new LogMessage($"Synced {count} issue(s).", LogLevel.Information)
+                            .WithKey("activity.gitsync.issues.synced", ("count", count)));
+                        return Unit.Default;
+                    });
+                }, onActivityCreated));
     }
 
-    /// <summary>Merge an open pull request on the configured repo with the given strategy.</summary>
+    /// <summary>Merge an open pull request on the configured repo with the given strategy. The caller's click authorizes (Update on the Space, or a platform admin) and the activity executes as System, like commit: a synced Space is system-owned, so a caller-identity create of the activity was refused for everyone (#8928).</summary>
     public static IObservable<string> MergePullRequestOnGitHub(
         this IMessageHub hub, string spacePath, int number, GitHubMergeMethod method, string userId,
         Action<string>? onActivityCreated = null)
     {
         var pr = hub.ServiceProvider.GetRequiredService<PullRequestService>();
-        return hub.RunActivity(spacePath, ActivityCategory.DataUpdate,
-            new LogMessage($"Merge pull request #{number}", LogLevel.Information)
-                .WithKey("activity.gitsync.merge.title", ("number", number)),
-            ctx =>
-            {
-                ctx.Log(new LogMessage(
-                        $"Merging pull request #{number} ({method}) on GitHub…", LogLevel.Information)
-                    // `method` is the GitHubMergeMethod wire identifier (merge / squash / rebase) —
-                    // the same token the GitHub API takes, so it rides untranslated by design.
-                    .WithKey("activity.gitsync.merge.merging", ("number", number), ("method", method)));
-                return pr.Merge(spacePath, number, method, null, null, userId).Select(r =>
+        var sync = hub.ServiceProvider.GetRequiredService<GitHubSyncService>();
+        return TriggerAuthorizedAsSystem(hub, sync, spacePath, sourceId: null, "merge", requiresCommitAuthority: true,
+            () => hub.RunActivity(spacePath, ActivityCategory.DataUpdate,
+                new LogMessage($"Merge pull request #{number}", LogLevel.Information)
+                    .WithKey("activity.gitsync.merge.title", ("number", number)),
+                ctx =>
                 {
-                    ctx.Log(MergedLine(number, r));
-                    return Unit.Default;
-                });
-            }, onActivityCreated);
+                    ctx.Log(new LogMessage(
+                            $"Merging pull request #{number} ({method}) on GitHub…", LogLevel.Information)
+                        // `method` is the GitHubMergeMethod wire identifier (merge / squash / rebase) —
+                        // the same token the GitHub API takes, so it rides untranslated by design.
+                        .WithKey("activity.gitsync.merge.merging", ("number", number), ("method", method)));
+                    return pr.Merge(spacePath, number, method, null, null, userId).Select(r =>
+                    {
+                        ctx.Log(MergedLine(number, r));
+                        return Unit.Default;
+                    });
+                }, onActivityCreated));
     }
 }
