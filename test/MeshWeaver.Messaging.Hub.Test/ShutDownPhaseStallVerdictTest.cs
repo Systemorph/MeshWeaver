@@ -123,6 +123,11 @@ public class ShutDownPhaseStallVerdictTest : HubTestBase
             childVerdict.Should().NotContain("NO registrant has run",
                 "a registrant IS running; the no-registrant sentences belong to the other steps");
 
+            // #9846: instance telemetry ships the TEMPLATE, not the line — the step must be in it.
+            (await VerdictTemplate(ShutDownPhaseBlocked, child.Address)).Should().Contain(
+                "in step [registrant walk]",
+                "a telemetry-only report carries the template alone, so the template must name the step");
+
             // The child's OWN diagnostic line, not merely its address: the 7313 text also carries
             // `(last progress: sync/… → ShutDown)`, forwarded from the child's transitions, so the
             // bare address appears even in an owner-only snapshot and would protect nothing.
@@ -173,6 +178,13 @@ public class ShutDownPhaseStallVerdictTest : HubTestBase
                 "the walk has not started, so 'find the registrant' would be false by construction");
             verdict.Should().NotContain("DisposingRegistrant(",
                 "no registrant is running, and the snapshot must not claim one");
+
+            // #9846: a different step is a different TEMPLATE, hence a different telemetry signature.
+            var template = await VerdictTemplate(ShutDownPhaseBlocked, hub.Address);
+            template.Should().Contain("in step [reactive dispose actions]",
+                "the template a telemetry report carries must say which step holds the block");
+            template.Should().NotContain("[registrant walk]",
+                "one template for every step folded all 7314 reports onto one signature (#9137, #9846)");
         }
         finally
         {
@@ -388,6 +400,8 @@ public class ShutDownPhaseStallVerdictTest : HubTestBase
             var verdict = await Verdict(ShutDownPhaseBlocked, owner.Address);
             Output.WriteLine(verdict);
             verdict.Should().Contain("erroring pending callbacks");
+            (await VerdictTemplate(ShutDownPhaseBlocked, owner.Address)).Should().Contain(
+                "in step [erroring pending callbacks]", "the template names the step (#9846)");
             verdict.Should().Contain(nameof(NeverAnswered) + " → " + silent.Address,
                 "the callback whose subscriber blocks is named, with its target — the registry no longer can");
             verdict.Should().Contain("ErroringCallback(",
@@ -418,24 +432,43 @@ public class ShutDownPhaseStallVerdictTest : HubTestBase
             .Await(TestContext.Current.CancellationToken);
     }
 
-    /// <summary>Captures every Error-level line with its event id.</summary>
+    /// <summary>The TEMPLATE of the first Error with <paramref name="eventId"/> about <paramref name="address"/>.</summary>
+    private async Task<string> VerdictTemplate(int eventId, Address address)
+    {
+        await Verdict(eventId, address);
+        var prefix = $"Hub {address} made no teardown progress";
+        return capture.Entries.First(e => e.Id == eventId && e.Message.Contains(prefix)).Template ?? "";
+    }
+
+    /// <summary>Captures every Error-level line with its event id and template.</summary>
     private sealed class VerdictCapture : ILoggerProvider
     {
         public ConcurrentQueue<Entry> Entries { get; } = new();
         public ILogger CreateLogger(string categoryName) => new Capturing(Entries);
         public void Dispose() { }
 
-        public sealed record Entry(int Id, string Message);
+        public sealed record Entry(int Id, string Message)
+        {
+            /// <summary>The structured call's <c>{OriginalFormat}</c> (#9846); an init member, so the
+            /// record's primary constructor keeps its arity.</summary>
+            public string? Template { get; init; }
+        }
 
         private sealed class Capturing(ConcurrentQueue<Entry> sink) : ILogger
         {
+            /// <summary>The structured call's <c>{OriginalFormat}</c> — what instance telemetry ships.</summary>
+            private static string? TemplateOf<TState>(TState state) =>
+                state is System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<string, object?>> pairs
+                    ? pairs.FirstOrDefault(p => p.Key == "{OriginalFormat}").Value as string
+                    : null;
+
             public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
             public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Error;
             public void Log<TState>(LogLevel logLevel, EventId eventId, TState state,
                 Exception? exception, Func<TState, Exception?, string> formatter)
             {
                 if (logLevel >= LogLevel.Error)
-                    sink.Enqueue(new Entry(eventId.Id, formatter(state, exception)));
+                    sink.Enqueue(new Entry(eventId.Id, formatter(state, exception)) { Template = TemplateOf(state) });
             }
         }
     }

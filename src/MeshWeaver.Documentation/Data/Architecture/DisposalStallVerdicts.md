@@ -535,6 +535,30 @@ produce it. `ShutDownPhaseStallVerdictTest` builds both shapes. One is an owner 
 parks inside its walk; the other is a hub parked in a reactive dispose action. The test asserts on
 the emitted verdicts.
 
+### The step is in the 7314 TEMPLATE, so a telemetry report carries it (#9846)
+
+Instance error telemetry ships a log record's TEMPLATE, never the rendered line
+(`ErrorSignatureCollector`, see `Doc/Architecture/InstanceTelemetry`). Everything the sections above
+added to 7314 (`ShutDownStep(…)`, `DisposingRegistrant(…)`, the area a layout host is disposing) lives
+in its `{Finding}` and `{Diagnostics}` parameters, so it stays in the reporting instance's own log.
+With one template for all four steps, every 7314 from every instance hashed to one signature
+(`be357286c5697c03`). #9137 (platform 3.1.12840) and #9846 (4.0.16313, an instance whose log is not in
+the cluster's Loki) therefore said only "the ShutDown phase blocked". They could not say whether a
+callback continuation, a reactive dispose action, a registrant or the message service held the block,
+and nobody could read the line that did.
+
+The verdict now logs one literal template per step: `… held the action block for {ElapsedMs}ms in step
+[registrant walk]. {Finding} …`, and likewise for `[erroring pending callbacks]`,
+`[reactive dispose actions]`, `[messageService.Dispose]`, and `in an unrecorded step` when no step was
+marked. The event id stays 7314, the shared prefix and the words `held the action block` stay, so
+existing readings still match. Each step now has its own signature, and the filed issue names the
+step. `ShutDownPhaseStallVerdictTest` asserts the step on the captured `{OriginalFormat}` for the
+registrant-walk, reactive-action and callback shapes; with one shared template, those three assertions
+fail.
+
+What this does not do: name the registrant in telemetry. A registrant's name is not a fixed string, and
+a template must stay literal. The registrant is still read from the instance's own log.
+
 ### A stream's composite names its blocking ENTRY (fb-5fda895c)
 
 The #6883 naming stopped one level too high. A synchronization stream registers its whole lifetime
