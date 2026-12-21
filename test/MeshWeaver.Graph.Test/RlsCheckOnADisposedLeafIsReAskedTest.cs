@@ -107,7 +107,7 @@ public class RlsCheckOnADisposedLeafIsReAskedTest(ITestOutputHelper output)
             .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
 
         var address = new Address(node.Path);
-        await Mesh.Observe(new PingRequest(), o => o.WithTarget(address))
+        await RequestHub.Observe(new PingRequest(), o => o.WithTarget(address))
             .Should().Within(TestTimeouts.Convergence).Emit("the ping starts the node's activation", ct);
         var hub = Mesh.GetHostedHub(address, HostedHubCreation.Never)
                   ?? throw new InvalidOperationException($"'{node.Path}' has no live activation after a ping");
