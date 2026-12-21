@@ -469,7 +469,7 @@ internal sealed class MeshService(
         // Materialized, so the selected branch's COMPLETION completes the read: the verdict stream is
         // live and never completes, and a snapshot read (an autocomplete awaited to its last frame)
         // must still end when its provider does.
-        return LockVerdict(viewer!)
+        return LockVerdict(viewer!, reader?.Locale)
             .Select((locked, index) => (locked
                     ? live
                         ? Observable.Return(whenLocked(index)).Concat(Observable.Never<T>())
@@ -482,9 +482,10 @@ internal sealed class MeshService(
 
     /// <summary>
     /// The live lock verdict for <paramref name="viewer"/>, its FIRST answer bounded by the
-    /// permission-establishment budget; no answer in time faults as an availability failure.
+    /// permission-establishment budget; no answer in time faults as an availability failure, told in
+    /// the reader's language (<paramref name="locale"/>, captured at the read's entry).
     /// </summary>
-    private IObservable<bool> LockVerdict(string viewer)
+    private IObservable<bool> LockVerdict(string viewer, string? locale)
     {
         var budget = (hub.ServiceProvider.GetService<MeshOperationOptions>() ?? new MeshOperationOptions())
             .PermissionEstablishmentBudget;
@@ -504,9 +505,20 @@ internal sealed class MeshService(
                 : changes)
             .Timeout(Observable.Timer(budget), _ => Observable.Never<long>())
             .Catch((TimeoutException ex) => Observable.Throw<bool>(new TimeoutException(
-                $"Whether the account '{viewer}' is locked could not be established within "
-                + $"{budget.TotalSeconds:0.#}s; the read is refused as unavailable, not answered.", ex)));
+                LockVerdictUnavailable(viewer, budget, locale), ex)));
     }
+
+    /// <summary>
+    /// The text of the lock verdict's availability failure in <paramref name="locale"/>, the budget
+    /// formatted in that locale's culture (catalog key <c>accountLock.verdictUnavailable</c>).
+    /// </summary>
+    internal static string LockVerdictUnavailable(string viewer, TimeSpan budget, string? locale)
+        => LocalizationCatalog.GetNamed("accountLock.verdictUnavailable", locale,
+            new Dictionary<string, object>
+            {
+                ["account"] = viewer,
+                ["seconds"] = Math.Round(budget.TotalSeconds, 1),
+            });
 
     private AccountLockCatalog Catalog => hub.ServiceProvider.GetRequiredService<AccountLockCatalog>();
 
