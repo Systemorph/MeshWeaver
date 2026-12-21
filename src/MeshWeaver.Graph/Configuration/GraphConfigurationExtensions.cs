@@ -463,6 +463,13 @@ public static class GraphConfigurationExtensions
                 // rule stays editable. Stateless, like the guard above. See IconSafety.
                 services.AddScoped<INodeValidator, Security.IconMarkupValidator>();
 
+                // Keeps a membership or grant from naming a subject that does not exist EXACTLY: the
+                // permission fold matches subjects ordinally, so `member: "MaxMuster"` for the account
+                // `maxmuster` was accepted and conferred nothing, silently. Refuses at the add, naming
+                // the id that does exist. Judges a CHANGE of subject; the platform's own writers
+                // (System, hub, no context) are exempt. See AccessSubjectExistenceValidator.
+                services.AddScoped<INodeValidator, Security.AccessSubjectExistenceValidator>();
+
                 // Keeps a PartitionAccessPolicy out of any place the permission fold never reads (a
                 // satellite namespace, or an id other than `_Policy`): stored there, a restriction such
                 // as BreaksInheritance was silently ignored. Stateless. See PolicyPlacementValidator.

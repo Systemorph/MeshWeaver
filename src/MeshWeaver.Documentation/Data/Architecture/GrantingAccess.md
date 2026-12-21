@@ -99,6 +99,34 @@ Every assignment is a MeshNode whose placement and content together determine wh
 > 🚨 **The namespace must end in `/_Access`.**  
 > The `PermissionEvaluator`'s synced query only routes namespaces that match this pattern, and nodes with an `_Access` segment land in the partition's `access` table. Place the node anywhere else and it never reaches the security pipeline.
 
+> 🚨 **The subject must exist EXACTLY — `accessObject` here, and `member` on a `GroupMembership`.**
+> See *The subject must exist exactly* below.
+
+---
+
+## The subject must exist exactly
+
+The permission fold matches subjects **ordinally** — case-sensitive, whitespace-sensitive. A grant's `accessObject` and a membership's `member` confer something only when they equal, character for character, the id a caller signs in with (or a group path that resolves to such a caller). The evaluator's ordinal matching is deliberate and stays.
+
+**The incident.** A global administrator added a person to a group over MCP `create` with `content.member: "MaxMuster"`. The account's id is `maxmuster` — the user root node is at path `maxmuster`, and a point read of `MaxMuster` answers Not found. The write was accepted, nothing errored anywhere, and the person silently got no access.
+
+**The rule, at the ADD** (`AccessSubjectExistenceValidator`, on Create and on an Update that CHANGES the subject):
+
+| The subject written | Outcome |
+|---|---|
+| exists under exactly that id (a user root node, a `Group` node path, a service principal with its `Admin/_ServiceIdentity/{id}` record) | accepted |
+| a case or whitespace variant of an existing id (`MaxMuster` for `maxmuster`, `public` for `Public`) | **refused**, naming the id that exists: *"No account or group 'MaxMuster' — did you mean 'maxmuster'?"* |
+| a group path or `svc-…` id that does not exist at all | **refused** — a group or service principal only comes into being by a write, so create it first |
+| a person's account id (one segment) that does not exist yet, with no variant either | accepted with an advisory — pre-provisioning a person before their first sign-in is a measured, legitimate use (an HR onboarding grant); for a person with no account, prefer an **invitation**, which binds to the account they actually create |
+| `Public`, `Anonymous`, `system-security`, or the caller's own id | accepted without a probe |
+| the existence probe faulted or did not answer | refused as **unavailable** — *not* "does not exist"; retry |
+
+It judges a **change, never a state**: an update that leaves the stored subject as it is passes even when that subject is wrong, so an existing bad row stays editable and the correcting update (to the exact id) passes. The platform's own writers — the system identity (installer, GitSync import, declared grants, partition and logon repairs, the invite continuations), a hub credential, a write with no context — are exempt; they are where a subject that does not exist yet is legitimate. The refusal is a refusal, never a silent rewrite: a validator cannot change the node, and a typo can as easily name the wrong person.
+
+The variant probe tries the subject as written, trimmed, and lower-cased (account ids are lower-case), each as its own repair-free `ReadMany`, then the served static nodes. An account whose real id is itself mixed-case, written in yet another case, is caught only where the store matches paths case-insensitively; anywhere else it reads as an account that does not exist yet.
+
+To repair a row written before the rule: `update` it with the exact id (the refusal names it), or delete it and add it again.
+
 ---
 
 ## Recipe 1 — Grant a user Admin on their partition
@@ -321,6 +349,8 @@ After creating or updating an assignment, run through this checklist:
 | Search finds the assignment but it has no effect | Namespace doesn't end in `/_Access` — node landed in the wrong table |
 | The write is refused with *"REFUSED privileged grant on system-owned partition"* | The partition has a `_GitSync` — it is owned by its repo. Grant `Viewer`/`Commenter` as an entitlement, or change the repo and sync it |
 | The grant exists but the user has no permissions at all | The role name is not one the mesh defines (`Admin`, `Editor`, `Viewer`, `Commenter`, `PlatformAdmin`) — an unknown role resolves to `Permission.None` while still counting as WRITE at the guard |
+| The write is refused with *"No account or group 'X' — did you mean 'y'?"* | `AccessSubjectExistenceValidator` doing its job — write the subject exactly as the account or group id is stored |
+| A membership or grant exists but the person gets nothing | The subject differs from their id in case or whitespace (rows written before the subject rule) — `update` it to the exact id |
 | `Public→Admin` works but per-user denials fail in a test | Tests must use a per-user `accessObject`, not a Public assignment whose union bypasses negative-permission assertions |
 
 ---
@@ -336,6 +366,7 @@ After creating or updating an assignment, run through this checklist:
 | `src/MeshWeaver.Mesh.Contract/Services/AccessAssignmentGuard.cs` | Write-boundary guard: `mainNode` must equal the scope the path encodes; no write-conferring grant on a system-owned (GitSynced) partition |
 | `src/MeshWeaver.Mesh.Contract/Security/PermissionEvaluator.cs` (`ObserveRepositoryOwnedContent`) | Same predicate, asked by the fold: no role confers Create/Update/Delete on the CONTENT of a system-owned partition, whatever grants exist |
 | `src/MeshWeaver.GitSync/SystemOwnedAccessRetractionHandler.cs` | Same predicate, applied as a sweep when a `_GitSync` is wired — retracts privileged grants that predate the sync |
+| `src/MeshWeaver.Graph/Security/AccessSubjectExistenceValidator.cs` | Write-boundary guard: a grant's `accessObject` / a membership's `member` must exist exactly; a case variant is refused naming the real id |
 | `src/MeshWeaver.Graph/Configuration/SpaceAdminInvariantValidator.cs` | "At least one admin per partition" — exempts system-managed mirrors AND system-owned (one-way GitSynced) partitions, so the sweep above can converge |
 | `test/MeshWeaver.Graph.Test/ShippedAccessGrantsTest.cs` | Structural guard: no `_Access` file committed to this repo may confer write, or name an undefined role |
 | `MeshWeaver.Plugins/src/MeshWeaver.Hosting.PostgreSql/PostgreSqlSchemaInitializer.cs` | `access_changed` trigger that rebuilds `partition_access` and `user_effective_permissions` |
