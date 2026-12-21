@@ -374,6 +374,12 @@ MeshWeaver.Layout.Controls.Stack
     .WithView(MeshWeaver.Layout.Controls.Button("Navigate to Edit area"))
 ```
 
+# Re-rendering an Area: Only the Newest Queued View Renders
+
+A view that re-emits faster than its stream applies renders queues one full render per emission. A queued render of an area is therefore **skipped when a newer render of the same area is already queued behind it** — only the newest view is rendered, at its own position in the queue, and data written with `host.UpdateData` keeps its order around it (MeshWeaver#5532, #8774).
+
+A render is **not** skipped while a caller's read is queued behind it. `host.Update(collection, fn)` runs `fn` on the stream's turn, and `fn` may read any area of the store (`host.GetControl(area)`), so a render queued ahead of `fn` is not skipped for a newer render queued behind `fn` — whichever thread posted it — and `fn` sees its view, never an area with no view at all (MeshWeaver#9501). The newer render decides, once it is queued, whether a read may sit between it and the render before it; when it cannot tell (a read still being posted), the older render is rendered rather than skipped. Two limits follow: a write that cannot read an area belongs on `host.updateData` (or a data feed), which does not count as a read and keeps the flood protection; and a job posted straight on `host.Stream.Update` is not seen by the host and is not covered.
+
 # See Also
 
 - [Adding Controls to a UI](../ContainerControl) — Container types and `WithView`
