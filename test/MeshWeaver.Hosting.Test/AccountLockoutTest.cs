@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reactive.Linq;
 using System.Threading.Tasks;
+using MeshWeaver.Data;
 using MeshWeaver.Fixture;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
@@ -396,5 +397,63 @@ public class AccountLockoutTest(ITestOutputHelper output) : MonolithMeshTestBase
             "the unlock must answer");
         outcome.Should().BeOfType<InvalidOperationException>("there is no lock on the bystander to lift");
         await WaitForCatalog(Stayer, locked: false);
+    }
+
+    /// <summary>A stream update (merge patch) of the lock record, issued as <paramref name="who"/>.</summary>
+    private Task<string> StreamUpdateAs(string who, Func<MeshNode, MeshNode> change)
+    {
+        Mesh.ServiceProvider.GetRequiredService<AccessService>().SetContext(Identity(who));
+        return Mesh.GetWorkspace().GetMeshNodeStream(AccountLock.PathOf(Leaver))
+            .Update(change)
+            .Take(1)
+            .Select(_ => "landed")
+            .Catch((Exception ex) => Observable.Return("refused:" + ex.GetType().Name + ": " + ex.Message))
+            .Should().Within(Budget).Emit("the stream update must answer",
+                cancellationToken: TestContext.Current.CancellationToken);
+    }
+
+    private Task<AccountLock?> StoredLock()
+        => Mesh.ServiceProvider.GetRequiredService<AccessService>()
+            .RunAsSystem(() => Mesh.GetWorkspace().GetMeshNodeStream(AccountLock.PathOf(Leaver))
+                .OfType<MeshNode>().Take(1)
+                .Select(n => n.NodeType == AccountLock.NodeTypeName ? n.ContentAs<AccountLock>(Mesh.JsonSerializerOptions) : null))
+            .Should().Within(Budget).Emit("the stored lock must load",
+                cancellationToken: TestContext.Current.CancellationToken);
+
+    /// <summary>
+    /// 🔒 The routes the create/delete chain never sees — a merge patch through
+    /// <c>GetMeshNodeStream(path).Update</c> — meet the owner's commit guard
+    /// (<c>AccountLockCommitGuard</c>): a writer holding Editor on the Admin partition, short of
+    /// platform administration, can neither lift a lock by stamping it nor retype it away. The record
+    /// and the lock stay as they were. The positive control: the platform administrator's
+    /// <see cref="AccountLocks.Unlock"/> verb (authorized as the caller, written as System) lifts it.
+    ///
+    /// <para><b>Negative control,</b> run before committing: with the guard's registration removed, both
+    /// stream updates land and the person is unlocked.</para>
+    /// </summary>
+    [Fact]
+    public async Task AStreamUpdateOfALock_ByAnAdminPartitionEditor_IsRefusedAtTheCommit()
+    {
+        (await Outcome(AccountLocks.Lock(Mesh, Identity(PlatformAdmin), Leaver, "engagement ended"),
+            "the platform admin's lock must answer")).Should().BeNull();
+        await WaitForCatalog(Leaver, locked: true);
+
+        var lift = await StreamUpdateAs(AdminEditor, n => n.ContentAs<AccountLock>(Mesh.JsonSerializerOptions) is { } record
+            ? n with { Content = record with { UnlockedAt = DateTimeOffset.UtcNow, UnlockedBy = AdminEditor } }
+            : throw new InvalidOperationException("the stored lock record must read as an AccountLock"));
+        Output.WriteLine($"stamp as Admin-partition editor: {lift}");
+        lift.Should().StartWith("refused:", "only System commits a change to a lock record");
+
+        var retype = await StreamUpdateAs(AdminEditor, n => n with { NodeType = "Markdown", Content = null });
+        Output.WriteLine($"retype as Admin-partition editor: {retype}");
+        retype.Should().StartWith("refused:", "a retype away from a lock record is a change to it");
+
+        var stored = await StoredLock();
+        (stored is { IsInForce: true }).Should().BeTrue("the lock record is still stored as a lock, and is still in force");
+        await WaitForCatalog(Leaver, locked: true);
+
+        (await Outcome(AccountLocks.Unlock(Mesh, Identity(PlatformAdmin), Leaver),
+            "the platform admin's unlock must answer")).Should().BeNull("control: the verb, written as System, lifts the lock");
+        await WaitForCatalog(Leaver, locked: false);
     }
 }

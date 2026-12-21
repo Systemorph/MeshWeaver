@@ -570,6 +570,37 @@ measured against its own `Files`.
   simply never synced. A bound is a diagnosis, not a remedy: check what the refused producer does
   next.
 
+## A converter frame on a full heap is a victim, not a producer (2026-12-21)
+
+Two telemetry signatures arrived within three seconds on one portal replica of the company
+instance — `Exception sending message …` (`Orleans.Runtime.Messaging.Connection`) and
+`[ROUTE] Directed delivery to pod hub … failed` (`RoutingGrain`), both `OutOfMemoryException` at
+`ObjectPolymorphicConverter.Write` (#9856, #9857). The log lines name the leg: an
+`IPodHubGrain.Deliver` call from the `Feedback/Inbox` hub to a portal circuit, i.e. a layout-area
+update, whose list has been bounded to 50 clipped cards since #8509. Nothing about the payload was
+large.
+
+The replica's own readings settle it. Its `[LIVENESS]` heap was **11.6 GiB and flat** from 13:16Z
+(about 88 hours of uptime), `process_progress` went Unhealthy at 13:12Z on a 51 % GC pause share
+(Memex #1412), and between 13:33Z and 13:40Z `OutOfMemoryException` surfaced at many unrelated
+allocation sites — a notification feed, stream error events, the delivery above, and on a second
+replica as `InvalidOperationException` wrapping the propagated OOM in `NamedAreaView` (#9858).
+The process then restarted at 1.05 GiB. The converter frame is simply where the next large-ish
+allocation happened to land.
+
+**What the heap-step sampler named, and what was fixed.** `[HEAPSTEP]` lines in the last minutes
+logged 6.7–10 GiB of sampled allocation per 10 s window, led by `System.String` (44–52 %),
+`Entry[String,String][]`, `IListSelectIterator[RoleAssignment,String]` and `MeshNode[]`. That is
+the permission fold's assignment-list comparer (`PermissionEvaluator.MeshNodeListPathEquality`),
+which rendered every grant of a scope as a signature string into a dictionary — for both lists, on
+every change, for every live subscriber. It now compares in place and allocates nothing for an
+unchanged list (pinned by `AssignmentListEqualityAllocatesNothingTest`, 650 KB → 0 for 500 grants).
+
+**What was not established.** Churn is *allocated, not retained*: removing it lowers GC pressure
+and the pause share, but what held the 11.6 GiB is unknown — no heap dump was taken (that is an
+owner-only step). If the signature recurs, the next reading to take is a `dotnet-gcdump` of a
+long-running replica compared with one at boot.
+
 ## See also
 
 - [Durable But Unreadable](/Doc/Architecture/DurableButUnreadable) — the *other* way an acknowledged write goes

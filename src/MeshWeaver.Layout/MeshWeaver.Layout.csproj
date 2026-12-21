@@ -13,5 +13,10 @@
          platform's QR encoder (the TOTP enrolment code). -->
     <PackageReference Include="Net.Codecrete.QrCodeGenerator" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- #9501: the two-producer regression of the read-between rule drives LayoutAreaHost's
+         internal seam between the render mark and the read's post. -->
+    <InternalsVisibleTo Include="MeshWeaver.Layout.Test" />
+  </ItemGroup>
 
 </Project>

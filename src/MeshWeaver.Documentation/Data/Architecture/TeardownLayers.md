@@ -125,6 +125,18 @@ and the silo stop waits for every tracked disposal (`WhenTrackedDisposalsSettled
 cancels and joins the pools. A disposal still running at the budget is logged at Error by owner:
 its flush is lost, and the log says so. Pinned by `DisposeFlushBeforeLaneDisposalTest`.
 
+🚨 **What it tracks is the FLUSH, not `DisposalCompleted` alone (#9684).** The flush is a REACTIVE
+dispose action (`RegisterForDisposal(Func<IMessageHub, IObservable<Unit>>)`), which `DisposeImpl`
+fires and forgets so a hub never parks on its own final write — and `DisposalCompleted` fires
+without it. Tracking `DisposalCompleted` therefore settled the stop's wait while the flushes were
+still queued, and the lanes were disposed under all of them at once: the same refusal, one burst of
+identical-millisecond `[DISPOSE-ACTION] … dispose action faulted` lines per pod stop, on a build that
+carried #9543, with no teardown Error, because nothing tracked was still running (control, 2026-12-21
+07:29Z and 07:59Z). `MessageHub.DisposeActionsSettled` now terminates once every fired dispose action
+has terminated (completed, or faulted and logged), and the grain tracks
+`MessageHubGrainDisposal.UntilFlushed` — `DisposalCompleted` AND that. A flush that hangs is held to
+the same 15 s budget and named. Pinned by `DisposeActionFlushBeforeLaneDisposalTest`.
+
 ### Handler turns: accepted work drains ahead of the shutdown
 
 `MessageHub.Dispose()` no longer calls `CancelExecution()` on entry. The `ShutdownRequest` that
