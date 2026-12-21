@@ -24,7 +24,12 @@ namespace MeshWeaver.Mesh.Services;
 /// writing terminal state, path-resolution lookups — goes through the SAME
 /// handle. Reads (<see cref="GetStream(string, JsonSerializerOptions)"/>) and
 /// writes (<see cref="Update(string, Func{MeshNode, MeshNode}, JsonSerializerOptions)"/>)
-/// share the underlying stream so an update is always visible to every reader.
+/// share the underlying stream, so an update becomes visible to every reader once the
+/// owner's echo of it arrives — NOT already when the <c>Update</c> observable emits. A read
+/// that follows your own write is early until that echo lands: read it back by waiting for
+/// the state you wrote (<c>GetStream(path).Where(n =&gt; …your write…)</c>), never by taking
+/// the first emission (#9338; <c>Doc/Architecture/CqrsAndContentAccess</c> → "No lag" holds
+/// for a reader, NOT for a read that follows YOUR OWN write).
 /// (See the <c>GetStream</c> / <c>Update</c> overloads below.)
 ///
 /// <para><b>Not NodeType-specific.</b> The cache is path-keyed and works for

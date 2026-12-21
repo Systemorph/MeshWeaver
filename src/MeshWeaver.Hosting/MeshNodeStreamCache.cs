@@ -26,7 +26,9 @@ namespace MeshWeaver.Hosting;
 /// <c>NodeTypeEnrichmentHelpers</c>, compile-activity hubs writing terminal
 /// state, path-resolution lookups — goes through that ONE handle. Reads
 /// (<c>GetStream</c>) and writes (<c>Update</c>) share the same
-/// underlying stream, so an update is always visible to every reader.
+/// underlying stream, so an update becomes visible to every reader once the owner's
+/// echo of it arrives — a read right after your own acknowledged write can still replay
+/// the pre-write node; wait for the state you wrote (see <see cref="IMeshNodeStreamCache"/>, #9338).
 ///
 /// <para>The handle is opened on the mesh hub's workspace under
 /// <see cref="AccessService.ImpersonateAsSystem"/> — that's correct for the
