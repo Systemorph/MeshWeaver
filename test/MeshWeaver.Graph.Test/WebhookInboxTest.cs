@@ -710,4 +710,51 @@ public class WebhookInboxTest(ITestOutputHelper output) : MonolithMeshTestBase(o
         new WebhookInbox.WebhookTarget("X") { AcceptedEvents = ImmutableHashSet<string>.Empty }
             .AcceptedEvents.Should().BeNull("an empty set is no declaration");
     }
+
+    // ── A queryable origin (MeshWeaver#9031) ───────────────────────────────────────────────────────
+
+    /// <summary>
+    /// 🚨 A consumer must be able to LIST its direct deliveries (the fleet's own signed envelopes)
+    /// without scanning thousands of organisation events: the query cannot filter on headers, so
+    /// the store stamps <see cref="WebhookEvent.Origin"/> and <see cref="WebhookEvent.GitHubEvent"/>,
+    /// and <c>content.origin:direct</c> answers exactly the delivery that carried no
+    /// <see cref="WebhookInbox.GitHubEventHeader"/>.
+    /// </summary>
+    [Fact(Timeout = 120000)]
+    public async Task AStoredDelivery_CarriesAQueryableOrigin_AndItsGitHubEventKind()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await CreateTarget("Origins", ct);
+        var target = new WebhookInbox.WebhookTarget("Origins", SecretKey);
+
+        var direct = await Post(target, "Origins", [Sign(BuildFact, InstanceSecret)], BuildFact, ct);
+        var gitHub = await Post(target, "Origins",
+            [Sign(CheckRunBody, InstanceSecret), GitHubEvent(" Check_Run ", "x-github-event")], CheckRunBody, ct);
+
+        var directEvent = (await Find(direct.NodePath!))!.ContentAs<WebhookEvent>(Mesh.JsonSerializerOptions)!;
+        directEvent.Origin.Should().Be(WebhookOrigins.Direct);
+        directEvent.GitHubEvent.Should().BeNull();
+        var gitHubEvent = (await Find(gitHub.NodePath!))!.ContentAs<WebhookEvent>(Mesh.JsonSerializerOptions)!;
+        gitHubEvent.Origin.Should().Be(WebhookOrigins.GitHub);
+        gitHubEvent.GitHubEvent.Should().Be("check_run", "the kind is trimmed and lowercased, as HTTP/2 may deliver it");
+
+        var listed = (await Observable.Using(
+                    () => Access.ImpersonateAsSystem(),
+                    _ => MeshService.Query<MeshNode>(MeshQueryRequest.FromQuery(
+                            $"path:Origins/{WebhookInbox.InboxContainer} scope:children content.origin:{WebhookOrigins.Direct}"))
+                        .Take(1))
+                .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct))
+            .Items.Where(n => n.NodeType == WebhookInbox.NodeType).Select(n => n.Path).ToArray();
+        listed.Should().Equal([direct.NodePath!], "the origin filter answers the direct delivery and only it");
+    }
+
+    [Fact]
+    public void GitHubEventOf_ReadsTheHeaderIgnoringCase_AndABlankIsNone()
+    {
+        WebhookInbox.GitHubEventOf(new Dictionary<string, string> { ["x-github-event"] = "Pull_Request" })
+            .Should().Be("pull_request");
+        WebhookInbox.GitHubEventOf(new Dictionary<string, string> { [WebhookInbox.GitHubEventHeader] = "  " })
+            .Should().BeNull();
+        WebhookInbox.GitHubEventOf(new Dictionary<string, string>()).Should().BeNull();
+    }
 }
