@@ -86,6 +86,25 @@ the user directory read before any request asks it"*. Without the probe's retry,
 test fails on *"could not be opened"*. Without the rejection, the incomplete snapshot hydrates the
 directory, no failure is recorded, and the incomplete-snapshot test times out waiting for one.
 
+## An address names at most one account
+
+The directory holds one entry per account (`UserEmailIndex`), and the email direction is derived from
+those entries. Three things follow:
+
+- When an account's address changes or is cleared, the old address stops resolving to that account
+  at once. Before, it kept resolving until the next full reset of the index.
+- When one of two accounts that share an address is removed, the address still resolves to the other one.
+- An address that more than one account carries resolves to **no account**. `Lookup` answers
+  `UserIdentityLookup.Ambiguous` (`IsAmbiguous`), and the portal treats the sign-in as anonymous. It
+  is never a pick, and never "unknown user" for onboarding. Before, the account it landed in depended
+  on the order in which the index was read. An administrator resolves it by leaving the address on one account.
+
+`Ambiguous` has `Node` and `UnavailableReason` both `null`. A consumer built before `IsAmbiguous`
+existed therefore reads it as Unknown, never as Unavailable. That choice is deliberate: the portal's
+degraded leg for Unavailable falls back to the address's local part as the account id. It is a
+verdict, so `WhenDetermined` terminates on it. The lookup logs a Warning with the number of accounts,
+never the address. Tests: `AnAddressResolvesToAtMostOneAccountTest`.
+
 ## Related
 
 [The Bake Gate Only Stalls a Roll](../TheBakeGateOnlyStallsARoll) ·
