@@ -636,6 +636,17 @@ allows.** The router's outbound gate stays where it is. Two pieces close the gap
   `DeliveryFailure` (or a `[CanBeIgnored]` message) is never converted (`AnswerPolicy.MayAnswer`):
   it is already a verdict, often a terminal one, and must not become a retryable `ShuttingDown`.
 
+- **Every parked-delivery failure notice is stamped, not only a refusal (#9009).** A parked delivery
+  whose hub build FAULTS is settled `Unavailable`. If that happens just before the stop, the grain
+  decides the notice while the host still runs. The stop can then land in the one in-process hop
+  before the notice reaches the router. The stamp used to be added only to a `ShuttingDown` notice
+  from a host already leaving, so this notice went out unstamped and the stop gate dropped it. The
+  requester then waited out its whole budget. `NackParkedDelivery` now stamps every notice it posts.
+  The stamp is inert while the host runs, and a notice is never answered or re-converted, so this
+  cannot feed a loop. Pinned by `AParkedFailureNoticeCrossingTheStopIsDeliveredTest`. That test holds
+  the hop with `HubBuilds(i).HoldParkedNack(path)` and faults the build with
+  `HubBuilds(i).FailBuild(path)`. With the old conditional stamp, it is red at 10 s.
+
 **Which path the refusal takes, and why it is safe.** Both refusals carry
 `OrleansRoutingService.LeavingHostRefusalProperty`, and the stop gate lets a stamped delivery through.
 The stamp is honoured only while membership still reports this silo `Active`

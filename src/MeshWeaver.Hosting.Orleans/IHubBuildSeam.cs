@@ -32,4 +32,14 @@ internal interface IHubBuildSeam
     /// <param name="path">The grain key (the node path).</param>
     /// <param name="delivery">The parked delivery.</param>
     void Parked(string path, IMessageDelivery delivery);
+
+    /// <summary>
+    /// The one in-process hop between a parked delivery's late failure notice being decided and being
+    /// POSTED (#9009): the grain posts the notice when this sequence first emits. Holding it lets a
+    /// case land the host's stop inside that hop, which is the window the stop gate used to drop an
+    /// unstamped notice in.
+    /// </summary>
+    /// <param name="path">The grain key (the node path).</param>
+    /// <returns>A sequence whose first element releases the post.</returns>
+    IObservable<System.Reactive.Unit> BeforeParkedNack(string path);
 }
