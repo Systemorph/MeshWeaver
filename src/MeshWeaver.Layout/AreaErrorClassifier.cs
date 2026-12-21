@@ -115,6 +115,24 @@ public static class AreaErrorClassifier
     }
 
     /// <summary>
+    /// True when a render fault is a host SHUTDOWN seen from the reader's side (#9276): either the
+    /// messaging layer's "is shutting down" refusal text (<see cref="IsHubRecycling"/>) or a
+    /// <see cref="MeshWeaver.Data.Serialization.SyncStreamOwnerRefusedException"/> — the terminal a
+    /// subscriber's sync stream ends with once its owner (or the route to it) kept answering
+    /// ShuttingDown — at any wrapping depth. Both are pod lifecycle, which the reader recovers from
+    /// by re-reading, never a defect in the area being rendered.
+    /// </summary>
+    public static bool IsHubShutdownLifecycle(Exception? ex)
+    {
+        if (IsHubRecycling(ex))
+            return true;
+        for (var e = ex; e != null; e = e.InnerException)
+            if (e is MeshWeaver.Data.Serialization.SyncStreamOwnerRefusedException)
+                return true;
+        return false;
+    }
+
+    /// <summary>
     /// 🚨 True when the render itself raced a hub's DISPOSAL — a
     /// <see cref="HubDisposingException"/>, at any wrapping depth.
     ///
