@@ -462,6 +462,28 @@ teardown classification in part 2 covers all five. The create, upsert, move and 
 on the node-operation execution hub, which outlives the operation, so they do not have this
 exposure.
 
+### 🚨 A validator that swallows its own hub's teardown (#9863)
+
+Part 2's teardown classification only works if the fault **reaches** it. `RlsNodeValidator` is
+scoped per hub, and it folded every fault of its permission read into an `Unavailable` verdict.
+When a leaf's activation was disposed between the start of its RLS chain and the fold read, the
+container's `ObjectDisposedException` therefore arrived at the pre-flight as *"the Delete
+permission check … could not be established"*. That is a verdict, so `ValidateDeleteRequest`
+answered it as such, `RideOutRecyclingLeaf` never re-asked, and the retry of a torn recursive
+delete was refused (`TornDeleteIsNeverSilentTest` flaked on exactly this in CI).
+
+The fix: **on a delete, the teardown is re-raised, never folded.** A fault that `FaultClassifier`
+classifies as the teardown of this hub (its own `HubDisposingException`, or a disposed-container
+fault its scope probe confirms) propagates to the delete runner from the fold read and from the
+account-lock gate alike. The runner's teardown arm answers `ShuttingDown`, and the fresh
+activation's live scope decides. Every other operation keeps the fail-closed `Unavailable`, because
+only the delete runners are known to classify the fault.
+
+`RlsCheckOnADisposedLeafIsReAskedTest` pins it. It starts a node's real activation, takes the RLS
+instance that activation serves, disposes the activation, and asks it for a delete (the teardown
+must be raised; before the fix it answered CI's *"could not be established"*) and for an update
+(the answer stays `Unavailable`).
+
 ### The swept inventory
 
 A lexical sweep of `src/` and `memex/` (scope-aware: comments and every string form stripped, a
