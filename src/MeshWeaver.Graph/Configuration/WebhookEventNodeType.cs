@@ -55,7 +55,7 @@ public record WebhookEvent
 
     /// <summary>
     /// The delivery's <see cref="WebhookInbox.GitHubEventHeader"/> kind, trimmed and lowercased
-    /// (<c>check_run</c>, <c>pull_request</c>), or null when it carried none. QUERYABLE
+    /// (<c>check_run</c>, <c>pull_request</c>), or null when it carried none or a blank one. QUERYABLE
     /// (<c>content.gitHubEvent:check_run</c>); stamped at store time (MeshWeaver#9031).
     /// </summary>
     public string? GitHubEvent { get; init; }
