@@ -369,12 +369,12 @@ the SAME key in some stores and a DIFFERENT key in others, and copy-then-delete 
 
 - **case-insensitive store** — the copy's create finds the node already there, the relocation resume
   (#6310) can recognise it as "this source, already relocated", and the delete leg's plan then names
-  the only copy. Measured on the in-memory mesh before the fix: `TestData/vhvgruppe-… →
-  TestData/VHVGruppe-…` answered `success=True` naming the node at the OLD casing, and a move onto
+  the only copy. Measured on the in-memory mesh before the fix: `TestData/globexgroup-… →
+  TestData/GLOBEXGroup-…` answered `success=True` naming the node at the OLD casing, and a move onto
   itself also answered success — a move that reports success while relocating nothing;
 - **case-sensitive store** — the copy writes a new row, but the source's subtree-deletion scope compares
-  ignoring case and refuses the move's own target writes: *"Cannot write 'VHVGruppe/BirgitSalzwedel':
-  the subtree 'VhvGruppe/BirgitSalzwedel' is currently being deleted"* — the production refusal.
+  ignoring case and refuses the move's own target writes: *"Cannot write 'GLOBEXGroup/JaneRoe':
+  the subtree 'GlobexGroup/JaneRoe' is currently being deleted"* — the production refusal.
 
 `HandleMoveNodeRequest` now classifies the target before it reads or writes anything
 (`MovePaths.Classify`, on whole segments, ignoring case):
@@ -383,7 +383,7 @@ the SAME key in some stores and a DIFFERENT key in others, and copy-then-delete 
 |---|---|---|
 | `Same` | `A/b → A/b` | refused, `ValidationFailed` — nothing to move |
 | `IntoOwnSubtree` | `A/b → A/b/c`, also `A/b → a/B/c` | refused, `ValidationFailed` — the copy would write into what the delete removes |
-| `CaseOnlyRename` | `VhvGruppe/x → VHVGruppe/x` | renamed through a staging sibling (below) |
+| `CaseOnlyRename` | `GlobexGroup/x → GLOBEXGroup/x` | renamed through a staging sibling (below) |
 | `Distinct` | everything else | the ordinary move |
 
 **A case-only rename is two ordinary relocations**: source → `{target's parent}/recase-{token}` →
@@ -454,7 +454,7 @@ writes create entries with the new names. That depends on the delete pruning the
 JSON + `index.md` split pattern, held the node's `index.md` — rather than at the parent of its file;
 starting at the parent left an empty old-cased directory that the second leg then reused on a
 case-insensitive volume, reporting success with the descendants under the old casing. Only the segments the moved subtree OWNS are re-cased; an
-ancestor segment whose casing differs (`VhvGruppe/x → VHVGruppe/x` where `VhvGruppe` is a node of its
+ancestor segment whose casing differs (`GlobexGroup/x → GLOBEXGroup/x` where `GlobexGroup` is a node of its
 own) stays as that ancestor's directory is named. Pinned by `MoveRenamesByCaseOnlyTest` (in-memory:
 the rename, the refusals, the classifier) and `MoveRenamesByCaseOnlyOnTheFileSystemTest`, which reads
 the names the volume actually holds — the target's exact directory and node file, and no staging
