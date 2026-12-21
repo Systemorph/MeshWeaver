@@ -43,6 +43,15 @@ public class ShutdownPlacementLogLevelTest
     }
 
     [Fact]
+    public void OtherMessagingEventWhileStopping_StaysError()
+    {
+        var (factory, sink) = Create(stopping: true);
+        factory.CreateLogger(ShutdownPlacementLogLevel.MessagingCategory)
+            .Log(LogLevel.Error, new EventId(100070), CancelledPlacement, "another messaging record");
+        Assert.Equal(LogLevel.Error, Assert.Single(sink.Records).Level);
+    }
+
+    [Fact]
     public void OtherCategoryWhileStopping_StaysError()
     {
         var (factory, sink) = Create(stopping: true);
@@ -85,7 +94,7 @@ public class ShutdownPlacementLogLevelTest
     }
 
     private static void Log(ILoggerFactory factory, string category, Exception exception)
-        => factory.CreateLogger(category).Log(LogLevel.Error, new EventId(100071), exception,
+        => factory.CreateLogger(category).Log(LogLevel.Error, new EventId(ShutdownPlacementLogLevel.FailedToAddressMessage), exception,
             "Failed to address message {Message}", "m");
 
     private sealed record Record(string Category, LogLevel Level);

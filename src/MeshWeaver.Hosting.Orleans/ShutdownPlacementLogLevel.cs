@@ -19,8 +19,8 @@ namespace MeshWeaver.Hosting.Orleans;
 /// placements once the host is stopping (the reason most 100071 records are gone); what remains is
 /// Orleans' own traffic, whose level only the logger can change.</para>
 ///
-/// <para><b>Narrow on purpose.</b> All three must hold: the category is <c>Orleans.Messaging</c>, the
-/// exception chain carries an <see cref="OperationCanceledException"/>, and
+/// <para><b>Narrow on purpose.</b> All four must hold: the category is <c>Orleans.Messaging</c>, the
+/// event id is 100071, the exception chain carries an <see cref="OperationCanceledException"/>, and
 /// <see cref="IHostApplicationLifetime.ApplicationStopping"/> has fired. Any other Orleans error, the
 /// same error in steady state, and every non-Orleans record keep their level.</para>
 ///
@@ -32,6 +32,9 @@ internal static class ShutdownPlacementLogLevel
 {
     /// <summary>The Orleans category that logs "Failed to address message".</summary>
     internal const string MessagingCategory = "Orleans.Messaging";
+
+    /// <summary>Orleans' event id for "Failed to address message".</summary>
+    internal const int FailedToAddressMessage = 100071;
 
     /// <summary>
     /// Decorates the container's <see cref="ILoggerFactory"/> with
@@ -52,7 +55,10 @@ internal static class ShutdownPlacementLogLevel
             {
                 { ImplementationInstance: ILoggerFactory instance } => (instance, false),
                 { ImplementationFactory: { } factory } => ((ILoggerFactory)factory(sp), true),
-                _ => ((ILoggerFactory)ActivatorUtilities.CreateInstance(sp, existing.ImplementationType!), true),
+                { ImplementationType: { } type } => ((ILoggerFactory)ActivatorUtilities.CreateInstance(sp, type), true),
+                _ => throw new InvalidOperationException(
+                    "The ILoggerFactory registration names no instance, factory or type, so "
+                    + "ShutdownPlacementLogLevel has nothing to decorate."),
             };
             return new ShutdownPlacementLoggerFactory(inner, owned, () => IsHostStopping(sp));
         });
@@ -86,8 +92,8 @@ internal static class ShutdownPlacementLogLevel
 
 /// <summary>
 /// The <see cref="ILoggerFactory"/> decorator <see cref="ShutdownPlacementLogLevel"/> installs. Every
-/// record passes through unchanged except an <c>Orleans.Messaging</c> Error carrying a cancellation
-/// while the host is stopping, which is written at Warning.
+/// record passes through unchanged except an <c>Orleans.Messaging</c> 100071 Error carrying a
+/// cancellation while the host is stopping, which is written at Warning.
 /// </summary>
 /// <param name="inner">The factory the records go to.</param>
 /// <param name="ownsInner">Whether disposing this factory disposes <paramref name="inner"/>.</param>
@@ -124,6 +130,7 @@ internal sealed class ShutdownPlacementLoggerFactory(
             Func<TState, Exception?, string> formatter)
         {
             var level = logLevel == LogLevel.Error
+                        && eventId.Id == ShutdownPlacementLogLevel.FailedToAddressMessage
                         && ShutdownPlacementLogLevel.IsCancellation(exception)
                         && isHostStopping()
                 ? LogLevel.Warning

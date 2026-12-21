@@ -376,8 +376,9 @@ already stops *asking* for placements once the host is stopping. What remains is
 traffic, and only the logger can change its level.
 
 `ShutdownPlacementLogLevel` (silo only, registered by `ConfigureMeshWeaverServer`) decorates the
-`ILoggerFactory` and writes that record at **Warning** when all three hold: the category is
-`Orleans.Messaging`, the exception chain carries a cancellation, and `ApplicationStopping` has fired.
+`ILoggerFactory` and writes that record at **Warning** when all four hold: the category is
+`Orleans.Messaging`, the event id is 100071, the exception chain carries a cancellation, and
+`ApplicationStopping` has fired.
 The same error in steady state, any other Orleans error and every other category keep their level.
 It is the same rule as a render failed by a host shutdown (#9861): shutdown is lifecycle, not a
 fault. Pinned by `ShutdownPlacementLogLevelTest`.
