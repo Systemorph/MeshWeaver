@@ -291,6 +291,21 @@ permission check, reachable from every ingress that forwards deliveries) forward
 `DeleteAndPublish`) is checked by `MeshNodeDeletionDataValidator`, which runs the same chain beside
 `RlsDataValidator`.
 
+## The copy leg is one rung inside the move (#9855)
+
+A move owes its caller ONE verdict by its own deadline (`MeshOperationOptions.Timeout`, 30 s by
+default), and its legs share that deadline. The copy leg therefore runs under a bound NESTED inside
+what is left of the move's when the copy starts (`CopyNodeRequest.Budget` =
+`MeshOperationOptions.Nest(remaining)`): at least the nesting reserve stays for the delete leg.
+
+Before this, the copy ran under the same 30 s as the move, started later, so the copy's own verdict
+could never fire first, and a slow copy landed near the end of the move's budget. The delete leg then
+ran out of time, and the move answered `stalled at stage delete-source` with reason `Unknown` while the
+subtree sat at both paths. Now a slow copy is answered in the copy stage: the source is untouched,
+and re-issuing the move finishes it (next section). A stalled verdict also lists when each stage was
+entered (`Stages entered (seconds after the request): delete-preflight at 0.0s, copy at 0.4s, …`),
+so the line itself shows which leg spent the budget. Pinned by `ASlowMoveCopyLegLeavesTheDeleteItsShareTest`.
+
 ## A half-landed move is finished by re-issuing it (#6310)
 
 Copy-then-delete is not atomic. A move whose reply is lost (#6107), or whose copy leg fails part-way
