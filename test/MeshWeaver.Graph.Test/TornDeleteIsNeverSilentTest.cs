@@ -112,6 +112,7 @@ public class TornDeleteIsNeverSilentTest(ITestOutputHelper output)
     [InlineData(NodeDeletionRejectionReason.Unauthorized, 5, NodeDeletionRejectionReason.Unauthorized)]
     [InlineData(NodeDeletionRejectionReason.Unavailable, 5, NodeDeletionRejectionReason.Unavailable)]
     [InlineData(NodeDeletionRejectionReason.NodeNotFound, 5, NodeDeletionRejectionReason.NodeNotFound)]
+    [InlineData(NodeDeletionRejectionReason.Conflict, 5, NodeDeletionRejectionReason.Conflict)]
     public void TheTornReason_ReplacesOnlyAnUnclassifiedOrValidationVerdict(
         NodeDeletionRejectionReason classified, int removed, NodeDeletionRejectionReason expected)
         => MeshExtensions.TornDeleteRejectionReason(classified, removed).Should().Be(expected);
