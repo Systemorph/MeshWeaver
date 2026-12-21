@@ -1284,11 +1284,22 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         var area = context.Area;
         // Allocated at POST time: the newest write for this area holds the highest generation. It
         // supersedes older writes only once the stream has ADMITTED it (see below).
-        var generation = areaWriteGenerations.AddOrUpdate(area, 1L, (_, current) => current + 1);
-        // The ticket of THIS write, registered BEFORE it is posted. A read posted after it (Update) marks it,
-        // so this write cannot be skipped while a read is queued behind it (see the skip below, #9501).
-        var ticket = new AreaRenderTicket(generation);
-        lastPostedRenders.AddOrUpdate(area, ticket, (_, held) => held.Generation > generation ? held : ticket);
+        // The ticket of THIS write, registered BEFORE it is posted, together with the write registered just before
+        // it (its predecessor). The ticket carries the number of caller reads whose post had COMPLETED by now: a read
+        // queued behind this write cannot be among them (#9501, see AreaRenderTicket).
+        AreaRenderTicket? predecessor = null;
+        var ticket = lastPostedRenders.AddOrUpdate(area,
+            _ =>
+            {
+                predecessor = null;
+                return new AreaRenderTicket(1L, Interlocked.Read(ref readsPostCompleted));
+            },
+            (_, held) =>
+            {
+                predecessor = held;
+                return new AreaRenderTicket(held.Generation + 1, Interlocked.Read(ref readsPostCompleted));
+            });
+        var generation = ticket.Generation;
         var admitted = Stream.TryUpdate(store =>
         {
             // 🚨 LATEST VIEW WINS (MeshWeaver#5532). A newer UpdateArea for this SAME area is already
@@ -1306,14 +1317,15 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
             // identity — never runs, so skipping in its favour left the area on a stale view (or
             // empty) with nothing queued to repair it. The marker is raised only after TryUpdate
             // says the newer write is in the queue; a refused one leaves this write to render.
-            // A write is skipped only while NOTHING that can read the area was queued behind it (#9501). A caller's
-            // read posted through Update after this write and before the newer one runs BETWEEN the two renders; the
-            // skipped write left the area with no view, so the read saw neither (Store/Plugin Coupon (live): the
-            // Redeem click found no rendered binding). Update marks the newest write of every area BEFORE it posts,
-            // so this write then renders, the read sees its view and the newer write still renders after the read,
-            // at its own position. Data writes (UpdateData, the data feeds) cannot read the area and do not mark,
-            // so a flood with only data writes between is still reduced to its newest view.
-            if (!ticket.ReadQueuedBehind && areaAdmittedGenerations.TryGetValue(area, out var newest) && newest > generation)
+            // 🚨 A write is skipped only while NO caller read can sit between it and the newer write (#9501). A read
+            // posted through Update after this write and before the newer one runs BETWEEN the two renders; skipping
+            // this one left the area with no view, so the read saw neither (Store/Plugin Coupon (live): the Redeem
+            // click found no rendered binding). The SUCCESSOR decides it once the stream admitted it, from counters
+            // ordered by the queue itself (AreaRenderTicket), so a read posted by another thread is covered as well
+            // as the caller's own. Data writes (UpdateData, the data feeds) cannot read the area and are not
+            // counted, so a flood with only data writes between is still reduced to its newest view.
+            // A write older than a view already rendered is never rendered over it (a successor queued AHEAD of it).
+            if (ticket.SupersededWithoutReadBetween || generation < areaRenderedGenerations.GetValueOrDefault(area))
             {
                 ReportSupersededAreaWrite(area);
                 // Kept as the fallback the newer write renders if its OWN render throws — the view
@@ -1337,9 +1349,11 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
                     )
             );
         }, ex => logger.LogWarning(ex, "Cannot update {Area}", context.Area), ReportFirstFullFrame);
+        // Decide the predecessor only once THIS write is in the queue (only an admitted newer write may supersede).
+        // Every read queued between the two has STARTED by now and had not COMPLETED its post when the predecessor
+        // registered, so readsPostStarted exceeds the predecessor's count exactly when one may sit between them.
         if (admitted)
-            areaAdmittedGenerations.AddOrUpdate(area, generation,
-                (_, current) => Math.Max(current, generation));
+            predecessor?.Decide(readMayBeBetween: Interlocked.Read(ref readsPostStarted) > predecessor.ReadsPostCompletedAtRegistration);
     }
 
     /// <summary>
@@ -1380,44 +1394,35 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
             supersededAreaViews.TryRemove(new KeyValuePair<string, (long, RenderingContext, object?)>(area, held));
     }
 
-    // The generation counter per area: each UpdateArea takes the next one at post time (MeshWeaver#5532).
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> areaWriteGenerations = new();
-    // The generation of the newest UpdateArea the stream ADMITTED per area — the only writes an older
-    // render may defer to. Entries are never removed: a removal could let an older write, posted from
-    // another thread but queued after the newest, see no entry and render a stale view over the newer
-    // one. Bounded by the host's areas.
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> areaAdmittedGenerations = new();
     // The generation of the newest view actually rendered per area (written on the stream's turn).
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> areaRenderedGenerations = new();
     // Per area: the newest view skipped in favour of a newer write, until a newer render succeeds —
     // the fallback when that newer render throws (see RenderNewestOrFallback).
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Generation, RenderingContext Context, object? View)> supersededAreaViews = new();
-    // Per area: the ticket of the newest UpdateArea posted (see AreaRenderTicket). Entries are never removed: bounded by
-    // the host's areas, like the dictionaries above.
+    // Per area: the ticket of the newest UpdateArea posted; its Generation is the area's write counter (MeshWeaver#5532).
+    // Entries are never removed: bounded by the host's areas, like the dictionaries above.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, AreaRenderTicket> lastPostedRenders = new();
+    // Caller reads (Update): how many began posting, and how many finished posting (#9501). Started >= completed.
+    private long readsPostStarted;
+    private long readsPostCompleted;
 
     /// <summary>
-    /// Marks the newest posted write of EVERY area as having a read queued behind it. Called by <see cref="Update"/>
-    /// BEFORE it posts the caller's function, so a write posted earlier (causally) is marked by the time the function
-    /// is queued. A write whose UpdateArea call returned before this call began is therefore always marked. A write that
-    /// overlaps the call on another thread is ordered against the caller's read by nothing - exactly as two concurrent
-    /// callers are - so it may be queued ahead of the read, unmarked, when it registers after the mark loop passed its
-    /// area: the read then sees the view of the render before it (that one was marked), or none when the overlapping
-    /// write is the area's first. What a caller can rely on is the renders it has already posted when it posts its read.
+    /// One UpdateArea write (#9501). The write registered right after it decides, once the stream admitted that
+    /// successor, whether this one may be skipped. Why the two counters are exact for "a read sits between": a read
+    /// queued behind this write finished its post after this write was registered, so it is not counted in
+    /// <see cref="ReadsPostCompletedAtRegistration"/>; queued ahead of the successor, it started its post before the
+    /// successor's post returned, so it is counted in the started total read then. Every read counted at registration
+    /// is counted in that total too, so the total exceeds the registration count exactly when such a read may exist.
+    /// A read in flight at either moment counts as "may be between": the write is rendered, never wrongly skipped.
+    /// An undecided write (its successor refused by the hub, or not yet admitted) is rendered.
     /// </summary>
-    private void MarkQueuedRendersRead()
+    private sealed class AreaRenderTicket(long generation, long readsPostCompletedAtRegistration)
     {
-        foreach (var posted in lastPostedRenders)
-            posted.Value.MarkReadQueuedBehind();
-    }
-
-    /// <summary>One UpdateArea write: its generation and whether a caller's read was posted behind it.</summary>
-    private sealed class AreaRenderTicket(long generation)
-    {
-        private volatile bool readQueuedBehind;
+        private volatile bool supersededWithoutReadBetween;
         public long Generation { get; } = generation;
-        public bool ReadQueuedBehind => readQueuedBehind;
-        public void MarkReadQueuedBehind() => readQueuedBehind = true;
+        public long ReadsPostCompletedAtRegistration { get; } = readsPostCompletedAtRegistration;
+        public bool SupersededWithoutReadBetween => supersededWithoutReadBetween;
+        public void Decide(bool readMayBeBetween) => supersededWithoutReadBetween = !readMayBeBetween;
     }
 
     // Per area: renders skipped because a newer view was queued, and the last count reported.
@@ -1641,15 +1646,22 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     public void Update(string collection, Func<InstanceCollection, InstanceCollection> update)
     {
         // The function is the CALLER's and runs on the stream's turn: it may read any area of the store (the
-        // stream's Current). A render of an area that is still queued ahead of it must therefore not be
-        // skipped on the strength of a newer render queued behind it (#9501) - mark them before posting.
-        MarkQueuedRendersRead();
-        BeforeReadPostedForTest?.Invoke();
-        PostCollectionUpdate(collection, update);
+        // stream's Current). A render queued ahead of it must therefore not be skipped on the strength of a newer
+        // render queued behind it (#9501): the post is counted from before it starts until after it returned.
+        Interlocked.Increment(ref readsPostStarted);
+        try
+        {
+            BeforeReadPostedForTest?.Invoke();
+            PostCollectionUpdate(collection, update);
+        }
+        finally
+        {
+            Interlocked.Increment(ref readsPostCompleted);
+        }
     }
 
-    /// <summary>Test seam (#9501): runs in <see cref="Update"/> after the queued renders were marked and before the
-    /// read is posted, so a test can post a second producer's render exactly there. Null outside tests.</summary>
+    /// <summary>Test seam (#9501): runs in <see cref="Update"/> after the read began and before it is posted, so a
+    /// test can post a second producer's render exactly there. Null outside tests.</summary>
     internal Action? BeforeReadPostedForTest { get; set; }
 
     // The post itself, for writes whose function is the framework's own and cannot read an area:

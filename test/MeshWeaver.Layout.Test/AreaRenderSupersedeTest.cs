@@ -246,16 +246,18 @@ public class AreaRenderSupersedeTest(ITestOutputHelper output) : HubTestBase(out
     [HubFact]
     public async Task A_render_posted_by_a_second_producer_while_a_read_is_posted_is_seen_by_the_read()
     {
-        // #9501 review: two producers. While producer B is inside host.Update (after its mark, before its post),
+        // #9501 review: two producers. While producer B is inside host.Update (its read begun, not yet posted),
         // producer A posts the area's FIRST render; B's read is queued behind it, then A's newer render behind the
-        // read. Queue order [first render, read, newer render] - the read must see a view.
+        // read. Queue order [first render, read, newer render] - the read must see a view. The seam runs A's post
+        // on B's thread at exactly that point; the host orders nothing by thread, so this is the interleaving a
+        // second thread produces.
         var host = await RenderProbeAreaAsync();
         var read = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         await PostInOneTurn(host, () =>
         {
             host.BeforeReadPostedForTest = () =>
-                Task.Run(() => host.UpdateArea(new RenderingContext(Flooded), Controls.Html("first"))).Wait();
+                host.UpdateArea(new RenderingContext(Flooded), Controls.Html("first"));
             try
             {
                 host.Update(LayoutAreaReference.Data, data =>
