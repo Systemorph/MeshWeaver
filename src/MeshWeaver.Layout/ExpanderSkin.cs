@@ -38,6 +38,14 @@ public record ExpanderSkin : Skin<ExpanderSkin>
     /// </summary>
     public object? Expanded { get; init; }
 
+    /// <summary>
+    /// Whether the header renders COMPACT: one slim caption line — small, muted text with the
+    /// chevron — instead of the full section header with its padding and border. For a section that
+    /// trails other content and should not compete with it while collapsed (the changed-nodes list
+    /// under a chat message). <c>false</c> (the default) renders the full header.
+    /// </summary>
+    public bool Compact { get; init; }
+
     /// <summary>Returns a copy with <paramref name="title"/> as the header text.</summary>
     /// <param name="title">The header text, or a data binding.</param>
     /// <returns>A new <see cref="ExpanderSkin"/> with the specified title.</returns>
@@ -52,4 +60,9 @@ public record ExpanderSkin : Skin<ExpanderSkin>
     /// <param name="expanded">The declared state, or a data binding.</param>
     /// <returns>A new <see cref="ExpanderSkin"/> with the specified declaration.</returns>
     public ExpanderSkin WithExpanded(object? expanded) => This with { Expanded = expanded };
+
+    /// <summary>Returns a copy whose header renders as one slim caption line (<c>true</c>) or the full section header.</summary>
+    /// <param name="compact">Whether the header is compact.</param>
+    /// <returns>A new <see cref="ExpanderSkin"/> with the specified header style.</returns>
+    public ExpanderSkin WithCompact(bool compact = true) => This with { Compact = compact };
 }
