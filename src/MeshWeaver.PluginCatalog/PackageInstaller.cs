@@ -5071,7 +5071,7 @@ public static class PackageInstaller
     /// ships <c>Currency</c> in four packages and eleven further names in two or more. The mesh-wide
     /// content-type map answers by name, so the deserialiser hands the installer whichever
     /// package's record compiled most recently, and materialising it is destructive both ways:
-    /// members the foreign record does not declare are DROPPED (<c>Reinsurance/Samples/AlpinaCedent</c>
+    /// members the foreign record does not declare are DROPPED (<c>Reinsurance/Samples/ContosoCedent</c>
     /// installed with its whole content stripped to <c>{}</c>), and defaults it does declare are
     /// INJECTED (<c>Ifrs17/Currency/*</c> gained <c>code</c>/<c>decimalPlaces</c> from
     /// <c>ClaimsDeepfield</c>'s record). The unchanged-check then compares an authored file against
