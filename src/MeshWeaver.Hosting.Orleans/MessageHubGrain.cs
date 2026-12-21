@@ -1950,7 +1950,10 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
                 // this the flush was refused and the hub's pending state lost (MeshWeaver#9543).
                 // Registering only records the signal; nothing here waits.
                 // The owner is the HUB ADDRESS (what the stop's Error line names), not the grain key.
-                ioPools.TrackDisposalBeforeRelease(hub.DisposalCompleted, hub.Address.ToString());
+                // 🚨 AND its reactive dispose actions (MeshWeaver#9684): those ARE the flush, they are fire-and-forget,
+                // and DisposalCompleted fires without them — so waiting on it alone let the stop dispose the lanes
+                // under every queued flush (the same burst of refusals, on a build that already carried #9543).
+                ioPools.TrackDisposalBeforeRelease(MessageHubGrainDisposal.UntilFlushed(hub), hub.Address.ToString());
 
                 // 🚨 SUBSCRIBE — do not await. A grain turn is a single-threaded scheduler, so
                 // awaiting here parks it, and the disposal we are waiting for may itself need a
