@@ -122,18 +122,66 @@ public class RlsNodeValidator : INodeValidator, IOwnerEnforcedNodeValidator, ISy
         // 🔒 A LOCKED account (AccountLock) holds nothing — ahead of the own-scope shortcut, which grants a
         // person their own home without asking the fold, and of the per-type rules, which may grant
         // where the fold would not. The fold refuses a locked subject too; this is the seam that
-        // answers before it. An unreadable lock register is not a decision: fail closed, named.
+        // answers before it. An unreadable lock register is not a decision: fail closed, named — and so is
+        // one that does not answer within the establishment budget, or completes without a verdict.
         if (AccountLocks.IsLockable(userId))
-            return AccountLocks.ObserveLocked(_hub, userId)
-                .TakeDecisionOutsideGate()
-                .SelectMany(locked => locked
-                    ? Observable.Return(NodeValidationResult.Unauthorized(
-                        LocalizationCatalog.Get("auth.accountLocked", context.AccessContext?.Locale)))
-                    : ValidateUnlocked(context, userId))
-                .Catch((Exception ex) => Observable.Return(
-                    UnestablishedCheck(context, userId, context.Node.Path ?? string.Empty, ex)));
+        {
+            var path = context.Node.Path ?? string.Empty;
+            return GateOnLock(
+                    AccountLocks.ObserveLocked(_hub, userId).TakeDecisionOutsideGate(),
+                    _establishmentBudget,
+                    System.Reactive.Concurrency.DefaultScheduler.Instance,
+                    () => NodeValidationResult.Unauthorized(
+                        LocalizationCatalog.Get("auth.accountLocked", context.AccessContext?.Locale)),
+                    () => ValidateUnlocked(context, userId),
+                    cause =>
+                    {
+                        if (cause is TimeoutException)
+                            _reportTimeout(new TimeoutTerminal(TimeoutTerminalKinds.PermissionEstablishment, path,
+                                $"the account-lock verdict for '{userId}' on '{path}' reached no verdict within "
+                                + $"{_establishmentBudget.TotalSeconds:0.#}s"));
+                        return UnestablishedCheck(context, userId, path, cause);
+                    })
+                .Catch((Exception ex) => Observable.Return(UnestablishedCheck(context, userId, path, ex)));
+        }
         return ValidateUnlocked(context, userId);
     }
+
+    /// <summary>
+    /// The account-lock leg of <see cref="Validate"/>, with the same three terminals as
+    /// <see cref="ValidateThroughChain"/>: the lock verdict is bounded by <paramref name="budget"/>
+    /// (silence is a <see cref="TimeoutException"/>), a fault is a fault, and a verdict stream that
+    /// COMPLETES without a value is "no verdict" (a null cause) — each answered by
+    /// <paramref name="unestablished"/>, never by the unlocked chain. Fail closed: only an explicit
+    /// "not locked" reaches <paramref name="unlocked"/>. Only the LOCK read is bounded here; the
+    /// unlocked chain keeps its own terminal.
+    /// </summary>
+    /// <param name="lockVerdict">One lock verdict (already taken outside the gate).</param>
+    /// <param name="budget">The permission-establishment budget.</param>
+    /// <param name="scheduler">The scheduler the budget runs on.</param>
+    /// <param name="locked">The refusal for a locked subject.</param>
+    /// <param name="unlocked">The rest of the validation, for a subject that is not locked.</param>
+    /// <param name="unestablished">The answer when no verdict was reached; the cause is null when the
+    /// verdict stream completed empty.</param>
+    internal static IObservable<NodeValidationResult> GateOnLock(
+        IObservable<bool> lockVerdict,
+        TimeSpan budget,
+        System.Reactive.Concurrency.IScheduler scheduler,
+        Func<NodeValidationResult> locked,
+        Func<IObservable<NodeValidationResult>> unlocked,
+        Func<Exception?, NodeValidationResult> unestablished)
+        => lockVerdict
+            .Take(1)
+            .Timeout(budget, scheduler)
+            .Select(verdict => (Verdict: (bool?)verdict, Cause: (Exception?)null))
+            .DefaultIfEmpty((Verdict: null, Cause: null))
+            .Catch((Exception ex) => Observable.Return((Verdict: (bool?)null, Cause: (Exception?)ex)))
+            .SelectMany(outcome => outcome.Verdict switch
+            {
+                true => Observable.Return(locked()),
+                false => unlocked(),
+                null => Observable.Return(unestablished(outcome.Cause)),
+            });
 
     /// <summary>The ownership shortcuts and the ordinary chain, for a subject that is not locked.</summary>
     private IObservable<NodeValidationResult> ValidateUnlocked(NodeValidationContext context, string? userId)
