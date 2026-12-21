@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Reactive;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
@@ -41,6 +40,34 @@ public readonly record struct UserIdentityLookup(MeshNode? Node, string? Unavail
     public static UserIdentityLookup Unavailable(string reason) => new(null, reason);
 
     /// <summary>
+    /// Why the index refuses to name an account for this address although it answered — today: the
+    /// address is carried by more than one <c>User</c> node — or <c>null</c>. An INIT member, never a
+    /// primary-constructor parameter, so binaries built against the two-parameter shape keep binding.
+    /// </summary>
+    public string? AmbiguousReason { get; init; }
+
+    /// <summary>
+    /// True when the address is carried by more than one account. A VERDICT (not a degradation) that
+    /// resolves to NOBODY: never a pick, never "unknown user" for onboarding, never a local-part fallback.
+    /// </summary>
+    public bool IsAmbiguous => AmbiguousReason is not null;
+
+    /// <summary>
+    /// The index answered and the address names more than one account — resolve to nobody.
+    ///
+    /// <para>🚨 Shaped as <see cref="Node"/> = <c>null</c> and <see cref="UnavailableReason"/> =
+    /// <c>null</c>, so a consumer built before this member existed reads it as <see cref="Unknown"/>.
+    /// That is the deliberate choice: an older consumer then keeps the claims identity, whose
+    /// email-shaped or colliding id it already refuses, and at worst offers onboarding to the proved
+    /// owner of the address. Shaping it as <see cref="Unavailable"/> instead would send an older
+    /// consumer down its degraded leg, which falls back to the address's local part as the account id
+    /// without the ownership check — an id that may belong to someone else. And it is terminal for
+    /// <see cref="UntilDetermined"/> for the same reason: it is an answer, and waiting for a different
+    /// one would hang the caller.</para>
+    /// </summary>
+    public static UserIdentityLookup Ambiguous(string reason) => new(null, null) { AmbiguousReason = reason };
+
+    /// <summary>
     /// The whole decision, as a PURE function of what the index knows — extracted so the
     /// cold-cache boundary is unit-testable without a mesh, a hub or a query subscription (the
     /// same reason <c>AreaErrorClassifier</c> is dependency-free). The cold leg is the one that
@@ -53,6 +80,24 @@ public readonly record struct UserIdentityLookup(MeshNode? Node, string? Unavail
     /// <param name="subscriptionFailure">Non-null once the backing query has faulted; such an
     /// index will never hydrate, so it can never honestly answer "unknown".</param>
     public static UserIdentityLookup Classify(MeshNode? hit, bool hydrated, string? subscriptionFailure)
+        => ClassifySingle(hit, hydrated, subscriptionFailure);
+
+    /// <summary>
+    /// The same decision over EVERY account the index holds for the address: none or one is
+    /// <see cref="Classify"/>; more than one is <see cref="Ambiguous"/> — it
+    /// resolves to nobody, whatever the hydration state, because both nodes exist either way and which
+    /// of them a read order would pick is not a decision anybody made.
+    /// </summary>
+    /// <param name="holders">Every node the index holds for the address.</param>
+    /// <param name="hydrated">Whether the first snapshot has been applied.</param>
+    /// <param name="subscriptionFailure">Non-null once the backing query has faulted.</param>
+    public static UserIdentityLookup ClassifyHolders(
+        System.Collections.Immutable.ImmutableArray<MeshNode> holders, bool hydrated, string? subscriptionFailure)
+        => holders.Length > 1
+            ? Ambiguous($"the address is carried by {holders.Length} accounts; an administrator must resolve it")
+            : ClassifySingle(holders.IsDefaultOrEmpty ? null : holders[0], hydrated, subscriptionFailure);
+
+    private static UserIdentityLookup ClassifySingle(MeshNode? hit, bool hydrated, string? subscriptionFailure)
     {
         if (hit is not null)
             return Found(hit);
@@ -159,7 +204,7 @@ public readonly record struct UserIdentityLookup(MeshNode? Node, string? Unavail
 /// <summary>
 /// Hot, in-process index of mesh <c>User</c> nodes by email. Subscribes to
 /// <see cref="IMeshService.Query{T}"/> at construction and maintains a
-/// <see cref="ConcurrentDictionary{TKey, TValue}"/> snapshot so the user-context
+/// <see cref="UserEmailIndex"/> snapshot so the user-context
 /// middleware can resolve <c>email → mesh user</c> synchronously without ever
 /// awaiting on a hub-touching observable (which would deadlock).
 ///
@@ -175,11 +220,11 @@ public sealed class UserIdentityCache : IDisposable
     /// "who owns this id?", which is what stops a first-time sign-in from adopting a local part
     /// that already belongs to someone else (MeshWeaver#3561).
     /// </summary>
-    private readonly ConcurrentDictionary<string, (MeshNode Node, string Email)> _byId =
-        new(StringComparer.OrdinalIgnoreCase);
-
-    private readonly ConcurrentDictionary<string, MeshNode> _byEmail =
-        new(StringComparer.OrdinalIgnoreCase);
+    ///
+    /// <para>Both directions live in ONE <see cref="UserEmailIndex"/>: the email direction is derived
+    /// from the per-account record, so an address an account no longer carries stops resolving to it,
+    /// and an address carried by more than one account resolves to nobody (<see cref="Lookup"/>).</para>
+    private readonly UserEmailIndex _index = new();
     // The directory query's connection and its fault watcher. Registered with the hub (released in
     // its ShutDown phase, strictly before any scope closes — the index cannot fill from a dead
     // container) AND disposed by this singleton's own Dispose(), whichever the container reaches
@@ -210,7 +255,7 @@ public sealed class UserIdentityCache : IDisposable
     private int _opening;
 
     /// <summary>
-    /// Fires once per index snapshot/delta, AFTER it has been applied to <see cref="_byEmail"/>.
+    /// Fires once per index snapshot/delta, AFTER it has been applied to <see cref="_index"/>.
     ///
     /// <para>This is the observable event that makes an UNAVAILABLE lookup recoverable without any
     /// new machinery: the index is filled by a live query subscription, so "ask again when the
@@ -387,8 +432,7 @@ public sealed class UserIdentityCache : IDisposable
         // UntilDetermined turns into a pending question that the replacement chain's first snapshot
         // resolves. Found by review on #5048.
         Volatile.Write(ref _hydrated, false);
-        _byEmail.Clear();
-        _byId.Clear();
+        _index.Clear();
         Volatile.Write(ref _subscriptionFailure, null);
         var subscription = new SingleAssignmentDisposable();
         _connections.Add(subscription);
@@ -481,14 +525,10 @@ public sealed class UserIdentityCache : IDisposable
                 // ambiguity #974 exists to prevent — and OwnerEmailOf as "nobody owns this id".
                 // Down first, rebuild, then up again LAST (below).
                 Volatile.Write(ref _hydrated, false);
-                _byEmail.Clear();
-                _byId.Clear();
+                _index.Clear();
                 foreach (var node in change.Items)
                     if (TryGetEmail(node, out var email))
-                    {
-                        _byEmail[email] = node;
-                        if (!string.IsNullOrEmpty(node.Id)) _byId[node.Id] = (node, email);
-                    }
+                        _index.Upsert(node, email);
                 // The index is authoritative from here on: a miss now genuinely means "no mesh
                 // User node carries this email". Set LAST, after the snapshot is applied, so a
                 // concurrent reader never sees "hydrated" over a half-built index.
@@ -497,20 +537,16 @@ public sealed class UserIdentityCache : IDisposable
                 break;
             case QueryChangeType.Added:
             case QueryChangeType.Updated:
+                // Upsert REPLACES the account's previous address: one whose address changed (or was
+                // cleared) stops resolving under the old one — it used to keep resolving until the
+                // next Reset.
                 foreach (var node in change.Items)
-                    if (TryGetEmail(node, out var email))
-                    {
-                        _byEmail[email] = node;
-                        if (!string.IsNullOrEmpty(node.Id)) _byId[node.Id] = (node, email);
-                    }
+                    _index.Upsert(node, TryGetEmail(node, out var email) ? email : null);
                 break;
             case QueryChangeType.Removed:
+                // Removes THIS account only: another account carrying the same address stays.
                 foreach (var node in change.Items)
-                {
-                    if (TryGetEmail(node, out var email))
-                        _byEmail.TryRemove(email, out _);
-                    if (!string.IsNullOrEmpty(node.Id)) _byId.TryRemove(node.Id, out _);
-                }
+                    _index.Remove(node);
                 break;
         }
     }
@@ -521,7 +557,9 @@ public sealed class UserIdentityCache : IDisposable
     ///
     /// <para>The three legs, and why each is what it is:
     /// <list type="bullet">
-    ///   <item><description>A hit is <b>Found</b>.</description></item>
+    ///   <item><description>A hit on exactly ONE account is <b>Found</b>.</description></item>
+    ///   <item><description>An address carried by MORE than one account is <b>Ambiguous</b> — it
+    ///     resolves to nobody, whatever the hydration state (both nodes exist either way).</description></item>
     ///   <item><description>A miss on a HYDRATED index is <b>Unknown</b> — the snapshot has landed,
     ///     so the absence is a fact about the directory.</description></item>
     ///   <item><description>A miss BEFORE the first snapshot, or after the subscription faulted, is
@@ -545,11 +583,18 @@ public sealed class UserIdentityCache : IDisposable
         // timer and no retry loop, the caller IS the trigger.
         EnsureOpen();
 
-        _byEmail.TryGetValue(email, out var node);
-        return UserIdentityLookup.Classify(
-            node,
+        var holders = _index.Resolve(email);
+        var lookup = UserIdentityLookup.ClassifyHolders(
+            holders,
             Volatile.Read(ref _hydrated),
             Volatile.Read(ref _subscriptionFailure));
+        if (lookup.IsAmbiguous)
+            // The address is not logged; the count is.
+            _logger.LogWarning(
+                "UserIdentityCache: an address is carried by {Count} User nodes — resolving it to no account. "
+                + "An administrator must leave the address on one account.",
+                holders.Length);
+        return lookup;
     }
 
     /// <summary>
@@ -574,7 +619,7 @@ public sealed class UserIdentityCache : IDisposable
         Hydrated: Volatile.Read(ref _hydrated),
         EverHydrated: Volatile.Read(ref _everHydrated),
         Failure: Volatile.Read(ref _subscriptionFailure),
-        IndexedUsers: _byEmail.Count);
+        IndexedUsers: _index.AddressCount);
 
     /// <summary>
     /// The email of the mesh <c>User</c> node whose <c>Id</c> is <paramref name="id"/>, or
@@ -587,7 +632,7 @@ public sealed class UserIdentityCache : IDisposable
     {
         if (string.IsNullOrEmpty(id) || !Volatile.Read(ref _hydrated))
             return null;
-        return _byId.TryGetValue(id, out var owner) ? owner.Email : null;
+        return _index.EmailOf(id);
     }
 
     /// <summary>
