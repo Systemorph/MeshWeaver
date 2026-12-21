@@ -558,7 +558,19 @@ public class MethodBoundCaseShapeProbe
     [MemberData(nameof(Seconds))]
     public async Task DelayEnumeratedRow(int seconds) => await Task.Delay(TimeSpan.FromSeconds(seconds), CancellationToken.None);
 
-    /// <summary>Declares a timeout longer than the probe bound, and awaits past it.</summary>
+    /// <summary>
+    /// Declares a timeout longer than the probe bound, and awaits past it — IGNORING the test's token, like
+    /// every other stuck probe here. Awaiting <c>TestContext.Current.CancellationToken</c> made the probe's
+    /// own delay throw <see cref="TaskCanceledException"/> when xunit cancelled it at the timeout, and
+    /// whenever that fault was observed after the timeout verdict it surfaced as a
+    /// <c>[Test Cleanup Failure]</c> — <c>Errors: 1</c> in a run that asserts exactly <c>Errors: 0</c>
+    /// (MeshWeaver#9885). The probe's job is to outlive its timeout, not to react to it. The token is still
+    /// READ — xUnit1069 holds every timed test to that — and deliberately not passed on.
+    /// </summary>
     [Fact(Explicit = true, Timeout = TestTimeoutsTest.OwnTimeoutMilliseconds)]
-    public async Task DeclaresItsOwnTimeout() => await Task.Delay(TimeSpan.FromMinutes(2), TestContext.Current.CancellationToken);
+    public async Task DeclaresItsOwnTimeout()
+    {
+        _ = TestContext.Current.CancellationToken;
+        await Task.Delay(TimeSpan.FromMinutes(2), CancellationToken.None);
+    }
 }
