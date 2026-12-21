@@ -244,6 +244,38 @@ public class AreaRenderSupersedeTest(ITestOutputHelper output) : HubTestBase(out
     }
 
     [HubFact]
+    public async Task A_newest_render_that_throws_after_a_read_queued_between_keeps_the_older_view()
+    {
+        // #9501: with a read queued between two renders the older render RUNS (it is not skipped), so nothing is held
+        // as a fallback. When the newest render then throws, the view the read saw must stay on the area - the same
+        // outcome as a view that rendered earlier (A_newest_render_that_throws_never_regresses_below_a_view_already_rendered).
+        var host = await RenderProbeAreaAsync();
+        var read = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await PostInOneTurn(host, () =>
+        {
+            host.UpdateArea(new RenderingContext(Flooded), Controls.Html("older"));
+            host.Update(LayoutAreaReference.Data, data =>
+            {
+                read.TrySetResult(host.GetControl(Flooded));
+                return data;
+            });
+            host.UpdateArea(new RenderingContext(Flooded), ThrowingView());
+        });
+
+        var seen = await read.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        seen.Should().NotBeNull("the read queued between the two renders sees the older view (#9501)");
+        // A marker write queued behind the throwing render: once it lands, the render has run.
+        await PostInOneTurn(host, () => host.UpdateData("after", "done"));
+        await host.GetDataStream<string>("after")
+            .Should().Within(10.Seconds()).Emit(cancellationToken: TestContext.Current.CancellationToken);
+
+        var shown = await areaStream!.GetControlStream(Flooded)
+            .Should().Within(10.Seconds()).Emit(cancellationToken: TestContext.Current.CancellationToken);
+        shown.Should().BeOfType<HtmlControl>().Which.Data.Should().Be("older");
+    }
+
+    [HubFact]
     public async Task A_newest_render_that_throws_falls_back_to_the_view_it_superseded()
     {
         // Before #8774 the older render ran and stayed on screen when the newer one threw. With the

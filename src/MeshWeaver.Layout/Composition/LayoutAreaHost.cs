@@ -1399,7 +1399,11 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     /// <summary>
     /// Marks the newest posted write of EVERY area as having a read queued behind it. Called by <see cref="Update"/>
     /// BEFORE it posts the caller's function, so a write posted earlier (causally) is marked by the time the function
-    /// is queued; a write posted concurrently is at worst rendered rather than skipped, never the other way round.
+    /// is queued. A write whose UpdateArea call returned before this call began is therefore always marked. A write that
+    /// overlaps the call on another thread is ordered against the caller's read by nothing - exactly as two concurrent
+    /// callers are - so it may be queued ahead of the read, unmarked, when it registers after the mark loop passed its
+    /// area: the read then sees the view of the render before it (that one was marked), or none when the overlapping
+    /// write is the area's first. What a caller can rely on is the renders it has already posted when it posts its read.
     /// </summary>
     private void MarkQueuedRendersRead()
     {
@@ -1629,6 +1633,11 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     /// </summary>
     /// <param name="collection">The collection key to update (e.g. LayoutAreaReference.Data).</param>
     /// <param name="update">Transform applied to the current InstanceCollection.</param>
+    /// <remarks>
+    /// <paramref name="update"/> is the CALLER's function and runs on the stream's turn, so it may read any area of
+    /// the store: every area's newest posted render is rendered, not skipped, while it is queued behind (#9501). A
+    /// write that cannot read an area belongs on <see cref="UpdateData"/>, which keeps the newest-view-only rendering.
+    /// </remarks>
     public void Update(string collection, Func<InstanceCollection, InstanceCollection> update)
     {
         // The function is the CALLER's and runs on the stream's turn: it may read any area of the store (the
