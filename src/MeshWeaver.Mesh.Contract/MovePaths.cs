@@ -11,7 +11,7 @@ internal static class MovePathRelation
 
     /// <summary>
     /// The target names the same node as the source in every segment but differs in case — a
-    /// rename of the casing only (<c>VhvGruppe → VHVGruppe</c>). The mesh keys paths
+    /// rename of the casing only (<c>GlobexGroup → GLOBEXGroup</c>). The mesh keys paths
     /// case-insensitively, so the two are one key in a case-insensitive store.
     /// </summary>
     public const string CaseOnlyRename = nameof(CaseOnlyRename);

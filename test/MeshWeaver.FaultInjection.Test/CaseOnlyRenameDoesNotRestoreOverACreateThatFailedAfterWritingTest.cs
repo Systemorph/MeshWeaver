@@ -54,15 +54,15 @@ public class CaseOnlyRenameDoesNotRestoreOverACreateThatFailedAfterWritingTest(I
     {
         var ct = TestContext.Current.CancellationToken;
         var id = Guid.NewGuid().ToString("N")[..8];
-        var source = $"{TestPartition}/vhvgruppe-{id}";
-        var target = $"{TestPartition}/VHVGruppe-{id}";
+        var source = $"{TestPartition}/globexgroup-{id}";
+        var target = $"{TestPartition}/GLOBEXGroup-{id}";
         await Create(source, "Group", ct);
-        await Create($"{source}/birgit", "Birgit", ct);
-        await Create($"{source}/birgit/notes", "Notes", ct);
-        failing.FailFor($"{target}/birgit");
+        await Create($"{source}/jane", "Jane", ct);
+        await Create($"{source}/jane/notes", "Notes", ct);
+        failing.FailFor($"{target}/jane");
 
         MoveNodeResponse moved;
-        using (var fault = Storage.FailDeletes($"{target}/birgit"))
+        using (var fault = Storage.FailDeletes($"{target}/jane"))
         {
             moved = await ObserveNodeOperation(new MoveNodeRequest(source, target))
                 .Select(d => d.Message)
@@ -73,7 +73,7 @@ public class CaseOnlyRenameDoesNotRestoreOverACreateThatFailedAfterWritingTest(I
         }
 
         // The control: the create DID write, and its row is still there at the target's casing.
-        (await StoredAt($"{target}/birgit", ct))!.Path.Should().Be($"{target}/birgit",
+        (await StoredAt($"{target}/jane", ct))!.Path.Should().Be($"{target}/jane",
             "the create wrote its row before its post-creation step failed, and the rollback could not remove it");
 
         moved.Success.Should().BeFalse("the second leg's create failed");
@@ -89,7 +89,7 @@ public class CaseOnlyRenameDoesNotRestoreOverACreateThatFailedAfterWritingTest(I
         // Nothing was moved back: the staging path the answer names still holds the whole subtree.
         (await StoredAt(staging, ct)).Should().NotBeNull("the complete copy is at the staging path the answer names");
         (await Descendants(staging, ct)).OrderBy(p => p, StringComparer.Ordinal).Should().Equal(
-            [$"{staging}/birgit", $"{staging}/birgit/notes"], "the staging copy is complete");
+            [$"{staging}/jane", $"{staging}/jane/notes"], "the staging copy is complete");
     }
 
     private static string StagingNamedIn(string error, string target)

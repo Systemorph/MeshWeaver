@@ -51,7 +51,7 @@ public class CaseOnlyRenameNeverDeletesAtAFailedSecondLegsTargetTest(ITestOutput
     {
         var ct = TestContext.Current.CancellationToken;
         var (source, target) = await CreateTree(ct);
-        refusing.Refuse($"{target}/birgit");
+        refusing.Refuse($"{target}/jane");
 
         var moved = await Move(source, target, ct);
 
@@ -70,7 +70,7 @@ public class CaseOnlyRenameNeverDeletesAtAFailedSecondLegsTargetTest(ITestOutput
         // And staging keeps the complete subtree — the recovery data the answer names.
         (await StoredAt(staging, ct)).Should().NotBeNull("staging holds the complete copy");
         (await Descendants(staging, ct)).OrderBy(p => p, StringComparer.Ordinal).Should().Equal(
-            [$"{staging}/birgit", $"{staging}/birgit/notes"], "the staging copy is complete");
+            [$"{staging}/jane", $"{staging}/jane/notes"], "the staging copy is complete");
     }
 
     [Fact(Timeout = 90_000)]
@@ -91,8 +91,8 @@ public class CaseOnlyRenameNeverDeletesAtAFailedSecondLegsTargetTest(ITestOutput
             .Should().Contain("activity.node.move.caseRenameRestored", "a German viewer reads it in German");
 
         (await StoredAt(source, ct))!.Path.Should().Be(source, "the source key carries the source's casing again");
-        (await StoredAt($"{source}/birgit", ct))!.Path.Should().Be($"{source}/birgit");
-        (await StoredAt($"{source}/birgit/notes", ct))!.Path.Should().Be($"{source}/birgit/notes");
+        (await StoredAt($"{source}/jane", ct))!.Path.Should().Be($"{source}/jane");
+        (await StoredAt($"{source}/jane/notes", ct))!.Path.Should().Be($"{source}/jane/notes");
         var siblings = await ChildrenOf(TestPartition, ct);
         siblings.Where(p => p.Contains(id, StringComparison.Ordinal)
                 || p.StartsWith($"{TestPartition}/{StagingMarker}", StringComparison.Ordinal))
@@ -111,7 +111,7 @@ public class CaseOnlyRenameNeverDeletesAtAFailedSecondLegsTargetTest(ITestOutput
     {
         var ct = TestContext.Current.CancellationToken;
         var (source, target) = await CreateTree(ct);
-        refusing.Refuse($"{target}/birgit");
+        refusing.Refuse($"{target}/jane");
 
         (await ReadNode(source).Timeout(ReadNodeTimeout).FirstAsync().Await(ct)).Should().NotBeNull();
         var sourceHub = Mesh.GetHostedHub(new Address(source), HostedHubCreation.Never);
@@ -136,11 +136,11 @@ public class CaseOnlyRenameNeverDeletesAtAFailedSecondLegsTargetTest(ITestOutput
     private async Task<(string Source, string Target)> CreateTree(CancellationToken ct)
     {
         var id = Guid.NewGuid().ToString("N")[..8];
-        var source = $"{TestPartition}/vhvgruppe-{id}";
-        var target = $"{TestPartition}/VHVGruppe-{id}";
+        var source = $"{TestPartition}/globexgroup-{id}";
+        var target = $"{TestPartition}/GLOBEXGroup-{id}";
         await Create(source, "Group", ct);
-        await Create($"{source}/birgit", "Birgit", ct);
-        await Create($"{source}/birgit/notes", "Notes", ct);
+        await Create($"{source}/jane", "Jane", ct);
+        await Create($"{source}/jane/notes", "Notes", ct);
         return (source, target);
     }
 

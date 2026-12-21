@@ -37,11 +37,11 @@ public class MoveRenamesByCaseOnlyOnTheFileSystemTest(ITestOutputHelper output) 
     {
         var ct = TestContext.Current.CancellationToken;
         var id = Guid.NewGuid().ToString("N")[..8];
-        var source = $"{TestPartition}/vhvgruppe-{id}";
+        var source = $"{TestPartition}/globexgroup-{id}";
         await Create(source, "Group", ct);
-        await Create($"{source}/birgit", "Birgit", ct);
+        await Create($"{source}/jane", "Jane", ct);
 
-        await RenameAndAssertOnlyTheNewCasing(id, $"vhvgruppe-{id}", $"VHVGruppe-{id}", ct);
+        await RenameAndAssertOnlyTheNewCasing(id, $"globexgroup-{id}", $"GLOBEXGroup-{id}", ct);
     }
 
     /// <summary>
@@ -57,10 +57,10 @@ public class MoveRenamesByCaseOnlyOnTheFileSystemTest(ITestOutputHelper output) 
     {
         var ct = TestContext.Current.CancellationToken;
         var id = Guid.NewGuid().ToString("N")[..8];
-        var sourceLeaf = $"vhvgruppe-{id}";
+        var sourceLeaf = $"globexgroup-{id}";
         var source = $"{TestPartition}/{sourceLeaf}";
         var created = await Create(source, "Group", ct);
-        await Create($"{source}/birgit", "Birgit", ct);
+        await Create($"{source}/jane", "Jane", ct);
 
         // Re-store the source root in the split pattern, as an authored content tree holds it.
         var partitionDir = Path.Combine(root, TestPartition);
@@ -70,7 +70,7 @@ public class MoveRenamesByCaseOnlyOnTheFileSystemTest(ITestOutputHelper output) 
         await File.WriteAllTextAsync(Path.Combine(partitionDir, sourceLeaf, "index.md"), "# Group\n", ct);
         Output.WriteLine($"split source: {string.Join(", ", Directory.GetFileSystemEntries(Path.Combine(partitionDir, sourceLeaf)).Select(Path.GetFileName))}");
 
-        await RenameAndAssertOnlyTheNewCasing(id, sourceLeaf, $"VHVGruppe-{id}", ct);
+        await RenameAndAssertOnlyTheNewCasing(id, sourceLeaf, $"GLOBEXGroup-{id}", ct);
     }
 
     /// <summary>
@@ -84,12 +84,12 @@ public class MoveRenamesByCaseOnlyOnTheFileSystemTest(ITestOutputHelper output) 
     {
         var ct = TestContext.Current.CancellationToken;
         var id = Guid.NewGuid().ToString("N")[..8];
-        var padding = new string('x', 200 - $"vhvgruppe-{id}".Length);
-        var sourceLeaf = $"vhvgruppe-{id}{padding}";
-        var targetLeaf = $"VHVGruppe-{id}{padding}";
+        var padding = new string('x', 200 - $"globexgroup-{id}".Length);
+        var sourceLeaf = $"globexgroup-{id}{padding}";
+        var targetLeaf = $"GLOBEXGroup-{id}{padding}";
         sourceLeaf.Should().HaveLength(200);
         await Create($"{TestPartition}/{sourceLeaf}", "Group", ct);
-        await Create($"{TestPartition}/{sourceLeaf}/birgit", "Birgit", ct);
+        await Create($"{TestPartition}/{sourceLeaf}/jane", "Jane", ct);
 
         await RenameAndAssertOnlyTheNewCasing(id, sourceLeaf, targetLeaf, ct);
     }
@@ -120,12 +120,12 @@ public class MoveRenamesByCaseOnlyOnTheFileSystemTest(ITestOutputHelper output) 
         after.Should().Contain(n => n.StartsWith(targetLeaf + ".", StringComparison.Ordinal),
             "and so does the node's own file");
         Directory.GetFiles(Path.Combine(partitionDir, targetLeaf)).Select(Path.GetFileNameWithoutExtension)
-            .Should().Equal(["birgit"], "the descendant travelled under the new casing");
+            .Should().Equal(["jane"], "the descendant travelled under the new casing");
 
         var descendants = await Storage.ListDescendantPaths(target)
             .Take(1)
             .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
-        descendants.Should().Equal([$"{target}/birgit"], "the store lists the subtree at its new casing");
+        descendants.Should().Equal([$"{target}/jane"], "the store lists the subtree at its new casing");
     }
 
     private static string[] Entries(string dir, string id) =>
