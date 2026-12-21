@@ -244,6 +244,42 @@ public class AreaRenderSupersedeTest(ITestOutputHelper output) : HubTestBase(out
     }
 
     [HubFact]
+    public async Task A_render_posted_by_a_second_producer_while_a_read_is_posted_is_seen_by_the_read()
+    {
+        // #9501 review: two producers. While producer B is inside host.Update (after its mark, before its post),
+        // producer A posts the area's FIRST render; B's read is queued behind it, then A's newer render behind the
+        // read. Queue order [first render, read, newer render] - the read must see a view.
+        var host = await RenderProbeAreaAsync();
+        var read = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await PostInOneTurn(host, () =>
+        {
+            host.BeforeReadPostedForTest = () =>
+                Task.Run(() => host.UpdateArea(new RenderingContext(Flooded), Controls.Html("first"))).Wait();
+            try
+            {
+                host.Update(LayoutAreaReference.Data, data =>
+                {
+                    read.TrySetResult(host.GetControl(Flooded));
+                    return data;
+                });
+            }
+            finally
+            {
+                host.BeforeReadPostedForTest = null;
+            }
+            host.UpdateArea(new RenderingContext(Flooded), Controls.Html("second"));
+        });
+
+        var seen = await read.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        seen.Should().NotBeNull(
+            "a render queued ahead of the read by a second producer must not be skipped for one queued behind it (#9501)");
+        await areaStream!.GetControlStream(Flooded)
+            .Should().Within(10.Seconds()).Match(c => c is HtmlControl { Data: "second" },
+                cancellationToken: TestContext.Current.CancellationToken);
+    }
+
+    [HubFact]
     public async Task A_newest_render_that_throws_after_a_read_queued_between_keeps_the_older_view()
     {
         // #9501: with a read queued between two renders the older render RUNS (it is not skipped), so nothing is held

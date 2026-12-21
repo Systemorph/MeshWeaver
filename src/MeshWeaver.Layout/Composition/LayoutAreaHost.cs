@@ -1644,8 +1644,13 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         // stream's Current). A render of an area that is still queued ahead of it must therefore not be
         // skipped on the strength of a newer render queued behind it (#9501) - mark them before posting.
         MarkQueuedRendersRead();
+        BeforeReadPostedForTest?.Invoke();
         PostCollectionUpdate(collection, update);
     }
+
+    /// <summary>Test seam (#9501): runs in <see cref="Update"/> after the queued renders were marked and before the
+    /// read is posted, so a test can post a second producer's render exactly there. Null outside tests.</summary>
+    internal Action? BeforeReadPostedForTest { get; set; }
 
     // The post itself, for writes whose function is the framework's own and cannot read an area:
     // UpdateData and the data feeds. They do not mark, so they never stop an older render being skipped.
