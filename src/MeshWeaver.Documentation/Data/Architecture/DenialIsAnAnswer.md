@@ -193,3 +193,23 @@ human-facing surfaces render their own refusal — the portal's typed error card
   the same value inside the fold, and what that forbids.
 - [Error Propagation & Wedges](../ErrorPropagationAndWedges) — what an unhandled fault costs
   downstream of a tool surface.
+
+## A refused write-back from a mirror (#9870)
+
+A mirror (`JsonSynchronizationStream`, a typed remote stream) posts each local change to its owner as a
+`DataChangeRequest`. When the owner's access pipeline refuses the write it NACKs with
+`ErrorType.Unauthorized` and logs the refusal as a Warning itself. The mirror used to log the same
+refusal again as an **Error with the stack trace**, once per queued change: 17 Error records in 4 ms on
+the public instance for one person editing a node they could not update, filed as two instance-telemetry
+incidents. It also raised the refusal as an unclassified `InvalidOperationException`.
+
+`JsonSynchronizationStream.ReportChangeRequestFault` now treats an `Unauthorized`/`Forbidden` delivery
+failure as the answer it is: a Warning without a stack, raised on the stream as
+`UnauthorizedAccessException` — the kind the stream's `StreamErrorEvent` handler already raises for
+`Forbidden`, which views classify as a denial. Every other fault keeps its Error and its wrapping.
+Pinned by `ARefusedChangeRequestIsADenialNotAnErrorTest` (negative controls: `NotFound`, `Unavailable`,
+`Exception`, a teardown).
+
+This changes how the refusal is reported, not whether it happens: the write is still refused, fail-closed,
+by the owner. Whether that person should have been able to write is an access question, answered from the
+grants of every identity they sign in with, never by this code.

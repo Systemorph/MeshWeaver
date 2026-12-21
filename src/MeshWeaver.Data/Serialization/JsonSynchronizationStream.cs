@@ -617,13 +617,7 @@ public static class JsonSynchronizationStream
                                                 $"DataChangeRequest failed for stream {reduced.StreamId}: {reason}"));
                                         }
                                     },
-                                    ex =>
-                                    {
-                                        logger.LogError(ex, "Stream {streamId} DataChangeRequest failed",
-                                            reduced.StreamId);
-                                        reduced.OnError(new InvalidOperationException(
-                                            $"DataChangeRequest failed for stream {reduced.StreamId}", ex));
-                                    });
+                                    ex => reduced.OnError(ReportChangeRequestFault(logger, reduced.StreamId, ex)));
                         }
                     },
                     ex => logger.LogDebug(ex, "Stream {streamId} errored", reduced.StreamId))
@@ -2917,6 +2911,34 @@ public static class JsonSynchronizationStream
         var (updatedJson, patch) = ApplyPatchWithCorrectUnescaping(request.Change.Content, currentJson, options);
         var updated = updatedJson.Deserialize<InstanceCollection>(options);
         return (updated!, patch);
+    }
+
+    /// <summary>
+    /// The fault a mirror raises when the owner did not apply its <see cref="DataChangeRequest"/>,
+    /// logged at the level the cause deserves.
+    ///
+    /// <para>🚨 <b>A refusal the mesh decided is an answer, not a fault</b> (Doc/Architecture/DenialIsAnAnswer,
+    /// MeshWeaver#9870). When the owner's access pipeline refuses the write it NACKs with
+    /// <see cref="ErrorType.Unauthorized"/> / <see cref="ErrorType.Forbidden"/> and logs that refusal
+    /// itself. Logging it again here as an Error with the stack trace turned one person editing a node
+    /// they may only read into an instance-telemetry incident: 17 Error records in 4 ms on the public
+    /// instance, one per queued change, all the same denial. The denial is logged as a Warning and raised
+    /// as <see cref="UnauthorizedAccessException"/>, the kind views classify as a denial — the same mapping
+    /// the stream's <c>StreamErrorEvent</c> handler applies to <see cref="ErrorType.Forbidden"/>. Every other
+    /// fault keeps the Error and the wrapping it had.</para>
+    /// </summary>
+    internal static Exception ReportChangeRequestFault(ILogger logger, string streamId, Exception ex)
+    {
+        if (ex is DeliveryFailureException { Failure.ErrorType: ErrorType.Unauthorized or ErrorType.Forbidden } denied)
+        {
+            logger.LogWarning("Stream {streamId} DataChangeRequest refused by the owner: {Reason}",
+                streamId, denied.Message);
+            // The stack stays reachable for a debugging session without making the refusal an incident.
+            logger.LogDebug(ex, "Stream {streamId} DataChangeRequest refusal detail", streamId);
+            return new UnauthorizedAccessException(denied.Message, ex);
+        }
+        logger.LogError(ex, "Stream {streamId} DataChangeRequest failed", streamId);
+        return new InvalidOperationException($"DataChangeRequest failed for stream {streamId}", ex);
     }
 
     /// <summary>
