@@ -47,7 +47,8 @@ namespace MeshWeaver.Graph.Security;
 /// by construction, the very string the fold matches that caller with — a self-grant, a
 /// self-subscription, a creator's own membership;</item>
 /// <item>an empty subject — it names nobody and was never the incident's shape; refusing it would
-/// break a form that creates a grant before its subject is picked.</item>
+/// break a form that creates a grant before its subject is picked. It passes with an advisory and
+/// a log line, like a not-yet-existing account id, so the confers-nothing row is visible.</item>
 /// </list>
 ///
 /// <para><b>Writers that are exempt:</b> the system identity (<see cref="WellKnownUsers.System"/> —
@@ -137,17 +138,20 @@ public sealed class AccessSubjectExistenceValidator : INodeValidator
             return Observable.Return(NodeValidationResult.Valid());
 
         var subject = SubjectOf(node, _hub);
-        if (string.IsNullOrEmpty(subject))
-            return Observable.Return(NodeValidationResult.Valid());
 
         // A CHANGE, never a state: the stored subject round-tripped is not a new write of it.
         if (context.Operation == NodeOperation.Update
             && context.ExistingNode is { } existing
-            && string.Equals(SubjectOf(existing, _hub), subject, StringComparison.Ordinal))
+            && string.Equals(SubjectOf(existing, _hub) ?? "", subject ?? "", StringComparison.Ordinal))
             return Observable.Return(NodeValidationResult.Valid());
 
         if (IsPlatformWriter(context.AccessContext))
             return Observable.Return(NodeValidationResult.Valid());
+
+        // An empty subject names nobody, so the row confers nothing — but refusing it would break a
+        // form that writes the row before its subject is picked. Visible, not refused.
+        if (string.IsNullOrEmpty(subject))
+            return Observable.Return(AcceptEmpty(node, field));
 
         if (WellKnownSubjects.Contains(subject))
             return Observable.Return(NodeValidationResult.Valid());
@@ -193,6 +197,16 @@ public sealed class AccessSubjectExistenceValidator : INodeValidator
         && string.Equals(subject, subject.Trim(), StringComparison.Ordinal)
         && !subject.Contains('/')
         && !ServiceIdentity.IsServiceObjectId(subject);
+
+    private NodeValidationResult AcceptEmpty(MeshNode node, string field)
+    {
+        _logger.LogInformation(
+            "AccessSubjectGuard: {NodeType} '{Path}' names no subject ({Field} is empty) — accepted; it "
+            + "confers nothing until a subject is set.",
+            node.NodeType, node.Path, field);
+        return NodeValidationResult.ValidWithWarning(
+            $"{field} on '{node.Path}' is empty: the row grants nothing to anyone until a subject is set.");
+    }
 
     private NodeValidationResult AcceptPending(MeshNode node, string field, string subject)
     {

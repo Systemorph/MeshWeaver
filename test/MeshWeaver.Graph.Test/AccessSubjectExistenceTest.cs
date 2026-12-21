@@ -254,6 +254,15 @@ public class AccessSubjectExistenceTest(ITestOutputHelper output) : MonolithMesh
         (await Judge(page, Person)).IsValid.Should().BeTrue();
     }
 
+    [Fact]
+    public async Task AnEmptySubject_Passes_WithAnAdvisory()
+    {
+        var result = await Judge(Membership(Group, ""), Person);
+        result.IsValid.Should().BeTrue("a form may write the row before its subject is picked");
+        result.Warning.Should().Contain("grants nothing",
+            "an empty subject confers nothing, so the write says so rather than passing silently");
+    }
+
     // ——— a CHANGE, never a state ————————————————————————————————————————————————————
 
     [Fact]
