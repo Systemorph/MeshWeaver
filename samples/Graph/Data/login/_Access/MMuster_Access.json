@@ -1,13 +1,13 @@
 {
-  "id": "Samuel_Access",
+  "id": "MMuster_Access",
   "namespace": "login/_Access",
-  "name": "Samuel Access",
+  "name": "MMuster Access",
   "icon": "/static/NodeTypeIcons/shield.svg",
   "nodeType": "AccessAssignment",
   "content": {
     "$type": "AccessAssignment",
-    "accessObject": "Samuel",
-    "displayName": "Samuel Glauser",
+    "accessObject": "MMuster",
+    "displayName": "Max Muster",
     "roles": [
       {
         "role": "Viewer"

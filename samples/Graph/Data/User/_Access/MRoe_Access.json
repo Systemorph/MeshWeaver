@@ -1,13 +1,13 @@
 {
-  "id": "Roland_Access",
-  "namespace": "MeshWeaver/_Access",
-  "name": "Roland Access",
+  "id": "MRoe_Access",
+  "namespace": "User/_Access",
+  "name": "MRoe Access",
   "icon": "/static/NodeTypeIcons/shield.svg",
   "nodeType": "AccessAssignment",
   "content": {
     "$type": "AccessAssignment",
-    "accessObject": "Roland",
-    "displayName": "Roland Buergi",
+    "accessObject": "MRoe",
+    "displayName": "Max Roe",
     "roles": [
       {
         "role": "Viewer"

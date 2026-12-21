@@ -1,13 +1,13 @@
 {
-  "id": "Roland_Access",
-  "namespace": "Systemorph/_Access",
-  "name": "Roland Access",
+  "id": "MMuster_Access",
+  "namespace": "Type/_Access",
+  "name": "MMuster Access",
   "icon": "/static/NodeTypeIcons/shield.svg",
   "nodeType": "AccessAssignment",
   "content": {
     "$type": "AccessAssignment",
-    "accessObject": "Roland",
-    "displayName": "Roland Buergi",
+    "accessObject": "MMuster",
+    "displayName": "Max Muster",
     "roles": [
       {
         "role": "Viewer"
