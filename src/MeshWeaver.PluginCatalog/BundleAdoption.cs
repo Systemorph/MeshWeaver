@@ -385,9 +385,36 @@ public sealed class BundleAdoptionLedger
     /// <summary>Every recorded attempt, oldest first.</summary>
     public ImmutableList<BundleAdoptionOutcome> Outcomes => Volatile.Read(ref outcomes);
 
-    /// <summary>The attempts that left something to compile here.</summary>
+    /// <summary>
+    /// 🚨 The LATEST attempt per package and registry, in the order those attempts were made — the
+    /// state the lane is in NOW (#9874).
+    ///
+    /// <para>The ledger is a history, and a history never forgets: a package that missed once at
+    /// boot and was fully adopted by a later pass (the held-NodeType retry, a module-published
+    /// broadcast, the safety net) stayed in <see cref="Misses"/> for the life of the process, so
+    /// <c>/health</c> read Degraded for good on an instance that had converged — and a NEW miss then
+    /// hid behind the same status. A later attempt for the same package and registry SUPERSEDES the
+    /// earlier one; a package whose latest attempt still misses stays a miss, by name.</para>
+    /// </summary>
+    public ImmutableList<BundleAdoptionOutcome> Current
+    {
+        get
+        {
+            var all = Outcomes;
+            var latest = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < all.Count; i++)
+                latest[KeyOf(all[i])] = i;
+            return all.Where((o, i) => latest[KeyOf(o)] == i).ToImmutableList();
+        }
+    }
+
+    /// <summary>The packages whose LATEST attempt left something to compile here
+    /// (<see cref="Current"/>) — a miss a later attempt resolved is history, not state.</summary>
     public ImmutableList<BundleAdoptionOutcome> Misses =>
-        Outcomes.Where(o => o.IsMiss).ToImmutableList();
+        Current.Where(o => o.IsMiss).ToImmutableList();
+
+    private static string KeyOf(BundleAdoptionOutcome outcome) =>
+        $"{outcome.Registry.TrimEnd('/')}|{outcome.PluginId}";
 
     /// <summary>
     /// The one line every surface renders: how many attempts, how many assemblies adopted, and —
@@ -404,7 +431,13 @@ public sealed class BundleAdoptionLedger
         if (all.IsEmpty)
             return "no bundle adoption has been attempted in this process";
 
-        var misses = all.Where(o => o.IsMiss).ToArray();
+        // Misses are judged on each package's LATEST attempt (#9874); the earlier misses a later
+        // attempt resolved are counted, so the history stays readable without holding the status.
+        var misses = Misses.ToArray();
+        var resolved = all.Count(o => o.IsMiss) - Current.Count(o => o.IsMiss);
+        var resolvedSuffix = resolved == 0
+            ? string.Empty
+            : $" ({resolved} earlier miss(es) resolved by a later attempt)";
         var adopted = all.Sum(o => o.Adopted);
         // 🚨 The attempts that offered nothing are NAMED in the denominator rather than silently
         // dropped from it. "25 attempts, 25 adopted, no misses" over a population where 13 carried
@@ -422,9 +455,9 @@ public sealed class BundleAdoptionLedger
                   + $"{notApplicable[0].Reason ?? "adoption does not apply to this process"})");
         if (misses.Length == 0)
             return $"{all.Count} adoption attempt(s), {adopted} assembly/assemblies adopted, "
-                + $"no misses{nothingSuffix}";
+                + $"no misses{nothingSuffix}{resolvedSuffix}";
 
-        return $"{all.Count} adoption attempt(s), {adopted} assembly/assemblies adopted{nothingSuffix}, "
+        return $"{all.Count} adoption attempt(s), {adopted} assembly/assemblies adopted{nothingSuffix}{resolvedSuffix}, "
             + $"{misses.Length} MISS(es) — content the registry was meant to serve did not arrive "
             + "(a NodeType compiles here instead; a module that was not served is missing from its bundle): "
             + string.Join("; ", misses.Take(Math.Max(1, maxNamed)).Select(m => m.Describe()))
