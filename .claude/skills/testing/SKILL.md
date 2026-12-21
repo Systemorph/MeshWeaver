@@ -165,7 +165,7 @@ first. Never rerun a hung test "to see".
 
 ### DevLogin and access control
 
-`MonolithMeshTestBase` auto-logs in `rbuergi@systemorph.com` as Admin. Available helpers:
+`MonolithMeshTestBase` auto-logs in `mmuster@example.com` (ObjectId `MMuster`) as Admin. Available helpers:
 `TestUsers.Admin`, `TestUsers.SampleUsers()`, `builder.AddSampleUsers()`.
 
 For per-user access-control tests, use
