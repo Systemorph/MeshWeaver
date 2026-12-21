@@ -43,11 +43,11 @@ public class CaseOnlyRenameReportsAPartialFirstLegDeleteTest(ITestOutputHelper o
     {
         var ct = TestContext.Current.CancellationToken;
         var id = Guid.NewGuid().ToString("N")[..8];
-        var source = $"{TestPartition}/vhvgruppe-{id}";
-        var target = $"{TestPartition}/VHVGruppe-{id}";
+        var source = $"{TestPartition}/globexgroup-{id}";
+        var target = $"{TestPartition}/GLOBEXGroup-{id}";
         await Create(source, "Group", ct);
-        await Create($"{source}/birgit", "Birgit", ct);
-        await Create($"{source}/birgit/notes", "Notes", ct);
+        await Create($"{source}/jane", "Jane", ct);
+        await Create($"{source}/jane/notes", "Notes", ct);
 
         MoveNodeResponse moved;
         using (var fault = Storage.FailDeleteMany(source))
@@ -73,7 +73,7 @@ public class CaseOnlyRenameReportsAPartialFirstLegDeleteTest(ITestOutputHelper o
         // The control: the staging path the answer names holds the complete subtree.
         (await StoredAt(staging, ct)).Should().NotBeNull("the complete copy is at the staging path the answer names");
         (await Descendants(staging, ct)).OrderBy(p => p, StringComparer.Ordinal).Should().Equal(
-            [$"{staging}/birgit", $"{staging}/birgit/notes"], "the staging copy is complete");
+            [$"{staging}/jane", $"{staging}/jane/notes"], "the staging copy is complete");
         // And the source is indeed incomplete: the descendants went, the root stayed.
         (await StoredAt(source, ct)).Should().NotBeNull("the fault left the source root behind");
         (await Descendants(source, ct)).Should().BeEmpty("the batch removed every descendant before it faulted");

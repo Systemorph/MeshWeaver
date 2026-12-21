@@ -35,9 +35,9 @@ public class NodeMetaEntriesTest
         DateTimeOffset? modified = null,
         string? modifiedBy = null,
         string nodeType = "Crm/Client") =>
-        new("SchenkerLabs")
+        new("InitechLabs")
         {
-            Name = "Schenker Labs",
+            Name = "Initech Labs",
             NodeType = nodeType,
             CreatedDate = created ?? default,
             CreatedBy = createdBy,

@@ -51,14 +51,14 @@ public class CaseOnlyRenameKeepsWhatAPostCreationHandlerWroteTest(ITestOutputHel
     {
         var ct = TestContext.Current.CancellationToken;
         var id = Guid.NewGuid().ToString("N")[..8];
-        var source = $"{TestPartition}/vhvgruppe-{id}";
-        var target = $"{TestPartition}/VHVGruppe-{id}";
+        var source = $"{TestPartition}/globexgroup-{id}";
+        var target = $"{TestPartition}/GLOBEXGroup-{id}";
         await Create(source, "Group", ct);
-        await Create($"{source}/birgit", "Birgit", ct);
-        await Create($"{source}/birgit/notes", "Notes", ct);
+        await Create($"{source}/jane", "Jane", ct);
+        await Create($"{source}/jane/notes", "Notes", ct);
         var handler = Mesh.ServiceProvider.GetRequiredService<ChildWritingHandler>();
         handler.WriteUnder(target);
-        refusing.Refuse($"{target}/birgit");
+        refusing.Refuse($"{target}/jane");
 
         var moved = await ObserveNodeOperation(new MoveNodeRequest(source, target))
             .Select(d => d.Message)
@@ -81,7 +81,7 @@ public class CaseOnlyRenameKeepsWhatAPostCreationHandlerWroteTest(ITestOutputHel
         (await StoredAt(target, ct)).Should().NotBeNull("the target root whose handlers ran was left as it is");
         (await StoredAt(staging, ct)).Should().NotBeNull("the complete copy is at the staging path the answer names");
         (await Descendants(staging, ct)).OrderBy(p => p, StringComparer.Ordinal).Should().Equal(
-            [$"{staging}/birgit", $"{staging}/birgit/notes"], "the staging copy is complete");
+            [$"{staging}/jane", $"{staging}/jane/notes"], "the staging copy is complete");
     }
 
     private static string StagingNamedIn(string error, string target)
