@@ -214,6 +214,16 @@ public sealed record PackageResult(string Id)
     public string? InstallError { get; init; }
 
     /// <summary>
+    /// Why a CLOSED image holds this package instead of installing it — the instance's own standing
+    /// hold (<c>InstanceAutoRegistrationService.StandingTypeSetHold</c>): a NodeType the package
+    /// needs is not registered on a closed type set, so the package installs where it is, and
+    /// nothing a candidate changes could install it here. Null when the package installed or
+    /// failed. Not a failure (<see cref="Success"/> stays true) and not a pass either: nothing in
+    /// the package was judged, and every summary line says so (MeshWeaver#4413).
+    /// </summary>
+    public string? HeldReason { get; init; }
+
+    /// <summary>
     /// Idempotence failure detail: a SECOND install of the identical snapshot must write zero
     /// nodes (the unchanged-skip is what keeps a re-sync from churning versions, re-broadcasting
     /// nodes and recompiling untouched NodeTypes). Null when the re-install wrote nothing.
@@ -293,6 +303,7 @@ public sealed record GateReport(IReadOnlyList<PackageResult> Packages)
                 Id = package.Id,
                 NodeCount = package.NodeCount,
                 InstallError = package.InstallError,
+                HeldReason = package.HeldReason,
                 IdempotenceError = package.IdempotenceError,
                 ContentError = package.ContentError,
                 NodeTypes = package.NodeTypes
@@ -351,6 +362,8 @@ public sealed record GateReport(IReadOnlyList<PackageResult> Packages)
                                  : $" [{package.ContentAssetsServed}/{package.ContentAssets} content asset(s) served]") +
                              (package.Upstream ? " [upstream: installed, not gated here]" : "") +
                              (package.Support ? " [support: installed, gated on another shard]" : ""));
+            if (package.HeldReason is not null)
+                output.WriteLine($"    held on this closed image, not judged: {package.HeldReason}");
             if (package.InstallError is not null)
                 output.WriteLine($"    install{Debt(verdict, package.Id, "install")}: {package.InstallError}");
             if (package.IdempotenceError is not null)
@@ -404,6 +417,8 @@ public sealed record GateReport(IReadOnlyList<PackageResult> Packages)
 
     private static string Label(PackageResult package, GateVerdict? verdict)
     {
+        if (package.HeldReason is not null && package.Success)
+            return "HELD";
         if (package.Success)
             return "PASS";
         if (verdict is null)

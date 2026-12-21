@@ -4110,11 +4110,19 @@ public static class PackageInstaller
                         ? Observable.Return(System.Reactive.Unit.Default)
                         // Name the occupant where there is one: "not registered" would send the
                         // packager off to create a node that is already sitting at that path.
-                        : Observable.Throw<System.Reactive.Unit>(new InvalidOperationException(
+                        // 🚨 TYPED (MeshWeaver#4413): the singular create path already raises
+                        // NodeTypeNotRegisteredException, and the default-install lane classifies a
+                        // closed type set's refusal by that TYPE (StandingTypeSetHold). A plain
+                        // InvalidOperationException here made the SAME refusal a hold on one path
+                        // and a failure on the other — an instance of another package's withheld
+                        // type (LearningRoadmap's Edu/LearningJourney plan) failed a closed host's
+                        // install where its root-typed sibling was held.
+                        : Observable.Throw<System.Reactive.Unit>(new NodeTypeNotRegisteredException(
                             $"Install of '{manifest.Id}' failed: NodeType(s) not registered: "
                             + string.Join(", ", missing.Select(m => m.Verdict.Occupant is { } occupant
                                 ? $"{m.Type} ({occupant})"
-                                : m.Type))));
+                                : m.Type)),
+                            missing.Select(m => m.Type).ToList()));
                 });
         }
 

@@ -237,6 +237,16 @@ public static class PluginGateRunner
     {
         if (harness.SeedConsumer is not { } consumer)
             return report;
+        // 🚨 A closed type set adopts NO baked assembly (MeshWeaver#4413): every in-mesh NodeType
+        // is refused at activation there, so nothing ever asks the seed for bytes and the
+        // shortfall below would read "NONE of which this run installed" on every run — a fatal
+        // error that turned each control-slot verdict NotVerifiable and hid every per-module
+        // result. The postcondition is not applicable, and the log says so.
+        if (BakeConsumptionNotApplicable(harness.Mesh.ServiceProvider.IsClosedTypeSet()) is { } notApplicable)
+        {
+            options.Output.WriteLine(notApplicable);
+            return report;
+        }
         var expected = consumer.Seed.DeclaredTypePaths.Intersect(consumer.Requested).Count;
         options.Output.WriteLine(
             $"seed: adopted {consumer.AdoptedPaths} of {expected} baked assembly(ies) for the "
@@ -252,6 +262,16 @@ public static class PluginGateRunner
                 : $"{report.FatalError}\nbake consumption: {shortfall}",
         };
     }
+
+    /// <summary>
+    /// The line that replaces the bake-consumption postcondition on a CLOSED type set, or null when
+    /// the postcondition applies (an open mesh). Pure, so the rule is pinned without a seed.
+    /// </summary>
+    /// <param name="closedTypeSet">Whether the gate mesh serves a closed type set.</param>
+    internal static string? BakeConsumptionNotApplicable(bool closedTypeSet) => closedTypeSet
+        ? "seed: bake consumption not applicable — this image serves a closed type set, which "
+          + "activates no in-mesh NodeType, so no baked assembly is ever adopted (MeshWeaver#4413)"
+        : null;
 
     private static IObservable<GateReport> RunPackages(
         GateMesh harness, GateOptions options, RepoSnapshot snapshot,
@@ -390,15 +410,34 @@ public static class PluginGateRunner
                                 }))));
                     });
             })
-            .Catch((Exception ex) => Observable.Return(new PackageResult(package.Id)
-            {
-                Upstream = upstream,
-                                    Support = support,
-                // Named for the stage that actually threw, and marked as NOT a measurement so
-                // WriteSummary prints "counts unavailable" instead of a fabricated "0 node(s)".
-                CountsMeasured = false,
-                InstallError = $"[{stage}] {ex.GetType().Name}: {ex.Message}",
-            }));
+            .Catch((Exception ex) => Observable.Return(
+                // 🚨 A closed image HOLDS what it cannot install (MeshWeaver#4413): an install
+                // refused because a NodeType is not registered is, on a closed type set, the
+                // instance's own standing hold (InstanceAutoRegistrationService.StandingTypeSetHold)
+                // — the package installs where its types are registered, and nowhere a candidate
+                // could change that. Reported as HELD, with the instance's reason, never as a
+                // failure of the candidate. Only the install stage qualifies, and only on a closed
+                // set: on an open mesh the same refusal is a missing dependency and still fails.
+                // The MESH's own answer, the one source the type sweep and the bake check read too,
+                // so a hold and the bake check can never disagree about the type set.
+                stage == "install" && harness.Mesh.ServiceProvider.IsClosedTypeSet()
+                    && InstanceAutoRegistrationService.StandingTypeSetHold(ex, closedTypeSet: true) is { } held
+                    ? new PackageResult(package.Id)
+                    {
+                        Upstream = upstream,
+                        Support = support,
+                        CountsMeasured = false,
+                        HeldReason = held,
+                    }
+                    : new PackageResult(package.Id)
+                    {
+                        Upstream = upstream,
+                        Support = support,
+                        // Named for the stage that actually threw, and marked as NOT a measurement so
+                        // WriteSummary prints "counts unavailable" instead of a fabricated "0 node(s)".
+                        CountsMeasured = false,
+                        InstallError = $"[{stage}] {ex.GetType().Name}: {ex.Message}",
+                    }));
     }
 
     /// <summary>

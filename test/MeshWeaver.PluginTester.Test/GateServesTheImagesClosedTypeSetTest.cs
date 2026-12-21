@@ -135,6 +135,71 @@ public class GateServesTheImagesClosedTypeSetTest(ITestOutputHelper output)
         }
     }
 
+    // ── MeshWeaver#4413: what the first closed-set control run hit ──────────────────────────────
+
+    [Fact]
+    public void OnAClosedSet_BakeConsumption_IsNotApplicable_AndSaysSo()
+    {
+        PluginGateRunner.BakeConsumptionNotApplicable(closedTypeSet: true).Should()
+            .Contain("not applicable").And.Contain("closed type set",
+                "a closed image adopts no baked assembly, so the shortfall would be fatal on every run");
+        PluginGateRunner.BakeConsumptionNotApplicable(closedTypeSet: false).Should().BeNull(
+            "on an open mesh the consumption postcondition still applies");
+    }
+
+    private const string GadgetIndexJson =
+        """{"$type":"MeshNode","id":"Gadget","namespace":"","path":"Gadget","mainNode":"Gadget","name":"Gadget Plugin","nodeType":"Space","state":"Active","content":{"$type":"PluginManifest","description":"Uses Widget's type.","requires":["Widget"]}}""";
+
+    // An instance of ANOTHER package's in-mesh type — LearningRoadmap's plan (Edu/LearningJourney)
+    // is the measured case.
+    private const string GadgetItemJson =
+        """{"$type":"MeshNode","id":"Item","namespace":"Gadget","path":"Gadget/Item","mainNode":"Gadget/Item","name":"Item","nodeType":"Widget/Thing","state":"Active","content":{"name":"item"}}""";
+
+    [Fact(Timeout = 600_000)]
+    public async Task OnAClosedSet_APackageTypedByAnotherPackagesInMeshType_IsHeld_NotFailed()
+    {
+        var repo = Path.Combine(Path.GetTempPath(), "mw-4413-held-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Write(repo, "Widget/index.json", WidgetIndexJson);
+            Write(repo, "Widget/Thing.json", ThingNodeTypeJson);
+            Write(repo, "Widget/Thing/Source/Thing.cs", ThingSource);
+            Write(repo, "Gadget/index.json", GadgetIndexJson);
+            Write(repo, "Gadget/Item.json", GadgetItemJson);
+
+            var log = new StringWriter();
+            var report = await PluginGateRunner.Run(new GateOptions
+            {
+                RepoRoot = repo,
+                Output = log,
+                ClosedTypeSet = true,
+                CompileTimeout = TimeSpan.FromSeconds(45),
+                RenderTimeout = TimeSpan.FromMinutes(2),
+            }).FirstAsync().Await(TestContext.Current.CancellationToken);
+            var text = log.ToString();
+            output.WriteLine(text);
+
+            report.FatalError.Should().BeNull(text);
+            var gadget = report.Packages.Single(p => p.Id == "Gadget");
+            gadget.InstallError.Should().BeNull(
+                $"the closed instance HOLDS a package whose type it does not serve; log:\n{text}");
+            gadget.HeldReason.Should().NotBeNull(text).And.Contain("Widget/Thing")
+                .And.Contain("closed type set");
+            var summary = new StringWriter();
+            report.WriteSummary(summary);
+            summary.ToString().Should().Contain("[HELD] Gadget").And.Contain("held on this closed image, not judged");
+            var wire = report.ToRunReport().Packages.Single(p => p.Id == "Gadget");
+            wire.HeldReason.Should().Be(gadget.HeldReason, "the verifier reads the hold off the wire");
+            wire.Success.Should().BeTrue();
+            report.ExitCode.Should().Be(0, $"a hold is the instance's behaviour, not a defect; log:\n{text}");
+        }
+        finally
+        {
+            try { if (Directory.Exists(repo)) Directory.Delete(repo, recursive: true); }
+            catch { /* best effort */ }
+        }
+    }
+
     private static void Write(string root, string relative, string content)
     {
         var full = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));

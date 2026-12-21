@@ -283,6 +283,13 @@ public sealed class InstanceComboVerifier
                     .Where(parts => parts.Length == 2)
                     .Select(parts => (Scope: parts[0], Check: parts[1]))
                     .ToImmutableList();
+                // A package a CLOSED image holds (MeshWeaver#4413) is what the instance itself
+                // does with it — not a failure of the candidate, and named so nobody reads the
+                // module as judged.
+                if (package.HeldReason is not null)
+                    caveats.Add(
+                        $"'{module.ModuleId}' is held by this closed image, not installed and not "
+                        + $"judged: {package.HeldReason}.");
                 var all = FailuresOf(package);
                 var tolerated = all.Where(f => debt.Any(d =>
                         string.Equals(d.Scope, f.Scope, StringComparison.OrdinalIgnoreCase)
