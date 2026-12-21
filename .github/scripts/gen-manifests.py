@@ -350,7 +350,10 @@ def remove_orphaned_generated(root: Path) -> list[str]:
               f"package and this generated file describes nothing (MeshWeaver#9075)")
     for folder in sorted({rel.split("/")[0] for rel in removed}):
         directory = root / folder
-        (directory / ".DS_Store").unlink(missing_ok=True)
+        # Finder's `.DS_Store` goes only with the folder itself: when anything else is left, it is
+        # not this tooling's to delete.
+        if [p.name for p in directory.iterdir()] == [".DS_Store"]:
+            (directory / ".DS_Store").unlink()
         try:
             directory.rmdir()
         except OSError:
