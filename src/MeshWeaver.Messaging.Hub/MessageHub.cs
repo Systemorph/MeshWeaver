@@ -3844,10 +3844,17 @@ public sealed class MessageHub : IMessageHub
             // rather than swallowing (an empty onError hides plumbing bugs in Merge).
             legs.MergeInline().Subscribe(
                 _ => { },
-                ex => TryLog(LogLevel.Warning,
-                    "[DISPOSE-ACTION] {Address}: dispose-action merge faulted: {Type}: {Message}",
-                    Address, ex.GetType().Name, ex.Message));
+                ex =>
+                {
+                    TryLog(LogLevel.Warning,
+                        "[DISPOSE-ACTION] {Address}: dispose-action merge faulted: {Type}: {Message}",
+                        Address, ex.GetType().Name, ex.Message);
+                    SignalDisposeActionsSettled();
+                },
+                SignalDisposeActionsSettled);
         }
+        else
+            SignalDisposeActionsSettled();
 
         // 2. Synchronous teardown of every registered subscription / Action cleanup —
         //    normal Rx subscription logic, no bag. Every registrant went in wrapped by
@@ -5157,6 +5164,33 @@ public sealed class MessageHub : IMessageHub
     private ImmutableList<Func<IMessageHub, IObservable<Unit>>> reactiveDisposeActions =
         ImmutableList<Func<IMessageHub, IObservable<Unit>>>.Empty;
     private readonly object reactiveDisposeLock = new();
+
+    // Terminates once every reactive dispose action fired by DisposeImpl has terminated (MeshWeaver#9684).
+    private readonly System.Reactive.Subjects.AsyncSubject<Unit> disposeActionsSettled = new();
+
+    /// <summary>
+    /// Emits once and completes when every REACTIVE dispose action (<c>RegisterForDisposal(Func&lt;IMessageHub, IObservable&lt;Unit&gt;&gt;)</c>)
+    /// that this hub's dispose fired has terminated — completed, or faulted and logged as <c>[DISPOSE-ACTION]</c>. Never before the dispose
+    /// ran. 🚨 <see cref="DisposalCompleted"/> does NOT cover them: the actions are fire-and-forget so the hub never parks on its own
+    /// final flush, and their writes run on the mesh's serial lanes after the hub reports itself disposed. Whoever is about to dispose
+    /// those lanes (the silo stop, <c>IoPoolRegistry.TrackDisposalBeforeRelease</c>) waits on THIS, or every queued flush is refused
+    /// ("was disposed before this write's turn") — MeshWeaver#9684, a burst per pod stop on a build that already waited on
+    /// <see cref="DisposalCompleted"/>.
+    /// </summary>
+    public IObservable<Unit> DisposeActionsSettled => disposeActionsSettled.AsObservable();
+
+    private void SignalDisposeActionsSettled()
+    {
+        try
+        {
+            disposeActionsSettled.OnNext(Unit.Default);
+            disposeActionsSettled.OnCompleted();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already terminated: a second signal is a no-op.
+        }
+    }
 
 
 
