@@ -1589,18 +1589,29 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
         if (delivery.Sender is null || !delivery.MayAnswer()
             || meshHub.RunLevel >= MessageHubRunLevel.DisposeHostedHubs)
             return;
-        // Routing infrastructure's OWN post: carry the requester's identity when it had one, run
-        // under System when it did not — never a null principal (AccessContextPropagation).
-        var access = meshHub.ServiceProvider.GetService<AccessService>();
-        using (delivery.AccessContext is null ? access?.ImpersonateAsSystem() : null)
-            meshHub.Post(
-                new DeliveryFailure(delivery) { ErrorType = errorType, Message = failureMessage },
-                // 🚨 A ShuttingDown NACK from a LEAVING host is the one answer its router still lets
-                // out (#7470): without the stamp it is refused at the very gate it reports on, and the
-                // sender of a parked delivery is never told. See LeavingHostRefusalProperty.
-                o => errorType == ErrorType.ShuttingDown && meshHub.IsLeaving()
-                    ? o.ResponseFor(delivery).WithProperty(OrleansRoutingService.LeavingHostRefusalProperty, true)
-                    : o.ResponseFor(delivery));
+        if (buildSeam is null)
+            Post();
+        else
+            buildSeam.BeforeParkedNack(this.GetPrimaryKeyString()).Take(1).Subscribe(_ => Post());
+
+        void Post()
+        {
+            // Routing infrastructure's OWN post: carry the requester's identity when it had one, run
+            // under System when it did not — never a null principal (AccessContextPropagation).
+            var access = meshHub.ServiceProvider.GetService<AccessService>();
+            using (delivery.AccessContext is null ? access?.ImpersonateAsSystem() : null)
+                meshHub.Post(
+                    new DeliveryFailure(delivery) { ErrorType = errorType, Message = failureMessage },
+                    // 🚨 EVERY parked-delivery failure notice is stamped (#7470, #9009). The stamp is the
+                    // one thing a leaving host's router still lets out, and it is inert while the host
+                    // runs. It used to be added only to a ShuttingDown notice posted after the host had
+                    // begun to leave. A hub-build FAULT settled just before the stop posted an UNSTAMPED
+                    // notice, and a stop landing in the hop between this post and the router's stop
+                    // check dropped it, so the requester waited out its whole budget. A notice is never
+                    // itself answered or re-converted, so stamping all of them cannot feed a loop. See
+                    // LeavingHostRefusalProperty.
+                    o => o.ResponseFor(delivery).WithProperty(OrleansRoutingService.LeavingHostRefusalProperty, true));
+        }
     }
 
     /// <summary>
