@@ -1122,7 +1122,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
             // (a shutdown that never ends would still show) without paging an error dashboard.
             logger.LogWarning(ex,
                 "Area {Area} on {Hub} could not render: a hub it reads from is shutting down "
-                + "(lifecycle, not a render fault) — the reader re-reads against the next activation",
+                + "(pod lifecycle, not a render fault)",
                 area, Hub.Address);
         else
             logger.LogError(ex, "Rendering failed for area {Area} on {Hub}", area, Hub.Address);
