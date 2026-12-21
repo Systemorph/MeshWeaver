@@ -570,6 +570,13 @@ Under the hood this is the platform's standard **[Activity Control Plane](/Doc/A
 
 **Commit**, **Update** and **Check** run *as the System identity* — the click authorizes, the
 System executes — because a GitSynced Space is system-owned and no real user holds Create in it.
+The pull-request operations go through the same trigger ([#8928](https://github.com/Systemorph/MeshWeaver/issues/8928)):
+**create branch**, **open the draft pull request** and **merge** need the commit authority (Update on
+the Space, or a platform admin), because they write to the repository; **sync issues** converges the
+Space to the repository like Update and needs Read. They used to create their activity as the
+caller, which on a system-owned Space was refused for everyone, a platform admin included
+(`AGitHubPullRequestOperationRunsAsSystemTest`). Whether the author of a person-made Space keeps the
+commit authority after its sync names a repository is a separate question (#8926).
 That elevation rests on a premise: **the target IS a GitSynced Space.** The trigger now checks it
 before anything runs: it reads the sync config for the requested source
 (`{space}/_GitSync`, or `{space}/_GitSync/{sourceId}`) — after authorization, as System, through the
