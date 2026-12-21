@@ -418,7 +418,9 @@ public static class PluginGateRunner
                 // could change that. Reported as HELD, with the instance's reason, never as a
                 // failure of the candidate. Only the install stage qualifies, and only on a closed
                 // set: on an open mesh the same refusal is a missing dependency and still fails.
-                stage == "install" && options.ClosedTypeSet
+                // The MESH's own answer, the one source the type sweep and the bake check read too,
+                // so a hold and the bake check can never disagree about the type set.
+                stage == "install" && harness.Mesh.ServiceProvider.IsClosedTypeSet()
                     && InstanceAutoRegistrationService.StandingTypeSetHold(ex, closedTypeSet: true) is { } held
                     ? new PackageResult(package.Id)
                     {
