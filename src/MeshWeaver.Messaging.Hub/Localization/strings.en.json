@@ -2823,6 +2823,8 @@
   "accountLock.refused.notLocked": "'{0}' is not locked.",
   "accountLock.refused.unreadable": "'{0}' is an account lock without a readable lock record.",
   "accountLock.refused.misplaced": "An account lock sits at Admin/_AccountLock/ under the id of the user it names; '{0}' names '{1}'.",
+  "accountLock.refused.commit": "Only the account-lock verbs change a lock record; lock or unlock the account through them. '{0}' was not changed.",
+  "accountLock.verdictUnavailable": "Whether the account '{account}' is locked could not be established within {seconds} s; the read is refused as unavailable, not answered.",
   "auth.accountStatusUnavailable": "Your account status could not be established yet. Retry shortly.",
   "invitations.deleteRefused.noCaller": "Only a platform administrator can delete an invitation; the request named no caller.",
   "invitations.deleteRefused.notAdmin": "Only a platform administrator can delete an invitation; '{0}' is not one.",
