@@ -363,6 +363,15 @@ public sealed record GateRunPackage
     /// <summary>Install failure detail; null when the install succeeded.</summary>
     public string? InstallError { get; init; }
 
+    /// <summary>
+    /// Why a CLOSED image holds this package rather than installing it — the instance's own
+    /// standing hold (<see cref="InstanceAutoRegistrationService.StandingTypeSetHold"/>). Null
+    /// when the package installed or failed. Not a failure: the verifier reports it as a caveat
+    /// naming the module, never as a judged pass (MeshWeaver#4413). Additive on the wire: a
+    /// verifier that predates it reads the package as installed with nothing failing.
+    /// </summary>
+    public string? HeldReason { get; init; }
+
     /// <summary>Re-install idempotence failure detail; null when the re-install wrote nothing.</summary>
     public string? IdempotenceError { get; init; }
 
