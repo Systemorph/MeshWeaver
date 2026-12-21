@@ -680,6 +680,34 @@ it can be more (below). Anything else — past the top tag by more than one, sho
 unpublished number, past a tag in that run for this very content — stays a refusal. Self-test:
 `_self_test_published_before_first_lock`, with negative controls that disable the acceptance.
 
+### Removing a package (MeshWeaver#9075)
+
+A **package** is a top-level directory from `plugin_dirs()` that holds a package root,
+`<Package>/index.json` — the same rule `mesh-floors.py` (`packages()`) applies. `plugin_dirs()` stays
+the NAME enumeration the platform guard compares against `validate-repos.package_dirs`; every lock
+the canonical writes, checks, settles or resolves is for a package (`packages()`).
+
+A directory with no root that still holds this tooling's generated files — a `manifest.lock`, a
+`mesh-floor.lock` — is what a removal leaves behind. Until #9075 nothing could clear it: `--check`
+refused the pull request deleting the lock, and `--settle` treated the folder as a package and
+re-locked it (version `1.0.0`, `files` = the witness, `moduleVersion` = the hash of nothing).
+Now:
+
+- **The removal pull request may delete the lock with the package.** `check_untouched` accepts the
+  DELETION of `<Folder>/manifest.lock` when the tree has no `<Folder>/index.json`. It still refuses
+  any change to the lock of a package that exists, and any rewrite of a leftover lock.
+- **Main's settle deletes whatever is left.** `generate` (and so `--settle`) deletes every generated
+  file in a rootless folder, and the folder if nothing else is in it. A folder that still holds
+  other files is named in the log: it is not a package, and nothing hashes or versions it.
+- **The settlement validator accepts that deletion.** A settle pull request may delete a generated
+  file whose folder has no root at its head. Whether the deletion is right is decided by the
+  content-equal comparison at the tip, as for every lock.
+
+So removing a package is one pull request that deletes the folder, or deletes everything but the
+generated files. The next settle on `main` finishes the job either way. In a repo with its own floor gate
+(`mesh-floors.py check`), a pull request still may not delete a `mesh-floor.lock`. Leave it in place:
+the settle deletes it.
+
 ### Several delivery lines in one repo (policy `major-lines-run-separately`)
 
 A repo can carry more than one delivery line — MeshWeaver.Plugins builds the v4 line from `main` and
