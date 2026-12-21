@@ -3466,11 +3466,7 @@ public sealed class MessageHub : IMessageHub
                     // its own snapshot then printed `Registrants=0` — Rx zeroes the composite's count
                     // before it disposes an entry — so the one production report read as a
                     // contradiction and could not say which registrant, if any, it meant.
-                    logger.LogError(DisposalShutDownPhaseBlocked,
-                        "DISPOSAL DEADLOCK DETECTED: Hub {Address} made no teardown progress for {Timeout} "
-                        + "(last progress: {LastProgress}). RunLevel={RunLevel}. The ShutDown phase itself has "
-                        + "held the action block for {ElapsedMs}ms. {Finding} Disposal is NOT forced.\n{Diagnostics}",
-                        Address, DisposalWatchdogTimeout, lastProgress, RunLevel,
+                    LogShutDownPhaseBlocked(shutDownStep?.Step, lastProgress,
                         snapshot.Value.CurrentMessageElapsedMs, DescribeShutDownBlock(), DescribeWedge());
                     return;
                 }
@@ -3728,6 +3724,72 @@ public sealed class MessageHub : IMessageHub
         catch (Exception e)
         {
             return $"(disposal diagnostics unavailable: {e.GetType().Name}: {e.Message})";
+        }
+    }
+
+    /// <summary>
+    /// Logs the 7314 verdict with a message TEMPLATE per ShutDown step, so the step that holds the
+    /// block is part of the template itself, not only of a parameter.
+    /// <para>🚨 <b>Why (#9846).</b> Instance error telemetry ships the template, never the rendered
+    /// line (<c>ErrorSignatureCollector</c>): the {Finding} that names the step and the registrant
+    /// stays in the reporting instance's own log. With one template for all four steps, every 7314 from
+    /// every instance folded onto ONE signature (<c>be357286c5697c03</c>: #9137 on 3.1.12840, #9846 on
+    /// 4.0.16313) and a report from an instance whose log nobody can read said only "the ShutDown phase
+    /// blocked" — not whether a registrant, a reactive dispose action, a callback continuation or the
+    /// message service held it. One template per step makes the signature and the filed issue carry it.
+    /// The templates stay literal (no composed format strings) and keep the shared prefix and the
+    /// "held the action block" wording every existing reading filters on.</para>
+    /// </summary>
+    /// <param name="step">The recorded <see cref="ShutDownSteps"/> name, or <c>null</c> when none was marked.</param>
+    /// <param name="lastProgress">The last progress the detector saw.</param>
+    /// <param name="elapsedMs">How long the ShutdownRequest turn has held the block.</param>
+    /// <param name="finding">The <see cref="DescribeShutDownBlock"/> sentence.</param>
+    /// <param name="diagnostics">The recursive disposal snapshot.</param>
+    private void LogShutDownPhaseBlocked(string? step, string lastProgress, long elapsedMs, string finding,
+        string diagnostics)
+    {
+        switch (step)
+        {
+            case ShutDownSteps.CancelCallbacks:
+                logger.LogError(DisposalShutDownPhaseBlocked,
+                    "DISPOSAL DEADLOCK DETECTED: Hub {Address} made no teardown progress for {Timeout} "
+                    + "(last progress: {LastProgress}). RunLevel={RunLevel}. The ShutDown phase itself has "
+                    + "held the action block for {ElapsedMs}ms in step [erroring pending callbacks]. {Finding} "
+                    + "Disposal is NOT forced.\n{Diagnostics}",
+                    Address, DisposalWatchdogTimeout, lastProgress, RunLevel, elapsedMs, finding, diagnostics);
+                break;
+            case ShutDownSteps.ReactiveDisposeActions:
+                logger.LogError(DisposalShutDownPhaseBlocked,
+                    "DISPOSAL DEADLOCK DETECTED: Hub {Address} made no teardown progress for {Timeout} "
+                    + "(last progress: {LastProgress}). RunLevel={RunLevel}. The ShutDown phase itself has "
+                    + "held the action block for {ElapsedMs}ms in step [reactive dispose actions]. {Finding} "
+                    + "Disposal is NOT forced.\n{Diagnostics}",
+                    Address, DisposalWatchdogTimeout, lastProgress, RunLevel, elapsedMs, finding, diagnostics);
+                break;
+            case ShutDownSteps.RegistrantWalk:
+                logger.LogError(DisposalShutDownPhaseBlocked,
+                    "DISPOSAL DEADLOCK DETECTED: Hub {Address} made no teardown progress for {Timeout} "
+                    + "(last progress: {LastProgress}). RunLevel={RunLevel}. The ShutDown phase itself has "
+                    + "held the action block for {ElapsedMs}ms in step [registrant walk]. {Finding} "
+                    + "Disposal is NOT forced.\n{Diagnostics}",
+                    Address, DisposalWatchdogTimeout, lastProgress, RunLevel, elapsedMs, finding, diagnostics);
+                break;
+            case ShutDownSteps.MessageServiceDispose:
+                logger.LogError(DisposalShutDownPhaseBlocked,
+                    "DISPOSAL DEADLOCK DETECTED: Hub {Address} made no teardown progress for {Timeout} "
+                    + "(last progress: {LastProgress}). RunLevel={RunLevel}. The ShutDown phase itself has "
+                    + "held the action block for {ElapsedMs}ms in step [messageService.Dispose]. {Finding} "
+                    + "Disposal is NOT forced.\n{Diagnostics}",
+                    Address, DisposalWatchdogTimeout, lastProgress, RunLevel, elapsedMs, finding, diagnostics);
+                break;
+            default:
+                logger.LogError(DisposalShutDownPhaseBlocked,
+                    "DISPOSAL DEADLOCK DETECTED: Hub {Address} made no teardown progress for {Timeout} "
+                    + "(last progress: {LastProgress}). RunLevel={RunLevel}. The ShutDown phase itself has "
+                    + "held the action block for {ElapsedMs}ms in an unrecorded step. {Finding} "
+                    + "Disposal is NOT forced.\n{Diagnostics}",
+                    Address, DisposalWatchdogTimeout, lastProgress, RunLevel, elapsedMs, finding, diagnostics);
+                break;
         }
     }
 
