@@ -84,6 +84,37 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
             .Timeout(TestTimeouts.Convergence)
             .Await(ct);
 
+    /// <summary>
+    /// 🚨 #8913 — every test of this class shares ONE lease node, and a claimant decides on its OWN silo's
+    /// mirror. A test that released from one silo and returned before the other silo's mirror read the
+    /// release handed the next test a claimant that skipped against the PREVIOUS test's lease (measured:
+    /// <c>TwoReplicasPassing…</c>'s loser reported a hold ending at <c>AStampThatFinds…</c>'s 2500 epoch);
+    /// and a test that failed before its release left the lease held, so the next test failed its own
+    /// precondition. So every cluster test ends here, from a <c>finally</c>: it releases each token it may
+    /// hold and whatever claim the owner still carries, then waits until BOTH silos' mirrors read the lease
+    /// lapsed. A test that already failed keeps its own red: a cleanup that cannot settle does not replace it.
+    /// </summary>
+    private async Task LeaveLapsed(bool passed, CancellationToken ct, params int[] holders)
+    {
+        try
+        {
+            var hubA = SiloMeshHub(0);
+            var hubB = SiloMeshHub(1);
+            foreach (var holder in holders)
+                await PrebuiltBundleRetentionLease.Release(hubA, holder).Timeout(TestTimeouts.Convergence).Await(ct);
+            // A claim whose nonce the test never knew (a pass's own) — release whatever still holds.
+            var current = await Sees(hubA, _ => true, ct);
+            if (!current.IsLapsed)
+                await PrebuiltBundleRetentionLease.Release(hubA, current.Holder).Timeout(TestTimeouts.Convergence).Await(ct);
+            await Sees(hubA, lease => lease.IsLapsed, ct);
+            await Sees(hubB, lease => lease.IsLapsed, ct);
+        }
+        catch (Exception) when (!passed)
+        {
+            // The test's own failure is the result; a lease this cleanup could not settle is secondary to it.
+        }
+    }
+
     /// <summary>A release in these tests never faults; one that did is a broken precondition, not a result.</summary>
     private static void NoReleaseFault(Exception fault)
         => throw new InvalidOperationException("PRECONDITION: releasing the lease faulted", fault);
@@ -157,74 +188,89 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
     public async Task TwoReplicasPassing_AtTheSameInstant_OnlyOneSweeps_AndTheOtherLearnsWho()
     {
         var ct = TestContext.Current.CancellationToken;
-        fixture.Cluster.Silos.Count.Should().BeGreaterThanOrEqualTo(2, "the race is between two PROCESSES");
-        var hubs = new[] { SiloMeshHub(0), SiloMeshHub(1) };
-        // A fresh epoch per run: the lease node outlives one test in the shared cluster.
-        var now = new DateTimeOffset(2200, 1, 1, 0, 0, 0, TimeSpan.Zero);
-
         var passes = new[] { new ControlledPass(0), new ControlledPass(1) };
-        var runs = new ReplaySubject<int>[] { new(), new() };
-        var completed = new[] { new AsyncSubject<Unit>(), new AsyncSubject<Unit>() };
-        for (var i = 0; i < 2; i++)
+        var passed = false;
+        try
         {
-            var index = i;
-            PrebuiltBundleRetentionLease
-                .RunLeased(hubs[index], new ManualClock(now), Hold, $"silo-{index}", passes[index].Run, passes[index].OnSkipped, NoReleaseFault)
-                .Subscribe(
-                    value => runs[index].OnNext(value),
-                    ex => { runs[index].OnError(ex); completed[index].OnError(ex); },
-                    () => { runs[index].OnCompleted(); completed[index].OnNext(Unit.Default); completed[index].OnCompleted(); });
+            fixture.Cluster.Silos.Count.Should().BeGreaterThanOrEqualTo(2, "the race is between two PROCESSES");
+            var hubs = new[] { SiloMeshHub(0), SiloMeshHub(1) };
+            // A fresh epoch per run: the lease node outlives one test in the shared cluster.
+            var now = new DateTimeOffset(2200, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+            var runs = new ReplaySubject<int>[] { new(), new() };
+            var completed = new[] { new AsyncSubject<Unit>(), new AsyncSubject<Unit>() };
+            for (var i = 0; i < 2; i++)
+            {
+                var index = i;
+                PrebuiltBundleRetentionLease
+                    .RunLeased(hubs[index], new ManualClock(now), Hold, $"silo-{index}", passes[index].Run, passes[index].OnSkipped, NoReleaseFault)
+                    .Subscribe(
+                        value => runs[index].OnNext(value),
+                        ex => { runs[index].OnError(ex); completed[index].OnError(ex); },
+                        () => { runs[index].OnCompleted(); completed[index].OnNext(Unit.Default); completed[index].OnCompleted(); });
+            }
+
+            // Whichever replica lost is told so while the winner is still parked mid-pass.
+            var loserIndex = await Observable.Merge(
+                    passes[0].Skipped.Select(_ => 0),
+                    passes[1].Skipped.Select(_ => 1))
+                .FirstAsync()
+                .Timeout(TestTimeouts.Convergence)
+                .Await(ct);
+            var winnerIndex = 1 - loserIndex;
+            await passes[winnerIndex].Started.Timeout(TestTimeouts.Convergence).Await(ct);
+            var lostTo = await passes[loserIndex].Skipped.Await(ct);
+            await completed[loserIndex].Timeout(TestTimeouts.Convergence).Await(ct);
+
+            passes[winnerIndex].Entries.Should().Be(1, "the replica that took the lease sweeps");
+            passes[loserIndex].Entries.Should().Be(0,
+                "a replica that does not hold the lease must not touch the shared store while another sweeps it");
+            lostTo.Held.Should().BeFalse();
+            lostTo.Lease.Should().NotBeNull("the loser reads the lease the owner settled");
+            lostTo.Lease!.Until.Should().Be(now + Hold);
+            lostTo.Lease.Holder.Should().NotBe(0);
+
+            // The holder stamps its name in a second write, AFTER its claim landed and BEFORE its pass
+            // starts — so with the winner provably mid-pass, a later attempt names it.
+            await Sees(hubs[loserIndex], lease => lease.Replica == $"silo-{winnerIndex}", ct);
+            var whileSweeping = await PrebuiltBundleRetentionLease
+                .Take(hubs[loserIndex], now, Hold, PrebuiltBundleRetentionLease.NewNonce(), $"silo-{loserIndex}")
+                .Timeout(TestTimeouts.Convergence)
+                .Await(ct);
+            whileSweeping.Held.Should().BeFalse("the winner is still sweeping");
+            whileSweeping.Lease!.Holder.Should().Be(lostTo.Lease.Holder, "the claim the loser lost to is still the claim");
+            whileSweeping.Lease.Replica.Should().Be($"silo-{winnerIndex}",
+                "a skipped pass names the replica that runs the one sweep");
+
+            // The winner finishes and RELEASES: the loser's next attempt at the same instant takes the lease.
+            passes[winnerIndex].Release.OnNext(Unit.Default);
+            passes[winnerIndex].Release.OnCompleted();
+            await completed[winnerIndex].Timeout(TestTimeouts.Convergence).Await(ct);
+
+            await Sees(hubs[loserIndex], lease => lease.IsLapsed, ct);
+            var next = new ControlledPass(loserIndex);
+            next.Release.OnNext(Unit.Default);
+            next.Release.OnCompleted();
+            var nextResult = await PrebuiltBundleRetentionLease
+                .RunLeased(hubs[loserIndex], new ManualClock(now), Hold, $"silo-{loserIndex}", next.Run, next.OnSkipped, NoReleaseFault)
+                .FirstAsync()
+                .Timeout(TestTimeouts.Convergence)
+                .Await(ct);
+            nextResult.Should().Be(loserIndex,
+                "a finished pass releases its lease, so the next pass on ANY replica sweeps without waiting for a lapse");
+            next.Entries.Should().Be(1);
+            passed = true;
         }
-
-        // Whichever replica lost is told so while the winner is still parked mid-pass.
-        var loserIndex = await Observable.Merge(
-                passes[0].Skipped.Select(_ => 0),
-                passes[1].Skipped.Select(_ => 1))
-            .FirstAsync()
-            .Timeout(TestTimeouts.Convergence)
-            .Await(ct);
-        var winnerIndex = 1 - loserIndex;
-        await passes[winnerIndex].Started.Timeout(TestTimeouts.Convergence).Await(ct);
-        var lostTo = await passes[loserIndex].Skipped.Await(ct);
-        await completed[loserIndex].Timeout(TestTimeouts.Convergence).Await(ct);
-
-        passes[winnerIndex].Entries.Should().Be(1, "the replica that took the lease sweeps");
-        passes[loserIndex].Entries.Should().Be(0,
-            "a replica that does not hold the lease must not touch the shared store while another sweeps it");
-        lostTo.Held.Should().BeFalse();
-        lostTo.Lease.Should().NotBeNull("the loser reads the lease the owner settled");
-        lostTo.Lease!.Until.Should().Be(now + Hold);
-        lostTo.Lease.Holder.Should().NotBe(0);
-
-        // The holder stamps its name in a second write, AFTER its claim landed and BEFORE its pass
-        // starts — so with the winner provably mid-pass, a later attempt names it.
-        await Sees(hubs[loserIndex], lease => lease.Replica == $"silo-{winnerIndex}", ct);
-        var whileSweeping = await PrebuiltBundleRetentionLease
-            .Take(hubs[loserIndex], now, Hold, PrebuiltBundleRetentionLease.NewNonce(), $"silo-{loserIndex}")
-            .Timeout(TestTimeouts.Convergence)
-            .Await(ct);
-        whileSweeping.Held.Should().BeFalse("the winner is still sweeping");
-        whileSweeping.Lease!.Holder.Should().Be(lostTo.Lease.Holder, "the claim the loser lost to is still the claim");
-        whileSweeping.Lease.Replica.Should().Be($"silo-{winnerIndex}",
-            "a skipped pass names the replica that runs the one sweep");
-
-        // The winner finishes and RELEASES: the loser's next attempt at the same instant takes the lease.
-        passes[winnerIndex].Release.OnNext(Unit.Default);
-        passes[winnerIndex].Release.OnCompleted();
-        await completed[winnerIndex].Timeout(TestTimeouts.Convergence).Await(ct);
-
-        await Sees(hubs[loserIndex], lease => lease.IsLapsed, ct);
-        var next = new ControlledPass(loserIndex);
-        next.Release.OnNext(Unit.Default);
-        next.Release.OnCompleted();
-        var nextResult = await PrebuiltBundleRetentionLease
-            .RunLeased(hubs[loserIndex], new ManualClock(now), Hold, $"silo-{loserIndex}", next.Run, next.OnSkipped, NoReleaseFault)
-            .FirstAsync()
-            .Timeout(TestTimeouts.Convergence)
-            .Await(ct);
-        nextResult.Should().Be(loserIndex,
-            "a finished pass releases its lease, so the next pass on ANY replica sweeps without waiting for a lapse");
-        next.Entries.Should().Be(1);
+        finally
+        {
+            // A red that left a pass parked: let it finish, so it releases at its terminal.
+            foreach (var pass in passes)
+            {
+                pass.Release.OnNext(Unit.Default);
+                pass.Release.OnCompleted();
+            }
+            await LeaveLapsed(passed, ct);
+        }
     }
 
     /// <summary>
@@ -236,49 +282,54 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
     public async Task ALeaseLeftByADeadPass_RefusesTheOtherReplicaUntilItLapses_ThenItTakesIt()
     {
         var ct = TestContext.Current.CancellationToken;
-        var hubA = SiloMeshHub(0);
-        var hubB = SiloMeshHub(1);
         const int DeadPass = 1;
         const int AfterLapse = 3;
-        var now = new DateTimeOffset(2300, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var passed = false;
+        try
+        {
+            var hubA = SiloMeshHub(0);
+            var hubB = SiloMeshHub(1);
+            var now = new DateTimeOffset(2300, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-        var dead = await PrebuiltBundleRetentionLease.Take(hubA, now, Hold, DeadPass, "silo-0")
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        dead.Held.Should().BeTrue("PRECONDITION: nobody holds the lease at a fresh epoch");
+            var dead = await PrebuiltBundleRetentionLease.Take(hubA, now, Hold, DeadPass, "silo-0")
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            dead.Held.Should().BeTrue("PRECONDITION: nobody holds the lease at a fresh epoch");
 
-        // B must see A's STAMPED claim. `Holder == DeadPass && Replica == "silo-0"` also matches A's claim
-        // BEFORE its stamp reached B's mirror whenever the previous holder was stamped by silo-0 too (the
-        // holder ignores the stamped flag, and a take leaves the previous Replica): measured on CI after
-        // AGenerationWithoutItsClaim, whose holder silo-0 stamped. B then decided on a mirror one write behind.
-        var deadClaim = dead.Lease.Should().BeOfType<PrebuiltBundleRetentionLeaseState>(
-            "PRECONDITION: a held take reads the lease its stamp settled").Which.Claim;
-        await Sees(hubB, lease => lease.Claim == deadClaim, ct);
-        var within = await PrebuiltBundleRetentionLease.Take(hubB, now + Hold / 2, Hold, 2, "silo-1")
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        within.Held.Should().BeFalse("the dead pass's hold has not lapsed");
-        within.Lease!.Holder.Should().Be(DeadPass);
-        within.Lease.Until.Should().Be(now + Hold,
-            "a refused claimant must not land ANY part of its claim — the hold end stays the holder's");
-        within.Lease.Replica.Should().Be("silo-0", "only the confirmed holder stamps its name");
+            // B must see A's STAMPED claim. `Holder == DeadPass && Replica == "silo-0"` also matches A's claim
+            // BEFORE its stamp reached B's mirror whenever the previous holder was stamped by silo-0 too (the
+            // holder ignores the stamped flag, and a take leaves the previous Replica): measured on CI after
+            // AGenerationWithoutItsClaim, whose holder silo-0 stamped. B then decided on a mirror one write behind.
+            var deadClaim = dead.Lease.Should().BeOfType<PrebuiltBundleRetentionLeaseState>(
+                "PRECONDITION: a held take reads the lease its stamp settled").Which.Claim;
+            await Sees(hubB, lease => lease.Claim == deadClaim, ct);
+            var within = await PrebuiltBundleRetentionLease.Take(hubB, now + Hold / 2, Hold, 2, "silo-1")
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            within.Held.Should().BeFalse("the dead pass's hold has not lapsed");
+            within.Lease!.Holder.Should().Be(DeadPass);
+            within.Lease.Until.Should().Be(now + Hold,
+                "a refused claimant must not land ANY part of its claim — the hold end stays the holder's");
+            within.Lease.Replica.Should().Be("silo-0", "only the confirmed holder stamps its name");
 
-        var lapsed = await PrebuiltBundleRetentionLease.Take(hubB, now + Hold + TimeSpan.FromSeconds(1), Hold, AfterLapse, "silo-1")
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        lapsed.Held.Should().BeTrue(
-            "a lapsed hold is free — the other replica takes it, so a pass that dies holding the lease "
-            + "delays the next sweep by one hold, never forever");
+            var lapsed = await PrebuiltBundleRetentionLease.Take(hubB, now + Hold + TimeSpan.FromSeconds(1), Hold, AfterLapse, "silo-1")
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            lapsed.Held.Should().BeTrue(
+                "a lapsed hold is free — the other replica takes it, so a pass that dies holding the lease "
+                + "delays the next sweep by one hold, never forever");
 
-        await Sees(hubA, lease => lease.Holder == AfterLapse && lease.Replica == "silo-1", ct);
-        await PrebuiltBundleRetentionLease.Release(hubA, DeadPass).Timeout(TestTimeouts.Convergence).Await(ct);
-        var afterStaleRelease = await PrebuiltBundleRetentionLease.Take(hubA, now + Hold + TimeSpan.FromSeconds(2), Hold, 4, "silo-0")
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        afterStaleRelease.Held.Should().BeFalse(
-            "a release by a token that no longer holds the lease must not free the new holder's lease");
-        afterStaleRelease.Lease!.Holder.Should().Be(AfterLapse);
-        afterStaleRelease.Lease.Replica.Should().Be("silo-1");
-
-        // Leave the shared lease lapsed: the other tests of this class run on the same cluster, at
-        // epochs this test's hold would otherwise outlast.
-        await PrebuiltBundleRetentionLease.Release(hubB, AfterLapse).Timeout(TestTimeouts.Convergence).Await(ct);
+            await Sees(hubA, lease => lease.Holder == AfterLapse && lease.Replica == "silo-1", ct);
+            await PrebuiltBundleRetentionLease.Release(hubA, DeadPass).Timeout(TestTimeouts.Convergence).Await(ct);
+            var afterStaleRelease = await PrebuiltBundleRetentionLease.Take(hubA, now + Hold + TimeSpan.FromSeconds(2), Hold, 4, "silo-0")
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            afterStaleRelease.Held.Should().BeFalse(
+                "a release by a token that no longer holds the lease must not free the new holder's lease");
+            afterStaleRelease.Lease!.Holder.Should().Be(AfterLapse);
+            afterStaleRelease.Lease.Replica.Should().Be("silo-1");
+            passed = true;
+        }
+        finally
+        {
+            await LeaveLapsed(passed, ct, DeadPass, 2, AfterLapse, 4);
+        }
     }
 
     /// <summary>
@@ -291,33 +342,39 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
     public async Task AQueuedPass_DatesItsHoldFromWhenItStarts_NotFromWhenItWasQueued()
     {
         var ct = TestContext.Current.CancellationToken;
-        var hub = SiloMeshHub(0);
-        var queuedAt = new DateTimeOffset(2400, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        var clock = new ManualClock(queuedAt);
-        const string Replica = "silo-queued";
+        var passed = false;
+        try
+        {
+            var hub = SiloMeshHub(0);
+            var queuedAt = new DateTimeOffset(2400, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            var clock = new ManualClock(queuedAt);
+            const string Replica = "silo-queued";
 
-        // Composed now (the tick)…
-        var attempt = PrebuiltBundleRetentionLease.RunLeased(
-            hub, clock, Hold, Replica,
-            () => hub.GetWorkspace().GetMeshNodeStream(PrebuiltBundleRetentionLease.LeasePath)
-                .Select(node => node.ContentAs<PrebuiltBundleRetentionLeaseState>(hub.JsonSerializerOptions))
-                .Where(lease => lease is not null && lease.Replica == Replica)
-                .Select(lease => lease!)
-                .Take(1),
-            verdict => throw new InvalidOperationException($"PRECONDITION: the lease is free at a fresh epoch, yet the pass skipped: {verdict}"),
-            NoReleaseFault);
+            // Composed now (the tick)…
+            var attempt = PrebuiltBundleRetentionLease.RunLeased(
+                hub, clock, Hold, Replica,
+                () => hub.GetWorkspace().GetMeshNodeStream(PrebuiltBundleRetentionLease.LeasePath)
+                    .Select(node => node.ContentAs<PrebuiltBundleRetentionLeaseState>(hub.JsonSerializerOptions))
+                    .Where(lease => lease is not null && lease.Replica == Replica)
+                    .Select(lease => lease!)
+                    .Take(1),
+                verdict => throw new InvalidOperationException($"PRECONDITION: the lease is free at a fresh epoch, yet the pass skipped: {verdict}"),
+                NoReleaseFault);
 
-        // …and started two holds later, when the pass ahead of it finished.
-        clock.Advance(Hold * 2);
-        var startedAt = queuedAt + Hold * 2;
-        var held = await attempt.FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
+            // …and started two holds later, when the pass ahead of it finished.
+            clock.Advance(Hold * 2);
+            var startedAt = queuedAt + Hold * 2;
+            var held = await attempt.FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
 
-        held.Until.Should().Be(startedAt + Hold,
-            "the hold must cover the pass from its START — a hold dated from the tick would already have ended");
-        held.TakenAt.Should().Be(startedAt);
-
-        // The finished pass released the lease; leave it lapsed for the other tests on this cluster.
-        await Sees(hub, lease => lease.IsLapsed, ct);
+            held.Until.Should().Be(startedAt + Hold,
+                "the hold must cover the pass from its START — a hold dated from the tick would already have ended");
+            held.TakenAt.Should().Be(startedAt);
+            passed = true;
+        }
+        finally
+        {
+            await LeaveLapsed(passed, ct);
+        }
     }
 
     /// <summary>
@@ -331,47 +388,54 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
     public async Task AStampThatFindsAnotherReplicasClaim_IsNotHeld()
     {
         var ct = TestContext.Current.CancellationToken;
-        var hubA = SiloMeshHub(0);
-        var hubB = SiloMeshHub(1);
         const int Paused = 5;
         const int Taker = 6;
-        var t = new DateTimeOffset(2500, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        var claimA = PrebuiltBundleRetentionLease.ClaimFor(t + Hold, Paused);
+        var passed = false;
+        try
+        {
+            var hubA = SiloMeshHub(0);
+            var hubB = SiloMeshHub(1);
+            var t = new DateTimeOffset(2500, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            var claimA = PrebuiltBundleRetentionLease.ClaimFor(t + Hold, Paused);
 
-        var landed = await PrebuiltBundleRetentionLease.Claim(hubA, t, claimA)
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        landed!.Claim.Should().Be(claimA, "PRECONDITION: nobody holds the lease at a fresh epoch");
+            var landed = await PrebuiltBundleRetentionLease.Claim(hubA, t, claimA)
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            landed!.Claim.Should().Be(claimA, "PRECONDITION: nobody holds the lease at a fresh epoch");
 
-        var stillOurs = await PrebuiltBundleRetentionLease.Stamp(hubA, claimA, landed.Generation, "silo-0", t)
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        stillOurs.Held.Should().BeTrue("NEGATIVE CONTROL: a stamp over its own claim holds the lease");
+            var stillOurs = await PrebuiltBundleRetentionLease.Stamp(hubA, claimA, landed.Generation, "silo-0", t)
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            stillOurs.Held.Should().BeTrue("NEGATIVE CONTROL: a stamp over its own claim holds the lease");
 
-        // A pauses across its hold's end; B takes the lapsed lease. B must first see A's STAMPED claim — the
-        // state A paused in. `Holder == Paused` alone also matches A's claim BEFORE its stamp reached B's
-        // mirror (the holder ignores the stamped flag), and B would then claim from a base the owner has
-        // already moved past.
-        var stampedA = claimA | PrebuiltBundleRetentionLease.StampedFlag;
-        await Sees(hubB, lease => lease.Claim == stampedA, ct);
-        var taken = await PrebuiltBundleRetentionLease.Take(hubB, t + Hold + TimeSpan.FromSeconds(1), Hold, Taker, "silo-1")
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        taken.Held.Should().BeTrue("PRECONDITION: A's hold has ended, so B takes the lease");
+            // A pauses across its hold's end; B takes the lapsed lease. B must first see A's STAMPED claim — the
+            // state A paused in. `Holder == Paused` alone also matches A's claim BEFORE its stamp reached B's
+            // mirror (the holder ignores the stamped flag), and B would then claim from a base the owner has
+            // already moved past.
+            var stampedA = claimA | PrebuiltBundleRetentionLease.StampedFlag;
+            await Sees(hubB, lease => lease.Claim == stampedA, ct);
+            var taken = await PrebuiltBundleRetentionLease.Take(hubB, t + Hold + TimeSpan.FromSeconds(1), Hold, Taker, "silo-1")
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            taken.Held.Should().BeTrue("PRECONDITION: A's hold has ended, so B takes the lease");
 
-        // A resumes and runs its stamp — once it sees B's SETTLED lease, claim AND stamp. A stamp that finds
-        // another claim writes nothing and reports A's own mirror; waiting for `Holder == Taker` alone let
-        // that mirror still carry B's unstamped claim beside A's earlier replica name, which the assertions
-        // below then read as "A's stamp landed over B's claim". Measured: red on a Linux build host and in
-        // a host-shaped container, green on Actions — the mirror's lag, not the lease, decided it.
-        var settledB = taken.Lease!.Claim;
-        await Sees(hubA, lease => lease.Claim == settledB, ct);
-        var resumed = await PrebuiltBundleRetentionLease.Stamp(hubA, claimA, landed.Generation, "silo-0", t)
-            .Timeout(TestTimeouts.Convergence).Await(ct);
+            // A resumes and runs its stamp — once it sees B's SETTLED lease, claim AND stamp. A stamp that finds
+            // another claim writes nothing and reports A's own mirror; waiting for `Holder == Taker` alone let
+            // that mirror still carry B's unstamped claim beside A's earlier replica name, which the assertions
+            // below then read as "A's stamp landed over B's claim". Measured: red on a Linux build host and in
+            // a host-shaped container, green on Actions — the mirror's lag, not the lease, decided it.
+            var settledB = taken.Lease!.Claim;
+            await Sees(hubA, lease => lease.Claim == settledB, ct);
+            var resumed = await PrebuiltBundleRetentionLease.Stamp(hubA, claimA, landed.Generation, "silo-0", t)
+                .Timeout(TestTimeouts.Convergence).Await(ct);
 
-        resumed.Held.Should().BeFalse(
-            "the lease the stamp settled carries B's claim — A sweeping now would overlap B's sweep");
-        resumed.Lease!.Holder.Should().Be(Taker);
-        resumed.Lease.Replica.Should().Be("silo-1", "A's stamp must not land over B's claim");
-
-        await PrebuiltBundleRetentionLease.Release(hubB, Taker).Timeout(TestTimeouts.Convergence).Await(ct);
+            resumed.Held.Should().BeFalse(
+                "the lease the stamp settled carries B's claim — A sweeping now would overlap B's sweep");
+            resumed.Lease!.Holder.Should().Be(Taker);
+            resumed.Lease.Replica.Should().Be("silo-1", "A's stamp must not land over B's claim");
+            passed = true;
+        }
+        finally
+        {
+            await LeaveLapsed(passed, ct, Paused, Taker);
+        }
     }
 
     /// <summary>
@@ -384,42 +448,50 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
     public async Task APassWhoseAcquisitionUsedHalfTheHold_DoesNotStart()
     {
         var ct = TestContext.Current.CancellationToken;
-        var hub = SiloMeshHub(0);
-        // A fresh epoch below the claim's range (seconds << NonceBits stays within a long until ~2514).
-        var t = new DateTimeOffset(2505, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var passed = false;
+        try
+        {
+            var hub = SiloMeshHub(0);
+            // A fresh epoch below the claim's range (seconds << NonceBits stays within a long until ~2514).
+            var t = new DateTimeOffset(2505, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-        var late = new ControlledPass(0);
-        late.Release.OnNext(Unit.Default);
-        late.Release.OnCompleted();
-        var refused = await PrebuiltBundleRetentionLease
-            .RunLeased(hub, new SteppingClock(t, t + PrebuiltBundleRetentionLease.PassDeadline(Hold)), Hold, "silo-late",
-                late.Run, verdict => throw new InvalidOperationException($"PRECONDITION: the lease is free at a fresh epoch: {verdict}"),
-                NoReleaseFault)
-            .Materialize()
-            .Where(n => n.Kind != System.Reactive.NotificationKind.OnNext)
-            .FirstAsync()
-            .Timeout(TestTimeouts.Convergence)
-            .Await(ct);
-        refused.Exception.Should().BeOfType<OperationCanceledException>("acquisition used the whole half-hold");
-        late.Entries.Should().Be(0, "a pass with no deadline left must not touch the store");
-        // The skipped pass leaves its lease to lapse; free it here so the other tests' epochs are not held.
-        var left = await Sees(hub, lease => lease.Replica == "silo-late", ct);
-        await PrebuiltBundleRetentionLease.Release(hub, left.Holder).Timeout(TestTimeouts.Convergence).Await(ct);
-        await Sees(hub, lease => lease.IsLapsed, ct);
+            var late = new ControlledPass(0);
+            late.Release.OnNext(Unit.Default);
+            late.Release.OnCompleted();
+            var refused = await PrebuiltBundleRetentionLease
+                .RunLeased(hub, new SteppingClock(t, t + PrebuiltBundleRetentionLease.PassDeadline(Hold)), Hold, "silo-late",
+                    late.Run, verdict => throw new InvalidOperationException($"PRECONDITION: the lease is free at a fresh epoch: {verdict}"),
+                    NoReleaseFault)
+                .Materialize()
+                .Where(n => n.Kind != System.Reactive.NotificationKind.OnNext)
+                .FirstAsync()
+                .Timeout(TestTimeouts.Convergence)
+                .Await(ct);
+            refused.Exception.Should().BeOfType<OperationCanceledException>("acquisition used the whole half-hold");
+            late.Entries.Should().Be(0, "a pass with no deadline left must not touch the store");
+            // The skipped pass leaves its lease to lapse; free it here so the other tests' epochs are not held.
+            var left = await Sees(hub, lease => lease.Replica == "silo-late", ct);
+            await PrebuiltBundleRetentionLease.Release(hub, left.Holder).Timeout(TestTimeouts.Convergence).Await(ct);
+            await Sees(hub, lease => lease.IsLapsed, ct);
 
-        var onTime = new ControlledPass(0);
-        onTime.Release.OnNext(Unit.Default);
-        onTime.Release.OnCompleted();
-        var ran = await PrebuiltBundleRetentionLease
-            .RunLeased(hub, new SteppingClock(t + Hold, t + Hold + TimeSpan.FromMinutes(1)), Hold, "silo-ontime",
-                onTime.Run, verdict => throw new InvalidOperationException($"PRECONDITION: the lease was released: {verdict}"),
-                NoReleaseFault)
-            .FirstAsync()
-            .Timeout(TestTimeouts.Convergence)
-            .Await(ct);
-        ran.Should().Be(0, "NEGATIVE CONTROL: with the deadline still ahead the pass runs");
-        onTime.Entries.Should().Be(1);
-        await Sees(hub, lease => lease.IsLapsed, ct);
+            var onTime = new ControlledPass(0);
+            onTime.Release.OnNext(Unit.Default);
+            onTime.Release.OnCompleted();
+            var ran = await PrebuiltBundleRetentionLease
+                .RunLeased(hub, new SteppingClock(t + Hold, t + Hold + TimeSpan.FromMinutes(1)), Hold, "silo-ontime",
+                    onTime.Run, verdict => throw new InvalidOperationException($"PRECONDITION: the lease was released: {verdict}"),
+                    NoReleaseFault)
+                .FirstAsync()
+                .Timeout(TestTimeouts.Convergence)
+                .Await(ct);
+            ran.Should().Be(0, "NEGATIVE CONTROL: with the deadline still ahead the pass runs");
+            onTime.Entries.Should().Be(1);
+            passed = true;
+        }
+        finally
+        {
+            await LeaveLapsed(passed, ct);
+        }
     }
 
     /// <summary>
@@ -435,46 +507,52 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
     public async Task AHolderWhoseClaimIsLostUnderIt_StopsItsPass_AndLeavesTheNewHolderAlone()
     {
         var ct = TestContext.Current.CancellationToken;
-        var hubA = SiloMeshHub(0);
-        var hubB = SiloMeshHub(1);
         const int Taker = 9;
-        var now = new DateTimeOffset(2508, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var passed = false;
+        try
+        {
+            var hubA = SiloMeshHub(0);
+            var hubB = SiloMeshHub(1);
+            var now = new DateTimeOffset(2508, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-        var holder = new ControlledPass(0);
-        var outcome = new ReplaySubject<Notification<int>>();
-        PrebuiltBundleRetentionLease
-            .RunLeased(hubA, new ManualClock(now), Hold, "silo-0", holder.Run,
-                verdict => throw new InvalidOperationException($"PRECONDITION: the lease is free at a fresh epoch: {verdict}"),
-                NoReleaseFault)
-            .Materialize()
-            .Subscribe(outcome);
-        await holder.Started.Timeout(TestTimeouts.Convergence).Await(ct);
-        await Sees(hubB, lease => lease.Replica == "silo-0" && lease.Until == now + Hold, ct);
+            var holder = new ControlledPass(0);
+            var outcome = new ReplaySubject<Notification<int>>();
+            PrebuiltBundleRetentionLease
+                .RunLeased(hubA, new ManualClock(now), Hold, "silo-0", holder.Run,
+                    verdict => throw new InvalidOperationException($"PRECONDITION: the lease is free at a fresh epoch: {verdict}"),
+                    NoReleaseFault)
+                .Materialize()
+                .Subscribe(outcome);
+            await holder.Started.Timeout(TestTimeouts.Convergence).Await(ct);
+            await Sees(hubB, lease => lease.Replica == "silo-0" && lease.Until == now + Hold, ct);
 
-        // The owner lost the un-persisted claim: the lease reloads lapsed, and B takes it.
-        await ReloadedLapsed(hubB, ct);
-        await Sees(hubB, lease => lease.IsLapsed, ct);
-        var taken = await PrebuiltBundleRetentionLease.Take(hubB, now, Hold, Taker, "silo-1")
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        taken.Held.Should().BeTrue("PRECONDITION: the reloaded lease is lapsed, so the other replica takes it");
+            // The owner lost the un-persisted claim: the lease reloads lapsed, and B takes it.
+            await ReloadedLapsed(hubB, ct);
+            await Sees(hubB, lease => lease.IsLapsed, ct);
+            var taken = await PrebuiltBundleRetentionLease.Take(hubB, now, Hold, Taker, "silo-1")
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            taken.Held.Should().BeTrue("PRECONDITION: the reloaded lease is lapsed, so the other replica takes it");
 
-        var ended = await outcome
-            .Where(n => n.Kind != NotificationKind.OnNext)
-            .FirstAsync()
-            .Timeout(TestTimeouts.Convergence)
-            .Await(ct);
-        ended.Exception.Should().BeOfType<OperationCanceledException>(
-            "a holder whose claim is gone must stop — two replicas sweeping one store is what the lease exists to prevent");
-        await holder.Ended.Timeout(TestTimeouts.Convergence).Await(ct);
-        holder.Entries.Should().Be(1);
+            var ended = await outcome
+                .Where(n => n.Kind != NotificationKind.OnNext)
+                .FirstAsync()
+                .Timeout(TestTimeouts.Convergence)
+                .Await(ct);
+            ended.Exception.Should().BeOfType<OperationCanceledException>(
+                "a holder whose claim is gone must stop — two replicas sweeping one store is what the lease exists to prevent");
+            await holder.Ended.Timeout(TestTimeouts.Convergence).Await(ct);
+            holder.Entries.Should().Be(1);
 
-        // B's take settled its STAMPED claim; A's mirror reaches it, and nothing of A's lands over it.
-        var after = await Sees(hubA, lease => lease.Claim == taken.Lease!.Claim, ct);
-        after.Replica.Should().Be("silo-1", "the stopped pass neither releases nor stamps over the new holder");
-        after.Holder.Should().Be(Taker);
-
-        await PrebuiltBundleRetentionLease.Release(hubB, Taker).Timeout(TestTimeouts.Convergence).Await(ct);
-        await Sees(hubA, lease => lease.IsLapsed, ct);
+            // B's take settled its STAMPED claim; A's mirror reaches it, and nothing of A's lands over it.
+            var after = await Sees(hubA, lease => lease.Claim == taken.Lease!.Claim, ct);
+            after.Replica.Should().Be("silo-1", "the stopped pass neither releases nor stamps over the new holder");
+            after.Holder.Should().Be(Taker);
+            passed = true;
+        }
+        finally
+        {
+            await LeaveLapsed(passed, ct, Taker);
+        }
     }
 
     /// <summary>
@@ -486,33 +564,39 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
     public async Task AGenerationWithoutItsClaim_IsRefusedAtTheOwner()
     {
         var ct = TestContext.Current.CancellationToken;
-        var hubA = SiloMeshHub(0);
-        var hubB = SiloMeshHub(1);
         const int Holder = 15;
-        var now = new DateTimeOffset(2511, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var passed = false;
+        try
+        {
+            var hubA = SiloMeshHub(0);
+            var hubB = SiloMeshHub(1);
+            var now = new DateTimeOffset(2511, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-        var held = await PrebuiltBundleRetentionLease.Take(hubA, now, Hold, Holder, "silo-0")
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        held.Held.Should().BeTrue("NEGATIVE CONTROL: a whole take commits");
-        var lease = await Sees(hubB, l => l.Claim == held.Lease!.Claim, ct);
+            var held = await PrebuiltBundleRetentionLease.Take(hubA, now, Hold, Holder, "silo-0")
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            held.Held.Should().BeTrue("NEGATIVE CONTROL: a whole take commits");
+            var lease = await Sees(hubB, l => l.Claim == held.Lease!.Claim, ct);
 
-        var outcome = await hubB.ServiceProvider.GetService<AccessService>()
-            .RunAsSystem(() => hubB.GetWorkspace().GetMeshNodeStream(PrebuiltBundleRetentionLease.LeasePath)
-                .Update(node => node with { Content = lease with { Generation = lease.Generation + 1 } })
-                .Take(1)
-                .Select(_ => (Exception?)null)
-                .Catch<Exception?, Exception>(fault => Observable.Return<Exception?>(fault)))
-            .Timeout(TestTimeouts.Convergence)
-            .Await(ct);
-        outcome.Should().NotBeNull("the owner refuses a generation that advances without a new claim");
+            var outcome = await hubB.ServiceProvider.GetService<AccessService>()
+                .RunAsSystem(() => hubB.GetWorkspace().GetMeshNodeStream(PrebuiltBundleRetentionLease.LeasePath)
+                    .Update(node => node with { Content = lease with { Generation = lease.Generation + 1 } })
+                    .Take(1)
+                    .Select(_ => (Exception?)null)
+                    .Catch<Exception?, Exception>(fault => Observable.Return<Exception?>(fault)))
+                .Timeout(TestTimeouts.Convergence)
+                .Await(ct);
+            outcome.Should().NotBeNull("the owner refuses a generation that advances without a new claim");
 
-        var after = await PrebuiltBundleRetentionLease.Stamp(hubA, held.Lease!.Claim, held.Lease.Generation, "silo-0", now)
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        after.Held.Should().BeTrue("the holder's fence still holds: nothing of the refused write committed");
-        after.Lease!.Generation.Should().Be(held.Lease.Generation);
-
-        await PrebuiltBundleRetentionLease.Release(hubA, Holder).Timeout(TestTimeouts.Convergence).Await(ct);
-        await Sees(hubB, l => l.IsLapsed, ct);
+            var after = await PrebuiltBundleRetentionLease.Stamp(hubA, held.Lease!.Claim, held.Lease.Generation, "silo-0", now)
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            after.Held.Should().BeTrue("the holder's fence still holds: nothing of the refused write committed");
+            after.Lease!.Generation.Should().Be(held.Lease.Generation);
+            passed = true;
+        }
+        finally
+        {
+            await LeaveLapsed(passed, ct, Holder);
+        }
     }
 
     /// <summary>
@@ -529,53 +613,59 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
     public async Task AHolderWhoseAckedClaimDiedWithTheOwner_IsRefused_EvenWhenItFirstLooksAfterTheLoss()
     {
         var ct = TestContext.Current.CancellationToken;
-        var hubA = SiloMeshHub(0);
-        var hubB = SiloMeshHub(1);
         const int Stale = 13;
         const int Taker = 14;
-        var now = new DateTimeOffset(2509, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var passed = false;
+        try
+        {
+            var hubA = SiloMeshHub(0);
+            var hubB = SiloMeshHub(1);
+            var now = new DateTimeOffset(2509, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-        var heldA = await PrebuiltBundleRetentionLease.Take(hubA, now, Hold, Stale, "silo-0")
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        heldA.Held.Should().BeTrue("PRECONDITION: the lease is free at a fresh epoch");
-        var claimA = heldA.Lease!.Claim;
-        var generationA = heldA.Lease.Generation;
-        var seenByB = await Sees(hubB, lease => lease.Claim == claimA, ct);
-        PrebuiltBundleRetentionLease.IsHeldBy(seenByB, claimA, generationA).Should().BeTrue(
-            "NEGATIVE CONTROL: while A's claim stands, the fence accepts A as the holder");
+            var heldA = await PrebuiltBundleRetentionLease.Take(hubA, now, Hold, Stale, "silo-0")
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            heldA.Held.Should().BeTrue("PRECONDITION: the lease is free at a fresh epoch");
+            var claimA = heldA.Lease!.Claim;
+            var generationA = heldA.Lease.Generation;
+            var seenByB = await Sees(hubB, lease => lease.Claim == claimA, ct);
+            PrebuiltBundleRetentionLease.IsHeldBy(seenByB, claimA, generationA).Should().BeTrue(
+                "NEGATIVE CONTROL: while A's claim stands, the fence accepts A as the holder");
 
-        // The owner lost the acknowledged claim: the lease reloads as it was before A's take, and B takes it.
-        await ReloadedLapsed(hubB, ct);
-        await Sees(hubB, lease => lease.IsLapsed, ct);
-        var taken = await PrebuiltBundleRetentionLease.Take(hubB, now, Hold, Taker, "silo-1")
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        taken.Held.Should().BeTrue("PRECONDITION: the reloaded lease is lapsed, so the other replica takes it");
-        taken.Lease!.Generation.Should().Be(generationA,
-            "the reload lost A's generation too, so B's take lands the same number: the fence compares the claim within it");
-        await Sees(hubA, lease => lease.Claim == taken.Lease.Claim, ct);
+            // The owner lost the acknowledged claim: the lease reloads as it was before A's take, and B takes it.
+            await ReloadedLapsed(hubB, ct);
+            await Sees(hubB, lease => lease.IsLapsed, ct);
+            var taken = await PrebuiltBundleRetentionLease.Take(hubB, now, Hold, Taker, "silo-1")
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            taken.Held.Should().BeTrue("PRECONDITION: the reloaded lease is lapsed, so the other replica takes it");
+            taken.Lease!.Generation.Should().Be(generationA,
+                "the reload lost A's generation too, so B's take lands the same number: the fence compares the claim within it");
+            await Sees(hubA, lease => lease.Claim == taken.Lease.Claim, ct);
 
-        // A's watch starts AFTER the loss: the first state it sees is B's claim.
-        var stopped = await PrebuiltBundleRetentionLease
-            .Lost(hubA.GetWorkspace().GetMeshNodeStream(PrebuiltBundleRetentionLease.LeasePath)
-                    .Select(node => node.ContentAs<PrebuiltBundleRetentionLeaseState>(hubA.JsonSerializerOptions)),
-                claimA, generationA)
-            .FirstAsync()
-            .Timeout(TestTimeouts.Convergence)
-            .Await(ct);
-        stopped.Message.Should().Contain($"this pass took generation {generationA}",
-            "a holder that first looks after its claim was lost must stop, not wait for a claim that never comes back");
+            // A's watch starts AFTER the loss: the first state it sees is B's claim.
+            var stopped = await PrebuiltBundleRetentionLease
+                .Lost(hubA.GetWorkspace().GetMeshNodeStream(PrebuiltBundleRetentionLease.LeasePath)
+                        .Select(node => node.ContentAs<PrebuiltBundleRetentionLeaseState>(hubA.JsonSerializerOptions)),
+                    claimA, generationA)
+                .FirstAsync()
+                .Timeout(TestTimeouts.Convergence)
+                .Await(ct);
+            stopped.Message.Should().Contain($"this pass took generation {generationA}",
+                "a holder that first looks after its claim was lost must stop, not wait for a claim that never comes back");
 
-        // None of A's stale writes may act on B's lease.
-        var restamped = await PrebuiltBundleRetentionLease.Stamp(hubA, claimA, generationA, "silo-0", now)
-            .Timeout(TestTimeouts.Convergence).Await(ct);
-        restamped.Held.Should().BeFalse("a stale holder's stamp finds another claim in its generation");
-        await PrebuiltBundleRetentionLease.Release(hubA, claimA, generationA).Timeout(TestTimeouts.Convergence).Await(ct);
-        var after = await Sees(hubB, lease => lease.Claim == taken.Lease.Claim, ct);
-        after.Replica.Should().Be("silo-1", "the stale holder neither stamps nor releases over the new holder");
-        after.Generation.Should().Be(generationA);
-
-        await PrebuiltBundleRetentionLease.Release(hubB, Taker).Timeout(TestTimeouts.Convergence).Await(ct);
-        await Sees(hubA, lease => lease.IsLapsed, ct);
+            // None of A's stale writes may act on B's lease.
+            var restamped = await PrebuiltBundleRetentionLease.Stamp(hubA, claimA, generationA, "silo-0", now)
+                .Timeout(TestTimeouts.Convergence).Await(ct);
+            restamped.Held.Should().BeFalse("a stale holder's stamp finds another claim in its generation");
+            await PrebuiltBundleRetentionLease.Release(hubA, claimA, generationA).Timeout(TestTimeouts.Convergence).Await(ct);
+            var after = await Sees(hubB, lease => lease.Claim == taken.Lease.Claim, ct);
+            after.Replica.Should().Be("silo-1", "the stale holder neither stamps nor releases over the new holder");
+            after.Generation.Should().Be(generationA);
+            passed = true;
+        }
+        finally
+        {
+            await LeaveLapsed(passed, ct, Stale, Taker);
+        }
     }
 
     /// <summary>
