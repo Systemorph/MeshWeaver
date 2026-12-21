@@ -1113,6 +1113,17 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
             logger.LogError(ex,
                 "Area {Area} on {Hub} could not render: the data store was unreachable and the query "
                 + "fan-in's bounded transient-connect retry did not recover it", area, Hub.Address);
+        else if (AreaErrorClassifier.IsHubShutdownLifecycle(ex))
+            // A host (or the route to the owner of a stream this area reads) SHUTTING DOWN is pod
+            // lifecycle, not a render fault (#9276): measured on 2026-12-15..17, every
+            // SyncStreamOwnerRefusedException "the ROUTE to it refused N re-subscribes as
+            // ShuttingDown … Host is shutting down" reached this arm during a pod shutdown and was
+            // logged at Error, i.e. filed as an incident for a routine roll. Warning keeps it visible
+            // (a shutdown that never ends would still show) without paging an error dashboard.
+            logger.LogWarning(ex,
+                "Area {Area} on {Hub} could not render: a hub it reads from is shutting down "
+                + "(pod lifecycle, not a render fault)",
+                area, Hub.Address);
         else
             logger.LogError(ex, "Rendering failed for area {Area} on {Hub}", area, Hub.Address);
 
