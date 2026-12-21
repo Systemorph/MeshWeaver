@@ -149,7 +149,10 @@ public sealed record RolloutStatusReading(
     /// Whether the rollout is COMPLETE by the rule <c>kubectl rollout status</c> applies: the controller
     /// observed the current generation, and every desired replica is updated, ready and available with no
     /// pod of an older ReplicaSet left (<see cref="Replicas"/> equals <see cref="UpdatedReplicas"/>). An
-    /// omitted count reads as zero, as Kubernetes means it; an omitted generation is never complete. Pure.
+    /// omitted STATUS count reads as zero, as Kubernetes means it; an omitted <see cref="DesiredReplicas"/> reads
+    /// as 1, Kubernetes' default for <c>spec.replicas</c>; an omitted generation is never complete.
+    /// <para>Unlike <c>kubectl rollout status</c>, a Deployment scaled to ZERO is never complete: this reading
+    /// witnesses that a roll DELIVERED its image to serving pods, and zero pods deliver nothing. Pure.</para>
     /// </summary>
     public bool Complete
     {

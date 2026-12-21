@@ -47,6 +47,15 @@ public class ARolloutIsCompleteOnlyWhenNoOlderPodRemainsTest
     }
 
     [Fact]
+    public void ADeploymentScaledToZero_DeliveredNothing_AndIsNeverComplete() =>
+        Reading(desired: 0, replicas: 0, updated: 0, ready: 0, available: 0).Complete
+            .Should().BeFalse("zero pods serve no image, so the reading witnesses no delivered roll");
+
+    [Fact]
+    public void AnOmittedDesiredCount_IsKubernetesDefaultOfOne() =>
+        Reading(desired: null, replicas: 1, updated: 1, ready: 1, available: 1).Complete.Should().BeTrue();
+
+    [Fact]
     public void OmittedCountsReadAsZero_AsKubernetesMeansThem() =>
         Reading(ready: null).Complete.Should().BeFalse("Kubernetes omits a zero readyReplicas");
 }
