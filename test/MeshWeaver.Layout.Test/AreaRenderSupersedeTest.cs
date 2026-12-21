@@ -188,6 +188,39 @@ public class AreaRenderSupersedeTest(ITestOutputHelper output) : HubTestBase(out
     }
 
     [HubFact]
+    public async Task A_read_queued_between_two_renders_of_one_area_sees_a_rendered_view()
+    {
+        // #9501: render #1 is skipped because render #2 was admitted behind it, and a read queued
+        // BETWEEN the two ran on a stream where the area had no view at all (the Store coupon live
+        // test: "The live coupon field did not expose its rendered binding"). Before #8774 that read
+        // saw view #1. All three posts are made inside ONE turn, so the queue order is deterministic:
+        // render #1, the read, render #2.
+        var host = await RenderProbeAreaAsync();
+        var read = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await PostInOneTurn(host, () =>
+        {
+            host.UpdateArea(new RenderingContext(Flooded), Controls.Html("first"));
+            host.Update(LayoutAreaReference.Data, data =>
+            {
+                read.TrySetResult(host.GetControl(Flooded));
+                return data;
+            });
+            host.UpdateArea(new RenderingContext(Flooded), Controls.Html("second"));
+        });
+
+        var seen = await read.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        seen.Should().NotBeNull(
+            "a read queued between two renders of one area must see a rendered view of the area, "
+            + "not an area with no view at all (#9501)");
+
+        // The newest view still lands, at its own position after the read (#5532 / #8774).
+        await areaStream!.GetControlStream(Flooded)
+            .Should().Within(10.Seconds()).Match(c => c is HtmlControl { Data: "second" },
+                cancellationToken: TestContext.Current.CancellationToken);
+    }
+
+    [HubFact]
     public async Task A_newest_render_that_throws_falls_back_to_the_view_it_superseded()
     {
         // Before #8774 the older render ran and stayed on screen when the newer one threw. With the
