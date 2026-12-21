@@ -897,8 +897,21 @@ public static class MeshExtensions
         private string stage = initialStage;
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> outstanding =
             new(StringComparer.OrdinalIgnoreCase);
+        // WHEN each stage was entered (#9855): a stalled verdict named only the stage it ended in, so
+        // a move that stalled at delete-source could not say whether the delete was slow or the copy
+        // had spent the budget before it. The timeline answers that from the one line that is logged.
+        private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        private ImmutableList<(string Stage, TimeSpan At)> entered = [(initialStage, TimeSpan.Zero)];
 
-        public void Enter(string next) => System.Threading.Volatile.Write(ref stage, next);
+        public void Enter(string next)
+        {
+            System.Threading.Volatile.Write(ref stage, next);
+            var at = clock.Elapsed;
+            ImmutableInterlocked.Update(ref entered, list => list[^1].Stage == next ? list : list.Add((next, at)));
+        }
+
+        /// <summary>Every stage entered so far, with the seconds after the request it was entered at.</summary>
+        internal string Timeline() => DescribeTimeline(System.Threading.Volatile.Read(ref entered));
 
         /// <summary>Marks a target write the stalled verdict must name until it settles.</summary>
         public void Outstanding(string path) => outstanding.TryAdd(path, 0);
@@ -915,7 +928,7 @@ public static class MeshExtensions
 
         public IObservable<T> StalledVerdict<T>() => Observable.Defer(() =>
         {
-            var stalled = new LifecycleVerdictStalledException(operation, subject, Describe(), budget);
+            var stalled = new LifecycleVerdictStalledException(operation, subject, Describe(), budget, Timeline());
             reportTimeout(new TimeoutTerminal(TimeoutTerminalKinds.LifecycleStalled, subject, stalled.Message));
             return Observable.Throw<T>(stalled);
         });
@@ -10824,7 +10837,13 @@ public static class MeshExtensions
                                     ("source", from), ("target", to)),
                             NodeMoveRejectionReason.ValidationFailed, null)))
                 .Do(_ => EnterMoveStage(MoveStageCopy))
-                .SelectMany(_ => hub.NodeOperationIssuingHub().Observe(CopyRequestFor(from, to), o =>
+                // 🚨 The copy leg is ONE RUNG INSIDE the move (#9855): its bound is nested inside what
+                // is left of the move's, so a slow copy is answered in the copy stage — the source
+                // untouched — instead of landing at the end of the move's budget and leaving the delete
+                // leg too little to finish (a stall at delete-source, answered Unknown with the subtree
+                // at both paths). Read here, when the copy starts, so the pre-flight's time is counted.
+                .SelectMany(_ => hub.NodeOperationIssuingHub().Observe(
+                    CopyRequestFor(from, to) with { Budget = MoveCopyLegBudget(opts, moveDeadline - DateTimeOffset.UtcNow) }, o =>
                 {
                     o = o.WithTarget(hub.NodeOperationTarget());
                     return callerContext != null ? o.WithAccessContext(callerContext) : o;
@@ -11050,7 +11069,11 @@ public static class MeshExtensions
         // the 60 s RequestTimeout". The copy now reaches a verdict by `copyDeadline` — rung 1 of the
         // ladder, as HandleDeleteNodeRequest bounds its stages — and the verdict names the stage,
         // and for the create leg the TARGET paths still outstanding.
-        var copyBudget = (hub.ServiceProvider.GetService<MeshOperationOptions>() ?? new MeshOperationOptions()).Timeout;
+        // A caller that is itself bounded (the move's copy leg, #9855) passes a SMALLER bound, nested
+        // inside what is left of its own; anything else — absent, not positive, or not smaller — is
+        // the configured operation budget, as every plain copy has always had.
+        var configuredCopyBudget = (hub.ServiceProvider.GetService<MeshOperationOptions>() ?? new MeshOperationOptions()).Timeout;
+        var copyBudget = CopyBudget(copyRequest.Budget, configuredCopyBudget);
         var copyDeadline = DateTimeOffset.UtcNow + copyBudget;
         var copyProgress = new LifecycleStageProgress("CopyNode", $"{sourcePath} -> {targetPath}", copyBudget, "authorship-entitlement",
             hub.ServiceProvider.TimeoutTerminalReporter());
@@ -11959,6 +11982,34 @@ public static class MeshExtensions
     }
 
     // The stages of HandleMoveNodeRequest, named in a stalled verdict and stamped as MOVE_STAGE.
+    /// <summary>
+    /// The bound a move gives its copy leg (#9855): one rung inside what is LEFT of the move's own
+    /// budget (<see cref="MeshOperationOptions.Nest"/>), so the copy's verdict can fire before the
+    /// move's and a copy that lands leaves the delete leg at least the nesting reserve. Nothing left
+    /// gives the smallest bound the ladder allows; the move's own deadline is then about to answer.
+    /// </summary>
+    /// <param name="options">The mesh operation budget ladder.</param>
+    /// <param name="remaining">What is left of the move's budget when the copy starts.</param>
+    /// <returns>A bound strictly inside <paramref name="remaining"/>.</returns>
+    internal static TimeSpan MoveCopyLegBudget(MeshOperationOptions options, TimeSpan remaining)
+        => remaining > TimeSpan.Zero ? options.Nest(remaining) : TimeSpan.FromMilliseconds(1);
+
+    /// <summary>
+    /// The bound a copy runs under: the caller's, when it is positive and smaller than the configured
+    /// one (#9855); otherwise the configured operation budget.
+    /// </summary>
+    /// <param name="requested">The caller's bound (<see cref="CopyNodeRequest.Budget"/>), if any.</param>
+    /// <param name="configured">The configured operation budget.</param>
+    /// <returns>The bound the copy's verdict deadline uses.</returns>
+    internal static TimeSpan CopyBudget(TimeSpan? requested, TimeSpan configured)
+        => requested is { } r && r > TimeSpan.Zero && r < configured ? r : configured;
+
+    /// <summary>Renders a stage timeline as <c>stage at 0.0s, next at 1.2s</c>, invariantly.</summary>
+    /// <param name="entered">The stages in the order they were entered.</param>
+    /// <returns>The timeline text.</returns>
+    internal static string DescribeTimeline(IReadOnlyList<(string Stage, TimeSpan At)> entered)
+        => string.Join(", ", entered.Select(e => FormattableString.Invariant($"{e.Stage} at {e.At.TotalSeconds:0.0}s")));
+
     private const string MoveStagePreflight = "delete-preflight";
     private const string MoveStageCopy = "copy";
     private const string MoveStageDeleteSource = "delete-source";
@@ -12008,12 +12059,17 @@ public static class MeshExtensions
     /// bound that fired; the handlers match it FIRST and answer it as an availability failure,
     /// never as a refusal.
     /// </summary>
-    private sealed class LifecycleVerdictStalledException(string operation, string path, string stage, TimeSpan budget)
+    private sealed class LifecycleVerdictStalledException(string operation, string path, string stage, TimeSpan budget,
+        string? timeline = null)
         : TimeoutException(FormattableString.Invariant(
             $"{operation} of '{path}' reached no verdict within {budget.TotalSeconds:0}s: it was still ")
             + $"waiting at stage '{stage}'. Nothing refused the request; whether the stage's own work "
-            + "lands later is unknown, so read the target before retrying.")
+            + "lands later is unknown, so read the target before retrying."
+            + (string.IsNullOrEmpty(timeline) ? string.Empty : $" Stages entered (seconds after the request): {timeline}."))
     {
+        /// <summary>Each stage entered, with when (#9855) — which leg spent the budget.</summary>
+        public string? Timeline { get; } = timeline;
+
         /// <summary>The stage that was running when the deadline fired.</summary>
         public string Stage { get; } = stage;
 
