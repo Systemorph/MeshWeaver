@@ -16,9 +16,9 @@ namespace MeshWeaver.Hosting.Test;
 /// <summary>
 /// 🚨 A move whose target differs from its source ONLY BY CASE is a rename — Systemorph/MeshWeaver#6951.
 ///
-/// <para>Measured on a production portal: <c>VhvGruppe/BirgitSalzwedel → VHVGruppe/BirgitSalzwedel</c>
-/// failed in its copy leg with <i>"Cannot write 'VHVGruppe/BirgitSalzwedel': the subtree
-/// 'VhvGruppe/BirgitSalzwedel' is currently being deleted"</i>. The move holds the subtree-deletion
+/// <para>Measured on a production portal: <c>GlobexGroup/JaneRoe → GLOBEXGroup/JaneRoe</c>
+/// failed in its copy leg with <i>"Cannot write 'GLOBEXGroup/JaneRoe': the subtree
+/// 'GlobexGroup/JaneRoe' is currently being deleted"</i>. The move holds the subtree-deletion
 /// scope of its source, and the scope compares paths case-insensitively — as the mesh keys paths — so
 /// the move's own target writes were refused. Loosening that comparison would not have helped: in a
 /// case-insensitive store (in-memory, the file system on macOS/Windows) the target and the source ARE
@@ -38,11 +38,11 @@ public class MoveRenamesByCaseOnlyTest(ITestOutputHelper output) : MonolithMeshT
     {
         var ct = TestContext.Current.CancellationToken;
         var id = Guid.NewGuid().ToString("N")[..8];
-        var source = $"{TestPartition}/vhvgruppe-{id}";
-        var target = $"{TestPartition}/VHVGruppe-{id}";
+        var source = $"{TestPartition}/globexgroup-{id}";
+        var target = $"{TestPartition}/GLOBEXGroup-{id}";
         await Create(source, "Group", ct);
-        await Create($"{source}/birgit", "Birgit", ct);
-        await Create($"{source}/birgit/notes", "Notes", ct);
+        await Create($"{source}/jane", "Jane", ct);
+        await Create($"{source}/jane/notes", "Notes", ct);
 
         var moved = await Move(source, target, ct);
 
@@ -50,8 +50,8 @@ public class MoveRenamesByCaseOnlyTest(ITestOutputHelper output) : MonolithMeshT
         moved.Node!.Path.Should().Be(target, "the response names the node at its new casing");
 
         (await StoredAt(target, ct))!.Path.Should().Be(target);
-        (await StoredAt($"{target}/birgit", ct))!.Path.Should().Be($"{target}/birgit");
-        (await StoredAt($"{target}/birgit/notes", ct))!.Path.Should().Be($"{target}/birgit/notes");
+        (await StoredAt($"{target}/jane", ct))!.Path.Should().Be($"{target}/jane");
+        (await StoredAt($"{target}/jane/notes", ct))!.Path.Should().Be($"{target}/jane/notes");
 
         var descendants = await Descendants(target, ct);
         Output.WriteLine($"descendants of {target}: {string.Join(", ", descendants)}");
@@ -102,7 +102,7 @@ public class MoveRenamesByCaseOnlyTest(ITestOutputHelper output) : MonolithMeshT
 
     [Theory]
     [InlineData("Abc", "abc", MovePathRelation.CaseOnlyRename)]
-    [InlineData("P/VhvGruppe/x", "P/VHVGruppe/x", MovePathRelation.CaseOnlyRename)]
+    [InlineData("P/GlobexGroup/x", "P/GLOBEXGroup/x", MovePathRelation.CaseOnlyRename)]
     [InlineData("P/a", "P/a", MovePathRelation.Same)]
     [InlineData("P/a", "/P/a/", MovePathRelation.Same)]
     [InlineData("P/a", "P/a/b", MovePathRelation.IntoOwnSubtree)]
@@ -117,12 +117,12 @@ public class MoveRenamesByCaseOnlyTest(ITestOutputHelper output) : MonolithMeshT
     [Fact]
     public void TheStagingSibling_IsOutsideBothSubtrees_AndUnderTheTargetsParent()
     {
-        var staging = MovePaths.CaseRenameStaging("P/VHVGruppe/BirgitSalzwedel");
+        var staging = MovePaths.CaseRenameStaging("P/GLOBEXGroup/JaneRoe");
 
-        staging.Should().StartWith($"P/VHVGruppe/{MovePaths.StagingPrefix}",
+        staging.Should().StartWith($"P/GLOBEXGroup/{MovePaths.StagingPrefix}",
             "it is a sibling of the target, so it needs the same Create grant the target does");
-        MovePaths.Classify("P/VhvGruppe/BirgitSalzwedel", staging).Should().Be(MovePathRelation.Distinct);
-        MovePaths.Classify(staging, "P/VHVGruppe/BirgitSalzwedel").Should().Be(MovePathRelation.Distinct);
+        MovePaths.Classify("P/GlobexGroup/JaneRoe", staging).Should().Be(MovePathRelation.Distinct);
+        MovePaths.Classify(staging, "P/GLOBEXGroup/JaneRoe").Should().Be(MovePathRelation.Distinct);
         MovePaths.CaseRenameStaging("Abc").Should().StartWith(MovePaths.StagingPrefix,
             "a root-level node stages at the root");
         MovePaths.CaseRenameStaging("Abc").Should().NotContain("/", "a root-level node stages at the root");
