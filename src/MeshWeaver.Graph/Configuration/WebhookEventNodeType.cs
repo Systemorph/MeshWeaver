@@ -42,6 +42,25 @@ public record WebhookEvent
     public string Body { get; init; } = "";
 
     /// <summary>
+    /// Where the delivery came from, stamped at store time and QUERYABLE (<c>content.origin:direct</c>):
+    /// <see cref="WebhookOrigins.GitHub"/> when it carried a non-blank <see cref="WebhookInbox.GitHubEventHeader"/>,
+    /// otherwise <see cref="WebhookOrigins.Direct"/> (the fleet's own signed envelopes, a Stripe event).
+    ///
+    /// <para>🚨 Why it is a field and not only a header (MeshWeaver#9031): a query cannot filter on
+    /// <see cref="Headers"/>, so a consumer that serves its direct deliveries ahead of thousands of
+    /// organisation events had to list the newest page and hope. Null on a delivery stored before
+    /// this field existed — a consumer that filters on it keeps a fallback for those.</para>
+    /// </summary>
+    public string? Origin { get; init; }
+
+    /// <summary>
+    /// The delivery's <see cref="WebhookInbox.GitHubEventHeader"/> kind, trimmed and lowercased
+    /// (<c>check_run</c>, <c>pull_request</c>), or null when it carried none or a blank one. QUERYABLE
+    /// (<c>content.gitHubEvent:check_run</c>); stamped at store time (MeshWeaver#9031).
+    /// </summary>
+    public string? GitHubEvent { get; init; }
+
+    /// <summary>
     /// The value of the header <paramref name="name"/>, or null when the delivery carried none —
     /// matched IGNORING CASE, which is how a consumer must read a stored delivery (#4066).
     ///
@@ -55,6 +74,16 @@ public record WebhookEvent
     /// <param name="name">The header name, in any case.</param>
     public string? Header(string name) =>
         Headers.FirstOrDefault(h => string.Equals(h.Key, name, StringComparison.OrdinalIgnoreCase)).Value;
+}
+
+/// <summary>The values of <see cref="WebhookEvent.Origin"/> (MeshWeaver#9031).</summary>
+public static class WebhookOrigins
+{
+    /// <summary>A GitHub webhook delivery: it carried <see cref="WebhookInbox.GitHubEventHeader"/>.</summary>
+    public const string GitHub = "github";
+
+    /// <summary>Any other delivery: no <see cref="WebhookInbox.GitHubEventHeader"/> (a signed fleet envelope, a Stripe event).</summary>
+    public const string Direct = "direct";
 }
 
 /// <summary>
@@ -551,6 +580,15 @@ public static class WebhookInbox
         return target.Accepts(gitHubEvent) ? null : gitHubEvent!.Trim();
     }
 
+    /// <summary>The delivery's <see cref="GitHubEventHeader"/> kind, trimmed and lowercased; null when it
+    /// carried none or a blank one. The value stamped as <see cref="WebhookEvent.GitHubEvent"/>. Pure.</summary>
+    /// <param name="headers">The kept headers (a case-insensitive dictionary).</param>
+    public static string? GitHubEventOf(IReadOnlyDictionary<string, string> headers) =>
+        headers.FirstOrDefault(h => string.Equals(h.Key, GitHubEventHeader, StringComparison.OrdinalIgnoreCase)).Value?.Trim()
+            is { Length: > 0 } kind
+            ? kind.ToLowerInvariant()
+            : null;
+
     /// <summary>
     /// Stores the delivery under its owner — or, when <paramref name="ignoredEvent"/> is set (a kind
     /// the target does not accept), answers it WITHOUT writing and counts it on
@@ -600,6 +638,7 @@ public static class WebhookInbox
                         // otherwise claim an id a later, genuine delivery would then be answered as a duplicate of.
                         var deliveryId = signatureVerified ? DeliveryIdOf(kept) : null;
                         var id = deliveryId ?? Guid.NewGuid().ToString("N");
+                        var gitHubEvent = GitHubEventOf(kept);
                         var node = new MeshNode(id, $"{normalized}/{InboxContainer}")
                         {
                             Name = $"Webhook {id}",
@@ -611,6 +650,8 @@ public static class WebhookInbox
                                 ContentType = contentType,
                                 Headers = kept,
                                 Body = body,
+                                GitHubEvent = gitHubEvent,
+                                Origin = gitHubEvent is null ? WebhookOrigins.Direct : WebhookOrigins.GitHub,
                             },
                         };
                         // 🚨 Answered on the COMMIT, not on the create's reply (#6039). The sender

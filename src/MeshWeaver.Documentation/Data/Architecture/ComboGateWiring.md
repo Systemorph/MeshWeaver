@@ -1237,6 +1237,42 @@ installs against the candidate image and its code-registered types. Pinned by
 `GateServesTheImagesClosedTypeSetTest`. Its real gate run on a closed mesh fails without step 3,
 with `No node found at 'Widget/Thing'`: the gate waits for a row the installer withheld.
 
+### What a closed set holds, and why the bake check does not apply there (#4413)
+
+The first control-slot run on a candidate carrying the closed-set gate (combo-verify run
+50707162167, candidate 4.0.16326) read `closed type set: ON` and no static/durable collision.
+It still landed `NotVerifiable`, the fifth in a row for the control line, for two more causes
+from the instrument:
+
+- **The bake check aborted the run.** A closed set activates no in-mesh NodeType, so no baked
+  assembly is ever adopted. The bake-consumption postcondition then read *"declares assemblies for
+  100 NodeType(s), NONE of which this run installed"* and failed the whole run before any
+  per-module verdict. On a closed set the gate now prints
+  `seed: bake consumption not applicable …` and skips the check
+  (`PluginGateRunner.BakeConsumptionNotApplicable`). On an open mesh it applies unchanged.
+- **Four installs counted as failures.** `Store`, `LearningRoadmap`, `Feedback` and `Chess` were
+  refused because a NodeType they use is not registered on the closed set (`Store/Catalog` for
+  the Store root; `Edu/LearningJourney`, `Essentials/StandingAgent` and `Training/Tour` for
+  instances of another package's in-mesh type). A closed instance treats the same refusal as a
+  standing hold, not a failure (`InstanceAutoRegistrationService.StandingTypeSetHold`). The gate
+  now does the same. On a closed set, an install refused with `NodeTypeNotRegisteredException` is
+  reported `[HELD]` with the instance's reason (`PackageResult.HeldReason`, carried on the wire as
+  `GateRunPackage.HeldReason`). The verifier names every held module in a caveat. A held module
+  is not counted as a failure and is not presented as judged.
+
+The installer's bulk type check used to raise a plain `InvalidOperationException` for that
+refusal, while the single-node create path raised the typed exception. So the hold applied on one
+path and a failure on the other, on the instance too. Both paths now raise
+`NodeTypeNotRegisteredException`. Pinned by
+`GateServesTheImagesClosedTypeSetTest.OnAClosedSet_APackageTypedByAnotherPackagesInMeshType_IsHeld_NotFailed`.
+Without the typed exception, that real gate run fails with
+`[install] InvalidOperationException: … NodeType(s) not registered: Widget/Thing`.
+
+The gate installs every package FRESH. The live control instance UPDATES packages it already
+holds (its `Store` and `Feedback` records were rewritten on 2026-12-20 with their type rows
+withheld), so it can serve content that a fresh closed host would hold. The gate reports what a
+fresh closed host does.
+
 ## The combo bakes first, then gates the bake (#4413)
 
 The combo gate runs in two docker calls, the same split every node-repo lane runs

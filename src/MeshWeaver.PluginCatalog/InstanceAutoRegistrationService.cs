@@ -622,7 +622,7 @@ public sealed class InstanceAutoRegistrationService(
     /// </summary>
     /// <param name="exception">What the install raised.</param>
     /// <param name="closedTypeSet">Whether this host serves a closed type set.</param>
-    internal static string? StandingTypeSetHold(Exception exception, bool closedTypeSet)
+    public static string? StandingTypeSetHold(Exception exception, bool closedTypeSet)
     {
         if (!closedTypeSet || UnregisteredTypes(exception) is not { Count: > 0 } types)
             return null;

@@ -251,3 +251,88 @@ public class AParkedRequestOnALeavingSiloWithNoHandOffIsRefusedTest(AParkedReque
     /// <summary>Its own cluster: the case stops a silo and rewrites its drain roster.</summary>
     public class Cluster : FaultInjectionCluster;
 }
+
+/// <summary>
+/// <b>A parked delivery whose hub build FAULTS just before the host stops</b> (#9009, follow-up of #7470).
+/// The build fault settles the parked request as an <c>Unavailable</c> failure. The grain decides that
+/// notice while the host still runs, and the host's stop lands in the one hop before the notice reaches
+/// the router (held here with <see cref="HubBuildHold.HoldParkedNack"/>). The notice used to be stamped
+/// only when it was a <c>ShuttingDown</c> refusal from a host already leaving, so this one went out
+/// UNSTAMPED, the router's stop gate dropped it, and the requester waited out its whole budget. Every
+/// parked-delivery failure notice is stamped now, so the requester is told promptly.
+///
+/// <para>Same shape as <see cref="AParkedRequestOnALeavingSiloWithNoHandOffIsRefusedTest"/>: no hand-off
+/// target, so nothing but the grain's own notice can answer the request.</para>
+/// </summary>
+public class AParkedFailureNoticeCrossingTheStopIsDeliveredTest(AParkedFailureNoticeCrossingTheStopIsDeliveredTest.Cluster mesh)
+    : IClassFixture<AParkedFailureNoticeCrossingTheStopIsDeliveredTest.Cluster>
+{
+    private static readonly TimeSpan Prompt = TimeSpan.FromSeconds(10);
+
+    [Fact(Timeout = 180_000)]
+    public async Task ABuildFaultNoticePostedAcrossTheStop_ReachesTheRequester()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ns = $"faultstop-{Guid.NewGuid():N}";
+        var path = $"{ns}/Doc";
+        var builds = mesh.HubBuilds(1);
+        using var hold = builds.Hold(path);
+        using var nack = builds.HoldParkedNack(path);
+        try
+        {
+            var ownerServices = mesh.Silo(1);
+            var ownerAccess = ownerServices.GetRequiredService<AccessService>();
+            await ownerAccess.RunAsSystem(() => ownerServices.GetRequiredService<IMeshService>().CreateNode(
+                    new MeshNode("Doc", ns) { Name = "v1", NodeType = "Markdown", State = MeshNodeState.Active }))
+                .Should().Within(TestTimeouts.Convergence).Emit("the node is created", ct);
+            using var activation = ownerAccess.RunAsSystem(() => mesh.Hub(1).NodeOperationIssuingHub()
+                    .Observe(new PingRequest(), o => o.WithTarget(new Address(path))))
+                .Subscribe(_ => { }, _ => { });
+            await hold.Arrivals.Should().Within(TestTimeouts.Convergence).Emit(
+                "the grain activates on silo 1 and its build reaches the hold", ct);
+
+            mesh.LeaveNoHandOffTarget(1);
+
+            var requester = mesh.Hub(0).NodeOperationIssuingHub();
+            var outcome = mesh.Silo(0).GetRequiredService<AccessService>()
+                .RunAsSystem(() => requester.Observe(new PingRequest(), o => o.WithTarget(new Address(path))))
+                .Take(1)
+                .Materialize()
+                .Replay();
+            using var connected = outcome.Connect();
+            var requesterAddress = requester.Address.ToString();
+            await builds.Parked
+                .Where(p => p.Path == path && p.Delivery.Sender?.ToString() == requesterAddress)
+                .Should().Within(TestTimeouts.Convergence)
+                .Emit("silo 1's grain accepts the request from silo 0 and parks it on the held build", ct);
+
+            // The build FAULTS while the host still runs: the parked request is settled Unavailable and
+            // its notice is decided, then held in the hop before the post.
+            builds.FailBuild(path);
+            hold.Release();
+            await nack.Arrivals.Should().Within(TestTimeouts.Convergence).Emit(
+                "the build fault settles the parked request and its failure notice reaches the hop before the post", ct);
+
+            // The stop lands inside that hop; only then is the notice posted.
+            await using var lingering = mesh.Linger(1);
+            nack.Release();
+
+            var answer = await outcome.Should().Within(Prompt).Emit(
+                "a parked request's failure notice decided just before the stop must still leave the "
+                + "stopping host — never be dropped at its stop gate (#9009)", ct);
+            answer.Kind.Should().Be(NotificationKind.OnError,
+                $"the build faulted, so the request is refused — got {answer.Kind}");
+            answer.Exception.Should().BeOfType<DeliveryFailureException>()
+                .Which.Failure.ErrorType.Should().Be(ErrorType.Unavailable,
+                    "the notice carries the build fault's own classification");
+        }
+        finally
+        {
+            nack.Release();
+            hold.Release();
+        }
+    }
+
+    /// <summary>Its own cluster: the case stops a silo and rewrites its drain roster.</summary>
+    public class Cluster : FaultInjectionCluster;
+}
