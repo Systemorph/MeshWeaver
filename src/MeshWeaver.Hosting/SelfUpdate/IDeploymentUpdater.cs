@@ -105,6 +105,64 @@ public interface IDeploymentUpdater
     /// <param name="ct">Cancellation token.</param>
     Task<RolloutStrategyReading?> ReadRolloutStrategyAsync(CancellationToken ct) =>
         Task.FromResult<RolloutStrategyReading?>(null);
+
+    /// <summary>
+    /// Reads the PORTAL Deployment's rollout STATUS straight from the Kubernetes API — its generation,
+    /// the generation the controller observed, the desired / total / updated / ready / available replica
+    /// counts and the portal container's image — with the same GET and service account
+    /// <see cref="ReadRolloutStrategyAsync"/> uses. It is the control plane's Prometheus-independent witness
+    /// that a roll of THIS install finished: a self-roll's verification runs in a pod the roll itself
+    /// created, and when kube-state-metrics cannot be read the scrape-based sample has nothing to say
+    /// (MeshWeaver.Plugins: control's own rolls never reached <c>Done</c> while monitoring was down).
+    /// Null when this updater cannot read it — the default, so the seam lands in core first; the caller
+    /// then has no reading, never a completed one. The Kubernetes updater in
+    /// <c>MeshWeaver.SelfUpdate.Aks</c> (MeshWeaver.Plugins) implements it.
+    /// </summary>
+    /// <param name="ct">Cancellation token.</param>
+    Task<RolloutStatusReading?> ReadRolloutStatusAsync(CancellationToken ct) =>
+        Task.FromResult<RolloutStatusReading?>(null);
+}
+
+/// <summary>
+/// The portal Deployment's rollout status as the Kubernetes API served it (<c>metadata.generation</c> and
+/// <c>status</c>), plus the portal container's image from <c>spec.template</c>. Every count is null when
+/// the API omitted it (Kubernetes omits a zero). <see cref="Namespace"/> and <see cref="Deployment"/> name
+/// the object read, so a caller can tell whether the reading is about the deployment it judges.
+/// </summary>
+/// <param name="Namespace">The namespace of the Deployment read (the install's own).</param>
+/// <param name="Deployment">The Deployment's name.</param>
+/// <param name="Generation"><c>metadata.generation</c> — bumped by every spec change.</param>
+/// <param name="ObservedGeneration"><c>status.observedGeneration</c> — the generation the controller acted on.</param>
+/// <param name="DesiredReplicas"><c>spec.replicas</c>.</param>
+/// <param name="Replicas"><c>status.replicas</c> — every pod of every ReplicaSet the Deployment still owns.</param>
+/// <param name="UpdatedReplicas"><c>status.updatedReplicas</c> — pods of the current template.</param>
+/// <param name="ReadyReplicas"><c>status.readyReplicas</c>.</param>
+/// <param name="AvailableReplicas"><c>status.availableReplicas</c>.</param>
+/// <param name="Image">The portal container's image in the current template.</param>
+/// <param name="ReadAt">When the reading was taken.</param>
+public sealed record RolloutStatusReading(
+    string Namespace, string Deployment, long? Generation, long? ObservedGeneration, int? DesiredReplicas,
+    int? Replicas, int? UpdatedReplicas, int? ReadyReplicas, int? AvailableReplicas, string? Image,
+    DateTimeOffset ReadAt)
+{
+    /// <summary>
+    /// Whether the rollout is COMPLETE by the rule <c>kubectl rollout status</c> applies: the controller
+    /// observed the current generation, and every desired replica is updated, ready and available with no
+    /// pod of an older ReplicaSet left (<see cref="Replicas"/> equals <see cref="UpdatedReplicas"/>). An
+    /// omitted count reads as zero, as Kubernetes means it; an omitted generation is never complete. Pure.
+    /// </summary>
+    public bool Complete
+    {
+        get
+        {
+            if (Generation is not { } generation || ObservedGeneration is not { } observed || observed < generation)
+                return false;
+            var desired = DesiredReplicas ?? 1;
+            var updated = UpdatedReplicas ?? 0;
+            return desired > 0 && updated >= desired && (Replicas ?? 0) == updated
+                   && (ReadyReplicas ?? 0) >= desired && (AvailableReplicas ?? 0) >= desired;
+        }
+    }
 }
 
 /// <summary>
