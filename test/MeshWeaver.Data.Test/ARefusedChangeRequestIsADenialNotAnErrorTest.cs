@@ -29,7 +29,14 @@ public class ARefusedChangeRequestIsADenialNotAnErrorTest
     }
 
     private static DeliveryFailureException Refusal(ErrorType errorType) =>
-        new(new DeliveryFailure(null!, "Access denied: user 'reader' lacks Update permission on 'Some/Node'")
+        new(new DeliveryFailure(
+            new MessageDelivery<DataChangeRequest>
+            {
+                Message = new DataChangeRequest(),
+                Sender = new Address("sync/mirror"),
+                Target = new Address("Some/Node"),
+            },
+            "Access denied: user 'reader' lacks Update permission on 'Some/Node'")
         {
             ErrorType = errorType
         });
@@ -48,9 +55,11 @@ public class ARefusedChangeRequestIsADenialNotAnErrorTest
         Assert.IsType<UnauthorizedAccessException>(raised);
         Assert.Contains("lacks Update permission", raised.Message);
         // the owner decided the refusal; it is an answer, not an instance error, and carries no stack
-        var record = Assert.Single(logger.Records);
-        Assert.Equal(LogLevel.Warning, record.Level);
-        Assert.Null(record.Exception);
+        // (the stack goes to Debug only, so a debugging session still has it)
+        Assert.DoesNotContain(logger.Records, r => r.Level >= LogLevel.Error);
+        var warning = Assert.Single(logger.Records, r => r.Level == LogLevel.Warning);
+        Assert.Null(warning.Exception);
+        Assert.Contains(logger.Records, r => r.Level == LogLevel.Debug && r.Exception is DeliveryFailureException);
     }
 
     /// <summary>NEGATIVE CONTROL: a delivery failure that is not a refusal stays an Error.</summary>

@@ -2933,6 +2933,8 @@ public static class JsonSynchronizationStream
         {
             logger.LogWarning("Stream {streamId} DataChangeRequest refused by the owner: {Reason}",
                 streamId, denied.Message);
+            // The stack stays reachable for a debugging session without making the refusal an incident.
+            logger.LogDebug(ex, "Stream {streamId} DataChangeRequest refusal detail", streamId);
             return new UnauthorizedAccessException(denied.Message, ex);
         }
         logger.LogError(ex, "Stream {streamId} DataChangeRequest failed", streamId);
