@@ -56,6 +56,14 @@ only from a platform administrator or from System executing a verb that already 
 grant on the Admin partition is not enough), and refuses a lock in force that names an administrator
 or its own writer, and a record whose node id is not the user it names.
 
+The routes that validator never sees — a merge patch (`GetMeshNodeStream(path).Update`,
+`IMeshService.UpdateNode`), the upsert's update branch, a `DataChangeRequest`, an own write on the owning
+hub — meet the owner's commit guard instead (`AccountLockCommitGuard`, an `IEntityCommitGuard`): **only
+System commits a change to a lock record**, judged on both the stored and the proposed node, so a rewrite,
+a retype into a lock and a retype away from one are all refused for anyone else. A commit guard reads
+nothing, so it cannot ask whether the writer is a platform administrator; the verbs above are the way to
+change a lock, and they write as System after asking.
+
 🚨 **A lock never applies to a platform administrator, however its record was written.** This is held
 at READ time, not only by the validator: the fold asks whether a locked subject holds `Permission.All`
 on the Admin partition (evaluated without the lock) and, if so, ignores the lock. Every other seam reads
@@ -77,7 +85,7 @@ read per process), so they never disagree about who is locked.
 | Seam | What a locked person gets |
 |---|---|
 | **The permission fold** (`PermissionEvaluator`) | `Permission.None` on every path — their home, every space, every public surface. Every node read, write, delivery and agent tool call passes this fold, so an open Blazor session and an agent run on the person's behalf are refused at their next check. |
-| **The RLS node validator** (`RlsNodeValidator`) | Refused before the own-home shortcut and the per-type rules, which answer without asking the fold. |
+| **The RLS node validator** (`RlsNodeValidator`) | Refused before the own-home shortcut and the per-type rules, which answer without asking the fold. A register that does not answer within `PermissionEstablishmentBudget`, faults, or completes without a verdict is refused as *unavailable* — never admitted. |
 | **Hub-level rules** (`HubPermissionRuleSet`, the delivery gate) | A hub rule such as the User hub's "every signed-in person reads" is taken on the spot only on a determined *unlocked* verdict; otherwise the check is held and decided as the rule's grant unless locked. A subscription admitted by such a rule follows the lock and ends when one applies. |
 | **Declared point reads** (`DeclaredPointRead`) | The live standard read, the declaration's admission and each revision check answer *denied* for a locked person — live, so a read open when the lock lands is withdrawn on the same subscription. |
 | **Node-type access rules** (`NodeTypeAccessRuleGate.EvaluateUnlessLocked`) | Denied before the rule runs. A rule may grant where the fold does not — a profile readable by every signed-in user, a submitter reading their own submission — and a locked account holds nothing. Declared point reads are refused the same way. |
