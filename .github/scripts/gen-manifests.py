@@ -301,6 +301,64 @@ def plugin_dirs(root: Path) -> list[Path]:
                   key=lambda d: d.name)
 
 
+# 🚨 WHAT A PACKAGE IS (MeshWeaver#9075): a candidate directory from `plugin_dirs` that holds a
+# package ROOT — `<Package>/index.json`, the node the mesh imports the partition from. Every lock this
+# script writes, checks, materializes, settles or resolves is for a package; `mesh-floors.py`
+# (`packages()`) has always required the same root, and the two must agree.
+#
+# `plugin_dirs` stays the NAME enumeration on purpose: the lane's check-package-enumeration.py holds
+# every caller's `validate-repos.package_dirs` (a pure function of top-level names) to it, so a
+# root-sensitive `plugin_dirs` would disagree with every validator on a fixture of empty folders.
+#
+# A candidate with NO root is not a package. When the files it holds are this tooling's own
+# GENERATED files — a `manifest.lock`, a floor witness — it is what removing a package leaves behind:
+# a GHOST. Before this split, `plugin_dirs` alone decided, so `--settle` re-locked the ghost (version
+# 1.0.0, `files` = the witness, moduleVersion = the hash of nothing — measured on MeshWeaver.Plugins
+# for `Parties/`, `SharePoint/`), `--check` refused the pull request deleting its lock, and nothing
+# could ever finish the removal. Now the writer (`generate`, so `--settle` too) DELETES a ghost's
+# generated files, the settlement validator accepts that deletion, and `check_untouched` lets a
+# removal pull request delete the lock of a package whose root it deleted.
+PACKAGE_ROOT = "index.json"
+GENERATED_FILES = ("manifest.lock", FLOOR_WITNESS)
+
+
+def is_package(directory: Path) -> bool:
+    return (directory / PACKAGE_ROOT).is_file()
+
+
+def packages(root: Path) -> list[Path]:
+    """The packages: every `plugin_dirs` candidate that holds a package root (`index.json`)."""
+    return [d for d in plugin_dirs(root) if is_package(d)]
+
+
+def orphaned_generated(root: Path) -> list[str]:
+    """Repo-relative paths of GENERATED files (`manifest.lock`, the floor witness) inside a candidate
+    directory that has no package root — what a removed package leaves behind. Sorted."""
+    return sorted(f"{d.name}/{name}" for d in plugin_dirs(root) if not is_package(d)
+                  for name in GENERATED_FILES if (d / name).is_file())
+
+
+def remove_orphaned_generated(root: Path) -> list[str]:
+    """Delete every `orphaned_generated` file (main owns them under `lockOwner: main`; the generator
+    writes them under `lockOwner: branch`), then the folder if nothing else is left in it. Returns
+    what was deleted. A folder that still holds other files keeps them and is NAMED: it is not a
+    package, and nothing hashes, versions or bundles it."""
+    removed = orphaned_generated(root)
+    for rel in removed:
+        (root / rel).unlink()
+        print(f"  − {rel}: deleted — {rel.split('/')[0]}/ has no {PACKAGE_ROOT}, so it is not a "
+              f"package and this generated file describes nothing (MeshWeaver#9075)")
+    for folder in sorted({rel.split("/")[0] for rel in removed}):
+        directory = root / folder
+        (directory / ".DS_Store").unlink(missing_ok=True)
+        try:
+            directory.rmdir()
+        except OSError:
+            print(f"  ⚠ {folder}/ still holds files but has no {PACKAGE_ROOT} — it is not a package; "
+                  f"add its root or remove the folder")
+    return removed
+
+
 def list_packages(root: Path) -> int:
     """Prints the EFFECTIVE package enumeration — one name per line, sorted, nothing else.
 
@@ -513,7 +571,7 @@ def hashed_paths(root: Path) -> set[str]:
     both the hash and the resolver's safety check.
     """
     found: set[str] = set()
-    for plugin in plugin_dirs(root):
+    for plugin in packages(root):
         for path in _package_paths(plugin, root):
             found.add(path.relative_to(root).as_posix())
         for directory in _module_source_dirs(plugin, root):
@@ -1211,7 +1269,7 @@ def materialize(root: Path) -> int:
         return 0
     commit = git_head(root)
     written = 0
-    modules = plugin_dirs(root)
+    modules = packages(root)
     for plugin in modules:
         lock = plugin / "manifest.lock"
         files = hash_files(plugin, root)
@@ -1341,6 +1399,19 @@ def floor_only_change(root: Path, base: str, path: str) -> bool:
             and json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True))
 
 
+def _removed_package_generated(root: Path, base: str, path: str) -> bool:
+    """True when `path` is a top-level `<Folder>/<generated file>` that exists at `base`, is GONE at
+    HEAD, and whose folder has no package root at HEAD — the leftover of a removed package
+    (MeshWeaver#9075). Anything else (a modification, an addition, a deletion while the package
+    still exists, a nested path) is False."""
+    folder, _, name = path.partition("/")
+    if not folder or name not in GENERATED_FILES or (root / folder / PACKAGE_ROOT).is_file():
+        return False
+    if (root / path).exists():
+        return False
+    return git(root, ["cat-file", "-e", f"{base}:{path}"]) is not None
+
+
 def check_generated_lock_settlement(root: Path, base: str, regenerate=None) -> list[str]:
     """Verify the CI-owned lock PR changes only generated paths, and that its locks are byte-for-byte
     what regenerating them at the CURRENT main tip merged with the PR produces (policy
@@ -1352,14 +1423,18 @@ def check_generated_lock_settlement(root: Path, base: str, regenerate=None) -> l
     if changed is None:
         return [f"cannot read the settlement PR diff against {base[:12]} — refusing to accept it"]
     paths = sorted(p for p in changed.split("\0") if p)
-    plugins = plugin_dirs(root)
+    plugins = packages(root)
     expected = {f"{plugin.name}/manifest.lock" for plugin in plugins}
     witnesses = {f"{plugin.name}/{FLOOR_WITNESS}" for plugin in plugins}
     indexes = {f"{plugin.name}/index.json" for plugin in plugins}
+    # The settle DELETES a removed package's generated files (MeshWeaver#9075); such a deletion is
+    # generated output too. Only a DELETION, only of a generated file, and only where the PR's tree
+    # has no package root — whether it is the RIGHT deletion is the content-equal comparison's call.
+    removals = {path for path in paths if _removed_package_generated(root, base, path)}
     unexpected = [path for path in paths
-                  if path not in expected and path not in witnesses
+                  if path not in expected and path not in witnesses and path not in removals
                   and not (path in indexes and floor_only_change(root, base, path))]
-    if not any(path in expected for path in paths) or unexpected:
+    if not any(path in expected or path in removals for path in paths) or unexpected:
         details = ", ".join(unexpected[:12]) if unexpected else "the PR changes no manifest.lock files"
         return [f"the generated settlement PR must change only existing package manifest.lock files "
                 f"(plus, for a floor stamp riding the settle, a package's {FLOOR_WITNESS} and its "
@@ -1443,7 +1518,8 @@ def _regenerated_at_tip(root: Path, trunk: str, head: str, regenerate) -> list[s
             return [f"the settlement PR does not merge cleanly onto {at}"
                     + (f" (conflicts: {', '.join(conflicted[:12])})" if conflicted else "")
                     + " — the next main run must refresh the generated lock branch"]
-        locks = {f"{plugin.name}/manifest.lock" for plugin in plugin_dirs(tree)}
+        locks = {f"{plugin.name}/manifest.lock" for plugin in packages(tree)}
+        locks |= set(orphaned_generated(tree))
         carried = {rel: (tree / rel).read_bytes() if (tree / rel).is_file() else None for rel in locks}
         try:
             rc = regenerate(tree)
@@ -1453,7 +1529,7 @@ def _regenerated_at_tip(root: Path, trunk: str, head: str, regenerate) -> list[s
         if rc != 0:
             return [f"NOT MEASURED against {at} — regenerating the locks of main merged with this PR "
                     f"failed (gen-manifests.py --settle exited {rc}), so the settlement PR is not accepted"]
-        locks |= {f"{plugin.name}/manifest.lock" for plugin in plugin_dirs(tree)}
+        locks |= {f"{plugin.name}/manifest.lock" for plugin in packages(tree)}
         status = git(tree, ["status", "--porcelain", "-z", "--untracked-files=all", "--", "*/manifest.lock"],
                      preserve_output=True)
         if status is None:
@@ -1482,15 +1558,22 @@ def check_untouched(root: Path, base: str) -> list[str]:
     """Under `lockOwner: main`, a pull request's diff must change no package's `manifest.lock`."""
     if is_manifest_lock_settlement_pr():
         return check_generated_lock_settlement(root, base)
-    generated = {f"{d.name}/manifest.lock" for d in plugin_dirs(root)}
+    generated = {f"{d.name}/manifest.lock" for d in packages(root)}
     out = git(root, ["diff", "-z", "--name-only", base, "HEAD", "--", "*/manifest.lock"])
     if out is None:
         return [f"cannot diff the locks against the base {base[:9]} — refusing to report them untouched"]
-    # A package's lock, or the lock of a package this diff DELETED (its folder is gone, so it is no
-    # longer enumerated — but deleting a main-owned lock is main's to do, too).
+    # A package's lock is refused whatever the diff does to it. A top-level lock whose package ROOT
+    # this tree no longer has is refused too — UNLESS the diff deletes it: a pull request removing a
+    # package takes its lock with it (MeshWeaver#9075). Refusing that left the lock as a ghost
+    # nothing could ever remove; main's settle deletes a leftover lock either way, so allowing the
+    # deletion here cannot put a lock and its package out of step.
+    candidates = {d.name for d in plugin_dirs(root)}
     touched = sorted(p for p in out.split("\0")
                      if p in generated
-                     or (p.strip().count("/") == 1 and not (root / p.strip().split("/")[0]).is_dir()))
+                     or (p.strip().count("/") == 1
+                         and (p.strip().split("/")[0] in candidates
+                              or not (root / p.strip().split("/")[0]).is_dir())
+                         and not _removed_package_generated(root, base, p.strip())))
     if not touched:
         return []
     return [f"this pull request changes {len(touched)} manifest.lock file(s), and this repo's locks "
@@ -1509,7 +1592,7 @@ def check_main_owned(root: Path) -> list[str]:
     (`--settle` runs `--check-versions` with nothing unsettled allowed) is where current is required.
     """
     errors: list[str] = []
-    for plugin in plugin_dirs(root):
+    for plugin in packages(root):
         existing = read_existing(plugin / "manifest.lock")
         if (plugin / "manifest.lock").exists() and existing is None:
             errors.append(f"{plugin.name}: manifest.lock exists but is unreadable")
@@ -1540,7 +1623,7 @@ def check_manifests(root: Path) -> list[str]:
             errors.append("fix: see each line above — main-owned locks are never regenerated by hand")
         return errors
     errors: list[str] = []
-    for plugin in plugin_dirs(root):
+    for plugin in packages(root):
         lock = plugin / "manifest.lock"
         files = hash_files(plugin, root)
         version = module_version(files)
@@ -1589,7 +1672,7 @@ def check_versions(root: Path, trunk: str | None = None) -> list[str]:
     errors: list[str] = []
     main_owned = lock_owner(root) == LOCK_OWNER_MAIN
     unsettled: list[str] = []
-    for plugin in plugin_dirs(root):
+    for plugin in packages(root):
         files = hash_files(plugin, root)
         existing = read_existing(plugin / "manifest.lock")
         if main_owned and not _current(existing, plugin, files, module_version(files)):
@@ -1746,14 +1829,14 @@ def settle(root: Path, fetch: bool = True) -> int:
     if rc != 0:
         return rc
     failures: list[str] = []
-    for plugin in plugin_dirs(root):
+    for plugin in packages(root):
         files = hash_files(plugin, root)
         if not _current(read_existing(plugin / "manifest.lock"), plugin, files, module_version(files)):
             failures.append(f"{plugin.name}: the lock does not describe the tree after settling")
     failures += check_versions(root, trunk)
     head = git(root, ["rev-parse", "HEAD"])
     if lock_owner(root) == LOCK_OWNER_MAIN and trunk and trunk == head:
-        for plugin in plugin_dirs(root):
+        for plugin in packages(root):
             written = read_existing(plugin / "manifest.lock") or {}
             before = _lock_at(root, "HEAD", plugin.name)
             expected = materialized_version(plugin, str(written.get("moduleVersion")), before)
@@ -1796,7 +1879,7 @@ def generate(root: Path, fetch: bool = True, settling: bool = False) -> int:
 
     written = 0
     commit = git_head(root)
-    modules = plugin_dirs(root)
+    modules = packages(root)
     # 🚨 TWO PHASES, and the split is the whole fix for #4781. Deriving is cheap to redo and a
     # write is not: a module whose derived number is BELOW its committed one is evidence that this
     # checkout cannot see every release, and that has to stop the run BEFORE anything is rewritten.
@@ -1866,6 +1949,9 @@ def generate(root: Path, fetch: bool = True, settling: bool = False) -> int:
                   "hand-edited number are indistinguishable.")
         return 1
 
+    # A removed package's leftovers go in the same write (MeshWeaver#9075): after the refusal above,
+    # so a run that refuses deletes nothing either.
+    removed = len(remove_orphaned_generated(root))
     for plugin, files, version, expected_semver, existing in plans:
         lock = plugin / "manifest.lock"
         # 🚨 Only ever rewrite the version FORWARD. On a tagless/shallow checkout release_version
@@ -1899,9 +1985,14 @@ def generate(root: Path, fetch: bool = True, settling: bool = False) -> int:
         print(f"  ✎ {plugin.name}: v{manifest['version']}, moduleVersion {version}  ({was})")
         written += 1
 
+    if removed:
+        print(f"✓ {removed} generated file(s) of removed package(s) deleted (MeshWeaver#9075)")
     if written:
         print(f"✓ {len(modules)} module(s): {written} rewritten, "
               f"{len(modules) - written} already current")
+        return 0
+    if removed:
+        print(f"  = {len(modules)} module(s): every manifest.lock already matches this working tree")
         return 0
     # 🚨 A no-op is a real outcome, and it must not read like a job well done. "0 (re)written" next
     # to a ✓ is how a run that hashed nothing you edited passes for a run that regenerated it.
@@ -1963,7 +2054,7 @@ def resolve_conflicts(root: Path, fetch: bool = True, regenerate=None, unmerged_
     # regeneration then left them untouched (they are not packages), `git add` staged their
     # CONFLICT MARKERS, and the run reported the merge ready to commit. Copilot's review of
     # MeshWeaver.Reinsurance#225 / MeshWeaver.SocialMedia#208.
-    generated = {f"{d.name}/manifest.lock" for d in plugin_dirs(root)}
+    generated = {f"{d.name}/manifest.lock" for d in packages(root)}
     locks = [p for p in paths if p in generated]
     others = [p for p in paths if p not in generated]
 
@@ -2067,7 +2158,7 @@ def _adopt_trunk_locks(root: Path, trunk: str = "MERGE_HEAD") -> int:
     if git(root, ["rev-parse", "--verify", f"{trunk}^{{commit}}"]) is None:
         print(f"✗ cannot read {trunk} — adopting the trunk's locks needs the commit being merged in")
         return 2
-    for plugin in plugin_dirs(root):
+    for plugin in packages(root):
         rel = f"{plugin.name}/manifest.lock"
         theirs = git(root, ["show", f"{trunk}:{rel}"], preserve_output=True)
         lock = root / rel
@@ -2165,6 +2256,7 @@ def self_test() -> int:
         g(repo, "config", "user.email", "t@example.com")
         g(repo, "config", "user.name", "t")
         declare(repo)
+        (repo / "Mod" / "index.json").write_text('{"content": {"version": "1.0"}}\n')
         (repo / "Mod" / "manifest.lock").write_text('{"moduleVersion": "base"}\n')
         (repo / "Mod" / "src.cs").write_text("base\n")
         g(repo, "add", "-A")
@@ -2222,8 +2314,10 @@ def self_test() -> int:
         g(repo1b, "config", "user.email", "t@example.com")
         g(repo1b, "config", "user.name", "t")
         declare(repo1b)
+        (repo1b / "Mod" / "index.json").write_text('{"content": {"version": "1.0"}}\n')
         (repo1b / "Mod" / "manifest.lock").write_text('{"moduleVersion": "base"}\n')
         (repo1b / "Mod" / "src.cs").write_text("base\n")
+        (repo1b / "Other" / "index.json").write_text('{"content": {"version": "1.0"}}\n')
         (repo1b / "Other" / "manifest.lock").write_text('{"moduleVersion": "base"}\n')
         (repo1b / "Other" / "src.cs").write_text("base\n")
         g(repo1b, "add", "-A")
@@ -2356,6 +2450,7 @@ def self_test() -> int:
         g(repo2d, "config", "user.name", "t")
         declare(repo2d)
         (repo2d / ".gitignore").write_text("*.trx\n")
+        (repo2d / "Mod" / "index.json").write_text('{"content": {"version": "1.0"}}\n')
         (repo2d / "Mod" / "manifest.lock").write_text('{"moduleVersion": "base"}\n')
         (repo2d / "Mod" / "src.cs").write_text("base\n")
         g(repo2d, "add", "-A")
@@ -2833,6 +2928,7 @@ def self_test() -> int:
                 f"printed {listed}")
 
         failures.extend(_self_test_main_owned(tmp / "main-owned"))
+        failures.extend(_self_test_removed_package(tmp / "removed-package"))
         failures.extend(_self_test_published_tag_wins(tmp / "tag-wins"))
         failures.extend(_self_test_published_before_first_lock(tmp / "published-before-lock"))
 
@@ -2854,7 +2950,8 @@ def self_test() -> int:
           "--list-packages exports the EFFECTIVE enumeration (an undeclared dot-directory is not a "
           "package, a declared skip still is not, and the two real ones are), and a trunk lock "
           "that re-claims a PUBLISHED number for other content bumps past the tag instead of "
-          "vouching for itself")
+          "vouching for itself, and a removed package's leftover lock and witness are deleted by "
+          "--settle, accepted by the settlement validator and deletable by the removal PR (#9075)")
     return 0
 
 
@@ -3473,6 +3570,121 @@ def _self_test_main_owned(repo: Path) -> list[str]:
     return failures
 
 
+def _self_test_removed_package(tmp: Path) -> list[str]:
+    """MeshWeaver#9075 — removing a package can be FINISHED. A folder whose package root is gone and
+    which holds only generated files (`manifest.lock`, the floor witness) is no package: `--settle`
+    deletes them instead of re-locking the folder, the settlement validator accepts that deletion, and
+    a removal pull request may delete the lock with the package. Every arm has a negative control."""
+    import contextlib
+    import io as _io
+    failures: list[str] = []
+    repo, remote = tmp / "repo", tmp / "remote.git"
+    repo.mkdir(parents=True)
+
+    def g(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+
+    def quiet(fn, *a, **kw):
+        with contextlib.redirect_stdout(_io.StringIO()):
+            return fn(*a, **kw)
+
+    def names(dirs: list[Path]) -> list[str]:
+        return [d.name for d in dirs]
+
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], capture_output=True)
+    g("config", "user.email", "t@example.com")
+    g("config", "user.name", "t")
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / CONFIG_NAME).write_text(json.dumps(
+        {"skip": ["scripts"], "hashModuleSources": False, "lockOwner": LOCK_OWNER_MAIN}) + "\n")
+    _CONFIG_CACHE.pop(repo.resolve(), None)
+    for name in ("Mod", "Gone"):
+        (repo / name).mkdir()
+        (repo / name / "index.json").write_text('{"content": {"version": "1.0"}}\n')
+        (repo / name / "src.cs").write_text(f"{name}\n")
+    if quiet(settle, repo, False) != 0:
+        failures.append("removed-package: the base tree must settle")
+    (repo / "Gone" / FLOOR_WITNESS).write_text('{"verifiedOn": "3.0.0-ci.1"}\n')
+    quiet(settle, repo, False)
+    g("add", "-A")
+    g("commit", "-qm", "base: two settled packages")
+    base = g("rev-parse", "HEAD").stdout.strip()
+    mod_lock = (repo / "Mod" / "manifest.lock").read_bytes()
+    gone_lock = repo / "Gone" / "manifest.lock"
+    if not gone_lock.is_file():
+        failures.append("removed-package: fixture invalid — Gone/ must start with a settled lock")
+
+    # 1. A whole-package removal deletes the lock WITH the package — accepted…
+    g("checkout", "-qb", "remove-whole")
+    g("rm", "-rq", "Gone")
+    g("commit", "-qm", "remove Gone entirely")
+    if check_untouched(repo, base):
+        failures.append("removed-package: a pull request deleting a package together with its lock "
+                        f"must pass the untouched check, got {check_untouched(repo, base)}")
+    # …and the control: deleting the lock of a package that still EXISTS stays refused.
+    g("checkout", "-qb", "delete-live-lock", base)
+    g("rm", "-q", "Gone/manifest.lock")
+    g("commit", "-qm", "delete a live package's lock")
+    if not any("Gone/manifest.lock" in e for e in check_untouched(repo, base)):
+        failures.append("control: deleting the lock of a package whose index.json is still there "
+                        "must stay refused — it is main's lock")
+
+    # 2. The #4975 shape: the root and sources go, the generated files stay behind.
+    g("checkout", "-qb", "ghost", base)
+    g("rm", "-q", "Gone/index.json", "Gone/src.cs")
+    g("commit", "-qm", "remove Gone, leave the generated files")
+    ghost = g("rev-parse", "HEAD").stdout.strip()
+    if names(plugin_dirs(repo)) != ["Gone", "Mod"]:
+        failures.append("removed-package: plugin_dirs is the NAME enumeration the lane's "
+                        f"check-package-enumeration.py compares — it must keep Gone, got {names(plugin_dirs(repo))}")
+    if names(packages(repo)) != ["Mod"]:
+        failures.append(f"removed-package: a folder with no index.json is not a package, got {names(packages(repo))}")
+    if orphaned_generated(repo) != ["Gone/manifest.lock", f"Gone/{FLOOR_WITNESS}"]:
+        failures.append(f"removed-package: the ghost's generated files must be named, got {orphaned_generated(repo)}")
+    # Rewriting a ghost's lock is still a lock change a pull request may not make.
+    gone_lock.write_text('{"moduleVersion": "hand-edited"}\n')
+    g("commit", "-qam", "touch the ghost lock")
+    if not any("Gone/manifest.lock" in e for e in check_untouched(repo, ghost)):
+        failures.append("control: REWRITING a ghost's lock (not deleting it) must stay refused")
+    g("reset", "-q", "--hard", ghost)
+
+    # 3. Main's settle deletes the ghost and re-locks nothing for it; the real package is untouched.
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], capture_output=True)
+    subprocess.run(["git", "-C", str(remote), "symbolic-ref", "HEAD", "refs/heads/main"], capture_output=True)
+    g("remote", "add", "origin", str(remote))
+    g("push", "-q", "origin", "ghost:main")
+    g("checkout", "-qb", SETTLEMENT_PR_BRANCH)
+    if quiet(settle, repo, False) != 0:
+        failures.append("removed-package: --settle over a ghost must succeed")
+    if (repo / "Gone").exists():
+        failures.append("removed-package: --settle must delete a ghost's generated files and its folder "
+                        f"— left {sorted(p.name for p in (repo / 'Gone').iterdir())}")
+    if (repo / "Mod" / "manifest.lock").read_bytes() != mod_lock:
+        failures.append("removed-package: settling a ghost away must leave a real package's lock byte-untouched")
+    g("add", "-A")
+    g("commit", "-qm", "settle: delete the ghost")
+    deleted = sorted(g("diff", "--name-only", "--diff-filter=D", ghost, "HEAD").stdout.split())
+    if deleted != ["Gone/manifest.lock", f"Gone/{FLOOR_WITNESS}"]:
+        failures.append(f"removed-package: the settle must delete exactly the ghost's two files, got {deleted}")
+    # 4. …and the settlement validator accepts exactly that deletion (content-equal at the tip).
+    verdict = quiet(check_generated_lock_settlement, repo, ghost)
+    if verdict:
+        failures.append(f"removed-package: a settlement deleting a ghost must be accepted, got {verdict}")
+    # Control: a settlement that deletes a LIVE package's lock is still refused.
+    g("checkout", "-qb", "settlement-deletes-live", ghost)
+    g("rm", "-q", "Mod/manifest.lock")
+    g("commit", "-qm", "settlement: delete a live lock")
+    if not quiet(check_generated_lock_settlement, repo, ghost):
+        failures.append("control: a settlement deleting a live package's lock must stay refused")
+    # Control: a settlement that LEAVES the ghost (the old generator) is stale against the tip.
+    g("checkout", "-qb", "settlement-keeps-ghost", ghost)
+    (repo / "Gone" / "manifest.lock").write_text('{"moduleVersion": "re-locked"}\n')
+    g("commit", "-qam", "settlement: re-lock the ghost")
+    if not quiet(check_generated_lock_settlement, repo, ghost):
+        failures.append("control: a settlement that re-locks a ghost must be refused")
+    return failures
+
+
 def _self_test_settle_behind_tip(tmp: Path) -> list[str]:
     """`--settle` on a clean checkout that main has moved past must pass (see case H above)."""
     import contextlib
@@ -3785,7 +3997,7 @@ def main() -> int:
             for e in errors:
                 print(f"  - {e}")
             return 1
-        print(f"✓ every module's version matches its content ({len(plugin_dirs(root))} module(s) "
+        print(f"✓ every module's version matches its content ({len(packages(root))} module(s) "
               f"verified against {'the published tags and the trunk' if trunk else 'the local tags'})")
         return 0
     if "--self-test" in args:
