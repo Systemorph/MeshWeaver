@@ -22,7 +22,8 @@ namespace MeshWeaver.Graph.Test;
 /// </summary>
 public class AccountLockVerdictBudgetTest
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(30);
+    // A virtual-time budget (TestScheduler), not a wait: any value works, it only has to be named.
+    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(20);
 
     private static readonly NodeValidationResult Locked = NodeValidationResult.Unauthorized("locked");
     private static readonly NodeValidationResult Unlocked = NodeValidationResult.Valid();
