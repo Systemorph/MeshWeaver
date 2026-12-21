@@ -365,6 +365,23 @@ It is left unchanged on purpose, and the reason is worth keeping:
   **down** into the shared assembly beside `IsTransientFailure` and `IsDirectoryUnstable` — removing a
   mirror rather than adding one.
 
+## The leaving silo's OWN cancelled placements log at Warning (#9152)
+
+The rows above are about a peer that left. The leaving silo has a log line of its own. While it stops,
+Orleans cancels the placements still in flight and logs `Orleans.Messaging[100071] Failed to address
+message` at **Error**, with an `OperationCanceledException` from
+`PlacementWorker.GetOrPlaceActivationAsync`. A 24 h reading on #9152 put all 109 occurrences in the
+last two minutes of a pod that was shutting down, and none in steady state. `OrleansRoutingService`
+already stops *asking* for placements once the host is stopping. What remains is Orleans' own
+traffic, and only the logger can change its level.
+
+`ShutdownPlacementLogLevel` (silo only, registered by `ConfigureMeshWeaverServer`) decorates the
+`ILoggerFactory` and writes that record at **Warning** when all three hold: the category is
+`Orleans.Messaging`, the exception chain carries a cancellation, and `ApplicationStopping` has fired.
+The same error in steady state, any other Orleans error and every other category keep their level.
+It is the same rule as a render failed by a host shutdown (#9861): shutdown is lifecycle, not a
+fault. Pinned by `ShutdownPlacementLogLevelTest`.
+
 ## The reading traps these two incidents taught
 
 - 🚨 **A `LogIncident`'s `namespace` field is the FIRST-seen namespace, not a per-sample one.** Both

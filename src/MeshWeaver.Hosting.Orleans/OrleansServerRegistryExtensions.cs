@@ -182,6 +182,10 @@ public static class OrleansServerRegistryExtensions
             // service and its client exist only where Orleans runs system targets.
             services.AddGrainService<SiloLocalDeliveryService>();
             services.AddSingleton<SiloLocalDeliveryClient>();
+            // #9152: a placement Orleans cancels because THIS silo is stopping logs "Failed to
+            // address message" at Warning, not Error — shutdown is lifecycle, not a fault (the
+            // #9861 rule). Silo-only: only a silo places. See ShutdownPlacementLogLevel.
+            services.AddShutdownPlacementLogLevel();
         });
 
         // 🚨 INSTEAD of, never in addition to. Two providers under the same name leave the
