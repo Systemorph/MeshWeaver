@@ -415,8 +415,8 @@ public class AccountLockoutTest(ITestOutputHelper output) : MonolithMeshTestBase
     private Task<AccountLock?> StoredLock()
         => Mesh.ServiceProvider.GetRequiredService<AccessService>()
             .RunAsSystem(() => Mesh.GetWorkspace().GetMeshNodeStream(AccountLock.PathOf(Leaver))
-                .Where(n => n is not null).Take(1)
-                .Select(n => n!.NodeType == AccountLock.NodeTypeName ? n.ContentAs<AccountLock>(Mesh.JsonSerializerOptions) : null))
+                .OfType<MeshNode>().Take(1)
+                .Select(n => n.NodeType == AccountLock.NodeTypeName ? n.ContentAs<AccountLock>(Mesh.JsonSerializerOptions) : null))
             .Should().Within(Budget).Emit("the stored lock must load",
                 cancellationToken: TestContext.Current.CancellationToken);
 
@@ -438,13 +438,9 @@ public class AccountLockoutTest(ITestOutputHelper output) : MonolithMeshTestBase
             "the platform admin's lock must answer")).Should().BeNull();
         await WaitForCatalog(Leaver, locked: true);
 
-        var lift = await StreamUpdateAs(AdminEditor, n => n with
-        {
-            Content = n.ContentAs<AccountLock>(Mesh.JsonSerializerOptions)! with
-            {
-                UnlockedAt = DateTimeOffset.UtcNow, UnlockedBy = AdminEditor,
-            },
-        });
+        var lift = await StreamUpdateAs(AdminEditor, n => n.ContentAs<AccountLock>(Mesh.JsonSerializerOptions) is { } record
+            ? n with { Content = record with { UnlockedAt = DateTimeOffset.UtcNow, UnlockedBy = AdminEditor } }
+            : throw new InvalidOperationException("the stored lock record must read as an AccountLock"));
         Output.WriteLine($"stamp as Admin-partition editor: {lift}");
         lift.Should().StartWith("refused:", "only System commits a change to a lock record");
 
@@ -453,8 +449,7 @@ public class AccountLockoutTest(ITestOutputHelper output) : MonolithMeshTestBase
         retype.Should().StartWith("refused:", "a retype away from a lock record is a change to it");
 
         var stored = await StoredLock();
-        stored.Should().NotBeNull("the lock record is still stored as a lock");
-        stored!.IsInForce.Should().BeTrue("and is still in force");
+        (stored is { IsInForce: true }).Should().BeTrue("the lock record is still stored as a lock, and is still in force");
         await WaitForCatalog(Leaver, locked: true);
 
         (await Outcome(AccountLocks.Unlock(Mesh, Identity(PlatformAdmin), Leaver),

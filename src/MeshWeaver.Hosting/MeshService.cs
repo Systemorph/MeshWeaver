@@ -461,7 +461,7 @@ internal sealed class MeshService(
     /// the provider); false for the snapshot shapes, whose answer completes — as the provider's does.</param>
     private IObservable<T> UnlessLocked<T>(string? viewer, IObservable<T> served, Func<int, T> whenLocked, bool live = false)
     {
-        if (!AccountLocks.IsLockable(viewer))
+        if (viewer is not { } subject || !AccountLocks.IsLockable(subject))
             return served;
         var access = hub.ServiceProvider.GetService<AccessService>();
         var reader = CaptureContext();
@@ -469,7 +469,7 @@ internal sealed class MeshService(
         // Materialized, so the selected branch's COMPLETION completes the read: the verdict stream is
         // live and never completes, and a snapshot read (an autocomplete awaited to its last frame)
         // must still end when its provider does.
-        return LockVerdict(viewer!, reader?.Locale)
+        return LockVerdict(subject, reader?.Locale)
             .Select((locked, index) => (locked
                     ? live
                         ? Observable.Return(whenLocked(index)).Concat(Observable.Never<T>())

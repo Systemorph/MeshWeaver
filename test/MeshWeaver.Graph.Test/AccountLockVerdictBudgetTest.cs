@@ -1,5 +1,3 @@
-#pragma warning disable CS1591
-
 using System;
 using System.Collections.Immutable;
 using System.Reactive.Linq;
@@ -56,6 +54,7 @@ public class AccountLockVerdictBudgetTest
         return (probe, subscription);
     }
 
+    /// <summary>Silence until the budget is refused as unavailable, exactly at the budget.</summary>
     [Fact]
     public void ARegisterThatNeverAnswers_IsRefusedAsUnavailableAtTheBudget()
     {
@@ -74,6 +73,7 @@ public class AccountLockVerdictBudgetTest
         Assert.Equal(0, probe.UnlockedCalls);
     }
 
+    /// <summary>An empty completion is "no verdict": refused, never admitted.</summary>
     [Fact]
     public void ARegisterThatCompletesWithoutAVerdict_IsRefused_NeverAdmitted()
     {
@@ -87,6 +87,7 @@ public class AccountLockVerdictBudgetTest
         Assert.Equal(0, probe.UnlockedCalls);
     }
 
+    /// <summary>A faulted register read is refused, naming the fault.</summary>
     [Fact]
     public void AFaultedRegister_IsRefused()
     {
@@ -100,6 +101,7 @@ public class AccountLockVerdictBudgetTest
         Assert.Equal(0, probe.UnlockedCalls);
     }
 
+    /// <summary>A locked subject is refused as locked, without running the rest of the validation.</summary>
     [Fact]
     public void ALockedSubject_IsRefusedAsLocked()
     {
