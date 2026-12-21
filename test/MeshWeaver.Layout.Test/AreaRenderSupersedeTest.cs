@@ -106,6 +106,29 @@ public class AreaRenderSupersedeTest(ITestOutputHelper output) : HubTestBase(out
     }
 
     [HubFact]
+    public async Task A_read_posted_outside_two_renders_of_one_area_does_not_stop_the_skip()
+    {
+        // Guard for the read-between rule (#9501): a read queued BEFORE the first render or AFTER the second is
+        // not sandwiched by two renders of the area, so the older render is still skipped - the flood
+        // protection of #5532 is not given up for readers elsewhere in the queue.
+        var host = await RenderProbeAreaAsync();
+        var renders = 0;
+
+        await PostInOneTurn(host, () =>
+        {
+            host.Update(LayoutAreaReference.Data, coll => coll);
+            host.UpdateArea(new RenderingContext(Flooded), CountedView("first", () => Interlocked.Increment(ref renders)));
+            host.UpdateArea(new RenderingContext(Flooded), CountedView("second", () => Interlocked.Increment(ref renders)));
+            host.Update(LayoutAreaReference.Data, coll => coll);
+        });
+
+        await areaStream!.GetControlStream($"{Flooded}/Child")
+            .Should().Within(10.Seconds()).Match(c => c is HtmlControl { Data: "second" },
+                cancellationToken: TestContext.Current.CancellationToken);
+        Volatile.Read(ref renders).Should().Be(1, "no read was queued between the two renders, so the first is superseded");
+    }
+
+    [HubFact]
     public async Task Renders_of_different_areas_are_never_superseded_by_each_other()
     {
         // Negative control: the skip is keyed by AREA — ten areas written in one turn all render.
@@ -185,6 +208,39 @@ public class AreaRenderSupersedeTest(ITestOutputHelper output) : HubTestBase(out
         index.Should().BeLessThan(posted - 1,
             "the storm breaker must have refused the newest posts, or this test exercised nothing");
         index.Should().BeGreaterThan(0, "the newest ADMITTED view lands, not the first one");
+    }
+
+    [HubFact]
+    public async Task A_read_queued_between_two_renders_of_one_area_sees_a_rendered_view()
+    {
+        // #9501: render #1 is skipped because render #2 was admitted behind it, and a read queued
+        // BETWEEN the two ran on a stream where the area had no view at all (the Store coupon live
+        // test: "The live coupon field did not expose its rendered binding"). Before #8774 that read
+        // saw view #1. All three posts are made inside ONE turn, so the queue order is deterministic:
+        // render #1, the read, render #2.
+        var host = await RenderProbeAreaAsync();
+        var read = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await PostInOneTurn(host, () =>
+        {
+            host.UpdateArea(new RenderingContext(Flooded), Controls.Html("first"));
+            host.Update(LayoutAreaReference.Data, data =>
+            {
+                read.TrySetResult(host.GetControl(Flooded));
+                return data;
+            });
+            host.UpdateArea(new RenderingContext(Flooded), Controls.Html("second"));
+        });
+
+        var seen = await read.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        seen.Should().NotBeNull(
+            "a read queued between two renders of one area must see a rendered view of the area, "
+            + "not an area with no view at all (#9501)");
+
+        // The newest view still lands, at its own position after the read (#5532 / #8774).
+        await areaStream!.GetControlStream(Flooded)
+            .Should().Within(10.Seconds()).Match(c => c is HtmlControl { Data: "second" },
+                cancellationToken: TestContext.Current.CancellationToken);
     }
 
     [HubFact]
