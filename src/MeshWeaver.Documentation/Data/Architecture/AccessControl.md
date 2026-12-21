@@ -1020,6 +1020,17 @@ internal static class PermissionEvaluator      // src/MeshWeaver.Mesh.Contract/S
 
 `AddRowLevelSecurity()` wires `PermissionEvaluator.GetEffectivePermissions` into every hub's `MessageHubConfiguration` as the `EffectivePermissionsDelegate`. Without that registration the default delegate returns `Permission.All` (no gating), which is why `hub.CheckPermission` always emits `true` on a mesh that never called `AddRowLevelSecurity()` — call sites are identical either way.
 
+🚨 **Every read path of a query provider applies the row filter — the single-property projection
+included.** `IMeshService.Select<T>(path, property)` fans out to every provider and takes the first
+non-null answer, so ONE provider that projects straight from storage answers for all of them,
+whatever the others withhold. The storage-adapter provider is registered on every mesh (also where
+listings defer to a native SQL provider), and its `Select`, like the static provider's, used to read
+the node without the check its own `Query` applies; both now pass the node through the same verdict
+(`ValidateRead` / `RowFilter`) for the viewer resolved on the caller's thread, and System is not
+narrowed. Pinned by `SelectHonoursReadAccessTest` (a storage node and a declared node each project
+nothing to a reader with no grant; a shared node and System still project). A new provider's
+`Select` owes the same check as its `Query` and `Autocomplete`.
+
 **No `Task` returns anywhere on the surface** — every method returns `IObservable<T>`. Bridging to `Task` from hub-reachable code is the canonical deadlock pattern (see [Asynchronous Calls](/Doc/Architecture/AsynchronousCalls)); the only sanctioned bridge is at the test edge.
 
 ## Why per-scope caching, not per-user

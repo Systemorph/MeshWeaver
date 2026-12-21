@@ -1618,16 +1618,33 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// 🚨 The projection passes the SAME per-row <see cref="ValidateRead"/> a secured query applies.
+    /// <c>MeshQuery.Select</c> fans out to every provider and takes the first non-null answer, and this
+    /// provider is registered on every mesh (also where listings defer to a native SQL provider), so a
+    /// projection read straight from storage here answered a property of any node for any caller,
+    /// whatever the native provider withheld. The viewer is resolved NOW, on the caller's thread — the
+    /// same instant <c>MeshService</c> resolves it — because the read below may complete on another.
+    /// System (the infrastructure identity) is not narrowed.
+    /// </remarks>
     public IObservable<T?> Select<T>(string path, string property, JsonSerializerOptions options)
+    {
+        var viewer = QueryIdentityResolver.Resolve(MeshQueryRequest.FromQuery($"path:{path}"), AmbientViewer());
         // persistence.Read is already IObservable — stay reactive end-to-end, no ToTask.
-        => persistence.Read(path, options)
+        return persistence.Read(path, options)
             .Take(1)
+            .SelectMany(node => node is null
+                ? Observable.Return<MeshNode?>(null)
+                : viewer.IsSystem
+                    ? Observable.Return<MeshNode?>(node)
+                    : ValidateRead(node, viewer.UserId).Select(readable => readable ? node : null))
             .Select(node =>
             {
                 if (node != null && typeof(MeshNode).GetProperty(property)?.GetValue(node) is T typedValue)
                     return typedValue;
                 return default;
             });
+    }
 
     /// <inheritdoc cref="IMeshQueryCore.Query{T}"/>
     IObservable<QueryResultChange<T>> IMeshQueryCore.Query<T>(MeshQueryRequest request, JsonSerializerOptions options)

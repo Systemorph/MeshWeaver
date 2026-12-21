@@ -999,15 +999,22 @@ public class StaticNodeQueryProvider : IMeshQueryProvider, IDisposable
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// 🚨 The projection passes the same <see cref="RowFilter{T}"/> a query applies: a declared node
+    /// that is not vocabulary projects only for a viewer who may read it, exactly as it lists. The
+    /// viewer is resolved now, on the caller's thread, as a query resolves it.
+    /// </remarks>
     public IObservable<T?> Select<T>(string path, string property, JsonSerializerOptions options)
     {
-        // Pure in-memory — no I/O, so a single completed Observable.Return.
-        T? result = default;
         var node = _allNodes.FirstOrDefault(n =>
             string.Equals(n.Path, path, StringComparison.OrdinalIgnoreCase));
-        if (node != null && typeof(MeshNode).GetProperty(property)?.GetValue(node) is T typedValue)
-            result = typedValue;
-        return Observable.Return(result);
+        if (node is null)
+            return Observable.Return(default(T));
+        return RowFilter([node], MeshQueryRequest.FromQuery($"path:{path}"))
+            .Select(readable => readable.Count > 0
+                && typeof(MeshNode).GetProperty(property)?.GetValue(readable[0]) is T typedValue
+                    ? typedValue
+                    : default);
     }
 
     /// <summary>
