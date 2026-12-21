@@ -447,7 +447,12 @@ public class ShutDownPhaseStallVerdictTest : HubTestBase
         public ILogger CreateLogger(string categoryName) => new Capturing(Entries);
         public void Dispose() { }
 
-        public sealed record Entry(int Id, string Message, string? Template);
+        public sealed record Entry(int Id, string Message)
+        {
+            /// <summary>The structured call's <c>{OriginalFormat}</c> (#9846); an init member, so the
+            /// record's primary constructor keeps its arity.</summary>
+            public string? Template { get; init; }
+        }
 
         private sealed class Capturing(ConcurrentQueue<Entry> sink) : ILogger
         {
@@ -463,7 +468,7 @@ public class ShutDownPhaseStallVerdictTest : HubTestBase
                 Exception? exception, Func<TState, Exception?, string> formatter)
             {
                 if (logLevel >= LogLevel.Error)
-                    sink.Enqueue(new Entry(eventId.Id, formatter(state, exception), TemplateOf(state)));
+                    sink.Enqueue(new Entry(eventId.Id, formatter(state, exception)) { Template = TemplateOf(state) });
             }
         }
     }
