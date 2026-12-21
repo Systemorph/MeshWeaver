@@ -66,8 +66,12 @@ public class PathResolutionNestedSatelliteTest(ITestOutputHelper output) : Monol
                 .Emit("the child the satellite hangs under", cancellationToken: ct);
         }
 
-        var satellite = $"{scope}/_Access/{id}";
-        await NodeFactory.CreateNode(Assignment(id, scope))
+        // A root-level satellite gets a unique id: the base mesh may already hold {TestPartition}/_Access/Public_Access,
+        // and a fixed id would then pin that existing row instead of the row this case creates. The child cases hang
+        // under a fresh child, so their ids cannot collide and keep the production ids.
+        var satelliteId = underAChild ? id : $"{id}-{Guid.NewGuid().ToString("N")[..8]}";
+        var satellite = $"{scope}/_Access/{satelliteId}";
+        await NodeFactory.CreateNode(Assignment(satelliteId, scope))
             .Should().Within(TestTimeouts.Convergence)
             .Emit("the admin may write the access satellite", cancellationToken: ct);
 
@@ -77,18 +81,18 @@ public class PathResolutionNestedSatelliteTest(ITestOutputHelper output) : Monol
             .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
 
         // STAGE 1 - the very query the path resolver sends (every prefix, deepest first), as System.
-        var query = PathResolutionService.PrefixQuery(satellite.Split('/'));
-        query.Should().NotBeNull("the resolver writes a prefix query for this path");
+        var query = PathResolutionService.PrefixQuery(satellite.Split('/'))
+            ?? throw new InvalidOperationException(
+                $"STAGE 1 (fixture): the resolver wrote no prefix query for {satellite}");
         var listed = await Access.RunAsSystem(() =>
-                MeshService.Query<MeshNode>(MeshQueryRequest.FromQuery(query!)))
+                MeshService.Query<MeshNode>(MeshQueryRequest.FromQuery(query)))
             .Select(change => change.Items.Select(n => n.Path).ToList())
             .FirstAsync()
             .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
 
         // STAGE 2 - the resolution routing uses.
-        var resolver = Mesh.ServiceProvider.GetService<IPathResolver>();
-        resolver.Should().NotBeNull("harness assumption: the monolith mesh registers IPathResolver");
-        var resolved = await resolver!.ResolveRoute(satellite)
+        var resolver = Mesh.ServiceProvider.GetRequiredService<IPathResolver>();
+        var resolved = await resolver.ResolveRoute(satellite)
             .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
 
         Output.WriteLine($"satellite   : {satellite}");
@@ -100,11 +104,11 @@ public class PathResolutionNestedSatelliteTest(ITestOutputHelper output) : Monol
             $"STAGE 0 (storage): the row is not readable at {satellite} by a plain storage read - the fixture, not the resolver, is at fault");
         listed.Should().Contain(satellite,
             $"STAGE 1 (query provider): the resolver's own prefix query '{query}' did not return the stored row - the provider that answers it loses this satellite path");
-        resolved.Should().NotBeNull(
-            $"STAGE 2 (resolver): the query listed {satellite} but ResolveRoute answered nothing - this is the [ROUTE] NotFound of the issue");
-        resolved!.Prefix.Should().Be(satellite,
+        var route = resolved ?? throw new InvalidOperationException(
+            $"STAGE 2 (resolver): ResolveRoute answered nothing for {satellite} - this is the [ROUTE] NotFound of the issue");
+        route.Prefix.Should().Be(satellite,
             "STAGE 2 (resolver): the route must end at the stored satellite itself, not at an ancestor");
-        resolved.Remainder.Should().BeNullOrEmpty(
+        route.Remainder.Should().BeNullOrEmpty(
             "STAGE 2 (resolver): nothing of the path may be left over once the satellite itself is matched");
     }
 
