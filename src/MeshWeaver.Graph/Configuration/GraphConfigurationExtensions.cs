@@ -508,6 +508,9 @@ public static class GraphConfigurationExtensions
                 // An account lock names a person at its own path, and a lock in force never names a
                 // platform administrator nor its own writer — Doc/Architecture/AccountLockout.
                 services.AddScoped<INodeValidator, Security.AccountLockWriteGuard>();
+                // …and only System commits a CHANGE to one (the verbs Lock/Unlock, after their platform-
+                // administrator check), at the commit point every routed write meets. See AccountLockCommitGuard.
+                services.AddSingleton<MeshWeaver.Mesh.IEntityCommitGuard, Security.AccountLockCommitGuard>();
 
                 // Delivery for the compile pipeline's parked-failure bell. The pipeline lives in
                 // MeshWeaver.Compiler and cannot reference NotificationService (it reads the
