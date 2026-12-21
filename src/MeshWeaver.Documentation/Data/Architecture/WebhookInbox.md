@@ -67,7 +67,7 @@ A plugin that receives webhooks:
    idempotent.
 
 **A consumer may list by origin (#9031).** The store stamps two queryable fields on every
-`WebhookEvent`: `origin` — `github` when the delivery carried `X-GitHub-Event`, `direct` otherwise
+`WebhookEvent`: `origin` — `github` when the delivery carried a non-blank `X-GitHub-Event`, `direct` otherwise
 (a fleet sender's signed envelope, a Stripe event) — and `gitHubEvent`, that header's kind trimmed
 and lowercased (`check_run`). A query cannot filter on `headers`, so a consumer that serves its
 direct deliveries ahead of a large organisation-event backlog lists them with

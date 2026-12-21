@@ -43,7 +43,7 @@ public record WebhookEvent
 
     /// <summary>
     /// Where the delivery came from, stamped at store time and QUERYABLE (<c>content.origin:direct</c>):
-    /// <see cref="WebhookOrigins.GitHub"/> when it carried <see cref="WebhookInbox.GitHubEventHeader"/>,
+    /// <see cref="WebhookOrigins.GitHub"/> when it carried a non-blank <see cref="WebhookInbox.GitHubEventHeader"/>,
     /// otherwise <see cref="WebhookOrigins.Direct"/> (the fleet's own signed envelopes, a Stripe event).
     ///
     /// <para>🚨 Why it is a field and not only a header (MeshWeaver#9031): a query cannot filter on
