@@ -140,9 +140,9 @@ public class RlsNodeValidator : INodeValidator, IOwnerEnforcedNodeValidator, ISy
                             _reportTimeout(new TimeoutTerminal(TimeoutTerminalKinds.PermissionEstablishment, path,
                                 $"the account-lock verdict for '{userId}' on '{path}' reached no verdict within "
                                 + $"{_establishmentBudget.TotalSeconds:0.#}s"));
-                        return UnestablishedCheck(context, userId, path, cause);
+                        return Unestablished(context, userId, path, cause);
                     })
-                .Catch((Exception ex) => Observable.Return(UnestablishedCheck(context, userId, path, ex)));
+                .Catch((Exception ex) => Unestablished(context, userId, path, ex));
         }
         return ValidateUnlocked(context, userId);
     }
@@ -169,7 +169,7 @@ public class RlsNodeValidator : INodeValidator, IOwnerEnforcedNodeValidator, ISy
         System.Reactive.Concurrency.IScheduler scheduler,
         Func<NodeValidationResult> locked,
         Func<IObservable<NodeValidationResult>> unlocked,
-        Func<Exception?, NodeValidationResult> unestablished)
+        Func<Exception?, IObservable<NodeValidationResult>> unestablished)
         => lockVerdict
             .Take(1)
             .Timeout(budget, scheduler)
@@ -180,7 +180,7 @@ public class RlsNodeValidator : INodeValidator, IOwnerEnforcedNodeValidator, ISy
             {
                 true => Observable.Return(locked()),
                 false => unlocked(),
-                null => Observable.Return(unestablished(outcome.Cause)),
+                null => unestablished(outcome.Cause),
             });
 
     /// <summary>The ownership shortcuts and the ordinary chain, for a subject that is not locked.</summary>
@@ -329,7 +329,7 @@ public class RlsNodeValidator : INodeValidator, IOwnerEnforcedNodeValidator, ISy
                     _reportTimeout(new TimeoutTerminal(TimeoutTerminalKinds.PermissionEstablishment, pathToCheck,
                         $"the permission check on '{pathToCheck}' for '{userId}' reached no verdict within "
                         + $"{_establishmentBudget.TotalSeconds:0.#}s"));
-                return Observable.Return(UnestablishedCheck(context, userId, pathToCheck, ex));
+                return Unestablished(context, userId, pathToCheck, ex);
             })
             // 🚨 THE THIRD TERMINAL — and it is an ALLOW without this line (issue #2742). The chain
             // above ends on a value or a fault, but the fold behind it can also COMPLETE WITHOUT
@@ -359,6 +359,36 @@ public class RlsNodeValidator : INodeValidator, IOwnerEnforcedNodeValidator, ISy
             .Select(result => result
                 ?? UnestablishedCheck(context, userId, pathToCheck, cause: null));
     }
+
+    /// <summary>
+    /// 🚨 <b>THIS HUB GOING AWAY IS NOT A VERDICT (#9863).</b> The answer when the check reached no
+    /// decision: <see cref="UnestablishedCheck"/>, except for a DELETE whose fault is the teardown
+    /// of the hub this validator is scoped to, which is re-raised.
+    ///
+    /// <para>The validator is scoped PER HUB. On a leaf whose activation a delete or a recycle
+    /// disposed, the fold resolves from the dead scope and faults with the container's
+    /// <see cref="ObjectDisposedException"/>. Folding that into <c>Unavailable</c> answered a delete
+    /// pre-flight with "the permission check could not be established", which the pre-flight cannot
+    /// tell from a starved read, so the retry of a torn recursive delete was refused instead of
+    /// being re-asked on the fresh activation. Re-raised, the fault reaches the teardown arm every
+    /// delete runner already has (<c>ValidateDeleteRequest</c>'s and the leaf leg's): it is answered
+    /// <c>ShuttingDown</c>, <c>RideOutRecyclingLeaf</c> re-asks the next activation, and that
+    /// activation's live scope decides. Only a delete is re-raised, because only the delete runners
+    /// are known to classify it; every other operation keeps the fail-closed <c>Unavailable</c>.</para>
+    /// </summary>
+    private IObservable<NodeValidationResult> Unestablished(
+        NodeValidationContext context, string? userId, string pathToCheck, Exception? cause)
+        => cause is not null && context.Operation == NodeOperation.Delete && IsTeardownOfThisHub(cause)
+            ? Observable.Throw<NodeValidationResult>(cause)
+            : Observable.Return(UnestablishedCheck(context, userId, pathToCheck, cause));
+
+    /// <summary>
+    /// Whether <paramref name="ex"/> exists only because the hub this validator is scoped to is
+    /// being torn down: its own <see cref="HubDisposingException"/>, or a disposed-container fault
+    /// that the hub's own scope probe confirms. Another scope's disposal is a real fault.
+    /// </summary>
+    private bool IsTeardownOfThisHub(Exception ex)
+        => FaultClassifier.Classify(ex, new TeardownContext(_hub.IsServiceScopeDisposed, _hub.Address)).IsTeardown;
 
     /// <summary>
     /// A POINT read (<see cref="NodeValidationContext.IsPointRead"/>) the chain DENIED is re-decided
