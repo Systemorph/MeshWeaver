@@ -1071,6 +1071,32 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
     }
 
     /// <summary>
+    /// 🚨 How loud a DEFERRED boot read is (#9873). The deferral is the designed answer to a feed
+    /// the registry could not serve within the boot budget: the reconcile is recorded as PENDING,
+    /// admins get one bell, and the next successful feed read drains it — and with the safety net
+    /// on (<see cref="PluginCatalogOptions.ReconcileSafetyNetInterval"/>, 30 min by default) that
+    /// read is GUARANTEED within one interval, because every safety-net tick reads the feed and
+    /// <see cref="OnFeedRead"/> claims the pending marker from it. A failure the process recovers
+    /// from by itself on a bounded clock is a Warning; logging it as an Error turned every
+    /// one-off registry blip into an instance error signature, a triage item and an issue.
+    /// Two cases stay an Error, because nothing bounds them: the safety net OFF (a catalog open or
+    /// an install may never come), and a DEFINITE refusal (a 401/403, a non-transient status) —
+    /// no later read drains that until a key or a grant is fixed, which is a person's job.
+    /// </summary>
+    /// <param name="safetyNetInterval">The configured safety-net interval; ≤ 0 means off.</param>
+    /// <param name="transient">Whether the last fault is one a later read is expected to clear
+    /// (<see cref="ShouldRetryFeedRead"/>).</param>
+    internal static LogLevel DeferralLogLevel(TimeSpan safetyNetInterval, bool transient) =>
+        transient && safetyNetInterval > TimeSpan.Zero ? LogLevel.Warning : LogLevel.Error;
+
+    /// <summary>What drains a deferred boot reconcile, as the log line states it — the safety-net
+    /// bound when it is on, never a promise of a catalog open nobody may make.</summary>
+    internal static string DeferralDrain(TimeSpan safetyNetInterval) =>
+        safetyNetInterval > TimeSpan.Zero
+            ? $"the next successful feed read runs the reconcile — the safety-net pass reads it within {safetyNetInterval}, sooner on a catalog open or an install"
+            : "the safety net is disabled, so only the next successful feed read (a catalog open, an install) runs the reconcile";
+
+    /// <summary>
     /// The boot read is over and the reconcile did not run: record it as pending on the ledger and
     /// tell platform admins — ONE bell notification anchored under <c>Admin</c> (RLS scopes it to
     /// them), the same surface a degraded boot uses. Emits once; never throws.
@@ -1079,12 +1105,13 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
     {
         var attempts = fault is FeedReadExhaustedException exhausted ? exhausted.Attempts : 1;
         var cause = fault is FeedReadExhaustedException { InnerException: { } inner } ? inner : fault;
-        logger.LogError(cause,
+        var safetyNet = (hub.ServiceProvider.GetService<PluginCatalogOptions>() ?? new PluginCatalogOptions())
+            .ReconcileSafetyNetInterval;
+        logger.Log(DeferralLogLevel(safetyNet, ShouldRetryFeedRead(cause)), cause,
             "[RegistryUpdate] could not read the package feed of {Name} ({Url}) after {Attempts} attempt(s) "
             + "— installed packages from it are NOT reconciled this boot. Recorded as PENDING on {Ledger}; "
-            + "the next successful feed read against this registry (a catalog open, an install) runs "
-            + "the reconcile. Platform admins have been notified.",
-            name, registry.Url, attempts, LedgerPath);
+            + "{Drain}. Platform admins have been notified.",
+            name, registry.Url, attempts, LedgerPath, DeferralDrain(safetyNet));
 
         Mark(registry, entry => entry with
         {
