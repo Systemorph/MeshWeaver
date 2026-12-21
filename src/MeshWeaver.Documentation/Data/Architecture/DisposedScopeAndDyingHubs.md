@@ -462,6 +462,34 @@ teardown classification in part 2 covers all five. The create, upsert, move and 
 on the node-operation execution hub, which outlives the operation, so they do not have this
 exposure.
 
+### 🚨 A validator that swallows its own hub's teardown (#9863)
+
+Part 2's teardown classification only works if the fault **reaches** it. `RlsNodeValidator` is
+scoped per hub, and it folded every fault of its permission read into an `Unavailable` verdict.
+When a leaf's activation was disposed between the start of its RLS chain and the fold read, the
+container's `ObjectDisposedException` therefore arrived at the pre-flight as *"the Delete
+permission check … could not be established"*. That is a verdict, so `ValidateDeleteRequest`
+answered it as such, `RideOutRecyclingLeaf` never re-asked, and the retry of a torn recursive
+delete was refused (`TornDeleteIsNeverSilentTest` flaked on exactly this in CI).
+
+Reproducing it found a worse shape on the same hub. Once the disposal has completed, the hub's
+configuration no longer carries the `EffectivePermissionsDelegate`, so the fold falls back to
+`DefaultEvaluator`, which answers `Permission.All`. An RLS check asked on a disposed hub granted a
+delete and an update to a caller who held no grant. The fix closes both:
+
+- **The fold is never consulted on a hub whose scope is disposed.** `CheckPermission` and
+  `CheckCustomRule` first probe `IsServiceScopeDisposed`, and raise the hub's own
+  `HubDisposingException` instead of reading the fold.
+- **On a delete, the teardown is re-raised, never folded.** A fault that `FaultClassifier`
+  classifies as the teardown of this hub (its own `HubDisposingException`, or a disposed-container
+  fault its scope probe confirms) propagates to the delete runner. The runner's teardown arm answers
+  `ShuttingDown`, and the fresh activation's live scope decides. Every other operation keeps the
+  fail-closed `Unavailable`, because only the delete runners are known to classify the fault.
+
+`RlsCheckOnADisposedLeafIsReAskedTest` pins both. It takes the RLS instance a live leaf hub serves,
+disposes the hub, and asks it for a delete (the teardown must be raised) and an update (the answer
+must be `Unavailable`, not `Valid`).
+
 ### The swept inventory
 
 A lexical sweep of `src/` and `memex/` (scope-aware: comments and every string form stripped, a

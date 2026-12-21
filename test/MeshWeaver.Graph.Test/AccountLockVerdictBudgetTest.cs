@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Immutable;
 using System.Reactive.Linq;
 using MeshWeaver.Graph.Security;
@@ -49,7 +49,7 @@ public class AccountLockVerdictBudgetTest
                 cause =>
                 {
                     probe.Causes = probe.Causes.Add(cause);
-                    return NodeValidationResult.Unavailable("no verdict");
+                    return Observable.Return(NodeValidationResult.Unavailable("no verdict"));
                 })
             .Subscribe(r => probe.Seen = probe.Seen.Add(r));
         return (probe, subscription);
