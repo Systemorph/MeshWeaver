@@ -143,7 +143,7 @@ public class SkinSerializationTest(ITestOutputHelper output) : HubTestBase(outpu
 
         var section = Controls.Stack
             .WithView(Controls.Markdown("body"), "Body")
-            .AddSkin(Skins.Expander("Details").WithSummary("12 fields").WithExpanded(false));
+            .AddSkin(Skins.Expander("Details").WithSummary("12 fields").WithExpanded(false).WithCompact());
 
         var serialized = JsonSerializer.Serialize((UiControl)section, client.JsonSerializerOptions);
         Output.WriteLine($"Serialized expander: {serialized}");
@@ -156,6 +156,7 @@ public class SkinSerializationTest(ITestOutputHelper output) : HubTestBase(outpu
         expander.Title.Should().Be("Details");
         expander.Summary.Should().Be("12 fields");
         expander.Expanded.Should().Be(false);
+        expander.Compact.Should().BeTrue("the compact header is a declaration the renderer reads off the wire");
         popped.Skins.OfType<ExpanderSkin>().Should().BeEmpty("popping removes exactly the expander");
     }
 
@@ -167,5 +168,6 @@ public class SkinSerializationTest(ITestOutputHelper output) : HubTestBase(outpu
         skin.Title.Should().Be("Request");
         skin.Expanded.Should().BeNull("null is the declared-open default the renderers honour");
         skin.Summary.Should().BeNull();
+        skin.Compact.Should().BeFalse("the full section header is the default");
     }
 }

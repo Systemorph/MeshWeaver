@@ -29,6 +29,17 @@ Controls.Stack
 | `Title` | The header text, always visible. |
 | `Summary` | A one-line summary beside the title — what a reader needs from a *collapsed* section. |
 | `Expanded` | Whether the section is **declared** open. `null` (the default) means open. |
+| `Compact` | Renders the header as one slim caption line (small, muted text and the chevron) instead of the full section header. `false` by default. |
+
+# A compact header
+
+A section that trails other content — the list of nodes a chat message changed, under that
+message — should not compete with it while collapsed. `WithCompact()` renders the header as one
+slim caption line, like a small link with its count, and opens the same way on a click:
+
+```csharp
+changes.AddSkin(Skins.Expander("Modified nodes (3)").WithExpanded(false).WithCompact());
+```
 
 # The declaration and the viewer's toggle
 
