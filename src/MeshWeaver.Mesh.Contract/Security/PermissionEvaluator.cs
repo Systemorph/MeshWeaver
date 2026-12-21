@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Reactive.Linq;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using MeshWeaver.Data;
@@ -1753,8 +1754,21 @@ internal static partial class PermissionEvaluator
     /// <para>Erring toward "changed" is the SAFE direction: a false "different" costs one extra fold
     /// (and the final <c>DistinctUntilChanged()</c> on the resulting <see cref="Permission"/> stops it
     /// reaching subscribers), whereas a false "same" drops a permission change on the floor.</para>
+    ///
+    /// <para>🚨 <b>It compares WITHOUT rendering anything</b> (core #9856/#9857, Memex #1412). It used
+    /// to build a path → signature-string dictionary for BOTH lists on every emission, the signature
+    /// being the assignment rendered as text (<c>GetRawText()</c>, or a <c>string.Join</c> over the
+    /// roles). A partition's assignment list is re-compared on every change to it, for every live
+    /// permission subscriber, so that was two dictionaries and one string per grant, per subscriber,
+    /// per change. On 2026-12-21 a portal replica whose heap sat at 11.6 GiB went GC-bound and then
+    /// ran out of memory; its heap-step sampler named exactly these allocations as the leading churn
+    /// (<c>System.String</c> 44–52 %, <c>Entry[String,String][]</c>,
+    /// <c>IListSelectIterator[RoleAssignment,String]</c>, <c>MeshNode[]</c>) at 0.7–1 GiB per second.
+    /// Equality now walks both lists in place: the common case — same paths in the same order —
+    /// allocates nothing, and only a reordered list builds one path index. The verdict is the same
+    /// as the signature comparison's, field for field (<see cref="ContentEquals"/>).</para>
     /// </summary>
-    private sealed class MeshNodeListPathEquality : IEqualityComparer<IEnumerable<MeshNode>>
+    internal sealed class MeshNodeListPathEquality : IEqualityComparer<IEnumerable<MeshNode>>
     {
         public static readonly MeshNodeListPathEquality Instance = new();
 
@@ -1762,34 +1776,92 @@ internal static partial class PermissionEvaluator
         {
             if (ReferenceEquals(x, y)) return true;
             if (x is null || y is null) return false;
-            var xs = Signatures(x);
-            var ys = Signatures(y);
-            if (xs.Count != ys.Count) return false;
-            foreach (var kvp in xs)
+            var xs = x as IReadOnlyList<MeshNode> ?? x.ToArray();
+            var ys = y as IReadOnlyList<MeshNode> ?? y.ToArray();
+
+            // Fast path, no allocation: the same non-empty addresses in the same order with equal
+            // content. Two lists that agree element by element fold to the same path → content map, so
+            // "equal" here is exactly the indexed comparison's verdict. Anything else falls through to
+            // it. Compared by (Namespace, Id), never by Path: Path is DERIVED and builds a fresh string
+            // on every read, and equal pairs always mean equal paths (the converse can fail when an id
+            // carries a '/', which only sends the pair to the indexed comparison).
+            if (xs.Count == ys.Count)
             {
-                if (!ys.TryGetValue(kvp.Key, out var other)) return false;
-                if (!string.Equals(kvp.Value, other, StringComparison.Ordinal)) return false;
+                var aligned = true;
+                for (var i = 0; i < xs.Count && aligned; i++)
+                    aligned = !(string.IsNullOrEmpty(xs[i].Namespace) && string.IsNullOrEmpty(xs[i].Id))
+                              && string.Equals(xs[i].Namespace ?? "", ys[i].Namespace ?? "", StringComparison.Ordinal)
+                              && string.Equals(xs[i].Id, ys[i].Id, StringComparison.Ordinal)
+                              && ContentEquals(xs[i].Content, ys[i].Content);
+                if (aligned) return true;
+            }
+
+            // Reordered, duplicated or different: index by path (last occurrence wins, empty paths are
+            // skipped — the semantics the signature dictionaries had) and compare content in place.
+            var xIndex = LastByPath(xs);
+            var yIndex = LastByPath(ys);
+            if (xIndex.Count != yIndex.Count) return false;
+            foreach (var (path, node) in xIndex)
+            {
+                if (!yIndex.TryGetValue(path, out var other)) return false;
+                if (!ContentEquals(node.Content, other.Content)) return false;
             }
             return true;
         }
 
-        private static Dictionary<string, string> Signatures(IEnumerable<MeshNode> nodes)
+        private static Dictionary<string, MeshNode> LastByPath(IReadOnlyList<MeshNode> nodes)
         {
-            var map = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var n in nodes)
-            {
-                if (string.IsNullOrEmpty(n.Path)) continue;
-                map[n.Path] = ContentSignature(n.Content);
-            }
+            var map = new Dictionary<string, MeshNode>(nodes.Count, StringComparer.Ordinal);
+            for (var i = 0; i < nodes.Count; i++)
+                if (!string.IsNullOrEmpty(nodes[i].Path))
+                    map[nodes[i].Path] = nodes[i];
             return map;
         }
 
         /// <summary>
-        /// A stable string for the parts of an assignment the fold reads. JSON-shaped content is
-        /// compared by its raw text; a typed <see cref="AccessAssignment"/> by the fields
+        /// Whether two contents fold alike, compared in place. Same-shape JSON is compared by its raw
+        /// UTF-8 bytes (what the signature's raw text compared, without rendering it); a typed <see cref="AccessAssignment"/> by the fields
         /// <see cref="ComputeScopeRoles"/> consumes (its <c>Roles</c> collection makes record value
-        /// equality unreliable). Anything unrecognised falls back to <c>ToString()</c>, which at worst
-        /// reports "changed" — the safe direction.
+        /// equality unreliable). Mixed shapes, and anything unrecognised, fall back to the old signature
+        /// strings — rare, and erring toward "changed" is the safe direction.
+        /// </summary>
+        internal static bool ContentEquals(object? a, object? b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            switch (a, b)
+            {
+                case (null, _) or (_, null):
+                    return ContentSignature(a) == ContentSignature(b);
+                case (JsonElement ja, JsonElement jb):
+                    return RawTextEquals(ja, jb);
+                case (AccessAssignment aa, AccessAssignment ab):
+                    if (!string.Equals(aa.AccessObject, ab.AccessObject, StringComparison.Ordinal)) return false;
+                    var ra = aa.Roles ?? [];
+                    var rb = ab.Roles ?? [];
+                    if (ra.Count != rb.Count) return false;
+                    for (var i = 0; i < ra.Count; i++)
+                        if (!string.Equals(ra[i]?.Role, rb[i]?.Role, StringComparison.Ordinal)
+                            || (ra[i]?.Denied ?? false) != (rb[i]?.Denied ?? false))
+                            return false;
+                    return true;
+                default:
+                    return string.Equals(ContentSignature(a), ContentSignature(b), StringComparison.Ordinal);
+            }
+        }
+
+        // Raw-text equality of two JSON values without materialising either as a string: equal raw
+        // UTF-8 bytes are equal raw text, and JsonMarshal hands out the document's own bytes.
+        private static bool RawTextEquals(JsonElement a, JsonElement b)
+        {
+            if (a.ValueKind != b.ValueKind) return false;
+            return JsonMarshal.GetRawUtf8Value(a)
+                .SequenceEqual(JsonMarshal.GetRawUtf8Value(b));
+        }
+
+        /// <summary>
+        /// The old text form of a content, kept for the rare mixed-shape comparison. JSON-shaped
+        /// content by its raw text; a typed <see cref="AccessAssignment"/> by the fields the fold reads;
+        /// anything unrecognised by <c>ToString()</c>, which at worst reports "changed".
         /// </summary>
         private static string ContentSignature(object? content) => content switch
         {
