@@ -3728,14 +3728,6 @@ public sealed class MessageHub : IMessageHub
     }
 
     /// <summary>
-    /// The finding of a 7314 verdict, chosen from what the ShutDown phase measured about itself —
-    /// the step it is in and, inside the registrant walk, the registrant whose <c>Dispose</c> is on
-    /// the block. Each sentence asserts only what that reading supports (#6883): "find the
-    /// registrant" is printed only when a registrant is running, and the three other steps say that
-    /// no registrant is involved and name what is.
-    /// </summary>
-    /// <returns>One or two sentences; never null.</returns>
-    /// <summary>
     /// Logs the 7314 verdict with a message TEMPLATE per ShutDown step, so the step that holds the
     /// block is part of the template itself, not only of a parameter.
     /// <para>🚨 <b>Why (#9846).</b> Instance error telemetry ships the template, never the rendered
@@ -3801,6 +3793,14 @@ public sealed class MessageHub : IMessageHub
         }
     }
 
+    /// <summary>
+    /// The finding of a 7314 verdict, chosen from what the ShutDown phase measured about itself —
+    /// the step it is in and, inside the registrant walk, the registrant whose <c>Dispose</c> is on
+    /// the block. Each sentence asserts only what that reading supports (#6883): "find the
+    /// registrant" is printed only when a registrant is running, and the three other steps say that
+    /// no registrant is involved and name what is.
+    /// </summary>
+    /// <returns>One or two sentences; never null.</returns>
     private string DescribeShutDownBlock()
     {
         var step = shutDownStep;
