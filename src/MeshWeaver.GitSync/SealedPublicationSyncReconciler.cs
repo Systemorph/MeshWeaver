@@ -272,6 +272,61 @@ public static class SealedSyncReconcile
     private static string Short(string sha) => sha.Length > 8 ? sha[..8] : sha;
 
     /// <summary>
+    /// 🚨 <b>A SUPERSEDED source is passed over by the reconcile</b> (MeshWeaver#9441). A package that
+    /// moved to another repository leaves its old source's sealed publication behind on the share:
+    /// nothing deletes a source directory, so the index keeps listing it, and every reconcile pass
+    /// asked the webhook matcher for its (archived) repository and logged a <c>matched NONE</c>
+    /// Warning for a repository nothing should sync. This is the rule #9720 gave the bundle seeder,
+    /// applied per source: a sealed source is superseded when it lists its packages, and EVERY one
+    /// of them is sealed by ANOTHER sealed source of the same identity at a strictly newer version.
+    ///
+    /// <para>Anything the rule cannot read keeps the previous behaviour (the source is reconciled):
+    /// no per-package listing, no packages, a version that is absent or not a dotted number on
+    /// either side, equal versions, or one package the other source does not seal. A source that
+    /// still carries one package of its own is never passed over.</para>
+    /// </summary>
+    /// <param name="sealedSource">The source to judge.</param>
+    /// <param name="sealedForThisIdentity">Everything sealed under this identity.</param>
+    /// <returns>True when every package of <paramref name="sealedSource"/> is sealed newer elsewhere.</returns>
+    public static bool IsSuperseded(SealedSource sealedSource, IReadOnlyList<SealedSource> sealedForThisIdentity)
+    {
+        if (!sealedSource.IsSealed || !sealedSource.PackagesListed || sealedSource.Packages.Count == 0)
+            return false;
+        var rivals = sealedForThisIdentity
+            .Where(o => o.IsSealed && o.PackagesListed
+                        && !string.Equals(o.Source, sealedSource.Source, StringComparison.Ordinal))
+            .SelectMany(o => o.Packages)
+            .ToList();
+        return sealedSource.Packages.All(own =>
+            ComparableVersion(own.Version) is { } ownVersion
+            && rivals.Any(r => string.Equals(r.Package, own.Package, StringComparison.OrdinalIgnoreCase)
+                               && ComparableVersion(r.Version) is { } rivalVersion
+                               && rivalVersion > ownVersion));
+    }
+
+    /// <summary>
+    /// The sources of one pass that <see cref="IsSuperseded"/> passes over, in their listed order —
+    /// the one selection the reconciler applies, so a test of it is a test of the pass.
+    /// </summary>
+    /// <param name="attributable">The sources the pass would reconcile.</param>
+    /// <param name="sealedForThisIdentity">Everything sealed under this identity.</param>
+    /// <returns>The superseded subset of <paramref name="attributable"/>.</returns>
+    public static IReadOnlyList<SealedSource> SupersededSources(
+        IReadOnlyList<SealedSource> attributable, IReadOnlyList<SealedSource> sealedForThisIdentity)
+        => [.. attributable.Where(s => IsSuperseded(s, sealedForThisIdentity))];
+
+    /// <summary>A package version as a comparable <see cref="Version"/> (<c>4.13.1</c>,
+    /// <c>4.13.1-ci.5</c> and <c>4.13.1+abc</c> all read as 4.13.1), or null when absent or not a
+    /// dotted number — the same reading the bundle seeder's supersession rule uses.</summary>
+    private static Version? ComparableVersion(string? version)
+    {
+        if (string.IsNullOrWhiteSpace(version))
+            return null;
+        var core = version.Trim().Split('-', '+')[0];
+        return Version.TryParse(core, out var parsed) ? parsed : null;
+    }
+
+    /// <summary>
     /// The CARRIED package this sync source's folder belongs to (MeshWeaver.Plugins#3507), or null —
     /// the package whose sealed build is older than the publication commit. The folder's first
     /// segment is the package (one top-level folder per package, as every node repo lays them out).
@@ -312,6 +367,23 @@ internal sealed class SealedPublicationSyncReconciler(
                 .ToList();
             if (attributable.Count == 0)
                 return Observable.Return(0);
+
+            // MeshWeaver#9441 — a source whose every package another source seals newer (a package
+            // that moved repositories left its old publication behind) is passed over: asking the
+            // webhook matcher for its archived repository only produced a `matched NONE` Warning on
+            // every pass. Said once per pass, at Information, naming the sources.
+            var superseded = SealedSyncReconcile.SupersededSources(attributable, sealedForThisIdentity);
+            if (superseded.Count > 0)
+            {
+                logger?.LogInformation(
+                    "[SealedSync] {Count} sealed source(s) of identity {Identity} are superseded — every "
+                    + "package they seal is sealed by another source at a newer version — and are not "
+                    + "reconciled: {Sources}",
+                    superseded.Count, identity, string.Join(", ", superseded.Select(s => s.Source)));
+                attributable = [.. attributable.Except(superseded)];
+                if (attributable.Count == 0)
+                    return Observable.Return(0);
+            }
 
             // 🚨 #3845 hole 4 — the inventory is read ONCE per reconcile, on the FileSystem pool,
             // and ONLY when a matched config actually holds NodeTypes for a bundle: it is the one
