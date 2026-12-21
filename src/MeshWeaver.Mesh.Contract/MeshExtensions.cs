@@ -1303,8 +1303,14 @@ public static class MeshExtensions
         var operationOptions = hub.ServiceProvider.GetService<MeshOperationOptions>() ?? new MeshOperationOptions();
         var createBudget = operationOptions.Timeout;
         var deadline = DateTimeOffset.UtcNow + createBudget;
+        // 🚨 Resolved ONCE, here, on the handler's turn while the hub is alive (MeshWeaver#9250), and
+        // shared by every deadline of this create. The post-creation leg used to resolve its own
+        // reporter inside the write's OnNext: when the handling hub was disposed while its write was
+        // in flight, that resolve threw ObjectDisposedException out of the observer, the serial
+        // write lane logged the caller's fault at Error, and the requester was never answered.
+        var reportTimeoutTerminal = hub.ServiceProvider.TimeoutTerminalReporter();
         var createProgress = new LifecycleStageProgress("CreateNode", node.Path, createBudget, CreateStageAuthorshipSource,
-            hub.ServiceProvider.TimeoutTerminalReporter());
+            reportTimeoutTerminal);
         void EnterCreateStage(string stage)
         {
             createProgress.Enter(stage);
@@ -1827,8 +1833,9 @@ public static class MeshExtensions
                     // `<handler> (i/n): discovering additional nodes` and
                     // `<handler> (i/n): additional nodes`, set as the leg enters each.
                     var postCreationStage = new PostCreationStage();
-                    // Resolved while this hub is alive; the post-creation deadline fires later.
-                    var reportPostCreationTimeout = hub.ServiceProvider.TimeoutTerminalReporter();
+                    // Resolved at the handler's entry, while the hub was alive (#9250): this OnNext
+                    // may run after the handling hub's container is gone.
+                    var reportPostCreationTimeout = reportTimeoutTerminal;
                     void EnterPostCreationStage(string detail)
                     {
                         postCreationStage.Enter(detail);
