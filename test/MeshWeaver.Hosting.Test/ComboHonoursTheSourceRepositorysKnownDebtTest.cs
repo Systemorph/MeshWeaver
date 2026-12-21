@@ -129,6 +129,21 @@ public sealed class ComboHonoursTheSourceRepositorysKnownDebtTest : IDisposable
         run.Verdict.Verdict.Should().Be(ComboVerdictKind.NotVerifiable);
     }
 
+    /// <summary>MeshWeaver#4413, the closed-image half: a package the closed image HOLDS (the
+    /// instance's own standing hold) is neither a failure nor silently a pass — the module passes
+    /// with nothing failing and the verdict names the hold in a caveat.</summary>
+    [Fact]
+    public async Task APackageAClosedImageHolds_IsNamedInACaveat_NotCountedAsAFailure()
+    {
+        var run = await Verify(allowFile: null, contentError: null, exitCode: 0,
+            heldReason: "its NodeType(s) 'Widget/Thing' are not registered on this host, which serves a closed type set");
+
+        run.Verdict.Verdict.Should().Be(ComboVerdictKind.Green, string.Join(" | ", run.Verdict.Caveats));
+        run.Verdict.Modules.Single().Failures.Should().BeEmpty();
+        run.Verdict.Caveats.Should().Contain(c =>
+            c.Contains("'Widget' is held by this closed image") && c.Contains("Widget/Thing"));
+    }
+
     private static GateRunNodeType Tests(string path) => new()
     {
         Path = path,
@@ -147,7 +162,12 @@ public sealed class ComboHonoursTheSourceRepositorysKnownDebtTest : IDisposable
         Verify(allowFile, contentError, exitCode: 1, types);
 
     private Task<ComboVerificationRun> Verify(
-        string? allowFile, string? contentError, int exitCode, params GateRunNodeType[] types)
+        string? allowFile, string? contentError, int exitCode, params GateRunNodeType[] types) =>
+        Verify(allowFile, contentError, exitCode, heldReason: null, types);
+
+    private Task<ComboVerificationRun> Verify(
+        string? allowFile, string? contentError, int exitCode, string? heldReason,
+        params GateRunNodeType[] types)
     {
         var files = new List<RepoFile>
         {
@@ -172,6 +192,7 @@ public sealed class ComboHonoursTheSourceRepositorysKnownDebtTest : IDisposable
                     Id = "Widget",
                     NodeCount = 3,
                     ContentError = contentError,
+                    HeldReason = heldReason,
                     NodeTypes = [.. types],
                 },
             ],
