@@ -66,6 +66,15 @@ A plugin that receives webhooks:
    events replay naturally on the next start, so every action taken from an event must be
    idempotent.
 
+**A consumer may list by origin (#9031).** The store stamps two queryable fields on every
+`WebhookEvent`: `origin` — `github` when the delivery carried `X-GitHub-Event`, `direct` otherwise
+(a fleet sender's signed envelope, a Stripe event) — and `gitHubEvent`, that header's kind trimmed
+and lowercased (`check_run`). A query cannot filter on `headers`, so a consumer that serves its
+direct deliveries ahead of a large organisation-event backlog lists them with
+`path:{target}/_Inbox scope:children content.origin:direct` instead of scanning the newest page.
+Both fields are null on a delivery stored before they existed; a consumer that filters on them keeps
+a fallback until those have drained.
+
 ## 🚨 What a 2xx proves — and what it used to hide (#3312)
 
 **A 2xx from this endpoint used to mean "I stored bytes", never "a consumer accepted them".** That
