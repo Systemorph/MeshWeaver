@@ -1089,6 +1089,22 @@ public record CopyNodeRequest(string SourcePath, string TargetPath)
     public bool RequireComplete { get; init; }
 
     /// <summary>
+    /// 🚨 The bound the CALLER gives this copy, when the copy is one leg of a larger operation
+    /// that owes a verdict by its own deadline — the copy leg of a <see cref="MoveNodeRequest"/>.
+    /// <c>null</c> (every plain copy) means <c>MeshOperationOptions.Timeout</c>, as before; a value
+    /// at or above that, or not positive, is ignored for the same.
+    ///
+    /// <para>Why it exists (MeshWeaver#9855): the move's copy leg used to take the SAME bound as
+    /// the move itself, started later, so its own verdict could never fire first (the #1198
+    /// equal-rungs defect) — and a copy that was merely slow LANDED near the end of the move's
+    /// budget, leaving the delete leg the remainder. The move then stalled at
+    /// <c>delete-source</c> and answered Unknown with the subtree at BOTH paths. The move now
+    /// passes a bound NESTED inside what is left of its own, so a slow copy is answered in the
+    /// copy stage (the source untouched) and a copy that lands leaves the delete its share.</para>
+    /// </summary>
+    public TimeSpan? Budget { get; init; }
+
+    /// <summary>
     /// Opening words of the error a <see cref="RequireComplete"/> copy refuses with — the marker
     /// <c>HandleMoveNodeRequest</c> maps back to
     /// <see cref="NodeMoveRejectionReason.ValidationFailed"/>. Spelled once here so the producer and
