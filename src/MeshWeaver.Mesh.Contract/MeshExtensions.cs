@@ -3082,14 +3082,16 @@ public static class MeshExtensions
                     .Where(o => o.Disposition is RollbackDisposition.LeftInPlace or RollbackDisposition.Undetermined)
                     .Select(o => o.Message)
                     .ToImmutableList();
-                // Verbatim for the reason the handler rollback's report is: it is assembled, with a
-                // variable-length tail of per-node outcomes no catalog template can carry.
-                return (LocalizableText.Verbatim(
-                    $"The batch failed while it was being written: {cause} "
-                    + $"{landed.Count} of its {attempted} node(s) had already been written; {removed} of those were rolled back."
-                    + (needsAHuman.IsEmpty
-                        ? " Nothing from this batch remains."
-                        : " " + string.Join(" ", needsAHuman))), needsAHuman.IsEmpty);
+                var english = $"The batch failed while it was being written: {cause} "
+                    + $"{landed.Count} of its {attempted} node(s) had already been written; {removed} of those were rolled back.";
+                // The per-row outcomes are data: a list of variable length no template can carry.
+                var details = string.Join(" ", needsAHuman);
+                return (needsAHuman.IsEmpty
+                    ? LocalizableText.Keyed(english + " Nothing from this batch remains.", "activity.node.bulkCreate.rolledBack",
+                        ("cause", cause), ("landed", landed.Count), ("total", attempted), ("removed", removed))
+                    : LocalizableText.Keyed(english + " " + details, "activity.node.bulkCreate.rolledBackPartly",
+                        ("cause", cause), ("landed", landed.Count), ("total", attempted), ("removed", removed),
+                        ("details", details)), needsAHuman.IsEmpty);
             });
 
     /// <summary>
