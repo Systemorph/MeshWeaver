@@ -48,8 +48,12 @@ public static class PartitionEviction
     /// <summary>How long one process waits for the hubs it closed to be down.</summary>
     public static readonly TimeSpan CloseBudget = TimeSpan.FromSeconds(15);
 
-    /// <summary>How long the caller waits for the other processes to report.</summary>
+    /// <summary>How long the caller waits for the other processes to report that a REMOVED partition is gone.</summary>
     public static readonly TimeSpan ConfirmationBudget = TimeSpan.FromSeconds(30);
+
+    /// <summary>The same wait when only the hubs are closed: the data stays and nothing depends on the
+    /// answer but the log, so one silent process must not hold the caller for long.</summary>
+    public static readonly TimeSpan CloseConfirmationBudget = TimeSpan.FromSeconds(10);
 
     /// <summary>Evicts <paramref name="partition"/> from every process. Cold; emits exactly once; never faults.</summary>
     /// <param name="hub">Any hub outside the partition.</param>
@@ -114,7 +118,7 @@ public static class PartitionEviction
                     .Scan(ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase), (seen, path) => seen.Add(path))
                     .Where(seen => seen.Count == expected.Count)
                     .Select(_ => Unit.Default)
-                    .TakeUntil(Observable.Timer(ConfirmationBudget, Scheduler.Default))
+                    .TakeUntil(Observable.Timer(removed ? ConfirmationBudget : CloseConfirmationBudget, Scheduler.Default))
                     .DefaultIfEmpty(Unit.Default)
                     .Take(1)
                     .Subscribe(reported);
@@ -176,8 +180,9 @@ public static class PartitionEviction
             // 🚨 A closing hub saves its node one last time. Only the process that ran the teardown holds the
             // deletion mark that drops such a save, so any other process would write the deleted rows back.
             // Marked here for exactly as long as the hubs take to close: a partition created again under the
-            // same name must not meet the mark.
-            var tombstones = removed ? services.GetRequiredService<RecentlyDeletedRegistry>() : null;
+            // same name must not meet the mark. When a hub outlives the wait its mark stays, and the
+            // registry's own lifetime (30 s) ends it.
+            var tombstones = removed ? services.GetService<RecentlyDeletedRegistry>() : null;
             var marked = tombstones is null ? [] : targets.Select(t => t.Path)
                 .Where(path => !tombstones.IsRecentlyDeleted(path)).ToImmutableList();
             foreach (var path in marked)
@@ -210,6 +215,18 @@ public static class PartitionEviction
                         .Select(t => t.Path).Take(ActivationRecycle.MaxReportedPaths)],
                     At = DateTimeOffset.UtcNow,
                 });
+        })
+        // The store is gone whatever happens here, so a fault is an unconfirmed process, never a failed teardown.
+        .Catch((Exception ex) =>
+        {
+            meshHub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(PartitionEviction))
+                .LogError(ex, "[PartitionEviction] this process could not forget '{Partition}'", partition);
+            return Observable.Return(new ActivationRecycleReport
+            {
+                Process = ActivationRecycle.ProcessIdentity(meshHub),
+                Remaining = [$"{partition} ({ex.GetType().Name}: {ex.Message})"],
+                At = DateTimeOffset.UtcNow,
+            });
         });
 
     /// <summary>Whether <paramref name="path"/> is the partition's root or a node inside it. Pure.</summary>

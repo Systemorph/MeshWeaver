@@ -398,8 +398,9 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
                 {
                     ChangeType = QueryChangeType.Removed,
                     // A partition root goes only with everything under it, and a store dropped as a whole
-                    // announces none of those rows (MeshWeaver#9954).
-                    Items = string.IsNullOrEmpty(e.Namespace)
+                    // announces none of those rows (MeshWeaver#9954). Only a segment that names a partition:
+                    // any other top-level node owns no store that goes with it.
+                    Items = string.IsNullOrEmpty(e.Namespace) && PartitionDefinition.IsValidPartitionSegment(e.Path)
                         ? [new MeshNode(e.Path), .. pathSet.Value
                             .Where(p => p.StartsWith(e.Path + "/", StringComparison.OrdinalIgnoreCase))
                             .Select(p => new MeshNode(p))]
