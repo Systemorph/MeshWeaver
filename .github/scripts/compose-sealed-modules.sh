@@ -130,8 +130,8 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 # 🚨 Three answers, never two. `false` is the share's own answer; `unknown` is the absence of one,
 # and the reason goes to stderr, because a swallowed reason is what made a login problem read as
 # "no SEALED publication" on five combo runs of 2026-12-22 (Doc/Architecture/ComboGateWiring).
-# A call that did not land is re-asked a bounded number of times. A refused SIGN-IN (AADSTS…) is
-# not: the CLI replays the same login assertion, so asking again cannot change the answer.
+# A call that did not land is re-asked a bounded number of times. An EXPIRED sign-in
+# (AADSTS700024) is not: the CLI replays the same assertion, so asking again cannot change the answer.
 share_exists() { # <file|directory> <account> <share> <path> → true | false | unknown
   local kind="$1" account="$2" share="$3" path="$4" flag=--path answer reason err attempt=0 delay
   [ "$kind" = file ] || flag=--name
@@ -145,7 +145,7 @@ share_exists() { # <file|directory> <account> <share> <path> → true | false | 
     attempt=$((attempt + 1))
     # shellcheck disable=SC2086 # the delays are a word list
     delay=$(printf '%s\n' ${SHARE_READ_DELAYS-5 15} | sed -n "${attempt}p")
-    case "$reason" in *AADSTS*) delay="" ;; esac
+    case "$reason" in *AADSTS700024*) delay="" ;; esac
     [ -n "$delay" ] || break
     echo "could not read whether $kind '$path' exists (${reason:-no answer and no error}) — re-asking in ${delay}s, attempt $((attempt + 1))" >&2
     sleep "$delay"

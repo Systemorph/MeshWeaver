@@ -7,10 +7,13 @@
 # minutes. The CLI exchanges it once per RESOURCE, at the first call that needs that resource. A job
 # that signs in, works for longer than that and only then reads the share asks for its FIRST storage
 # token with an expired assertion, and every read fails for the rest of the job. Measured on the
-# combo verification's largest slot, 2026-12-22: in nine runs that reached the read less than 9 min
-# 40 s after the login the publications were read; in five that reached it after 9 min 55 s or more
-# none could be, and nothing was verified. Once taken, the
-# token is cached for the job (about an hour) and later `az` processes use it.
+# combo verification's largest slot, 2026-12-22: the 21 runs that reached the read less than 9 min
+# 40 s after the login read every publication; the 5 that reached it after 9 min 55 s or more read
+# none, and verified nothing. Once taken, the token is cached for the job (about an hour) and later
+# `az` processes use it.
+#
+# Only the FIRST target is asked, the one the combo lander reads. The token is for the storage
+# resource, not for one account, so it serves every other target too.
 #
 # One real data-plane read, so the token is taken for exactly the scope the later reads ask for.
 # It never fails the job: whether the share CAN be read is decided by the reader that needs it,

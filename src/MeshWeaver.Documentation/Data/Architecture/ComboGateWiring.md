@@ -1132,7 +1132,7 @@ read of the share:
 
 | Time since the login | Runs | Outcome |
 |---|---|---|
-| 7 min 20 s to 9 min 37 s | 9 | every publication was read |
+| 6 min 27 s to 9 min 37 s | 21 | every publication was read |
 | 9 min 57 s to 11 min 22 s | 5 | every read failed, and nothing was verified |
 
 The verify job therefore runs `prime-storage-token.sh` directly after the logins. The token is cached
