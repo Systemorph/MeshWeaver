@@ -5213,7 +5213,8 @@ jobs:
           BAKE_PUBLISH_TARGETS: ${{ vars.BAKE_PUBLISH_TARGETS }}
         run: |
           set -euo pipefail
-          line=$(docker run --rm --init --entrypoint /app/mw-plugin-test "$TESTER" --print-framework-identity)
+          bash .github/scripts/pull-image.sh "$TESTER"
+          line=$(docker run --rm --init --pull never --entrypoint /app/mw-plugin-test "$TESTER" --print-framework-identity)
           identity="${line#*identity=}"; identity="${identity%% *}"
           [ -n "$identity" ] || { echo "::error::could not resolve a framework identity from $TESTER (got: '$line')"; exit 1; }
           target="${BAKE_PUBLISH_TARGETS%% *}"
@@ -5674,11 +5675,13 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: ACR login
         run: bash .github/scripts/acr-login.sh
-      - name: "Link the deployed plugins against the PROMOTED portal image — types, versions, members"
+      # 🚨 Everything that can fail WITHOUT a verdict lives in this step, so the next one does nothing
+      # but link. `arm-promoted-set.py` reads which of the two failed: only a red "Link the deployed
+      # plugins" step says a module does not link; a red here reads `unmeasured` (#9944).
+      - name: "Stage the promoted images (transport — a red here linked nothing)"
         env:
           PORTAL: ${{ env.ACR }}/memex-portal-ai@${{ needs.compat-images.outputs.platform_digest }}
           TESTER: ${{ needs.compat-images.outputs.image }}
-          BASE_EPOCH: ${{ steps.epoch.outputs.base }}
         run: |
           set -euo pipefail
           case "$PORTAL" in *@sha256:*) ;; *) echo "::error::compat-images resolved no portal digest — nothing to link against"; exit 1 ;; esac
@@ -5687,15 +5690,23 @@ jobs:
           [ "$n" -gt 0 ] || { echo "::error::the baseline artifact carried no module bundle"; exit 1; }
           STAGE="$RUNNER_TEMP/portal-image"
           rm -rf "$STAGE"; mkdir -p "$STAGE"
-          docker pull --quiet --platform linux/amd64 "$PORTAL"
-          cid="$(docker create --platform linux/amd64 "$PORTAL")"
+          bash .github/scripts/pull-image.sh "$PORTAL"
+          bash .github/scripts/pull-image.sh "$TESTER"
+          cid="$(docker create --pull never --platform linux/amd64 "$PORTAL")"
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           docker cp "$cid:/app" "$STAGE"
           docker cp "$cid:/usr/share/dotnet/shared" "$STAGE/shared"
+      - name: "Link the deployed plugins against the PROMOTED portal image — types, versions, members"
+        env:
+          TESTER: ${{ needs.compat-images.outputs.image }}
+          BASE_EPOCH: ${{ steps.epoch.outputs.base }}
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/portal-image"
           args=(platform-link /portal/app --shared-frameworks /portal/shared --host container
                 --bundles-dir /plugins --declaration /decl/platform-compatibility.json)
           [ -n "${BASE_EPOCH:-}" ] && args+=(--base-epoch "$BASE_EPOCH")
-          docker run --rm --init --platform linux/amd64 \
+          docker run --rm --init --pull never --platform linux/amd64 \
             -v "$STAGE:/portal:ro" -v "$RUNNER_TEMP/deployed-plugins:/plugins:ro" \
             -v "$GITHUB_WORKSPACE/src/MeshWeaver.Compiler:/decl:ro" \
             --entrypoint /app/mw-plugin-test "$TESTER" "${args[@]}"

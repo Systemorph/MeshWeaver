@@ -205,6 +205,12 @@ exactly that promoted set without a verdict — for an incident, recorded in the
 that has no promotion record is refused, never substituted. A single instance is still forced with
 a `Roll` `Hosting/InstanceAction`, not here.
 
+**A ladder that linked nothing is refused as `unmeasured`, never as "does not link".** The ladder job
+stages its images in one step and links in the next, and `arm` reads which of the two failed: only a red
+link step says a published module does not link. A registry failure while staging is retried
+(`.github/scripts/pull-image.sh`); if it persists the set stays unarmed, and the remedy is re-running
+that job or a newer green set, not a compatibility fix (MeshWeaver#9944).
+
 ### A stalled gate files ONE `fleet-unarmed` issue per major
 
 Waiting and refusing are both correct and both silent: a standing red ladder, or a platform-side
