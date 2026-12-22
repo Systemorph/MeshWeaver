@@ -633,6 +633,36 @@ workspace.GetMeshNodeStream(path)
 
 🚨 **Never `.Take(1)` a display stream** — a live-bound view that snapshots freezes on the first emission (rule 8 below). `.Take(1)` is for genuine one-shot reads and read-modify-write chains only.
 
+### 🚨 Reading your own write: use what the write returned
+
+`Update(...)`, `CreateNode(...)` and `CreateOrUpdateNode(...)` settle on the owner's verdict, and the node they emit **is** the committed node. So a caller that needs its own write already has it:
+
+```csharp
+// ✅ The write's emission is the committed node.
+workspace.GetMeshNodeStream(path).Update(Claim)
+    .SelectMany(committed => Send(committed));
+
+// ✅ A different read: START it inside the emission. It is then issued after the owner committed.
+workspace.GetMeshNodeStream(path).Update(Claim)
+    .SelectMany(_ => hub.GetMeshNodeOutcome(path));
+
+// ❌ Two subscriptions side by side have no order. The read can answer the node as it was before.
+workspace.GetMeshNodeStream(path).Update(Claim).Subscribe(_ => { }, OnError);
+hub.GetMeshNodeOutcome(path).Subscribe(Decide, OnError);
+```
+
+The owner posts its answer only once the view it answers reads from holds the write (bounded at 5 s, with a warning when the bound is hit), so an owner read started inside the emission sees it, from any hub.
+
+`GetMeshNodeStream(path).Take(1)` is not an owner read. It answers from this process's **mirror**, whose copy arrives on its own path and can still be the previous one just after the commit. When code cannot use the write's emission, it waits for the version it wrote:
+
+```csharp
+workspace.GetMeshNodeStream(path)
+    .Where(node => node is not null && node.Version >= committed.Version)
+    .Take(1)
+```
+
+There is no causal token on reads and writes. It would add a field to every message to serve callers that already hold the answer (MeshWeaver#9263).
+
 ### When `.Take(N)` is the right primitive: read-modify-write inside `SelectMany`
 
 There is exactly one shape where `.Take(N)` on a workspace stream is correct: a **read-modify-write** chain inside a hub handler. The handler needs the current snapshot once to build a follow-up message; the stream keeps emitting after that, but the handler doesn't care about the rest. `.Take(N)` snapshots N values then completes — pure reactive composition, no `.ToTask()`, no `await`.
@@ -1320,6 +1350,17 @@ The handle auto-dispatches:
 
 Because the cache hands out one shared handle per path, repeated writes do **not** re-subscribe — there is no per-write `SubscribeRequest` churn, and readers (including the GUI) observe every write in order on the same handle.
 
+**A guarded transition is `UpdateAtomic`.** When a patch meets a field another writer changed since the caller's base, the owner refuses that field, keeps the ones that did not conflict, and the lambda runs again. That is right for independent edits and wrong for one decision that sets several fields: an acceptance refused because the invitation was revoked would still leave its `AcceptedAt` behind. `UpdateAtomic` commits all of the patch or none of it (`PatchDataRequest.AllOrNothing`, MeshWeaver#9586):
+
+```csharp
+workspace.GetMeshNodeStream(path).UpdateAtomic<Invitation>(invitation =>
+    invitation.Status == InvitationStatus.Pending
+        ? invitation with { Status = InvitationStatus.Accepted, AcceptedAt = now }
+        : invitation)   // the guard decides again on the fresh node
+```
+
+The lambda carries the guard and can run more than once. An owner built before the property existed keeps the per-field behaviour.
+
 **Don't** post `DataChangeRequest` / `PatchDataRequest` yourself for MeshNode writes — those are the internal plumbing `stream.Update` rides on, not an application surface. (Blazor views bind via `Hub.GetMeshNodeStream(path)` — the same shared cache handle — and push edits back through it; see [Data Binding](/Doc/GUI/DataBinding).)
 
 ---
@@ -1598,7 +1639,7 @@ code did not follow, and #1270 removed both.
 
 `MeshOperationOptions.Timeout` itself is real and stays — it is applied **server-side** by
 `HandleDeleteNodeRequest` (and `HandleValidateDeleteRequest`), which own the fan-out they bound.
-Tune it with `WithMeshOperationTimeout`.
+Tune it once for the whole mesh with `MeshBuilder.WithMeshOperationTimeout`.
 
 🚨 **Do not "restore" the client-side ceiling.** A timeout on the CALLER's side of a mesh write
 cancels nothing — the create is still running in the mesh — so the operation's continuation

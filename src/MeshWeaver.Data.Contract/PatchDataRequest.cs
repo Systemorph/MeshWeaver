@@ -29,6 +29,18 @@ public record PatchDataRequest(WorkspaceReference Reference, RawJson Patch)
     /// See <c>MeshNodePatchMerge</c>.
     /// </summary>
     public RawJson? BaseValues { get; init; }
+
+    /// <summary>
+    /// The patch is ONE decision: when the owner refuses any of its fields (a conflict against
+    /// <see cref="BaseValues"/>), it commits none of them and answers
+    /// <see cref="MeshNodeErrorCode.Conflict"/>, so the writer decides again on fresh state.
+    /// <para>The default (<c>false</c>) keeps the fields that did not conflict. That is right for
+    /// independent fields and wrong for a guarded transition: a revoked invitation must not keep the
+    /// acceptance time of the acceptance the owner refused (MeshWeaver#9586). An owner built before
+    /// this member ignores it and keeps the default behaviour. Without <see cref="BaseValues"/>
+    /// nothing is ever refused, so the member has no effect.</para>
+    /// </summary>
+    public bool AllOrNothing { get; init; }
 }
 
 /// <summary>

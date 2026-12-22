@@ -73,15 +73,13 @@ public class StalledPolicyReadFailsClosedTest(ITestOutputHelper output) : Monoli
             .AddRowLevelSecurity()
             .AddGraph()
             .AddSpaceType()
-            // 🚨 The ladder is registered at MESH level, beside the provider — never through
-            // ConfigureHub(c => c.WithMeshOperationTimeout(…)). The fan-in under test is the
-            // mesh-singleton IMeshQueryCore, built from the mesh's root provider, which cannot see a
-            // registration made on the mesh HUB's own services: configured that way the fan-in kept
-            // the DEFAULT rung, the stall terminal fired at 15 s instead of 500 ms, and this test
-            // passed only by sitting the production bound out on the wall clock (15 s per run).
-            .ConfigureServices(services => services
-                .AddSingleton<IMeshQueryProvider>(provider)
-                .AddSingleton(new MeshOperationOptions { Timeout = ShortLadder }))
+            // 🚨 The ladder is configured on the MESH. The fan-in under test is the mesh-singleton
+            // IMeshQueryCore, built from the mesh's provider, which cannot see a value registered on
+            // a hub's own services: configured that way the fan-in kept the DEFAULT rung and the
+            // stall terminal fired at 15 s instead of 500 ms (#9201). The assertion on the terminal's
+            // own bound below is what fails then.
+            .WithMeshOperationTimeout(ShortLadder)
+            .ConfigureServices(services => services.AddSingleton<IMeshQueryProvider>(provider))
             .ConfigureHub(c => c
                 .WithQuiesceTimeout(TestQuiesceTimeout)
                 .WithRequestTimeout(TimeSpan.FromSeconds(60)));

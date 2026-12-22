@@ -169,7 +169,25 @@ public static class MeshExtensions
     /// is derived from it and contracts strictly, so the innermost level is always the one that
     /// fires. See <see cref="MeshOperationOptions"/> for the ladder and why equal-by-coincidence
     /// budgets were issue #1198.</para>
+    ///
+    /// <para>It is a setting of the MESH: registered in the services every hub and the mesh-wide query
+    /// fan-in resolve from, so all of them read the same ladder.</para>
     /// </summary>
+    /// <param name="builder">The mesh being built.</param>
+    /// <param name="timeout">The bound of a whole mesh operation; at least 1 ms.</param>
+    public static MeshBuilder WithMeshOperationTimeout(this MeshBuilder builder, TimeSpan timeout)
+        => builder.ConfigureServices(services =>
+            services.AddSingleton(new MeshOperationOptions { Timeout = timeout }));
+
+    /// <summary>
+    /// The timeout on ONE hub's own services. The mesh-wide query fan-in is built from the mesh's
+    /// services and cannot see it, so the innermost rung keeps its default of 15 s and the ladder is
+    /// no longer one ladder (MeshWeaver#9201).
+    /// </summary>
+    /// <param name="config">The hub configuration.</param>
+    /// <param name="timeout">The bound of a whole mesh operation; at least 1 ms.</param>
+    [Obsolete("Configure the mesh, not a hub: builder.WithMeshOperationTimeout(timeout). "
+              + "The query fan-in cannot see a hub-level value.")]
     public static MessageHubConfiguration WithMeshOperationTimeout(
         this MessageHubConfiguration config, TimeSpan timeout)
         => config.WithServices(services =>

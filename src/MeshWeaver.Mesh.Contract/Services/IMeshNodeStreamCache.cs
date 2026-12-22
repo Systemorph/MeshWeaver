@@ -89,6 +89,19 @@ public interface IMeshNodeStreamCache
         JsonSerializerOptions options);
 
     /// <summary>
+    /// <see cref="Update(string, Func{MeshNode, MeshNode}, JsonSerializerOptions)"/> as one decision:
+    /// when the owner refuses one field it commits none, and <paramref name="update"/> runs again on
+    /// the fresh node (<c>MeshNodeStreamHandle.UpdateAtomic</c>). An implementation that cannot carry
+    /// the condition faults rather than writing without it.
+    /// </summary>
+    IObservable<MeshNode> UpdateAtomic(
+        string path,
+        System.Func<MeshNode, MeshNode> update,
+        JsonSerializerOptions options)
+        => System.Reactive.Linq.Observable.Throw<MeshNode>(new NotSupportedException(
+            $"{GetType().Name} does not carry an all-or-nothing update"));
+
+    /// <summary>
     /// 🚨 OVERWRITE — assert the full authoritative state of the node at
     /// <paramref name="path"/>, DECOUPLED from the merge-sync protocol: the complete
     /// <paramref name="node"/> lands on the owning hub as a <see cref="MeshWeaver.Data.ChangeType.Full"/>

@@ -2,7 +2,8 @@ namespace MeshWeaver.Mesh.Services;
 
 /// <summary>
 /// Options governing mesh-level persistence operations (create, update, delete, move).
-/// Registered as a singleton via <c>MeshExtensions.WithMeshOperationTimeout</c>.
+/// Registered in the mesh's services via <c>MeshBuilder.WithMeshOperationTimeout</c>, where every hub
+/// and the mesh-wide query fan-in read the same instance.
 ///
 /// <para>🚨 <b>This type owns the whole BUDGET LADDER, and it is the only place a mesh-operation
 /// bound may be configured.</b> A bound nested inside another bound has to be able to fire FIRST —
