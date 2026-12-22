@@ -231,6 +231,13 @@ stays. Hubs that are already up are not moved. Pod-bound grains stay local. It i
 placement filter, because a filter is part of the cluster manifest, which silos of two builds share
 during a roll.
 
+Placement is only half of it. Orleans asks a director only for a message that names no silo. A message
+addressed to the draining silo from a stale directory entry (the hub there has just ended, and the sender
+still remembers it) creates the missing activation on that silo directly. `MessageHubGrain.OnActivateAsync`
+therefore applies the same rule: an activation that begins on a draining silo hands its address to the
+silo that stays before it serves anything, and Orleans forwards the waiting messages. With no such silo
+it is built where it is.
+
 Remaining limit: pods that SIGTERM together without a `preStop` drain announce nothing. There the
 hop is bounded and loud, as before.
 
