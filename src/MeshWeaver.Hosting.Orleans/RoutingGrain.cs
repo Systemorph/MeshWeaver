@@ -1299,7 +1299,13 @@ internal class RoutingGrain(
         // delivery.Package(...), so by the time a route fails the payload is ALWAYS RawJson and the
         // CLR-type test this guard used to make could not match on any routed delivery (#1485).
         if (!delivery.MayAnswer())
+        {
+            // A heartbeat is never NACKed, but the stream it names has no owner any more: say so, or its
+            // holder beats on the missing address for as long as it holds the stream.
+            if (nodeAbsent)
+                GoneOwnerHeartbeat.AnnounceEnd(meshHub, delivery);
             return;
+        }
         // 🚨 The NACK must not BE the thing it is reporting. DeliveryFailure embeds the ORIGINAL
         // delivery — payload included — and this NACK travels the SAME memory stream, so a failure
         // report about an oversized message is itself an oversized message and dies at exactly the
