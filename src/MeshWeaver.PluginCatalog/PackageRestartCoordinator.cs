@@ -329,6 +329,20 @@ public static class PackageRestartCoordinator
                         });
                         lines.Add($"{retried} retried (attempt {faulted.Attempt + 1}) — covering {string.Join(", ", faulted.Covers)}");
                     }
+                    // In flight past the budget: the lane's answer was never recorded, not even by the
+                    // last attempt. Ended here, so it holds back no later restart; the lane is not asked again.
+                    else if (fact.Dispatch is { } overdue && dispatches.GetValueOrDefault(overdue) is { } unrecorded
+                             && AnswerOverdue(unrecorded, fact.At))
+                    {
+                        dispatches = dispatches.SetItem(overdue, unrecorded with
+                        {
+                            State = PackageRestartDispatchState.Interrupted,
+                            CompletedAt = now,
+                            Detail = $"the restart lane's answer was not recorded within {PendingBudget} — the restart may have been "
+                                     + "taken; a restart is asked at most once, so it is not asked again",
+                        });
+                        lines.Add($"{overdue} (attempt {unrecorded.Attempt}) interrupted — its answer was never recorded; never dispatched again");
+                    }
                     break;
                 default:
                     lines.Add($"ignored the fact '{key}': kind '{fact.Kind}' is not one this coordinator knows, or it names no request or module");
@@ -397,8 +411,16 @@ public static class PackageRestartCoordinator
 
     /// <summary>The lane answered dispatch <paramref name="id"/>: its structured outcome is recorded and
     /// the next decision taken — in ONE update. Only the activation that dispatched it records it. Pure.</summary>
+    /// <param name="node">The coordinator node as the owner holds it.</param>
+    /// <param name="id">The dispatch.</param>
+    /// <param name="outcome">The restart lane's answer.</param>
+    /// <param name="options">The hub's serializer options.</param>
+    /// <param name="now">The decision time.</param>
+    /// <param name="activation">The recording activation's token.</param>
+    /// <param name="undecided">Set when that one update failed for good: the answer is recorded with the
+    /// reason and NO next decision — a dispatch left in flight would hold back every later restart.</param>
     internal static MeshNode Complete(MeshNode node, string id, ModuleRestartOutcome outcome, JsonSerializerOptions options,
-        DateTimeOffset now, string activation)
+        DateTimeOffset now, string activation, Exception? undecided = null)
     {
         var state = node.ContentAs<PackageRestartCoordinatorState>(options);
         if (state?.Dispatches?.GetValueOrDefault(id) is not { State: PackageRestartDispatchState.Dispatching } dispatch
@@ -420,9 +442,27 @@ public static class PackageRestartCoordinator
             FaultedAt = faulted ? now : null,
             CompletedAt = faulted ? null : now,
         });
+        if (undecided is not null)
+        {
+            lines.Add($"the next restart was not decided: {undecided.Message} — the next request or reconcile pass decides it");
+            return With(node, state, state.Members ?? ImmutableDictionary<string, PackageRestartMember>.Empty, dispatches, lines, now);
+        }
         var (members, decided, count) = Decide(state.Members ?? ImmutableDictionary<string, PackageRestartMember>.Empty,
             dispatches, state.DispatchCount, now, activation, lines);
         return With(node, state with { DispatchCount = count }, members, decided, lines, now);
+    }
+
+    /// <summary>The owner could not fold the pending facts (<see cref="BoundedOwnerWrite"/>): the reason goes
+    /// in the log a person reads on this node. The facts STAY — each is a restart somebody needs — for the
+    /// next fact, the reconcile pass (<see cref="RetryFaulted"/>) or the next activation. Pure.</summary>
+    internal static MeshNode GiveUp(MeshNode node, Exception fault, JsonSerializerOptions options, DateTimeOffset now)
+    {
+        var state = node.ContentAs<PackageRestartCoordinatorState>(options) ?? new PackageRestartCoordinatorState();
+        var lines = ImmutableList.CreateBuilder<string>();
+        lines.Add($"{state.Facts?.Count ?? 0} stated fact(s) could not be taken in: {fault.Message} — no restart was decided for them; "
+                  + "the next request, reconcile pass or start of this instance tries again");
+        return With(node, state, state.Members ?? ImmutableDictionary<string, PackageRestartMember>.Empty,
+            state.Dispatches ?? ImmutableDictionary<string, PackageRestartDispatch>.Empty, lines, now);
     }
 
     private static MeshNode With(MeshNode node, PackageRestartCoordinatorState state,
@@ -490,6 +530,25 @@ public static class PackageRestartCoordinator
         var executions = new CompositeDisposable();
         hub.RegisterForDisposal(executions);
         var started = ImmutableHashSet<string>.Empty;
+        // 🚨 The fold is its own watcher, bounded and never faulting (InstallRecordGate.Arm, the same
+        // shape): an unchanged set of facts never wakes it again, so a fold that failed is retried there.
+        hub.RegisterForDisposal(ActivityControlPlaneExtensions.SubscribeHubWatcher(
+            hub,
+            () => workspace.GetMeshNodeStream()
+                .Where(node => string.Equals(node?.CreatedBy, WellKnownUsers.System, StringComparison.OrdinalIgnoreCase))
+                .Select(node => Head(node, options, activation))
+                .DistinctUntilChanged(head => (head.Facts, head.Foreign))
+                .Where(head => head.Facts.Length > 0 || head.Foreign)
+                .Select(_ => BoundedOwnerWrite.Run(hub,
+                    access.RunAsSystem(() => workspace.GetMeshNodeStream()
+                        .Update(node => Fold(node, options, DateTimeOffset.UtcNow, activation))),
+                    ex => access.RunAsSystem(() => workspace.GetMeshNodeStream()
+                        .Update(node => GiveUp(node, ex, options, DateTimeOffset.UtcNow))),
+                    "folding the restart facts", logger))
+                .Switch(),
+            _ => { },
+            logger,
+            "package restart coordinator fold"));
         hub.RegisterForDisposal(ActivityControlPlaneExtensions.SubscribeHubWatcher(
             hub,
             () => workspace.GetMeshNodeStream()
@@ -505,10 +564,6 @@ public static class PackageRestartCoordinator
                         Path, x.Node.CreatedBy);
                     return;
                 }
-                if (x.Head.Facts.Length > 0 || x.Head.Foreign)
-                    access.RunAsSystem(() => workspace.GetMeshNodeStream()
-                            .Update(node => Fold(node, options, DateTimeOffset.UtcNow, activation)))
-                        .Subscribe(_ => { }, ex => logger?.LogWarning(ex, "[RestartCoordinator] folding the facts on {Path} failed", Path));
                 if (x.Head.Mine is { } attempt && ImmutableInterlocked.Update(ref started, s => s.Add(attempt)))
                 {
                     var id = attempt[..attempt.LastIndexOf('#')];
@@ -553,10 +608,13 @@ public static class PackageRestartCoordinator
                             .Catch((Exception ex) => Observable.Return(new ModuleRestartOutcome(ModuleRestartKinds.Faulted,
                                 $"the restart request faulted: {ex.Message}")));
                 })
-                .SelectMany(outcome => access.RunAsSystem(() => workspace.GetMeshNodeStream()
-                        .Update(node => Complete(node, id, outcome, options, DateTimeOffset.UtcNow, activation)))
-                    .Take(1))
-                .Select(_ => Unit.Default));
+                // Only the RECORDING is retried; the lane was asked and is never asked again.
+                .SelectMany(outcome => BoundedOwnerWrite.Run(hub,
+                    access.RunAsSystem(() => workspace.GetMeshNodeStream()
+                        .Update(node => Complete(node, id, outcome, options, DateTimeOffset.UtcNow, activation))),
+                    ex => access.RunAsSystem(() => workspace.GetMeshNodeStream()
+                        .Update(node => Complete(node, id, outcome, options, DateTimeOffset.UtcNow, activation, undecided: ex))),
+                    $"recording the restart lane's answer to {id}", logger)));
     }
 
     // ── Writer side ─────────────────────────────────────────────────────────────────────────
@@ -641,6 +699,11 @@ public static class PackageRestartCoordinator
             ? state.Dispatches?.GetValueOrDefault(by)
             : null;
 
+    /// <summary>A dispatch still in flight <see cref="PendingBudget"/> after it was decided: its answer was
+    /// never recorded. Pure.</summary>
+    internal static bool AnswerOverdue(PackageRestartDispatch dispatch, DateTimeOffset now) =>
+        dispatch.State == PackageRestartDispatchState.Dispatching && now - dispatch.RequestedAt >= PendingBudget;
+
     /// <summary>When a <see cref="PackageRestartDispatchState.Faulted"/> dispatch is next due — pure:
     /// <c>FaultedAt + unit × 2^min(Attempt − 1, MaxBackoffDoublings)</c>. Null for any other state.</summary>
     /// <param name="dispatch">The dispatch.</param>
@@ -660,7 +723,8 @@ public static class PackageRestartCoordinator
     /// <see cref="PackageRestartFactKind.Retry"/> for every faulted dispatch whose
     /// <see cref="RetryDueAt"/> has come — phase 1 of the requests it covers is NOT repeated — and a
     /// bare <see cref="PackageRestartFactKind.Retry"/> when a ready member waits only on pending ones
-    /// older than <see cref="PendingBudget"/>. Emits the dispatch ids it retried, once; never faults.
+    /// older than <see cref="PendingBudget"/> or on nothing, or a stated fact is older than that. It names
+    /// a dispatch whose answer is that overdue too, which ends it without asking the lane again. Emits the dispatch ids it retried, once; never faults.
     /// </summary>
     /// <param name="hub">Any surviving hub of the mesh.</param>
     /// <param name="unit">The backoff unit.</param>
@@ -688,11 +752,19 @@ public static class PackageRestartCoordinator
                             .Order(StringComparer.Ordinal)
                             .ToImmutableList();
                         var members = state?.Members ?? ImmutableDictionary<string, PackageRestartMember>.Empty;
-                        var staleOnly = members.Values.Any(m => m.State == PackageRestartMemberState.Ready)
-                                        && members.Values.Any(m => m.State == PackageRestartMemberState.Pending)
+                        // A ready member no dispatch covers, with none in flight, waits only on pending
+                        // members gone stale, or on a decision that could not be written. Facts still
+                        // here after the pending budget are ones the owner gave up on.
+                        var staleOnly = (state?.Facts ?? ImmutableDictionary<string, PackageRestartFact>.Empty).Values
+                                            .Any(f => now - f.At >= PendingBudget)
+                                        || (members.Values.Any(m => m.State == PackageRestartMemberState.Ready)
+                                        && (state?.Dispatches ?? ImmutableDictionary<string, PackageRestartDispatch>.Empty).Values
+                                            .All(d => d.State != PackageRestartDispatchState.Dispatching)
                                         && members.Values.Where(m => m.State == PackageRestartMemberState.Pending)
-                                            .All(m => now - m.At >= PendingBudget);
-                        var facts = due.Select(id => (string?)id).ToImmutableList();
+                                            .All(m => now - m.At >= PendingBudget));
+                        var overdue = (state?.Dispatches ?? ImmutableDictionary<string, PackageRestartDispatch>.Empty).Values
+                            .Where(d => AnswerOverdue(d, now)).Select(d => d.Id);
+                        var facts = due.Concat(overdue).Select(id => (string?)id).ToImmutableList();
                         if (staleOnly)
                             facts = facts.Add(null);
                         return facts.ToObservable()

@@ -802,6 +802,12 @@ public record PackageManifest
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ImmutableDictionary<string, PackageRecordFactOutcome>? FactOutcomes { get; init; }
 
+    /// <summary>Install-record only: why the record's own hub gave up on applying the facts stated on it
+    /// (<see cref="InstallRecordGate"/>), and when. Written ONLY by that hub; cleared by its next
+    /// successful fold.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PackageRecordOwnerFault? OwnerFault { get; init; }
+
     /// <summary>
     /// 🚨 Install-record only: the module operations (landings, the uninstall's removal) the record's
     /// OWN hub executes one at a time, keyed by the fact key their writer stated them under — set and
