@@ -170,6 +170,12 @@ on:
           decides bake_only.
         type: boolean
         default: false
+      renumbered:
+        description: >-
+          Set by this workflow only. How often this delivery already took a new number because a
+          higher-numbered run chose its commit first (MeshWeaver#9936, `cd-overtaken.py`).
+        type: string
+        default: "0"
       arm_override:
         description: >-
           ONE-PROMOTION-GATE OVERRIDE (policy `one-promotion-gate`, Doc/Architecture/OnePromotionGate).
@@ -769,7 +775,9 @@ jobs:
       # The platform MAJOR of the line, read from PlatformVersion at the line's commit (`line`). Every "newest armed/promoted set" selection keys on it, because the lines share one run
       # counter: without it the first 4.x set would be "newest" for the v3 line on every tick.
       major: ${{ needs.line.outputs.major }}
-      publish: ${{ steps.decide.outputs.publish }}
+      # An overtaken run publishes nothing under its own number (the `number` step, MeshWeaver#9936).
+      publish: ${{ steps.number.outputs.overtaken_by != '' && 'false' || steps.decide.outputs.publish }}
+      overtaken_by: ${{ steps.number.outputs.overtaken_by }}
       sha: ${{ steps.target.outputs.sha }}
       short_sha: ${{ steps.target.outputs.short_sha }}
       staging_tag: ${{ steps.target.outputs.staging_tag }}
@@ -1746,6 +1754,30 @@ jobs:
             "🔁 **CD reconcile attempt $n/$MAX_ATTEMPTS for \`$SHORT\`** ([run]($RUN_URL))." \
             "main's HEAD is missing part of its image set in ACR (that run's annotations name which repositories), so this run is publishing the full set for \`$SHORT\`. The commit whose CD run originally failed is NOT re-published — it is superseded by HEAD on purpose: the version tag comes from the BUILDING run's number, so re-publishing older code would mint a higher \`-ci.<n>\` for it and roll every install backwards.")"
           decision true "🔁 reconcile attempt $n/$MAX_ATTEMPTS — publishing the full image set for \`$SHORT\`"
+
+      # ── MAY THIS RUN STILL PUBLISH UNDER ITS NUMBER? (MeshWeaver#9936) ──────────────────────
+      # The number was fixed when this run was CREATED; its commit was chosen when this job STARTED.
+      # If a higher-numbered run in another lane chose its commit in between, publishing here would
+      # put newer code under a lower number, and every consumer takes the highest. So this run
+      # publishes nothing and `delivery-verdict` dispatches a fresh run with a fresh number.
+      # The rule, its bound and its failure answers: `.github/scripts/cd-overtaken.py`.
+      # Manual: Doc/Architecture/SetNumbersFollowCommitOrder.
+      - name: "Did a higher-numbered run choose its commit first?"
+        id: number
+        if: steps.decide.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINE: ${{ needs.line.outputs.line }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RENUMBERED: ${{ inputs.renumbered || '0' }}
+        run: |
+          set -euo pipefail
+          answer=$(python3 .github/scripts/cd-overtaken.py --run-number "$RUN_NUMBER" --run-id "$RUN_ID" --line "$LINE" --renumbered "$RENUMBERED")
+          printf '%s\n' "$answer"
+          printf '%s\n' "$answer" | tail -1 >> "$GITHUB_OUTPUT"
+          by=$(printf '%s\n' "$answer" | tail -1 | cut -d= -f2)
+          [ -z "$by" ] || echo "### 🔢 Not publishing under $RUN_NUMBER: run $by chose its commit first. A fresh run takes over with a new number." >> "$GITHUB_STEP_SUMMARY"
 
       # ── Which RELEASE is the already-promoted set? (bake-only reconcile only) ──────────────
       # 🚨 MOVED HERE FROM `publish-bake`'s `release` step (MeshWeaver#4539), and the move is the
@@ -5877,6 +5909,29 @@ jobs:
       checks: read
       actions: write
     steps:
+      # 🔢 THE OVERTAKEN RUN'S DELIVERY, UNDER A NEW NUMBER (MeshWeaver#9936). The gate declined because
+      # a higher-numbered run chose its commit first. The fresh run resolves the newest green commit
+      # itself and carries the `rebuild` request on. Dispatched HERE, in one of the last jobs, so the
+      # lane is free again within a minute and the fresh run is not overtaken while it waits. A
+      # refused dispatch is RED: nothing else is certain to deliver what this run declined.
+      - name: Hand an overtaken delivery to a fresh run with a new number
+        id: renumber
+        if: needs.gate.outputs.overtaken_by != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          LINE: ${{ needs.gate.outputs.line }}
+          SHORT: ${{ needs.gate.outputs.short_sha }}
+          OVERTAKEN_BY: ${{ needs.gate.outputs.overtaken_by }}
+          REBUILD: ${{ inputs.rebuild == true }}
+          RENUMBERED: ${{ inputs.renumbered || '0' }}
+        run: |
+          set -euo pipefail
+          if ! gh workflow run main-cd.yml --repo "$REPO" --ref "$LINE" -f rebuild="$REBUILD" -f renumbered="$((RENUMBERED + 1))"; then
+            echo "::error::run $OVERTAKEN_BY chose its commit before this run, so this run did not publish \`$SHORT\` under its lower number, and the dispatch of the fresh run that should publish it FAILED. Dispatch main-cd.yml on $LINE by hand (rebuild=$REBUILD)."
+            exit 1
+          fi
+          echo "dispatched a fresh run of main-cd.yml on $LINE (rebuild=$REBUILD); it publishes the newest green commit under a new number"
       - name: A green, incomplete main must never end a reconcile unpublished
         id: verdict
         env:
@@ -5913,6 +5968,7 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           WORKFLOW_NAME: ${{ github.workflow }}
+          OVERTAKEN_BY: ${{ needs.gate.outputs.overtaken_by }}
         run: |
           set -euo pipefail
           echo "gate=$GATE_RESULT reason=$REASON publish=$PUBLISH complete=$COMPLETE delivered=${DELIVERED:-} delivered_by=${DELIVERED_BY:-} green=$GREEN sha=$SHORT"
@@ -5944,6 +6000,14 @@ jobs:
             # success here is the failure mode, not the safe default.
             echo "::error::the delivery gate produced NO verdict (gate=${GATE_RESULT}, event=${GITHUB_EVENT_NAME}, upstream='${UPSTREAM_EVENT}' on '${UPSTREAM_BRANCH}'), so this run cannot say whether delivery was due. Refusing to report success on an unevaluated gate — a CD run that checked nothing must never be indistinguishable from one that delivered."
             exit 1
+          fi
+
+          # The gate declined because a higher-numbered run chose its commit first, and the
+          # `renumber` step above has dispatched the run that publishes instead (it reds if it could
+          # not, and then this step never runs). That is a delivery handed on, not a stuck one.
+          if [ -n "${OVERTAKEN_BY:-}" ]; then
+            echo "🔢 \`$SHORT\` was not published under this run's number: run $OVERTAKEN_BY chose its commit first, and a fresh run has been dispatched (MeshWeaver#9936)."
+            exit 0
           fi
 
           # 🚨 A COMMIT DELIVERED BY ANOTHER SET IS NOT STUCK (MeshWeaver#8066). Policy
@@ -6175,6 +6239,7 @@ jobs:
           GATE_RESULT: ${{ needs.gate.result }}
           PROMOTE_RESULT: ${{ needs.promote.result }}
           DELIVERED_BY: ${{ needs.gate.outputs.delivered_by }}
+          OVERTAKEN_BY: ${{ needs.gate.outputs.overtaken_by }}
           # The third verdict (MeshWeaver#3513). Empty unless the step above found a live
           # publication on this commit — so this is a POSITIVE finding, never a default.
           DEFERRED_TO: ${{ steps.verdict.outputs.deferred_to }}
@@ -6193,6 +6258,8 @@ jobs:
           # IS publishing it is the whole content of MeshWeaver#3513's third verdict.
           elif [ -n "$DEFERRED_TO" ]; then
             echo "### ⏳ DEFERRED for \`${SHORT}\` — run [${DEFERRED_TO}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${DEFERRED_TO}) is \`${DEFERRED_STATUS}\` on this commit since ${DEFERRED_SINCE}. The image set is incomplete because that publication is still creating it — a correct no-op, not a stuck delivery (#3513)." >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$OVERTAKEN_BY" ]; then
+            echo "### 🔢 RENUMBERED: \`${SHORT}\` was not published here, because run ${OVERTAKEN_BY} chose its commit first; a fresh run delivers it (#9936)" >> "$GITHUB_STEP_SUMMARY"
           elif [ "$PUBLISH" = "true" ] && [ "$PROMOTE_RESULT" = "success" ]; then
             echo "### ✅ PUBLISHED an image set for \`${SHORT}\` (reason: ${REASON})" >> "$GITHUB_STEP_SUMMARY"
           elif [ "$PUBLISH" = "true" ]; then
@@ -6294,6 +6361,7 @@ jobs:
           # the body because the body may carry no `${{ }}` — `test-cd-steps.py` extracts this step
           # by its `id:` and refuses a body it would have to rewrite.
           HANDOFF_ELIGIBLE: ${{ github.event_name != 'workflow_dispatch' }}
+          OVERTAKEN_BY: ${{ needs.gate.outputs.overtaken_by }}
         run: |
           set -euo pipefail
           say() { echo "$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; }
@@ -6303,6 +6371,11 @@ jobs:
           # held the delivery lane and is leaving nothing behind.
           if [ -z "${SHA:-}" ]; then
             echo "no target commit — this run never held the delivery lane, so it hands nothing on."
+            exit 0
+          fi
+          # An overtaken run hands on in the `renumber` step; a second dispatch would be a duplicate.
+          if [ -n "${OVERTAKEN_BY:-}" ]; then
+            echo "this run was overtaken by $OVERTAKEN_BY: the \`renumber\` step owns its hand-over."
             exit 0
           fi
           if [ "$HANDOFF_ELIGIBLE" != "true" ]; then

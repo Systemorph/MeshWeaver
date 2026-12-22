@@ -63,6 +63,10 @@ ATTEMPTED_STEP_ID = "attempted"
 # The step that discharges a deferral instead of promising one (MeshWeaver#4652): when a run lets
 # go of the delivery lane it asks whether main's HEAD still has a publisher, and creates one if not.
 HANDOFF_STEP_ID = "handoff"
+# A run whose number was overtaken while it waited publishes nothing (`number`, in the gate) and hands
+# its delivery to a fresh run (`renumber`, in delivery-verdict) — MeshWeaver#9936.
+NUMBER_STEP_ID = "number"
+RENUMBER_STEP_ID = "renumber"
 # The ONE answer to "which image set delivers this commit?" (MeshWeaver#8066), read by `decide`,
 # `verdict` and `handoff` alike.
 DELIVERED_BY_STEP_ID = "delivered_by"
@@ -1029,6 +1033,55 @@ def run_verdict_cases(root, case) -> None:
 
 
 # ── the HEAL step: the one that told a human to close an issue and then never closed one ─────
+def run_overtaken_cases(root, case) -> None:
+    """MeshWeaver#9936: newer code never goes out under a lower number. `cd-overtaken.py --self-test`
+    proves the rule; these cases prove that the steps around it act on the answer."""
+    number = extract_step(root, NUMBER_STEP_ID)
+    renumber = extract_step(root, RENUMBER_STEP_ID)
+    ask = {"RUN_NUMBER": "16524", "RUN_ID": "1", "RENUMBERED": "0", "GH_TOKEN": ""}
+    for answer in ("16527", ""):
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / ".github/scripts/cd-overtaken.py"
+            script.parent.mkdir(parents=True)
+            script.write_text(f"print('a reason')\nprint('overtaken_by={answer}')\n")
+            rc, log, outputs = run_step(number, ask, None, cwd=td)
+        case(f"the gate relays the answer {answer!r} as its output, and reports it only when overtaken",
+             rc == 0 and outputs == f"overtaken_by={answer}\n" and ("Not publishing" in log) == bool(answer),
+             f"rc={rc} out={outputs!r} log={log}")
+    rc, log, outputs = run_step(number, {**ask, "GH_RUNS_FAIL": "1"}, None, cwd=str(root))
+    case("the REAL script with an unreadable run list publishes, with a warning",
+         rc == 0 and outputs == "overtaken_by=\n" and "::warning::" in log, f"rc={rc} out={outputs!r} log={log}")
+
+    base = {"SHORT": "81e9d62", "OVERTAKEN_BY": "16527", "REBUILD": "true", "RENUMBERED": "1", "GH_TOKEN": ""}
+    calls: list[str] = []
+    rc, log, _ = run_step(renumber, {**base, "LINE": "main3"}, None, calls_out=calls)
+    case("an overtaken delivery is dispatched on its own line, keeping `rebuild` and counting the hop",
+         rc == 0 and len(calls) == 1 and "workflow run main-cd.yml" in calls[0] and "--ref main3 " in calls[0]
+         and "rebuild=true" in calls[0] and "renumbered=2" in calls[0], f"rc={rc} calls={calls} log={log}")
+    rc, log, _ = run_step(renumber, {**base, "GH_DISPATCH_FAIL": "1"}, None)
+    case("...and a refused dispatch is RED", rc != 0 and "::error::" in log, f"rc={rc} log={log}")
+
+    # Without OVERTAKEN_BY both of these act: the verdict goes red, the handoff dispatches.
+    stuck = {"REASON": "reconcile", "PUBLISH": "false", "COMPLETE": "false", "GREEN": "true",
+             "CONCLUSION": "completed/success", "SHA": SHA_7962, "SHORT": "6577052", "GATE_RESULT": "success",
+             "UPSTREAM_EVENT": "", "UPSTREAM_BRANCH": "", "GITHUB_EVENT_NAME": "schedule", "GH_TOKEN": ""}
+    me = wf_run(1000, "in_progress", "2026-12-22T13:34:43Z")
+    owed = {"SHA": "b" * 40, "PUBLISH": "false", "COMPLETE": "false", "PROMOTE_RESULT": "skipped",
+            "DELIVERY_LEGS": "skipped", "HANDOFF_ELIGIBLE": "true", "WORKFLOW_FILE": "main-cd.yml",
+            "GH_TOKEN": "", "GH_TIP_RESULT": "a" * 40}
+    green = [{"name": "Consolidate test results", "status": "completed", "conclusion": "success",
+              "started_at": "2026-12-22T13:00:00Z"}]
+    for by in ("", "16527"):
+        rc, log, _ = run_step(extract_step(root, VERDICT_STEP_ID), {**stuck, "OVERTAKEN_BY": by}, None, runs=[me])
+        case(f"verdict, overtaken_by={by!r}: a handed-on delivery is green, an unpublished one stays red",
+             (rc == 0) == bool(by), f"rc={rc} log={log}")
+        calls = []
+        rc, log, _ = run_step(extract_step(root, HANDOFF_STEP_ID), {**owed, "OVERTAKEN_BY": by}, None,
+                              runs=[me], checks=green, calls_out=calls)
+        case(f"handoff, overtaken_by={by!r}: an overtaken run is dispatched once, by `renumber` only",
+             rc == 0 and any("workflow run" in c for c in calls) == (not by), f"rc={rc} calls={calls} log={log}")
+
+
 def run_handoff_cases(root, case) -> None:
     """
     🚨 <b>MeshWeaver#4652 — the deferral nobody ever discharged.</b>
@@ -2819,6 +2872,10 @@ def main() -> int:
     print()
     print(f"── step `{HANDOFF_STEP_ID}` ──")
     run_handoff_cases(root, case)
+
+    print()
+    print(f"── steps `{NUMBER_STEP_ID}` and `{RENUMBER_STEP_ID}` ──")
+    run_overtaken_cases(root, case)
 
     print()
     print(f"── step `{HEAL_STEP_ID}` ──")

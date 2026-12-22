@@ -1,0 +1,110 @@
+---
+Name: Set Numbers Follow Commit Order
+Category: Architecture
+Description: A platform set's number is fixed when its delivery run is created, but its commit is chosen when the run starts, so a run that waited could publish newer code under a lower number. Who reads the number, what an inversion costs each of them, the options compared, and the rule that prevents it.
+Icon: <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h7"/><path d="M4 12h7"/><path d="M4 18h7"/><path d="M17 4v16"/><path d="m14 17 3 3 3-3"/></svg>
+---
+
+# Set Numbers Follow Commit Order
+
+A platform set is called `<major>.<minor>.<run>`, where `<run>` is the number of the `main-cd` run
+that built it ([Platform Versioning](../PlatformVersioning)). Everything that wants "the newest
+platform" takes the highest number. That is only right if a higher number never carries older code.
+
+**The rule:** a delivery run may publish under its number only while no higher-numbered run that is
+publishing chose its commit first. An overtaken run publishes nothing and hands its delivery to a
+fresh run, which gets a new number.
+
+## How the order inverted
+
+GitHub gives a run its number when the run is **created**. The run chooses its commit later, when its
+`gate` job **starts**. The push, reconcile and rebuild lanes queue separately, so a run can wait in
+its own lane while a run created after it starts in another.
+
+Measured on 2026-12-22 (UTC):
+
+| Set | Run created | Commit chosen | Commit | Promoted |
+|---|---|---|---|---|
+| 4.0.16524 | 13:20:08 | **13:34:43** | `81e9d6292e`, the newest | 13:56:35 |
+| 4.0.16525 | 13:24:50 | 13:25:07 | `bb8cec5fed`, an ancestor | 13:44:32 |
+| 4.0.16527 | 13:31:16 | 13:31:55 | `179ec5c5d7`, an ancestor | 13:49:57 |
+
+Run 16524 was a rebuild request that waited 14 minutes behind another rebuild. The next set with its
+commit was 4.0.16532, promoted at 14:31:22. Among the 221 sets promoted from 15690 to 16564, 16525
+and 16527 are the only ones that lack a commit a lower-numbered set has.
+
+The older check, `cd-superseded.py`, does not see this. It refuses a commit that is older than the
+newest **published** set. Here the older commits were published first, so nothing was superseded.
+
+## Who reads the number, and what an inversion costs
+
+| Reader | What it does | When the order is inverted |
+|---|---|---|
+| Platform resolver (`resolve-platform.py`) | takes the newest sealed set by run number | CI builds and tests against older core code. A change that needs the newer commit goes red although a set has it |
+| Floors (`derive-requires-floors.py`, and the package floors in MeshWeaver.Plugins) | name the first set that has an API, and treat every higher number as having it | the floor admits a set without the API. The two scripts that place floors are being fixed separately |
+| Module compatibility on an instance (`PlatformFloor`) | compares a module's floor with the running number | an instance on 16527 satisfies a floor of 16524 and loads a module whose API it does not have |
+| Hand-over to control (`arm-promoted-set.py control-first`) | announces a build unless control's repository already has a higher number | the newest code is not handed over. Measured: 16524 was tagged with `announce: false` because 16527 existed |
+| Arming the fleet (`arm-promoted-set.py select`) | arms the newest green set, never one at or below the last armed number | once the higher number is armed, the newer code can no longer be armed |
+| Self-update (`VersionSelect`, `PlatformReleaseOrder`) | rolls to the highest number above the running one | see below |
+| Never-backwards guards (line pointers, the roll lane) | refuse a lower number | they refuse the newer code and admit the older |
+| `publish-on-latest.py` in MeshWeaver.Plugins | asks whether main has published on the declared `latest` set, and compares majors only | it follows whatever `latest` names. It adds no error of its own |
+
+**Can an instance move to older code?** Yes, if the lower number finishes first: the instance takes
+it, then the higher number appears with older code, and every guard calls that an update. It stays
+there until the next set. That did not happen on 2026-12-22, because both older sets finished first.
+What happened is the milder half: the newest code was offered to nobody for about half an hour. Until
+16532 was promoted, the fleet gate offered none of the three sets, because it was waiting for
+control. Control itself was handed 16525 and 16527, not 16524.
+
+## Options compared
+
+| | 1. Take a new number when overtaken (chosen) | 2. Number from the commit's position on main | 3. Consumers order by commit ancestry |
+|---|---|---|---|
+| Overlapping runs | the overtaken run never publishes | correct by construction | correct |
+| Cancelled runs | a cancelled run has published nothing and is ignored | correct | correct |
+| Re-run of an old run | it finds the newer publisher and takes a new number | same commit, same number | correct |
+| Rebuild of the same commit | new number, as today | **breaks**: the same commit has one position, so a rebuild for new portal hosts would reuse a published version | two sets of one commit have no order |
+| Numbers already published | keeps the counter, so it cannot go backwards | **breaks** without an offset: main has about 4,000 first-parent commits and published numbers are above 16,500. The offset would have to hold for every line | not affected |
+| Build time | about 10 minutes more for an overtaken delivery, none for the others | none | none |
+| Reach | one check in `gate`, one dispatch in `delivery-verdict` | every place that maps a number to its run, in three repositories | every consumer, including instances already installed that have no access to the repository |
+
+A single queue for all lanes was also considered. It does not help by itself: a waiting run still
+holds its old number. It would also bring back lost rebuild requests, because GitHub keeps only one
+pending run per group ([The Continuous Delivery Contract](../ContinuousDeliveryContract)).
+
+## How it works
+
+1. **`gate` asks after it has decided to publish.** `cd-overtaken.py` lists the higher-numbered runs
+   of the same line. A run counts when its gate started earlier and it did not decline to publish. A
+   run that has not started has chosen nothing, so it does not count.
+2. **An overtaken run publishes nothing.** All image, promote and control jobs depend on the gate's
+   one `publish` output, so no half-published set can result.
+3. **`delivery-verdict` dispatches a fresh run**, with the same `rebuild` request. It does so in one
+   of the last jobs, so the lane is free again almost at once. If the dispatch is refused, the run is red.
+4. **The fresh run chooses the newest green commit itself.**
+
+No run waits for another run to succeed, and the highest-numbered run is never overtaken, so there
+is always one that publishes. A delivery changes its number at most three times; after that it
+publishes out of order with a warning. An unreadable run list also publishes, with a warning.
+
+Replayed on the 94 publishing runs between 16335 and 16569 (about 41 hours), the rule would have
+moved nine to a new number. Only 16524 was a real inversion; the other eight would have paid the
+delay for nothing. They cannot be told apart cheaply, because a run does not record which commit it chose
+until it is promoted.
+
+## What this does not cover
+
+A push run delivers the commit whose tests triggered it, not the newest one. If a lower-numbered run
+is already building a newer commit when such a push run starts, the push run still publishes older
+code under the higher number. `cd-superseded.py` catches it only once the newer set is published. In
+the same 94 runs a push run started eight times while a lower-numbered run was still publishing, and
+none of the eight produced an inversion. If one does, the same hand-over fits: a push run whose
+commit is behind the newest green commit gives its delivery to a fresh run.
+
+The rule applies to a line once that line's copy of `main-cd.yml` carries it. It is on `main` only.
+
+## See also
+
+- [The Continuous Delivery Contract](../ContinuousDeliveryContract)
+- [Platform Versioning](../PlatformVersioning)
+- [Major Lines Run Separately](../MajorLinesRunSeparately)
