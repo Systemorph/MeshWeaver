@@ -201,7 +201,7 @@ public class AForeignCellOutlivesTheRequestBudgetTest(ITestOutputHelper output) 
 
         // Exactly what the Python and Node workers post when a script ends.
         var access = Mesh.ServiceProvider.GetRequiredService<AccessService>();
-        await access.RunAsSystem(() => Mesh.Observe(
+        await access.RunAsSystem(() => RequestHub.Observe(
                 new PatchDataRequest(new MeshNodeReference(),
                     new RawJson("""{"content":{"status":"Succeeded","returnValue":42}}""")),
                 o => o.WithTarget(new Address(activity))))
