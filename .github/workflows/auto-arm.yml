@@ -157,11 +157,16 @@ jobs:
       # made a decision about THIS head, and taking it off left green pull requests unmerged
       # (MeshWeaver#9181). `--disarm-decision` keeps an arm whose latest `auto_merge_enabled` event is
       # strictly later than this push (`pull_request.updated_at` of the synchronize payload) on the
-      # head this push produced; every doubt, and every failed read, decides DISARM.
+      # head this push produced; every doubt, and every failed read, decides DISARM. So does a decision
+      # that could not RUN (no predicate, no interpreter, a crash): under `set -e` it used to end the
+      # step before `--disable-auto`, a red job with the arm still on (#9357).
       # Read with REST; `--disable-auto` is the GraphQL mutation, which has no REST form. Read back
       # afterwards: an exit code is the command's opinion, the pull request's `auto_merge` field is
       # the evidence.
+      # It runs even when Python's setup or the predicate's checkout failed: the job is red then, and the
+      # arm still comes off. Only without a token is there nothing it could do.
       - name: Disarm on a push the review has not seen yet
+        if: ${{ !cancelled() && steps.arm-token.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ steps.arm-token.outputs.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -170,14 +175,17 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          armed=$(gh api "repos/$REPO/pulls/$PR" --jq '.auto_merge != null')
-          if [ "$armed" != "true" ]; then
+          armed=$(gh api "repos/$REPO/pulls/$PR" --jq '.auto_merge != null') || armed=unread
+          if [ "$armed" = "false" ]; then
             echo "not armed — nothing to take off"
             exit 0
           fi
           out="$RUNNER_TEMP/disarm-decision.out"
-          GITHUB_OUTPUT="$out" python3 mw-core/.github/scripts/check-review-answered.py \
-            --repo "$REPO" --pr "$PR" --disarm-decision --pushed-at "$PUSHED_AT" --head-sha "$HEAD_SHA"
+          if ! GITHUB_OUTPUT="$out" python3 mw-core/.github/scripts/check-review-answered.py \
+            --repo "$REPO" --pr "$PR" --disarm-decision --pushed-at "$PUSHED_AT" --head-sha "$HEAD_SHA"; then
+            echo "::warning::the disarm decision did not run to its end — taking the arm off"
+            : > "$out"
+          fi
           if grep -qx 'disarm=false' "$out"; then
             echo "kept — the decision's reason is the line above and in the step summary"
             exit 0
