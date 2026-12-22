@@ -155,7 +155,7 @@ public static class OrleansServerRegistryExtensions
             // prefer-local director in THIS process only, which is what makes it safe in a cluster of
             // two builds — see the class remarks.
             services.AddKeyedSingleton<global::Orleans.Runtime.Placement.IPlacementDirector, DrainAwarePreferLocalPlacementDirector>(
-                new global::Orleans.Placement.PreferLocalPlacementAttribute().PlacementStrategy.GetType());
+                typeof(global::Orleans.Runtime.PreferLocalPlacement));
             // 🚨 Issue #5037. Placing a [StatelessWorker] (routing/default above all) must never wait
             // on a REMOTE directory partition for an answer that can only be "not registered" — see
             // StatelessWorkerGrainDirectoryResolver. Silo-only for the same reason as the two above:

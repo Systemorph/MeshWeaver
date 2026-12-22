@@ -56,7 +56,7 @@ internal sealed class DrainAwarePreferLocalPlacementDirector(
             var staying = compatible.Where(silo =>
                 !draining.Contains(silo) && !(drain.Begun && silo.Equals(context.LocalSilo)));
             var manifest = manifests.Current;
-            if (DrainHandOffTarget.Choose(target.GrainIdentity.Key.ToString()!, staying,
+            if (DrainHandOffTarget.Choose(target.GrainIdentity.Key.ToString(), staying,
                     silo => PlatformBuildGrainPropertyAttribute.BuildOf(manifest, silo, messageHub)) is { } survivor)
                 return Task.FromResult(survivor);
         }

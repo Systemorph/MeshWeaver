@@ -34,7 +34,7 @@ public class ADrainingSiloPlacesNewHubsElsewhereTest(TwoSiloCacheUpdateFixture f
         var siloA = DrainTestSteps.SiloServices(cluster, 0);
         var siloB = DrainTestSteps.SiloServices(cluster, 1);
         siloB.GetRequiredKeyedService<IPlacementDirector>(
-                new global::Orleans.Placement.PreferLocalPlacementAttribute().PlacementStrategy.GetType())
+                typeof(global::Orleans.Runtime.PreferLocalPlacement))
             .Should().BeOfType<DrainAwarePreferLocalPlacementDirector>("the silo runs the platform's director");
 
         var ns = $"drain-placement-{Guid.NewGuid():N}";
