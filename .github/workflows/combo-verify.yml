@@ -443,6 +443,14 @@ jobs:
           command -v az >/dev/null || curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
           bash .github/scripts/acr-login.sh
 
+      # 🚨 HERE, before the cache restore and the assembly: the login's assertion is accepted for about
+      # ten minutes and the lander reads the sealed publications later than that on the largest slot,
+      # which then verified nothing (2026-12-22, five runs). The script's header has the readings.
+      - name: Storage token, while the login's assertion is valid
+        env:
+          BAKE_PUBLISH_TARGETS: ${{ vars.BAKE_PUBLISH_TARGETS }}
+        run: bash .github/scripts/prime-storage-token.sh "$BAKE_PUBLISH_TARGETS"
+
       # The verifier the `build-verifier` job published for this run — downloaded, never rebuilt.
       - name: The verifier this run built once
         uses: actions/download-artifact@v8

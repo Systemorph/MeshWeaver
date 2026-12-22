@@ -1120,6 +1120,29 @@ What the lane does now:
    the composed root read-only at `/ext` and appends `--module /ext/modules/<Name>/<Name>.dll`, the
    same argv the node-repo gate lane builds.
 
+### The storage token is taken right after the login (2026-12-22)
+
+`azure/login` gives the Azure CLI a GitHub assertion that is accepted for about ten minutes. The CLI
+exchanges it for a token the first time a job touches a resource. The lander reads the sealed
+publications only after it has assembled the combo and pulled two images, which on the largest slot
+can take longer than that. The first storage read then fails, and so does every later one.
+
+Measured on that slot on 2026-12-22, as the time from the login to the step just before the first
+read of the share:
+
+| Time since the login | Runs | Outcome |
+|---|---|---|
+| 6 min 27 s to 9 min 37 s | 21 | every publication was read |
+| 9 min 57 s to 11 min 22 s | 5 | every read failed, and nothing was verified |
+
+The verify job therefore runs `prime-storage-token.sh` directly after the logins. The token is cached
+for the rest of the job. `check-combo-verify.py` fails when that step is missing or runs later.
+
+`compose-sealed-modules.sh` keeps three answers apart. *Present* composes. *Absent* is refused as "no
+SEALED publication". *Could not be read* is retried twice, and is then refused under its own message
+with the reason the CLI gave. It is never reported as an absent publication, because the remedy for
+an absent one is a republish, and that does not repair a login.
+
 ### What the composed set refuses, and what it only names
 
 The verifier treats each of these as a broken instrument: it exits with code 3, writes no verdict,

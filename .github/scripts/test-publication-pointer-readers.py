@@ -51,6 +51,7 @@ except ImportError:  # pragma: no cover — the CI step installs PyYAML
 
 HERE = Path(__file__).resolve().parent
 COMPOSE = HERE / "compose-sealed-modules.sh"
+PRIME = HERE / "prime-storage-token.sh"
 AVAILABILITY = HERE / "check-release-availability.sh"
 GATE = HERE.parent / "workflows" / "node-repo-gate.yml"
 SEED_STEP_ID = "seed"
@@ -77,6 +78,19 @@ GEN_BYTES = "GENERATION-BYTES"
 # refuses an unfollowed pointer rather than taking the reader's fall-back there.
 STUB_AZ = r"""#!/usr/bin/env bash
 group="$2"
+if [ -n "${MOCK_AZ_STATE:-}" ]; then
+  echo call >> "$MOCK_AZ_STATE/calls"
+  # A blip: the first N calls fail with no answer.
+  if [ "$(wc -l < "$MOCK_AZ_STATE/calls")" -le "${MOCK_AZ_BLIPS:-0}" ]; then echo "Connection reset by peer" >&2; exit 1; fi
+  # The CLI's own behaviour: a storage token is taken once and cached; the login assertion that
+  # buys it expires (the case writes `expired`).
+  if [ ! -f "$MOCK_AZ_STATE/token" ]; then
+    if [ -f "$MOCK_AZ_STATE/expired" ]; then
+      echo "ERROR: AADSTS700024: Client assertion is not within its valid time range." >&2; exit 1
+    fi
+    touch "$MOCK_AZ_STATE/token"
+  fi
+fi
 verb=""
 for a in "$@"; do case "$a" in exists|download-batch|download|list|show) verb="$a"; break;; esac; done
 account=""; share=""; path=""; dest=""; name=""; source=""; destination=""; pattern=""
@@ -201,6 +215,12 @@ def run_compose_bundles(workdir: Path, root: Path, *, packages: str = "*",
     proc = subprocess.run(argv, capture_output=True, text=True, timeout=180, check=False,
                           env=environment(workdir, root))
     return proc, bundles
+
+
+def run_prime(workdir: Path, root: Path) -> subprocess.CompletedProcess[str]:
+    """prime-storage-token.sh, as the combo's verify job runs it right after the login."""
+    return subprocess.run(["bash", str(PRIME), f"{ACCOUNT}/{SHARE}"], capture_output=True, text=True,
+                          timeout=180, check=False, env=environment(workdir, root))
 
 
 def run_availability(workdir: Path, root: Path, *, sources: str = SOURCE,
@@ -751,6 +771,68 @@ def main() -> int:
         check("--bundles-out with a named package list is a usage error",
               proc.returncode == 2 and "--packages '*' only" in proc.stdout,
               "the bundles are one source's whole sealed set, never a caller's subset", proc)
+
+        # ── A read that did not answer is neither "sealed" nor "not sealed" (2026-12-22) ──────────
+        print("compose: an unreadable share (the combo's largest slot, 2026-12-22):")
+        no_seal = "has no SEALED publication"
+
+        def share_state(slug: str, **knobs: str) -> tuple[Path, Path, Path]:
+            root, state = base / slug / "remote", base / slug / "state"
+            stage(root, pointer=GENERATION)
+            state.mkdir(parents=True)
+            for name in ("MOCK_AZ_BLIPS", "SHARE_READ_DELAYS"):
+                os.environ.pop(name, None)
+            os.environ.update(MOCK_AZ_STATE=str(state), SHARE_READ_DELAYS="0 0", **knobs)
+            return base / slug / "compose", root, state
+
+        try:
+            work, root, state = share_state("assertion-expired")
+            (state / "expired").touch()
+            proc, module = run_compose(work, root)
+            out = proc.stdout + proc.stderr
+            check("an expired login assertion is REFUSED as unreadable, with the reason",
+                  proc.returncode != 0 and not module.exists() and "COULD NOT BE READ" in out
+                  and "AADSTS700024" in out and no_seal not in out,
+                  "an unreadable publication must never be reported as an absent one", proc)
+            check("…and is not re-asked: one call per question",
+                  len((state / "calls").read_text().splitlines()) == 2,
+                  "the CLI replays the same assertion, so a retry only costs time", proc)
+
+            work, root, state = share_state("assertion-primed")
+            primed = run_prime(work, root)
+            (state / "expired").touch()
+            proc, module = run_compose(work, root)
+            check("a token taken right after the login still serves once the assertion has expired",
+                  "storage token: taken" in primed.stdout and proc.returncode == 0
+                  and read(module) == GEN_BYTES, f"composed {read(module)!r}", proc)
+
+            work, root, state = share_state("blip", MOCK_AZ_BLIPS="2")
+            proc, module = run_compose(work, root)
+            check("a blip is re-asked and named, and the pointed generation is composed",
+                  proc.returncode == 0 and read(module) == GEN_BYTES
+                  and "Connection reset by peer" in proc.stderr, f"composed {read(module)!r}", proc)
+
+            work, root, state = share_state("outage", MOCK_AZ_BLIPS="999")
+            proc, module = run_compose(work, root)
+            out = proc.stdout + proc.stderr
+            check("an outage is bounded and REFUSED as unreadable",
+                  proc.returncode != 0 and "COULD NOT BE READ" in out and no_seal not in out
+                  and len((state / "calls").read_text().splitlines()) == 6,
+                  "three attempts per question, two questions, then a refusal", proc)
+            primed = run_prime(work, root)
+            check("priming over an outage warns and leaves the verdict to the reader",
+                  primed.returncode == 0 and "No storage token" in primed.stdout, "it is not the gate", primed)
+
+            work, root, state = share_state("absent")
+            shutil.rmtree(root / ACCOUNT / SHARE / "prebuilt-bundles" / IDENTITY / SOURCE)
+            proc, _ = run_compose(work, root)
+            check("a share that ANSWERS false is still an absent seal, asked once",
+                  proc.returncode != 0 and no_seal in proc.stdout
+                  and len((state / "calls").read_text().splitlines()) == 2,
+                  "a definite answer is never retried or softened", proc)
+        finally:
+            for name in ("MOCK_AZ_STATE", "MOCK_AZ_BLIPS", "SHARE_READ_DELAYS"):
+                os.environ.pop(name, None)
 
     print("")
     if FAILURES:
