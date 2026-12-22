@@ -475,6 +475,13 @@ public class ArmedMergeMustTriggerMainsPushLanesGuard
             + "that GitHub ignored reads exactly like one that worked.");
 
         Assert.True(
+            ExecutableLines(disarm).Any(l =>
+                l.Contains("if: ${{ !cancelled() && steps.arm-token.outcome == 'success' }}", StringComparison.Ordinal)),
+            "auto-arm.yml's disarm step is skipped again when Python's setup or the predicate's checkout "
+            + "fails: the job goes red and the arm stays on a head the review has not seen (#9357). It must "
+            + "run whenever it holds a token, and disarm when it cannot decide.");
+
+        Assert.True(
             lines.All(l => !l.Contains("continue-on-error", StringComparison.Ordinal)),
             "auto-arm.yml carries continue-on-error. Disarming is a SAFETY action: a mint or a "
             + "disarm that fails quietly leaves a reviewed head's arm on an unreviewed head, which "
