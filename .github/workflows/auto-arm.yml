@@ -137,10 +137,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      # `continue-on-error` on the two steps that only PREPARE the decision: without Python or without
-      # the predicate the disarm step below still runs, cannot decide, and disarms (MeshWeaver#9357).
       - uses: actions/setup-python@v7
-        continue-on-error: true
         with:
           python-version: "3.12"
 
@@ -148,7 +145,6 @@ jobs:
       # never from the pull request's tree — the same sparse checkout the arm job below uses.
       - name: Check out the platform's review-answered predicate
         uses: actions/checkout@v7
-        continue-on-error: true
         with:
           repository: Systemorph/MeshWeaver
           path: mw-core
@@ -167,7 +163,10 @@ jobs:
       # Read with REST; `--disable-auto` is the GraphQL mutation, which has no REST form. Read back
       # afterwards: an exit code is the command's opinion, the pull request's `auto_merge` field is
       # the evidence.
+      # It runs even when Python's setup or the predicate's checkout failed: the job is red then, and the
+      # arm still comes off. Only without a token is there nothing it could do.
       - name: Disarm on a push the review has not seen yet
+        if: ${{ !cancelled() && steps.arm-token.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ steps.arm-token.outputs.token }}
           PR: ${{ github.event.pull_request.number }}
