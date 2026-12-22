@@ -156,6 +156,34 @@ public sealed class ErrorSignatureCollector
         }
     }
 
+    /// <summary>The category an unclean end is reported under: the recorder that noticed it.</summary>
+    public const string UncleanEndCategory = "MeshWeaver.Mesh.BootProgress";
+
+    /// <summary>What an unclean end says, before the build. The signature hashes THIS, so a crash loop that
+    /// spans two builds stays one signature.</summary>
+    public const string UncleanEndTemplate = "A process of this instance ended without a clean shutdown";
+
+    /// <summary>
+    /// Enters what <c>BootProgress</c> found of the processes BEFORE this one (MeshWeaver#9928) — the one
+    /// entry not folded from a log record, because the process it is about can no longer log. It carries
+    /// the host's own count, so a crash loop is one signature with a count. Returns the signature.
+    /// </summary>
+    /// <param name="end">The unclean end.</param>
+    public string RecordUncleanEnd(MeshWeaver.Mesh.UncleanEnd end)
+    {
+        var exceptionType = end.ExceptionType is null
+            ? null
+            : Clip(TelemetryRedaction.Mask(end.ExceptionType), ErrorDigestPayloads.MaxFieldLength);
+        var signature = ComputeSignature(UncleanEndCategory, 0, UncleanEndTemplate, exceptionType, topFrame: null);
+        var template = Clip(TelemetryRedaction.Mask($"{UncleanEndTemplate} (build {end.Build})"), ErrorDigestPayloads.MaxTemplateLength);
+        if (!TryReserveSlot())
+            Interlocked.Increment(ref dropped);
+        else if (!entries.TryAdd(signature, new SignatureEntry(signature, UncleanEndCategory, 0, LogLevel.Critical,
+                     template, exceptionType, null, end.Count, end.FirstAt, end.LastAt, 0)))
+            Interlocked.Decrement(ref held);
+        return signature;
+    }
+
     /// <summary>Atomically takes one of the <see cref="Capacity"/> slots, evicting a reported entry
     /// when none is free; false when every held entry is still unreported.</summary>
     private bool TryReserveSlot()
