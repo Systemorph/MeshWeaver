@@ -108,6 +108,11 @@ public sealed record PackageRecordFactOutcome(bool Applied, string Detail, DateT
     public bool Transient { get; init; }
 }
 
+/// <summary>Why an install record's own hub gave up on applying the facts stated on it.</summary>
+/// <param name="Detail">What failed, in words a person can read.</param>
+/// <param name="At">When it gave up.</param>
+public sealed record PackageRecordOwnerFault(string Detail, DateTimeOffset At);
+
 /// <summary>An install-record write the record's own hub refused — a refusal, never a silent success.</summary>
 /// <param name="path">The install record.</param>
 /// <param name="reason">The owner's words.</param>
@@ -312,7 +317,36 @@ public static class InstallRecordGate
                 ModuleOperations = operations.IsEmpty ? null : operations,
                 RecordFacts = null,
                 FactOutcomes = outcomes.IsEmpty ? null : outcomes,
+                OwnerFault = null,
                 WriteIntent = null,
+            },
+        };
+    }
+
+    /// <summary>
+    /// The owner could not fold the pending facts (<see cref="BoundedOwnerWrite"/>): the reason goes on the
+    /// record (<see cref="PackageManifest.OwnerFault"/>) and every fact is answered not-applied, as a
+    /// fault that may clear. An answered fact is consumed, so nothing its writer was told failed is
+    /// applied later — except a <see cref="PackageRecordFactKind.End"/>, which stays pending for the next
+    /// fold: it only releases a retirement, and losing it would refuse every unattended update of the
+    /// package from then on. Pure.
+    /// </summary>
+    internal static MeshNode GiveUp(MeshNode node, Exception fault, JsonSerializerOptions options, DateTimeOffset now)
+    {
+        var record = node.ContentAs<PackageManifest>(options);
+        if (record?.RecordFacts is not { Count: > 0 } facts)
+            return node;
+        var detail = $"the install record could not apply what was asked of it: {fault.Message}";
+        var kept = facts.Where(kv => kv.Value.Kind == PackageRecordFactKind.End).ToImmutableDictionary(StringComparer.Ordinal);
+        return node with
+        {
+            Content = record with
+            {
+                RecordFacts = kept.IsEmpty ? null : kept,
+                FactOutcomes = facts.Keys.Aggregate(
+                    record.FactOutcomes ?? ImmutableDictionary<string, PackageRecordFactOutcome>.Empty,
+                    (outcomes, key) => outcomes.SetItem(key, new PackageRecordFactOutcome(false, detail, now) { Transient = true })),
+                OwnerFault = new PackageRecordOwnerFault(detail, now),
             },
         };
     }
@@ -332,10 +366,16 @@ public static class InstallRecordGate
                     : "")
                 // DistinctUntilChanged BEFORE the filter: a key folded away and stated again must wake us.
                 .DistinctUntilChanged()
-                .Where(keys => keys.Length > 0),
-            _ => workspace.GetMeshNodeStream()
-                .Update(node => Fold(node, hub.JsonSerializerOptions, DateTimeOffset.UtcNow))
-                .Subscribe(_ => { }, ex => logger?.LogWarning(ex, "[InstallRecordGate] folding the facts on {Address} failed", hub.Address)),
+                .Where(keys => keys.Length > 0)
+                // 🚨 The fold is part of the watched source, bounded and never faulting: an unchanged set
+                // of facts never wakes this watcher again, so a fold that failed is retried here, and new
+                // facts replace a retry that is still waiting (their fold takes the older ones too).
+                .Select(_ => BoundedOwnerWrite.Run(hub,
+                    workspace.GetMeshNodeStream().Update(node => Fold(node, hub.JsonSerializerOptions, DateTimeOffset.UtcNow)),
+                    ex => workspace.GetMeshNodeStream().Update(node => GiveUp(node, ex, hub.JsonSerializerOptions, DateTimeOffset.UtcNow)),
+                    "folding the facts", logger))
+                .Switch(),
+            _ => { },
             logger,
             "install-record gate"));
         return Observable.Return(Unit.Default);
@@ -359,7 +399,7 @@ public static class InstallRecordGate
         var access = hub.ServiceProvider.GetRequiredService<AccessService>();
         var content = record.ContentAs<PackageManifest>(hub.JsonSerializerOptions)
                       ?? throw new ArgumentException($"{record.Path} carries no install record content", nameof(record));
-        var clean = content with { RetiringBy = null, RecordFacts = null, FactOutcomes = null, WriteIntent = null, ModuleOperations = null };
+        var clean = content with { RetiringBy = null, RecordFacts = null, FactOutcomes = null, OwnerFault = null, WriteIntent = null, ModuleOperations = null };
         return storage.Read(record.Path, hub.JsonSerializerOptions).Take(1).DefaultIfEmpty(null)
             .SelectMany(existing =>
             {
@@ -459,9 +499,15 @@ public static class InstallRecordGate
     public static IObservable<string?> MarkRemoving(IMessageHub hub, string packageId, string request, ILogger? logger) =>
         Retirement(hub, packageId, request, PackageRecordFactKind.Remove, null, logger);
 
-    /// <summary>States <see cref="PackageRecordFactKind.End"/> — the uninstall stopped without deleting.</summary>
+    /// <summary>States <see cref="PackageRecordFactKind.End"/> — the uninstall stopped without deleting.
+    /// Emits null once released. A release the owner could not apply FAULTS, so no caller reports a package
+    /// as released that is not; the fact stays pending and is applied by the owner's next fold.</summary>
     public static IObservable<string?> EndRetirement(IMessageHub hub, string packageId, string request, ILogger? logger) =>
-        Retirement(hub, packageId, request, PackageRecordFactKind.End, null, logger);
+        Retirement(hub, packageId, request, PackageRecordFactKind.End, null, logger)
+            .SelectMany(refusal => refusal is null
+                ? Observable.Return(refusal)
+                : Observable.Throw<string?>(new PackageRecordWriteRefusedException(
+                    $"{PackageInstaller.InstalledPartition}/{packageId}", refusal)));
 
     private static IObservable<string?> Retirement(IMessageHub hub, string packageId, string request, string kind, string? reason, ILogger? logger)
     {
