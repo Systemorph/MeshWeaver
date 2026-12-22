@@ -26,4 +26,17 @@ public interface IParticipantPresence
     /// (i.e. a language worker is registered at that address and can service a delivery to it).
     /// </summary>
     bool IsConnected(Address address);
+
+    /// <summary>
+    /// Identifies the connection that owns <paramref name="address"/> now: a different value once the
+    /// participant has reconnected, null when nobody is connected or this implementation cannot tell.
+    /// </summary>
+    /// <remarks>
+    /// A language gate answers a run on the connection it received it on, and reconnects under the same
+    /// address within seconds. <see cref="IsConnected"/> is true again by then, although the run it was
+    /// computing can never be answered (#9903). A caller may wait without a time limit only while this
+    /// value is unchanged; null means it must keep its own bound.
+    /// </remarks>
+    /// <param name="address">The participant's address.</param>
+    string? ConnectionId(Address address) => null;
 }

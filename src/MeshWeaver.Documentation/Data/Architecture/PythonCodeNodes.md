@@ -23,9 +23,15 @@ worker runs the script and writes the result back onto the same **Activity node*
 already watches, so a python **or** js/ts run surfaces output **identically** to a C# one. With no
 worker connected the run reports that in the same output pane — nothing hangs.
 
-A run has no time limit while its worker is connected. When the dispatcher's request budget elapses
-without a reply, the pane says that no answer has come yet and the run stays Running. If the worker is
-still disconnected one budget later, the run ends as Failed and says that the worker was lost.
+A run has no time limit while the connection it was sent on is open. When the dispatcher's request
+budget elapses without a reply, the pane says that no answer has come yet and the run stays Running. If
+that connection is gone at two elapsed budgets in a row, the run ends as Failed and says that the worker
+was lost. A worker that crashed and reconnected does not keep the run: it reconnects under the same
+address, but the old run can no longer be answered.
+
+Without a presence service that names the connection (`IParticipantPresence.ConnectionId`), nobody can
+tell a busy worker from a dead one. The request budget is then the limit, and the run fails when it
+elapses.
 
 ## Inside the node
 

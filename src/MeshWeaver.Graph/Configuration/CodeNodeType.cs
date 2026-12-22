@@ -380,59 +380,62 @@ public static class CodeNodeType
                                 else
                                 {
                                     // 🚨 The reply is the END of the execution, and a healthy cell may
-                                    // compute for as long as it likes, so this wait has NO silence bound
-                                    // (#9204): bounded by RequestTimeout, it failed every run that
-                                    // outlived the budget while the worker was still computing — the
-                                    // defect the C# branch below had. An elapsed budget is a NOTICE, and
-                                    // the moment to ask the one question a silence cannot answer: is the
-                                    // worker still there? One that is gone can never reply, so that ends
-                                    // the run.
+                                    // compute for as long as it likes, so while the worker is known to
+                                    // be there this wait has NO silence bound (#9204). "There" means the
+                                    // CONNECTION this run was sent on (#9903): a gate that crashed is back
+                                    // at the same address within seconds, and will never answer the old
+                                    // run. Where the connection cannot be told — no presence service, or
+                                    // one that does not name it — the request budget stays the bound,
+                                    // because nothing else would ever end the run.
+                                    var connection = presence?.ConnectionId(submitTarget);
                                     var wait = new System.Reactive.Disposables.CompositeDisposable();
                                     var overdue = false;
-                                    wait.Add(ForeignRunWaits(
-                                            hub.RequestBudgetElapsed(),
-                                            () => presence is null || presence.IsConnected(submitTarget))
-                                        .Subscribe(state =>
-                                        {
-                                            if (state == ForeignRunWait.WorkerLost)
-                                            {
-                                                wait.Dispose();
-                                                using (AsCaller(accessService, caller))
-                                                    FailActivity(hub, activityPath,
-                                                        WorkerLost(submit.Language, submitTarget.ToString()));
-                                            }
-                                            else if (!overdue)
-                                            {
-                                                // Once per run. The worker settles the activity BEFORE it
-                                                // replies, so from here on the activity is watched too: a
-                                                // reply lost with the connection must not turn a finished
-                                                // run into a lost one.
-                                                overdue = true;
-                                                wait.Add(StateOverdueUntilSettled(hub, activityPath, wait.Dispose));
-                                            }
-                                        }));
+                                    void EndRun(LogMessage reason, Exception? fault = null)
+                                    {
+                                        wait.Dispose();
+                                        using (AsCaller(accessService, caller))
+                                            FailActivity(hub, activityPath, reason, fault);
+                                    }
+                                    if (connection is not null)
+                                        wait.Add(ForeignRunWaits(
+                                                hub.RequestBudgetElapsed(),
+                                                () => string.Equals(presence!.ConnectionId(submitTarget), connection,
+                                                    StringComparison.Ordinal))
+                                            .Subscribe(
+                                                state =>
+                                                {
+                                                    if (state == ForeignRunWait.WorkerLost)
+                                                        EndRun(WorkerLost(submit.Language, submitTarget.ToString()));
+                                                    else if (!overdue)
+                                                    {
+                                                        // Once per run. The worker settles the activity BEFORE it
+                                                        // replies, so from here on the activity is watched too: a
+                                                        // reply lost with the connection must not turn a finished
+                                                        // run into a lost one.
+                                                        overdue = true;
+                                                        wait.Add(StateOverdueUntilSettled(hub, activityPath, wait.Dispose));
+                                                    }
+                                                },
+                                                // Unwatched, the unbounded wait below would have no end.
+                                                ex => EndRun(RunFailed(submit.Language,
+                                                    $"{ex.GetType().Name}: {ex.Message}"), ex)));
                                     wait.Add(hub.Observe<SubmitCodeResponse>(submit,
-                                            o => o.WithTarget(submitTarget).WithoutSilenceBound())
+                                            o => connection is null
+                                                ? o.WithTarget(submitTarget)
+                                                : o.WithTarget(submitTarget).WithoutSilenceBound())
                                         .Take(1)
                                         .Finally(wait.Dispose)
                                         .Subscribe(
                                             // Success or a handled script error: the worker has already
                                             // patched the ActivityLog to its terminal status — nothing to do.
                                             _ => { },
-                                            ex =>
-                                            {
-                                                // This hub's own teardown is no verdict on the worker's run.
-                                                if (ex is HubDisposedBeforeResponseException)
-                                                    logger?.LogInformation(
-                                                        "CodeNodeType: hub disposed while awaiting the reply for {Language} "
-                                                        + "run {Activity} — the run is still the worker's; its Activity stays "
-                                                        + "authoritative and is settled when the script ends",
-                                                        submit.Language, activityPath);
-                                                else
-                                                    // The delivery faulted before any terminal write.
-                                                    FailActivity(hub, activityPath,
-                                                        RunFailed(submit.Language, $"{ex.GetType().Name}: {ex.Message}"), ex);
-                                            }));
+                                            // The delivery faulted before any terminal write, or this hub is
+                                            // going away (#9903). The latter ends the run too: a gate runs in
+                                            // the portal's own pod, so it usually goes with it and nobody would
+                                            // be left to settle the run. A worker that does live on still
+                                            // writes its result over this one.
+                                            ex => FailActivity(hub, activityPath,
+                                                RunFailed(submit.Language, $"{ex.GetType().Name}: {ex.Message}"), ex)));
                                 }
                             }
                             else
@@ -757,12 +760,12 @@ public static class CodeNodeType
 
     /// <summary>
     /// The states of a foreign-language run while its reply is awaited, one per elapsed budget (#9204).
-    /// <see cref="ForeignRunWait.WorkerLost"/> needs the worker absent at TWO elapsed budgets in a row —
-    /// a worker that reconnects between them keeps its run — and ends the sequence. Cold; the caller
-    /// disposes it when the reply arrives.
+    /// <see cref="ForeignRunWait.WorkerLost"/> needs the connection gone at TWO elapsed budgets in a row,
+    /// so a result the worker wrote just before it disconnected has a whole budget to be seen first, and
+    /// ends the sequence. Cold; the caller disposes it when the reply arrives.
     /// </summary>
     /// <param name="budgetElapsed">One tick, then completion, when one budget has elapsed; re-armed here.</param>
-    /// <param name="workerConnected">Whether the worker is connected now.</param>
+    /// <param name="workerConnected">Whether the connection the run was sent on is still there.</param>
     internal static IObservable<ForeignRunWait> ForeignRunWaits(
         IObservable<System.Reactive.Unit> budgetElapsed, Func<bool> workerConnected) =>
         budgetElapsed
