@@ -499,9 +499,15 @@ public static class InstallRecordGate
     public static IObservable<string?> MarkRemoving(IMessageHub hub, string packageId, string request, ILogger? logger) =>
         Retirement(hub, packageId, request, PackageRecordFactKind.Remove, null, logger);
 
-    /// <summary>States <see cref="PackageRecordFactKind.End"/> — the uninstall stopped without deleting.</summary>
+    /// <summary>States <see cref="PackageRecordFactKind.End"/> — the uninstall stopped without deleting.
+    /// Emits null once released. A release the owner could not apply FAULTS, so no caller reports a package
+    /// as released that is not; the fact stays pending and is applied by the owner's next fold.</summary>
     public static IObservable<string?> EndRetirement(IMessageHub hub, string packageId, string request, ILogger? logger) =>
-        Retirement(hub, packageId, request, PackageRecordFactKind.End, null, logger);
+        Retirement(hub, packageId, request, PackageRecordFactKind.End, null, logger)
+            .SelectMany(refusal => refusal is null
+                ? Observable.Return(refusal)
+                : Observable.Throw<string?>(new PackageRecordWriteRefusedException(
+                    $"{PackageInstaller.InstalledPartition}/{packageId}", refusal)));
 
     private static IObservable<string?> Retirement(IMessageHub hub, string packageId, string request, string kind, string? reason, ILogger? logger)
     {

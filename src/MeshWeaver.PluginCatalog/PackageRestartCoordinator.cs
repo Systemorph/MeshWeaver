@@ -329,6 +329,20 @@ public static class PackageRestartCoordinator
                         });
                         lines.Add($"{retried} retried (attempt {faulted.Attempt + 1}) — covering {string.Join(", ", faulted.Covers)}");
                     }
+                    // In flight past the budget: the lane's answer was never recorded, not even by the
+                    // last attempt. Ended here, so it holds back no later restart; the lane is not asked again.
+                    else if (fact.Dispatch is { } overdue && dispatches.GetValueOrDefault(overdue) is { } unrecorded
+                             && AnswerOverdue(unrecorded, fact.At))
+                    {
+                        dispatches = dispatches.SetItem(overdue, unrecorded with
+                        {
+                            State = PackageRestartDispatchState.Interrupted,
+                            CompletedAt = now,
+                            Detail = $"the restart lane's answer was not recorded within {PendingBudget} — the restart may have been "
+                                     + "taken; a restart is asked at most once, so it is not asked again",
+                        });
+                        lines.Add($"{overdue} (attempt {unrecorded.Attempt}) interrupted — its answer was never recorded; never dispatched again");
+                    }
                     break;
                 default:
                     lines.Add($"ignored the fact '{key}': kind '{fact.Kind}' is not one this coordinator knows, or it names no request or module");
@@ -685,6 +699,11 @@ public static class PackageRestartCoordinator
             ? state.Dispatches?.GetValueOrDefault(by)
             : null;
 
+    /// <summary>A dispatch still in flight <see cref="PendingBudget"/> after it was decided: its answer was
+    /// never recorded. Pure.</summary>
+    internal static bool AnswerOverdue(PackageRestartDispatch dispatch, DateTimeOffset now) =>
+        dispatch.State == PackageRestartDispatchState.Dispatching && now - dispatch.RequestedAt >= PendingBudget;
+
     /// <summary>When a <see cref="PackageRestartDispatchState.Faulted"/> dispatch is next due — pure:
     /// <c>FaultedAt + unit × 2^min(Attempt − 1, MaxBackoffDoublings)</c>. Null for any other state.</summary>
     /// <param name="dispatch">The dispatch.</param>
@@ -704,7 +723,8 @@ public static class PackageRestartCoordinator
     /// <see cref="PackageRestartFactKind.Retry"/> for every faulted dispatch whose
     /// <see cref="RetryDueAt"/> has come — phase 1 of the requests it covers is NOT repeated — and a
     /// bare <see cref="PackageRestartFactKind.Retry"/> when a ready member waits only on pending ones
-    /// older than <see cref="PendingBudget"/> or on nothing, or a stated fact is older than that. Emits the dispatch ids it retried, once; never faults.
+    /// older than <see cref="PendingBudget"/> or on nothing, or a stated fact is older than that. It names
+    /// a dispatch whose answer is that overdue too, which ends it without asking the lane again. Emits the dispatch ids it retried, once; never faults.
     /// </summary>
     /// <param name="hub">Any surviving hub of the mesh.</param>
     /// <param name="unit">The backoff unit.</param>
@@ -737,12 +757,14 @@ public static class PackageRestartCoordinator
                         // here after the pending budget are ones the owner gave up on.
                         var staleOnly = (state?.Facts ?? ImmutableDictionary<string, PackageRestartFact>.Empty).Values
                                             .Any(f => now - f.At >= PendingBudget)
-                                        || members.Values.Any(m => m.State == PackageRestartMemberState.Ready)
+                                        || (members.Values.Any(m => m.State == PackageRestartMemberState.Ready)
                                         && (state?.Dispatches ?? ImmutableDictionary<string, PackageRestartDispatch>.Empty).Values
                                             .All(d => d.State != PackageRestartDispatchState.Dispatching)
                                         && members.Values.Where(m => m.State == PackageRestartMemberState.Pending)
-                                            .All(m => now - m.At >= PendingBudget);
-                        var facts = due.Select(id => (string?)id).ToImmutableList();
+                                            .All(m => now - m.At >= PendingBudget));
+                        var overdue = (state?.Dispatches ?? ImmutableDictionary<string, PackageRestartDispatch>.Empty).Values
+                            .Where(d => AnswerOverdue(d, now)).Select(d => d.Id);
+                        var facts = due.Concat(overdue).Select(id => (string?)id).ToImmutableList();
                         if (staleOnly)
                             facts = facts.Add(null);
                         return facts.ToObservable()

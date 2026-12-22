@@ -117,7 +117,7 @@ attempts over 23 seconds, inside `AnswerBudget`. After the last one the owner an
 fact not-applied (`Transient`), so its writer hears the reason instead of a timeout, and puts the same
 reason on the record as `PackageManifest.OwnerFault`; the next successful fold clears it. An answered
 fact is consumed and never applied later. An `End` is the exception: it stays pending, because losing
-it would refuse every unattended update of the package. If the reason cannot be written on the record
+it would refuse every unattended update of the package. Its writer is told it was not released. If the reason cannot be written on the record
 either, it is in the log only.
 
 This is about the owner's COMMIT, which is in memory. A failed write to the STORE does not fail it: the
@@ -296,7 +296,9 @@ no dispatch is in flight and no member is pending, ONE new dispatch covers every
   pass (once they are older than `PendingBudget`) or the next activation takes them in. Recording the
   lane's answer is retried without asking the lane again. After the last attempt the answer is
   recorded without the next decision, so a dispatch never stays in flight and holds back later
-  restarts; the reconcile pass then decides for the members still waiting.
+  restarts; the reconcile pass then decides for the members still waiting. If even that write
+  fails, the reconcile pass ends the dispatch as `Interrupted` once it has been in flight for
+  `PendingBudget`, again without asking the lane a second time.
 
 **Resume-safe across a process restart.** Everything lives on the node. A dispatch that another
 activation left `Dispatching` (most often because the restart it asked for rolled that very process

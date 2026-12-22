@@ -59,6 +59,7 @@ public class AFailedOwnerWriteIsRetriedTest(ITestOutputHelper output) : Monolith
         public int FailFolds;
         public int FailRecordings;
         public int Failed;
+        public volatile bool FailEvenTheReason;
 
         public string? Refusal(string collection, object? before, object after, string ownerPath, AccessContext? writer, JsonSerializerOptions options)
         {
@@ -75,7 +76,8 @@ public class AFailedOwnerWriteIsRetriedTest(ITestOutputHelper output) : Monolith
                 return null;
             if (old.Facts is { Count: > 0 } && next.Facts is null)
                 return Fail(ref FailFolds);
-            return InFlight(old) && !InFlight(next) && !next.Log.Any(l => l.Contains("was not decided", StringComparison.Ordinal))
+            return InFlight(old) && !InFlight(next)
+                   && (FailEvenTheReason || !next.Log.Any(l => l.Contains("was not decided", StringComparison.Ordinal)))
                 ? Fail(ref FailRecordings)
                 : null;
         }
@@ -168,6 +170,7 @@ public class AFailedOwnerWriteIsRetriedTest(ITestOutputHelper output) : Monolith
         {
             Content = new PackageManifest
             {
+                RetiringBy = new PackageRetirement("r", null, DateTimeOffset.UtcNow),
                 RecordFacts = ImmutableDictionary<string, PackageRecordFact>.Empty
                     .Add("end", new PackageRecordFact { Kind = PackageRecordFactKind.End, Request = "r" })
                     .Add("stamp", new PackageRecordFact { Kind = PackageRecordFactKind.Stamp }),
@@ -177,6 +180,32 @@ public class AFailedOwnerWriteIsRetriedTest(ITestOutputHelper output) : Monolith
         Assert.Equal(["end"], given.RecordFacts!.Keys);
         Assert.True(given.FactOutcomes!["stamp"].Transient);
         Assert.False(given.FactOutcomes["end"].Applied);
+
+        // The answer it was given does not stop the next fold: the release is applied and answered so.
+        var folded = (PackageManifest)InstallRecordGate.Fold(node with { Content = given }, options, DateTimeOffset.UtcNow).Content!;
+        Assert.Null(folded.RetiringBy);
+        Assert.Null(folded.RecordFacts);
+        Assert.True(folded.FactOutcomes!["end"].Applied);
+    }
+
+    /// <summary>A release that could not be applied faults, so an uninstall never says "released" of a
+    /// package that is not; the next fold on the record releases it.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AReleaseThatCannotBeApplied_IsNotReportedAsReleased_AndIsAppliedLater()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string request = "Admin/_PackageUninstall/req-release";
+        await Write("Release", "1.0.0", PackageRecordWriteIntent.CreateAllowed, ct);
+        Assert.Null(await InstallRecordGate.BeginRetirement(Mesh, "Release", request, "test", NullLogger.Instance)
+            .Timeout(TestTimeouts.Convergence).Await(ct));
+        Volatile.Write(ref commits.FailFolds, int.MaxValue);
+
+        await Assert.ThrowsAsync<PackageRecordWriteRefusedException>(
+            () => InstallRecordGate.EndRetirement(Mesh, "Release", request, NullLogger.Instance).Timeout(TestTimeouts.Convergence).Await(ct));
+
+        Volatile.Write(ref commits.FailFolds, 0);
+        await Write("Release", "1.1.0", PackageRecordWriteIntent.Restamp, ct);
+        Assert.Null((await Live<PackageManifest>(RecordPath("Release"), r => r.Version == "1.1.0", ct)).RetiringBy);
     }
 
     /// <summary>A restart whose facts fail to fold once is still asked for, once.</summary>
@@ -234,6 +263,33 @@ public class AFailedOwnerWriteIsRetriedTest(ITestOutputHelper output) : Monolith
         Assert.Equal(failures == Attempts, state.Log.Any(l => l.Contains("was not decided", StringComparison.Ordinal)));
 
         Assert.Equal(PackageRestartDispatchState.Accepted, (await Ready("Admin/_PackageUninstall/req-later", ct))?.State);
+        Assert.Equal(2, Volatile.Read(ref restarts));
+    }
+
+    /// <summary>When not even the reason can be written the dispatch stays in flight; the reconcile pass
+    /// ends it past the budget, and the request that waited behind it gets its restart.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ARestartAnswerNeverRecorded_IsEndedByTheReconcilePass()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        commits.FailEvenTheReason = true;
+        Volatile.Write(ref commits.FailRecordings, Attempts + 1);
+        await PackageRestartCoordinator.StateReady(Mesh, "Admin/_PackageUninstall/req-lost", "Acme.Retired.Module", "test", NullLogger.Instance)
+            .Timeout(TestTimeouts.Convergence).Await(ct);
+        SpinWait.SpinUntil(() => Volatile.Read(ref commits.Failed) == Attempts + 1, TestTimeouts.Convergence)
+            .Should().BeTrue("the recording and its reason all failed");
+        await PackageRestartCoordinator.StateReady(Mesh, "Admin/_PackageUninstall/req-behind", "Acme.Other.Module", "test", NullLogger.Instance)
+            .Timeout(TestTimeouts.Convergence).Await(ct);
+        await Coordinator(s => s.Facts is null && s.Members?.GetValueOrDefault("Admin/_PackageUninstall/req-behind")?.State
+                               == PackageRestartMemberState.Ready, ct);
+        Assert.Equal(1, Volatile.Read(ref restarts));
+
+        await PackageRestartCoordinator.RetryFaulted(Mesh, TimeSpan.FromMinutes(30), DateTimeOffset.UtcNow + PackageRestartCoordinator.PendingBudget)
+            .Timeout(TestTimeouts.Convergence).Await(ct);
+        var state = await Coordinator(s => PackageRestartCoordinator.DispatchFor(s, "Admin/_PackageUninstall/req-behind")?.State
+                                           == PackageRestartDispatchState.Accepted, ct);
+        Assert.Equal(PackageRestartDispatchState.Interrupted,
+            PackageRestartCoordinator.DispatchFor(state, "Admin/_PackageUninstall/req-lost")?.State);
         Assert.Equal(2, Volatile.Read(ref restarts));
     }
 
