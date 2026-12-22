@@ -333,7 +333,7 @@ public static class InstanceRebootExecutor
                             problem.StartsWith("no installed package", StringComparison.Ordinal)
                                 ? InstanceRebootStepOutcome.Skipped
                                 : InstanceRebootStepOutcome.Failed,
-                            RebootText.Verbatim(problem));
+                            RebootText.Faithful(problem, landed.ProblemText));
                     var invariant = System.Globalization.CultureInfo.InvariantCulture;
                     var items = landed.Items;
                     var failures = items.Where(i => i.Failure is not null).ToImmutableList();
@@ -472,7 +472,7 @@ public static class InstanceRebootExecutor
             {
                 Status = InstanceRebootStatus.Failed,
                 Failure = r.Failure is null ? english : $"{r.Failure}; {english}",
-                FailureText = r.Failure is null ? failure : RebootText.Faithful(r.Failure, r.FailureText).Then(failure, glue: "; "),
+                FailureText = RebootText.Appended(r.Failure, r.FailureText, failure),
                 CompletedAt = DateTimeOffset.UtcNow,
             }, Line(failure));
         }

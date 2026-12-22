@@ -812,6 +812,10 @@ rule and its self-test live in `.github/scripts/cd-superseded.py`; the PR lane r
 An unreadable compare, a diverged history or no published set is **not** superseded, so in those
 cases the decision is the one it was before this check existed.
 
+That check compares with the newest **published** set. The other half of the rule, a run that waited
+and would put newer code under a **lower** number, is
+[Set Numbers Follow Commit Order](../SetNumbersFollowCommitOrder).
+
 ## Property 1a — how the set already spans repos, and what the GUI move actually breaks
 
 🚨 **Correction, 2026-08-26.** An earlier draft of this section claimed the shipped artefacts have

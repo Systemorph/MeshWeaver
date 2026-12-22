@@ -180,6 +180,10 @@ So nothing outside the record's own hub lands or removes a package's module
   and runs it again. This is the resume path a new activation takes, so it is idempotent the same way,
   and the operations queued behind it are not held until a recycle. A failed promotion of a queued
   operation recovers the same way: an unchanged queue would never wake the owner again.
+  The pending failure is held as state until an opening of the watcher consumes it. It is not an
+  event: the record is replayed while the watcher is still subscribing, so a write it issues can fail
+  before the watcher listens for failures. An event would then be lost, and the operation would wait
+  for the next submission or a recycle.
 - **A refusal is an answer, and a fault says whether it may clear.** A refused landing reaches the
   adoption as its named `Failure`, with nothing landed. A removal the owner did not carry out faults
   with the owner's words. A landing that FAULTS on the owner (an I/O error on the volume, a timeout)
@@ -328,6 +332,23 @@ governed whole-partition teardown, as System, after closing the partition's hubs
 partition's NodeType nodes go too), the cached queries anchored to it evicted, and the
 `Admin/Partition/{partition}` registry record deleted. The request records each partition's
 teardown sentence and ends `Done`. Never raw SQL.
+
+## Reading a request in your language
+
+The request's page (its Overview, `PackageRequestLayoutAreas`) shows the facts, the failure, what
+happened to the module, a refused confirmation, the partitions and the log, bound to the request's own
+node stream. It is read-only; a confirmation goes through the surfaces below. `ModuleOutcome` and
+`Failure` keep their English, the wire value that logs, tests and MCP read. Beside each is its keyed form
+(`ModuleOutcomeText`, `FailureText`): the `RebootText` of [Instance Reboot](../InstanceReboot), with
+its keys under `uninstall.*`. The page renders the keyed form in the viewer's language while it still
+reproduces the stored English, and shows the stored sentence otherwise: an older request, a missing key.
+What another part of the platform said, such as an exception's message or the install record's refusal,
+is carried as written inside the sentence. The log, the audit trail, stays English, and so do a refused
+confirmation and a partition's teardown sentence.
+
+An executor path that writes an outcome without a keyed form is red in the executor's own tests: every
+uninstall request they wait for passes through `KeyedOutcome.Of`. `PackageRequestOutcomeLocalizedTest`
+opens the page as a German and as an English viewer.
 
 ## Surfaces
 

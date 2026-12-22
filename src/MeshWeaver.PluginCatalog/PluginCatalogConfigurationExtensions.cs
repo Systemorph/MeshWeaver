@@ -503,6 +503,8 @@ public static class PluginCatalogConfigurationExtensions
             HubConfiguration = config => config
                 .AddDefaultLayoutAreas()
                 .AddMeshDataSource(source => source.WithContentType<ModuleReloadRequest>())
+                // The request's page renders its keyed outcome in the viewer's language (#9116).
+                .AddModuleReloadRequestViews()
                 .WithInitialization(ModuleReloadExecutor.Arm),
         });
         builder.AddMeshNodes(new MeshNode(PackageUninstallRequest.NodeType)
@@ -513,6 +515,8 @@ public static class PluginCatalogConfigurationExtensions
             HubConfiguration = config => config
                 .AddDefaultLayoutAreas()
                 .AddMeshDataSource(source => source.WithContentType<PackageUninstallRequest>())
+                // The request's page renders its keyed outcome in the viewer's language (#9116).
+                .AddPackageUninstallViews()
                 .WithInitialization(PackageUninstallExecutor.Arm),
         });
         // 🚨 The ONE restart coordinator (MeshWeaver.Plugins#5055): every retirement that needs a

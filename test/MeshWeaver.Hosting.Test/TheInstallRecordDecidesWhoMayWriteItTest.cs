@@ -410,6 +410,7 @@ public class TheInstallRecordDecidesWhoMayWriteItTest(ITestOutputHelper output) 
             .Select(n => n.ContentAs<PackageUninstallRequest>(Mesh.JsonSerializerOptions))
             .OfType<PackageUninstallRequest>()
             .Where(r => r.Status == PackageUninstallStatus.AwaitingConfirmation || PackageUninstallStatus.IsTerminal(r.Status))
+            .Select(KeyedOutcome.Of)
             .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
 
         Assert.True(request.Status == PackageUninstallStatus.AwaitingConfirmation, request.Failure ?? request.Status);

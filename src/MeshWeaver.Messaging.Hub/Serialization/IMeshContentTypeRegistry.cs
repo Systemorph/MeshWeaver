@@ -291,6 +291,27 @@ public interface IMeshContentTypeRegistry
     /// </summary>
     /// <returns>How many deferred warnings were written.</returns>
     int SettleDeferredUnresolvedWarnings() => 0;
+
+    /// <summary>
+    /// 🚨 The same deferral OUTSIDE the boot window, for a process whose reads register a type on
+    /// demand (Systemorph/MeshWeaver.Plugins#7536). There an unresolved <c>$type</c> is not a verdict
+    /// at the instant a converter meets it: the converters of the hubs that carry the node, and the
+    /// read seam's own first parse, all run BEFORE the seam registers the type and answers typed. So
+    /// every such read wrote "NOT registered in this (receiving) hub … renders empty" about content
+    /// its reader then received typed.
+    ///
+    /// <para>While held, <see cref="DeferUnresolvedWarning"/> keeps each warning for
+    /// <paramref name="hold"/> and then writes it if the name STILL does not resolve. Nothing is
+    /// dropped: a type nobody registers is warned once, <paramref name="hold"/> later. Disposing the
+    /// result settles what is still held and returns to warning at the read.</para>
+    ///
+    /// <para>Default: nothing is held, so an implementer without it warns at the read as before.</para>
+    /// </summary>
+    /// <param name="hold">How long a read may take to register the type.</param>
+    /// <param name="scheduler">Clock of the hold; the default is the shared timer scheduler.</param>
+    /// <returns>Ends the hold and settles what it still keeps.</returns>
+    IDisposable HoldUnresolvedWarnings(TimeSpan hold, IScheduler? scheduler = null)
+        => System.Reactive.Disposables.Disposable.Empty;
 }
 
 /// <summary>
@@ -384,12 +405,96 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
     {
         if (string.IsNullOrEmpty(discriminator) || warnIfStillUnresolved is null)
             return false;
+        UnresolvedWarningHold? hold;
         lock (_windowGate)
         {
-            if (!_unresolvedWarningsDeferred || _deferredUnresolvedWarnings.Count >= MaxDeferredUnresolvedWarnings)
-                return false;
-            _deferredUnresolvedWarnings = _deferredUnresolvedWarnings.Add((discriminator, warnIfStillUnresolved));
-            return true;
+            if (_unresolvedWarningsDeferred)
+            {
+                if (_deferredUnresolvedWarnings.Count >= MaxDeferredUnresolvedWarnings)
+                    return false;
+                _deferredUnresolvedWarnings = _deferredUnresolvedWarnings.Add((discriminator, warnIfStillUnresolved));
+                return true;
+            }
+            hold = _unresolvedWarningHold;
+        }
+        return hold?.TryKeep(discriminator, warnIfStillUnresolved) == true;
+    }
+
+    /// <inheritdoc />
+    public IDisposable HoldUnresolvedWarnings(TimeSpan hold, IScheduler? scheduler = null)
+    {
+        var opened = new UnresolvedWarningHold(this, hold, scheduler ?? Scheduler.Default);
+        lock (_windowGate)
+            _unresolvedWarningHold = opened;
+        return System.Reactive.Disposables.Disposable.Create(() =>
+        {
+            lock (_windowGate)
+                if (ReferenceEquals(_unresolvedWarningHold, opened))
+                    _unresolvedWarningHold = null;
+            opened.Dispose();
+        });
+    }
+
+    private UnresolvedWarningHold? _unresolvedWarningHold;
+
+    /// <summary>
+    /// The warnings kept by <see cref="HoldUnresolvedWarnings"/>. Each is taken out of the map by
+    /// exactly one of its own timer and the dispose, so it is decided once.
+    /// </summary>
+    private sealed class UnresolvedWarningHold(MeshContentTypeRegistry registry, TimeSpan hold, IScheduler scheduler)
+        : IDisposable
+    {
+        private readonly object gate = new();
+        private readonly Dictionary<long, (string Discriminator, Action Warn, IDisposable Timer)> kept = new();
+        private long next;
+        private bool ended;
+
+        public bool TryKeep(string discriminator, Action warn)
+        {
+            lock (gate)
+            {
+                if (ended || kept.Count >= MaxDeferredUnresolvedWarnings)
+                    return false;
+                var id = next++;
+                var timer = new System.Reactive.Disposables.SingleAssignmentDisposable();
+                kept[id] = (discriminator, warn, timer);
+                timer.Disposable = Observable.Timer(hold, scheduler).Subscribe(_ => Decide(id));
+                return true;
+            }
+        }
+
+        private void Decide(long id)
+        {
+            (string Discriminator, Action Warn, IDisposable Timer) entry;
+            lock (gate)
+                if (!kept.Remove(id, out entry))
+                    return;
+            Write(entry.Discriminator, entry.Warn);
+        }
+
+        // Outside the gate: a warning is a logger call, never work to hold a lock across.
+        private void Write(string discriminator, Action warn)
+        {
+            if (!registry.TryResolveByDiscriminator(discriminator, out Type _))
+                warn();
+        }
+
+        public void Dispose()
+        {
+            (string Discriminator, Action Warn, IDisposable Timer)[] remaining;
+            lock (gate)
+            {
+                if (ended)
+                    return;
+                ended = true;
+                remaining = [.. kept.Values];
+                kept.Clear();
+            }
+            foreach (var (discriminator, warn, timer) in remaining)
+            {
+                timer.Dispose();
+                Write(discriminator, warn);
+            }
         }
     }
 
