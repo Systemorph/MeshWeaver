@@ -2820,6 +2820,13 @@ jobs:
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/cd-superseded.py --self-test
 
+    # The other half of the same rule (#9936): a run's number is fixed when it is created and its
+    # commit when its gate starts, so a run that waited can put NEWER code under a LOWER number.
+    # Also holds the two main-cd job names the check reads.
+    - name: "CD never puts newer code under a lower set number (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/cd-overtaken.py --self-test
+
     # The publish-bake lane's previous-epoch leg (policy bake-per-live-identity, #3583) reads the
     # platform-compatibility declaration to decide whether a second live identity exists. No break
     # is declared today, so the leg's real path would first run in a satellite after a break —
