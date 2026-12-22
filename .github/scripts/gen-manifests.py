@@ -75,6 +75,14 @@ WHAT STAYS IN THE CALLER — `scripts/gen-manifests.config.json`, its allow-file
                       never inferred from whether a file happens to exist — a capability that
                       silently degrades on a missing input is the skip-trapdoor shape AGENTS.md
                       forbids. `true` with an unusable project-closure.py is a hard error naming it.
+  builderInputs       Optional, default none; needs hashModuleSources. Repo-relative files or
+                      directories that every MIXED package's assembly is BUILT WITH though no package
+                      contains them: the module-libraries shelf, the build extension. They are hashed
+                      into every mixed package's moduleVersion, so a bundle whose content moved because
+                      the BUILDER moved gets its own patch number instead of being republished under a
+                      number every consumer already holds (MeshWeaver.Plugins#7184). An entry that is
+                      not in the tree is a hard error naming it. NOT covered, by construction: what is
+                      not in the caller's tree — the platform image and the module builder it carries.
 
 There is deliberately NO default for `skip` and no fallback when the config is missing: the whole
 point of enumerating packages is knowing which directories are packages, and a guessed answer either
@@ -249,15 +257,25 @@ def config(root: Path) -> dict:
             raise SystemExit(
                 f"✗ gen-manifests: {path} has no usable \"skip\" — it must be a list of the "
                 f"top-level directory names that are NOT node packages.")
-        unknown = set(raw) - {"skip", "hashModuleSources", "lockOwner"}
+        unknown = set(raw) - {"skip", "hashModuleSources", "builderInputs", "lockOwner"}
         if unknown:
             # A typo'd key is a policy that silently does not apply; `hashModulesSources: true`
             # would read as false and quietly stop hashing src/ into a mixed package's version.
             raise SystemExit(
                 f"✗ gen-manifests: {path} has unknown key(s): {', '.join(sorted(unknown))}. "
-                f"Known: hashModuleSources, lockOwner, skip.")
+                f"Known: builderInputs, hashModuleSources, lockOwner, skip.")
         if not isinstance(raw.get("hashModuleSources", False), bool):
             raise SystemExit(f"✗ gen-manifests: {path}'s \"hashModuleSources\" must be true or false.")
+        builder_inputs = raw.get("builderInputs", [])
+        if not isinstance(builder_inputs, list) or not all(
+                isinstance(x, str) and x and ".." not in Path(x).parts and not Path(x).is_absolute()
+                for x in builder_inputs):
+            raise SystemExit(f"✗ gen-manifests: {path}'s \"builderInputs\" must be a list of "
+                             f"repo-relative paths.")
+        if builder_inputs and not raw.get("hashModuleSources", False):
+            # They extend the module half of the hash; without it the key would silently do nothing.
+            raise SystemExit(f"✗ gen-manifests: {path} declares \"builderInputs\" without "
+                             f"\"hashModuleSources\": true — they would be hashed into nothing.")
         owner = raw.get("lockOwner", LOCK_OWNER_BRANCH)
         if owner not in LOCK_OWNERS:
             # An unknown owner must not silently read as the default: `"lockOwner": "Main"` would
@@ -267,6 +285,7 @@ def config(root: Path) -> dict:
                 f"{', '.join(sorted(LOCK_OWNERS))}.")
         _CONFIG_CACHE[key] = {"skip": set(skip),
                               "hashModuleSources": bool(raw.get("hashModuleSources", False)),
+                              "builderInputs": sorted({Path(x).as_posix() for x in builder_inputs}),
                               "lockOwner": owner}
     return _CONFIG_CACHE[key]
 
@@ -496,6 +515,16 @@ def _module_source_dirs(plugin: Path, root: Path) -> list[Path]:
         directory = root / sibling
         if directory.is_dir():
             dirs.append(directory)
+    # What the assembly is built WITH (#7184). A declared input that is gone FAILS: skipping it would
+    # quietly return every mixed package to a version that does not follow its builder.
+    for declared in config(root)["builderInputs"]:
+        path = root / declared
+        if not path.exists():
+            raise SystemExit(f"✗ gen-manifests: builderInputs names {declared!r}, which is not in the "
+                             f"tree, so {plugin.name} cannot be versioned. Restore the path, or remove "
+                             f"the entry from scripts/{CONFIG_NAME} if no module is built with it any more.")
+        if path not in dirs:
+            dirs.append(path)
     return dirs
 
 
@@ -2738,6 +2767,58 @@ def self_test() -> int:
                 failures.append(f"the resolver's refusal must name the module, said: {ex}")
         (repo5 / "Pkg" / "index.json").write_text('{"content": {"version": "1.0", "module": "Mod.Asm"}}\n')
         _CLOSURE_CACHE.pop(repo5.resolve(), None)
+
+        # 5d. builderInputs (#7184): the same sources with a changed builder input get a new content
+        #     hash, unchanged inputs keep it, and a package with no module is not touched by them.
+        def with_builder(*inputs):
+            declare(repo5, skip=("scripts", ".git", "src", "notapackage"), hash_module_sources=True)
+            path5 = repo5 / "scripts" / CONFIG_NAME
+            path5.write_text(json.dumps({**json.loads(path5.read_text()), "builderInputs": list(inputs)}) + "\n")
+            _CONFIG_CACHE.pop(repo5.resolve(), None)
+
+        shelf5 = repo5 / "src" / "Shelf"
+        shelf5.mkdir()
+        (shelf5 / "Shelf.csproj").write_text("one\n")
+        (repo5 / "src" / "pins.props").write_text("one\n")
+        (repo5 / "Plain").mkdir(exist_ok=True)
+        (repo5 / "Plain" / "index.json").write_text('{"content": {"version": "1.0"}}\n')
+        with_builder()
+        undeclared = module_version(hash_files(repo5 / "Pkg", repo5))
+        plain = module_version(hash_files(repo5 / "Plain", repo5))
+        with_builder("src/Shelf", "src/pins.props")
+        first = module_version(hash_files(repo5 / "Pkg", repo5))
+        if first == undeclared:
+            failures.append("builderInputs must be part of a mixed package's content hash")
+        if module_version(hash_files(repo5 / "Pkg", repo5)) != first:
+            failures.append("unchanged sources and builder inputs must keep the content hash")
+        for changed in (shelf5 / "Shelf.csproj", repo5 / "src" / "pins.props"):
+            changed.write_text("two\n")
+            if module_version(hash_files(repo5 / "Pkg", repo5)) == first:
+                failures.append(f"a changed builder input ({changed.name}) must move the content hash — "
+                                "else the rebuilt bundle is republished under the old number")
+            if changed.relative_to(repo5).as_posix() not in hashed_paths(repo5):
+                failures.append(f"hashed_paths must list the builder input {changed.name}")
+            changed.write_text("one\n")
+        if module_version(hash_files(repo5 / "Plain", repo5)) != plain:
+            failures.append("a package with no module must not move with the builder's inputs")
+        with_builder("src/Gone")
+        try:
+            hash_files(repo5 / "Pkg", repo5)
+            failures.append("a builderInputs entry that is not in the tree must FAIL, not hash nothing")
+        except SystemExit as ex:
+            if "src/Gone" not in str(ex):
+                failures.append(f"the missing-builder-input error must name the entry, said: {ex}")
+        path5 = repo5 / "scripts" / CONFIG_NAME
+        for bad, why in (({"builderInputs": ["src/Shelf"], "hashModuleSources": False}, "without hashModuleSources"),
+                         ({"builderInputs": "src/Shelf", "hashModuleSources": True}, "that is not a list"),
+                         ({"builderInputs": ["../out"], "hashModuleSources": True}, "outside the repo")):
+            path5.write_text(json.dumps({"skip": ["src"], **bad}) + "\n")
+            _CONFIG_CACHE.pop(repo5.resolve(), None)
+            try:
+                config(repo5)
+                failures.append(f"builderInputs {why} must FAIL")
+            except SystemExit:
+                pass
 
         # …and the default really is the pre-centralization behaviour: with the flag off, the
         # src/ tree is not in the hash even though project-closure.py is now right there.
