@@ -27,7 +27,7 @@ namespace MeshWeaver.Hosting.Test;
 /// 🚨 MeshWeaver#7322 — an <c>Admin/_Reboot/{id}</c> request stored its outcome (<c>Failure</c>, each
 /// step's and each check's <c>Detail</c>, the <c>Log</c>) as English prose, and its page was the
 /// generic content view, which rendered that prose verbatim: a German viewer read English. Each
-/// sentence now carries a keyed form (<see cref="RebootText"/>) beside the English, and the request
+/// sentence now carries a keyed form (<see cref="KeyedSentence"/>) beside the English, and the request
 /// has its own page (<see cref="InstanceRebootLayoutAreas"/>) that renders the keyed form in the
 /// VIEWER's language. The English stays the wire value — and the <c>stalled: </c> machine marker the
 /// watchdog reads back stays byte-stable.
@@ -91,17 +91,17 @@ public class InstanceRebootOutcomeLocalizedTest(ITestOutputHelper output) : Mono
     {
         var ended = EndedStalled();
         ended.FailureText!.Reproduces(ended.Failure).Should().BeTrue();
-        var german = RebootText.Localize(ended.Failure, ended.FailureText, "de")!;
+        var german = KeyedSentence.Localize(ended.Failure, ended.FailureText, "de")!;
         german.Should().StartWith("festgefahren: Status AwaitingRestart, kein Fortschritt seit 2026-01-01 00:00:00Z");
         german.Should().Contain("kein danach gestarteter Prozess hat seine Prüfungen gemeldet");
-        RebootText.Localize(ended.Failure, ended.FailureText, "en").Should().Be(ended.Failure, "control: an English viewer reads the stored text");
+        KeyedSentence.Localize(ended.Failure, ended.FailureText, "en").Should().Be(ended.Failure, "control: an English viewer reads the stored text");
 
         var log = InstanceReboot.LocalizedLog(ended, "de");
         log[^1].Should().StartWith("2026-01-01 02:00:00Z als fehlgeschlagen beendet — festgefahren: Status AwaitingRestart");
 
         // A writer that replaces the text without the keys is rendered verbatim — never as the stale keys.
         var rewritten = ended with { Failure = "something else" };
-        RebootText.Localize(rewritten.Failure, rewritten.FailureText, "de").Should().Be("something else");
+        KeyedSentence.Localize(rewritten.Failure, rewritten.FailureText, "de").Should().Be("something else");
     }
 
     /// <summary>
@@ -130,7 +130,7 @@ public class InstanceRebootOutcomeLocalizedTest(ITestOutputHelper output) : Mono
                     [
                         new InstanceRebootCheck { Name = "smoke:thread", Outcome = InstanceRebootCheckOutcome.Passed, Detail = "ok" },
                         InstanceReboot.CheckOf("health:x", InstanceRebootCheckOutcome.NotMeasured,
-                            RebootText.Of("reboot.check.notRegistered", ("component", "X"))),
+                            KeyedSentence.Of("reboot.check.notRegistered", ("component", "X"))),
                     ],
                 }),
         };
@@ -161,7 +161,7 @@ public class InstanceRebootOutcomeLocalizedTest(ITestOutputHelper output) : Mono
     {
         var legacy = AwaitingRestart() with { Log = ["old 1", "old 2", "old 3"] };
         var appended = InstanceReboot.AppendLog(legacy, 3,
-            RebootText.Verbatim("2026-01-01 00:00:00Z").Then(RebootText.Of("reboot.restart.requested")));
+            KeyedSentence.Verbatim("2026-01-01 00:00:00Z").Then(KeyedSentence.Of("reboot.restart.requested")));
         appended.Log.Should().Equal("old 2", "old 3", "2026-01-01 00:00:00Z requested");
         InstanceReboot.LocalizedLog(appended, "de").Should().Equal("old 2", "old 3", "2026-01-01 00:00:00Z angefordert");
     }
@@ -216,5 +216,5 @@ public class InstanceRebootOutcomeLocalizedTest(ITestOutputHelper output) : Mono
         _ => [],
     };
 
-    private static string LocalizationCatalogText(RebootText text, string locale) => text.Render(locale);
+    private static string LocalizationCatalogText(KeyedSentence text, string locale) => text.Render(locale);
 }

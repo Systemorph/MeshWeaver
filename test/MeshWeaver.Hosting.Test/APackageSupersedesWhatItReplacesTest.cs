@@ -129,6 +129,7 @@ public class APackageSupersedesWhatItReplacesTest(ITestOutputHelper output) : Mo
             .Select(n => n.ContentAs<PackageUninstallRequest>(Mesh.JsonSerializerOptions))
             .OfType<PackageUninstallRequest>()
             .Where(r => PackageUninstallStatus.IsTerminal(r.Status) || r.Status == PackageUninstallStatus.AwaitingConfirmation)
+            .Select(KeyedOutcome.Of)
             .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
 
     /// <summary>Rename A→B: B's install record declares <c>supersedes: [A]</c>; A's install record and its

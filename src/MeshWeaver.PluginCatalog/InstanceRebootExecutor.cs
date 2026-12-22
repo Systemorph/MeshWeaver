@@ -124,22 +124,22 @@ public static class InstanceRebootExecutor
     /// <summary>The keyed form of <see cref="DescribeAdopt"/> (MeshWeaver#7322) — the words through the
     /// catalog, the versions, decision and reason as written. Pure.</summary>
     /// <param name="outcome">What the adopt answered.</param>
-    public static RebootText DescribeAdoptText(ModuleAdoptOutcome outcome) =>
+    public static KeyedSentence DescribeAdoptText(ModuleAdoptOutcome outcome) =>
         outcome.Failure is { } failure
-            ? RebootText.Of("reboot.adopt.failed", ("failure", failure))
+            ? KeyedSentence.Of("reboot.adopt.failed", ("failure", failure))
             : outcome.FilesLanded > 0
-                ? RebootText.Of("reboot.adopt.landed",
+                ? KeyedSentence.Of("reboot.adopt.landed",
                     ("version", outcome.LandedVersion ?? outcome.ServedVersion ?? "?"),
                     ("files", outcome.FilesLanded.ToString(System.Globalization.CultureInfo.InvariantCulture)))
-                : RebootText.Of("reboot.adopt.notLanded")
-                    .Then(RebootText.Or(outcome.Verdict?.Action.ToString(), "reboot.adopt.noDecision"))
-                    .Then(RebootText.Verbatim(":"), glue: "")
-                    .Then(RebootText.Or(outcome.Verdict?.Reason, "reboot.noReasonRecorded"))
-                    .Then(RebootText.Of("reboot.adopt.served"))
-                    .Then(RebootText.Or(outcome.ServedVersion, "reboot.word.none"))
-                    .Then(RebootText.Verbatim(";"), glue: "")
-                    .Then(RebootText.Or(outcome.LandedBefore, "reboot.word.nothing"))
-                    .Then(RebootText.Of("reboot.adopt.keepsRunning"));
+                : KeyedSentence.Of("reboot.adopt.notLanded")
+                    .Then(KeyedSentence.Or(outcome.Verdict?.Action.ToString(), "reboot.adopt.noDecision"))
+                    .Then(KeyedSentence.Verbatim(":"), glue: "")
+                    .Then(KeyedSentence.Or(outcome.Verdict?.Reason, "reboot.noReasonRecorded"))
+                    .Then(KeyedSentence.Of("reboot.adopt.served"))
+                    .Then(KeyedSentence.Or(outcome.ServedVersion, "reboot.word.none"))
+                    .Then(KeyedSentence.Verbatim(";"), glue: "")
+                    .Then(KeyedSentence.Or(outcome.LandedBefore, "reboot.word.nothing"))
+                    .Then(KeyedSentence.Of("reboot.adopt.keepsRunning"));
 
     /// <summary>Reports why the executor's step chain ended (<see cref="ExecutorStopLog"/>).</summary>
     internal static void LogStopped(ILogger? logger, Exception ex, Address address, bool hubShuttingDown = false) =>
@@ -222,7 +222,7 @@ public static class InstanceRebootExecutor
                 return Observable.Empty<Unit>();
             if (!string.Equals(node.CreatedBy, WellKnownUsers.System, StringComparison.OrdinalIgnoreCase))
                 return Once(ref finished, () => Finish(
-                    RebootText.Of("reboot.finish.notSystem", ("by", node.CreatedBy ?? ""))));
+                    KeyedSentence.Of("reboot.finish.notSystem", ("by", node.CreatedBy ?? ""))));
             if (InstanceReboot.ValidateText(request) is { } invalid)
                 return Once(ref finished, () => Finish(invalid));
 
@@ -243,7 +243,7 @@ public static class InstanceRebootExecutor
                 InstanceRebootStatus.AwaitingRestart when request.RestartRequestedAt is null =>
                     Once(ref restarting, () => IssueRestart(request)),
                 InstanceRebootStatus.AwaitingRestart => Evaluate(request),
-                _ => Once(ref finished, () => Finish(RebootText.Of("reboot.finish.unknownStatus", ("status", request.Status)))),
+                _ => Once(ref finished, () => Finish(KeyedSentence.Of("reboot.finish.unknownStatus", ("status", request.Status)))),
             };
         }
 
@@ -254,25 +254,25 @@ public static class InstanceRebootExecutor
 
         private IObservable<Unit> Prepare(InstanceRebootRequest request) =>
             Write(r => r with { Status = InstanceRebootStatus.Preparing },
-                    Line(RebootText.Of("reboot.log.requestedBy")
-                        .Then(request.RequestedBy is { } by ? RebootText.Verbatim(by) : RebootText.Of("reboot.unattributed"))
-                        .Then(RebootText.Of(request.Wedged ? "reboot.log.requestedTriggerWedged" : "reboot.log.requestedTrigger",
+                    Line(KeyedSentence.Of("reboot.log.requestedBy")
+                        .Then(request.RequestedBy is { } by ? KeyedSentence.Verbatim(by) : KeyedSentence.Of("reboot.unattributed"))
+                        .Then(KeyedSentence.Of(request.Wedged ? "reboot.log.requestedTriggerWedged" : "reboot.log.requestedTrigger",
                             ("trigger", request.Trigger), ("reason", request.Reason)))
-                        .Then(request.WedgeEvidence is { } e ? RebootText.Of("reboot.log.wedgeEvidence", ("evidence", e)) : RebootText.Empty, glue: "")))
+                        .Then(request.WedgeEvidence is { } e ? KeyedSentence.Of("reboot.log.wedgeEvidence", ("evidence", e)) : KeyedSentence.Empty, glue: "")))
                 .SelectMany(_ => StepSync())
                 .SelectMany(_ => StepModules())
                 .SelectMany(_ => StepImage(request.Wedged))
                 .SelectMany(_ => Write(r => r with { Status = InstanceRebootStatus.AwaitingRestart },
-                    Line(RebootText.Of("reboot.log.prepared"))))
-                .Catch((Exception ex) => Finish(RebootText.Of("reboot.finish.prepareFaulted", ("message", ex.Message))));
+                    Line(KeyedSentence.Of("reboot.log.prepared"))))
+                .Catch((Exception ex) => Finish(KeyedSentence.Of("reboot.finish.prepareFaulted", ("message", ex.Message))));
 
-        private static RebootText SyncLine(ModuleSourceUpdateRow row) =>
-            RebootText.Of("reboot.log.sync", ("source", row.ConfigPath), ("outcome", row.Outcome), ("detail", row.Detail));
+        private static KeyedSentence SyncLine(ModuleSourceUpdateRow row) =>
+            KeyedSentence.Of("reboot.log.sync", ("source", row.ConfigPath), ("outcome", row.Outcome), ("detail", row.Detail));
 
         private IObservable<Unit> StepSync() =>
-            Mark(InstanceRebootSteps.Sync, InstanceRebootStepOutcome.Running, RebootText.Of("reboot.sync.running"))
+            Mark(InstanceRebootSteps.Sync, InstanceRebootStepOutcome.Running, KeyedSentence.Of("reboot.sync.running"))
                 .SelectMany(_ => hub.ServiceProvider.GetService<GitHubSyncService>() is null
-                    ? Mark(InstanceRebootSteps.Sync, InstanceRebootStepOutcome.Skipped, RebootText.Of("reboot.sync.noService"))
+                    ? Mark(InstanceRebootSteps.Sync, InstanceRebootStepOutcome.Skipped, KeyedSentence.Of("reboot.sync.noService"))
                     // Each finished source is recorded as progress on the request at once (MeshWeaver#6625): a
                     // batch of many healthy imports must not read as one silence longer than the window.
                     // A write REFUSED because the request ended emits nothing → false: no further source is
@@ -297,26 +297,26 @@ public static class InstanceRebootExecutor
                             .Select(r => Line(SyncLine(r))).ToArray();
                         // Reason-neutral: a row is skipped as not a module source OR as not started behind an
                         // unfinished import (#6625) — each sync line says which.
-                        var summary = RebootText.Of("reboot.sync.summary",
+                        var summary = KeyedSentence.Of("reboot.sync.summary",
                                 ("updated", updated.Count.ToString(invariant)),
                                 ("failed", failed.Count.ToString(invariant)),
                                 ("skipped", (rows.Count - updated.Count - failed.Count).ToString(invariant)))
-                            .Then(RebootText.Join("; ", failed.Select(f => RebootText.Verbatim($"{f.ConfigPath} — {f.Detail}"))), glue: ": ");
+                            .Then(KeyedSentence.Join("; ", failed.Select(f => KeyedSentence.Verbatim($"{f.ConfigPath} — {f.Detail}"))), glue: ": ");
                         var outcome = !failed.IsEmpty ? InstanceRebootStepOutcome.Failed
                             : updated.IsEmpty ? InstanceRebootStepOutcome.Skipped
                             : InstanceRebootStepOutcome.Ok;
                         return Mark(InstanceRebootSteps.Sync, outcome,
-                            updated.IsEmpty && failed.IsEmpty ? RebootText.Of("reboot.sync.nothing").Then(summary) : summary, lines);
+                            updated.IsEmpty && failed.IsEmpty ? KeyedSentence.Of("reboot.sync.nothing").Then(summary) : summary, lines);
                     }))
                 .Catch((Exception ex) => Mark(InstanceRebootSteps.Sync, InstanceRebootStepOutcome.Failed,
-                    RebootText.Of("reboot.faulted", ("message", ex.Message))));
+                    KeyedSentence.Of("reboot.faulted", ("message", ex.Message))));
 
         private IObservable<Unit> StepModules() =>
-            Mark(InstanceRebootSteps.Modules, InstanceRebootStepOutcome.Running, RebootText.Of("reboot.modules.running"))
+            Mark(InstanceRebootSteps.Modules, InstanceRebootStepOutcome.Running, KeyedSentence.Of("reboot.modules.running"))
                 // Each module whose reload ended is recorded as progress at once (#6625 review), and a write
                 // refused because the request ended answers false: no further module is reloaded.
                 .SelectMany(_ => ModuleReloadExecutor.ResolveAndLandReporting(hub, module: null, (module, outcome) =>
-                    Write(r => r, Line(RebootText.Of("reboot.log.module", ("module", module)).Then(DescribeAdoptText(outcome))))
+                    Write(r => r, Line(KeyedSentence.Of("reboot.log.module", ("module", module)).Then(DescribeAdoptText(outcome))))
                         .Select(_ => true)
                         .DefaultIfEmpty(false)
                         .Catch((Exception ex) =>
@@ -333,49 +333,49 @@ public static class InstanceRebootExecutor
                             problem.StartsWith("no installed package", StringComparison.Ordinal)
                                 ? InstanceRebootStepOutcome.Skipped
                                 : InstanceRebootStepOutcome.Failed,
-                            RebootText.Verbatim(problem));
+                            KeyedSentence.Faithful(problem, landed.ProblemText));
                     var invariant = System.Globalization.CultureInfo.InvariantCulture;
                     var items = landed.Items;
                     var failures = items.Where(i => i.Failure is not null).ToImmutableList();
                     var newly = items.Where(i => i.Failure is null && i.Landed).ToImmutableList();
-                    var summary = RebootText.Of("reboot.modules.summary",
+                    var summary = KeyedSentence.Of("reboot.modules.summary",
                             ("count", items.Count.ToString(invariant)),
                             ("landed", newly.Count.ToString(invariant)),
                             ("failed", failures.Count.ToString(invariant)))
-                        .Then(newly.IsEmpty ? RebootText.Empty : RebootText.Of("reboot.modules.landedList",
+                        .Then(newly.IsEmpty ? KeyedSentence.Empty : KeyedSentence.Of("reboot.modules.landedList",
                             ("list", string.Join(", ", newly.Select(i => $"{i.Module} {i.TargetVersion}")))))
-                        .Then(failures.IsEmpty ? RebootText.Empty
-                            : RebootText.Verbatim("— " + string.Join("; ", failures.Select(i => $"{i.Module}: {i.Failure}"))));
+                        .Then(failures.IsEmpty ? KeyedSentence.Empty
+                            : KeyedSentence.Verbatim("— " + string.Join("; ", failures.Select(i => $"{i.Module}: {i.Failure}"))));
                     // A floor above the running platform is a DECLINE by name — the right answer, not a red step;
                     // anything else that kept a module from landing is red.
                     var red = failures.Any(i => !i.Failure!.StartsWith("declined", StringComparison.Ordinal));
-                    return Write(r => r with { Modules = items }, Line(RebootText.Of("reboot.log.modules").Then(summary)))
+                    return Write(r => r with { Modules = items }, Line(KeyedSentence.Of("reboot.log.modules").Then(summary)))
                         .SelectMany(_ => Mark(InstanceRebootSteps.Modules,
                             red ? InstanceRebootStepOutcome.Failed : InstanceRebootStepOutcome.Ok, summary));
                 })
                 .Catch((Exception ex) => Mark(InstanceRebootSteps.Modules, InstanceRebootStepOutcome.Failed,
-                    RebootText.Of("reboot.faulted", ("message", ex.Message))));
+                    KeyedSentence.Of("reboot.faulted", ("message", ex.Message))));
 
         private IObservable<Unit> StepImage(bool wedged)
         {
             var activation = hub.ServiceProvider.GetService<IInstanceRebootActivation>();
             if (activation is null)
-                return Mark(InstanceRebootSteps.Image, InstanceRebootStepOutcome.Skipped, RebootText.Of("reboot.image.noActivation"));
-            return Mark(InstanceRebootSteps.Image, InstanceRebootStepOutcome.Running, RebootText.Of("reboot.image.running"))
+                return Mark(InstanceRebootSteps.Image, InstanceRebootStepOutcome.Skipped, KeyedSentence.Of("reboot.image.noActivation"));
+            return Mark(InstanceRebootSteps.Image, InstanceRebootStepOutcome.Running, KeyedSentence.Of("reboot.image.running"))
                 .SelectMany(_ => activation.SelectImage(wedged).Take(1))
                 .SelectMany(choice => Write(r => r with { RunningImage = choice.Running, TargetImage = choice.Target },
-                        Line(RebootText.Of("reboot.log.image", ("running", choice.Running ?? "?"))
-                            .Then(choice.Target is { } target ? RebootText.Verbatim(target) : RebootText.Of("reboot.image.noTarget"))
-                            .Then(RebootText.Verbatim($"— {choice.Detail}"))))
+                        Line(KeyedSentence.Of("reboot.log.image", ("running", choice.Running ?? "?"))
+                            .Then(choice.Target is { } target ? KeyedSentence.Verbatim(target) : KeyedSentence.Of("reboot.image.noTarget"))
+                            .Then(KeyedSentence.Verbatim($"— {choice.Detail}"))))
                     .SelectMany(_ => Mark(InstanceRebootSteps.Image,
                         choice.Failed ? InstanceRebootStepOutcome.Failed
                         : choice.Target is null ? InstanceRebootStepOutcome.Skipped
                         : InstanceRebootStepOutcome.Ok,
                         choice.Target is null
-                            ? RebootText.Of("reboot.image.noNewer", ("detail", choice.Detail))
-                            : RebootText.Verbatim($"{choice.Target} — {choice.Detail}"))))
+                            ? KeyedSentence.Of("reboot.image.noNewer", ("detail", choice.Detail))
+                            : KeyedSentence.Verbatim($"{choice.Target} — {choice.Detail}"))))
                 .Catch((Exception ex) => Mark(InstanceRebootSteps.Image, InstanceRebootStepOutcome.Failed,
-                    RebootText.Of("reboot.faulted", ("message", ex.Message))));
+                    KeyedSentence.Of("reboot.faulted", ("message", ex.Message))));
         }
 
         // ── Step 4 ────────────────────────────────────────────────────────────────────────────
@@ -384,45 +384,45 @@ public static class InstanceRebootExecutor
         {
             var activation = hub.ServiceProvider.GetService<IInstanceRebootActivation>();
             if (activation is null)
-                return Mark(InstanceRebootSteps.Restart, InstanceRebootStepOutcome.Failed, RebootText.Of("reboot.restart.noPath"))
-                    .SelectMany(_ => Finish(RebootText.Of("reboot.finish.noRestartPath")));
+                return Mark(InstanceRebootSteps.Restart, InstanceRebootStepOutcome.Failed, KeyedSentence.Of("reboot.restart.noPath"))
+                    .SelectMany(_ => Finish(KeyedSentence.Of("reboot.finish.noRestartPath")));
             var choice = new RebootImageChoice(request.RunningImage, request.TargetImage, "as chosen by the Image step");
             var reason = $"reboot {ModuleReloadExecutor.PathOf(hub)} by {request.RequestedBy ?? "(unattributed)"} ({request.Trigger}): {request.Reason}";
             // 🚨 Stamp FIRST, then ask. A resumed executor sees the stamp and never asks again.
             return Write(r => r with { RestartRequestedAt = DateTimeOffset.UtcNow }, Line(
                     request.TargetImage is null
-                        ? RebootText.Of("reboot.log.restartRunning")
-                        : RebootText.Of("reboot.log.rollTo", ("target", request.TargetImage))))
-                .SelectMany(_ => Mark(InstanceRebootSteps.Restart, InstanceRebootStepOutcome.Running, RebootText.Of("reboot.restart.requested")))
+                        ? KeyedSentence.Of("reboot.log.restartRunning")
+                        : KeyedSentence.Of("reboot.log.rollTo", ("target", request.TargetImage))))
+                .SelectMany(_ => Mark(InstanceRebootSteps.Restart, InstanceRebootStepOutcome.Running, KeyedSentence.Of("reboot.restart.requested")))
                 .SelectMany(_ => activation.Activate(choice, reason).Take(1))
                 .SelectMany(outcome => outcome.Scheduled
-                    ? Mark(InstanceRebootSteps.Restart, InstanceRebootStepOutcome.Ok, RebootText.Verbatim($"{outcome.Kind}: {outcome.Detail}"))
-                        .SelectMany(_ => Mark(InstanceRebootSteps.Verify, InstanceRebootStepOutcome.Running, RebootText.Of("reboot.verify.waiting")))
+                    ? Mark(InstanceRebootSteps.Restart, InstanceRebootStepOutcome.Ok, KeyedSentence.Verbatim($"{outcome.Kind}: {outcome.Detail}"))
+                        .SelectMany(_ => Mark(InstanceRebootSteps.Verify, InstanceRebootStepOutcome.Running, KeyedSentence.Of("reboot.verify.waiting")))
                     : string.Equals(outcome.Kind, RebootActivationKinds.Faulted, StringComparison.Ordinal)
-                        ? Fault(RebootText.Of("reboot.restart.faultedKind", ("kind", outcome.Kind), ("detail", outcome.Detail)))
-                        : Mark(InstanceRebootSteps.Restart, InstanceRebootStepOutcome.Failed, RebootText.Verbatim($"{outcome.Kind}: {outcome.Detail}"))
-                            .SelectMany(_ => Finish(RebootText.Of("reboot.finish.restartRefused", ("kind", outcome.Kind), ("detail", outcome.Detail)))))
+                        ? Fault(KeyedSentence.Of("reboot.restart.faultedKind", ("kind", outcome.Kind), ("detail", outcome.Detail)))
+                        : Mark(InstanceRebootSteps.Restart, InstanceRebootStepOutcome.Failed, KeyedSentence.Verbatim($"{outcome.Kind}: {outcome.Detail}"))
+                            .SelectMany(_ => Finish(KeyedSentence.Of("reboot.finish.restartRefused", ("kind", outcome.Kind), ("detail", outcome.Detail)))))
                 // A restart request that THREW is a crash, never a decided "cannot restart" (#6172).
-                .Catch((Exception ex) => Fault(RebootText.Of("reboot.restart.faulted", ("message", ex.Message))));
+                .Catch((Exception ex) => Fault(KeyedSentence.Of("reboot.restart.faulted", ("message", ex.Message))));
         }
 
         /// <summary>The restart request crashed: the step is red for THIS attempt and the request goes
         /// Faulted (not terminal) — the reconcile pass re-arms it once its backoff is due.</summary>
-        private IObservable<Unit> Fault(RebootText why)
+        private IObservable<Unit> Fault(KeyedSentence why)
         {
             var english = why.ToEnglish();
             logger?.LogWarning("[Reboot] {Path}: attempt {Attempt} Faulted — {Why}; retried once its backoff is due",
                 ModuleReloadExecutor.PathOf(hub), attempt, english);
-            return Mark(InstanceRebootSteps.Restart, InstanceRebootStepOutcome.Failed, why.Then(RebootText.Of("reboot.restart.retried")))
+            return Mark(InstanceRebootSteps.Restart, InstanceRebootStepOutcome.Failed, why.Then(KeyedSentence.Of("reboot.restart.retried")))
                 .SelectMany(_ => Write(r => r with
                 {
                     Status = InstanceRebootStatus.Faulted,
                     FaultedAt = DateTimeOffset.UtcNow,
                     Failure = english,
                     FailureText = why,
-                }, Line(RebootText.Of("reboot.log.attemptFaulted", ("attempt", attempt.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+                }, Line(KeyedSentence.Of("reboot.log.attemptFaulted", ("attempt", attempt.ToString(System.Globalization.CultureInfo.InvariantCulture)))
                     .Then(why)
-                    .Then(RebootText.Of("reboot.log.rearmsIt")))));
+                    .Then(KeyedSentence.Of("reboot.log.rearmsIt")))));
         }
 
         // ── Step 5 ────────────────────────────────────────────────────────────────────────────
@@ -434,19 +434,19 @@ public static class InstanceRebootExecutor
                 process => membership is null || membership.StateOf(process) != ClusterMemberState.Gone);
             if (verdict is null || Interlocked.Exchange(ref finished, 1) != 0)
                 return Observable.Empty<Unit>();
-            var detail = RebootText.Faithful(verdict.Detail, verdict.DetailText);
+            var detail = KeyedSentence.Faithful(verdict.Detail, verdict.DetailText);
             // A self-patch restart can end the process that asked for it before the outcome line is
             // written; a process booted after the stamp reporting IS the evidence the restart happened.
             var restartRow = request.Steps.FirstOrDefault(s => s.Name == InstanceRebootSteps.Restart);
             var settleRestart = restartRow?.Outcome == InstanceRebootStepOutcome.Running
-                ? Mark(InstanceRebootSteps.Restart, InstanceRebootStepOutcome.Ok, RebootText.Of("reboot.restart.happened"))
+                ? Mark(InstanceRebootSteps.Restart, InstanceRebootStepOutcome.Ok, KeyedSentence.Of("reboot.restart.happened"))
                 : Observable.Return(Unit.Default);
             return settleRestart.SelectMany(_ => Mark(InstanceRebootSteps.Verify,
                     verdict.Passed ? InstanceRebootStepOutcome.Ok : InstanceRebootStepOutcome.Failed, detail)
                 .SelectMany(_ => Write(r =>
                 {
                     var red = InstanceReboot.RedStepsText(r);
-                    var failure = red.IsEmpty ? null : RebootText.Join("; ", red);
+                    var failure = red.IsEmpty ? null : KeyedSentence.Join("; ", red);
                     return r with
                     {
                         Status = red.IsEmpty ? InstanceRebootStatus.Done : InstanceRebootStatus.Failed,
@@ -454,16 +454,16 @@ public static class InstanceRebootExecutor
                         FailureText = failure,
                         CompletedAt = DateTimeOffset.UtcNow,
                     };
-                }, Line(RebootText.Of(verdict.Passed ? "reboot.log.verified" : "reboot.log.verificationRed").Then(detail)))));
+                }, Line(KeyedSentence.Of(verdict.Passed ? "reboot.log.verified" : "reboot.log.verificationRed").Then(detail)))));
         }
 
         // ── Writes ────────────────────────────────────────────────────────────────────────────
 
-        private IObservable<Unit> Mark(string step, string outcome, RebootText detail, params RebootText[] extraLines) =>
+        private IObservable<Unit> Mark(string step, string outcome, KeyedSentence detail, params KeyedSentence[] extraLines) =>
             Write(r => r with { Steps = InstanceReboot.WithStep(r.Steps, step, outcome, detail, DateTimeOffset.UtcNow) },
-                [.. extraLines, Line(RebootText.Of("reboot.log.step", ("step", step), ("outcome", outcome)).Then(detail))]);
+                [.. extraLines, Line(KeyedSentence.Of("reboot.log.step", ("step", step), ("outcome", outcome)).Then(detail))]);
 
-        private IObservable<Unit> Finish(RebootText failure)
+        private IObservable<Unit> Finish(KeyedSentence failure)
         {
             Interlocked.Exchange(ref finished, 1);
             var english = failure.ToEnglish();
@@ -472,7 +472,7 @@ public static class InstanceRebootExecutor
             {
                 Status = InstanceRebootStatus.Failed,
                 Failure = r.Failure is null ? english : $"{r.Failure}; {english}",
-                FailureText = r.Failure is null ? failure : RebootText.Faithful(r.Failure, r.FailureText).Then(failure, glue: "; "),
+                FailureText = KeyedSentence.Appended(r.Failure, r.FailureText, failure),
                 CompletedAt = DateTimeOffset.UtcNow,
             }, Line(failure));
         }
@@ -483,7 +483,7 @@ public static class InstanceRebootExecutor
         /// Sync result cannot start the module landing, and a request ended before the restart stamp cannot
         /// go on to ask for the restart. Each line is stored in English AND keyed (MeshWeaver#7322).
         /// </summary>
-        private IObservable<Unit> Write(Func<InstanceRebootRequest, InstanceRebootRequest> change, params RebootText[] lines)
+        private IObservable<Unit> Write(Func<InstanceRebootRequest, InstanceRebootRequest> change, params KeyedSentence[] lines)
         {
             var refused = 0;
             return Access.RunAsSystem(() => hub.GetWorkspace().GetMeshNodeStream()
@@ -507,8 +507,8 @@ public static class InstanceRebootExecutor
                 .Select(_ => Unit.Default);
         }
 
-        private static RebootText Line(RebootText text) =>
-            RebootText.Verbatim(InstanceReboot.Stamp(DateTimeOffset.UtcNow)).Then(text);
+        private static KeyedSentence Line(KeyedSentence text) =>
+            KeyedSentence.Verbatim(InstanceReboot.Stamp(DateTimeOffset.UtcNow)).Then(text);
     }
 }
 
@@ -633,9 +633,9 @@ public sealed class InstanceRebootAgent
                 .Timeout(check.Budget ?? options.CheckBudget)
                 .Catch((Exception ex) => Observable.Return(InstanceReboot.CheckOf(check.Name, InstanceRebootCheckOutcome.Failed,
                     ex is TimeoutException
-                        ? RebootText.Of("reboot.check.noAnswer",
+                        ? KeyedSentence.Of("reboot.check.noAnswer",
                             ("minutes", (check.Budget ?? options.CheckBudget).TotalMinutes.ToString("0", System.Globalization.CultureInfo.InvariantCulture)))
-                        : RebootText.Of("reboot.check.faulted", ("type", ex.GetType().Name), ("message", ex.Message))))))
+                        : KeyedSentence.Of("reboot.check.faulted", ("type", ex.GetType().Name), ("message", ex.Message))))))
             .Merge()
             .ToList()
             .Select(results => results.OrderBy(r => r.Name, StringComparer.Ordinal).ToList())
@@ -666,7 +666,7 @@ public sealed class PendingModuleActivationRebootCheck : IInstanceRebootCheck
         var activations = meshHub.ServiceProvider.GetService<PendingModuleActivations>();
         if (activations is null)
             return Observable.Return(InstanceReboot.CheckOf(Name, InstanceRebootCheckOutcome.NotMeasured,
-                RebootText.Of("reboot.check.notRegistered", ("component", nameof(PendingModuleActivations)))));
+                KeyedSentence.Of("reboot.check.notRegistered", ("component", nameof(PendingModuleActivations)))));
         var pool = meshHub.ServiceProvider.GetService<IoPoolRegistry>()?.Get(IoPoolNames.FileSystem);
         var read = pool is null
             ? Observable.Defer(() => Observable.Return(activations.Read()))
@@ -698,11 +698,11 @@ public sealed class ContentTypesRebootCheck : IInstanceRebootCheck
         var registry = meshHub.ServiceProvider.GetService<ContentDegradationRegistry>();
         if (registry is null)
             return Observable.Return(InstanceReboot.CheckOf(Name, InstanceRebootCheckOutcome.NotMeasured,
-                RebootText.Of("reboot.check.notRegistered", ("component", nameof(ContentDegradationRegistry)))));
+                KeyedSentence.Of("reboot.check.notRegistered", ("component", nameof(ContentDegradationRegistry)))));
         var degraded = registry.Unresolved(meshHub.ServiceProvider.GetService<IMeshContentTypeRegistry>());
         return Observable.Return(InstanceReboot.CheckOf(Name,
             degraded.Count == 0 ? InstanceRebootCheckOutcome.Passed : InstanceRebootCheckOutcome.Failed,
-            RebootText.Verbatim(ContentDegradationRegistry.Describe(degraded)).Then(RebootText.Of("reboot.check.contentTypesScope"))));
+            KeyedSentence.Verbatim(ContentDegradationRegistry.Describe(degraded)).Then(KeyedSentence.Of("reboot.check.contentTypesScope"))));
     });
 }
 
@@ -728,7 +728,7 @@ public sealed class NodeTypeBakeRebootCheck : IInstanceRebootCheck
         var options = meshHub.ServiceProvider.GetService<InstanceRebootOptions>() ?? new InstanceRebootOptions();
         if (state is null)
             return Observable.Return(InstanceReboot.CheckOf(Name, InstanceRebootCheckOutcome.NotMeasured,
-                RebootText.Of("reboot.check.notRegistered", ("component", nameof(NodeTypeBakeGateState)))));
+                KeyedSentence.Of("reboot.check.notRegistered", ("component", nameof(NodeTypeBakeGateState)))));
         return Observable.Interval(SettlePoll).StartWithInline(0L)
             .Select(_ => state.Phase)
             .Where(phase => phase is not (BakePhase.NotStarted or BakePhase.Running))
@@ -738,7 +738,7 @@ public sealed class NodeTypeBakeRebootCheck : IInstanceRebootCheck
                 [.. state.Regressions, .. state.ContentBroken, .. state.WithoutBaseline, .. state.Unevaluated],
                 options.CriticalNamespaces))
             .Catch((TimeoutException _) => Observable.Return(InstanceReboot.CheckOf(Name, InstanceRebootCheckOutcome.Failed,
-                RebootText.Of("reboot.check.bakeUnsettled",
+                KeyedSentence.Of("reboot.check.bakeUnsettled",
                     ("minutes", options.BakeSettleBudget.TotalMinutes.ToString("0", System.Globalization.CultureInfo.InvariantCulture)),
                     ("phase", state.Phase.ToString()), ("detail", state.Detail)))));
     }
@@ -754,10 +754,10 @@ public sealed class NodeTypeBakeRebootCheck : IInstanceRebootCheck
         var red = failing.Where(f => IsCritical(f.Key)).Select(f => $"{f.Key} ({f.Value})").Distinct().ToImmutableList();
         var other = failing.Where(f => !IsCritical(f.Key)).Select(f => f.Key).Distinct().ToImmutableList();
         var text = (red.IsEmpty
-                ? RebootText.Of("reboot.check.bakeGreen", ("critical", string.Join(", ", critical)), ("phase", phase.ToString()))
-                : RebootText.Of("reboot.check.bakeRed", ("count", red.Count.ToString(invariant)), ("phase", phase.ToString()),
+                ? KeyedSentence.Of("reboot.check.bakeGreen", ("critical", string.Join(", ", critical)), ("phase", phase.ToString()))
+                : KeyedSentence.Of("reboot.check.bakeRed", ("count", red.Count.ToString(invariant)), ("phase", phase.ToString()),
                     ("types", string.Join("; ", red))))
-            .Then(other.IsEmpty ? RebootText.Empty : RebootText.Of("reboot.check.bakeOther",
+            .Then(other.IsEmpty ? KeyedSentence.Empty : KeyedSentence.Of("reboot.check.bakeOther",
                 ("count", other.Count.ToString(invariant)), ("types", string.Join(", ", other.Take(10)))), glue: "; ");
         return InstanceReboot.CheckOf(name, red.IsEmpty ? InstanceRebootCheckOutcome.Passed : InstanceRebootCheckOutcome.Failed, text);
     }
@@ -785,10 +785,10 @@ public sealed class SingletonsResumedRebootCheck : IInstanceRebootCheck
         var options = meshHub.ServiceProvider.GetService<InstanceRebootOptions>() ?? new InstanceRebootOptions();
         if (options.SingletonPasses.IsDefaultOrEmpty)
             return Observable.Return(InstanceReboot.CheckOf(Name, InstanceRebootCheckOutcome.NotMeasured,
-                RebootText.Of("reboot.check.noSingletons")));
+                KeyedSentence.Of("reboot.check.noSingletons")));
         if (request.RestartRequestedAt is not { } restart)
             return Observable.Return(InstanceReboot.CheckOf(Name, InstanceRebootCheckOutcome.Failed,
-                RebootText.Of("reboot.check.noRestartStamp")));
+                KeyedSentence.Of("reboot.check.noRestartStamp")));
         return options.SingletonPasses.ToObservable()
             .Select(pass => One(meshHub, pass, restart, options.SingletonResumeBudget))
             .Merge()
@@ -811,7 +811,7 @@ public sealed class SingletonsResumedRebootCheck : IInstanceRebootCheck
             .Select(change => change.Items.Any(n => string.Equals(n.Path, pass.Path, StringComparison.Ordinal)))
             .SelectMany(exists => !exists
                 ? Observable.Return(InstanceReboot.CheckOf(pass.Name, InstanceRebootCheckOutcome.NotMeasured,
-                    RebootText.Of("reboot.check.singletonMissing", ("path", pass.Path))))
+                    KeyedSentence.Of("reboot.check.singletonMissing", ("path", pass.Path))))
                 : access.RunAsSystem(() => meshHub.GetMeshNodeStream(pass.Path))
                     .Select(node => PassAt(node?.Content, pass.Field, meshHub))
                     .Do(at => last = at ?? last)
@@ -819,19 +819,19 @@ public sealed class SingletonsResumedRebootCheck : IInstanceRebootCheck
                     .Take(1)
                     .Timeout(budget)
                     .Select(at => InstanceReboot.CheckOf(pass.Name, InstanceRebootCheckOutcome.Passed,
-                        RebootText.Of("reboot.check.singletonResumed", ("path", pass.Path), ("field", pass.Field),
+                        KeyedSentence.Of("reboot.check.singletonResumed", ("path", pass.Path), ("field", pass.Field),
                             ("at", InstanceReboot.Stamp(at!.Value)), ("restart", InstanceReboot.Stamp(restart)))))
                     .Catch((Exception ex) => Observable.Return(InstanceReboot.CheckOf(pass.Name, InstanceRebootCheckOutcome.Failed,
                         ex is TimeoutException
-                            ? RebootText.Of("reboot.check.singletonStuck",
+                            ? KeyedSentence.Of("reboot.check.singletonStuck",
                                     ("restart", InstanceReboot.Stamp(restart)),
                                     ("minutes", budget.TotalMinutes.ToString("0", System.Globalization.CultureInfo.InvariantCulture)),
                                     ("path", pass.Path), ("field", pass.Field))
-                                .Then(RebootText.Or(last is { } l ? InstanceReboot.Stamp(l) : null, "reboot.word.none"))
-                                .Then(RebootText.Of("reboot.check.singletonDidNotResume"), glue: "")
-                            : RebootText.Of("reboot.check.unreadable", ("path", pass.Path), ("type", ex.GetType().Name), ("message", ex.Message))))))
+                                .Then(KeyedSentence.Or(last is { } l ? InstanceReboot.Stamp(l) : null, "reboot.word.none"))
+                                .Then(KeyedSentence.Of("reboot.check.singletonDidNotResume"), glue: "")
+                            : KeyedSentence.Of("reboot.check.unreadable", ("path", pass.Path), ("type", ex.GetType().Name), ("message", ex.Message))))))
             .Catch((Exception ex) => Observable.Return(InstanceReboot.CheckOf(pass.Name, InstanceRebootCheckOutcome.Failed,
-                RebootText.Of("reboot.check.existenceUnknown", ("path", pass.Path), ("type", ex.GetType().Name), ("message", ex.Message)))));
+                KeyedSentence.Of("reboot.check.existenceUnknown", ("path", pass.Path), ("type", ex.GetType().Name), ("message", ex.Message)))));
     }
 
     /// <summary>The instant a pass stamped in <paramref name="field"/> of <paramref name="content"/>, or null. Pure over the content.</summary>
@@ -855,6 +855,6 @@ public sealed class SingletonsResumedRebootCheck : IInstanceRebootCheck
             rows.Any(r => r.Outcome == InstanceRebootCheckOutcome.Failed) ? InstanceRebootCheckOutcome.Failed
             : rows.All(r => r.Outcome == InstanceRebootCheckOutcome.NotMeasured) ? InstanceRebootCheckOutcome.NotMeasured
             : InstanceRebootCheckOutcome.Passed,
-            RebootText.Join("; ", rows.Select(r => RebootText.Of("reboot.check.row", ("check", r.Name), ("outcome", r.Outcome))
-                .Then(RebootText.Faithful(r.Detail, r.DetailText)))));
+            KeyedSentence.Join("; ", rows.Select(r => KeyedSentence.Of("reboot.check.row", ("check", r.Name), ("outcome", r.Outcome))
+                .Then(KeyedSentence.Faithful(r.Detail, r.DetailText)))));
 }

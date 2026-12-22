@@ -13,7 +13,7 @@ namespace MeshWeaver.PluginCatalog;
 /// 🚨 The page of an <c>Admin/_Reboot/{id}</c> request (MeshWeaver#7322). The request stores its
 /// outcome — <see cref="InstanceRebootRequest.Failure"/>, each step's and each check's detail, the
 /// log — in English, the wire value every reader, log line and the watchdog's <c>stalled: </c>
-/// marker use, and a keyed form beside each (<see cref="RebootText"/>). The generic content view
+/// marker use, and a keyed form beside each (<see cref="KeyedSentence"/>). The generic content view
 /// rendered the English, so a German viewer read English; this page renders every keyed sentence
 /// in the VIEWER's language (<see cref="LayoutAreaLocalizationExtensions.ViewerLocale"/>, never the
 /// ambient culture), and a sentence with no faithful key — a module's own smoke-check detail, a
@@ -69,7 +69,7 @@ public static class InstanceRebootLayoutAreas
                 (nameof(RebootFactRow.Property), T("reboot.view.property")),
                 (nameof(RebootFactRow.Value), T("reboot.view.value"))));
 
-        if (RebootText.Localize(request.Failure, request.FailureText, locale) is { } failure)
+        if (KeyedSentence.Localize(request.Failure, request.FailureText, locale) is { } failure)
             page = page
                 .WithView(Controls.H3(T("reboot.view.failure")))
                 .WithView(Controls.Body(failure));
@@ -79,7 +79,7 @@ public static class InstanceRebootLayoutAreas
             .WithView(Grid(
                 request.Steps.Select(s => new RebootStepRow(
                     Word("reboot.step", s.Name), Word("reboot.outcome", s.Outcome),
-                    RebootText.Localize(s.Detail, s.DetailText, locale) ?? "", At(s.At))).ToArray(),
+                    KeyedSentence.Localize(s.Detail, s.DetailText, locale) ?? "", At(s.At))).ToArray(),
                 (nameof(RebootStepRow.Step), T("reboot.view.step")),
                 (nameof(RebootStepRow.Outcome), T("reboot.view.outcome")),
                 (nameof(RebootStepRow.Detail), T("reboot.view.detail")),
@@ -111,7 +111,7 @@ public static class InstanceRebootLayoutAreas
                 .WithView(Grid(
                     replica.Checks.Select(c => new RebootCheckRow(
                         c.Name, Word("reboot.outcome", c.Outcome),
-                        RebootText.Localize(c.Detail, c.DetailText, locale) ?? "")).ToArray(),
+                        KeyedSentence.Localize(c.Detail, c.DetailText, locale) ?? "")).ToArray(),
                     (nameof(RebootCheckRow.Check), T("reboot.view.check")),
                     (nameof(RebootCheckRow.Outcome), T("reboot.view.outcome")),
                     (nameof(RebootCheckRow.Detail), T("reboot.view.detail"))));
@@ -123,7 +123,7 @@ public static class InstanceRebootLayoutAreas
                 (nameof(RebootLogRow.Line), T("reboot.view.log"))));
     }
 
-    private static DataGridControl Grid<TRow>(TRow[] rows, params (string Property, string Title)[] columns)
+    internal static DataGridControl Grid<TRow>(TRow[] rows, params (string Property, string Title)[] columns)
         => columns.Aggregate(Controls.DataGrid(rows), (grid, column) => grid.WithColumn(
             new PropertyColumnControl<string> { Property = char.ToLowerInvariant(column.Property[0]) + column.Property[1..] }.WithTitle(column.Title)));
 

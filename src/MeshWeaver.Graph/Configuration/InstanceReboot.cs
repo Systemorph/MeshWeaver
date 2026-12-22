@@ -177,8 +177,8 @@ public record InstanceRebootRequest
     public string? Failure { get; init; }
 
     /// <summary>The keyed form of <see cref="Failure"/> (MeshWeaver#7322), rendered in the VIEWER's language
-    /// (<see cref="RebootText.Localize"/>) — used only while it reproduces <see cref="Failure"/>.</summary>
-    public RebootText? FailureText { get; init; }
+    /// (<see cref="KeyedSentence.Localize"/>) — used only while it reproduces <see cref="Failure"/>.</summary>
+    public KeyedSentence? FailureText { get; init; }
 
     /// <summary>When the request reached a terminal status. Executor-owned.</summary>
     public DateTimeOffset? CompletedAt { get; init; }
@@ -220,7 +220,7 @@ public record InstanceRebootRequest
     /// before keys existed simply has fewer of them. An empty entry is a line with no keyed form.
     /// Read through <see cref="InstanceReboot.LocalizedLog"/>.
     /// </summary>
-    public ImmutableList<RebootText>? LogText { get; init; }
+    public ImmutableList<KeyedSentence>? LogText { get; init; }
 }
 
 /// <summary>One step of a reboot and how it ended.</summary>
@@ -236,7 +236,7 @@ public record InstanceRebootStep
     public string? Detail { get; init; }
 
     /// <summary>The keyed form of <see cref="Detail"/> (MeshWeaver#7322) — used only while it reproduces it.</summary>
-    public RebootText? DetailText { get; init; }
+    public KeyedSentence? DetailText { get; init; }
 
     /// <summary>When the outcome was recorded.</summary>
     public DateTimeOffset? At { get; init; }
@@ -289,7 +289,7 @@ public record InstanceRebootCheck
 
     /// <summary>The keyed form of <see cref="Detail"/> (MeshWeaver#7322) — used only while it reproduces it.
     /// A check that sets none (a module's own smoke check) renders its <see cref="Detail"/> as written.</summary>
-    public RebootText? DetailText { get; init; }
+    public KeyedSentence? DetailText { get; init; }
 }
 
 /// <summary>What <see cref="InstanceReboot.Request"/> answers: the request's path, or why nothing was written.</summary>
@@ -307,7 +307,7 @@ public sealed record InstanceRebootTicket(string? Path, string? Refusal)
 public sealed record InstanceRebootVerdict(bool Passed, string Detail)
 {
     /// <summary>The keyed form of <see cref="Detail"/> (MeshWeaver#7322).</summary>
-    public RebootText? DetailText { get; init; }
+    public KeyedSentence? DetailText { get; init; }
 }
 
 /// <summary>
@@ -330,13 +330,13 @@ public static class InstanceReboot
 
     /// <summary>The keyed form of <see cref="Validate"/>'s answer, or null. Pure.</summary>
     /// <param name="request">The request to check.</param>
-    public static RebootText? ValidateText(InstanceRebootRequest request)
+    public static KeyedSentence? ValidateText(InstanceRebootRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Reason))
-            return RebootText.Of("reboot.invalid.noReason");
+            return KeyedSentence.Of("reboot.invalid.noReason");
         if (!string.Equals(request.Trigger, InstanceRebootTrigger.Person, StringComparison.Ordinal)
             && !string.Equals(request.Trigger, InstanceRebootTrigger.Watchdog, StringComparison.Ordinal))
-            return RebootText.Of("reboot.invalid.trigger",
+            return KeyedSentence.Of("reboot.invalid.trigger",
                 ("trigger", ActivationRecycle.SanitizeReason(request.Trigger)),
                 ("known", $"{InstanceRebootTrigger.Person}, {InstanceRebootTrigger.Watchdog}"));
         return null;
@@ -346,7 +346,7 @@ public static class InstanceReboot
     /// <param name="name">The check's name.</param>
     /// <param name="outcome">How it ended — <see cref="InstanceRebootCheckOutcome"/>.</param>
     /// <param name="detail">Its keyed sentence.</param>
-    public static InstanceRebootCheck CheckOf(string name, string outcome, RebootText detail) =>
+    public static InstanceRebootCheck CheckOf(string name, string outcome, KeyedSentence detail) =>
         new() { Name = name, Outcome = outcome, Detail = detail.ToEnglish(), DetailText = detail };
 
     /// <summary>The time stamp a log line starts with — the universal sortable form every language reads.</summary>
@@ -361,12 +361,12 @@ public static class InstanceReboot
     /// <param name="request">The request as it stands.</param>
     /// <param name="maxLines">How many lines to keep, or a non-positive value for all.</param>
     /// <param name="lines">The keyed lines (each already carries its time stamp).</param>
-    public static InstanceRebootRequest AppendLog(InstanceRebootRequest request, int maxLines, params RebootText[] lines)
+    public static InstanceRebootRequest AppendLog(InstanceRebootRequest request, int maxLines, params KeyedSentence[] lines)
     {
         if (lines.Length == 0)
             return request;
         var log = request.Log.AddRange(lines.Select(l => l.ToEnglish()));
-        var keyed = (request.LogText ?? ImmutableList<RebootText>.Empty).AddRange(lines);
+        var keyed = (request.LogText ?? ImmutableList<KeyedSentence>.Empty).AddRange(lines);
         if (maxLines > 0 && log.Count > maxLines)
             log = log.RemoveRange(0, log.Count - maxLines);
         if (keyed.Count > log.Count)
@@ -383,11 +383,11 @@ public static class InstanceReboot
     /// <returns>One rendered line per <see cref="InstanceRebootRequest.Log"/> line, in order.</returns>
     public static ImmutableList<string> LocalizedLog(InstanceRebootRequest request, string? locale)
     {
-        var keyed = request.LogText ?? ImmutableList<RebootText>.Empty;
+        var keyed = request.LogText ?? ImmutableList<KeyedSentence>.Empty;
         var offset = keyed.Count - request.Log.Count;
         return request.Log
             .Select((line, i) => i + offset >= 0 && i + offset < keyed.Count
-                ? RebootText.Localize(line, keyed[i + offset], locale) ?? line
+                ? KeyedSentence.Localize(line, keyed[i + offset], locale) ?? line
                 : line)
             .ToImmutableList();
     }
@@ -429,11 +429,11 @@ public static class InstanceReboot
         FaultedAt = null,
         CompletedAt = null,
         ProgressAt = now,
-    }, 0, RebootText.Verbatim(Stamp(now))
-        .Then(RebootText.Of("reboot.log.rearmed",
+    }, 0, KeyedSentence.Verbatim(Stamp(now))
+        .Then(KeyedSentence.Of("reboot.log.rearmed",
             ("attempt", (request.Attempt + 1).ToString(System.Globalization.CultureInfo.InvariantCulture))))
-        .Then(RebootText.Faithful(request.Failure ?? "", request.FailureText), glue: "")
-        .Then(RebootText.Verbatim("'"), glue: ""));
+        .Then(KeyedSentence.Faithful(request.Failure ?? "", request.FailureText), glue: "")
+        .Then(KeyedSentence.Verbatim("'"), glue: ""));
 
     /// <summary>
     /// 🚨 The retry half of <see cref="InstanceRebootStatus.Faulted"/>: lists the reboot requests,
@@ -533,7 +533,7 @@ public static class InstanceReboot
     /// <param name="now">The reader's clock.</param>
     /// <param name="defaultWindow">The window for a request that declares none.</param>
     /// <param name="retryUnit">The backoff unit of the faulted-restart re-arm.</param>
-    public static RebootText? StalledText(InstanceRebootRequest request, DateTimeOffset now, TimeSpan defaultWindow, TimeSpan retryUnit)
+    public static KeyedSentence? StalledText(InstanceRebootRequest request, DateTimeOffset now, TimeSpan defaultWindow, TimeSpan retryUnit)
     {
         if (InstanceRebootStatus.IsTerminal(request.Status))
             return null;
@@ -546,18 +546,18 @@ public static class InstanceReboot
         var where = request.Status switch
         {
             InstanceRebootStatus.AwaitingRestart when request.RestartRequestedAt is { } restart =>
-                RebootText.Of("reboot.stalled.awaitingRestart", ("at", Stamp(restart))),
+                KeyedSentence.Of("reboot.stalled.awaitingRestart", ("at", Stamp(restart))),
             InstanceRebootStatus.Faulted =>
-                RebootText.Of("reboot.stalled.faultedOpen")
+                KeyedSentence.Of("reboot.stalled.faultedOpen")
                     .Then(request.Failure is null
-                        ? RebootText.Of("reboot.noReasonRecorded")
-                        : RebootText.Faithful(request.Failure, request.FailureText), glue: "")
-                    .Then(RebootText.Of("reboot.stalled.faultedClose"), glue: ""),
+                        ? KeyedSentence.Of("reboot.noReasonRecorded")
+                        : KeyedSentence.Faithful(request.Failure, request.FailureText), glue: "")
+                    .Then(KeyedSentence.Of("reboot.stalled.faultedClose"), glue: ""),
             _ => at is null
-                ? RebootText.Of("reboot.stalled.noStep")
-                : RebootText.Of("reboot.stalled.lastStep", ("step", at.Name), ("outcome", at.Outcome)),
+                ? KeyedSentence.Of("reboot.stalled.noStep")
+                : KeyedSentence.Of("reboot.stalled.lastStep", ("step", at.Name), ("outcome", at.Outcome)),
         };
-        return RebootText.Of("reboot.stalled",
+        return KeyedSentence.Of("reboot.stalled",
                 ("status", request.Status),
                 ("last", Stamp(last)),
                 ("minutes", window.TotalMinutes.ToString("0", System.Globalization.CultureInfo.InvariantCulture)))
@@ -585,17 +585,15 @@ public static class InstanceReboot
         // 🚨 The English Failure is composed exactly as before: StalledMarker is the MACHINE marker
         // EndedAsStalled (and the watchdog through it) reads back, so it never passes through a catalog.
         // The keyed form (MeshWeaver#7322) is stored BESIDE it, for a viewer to read in their language.
-        var stalled = RebootText.Of("reboot.failure.stalled").Then(whyText);
+        var stalled = KeyedSentence.Of("reboot.failure.stalled").Then(whyText);
         return AppendLog(current with
         {
             Status = InstanceRebootStatus.Failed,
             Failure = current.Failure is null ? $"{StalledMarker}{why}" : $"{current.Failure}; {StalledMarker}{why}",
-            FailureText = current.Failure is null
-                ? stalled
-                : RebootText.Faithful(current.Failure, current.FailureText).Then(stalled, glue: "; "),
+            FailureText = KeyedSentence.Appended(current.Failure, current.FailureText, stalled),
             CompletedAt = now,
             RequestedEndIfStalledAt = null,
-        }, 0, RebootText.Verbatim(Stamp(now)).Then(RebootText.Of("reboot.log.endedStalled")).Then(whyText));
+        }, 0, KeyedSentence.Verbatim(Stamp(now)).Then(KeyedSentence.Of("reboot.log.endedStalled")).Then(whyText));
     }
 
     /// <summary>The marker <see cref="EndIfStalled"/> writes into <see cref="InstanceRebootRequest.Failure"/>,
@@ -792,29 +790,29 @@ public static class InstanceReboot
         var failures = (from r in counted
                         from c in r.Checks
                         where string.Equals(c.Outcome, InstanceRebootCheckOutcome.Failed, StringComparison.Ordinal)
-                        select RebootText.Of("reboot.verify.checkFailed", ("process", r.Process), ("check", c.Name))
-                            .Then(c.Detail is null ? RebootText.Of("reboot.word.failed") : RebootText.Faithful(c.Detail, c.DetailText)))
+                        select KeyedSentence.Of("reboot.verify.checkFailed", ("process", r.Process), ("check", c.Name))
+                            .Then(c.Detail is null ? KeyedSentence.Of("reboot.word.failed") : KeyedSentence.Faithful(c.Detail, c.DetailText)))
             .Concat(counted
                 .Where(r => !r.Checks.Any(c => c.Name.StartsWith(SmokePrefix, StringComparison.Ordinal)
                                               && c.Outcome != InstanceRebootCheckOutcome.NotMeasured))
-                .Select(r => RebootText.Of("reboot.verify.noSmoke", ("process", r.Process))))
+                .Select(r => KeyedSentence.Of("reboot.verify.noSmoke", ("process", r.Process))))
             .ToImmutableList();
         var unmeasured = (from r in counted
                           from c in r.Checks
                           where string.Equals(c.Outcome, InstanceRebootCheckOutcome.NotMeasured, StringComparison.Ordinal)
-                          select RebootText.Of("reboot.verify.notMeasured", ("process", r.Process), ("check", c.Name))
-                              .Then(c.Detail is null ? RebootText.Of("reboot.word.notRegistered") : RebootText.Faithful(c.Detail, c.DetailText), glue: "")
-                              .Then(RebootText.Verbatim(")"), glue: ""))
+                          select KeyedSentence.Of("reboot.verify.notMeasured", ("process", r.Process), ("check", c.Name))
+                              .Then(c.Detail is null ? KeyedSentence.Of("reboot.word.notRegistered") : KeyedSentence.Faithful(c.Detail, c.DetailText), glue: "")
+                              .Then(KeyedSentence.Verbatim(")"), glue: ""))
             .ToImmutableList();
-        RebootText WithNote(RebootText detail) => unmeasured.IsEmpty
+        KeyedSentence WithNote(KeyedSentence detail) => unmeasured.IsEmpty
             ? detail
-            : detail.Then(RebootText.Join("; ", unmeasured), glue: " [").Then(RebootText.Verbatim("]"), glue: "");
+            : detail.Then(KeyedSentence.Join("; ", unmeasured), glue: " [").Then(KeyedSentence.Verbatim("]"), glue: "");
         var text = failures.IsEmpty
-            ? WithNote(RebootText.Of("reboot.verify.green", ("count", counted.Count.ToString(invariant)))
-                .Then(RebootText.Join(", ", counted.Select(r => RebootText.Of("reboot.verify.greenReplica",
+            ? WithNote(KeyedSentence.Of("reboot.verify.green", ("count", counted.Count.ToString(invariant)))
+                .Then(KeyedSentence.Join(", ", counted.Select(r => KeyedSentence.Of("reboot.verify.greenReplica",
                     ("process", r.Process), ("image", r.Image ?? "?"),
                     ("passed", r.Checks.Count(c => c.Outcome == InstanceRebootCheckOutcome.Passed).ToString(invariant)))))))
-            : WithNote(RebootText.Join("; ", failures));
+            : WithNote(KeyedSentence.Join("; ", failures));
         return new InstanceRebootVerdict(failures.IsEmpty, text.ToEnglish()) { DetailText = text };
     }
 
@@ -824,17 +822,17 @@ public static class InstanceReboot
 
     /// <summary>The keyed form of <see cref="RedSteps"/> (MeshWeaver#7322). Pure.</summary>
     /// <param name="request">The request.</param>
-    public static ImmutableList<RebootText> RedStepsText(InstanceRebootRequest request) =>
+    public static ImmutableList<KeyedSentence> RedStepsText(InstanceRebootRequest request) =>
         request.Steps
             .Where(s => InstanceRebootStepOutcome.IsRed(s.Outcome))
-            .Select(s => RebootText.Of("reboot.redStep", ("step", s.Name))
-                .Then(s.Detail is null ? RebootText.Of("reboot.word.failed") : RebootText.Faithful(s.Detail, s.DetailText)))
+            .Select(s => KeyedSentence.Of("reboot.redStep", ("step", s.Name))
+                .Then(s.Detail is null ? KeyedSentence.Of("reboot.word.failed") : KeyedSentence.Faithful(s.Detail, s.DetailText)))
             .ToImmutableList();
 
     /// <summary>Sets the outcome of step <paramref name="name"/> (adding the row when a request predates it). Pure.</summary>
     public static ImmutableList<InstanceRebootStep> WithStep(
         ImmutableList<InstanceRebootStep> steps, string name, string outcome, string? detail, DateTimeOffset at)
-        => WithStep(steps, name, outcome, detail is null ? null : RebootText.Verbatim(detail), at);
+        => WithStep(steps, name, outcome, detail is null ? null : KeyedSentence.Verbatim(detail), at);
 
     /// <summary>Sets the outcome of step <paramref name="name"/> with a keyed detail (MeshWeaver#7322). Pure.</summary>
     /// <param name="steps">The step rows.</param>
@@ -843,7 +841,7 @@ public static class InstanceReboot
     /// <param name="detail">Its keyed sentence, or null.</param>
     /// <param name="at">When.</param>
     public static ImmutableList<InstanceRebootStep> WithStep(
-        ImmutableList<InstanceRebootStep> steps, string name, string outcome, RebootText? detail, DateTimeOffset at)
+        ImmutableList<InstanceRebootStep> steps, string name, string outcome, KeyedSentence? detail, DateTimeOffset at)
     {
         var row = new InstanceRebootStep { Name = name, Outcome = outcome, Detail = detail?.ToEnglish(), DetailText = detail, At = at };
         var index = steps.FindIndex(s => string.Equals(s.Name, name, StringComparison.Ordinal));
