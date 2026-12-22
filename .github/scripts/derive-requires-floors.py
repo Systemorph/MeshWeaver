@@ -812,6 +812,9 @@ CORE_CD_WORKFLOW = "main-cd.yml"
 CORE_RUN_PAGES = 10
 #: Core keeps a run's `promotion-record` 30 days (main-cd.yml `retention-days`); a day of margin.
 RECORD_DAYS = 29
+#: How long before a set a run can have started and still publish after it: the longest of the 500 runs of
+#: 2026-12-19…22 took 1.06 h.
+RUN_SPAN_HOURS = 6
 #: `4.0.16287`: a SemVer-era platform set, MAJOR.MINOR.<core CD run> (resolve-platform.py compose_set_name).
 PLATFORM_SET = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 #: The core line that seals each platform MAJOR (core .github/delivery-lines.json).
@@ -936,15 +939,26 @@ class CoreSets:
                              "still kept - refusing to judge floors against nothing")
         return sorted(found.items())
 
+    def _unsuccessful(self, since, until, lead=0):
+        """The ordinals of the runs created between two instants (`since` less `lead` hours) that finished
+        WITHOUT success. One of them can have promoted its set and failed, been cancelled or timed out
+        afterwards: that set is served like any other, so it moves a floor. It never becomes one."""
+        if self._unlisted is not None:
+            return {n for n, _ in self._unlisted}
+        import datetime
+        form = "%Y-%m-%dT%H:%M:%SZ"
+        since = (datetime.datetime.strptime(since, form) - datetime.timedelta(hours=lead)).strftime(form)
+        until = until or datetime.datetime.now(datetime.timezone.utc).strftime(form)
+        return {n for run, (n, _) in self._list(f"created={since}..{until}", CORE_RUN_PAGES)
+                if run.get("status") == "completed" and run.get("conclusion") != "success"}
+
     def _walk(self, start):
-        """The ordinals from set `start` upwards, lowest first: every listed set, and every run that finished
-        WITHOUT success. One of those can have promoted its set and failed, been cancelled or timed out
-        afterwards: that set is served like any other, so it moves a floor. It never becomes one. They are
-        listed day by day as the walk advances, so the listing covers exactly the range walked."""
+        """The ordinals from set `start` upwards, lowest first: every listed set, and every run of
+        `_unsuccessful`, listed day by day as the walk advances, so the listing covers exactly the range walked."""
         import datetime
         sets = [n for n, _ in self.sets()[start:]]
         if self._unlisted is not None:
-            yield from sorted({*sets, *(n for n, _ in self._unlisted if n > sets[0])})
+            yield from sorted({*sets, *(n for n in self._unsuccessful("", "") if n > sets[0])})
             return
         form = "%Y-%m-%dT%H:%M:%SZ"
         day = datetime.datetime.strptime(self._times[sets[0]][0], form)
@@ -953,8 +967,7 @@ class CoreSets:
             day += datetime.timedelta(days=1)
             until = day.strftime(form)
             found = {n for n in sets if since <= self._times[n][0] <= until}
-            found |= {n for run, (n, _) in self._list(f"created={since}..{until}", CORE_RUN_PAGES)
-                      if n > sets[0] and run.get("status") == "completed" and run.get("conclusion") != "success"}
+            found |= {n for n in self._unsuccessful(since, until) if n > sets[0]}
             yield from sorted(found - seen)
             seen |= found
 
@@ -987,12 +1000,14 @@ class CoreSets:
         Core's gate refuses a commit older than the newest PUBLISHED set (cd-superseded.py), newest by
         publication TIME, not by number. So the walk ends at the first run created after a carrying set that
         was itself created after every lacking run had finished: from then on the newest published set
-        carries the name. Runs before `start` count as lacking without being read (their heads lack it).
-        The newest set is read as well, because that gate falls open on an unreadable answer. A run still in
-        flight is not seen."""
+        carries the name. Runs before `start` count as lacking without being read, whatever they concluded.
+        The newest set is read as well, whatever its run concluded, because that gate falls open on an
+        unreadable answer. A run still in flight is not seen: it has published nothing a floor can admit yet."""
         sets = self.sets()
         time_of = lambda n: self._times.get(n, ("", ""))
-        lacked_until = max((time_of(n)[1] for n, _ in sets[:start]), default="")
+        first, opened = sets[start][0], time_of(sets[start][0])[0]
+        before = {n for n, _ in sets[:start]} | {n for n in self._unsuccessful(opened, opened, RUN_SPAN_HOURS) if n < first}
+        lacked_until = max((time_of(n)[1] for n in before), default="")
         index = {n: i for i, (n, _) in enumerate(sets)}
         placed, closes = None, ""
         for n in self._walk(start):
@@ -1011,7 +1026,9 @@ class CoreSets:
                 closes = finished
         if placed is None:
             return None
-        newest = next(sha for sha in (self.source(n) for n, _ in reversed(sets[placed:])) if sha)
+        last = sets[-1][0]
+        served = {n for n, _ in sets[placed:]} | {n for n in self._unsuccessful(time_of(last)[0], "") if n > last}
+        newest = next(sha for sha in map(self.source, sorted(served, reverse=True)) if sha)
         return placed if name in self.scan(newest)[0] else None
 
     def _git(self, *args):
@@ -1874,6 +1891,18 @@ def core_cases():
                 420: ("T600", "T650")}
         edits = run(c0, visible=listed + [(420, new)], sources={**built, 320: new, 400: old, 420: new}, times=slow)[0]
         assert [e.new for e in edits] == ["4.0.410"], edits
+        # #9939: a run below the range that promoted a set without the name, failed and ended LAST keeps the walk
+        # open, so 340, compared with it, is read. Negative control: it ended early, and 340 is past the walk.
+        late = {**clock, 300: ("T020", "T070"), 330: ("T080", "T100"), 340: ("T150", "T160"), 400: ("T310", "T320"), 410: ("T500", "T550")}
+        for ended, want in (("T300", ["4.0.400"]), ("T060", ["4.0.300"])):
+            edits = run(c0, visible=listed + [(340, new)], sources={**built, 290: old, 310: new, 320: new, 340: old},
+                        times={**late, 290: ("T010", ended)}, unlisted=[(290, new)])[0]
+            assert [e.new for e in edits] == want, (ended, edits)
+        # Plugins#8320: the newest set is read whatever its run concluded.
+        for gone, want in ((old, []), (new, ["4.0.330"]), (None, ["4.0.330"])):
+            edits = run(c0, visible=listed, sources={**built, 420: gone}, times={**clock, 420: ("T900", "T950")},
+                        unlisted=[(420, new)])[0]
+            assert [e.new for e in edits] == want, (gone, edits)
         # The unsuccessful runs are listed for the whole range walked, not for its first day only.
         cs = CoreSets("main", d / "cache", runs=[(300, new), (310, new), (400, new), (410, new)], url=str(core), token="",
                       sources={300: new, 310: old, 390: old, 400: new, 410: new},
@@ -1890,7 +1919,7 @@ def core_cases():
         assert cs.declared_from("NodeTypeValidator", 0) == 2 and list(cs._walk(0)) == [300, 310, 390, 400, 410], asked
         asked.clear()
         cs._sources.update({310: new, 390: new})
-        assert cs.declared_from("NodeTypeValidator", 0) == 0 and len(asked) == 4, asked
+        assert cs.declared_from("NodeTypeValidator", 0) == 0 and len(asked) == 6, asked      # 4 days walked, before, after
         # An expired record is a set nobody can read: refused, never "no set".
         cs = CoreSets("main", d / "cache", runs=[], url=str(core), token="", sources={})
         cs._ids = {300: 1}
