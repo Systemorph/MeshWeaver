@@ -78,9 +78,11 @@ pending run per group ([The Continuous Delivery Contract](../ContinuousDeliveryC
    of the same line. A run counts when its gate started earlier and it did not decline to publish. A
    run that has not started has chosen nothing, so it does not count.
 2. **An overtaken run publishes nothing.** All image, promote and control jobs depend on the gate's
-   one `publish` output, so no half-published set can result.
+   one `publish` output, so no half-published set can result. That includes the control image tags, which do not wait
+   for `promote`. `test-cd-steps.py` fails if a job is added that an overtaken run could still start.
 3. **`delivery-verdict` dispatches a fresh run**, with the same `rebuild` request. It does so in one
-   of the last jobs, so the lane is free again almost at once. If the dispatch is refused, the run is red.
+   of the last jobs, so the lane is free again almost at once. If the dispatch is refused, the run is
+   red, names the commit, and files the usual CD alert.
 4. **The fresh run chooses the newest green commit itself.**
 
 No run waits for another run to succeed, and the highest-numbered run is never overtaken, so there

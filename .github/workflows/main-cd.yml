@@ -5921,14 +5921,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           LINE: ${{ needs.gate.outputs.line }}
-          SHORT: ${{ needs.gate.outputs.short_sha }}
+          SHA: ${{ needs.gate.outputs.sha }}
           OVERTAKEN_BY: ${{ needs.gate.outputs.overtaken_by }}
           REBUILD: ${{ inputs.rebuild == true }}
           RENUMBERED: ${{ inputs.renumbered || '0' }}
         run: |
           set -euo pipefail
           if ! gh workflow run main-cd.yml --repo "$REPO" --ref "$LINE" -f rebuild="$REBUILD" -f renumbered="$((RENUMBERED + 1))"; then
-            echo "::error::run $OVERTAKEN_BY chose its commit before this run, so this run did not publish \`$SHORT\` under its lower number, and the dispatch of the fresh run that should publish it FAILED. Dispatch main-cd.yml on $LINE by hand (rebuild=$REBUILD)."
+            echo "::error::run $OVERTAKEN_BY chose its commit before this run, so this run did not publish commit $SHA under its lower number, and the dispatch of the fresh run that should publish it FAILED. The commit is NOT delivered by this run. Dispatch main-cd.yml on $LINE by hand (rebuild=$REBUILD)."
             exit 1
           fi
           echo "dispatched a fresh run of main-cd.yml on $LINE (rebuild=$REBUILD); it publishes the newest green commit under a new number"

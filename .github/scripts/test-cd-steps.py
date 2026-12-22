@@ -1033,6 +1033,54 @@ def run_verdict_cases(root, case) -> None:
 
 
 # ── the HEAL step: the one that told a human to close an issue and then never closed one ─────
+# The jobs that can still run when the gate's `publish` is not 'true', and why none of them publishes
+# THIS run's build. A new job that is not held back by the gate must be added here with its reason.
+RUNS_WITHOUT_PUBLISHING = {
+    "preflight": "asserts inputs", "line": "derives the line", "gate": "decides",
+    "reconcile-lines": "dispatches the other lines", "ladder-input-lines": "lists lines",
+    "ladder-input": "reads the ladder's input",
+    "arm": "arms a set from a promotion record, which only `promote` writes",
+    "notify-platform-update": "announces what `arm` armed",
+    "publish-bake": "needs `publish`, or `bake_only`, which the gate sets only when it does not publish",
+    "delivery-verdict": "judges, and dispatches the fresh run", "alert-on-failure": "files the alert",
+}
+BAKE_CONDITION = ("always() && needs.gate.result == 'success' && ((needs.gate.outputs.publish == 'true' && "
+                  "needs.promote.result == 'success') || needs.gate.outputs.bake_only == 'true')")
+
+
+def overtaken_job_problems(workflow_text: str) -> list[str]:
+    """What an overtaken run could still publish. A job is held back when its `if:` requires
+    `publish == 'true'`, requires the success of a job that is held back, or carries no status
+    function and needs one (GitHub then skips it)."""
+    import yaml
+    jobs = yaml.safe_load(workflow_text)["jobs"]
+    condition = {n: " ".join(str(j.get("if", "")).split()) for n, j in jobs.items()}
+    needs = {n: [j["needs"]] if isinstance(j.get("needs"), str) else j.get("needs", []) for n, j in jobs.items()}
+    held: set[str] = set()
+    while True:
+        more = set()
+        for name in set(jobs) - held:
+            text = condition[name]
+            required = [] if "||" in text else [part.strip() for part in text.split("&&")]
+            own_status = re.search(r"\b(always|cancelled|failure)\(\)", text)
+            if ("needs.gate.outputs.publish == 'true'" in required
+                    or any(f"needs.{h}.result == 'success'" in required for h in held)
+                    or (not own_status and held & set(needs[name]))):
+                more.add(name)
+        if not more:
+            break
+        held |= more
+    problems = [f"{name} runs although the gate did not publish (if: {condition[name]!r})"
+                for name in jobs if name not in held and name not in RUNS_WITHOUT_PUBLISHING]
+    if condition["publish-bake"] != BAKE_CONDITION:
+        problems.append(f"publish-bake's condition changed: {condition['publish-bake']!r}")
+    if "steps.number.outputs.overtaken_by != '' && 'false'" not in jobs["gate"]["outputs"]["publish"]:
+        problems.append("the gate's `publish` no longer turns false when the run is overtaken")
+    if "delivery-verdict" not in needs["alert-on-failure"]:
+        problems.append("a refused dispatch (red delivery-verdict) no longer files an alert")
+    return problems
+
+
 def run_overtaken_cases(root, case) -> None:
     """MeshWeaver#9936: newer code never goes out under a lower number. `cd-overtaken.py --self-test`
     proves the rule; these cases prove that the steps around it act on the answer."""
@@ -1052,14 +1100,26 @@ def run_overtaken_cases(root, case) -> None:
     case("the REAL script with an unreadable run list publishes, with a warning",
          rc == 0 and outputs == "overtaken_by=\n" and "::warning::" in log, f"rc={rc} out={outputs!r} log={log}")
 
-    base = {"SHORT": "81e9d62", "OVERTAKEN_BY": "16527", "REBUILD": "true", "RENUMBERED": "1", "GH_TOKEN": ""}
+    commit = "81e9d6292eb5cd3f472b9b961ca68ed393579b8b"
+    base = {"SHA": commit, "OVERTAKEN_BY": "16527", "REBUILD": "true", "RENUMBERED": "1", "GH_TOKEN": ""}
     calls: list[str] = []
     rc, log, _ = run_step(renumber, {**base, "LINE": "main3"}, None, calls_out=calls)
     case("an overtaken delivery is dispatched on its own line, keeping `rebuild` and counting the hop",
          rc == 0 and len(calls) == 1 and "workflow run main-cd.yml" in calls[0] and "--ref main3 " in calls[0]
          and "rebuild=true" in calls[0] and "renumbered=2" in calls[0], f"rc={rc} calls={calls} log={log}")
     rc, log, _ = run_step(renumber, {**base, "GH_DISPATCH_FAIL": "1"}, None)
-    case("...and a refused dispatch is RED", rc != 0 and "::error::" in log, f"rc={rc} log={log}")
+    case("...and a refused dispatch is RED and names the commit, the line and the remedy",
+         rc != 0 and "::error::" in log and commit in log and "NOT delivered" in log
+         and "Dispatch main-cd.yml on main by hand (rebuild=true)" in log, f"rc={rc} log={log}")
+    problems = overtaken_job_problems((root / WORKFLOW).read_text(encoding="utf-8"))
+    case("an overtaken run can start no job that publishes, control's images included", not problems, f"{problems}")
+    text = (root / WORKFLOW).read_text(encoding="utf-8")
+    gated = "    needs: [gate, control-image, control-acceptance]\n    if: needs.gate.outputs.publish == 'true'\n"
+    if gated not in text:
+        die("the control-promote mutation control cannot apply: its `needs`/`if` changed. Re-point it.")
+    leaky = overtaken_job_problems(text.replace(gated, gated.replace("needs.gate.outputs.publish == 'true'", "always()")))
+    case("MUTATION CONTROL: a control-promote that ignores the gate is caught",
+         any("control-promote" in p for p in leaky), f"{leaky}")
 
     # Without OVERTAKEN_BY both of these act: the verdict goes red, the handoff dispatches.
     stuck = {"REASON": "reconcile", "PUBLISH": "false", "COMPLETE": "false", "GREEN": "true",

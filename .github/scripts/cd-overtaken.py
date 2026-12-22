@@ -35,6 +35,7 @@ OUTPUT: one reason line, then `overtaken_by=<run number>` (empty when it may pub
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 import sys
 from typing import Callable
@@ -83,6 +84,16 @@ def overtaken_by(number: int, own_jobs: list[dict], page_of: Callable[[int], lis
         if not runs:
             return None
     raise ValueError(f"more than {PAGES} pages of runs are newer than {number}")
+
+
+def answer(number: int, by: int | None, times: int) -> tuple[int | None, str]:
+    """(who overtakes this delivery, the reason line) after the bound. Pure."""
+    if by is None:
+        return None, f"no higher-numbered run chose its commit before {number}"
+    if times >= MAX_RENUMBERED:
+        return None, (f"::warning::run {by} chose its commit before {number}, but this delivery already changed its "
+                      f"number {times} times; publishing out of order, the next set repairs it")
+    return by, f"run {by} chose its commit before {number} did, so {number} would put newer code under a lower number"
 
 
 def live(repo: str, line: str) -> tuple[Callable[[int], list[dict]], Callable[[dict], list[dict]]]:
@@ -135,6 +146,32 @@ def self_test() -> int:
     check("a publication that failed later still counts: it may have written tags",
           ask(10, "13:34:43", {11: jobs("13:33:00") + [{"name": "x", "conclusion": "failure"}]}), 11)
 
+    # The bound: a delivery that is overtaken every single time changes its number MAX_RENUMBERED times
+    # and then publishes, saying so.
+    outcomes = [answer(10, 11, times) for times in range(MAX_RENUMBERED + 2)]
+    check("a delivery overtaken every time gives way three times, then publishes",
+          [by for by, _ in outcomes], [11, 11, 11, None, None])
+    check("...and publishing at the bound is a visible warning, not silence",
+          [text.startswith("::warning::") for _, text in outcomes], [False, False, False, True, True])
+
+    # A busy main: five deliveries that all want to publish, their gates starting in every possible order.
+    # Whatever the order, the highest number publishes, and the published numbers follow the commits.
+    silent, unordered = [], []
+    for order in itertools.permutations(range(1, 6)):
+        seen: dict[int, list[dict]] = {}
+        published = []
+        for minute, number in enumerate(order):
+            start = f"13:{minute:02d}:00"
+            by = overtaken_by(number, jobs(start, None, "in_progress", None),
+                              lambda page: [{"run_number": n, "id": n} for n in range(5, 0, -1)],
+                              lambda run: seen.get(run["id"], []))
+            seen[number] = jobs(start, "skipped" if by else "success")
+            published += [] if by else [number]
+        silent += [] if 5 in published else [order]
+        unordered += [] if published == sorted(published) else [order]
+    check("a busy main always publishes: the highest number is never held back", silent, [])
+    check("...and published numbers always follow the order the commits were chosen in", unordered, [])
+
     def refused(own: list[dict], page_of: Callable[[int], list[dict]]) -> bool:
         try:
             overtaken_by(10, own, page_of, lambda run: [])
@@ -176,13 +213,8 @@ def main() -> int:
     except Exception as error:  # any unreadable answer publishes, as before this check existed
         print(f"::warning::could not tell whether a higher-numbered run chose its commit first ({error}); publishing under {args.run_number}")
         by, times = None, 0
-    if by is None:
-        print(f"no higher-numbered run chose its commit before {args.run_number}")
-    elif times >= MAX_RENUMBERED:
-        print(f"::warning::run {by} chose its commit before {args.run_number}, but this delivery already changed its number {times} times; publishing out of order, the next set repairs it")
-        by = None
-    else:
-        print(f"run {by} chose its commit before {args.run_number} did, so {args.run_number} would put newer code under a lower number")
+    by, reason = answer(args.run_number, by, times)
+    print(reason)
     print(f"overtaken_by={by or ''}")
     return 0
 
