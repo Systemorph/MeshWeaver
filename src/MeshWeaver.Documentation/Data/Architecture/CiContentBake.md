@@ -766,6 +766,17 @@ Equal or unknown versions decide nothing, so a divergence between them is still 
 divergent riding copy between two kept bundles is still refused. Test:
 `AMovedPackagesOldModuleBundleIsNotASecondProducerTest`.
 
+**The sync reconcile passes over a superseded SOURCE (MeshWeaver#9441).** The reconcile that runs on
+every seal announcement asked the webhook matcher, for each sealed source, which sync configs target
+its repository. The old publication names the moved package's old repository, which is archived and
+which no config targets, so every pass logged `GitHub webhook (seal of '<source>' at <sha>) for
+<repository> matched NONE of the N sync config(s)` at Warning. The pass now leaves out a source whose
+per-package listing names packages that ANOTHER sealed source of the same identity all seals at a
+strictly newer version (`SealedSyncReconcile.IsSuperseded`, the same numeric comparison), and says so
+in one Information line per pass naming the sources. A source with no per-package listing, an
+unknown or equal version, or one package no other source seals newer is reconciled as before. Test:
+`SupersededSealSourceTest`.
+
 ## Adopt, then compile on demand — the boot bake is retired everywhere
 
 **Adoption and its coverage report are unconditional; only compiling is configurable.** Every boot
