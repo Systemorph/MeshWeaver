@@ -365,6 +365,29 @@ public partial class MeshQuery : IMeshQueryCore
     }
     private Action<TimeoutTerminal>? _timeoutReporter;
 
+    /// <summary>
+    /// The mesh's I/O pool registry, which a stall terminal reads for what was queued on it
+    /// (Plugins#8116). Null for the reasons <see cref="OperationOptions"/> gives; the reading then says
+    /// it was not taken, never that nothing was queued.
+    /// </summary>
+    private MeshWeaver.Mesh.Threading.IoPoolRegistry? PoolRegistry
+    {
+        get
+        {
+            if (_poolRegistry is not null) return _poolRegistry;
+            try
+            {
+                return _poolRegistry = hub?.ServiceProvider
+                    ?.GetService<MeshWeaver.Mesh.Threading.IoPoolRegistry>();
+            }
+            catch (ObjectDisposedException)
+            {
+                return null;
+            }
+        }
+    }
+    private MeshWeaver.Mesh.Threading.IoPoolRegistry? _poolRegistry;
+
     private MeshOperationOptions OperationOptions
     {
         get
@@ -634,7 +657,7 @@ public partial class MeshQuery : IMeshQueryCore
                             emitter.OnCompleted();
                         })))
                     .ToList());
-            var arm = probe.Arm(budget, logger, query, userId, TimeoutReporter, (stalled, reportTermination) =>
+            var arm = probe.Arm(budget, logger, query, userId, TimeoutReporter, PoolRegistry, (stalled, reportTermination) =>
             {
                 UnderGate(() =>
                 {
@@ -956,6 +979,7 @@ public partial class MeshQuery : IMeshQueryCore
                 var terminated = false;
                 var probeArm = singleProbe.Arm(
                     singleBudget, singleProbeLogger, singleProbeQuery, singleProbeUser, TimeoutReporter,
+                    PoolRegistry,
                     (stalled, reportTermination) =>
                     {
                         UnderSingleGate(() =>
@@ -1348,6 +1372,7 @@ public partial class MeshQuery : IMeshQueryCore
             // than adding one (MeshHubDisposalLeakTest's TimerQueue shape).
             subscriptions.Add(stallProbe.Arm(
                 OperationOptions.QueryInitialBudget, Logger, request.Query, request.UserId, TimeoutReporter,
+                PoolRegistry,
                 (stalled, reportTermination) =>
                 {
                     UnderGate(() =>
@@ -1450,6 +1475,8 @@ public partial class MeshQuery : IMeshQueryCore
         /// <param name="logger">Diagnostic sink; absent on the hub-less unsecured registration.</param>
         /// <param name="reportTimeout">Tells the registered <see cref="ITimeoutTerminalObserver"/>s
         /// when the terminal is accepted.</param>
+        /// <param name="pools">The mesh's I/O pools, read only when the terminal is accepted, so a
+        /// query that is answered pays nothing for it. Null when this query has none.</param>
         /// <param name="query">The query text, for attribution.</param>
         /// <param name="userId">The identity the query ran under, for attribution.</param>
         /// <param name="onStalled">Delivers the terminal: given the exception and the action that
@@ -1458,6 +1485,7 @@ public partial class MeshQuery : IMeshQueryCore
         public IDisposable Arm(
             TimeSpan delay, ILogger? logger, string? query, string? userId,
             Action<TimeoutTerminal> reportTimeout,
+            MeshWeaver.Mesh.Threading.IoPoolRegistry? pools,
             Action<QueryProviderStalledException, Action> onStalled)
         {
             // The attribution below names the query's SHAPE, never the value of a personal
@@ -1486,11 +1514,14 @@ public partial class MeshQuery : IMeshQueryCore
                     + "gate and has NO snapshot to answer with, so it is TERMINATED as unavailable "
                     + "(retryable) rather than left hanging with no error. ThreadPool when this terminal "
                     + "ran: {ThreadPoolPending} queued over {ThreadPoolThreads} thread(s) — {Threshold} "
-                    + "or more queued means the replica was backlogged, not the provider slow. Fix the "
-                    + "cause; never bump the consumer's timeout.",
+                    + "or more queued means the replica was backlogged, not the provider slow. I/O pools: "
+                    + "{IoPools}. Fix the cause; never bump the consumer's timeout.",
                     missing, delay.TotalSeconds, query, userId,
                     stalled.ThreadPoolPending, stalled.ThreadPoolThreads,
-                    QueryProviderStalledException.BackloggedPendingThreshold);
+                    QueryProviderStalledException.BackloggedPendingThreshold,
+                    // An instant, with no baseline: a baseline would cost every query a snapshot. A
+                    // leaf still queued when the bound elapses is what this can name (Plugins#8116).
+                    MeshWeaver.Mesh.Threading.IoPoolQueueReport.Describe(pools));
                 });
             });
             // Publish the arm so MarkSeen can release it — and re-check, because a provider may have
