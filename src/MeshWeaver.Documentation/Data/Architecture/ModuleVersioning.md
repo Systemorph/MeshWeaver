@@ -864,13 +864,13 @@ that platform.
    apis are used, it sets floor automatically"*). A change that uses core surface the platform its
    tree declares does not carry needs the floor that ships it raised: the package's `minMeshVersion`,
    or the repository's tree floor (MeshWeaver.Plugins `scripts/platform-floor.json`) for a `src/` host
-   project, set to the first sealed core build that carries the surface. Nobody types it. A pull
+   project, set to the lowest sealed core build from which every one carries the surface. Nobody types it. A pull
    request red on a missing type or member (`CS0117`, `CS1061`, `CS0246`, `CS0234`, `CS0103`,
    `CS1501`, `CS1739`) is checked against core's history; if core added that name after the commit the
-   run built on, the job places it on the first sealed build carrying it and WRITES that floor onto the
+   run built on, the job places it on that build and WRITES that floor onto the
    pull request's branch (MeshWeaver.Plugins `scripts/missing-core-surface.py`, job `Missing core
    surface → declare the floor`). Otherwise it is the diff's own error. The job writes nothing, and
-   says why, when no sealed build carries the commit yet or the branch is a fork; a
+   says why, when no sealed build can be named for the commit yet or the branch is a fork; a
    `Requires-platform:` line in the pull request body still requests it for that pull request only. A
    floor is only ever raised, by the tool or the stamp.
 2. **A dependency floor is COMPUTED, never typed — in every node repository.** A `requires` entry's
@@ -887,11 +887,17 @@ that platform.
      half first;
    - core surface — the package's `minMeshVersion`: a C# name the change adds that core declares
      public at the newest sealed set, and that appears nowhere in core's sources at the set the floor
-     names, raises the floor to the FIRST sealed set declaring it. A repository that compiles only
+     names, raises the floor to the lowest sealed set from which EVERY set declares it. A repository that compiles only
      against the newest set stays green without it (MeshWeaver.Reinsurance: Underwriting used
      `ChipBarTemplate` and later `[NodeTypeValidator]` with floors admitting sets that lacked them, and
-     an older instance recorded `CS0103`). The sets are core CD's successful runs that GitHub still
-     lists. A floor older than those is judged against the next readable set, and the run says so.
+     an older instance recorded `CS0103`). The sets are the core CD runs GitHub still
+     lists that promoted one. A floor older than those is judged against the next readable set, and the run says so.
+     **The first set declaring a name is not its floor.** A set's number is the CD run that built it,
+     and a run that overlapped another can publish an older commit under the higher number: on
+     2026-12-22 set 16524 carried a name that 16525 and 16527 lacked, and every set from 16532 on
+     carries it (MeshWeaver.Plugins#8313). So each set is read at the commit its `promotion-record`
+     names, never at the run's head, and while the newest set lacks the name nothing is written and the
+     run says so. A run still in flight is not seen.
      A name core already used as a word at the floor is never blamed. What only the compiler can
      attribute is left to the compile error.
 
