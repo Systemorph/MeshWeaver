@@ -611,6 +611,21 @@ the corpse: `ISynchronizationStream` exposes no liveness/disposal member"*, and 
 production NRE. **The post-creation half — the hub dying under a stream already handed out — has
 the same root and is not covered.**
 
+## A disposed hub's serializer metadata, held by the shared query cache
+
+The query cache lives as long as the process and memoises one wrapper per query and per caller hub, because each hub
+deserialises content through its own `JsonSerializerOptions`. The memo was keyed strongly by those options, and an
+options instance carries the hub's whole serializer metadata cache. So every hub that ever read a query left that
+metadata behind when it was disposed, although the hub itself was collected.
+
+Measured on a local mesh, 60 page hubs created, read and disposed: **224 KiB per hub before, 27 KiB after**; for a hub
+that had read more queries (40 conversations, one round each) about **800 KiB per conversation**. The memo is now a
+`ConditionalWeakTable` on the options: a live hub keeps getting the same wrapper, and a departed hub's wrappers go with
+its options (`AHubsQueryWrappersGoWithItsOptionsTest`).
+
+The query chains themselves are still never released while the process lives, so an id that differs per call (a GUID,
+a timestamp) opens one permanent query per call. Use a stable id, or a one-shot `IMeshService.Query`.
+
 ## What this falsifies
 
 Three explanations were live before the dump. All three are refused by measurement.
