@@ -814,6 +814,10 @@ net11 pull request with `NETSDK1045` in seconds. So the required verdicts are ro
   channel the request names) AND `channelServed: true` (the control record names a host for that
   channel). An instance that says neither is read as not serving. A run queued where no host takes it
   would hold its required context until the job cap.
+- **A publishing run of a main branch never carries a line channel.** Only `latest` publishes, so such a
+  run held on `latest4` would end green and publish nothing. `build-executor.py` does not send it: the run
+  stays on GitHub Actions and says why. The inbox also refuses one that arrives (HTTP 422, with the
+  reason), before it stores it. A shadow trunk run (`host-forced`) publishes nothing and keeps its channel.
 - **Actions is the fallback, and it is said.** When a stage is declared for the run's line but the
   line's host cannot take the run (not served, not routable, not verifiably queued, the queue did not
   answer, or the instance's own switch says `actions`), the stage's Actions legs carry the verdict. The
