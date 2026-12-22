@@ -134,5 +134,29 @@
         /// <summary>Sets the keys that click this button (<see cref="Shortcut"/>).</summary>
         /// <param name="keys">Key names separated by <c>|</c>, e.g. <c>"Backspace|Delete"</c>.</param>
         public ButtonControl WithShortcut(string keys) => this with { Shortcut = keys };
+
+        /// <summary>
+        /// Where the click's status line, progress bar, Cancel and outcome are shown. Null is
+        /// <see cref="ButtonStatusPlacement.Beside"/>. The place belongs to the button, not to the
+        /// click: the layout reserves it before the first click.
+        /// See <c>Doc/GUI/ButtonPendingState</c> → "Where the status is shown".
+        /// </summary>
+        public ButtonStatusPlacement? StatusPlacement { get; init; }
+
+        /// <summary>Sets where the click's status and outcome are shown (<see cref="StatusPlacement"/>).</summary>
+        /// <param name="placement">Beside the button, or on a line of its own under the button's row.</param>
+        /// <returns>A new <see cref="ButtonControl"/> with <see cref="StatusPlacement"/> set.</returns>
+        public ButtonControl WithStatusPlacement(ButtonStatusPlacement placement)
+            => this with { StatusPlacement = placement };
+    }
+
+    /// <summary>Where a button shows what its running click is doing and how it ended.</summary>
+    public enum ButtonStatusPlacement
+    {
+        /// <summary>Next to the button, in its row (the default).</summary>
+        Beside,
+
+        /// <summary>On a line of its own under the button's row, so the text never pushes the row's other buttons aside.</summary>
+        Below,
     }
 }
