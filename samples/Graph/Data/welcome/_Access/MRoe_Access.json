@@ -1,13 +1,13 @@
 {
-  "id": "Samuel_Access",
-  "namespace": "Agent/_Access",
-  "name": "Samuel Access",
+  "id": "MRoe_Access",
+  "namespace": "welcome/_Access",
+  "name": "MRoe Access",
   "icon": "/static/NodeTypeIcons/shield.svg",
   "nodeType": "AccessAssignment",
   "content": {
     "$type": "AccessAssignment",
-    "accessObject": "Samuel",
-    "displayName": "Samuel Glauser",
+    "accessObject": "MRoe",
+    "displayName": "Max Roe",
     "roles": [
       {
         "role": "Viewer"

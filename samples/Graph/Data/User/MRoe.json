@@ -1,12 +1,12 @@
 {
-  "id": "Samuel",
+  "id": "MRoe",
   "namespace": "User",
-  "name": "Samuel Glauser",
+  "name": "Max Roe",
   "nodeType": "User",
   "icon": "/static/NodeTypeIcons/person.svg",
   "content": {
     "$type": "User",
-    "email": "sglauser@systemorph.com",
+    "email": "mroe@example.com",
     "bio": "Software engineer and MeshWeaver contributor.",
     "pinnedPaths": ["Doc"]
   }

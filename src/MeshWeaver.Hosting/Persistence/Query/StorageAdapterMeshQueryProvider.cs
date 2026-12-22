@@ -1289,7 +1289,7 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
         // BUG fixed 2026-05-22: the previous branch fell back to the
         // ambient AccessService.Context when userId == Anonymous, which
         // caused MeshQuery_AnonymousUser_FiltersRestrictedNodes to validate
-        // against Roland (the test's DevLogin admin) and see Private nodes
+        // against MMuster (the test's DevLogin admin) and see Private nodes
         // an actual anonymous caller could not.
         var accessContext = new AccessContext { ObjectId = userId };
 
