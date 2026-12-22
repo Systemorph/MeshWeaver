@@ -531,6 +531,12 @@ public sealed class NodeRepoPackageSource : IPackageSource
                     && !string.IsNullOrWhiteSpace(floor.GetString()))
                     minMeshVersion = floor.GetString();
                 hosts = PackageHosts.Read(content);
+                if (hosts is null && content.TryGetProperty("hosts", out var declaredHosts)
+                    && declaredHosts is not { ValueKind: JsonValueKind.Null }
+                    && !(declaredHosts.ValueKind == JsonValueKind.Array && declaredHosts.GetArrayLength() == 0))
+                    logger?.LogWarning(
+                        "Node-repo catalog: {Path} declares `hosts` as {Hosts}, which names no platform — "
+                        + "the package is offered on every host.", path, declaredHosts.GetRawText());
                 // The authored upper platform CAP and its two companions (policy
                 // `package-mesh-version-cap`): build-and-test meaning only — the version a capped
                 // package's modules build against — read so it is carried, not dropped.

@@ -11,6 +11,7 @@ using MeshWeaver.Mesh.Security;
 using MeshWeaver.PluginCatalog;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace MeshWeaver.Hosting.Test;
@@ -52,6 +53,20 @@ public class APackageForAnotherHostIsNotInstalledByDefaultTest(ITestOutputHelper
             .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
 
         Assert.Equal(Expected, source.Asked.Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>A record that names a package its host cannot run is told so at Error; any other skip is Information.</summary>
+    [Theory]
+    [InlineData(true, LogLevel.Error)]
+    [InlineData(false, LogLevel.Information)]
+    public void ASkipIsAnErrorOnlyWhenTheRecordNamesThePackage(bool named, LogLevel level)
+    {
+        var log = new CapturingLogger();
+
+        Assert.False(InstanceAutoRegistrationService.RunsHere(log, Package("OtherNamed", false, "mac"), "linux", named));
+
+        Assert.Single(log.Lines);
+        Assert.Equal(level == LogLevel.Error ? 1 : 0, log.Errors.Count);
     }
 
     private static PackageManifest Package(string id, bool preInstalled, params string[] hosts) => new()

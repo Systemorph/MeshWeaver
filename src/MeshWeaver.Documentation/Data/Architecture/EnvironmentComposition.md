@@ -109,7 +109,9 @@ install:
 
 **A package for another host is skipped in every lane.** A package root may name the platforms it runs on
 (`"hosts": ["mac"]`), and the deployment may state its own in `InstanceSetup:HostPlatform`. When both are
-stated and differ, the pass does not install the package and logs `[DefaultInstall] {Id} runs only on […]`.
+stated and differ, the pass does not install the package and logs `[DefaultInstall] {Id} runs only on […]`:
+at **Error** when `InstallByDefault` names it exactly, since the record then asks for something this host
+cannot run, and at Information otherwise.
 When either is missing, nothing changes (`PackageHosts.Runs`). The registry's listing carries the field as
 `PackageManifest.Hosts`, so an instance that reads the registry decides as one that reads the repository.
 

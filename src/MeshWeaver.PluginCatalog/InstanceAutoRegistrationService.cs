@@ -2111,19 +2111,21 @@ public sealed class InstanceAutoRegistrationService(
 
     /// <summary>
     /// Whether <paramref name="package"/> can run on this host (<see cref="PackageHosts.Runs"/>). One that
-    /// cannot is skipped by the default install and named in the log.
+    /// cannot is skipped by the default install and named in the log: at Error when the deployment names it
+    /// exactly, because a declared requirement then goes unmet, otherwise at Information.
     /// </summary>
     /// <param name="logger">Where a skipped package is named.</param>
     /// <param name="package">The selected package.</param>
     /// <param name="hostPlatform">The deployment's <see cref="PackageHosts.ConfigurationKey"/>, or null.</param>
-    internal static bool RunsHere(ILogger logger, PackageManifest package, string? hostPlatform)
+    /// <param name="namedExactly">Whether <c>PluginCatalog:InstallByDefault</c> names the package exactly.</param>
+    internal static bool RunsHere(ILogger logger, PackageManifest package, string? hostPlatform, bool namedExactly)
     {
         if (PackageHosts.Runs(package.Hosts, hostPlatform))
             return true;
-        logger.LogInformation(
-            "[DefaultInstall] {Id} runs only on [{Hosts}] and this host is '{Host}' — not installed. "
-            + "A package that requires it will miss it here.",
-            package.Id, string.Join(", ", package.Hosts ?? []), hostPlatform);
+        logger.Log(namedExactly ? LogLevel.Error : LogLevel.Information,
+            "[DefaultInstall] {Id} runs only on [{Hosts}] and this host is '{Host}' — not installed "
+            + "(named in PluginCatalog:InstallByDefault: {Named}). A package that requires it will miss it here.",
+            package.Id, string.Join(", ", package.Hosts ?? []), hostPlatform, namedExactly);
         return false;
     }
 
@@ -2346,7 +2348,7 @@ public sealed class InstanceAutoRegistrationService(
                     .Select(p => bySource[p.Id])
                     // A package for another host (#9199), after the closure for the same reason as the
                     // exclusion below: whichever lane or requirement selected it, it cannot load here.
-                    .Where(c => RunsHere(logger, c.Package, hostPlatform))
+                    .Where(c => RunsHere(logger, c.Package, hostPlatform, IsNamed(c)))
                     // 🚨 The EXCLUSION is applied LAST — after the dependency closure, so it also
                     // removes a package the closure pulled back in as somebody's requirement. That
                     // is the honest reading of "this environment does not have that": the operator's
