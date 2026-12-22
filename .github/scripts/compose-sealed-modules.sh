@@ -126,6 +126,38 @@ generation_of() { # <source>
 mkdir -p "$out"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
+# ── ask the share whether a path exists: true, false, or COULD NOT BE READ ────────────────────
+# 🚨 Three answers, never two. `false` is the share's own answer; `unknown` is the absence of one,
+# and the reason goes to stderr, because a swallowed reason is what made a login problem read as
+# "no SEALED publication" on five combo runs of 2026-12-22 (Doc/Architecture/ComboGateWiring).
+# A call that did not land is re-asked a bounded number of times. A refused SIGN-IN (AADSTS…) is
+# not: the CLI replays the same login assertion, so asking again cannot change the answer.
+share_exists() { # <file|directory> <account> <share> <path> → true | false | unknown
+  local kind="$1" account="$2" share="$3" path="$4" flag=--path answer reason err attempt=0 delay
+  [ "$kind" = file ] || flag=--name
+  err="$(mktemp)"
+  while :; do
+    answer=$(az storage "$kind" exists --account-name "$account" --share-name "$share" \
+      "$flag" "$path" --auth-mode login --backup-intent --query exists -o tsv \
+      --only-show-errors 2>"$err") || answer=""
+    case "$answer" in true|false) rm -f "$err"; printf '%s' "$answer"; return 0 ;; esac
+    reason=$(tr '\n\r' '  ' < "$err" | cut -c1-400)
+    attempt=$((attempt + 1))
+    # shellcheck disable=SC2086 # the delays are a word list
+    delay=$(printf '%s\n' ${SHARE_READ_DELAYS-5 15} | sed -n "${attempt}p")
+    case "$reason" in *AADSTS*) delay="" ;; esac
+    [ -n "$delay" ] || break
+    echo "could not read whether $kind '$path' exists (${reason:-no answer and no error}) — re-asking in ${delay}s, attempt $((attempt + 1))" >&2
+    sleep "$delay"
+  done
+  rm -f "$err"
+  echo "::warning title=Sealed publication unreadable::whether $kind '$path' exists could not be read after $attempt attempt(s): ${reason:-no answer and no error}" >&2
+  case "$reason" in
+    *AADSTS700024*) echo "::warning title=Login assertion expired::the first storage token was asked for after the GitHub login assertion had expired (about 10 minutes after azure/login). Run prime-storage-token.sh right after the login." >&2 ;;
+  esac
+  printf 'unknown'
+}
+
 # ══════════════ THE PUBLICATION POINTER (MeshWeaver#3461, phase 3) ══════════════
 #
 # A source directory MAY hold `_current`: one line naming the SUBDIRECTORY that holds the
@@ -156,9 +188,7 @@ RESOLVED_DIR=""
 resolve_publication_dir() { # <account> <share> <source-dir>
   local account="$1" share="$2" source_dir="$3" exists named local_pointer
   RESOLVED_DIR="$source_dir"
-  exists=$(az storage file exists --account-name "$account" --share-name "$share" \
-    --path "$source_dir/$POINTER" --auth-mode login --backup-intent --query exists -o tsv \
-    --only-show-errors 2>/dev/null || echo "unknown")
+  exists=$(share_exists file "$account" "$share" "$source_dir/$POINTER")
   [ "$exists" = "true" ] || return 0
   local_pointer="$(mktemp)"
   if ! az storage file download --account-name "$account" --share-name "$share" \
@@ -177,9 +207,7 @@ resolve_publication_dir() { # <account> <share> <source-dir>
       echo "::warning::$source_dir/$POINTER names '$named', which is not a single directory name — reading $source_dir as its own publication directory."
       return 0 ;;
   esac
-  exists=$(az storage directory exists --account-name "$account" --share-name "$share" \
-    --name "$source_dir/$named" --auth-mode login --backup-intent --query exists -o tsv \
-    --only-show-errors 2>/dev/null || echo "unknown")
+  exists=$(share_exists directory "$account" "$share" "$source_dir/$named")
   if [ "$exists" != "true" ]; then
     echo "::warning::$source_dir/$POINTER names generation '$named', which is not on the share (exists=$exists) — reading $source_dir as its own publication directory."
     return 0
@@ -296,9 +324,12 @@ sealed_modules_of() { # <source> <list-file> <generation-file>
     # under the flat layout, which is what the registry path already writes when it has none.
     case "$dir" in "$prefix"/*) printf '%s\n' "${dir#"$prefix"/}" > "$genfile" ;; esac
     local sealed
-    sealed=$(az storage file exists --account-name "$account" --share-name "$share" \
-      --path "$dir/_complete" --auth-mode login --backup-intent --query exists -o tsv --only-show-errors 2>/dev/null || echo unknown)
-    [ "$sealed" = "true" ] || { echo "::error::upstream '$src' has no SEALED publication under $account/$share/$dir for identity $identity (exists=$sealed)."; return 1; }
+    sealed=$(share_exists file "$account" "$share" "$dir/_complete")
+    case "$sealed" in
+      true) ;;
+      false) echo "::error::upstream '$src' has no SEALED publication under $account/$share/$dir for identity $identity (exists=false)."; return 1 ;;
+      *) echo "::error::whether upstream '$src' has a sealed publication under $account/$share/$dir for identity $identity COULD NOT BE READ (exists=unknown; the reason is in the warning above). This says nothing about the publication: do not republish '$src' for it."; return 1 ;;
+    esac
     if ! az storage file download --account-name "$account" --share-name "$share" \
          --path "$dir/modules/_index" --dest "$work/$src.modules.index" \
          --auth-mode login --backup-intent --only-show-errors > /dev/null 2>&1; then
