@@ -18,6 +18,11 @@ namespace MeshWeaver.Hosting.Orleans;
 /// The target is the one a draining singleton is handed to (<see cref="DrainHandOffTarget"/>): a
 /// silo of the replacement build, the same one from every process.</para>
 ///
+/// <para>🚨 <b>Placement alone does not cover it.</b> Orleans asks a director only for a message that names
+/// no silo. A message addressed to the draining silo from a stale directory entry creates the missing
+/// activation there without a placement, so <see cref="MessageHubGrain.OnActivateAsync"/> applies the same
+/// rule to the activation itself.</para>
+///
 /// <para>🚨 <b>A director, never a placement filter.</b> A filter is a property of the grain type in the
 /// cluster manifest, and a silo resolves those properties from ANY silo's manifest and caches the answer
 /// for its lifetime. During a roll a silo of the previous build could therefore read a filter it has no

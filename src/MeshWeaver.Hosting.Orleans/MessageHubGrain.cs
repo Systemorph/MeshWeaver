@@ -260,6 +260,17 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
     /// </summary>
     public override Task OnActivateAsync(CancellationToken cancellationToken)
     {
+        // 🚨 A DRAINING SILO BRINGS UP NO NEW HUB, HOWEVER THE MESSAGE GOT HERE (#9479). Placement is asked
+        // only for a message that carries no silo. One ADDRESSED to this silo — from a directory entry that
+        // was right when it was read, before the previous activation ended — skips the placement director:
+        // Orleans creates the missing activation right here. So the rule of
+        // DrainAwarePreferLocalPlacementDirector is applied a second time, by the activation itself. Moving
+        // from inside OnActivateAsync means no delivery is served first: Orleans forwards every queued
+        // message to the target. With no silo to go to, HandOffTheAddress does nothing and the hub is built
+        // here as before. An activation that was up when the drain began never runs this again.
+        if (ServiceProvider.GetService<HostDrainSignal>() is { Begun: true } && HandOffTheAddress())
+            return Task.CompletedTask;
+
         var streamId = this.GetPrimaryKeyString();
         var address = meshHub.GetAddress(streamId);
         var addressPath = address.ToString();
