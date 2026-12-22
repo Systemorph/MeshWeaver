@@ -825,7 +825,7 @@ public static class PackageUninstallExecutor
                         TeardownOutcome = $"dropped on {outcome.Providers} storage provider(s); registry record Admin/Partition/{outcome.Partition} "
                                           + (outcome.RecordDeleted ? "deleted" : "was already absent")
                                           + (outcome.Eviction is { } eviction ? $"; {eviction.Describe()}" : ""),
-                        UnconfirmedProcesses = outcome.Eviction?.Unconfirmed ?? [],
+                        UnconfirmedProcesses = outcome.Eviction?.Unconfirmed,
                     }))
                 .Concat()
                 .ToList()
