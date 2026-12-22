@@ -36,6 +36,8 @@ public class AUserDirectoryAnswerComesFromOneStateTest(ITestOutputHelper output)
         return new UserIdentityCache(mesh, Mesh, NullLogger<UserIdentityCache>.Instance);
     }
 
+    private static string? FoundId(UserIdentityLookup lookup) => lookup.Node?.Id;
+
     private static MeshNode Account(string id, string email) => new(id)
     {
         NodeType = "User", State = MeshNodeState.Active, Content = new User { Email = email },
@@ -62,7 +64,7 @@ public class AUserDirectoryAnswerComesFromOneStateTest(ITestOutputHelper output)
         during.IsUnavailable.Should().BeTrue(
             "the lookup read the directory before anything had been read into it; that is 'not known "
             + "yet', and answering 'no such user' is false about a person the snapshot contains");
-        cache.Lookup(Email).Node!.Id.Should().Be(Id);
+        FoundId(cache.Lookup(Email)).Should().Be(Id);
     }
 
     [Fact]
@@ -79,16 +81,16 @@ public class AUserDirectoryAnswerComesFromOneStateTest(ITestOutputHelper output)
     {
         using var cache = OpenDirectory();
         directoryRead.OnNext(Frame(QueryChangeType.Initial, [Account(Id, Email)]));
-        UserIdentityLookup? during = null;
+        string? foundDuring = null;
         string? ownerDuring = null;
 
         directoryRead.OnNext(Frame(QueryChangeType.Reset, new Observed([Account(Id, "new@example.com")], () =>
         {
-            during = cache.Lookup(Email);
+            foundDuring = FoundId(cache.Lookup(Email));
             ownerDuring = cache.OwnerEmailOf(Id);
         })));
 
-        during!.Value.Node.Should().NotBeNull("the state being replaced is complete and holds the account");
+        foundDuring.Should().Be(Id, "the state being replaced is complete and holds the account");
         ownerDuring.Should().Be(Email,
             "'nobody owns this id' lets a sign-in adopt it as its own partition, so it must never be "
             + "answered about a taken id because the directory is being rebuilt");

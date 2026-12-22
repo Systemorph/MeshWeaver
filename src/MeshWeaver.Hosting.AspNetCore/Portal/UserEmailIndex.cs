@@ -140,7 +140,7 @@ internal sealed class UserEmailIndex
     public void Upsert(MeshNode node, string? email) => Update(s => s.With(node, email));
 
     /// <summary>Removes the account <paramref name="node"/> names; any other holder of its address stays.</summary>
-    public void Remove(MeshNode node) => Update(s => s.Without(KeyOf(node) ?? ""));
+    public void Remove(MeshNode node) => Update(s => s.Without(KeyOf(node)));
 
     /// <inheritdoc cref="Snapshot.Resolve"/>
     public ImmutableArray<MeshNode> Resolve(string email) => Current.Resolve(email);
