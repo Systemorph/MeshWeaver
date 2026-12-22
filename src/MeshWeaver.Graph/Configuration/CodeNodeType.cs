@@ -388,20 +388,28 @@ public static class CodeNodeType
                                     // worker still there? One that is gone can never reply, so that ends
                                     // the run.
                                     var wait = new System.Reactive.Disposables.CompositeDisposable();
+                                    var overdue = false;
                                     wait.Add(ForeignRunWaits(
                                             hub.RequestBudgetElapsed(),
                                             () => presence is null || presence.IsConnected(submitTarget))
                                         .Subscribe(state =>
                                         {
-                                            if (state == ForeignRunWait.Overdue)
+                                            if (state == ForeignRunWait.WorkerLost)
                                             {
-                                                MarkAwaitingKernel(hub, activityPath);
-                                                return;
+                                                wait.Dispose();
+                                                using (AsCaller(accessService, caller))
+                                                    FailActivity(hub, activityPath,
+                                                        WorkerLost(submit.Language, submitTarget.ToString()));
                                             }
-                                            wait.Dispose();
-                                            using (AsCaller(accessService, caller))
-                                                FailActivity(hub, activityPath,
-                                                    WorkerLost(submit.Language, submitTarget.ToString()));
+                                            else if (!overdue)
+                                            {
+                                                // Once per run. The worker settles the activity BEFORE it
+                                                // replies, so from here on the activity is watched too: a
+                                                // reply lost with the connection must not turn a finished
+                                                // run into a lost one.
+                                                overdue = true;
+                                                wait.Add(StateOverdueUntilSettled(hub, activityPath, wait.Dispose));
+                                            }
                                         }));
                                     wait.Add(hub.Observe<SubmitCodeResponse>(submit,
                                             o => o.WithTarget(submitTarget).WithoutSilenceBound())
@@ -705,6 +713,35 @@ public static class CodeNodeType
                     _ => { },
                     ex => logger?.LogWarning(ex,
                         "CodeNodeType: failed to state on ActivityLog {Activity} that its kernel has not answered yet",
+                        activityPath));
+    }
+
+    /// <summary>
+    /// States on a run nobody answered yet that its kernel is overdue (<see cref="MarkAwaitingKernel"/>),
+    /// unless the run has settled already, and calls <paramref name="settled"/> once its activity is
+    /// terminal. Dispose it with the wait.
+    /// </summary>
+    private static IDisposable StateOverdueUntilSettled(IMessageHub hub, string activityPath, Action settled)
+    {
+        var logger = hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(LoggerCategory);
+        var stated = false;
+        using (hub.ServiceProvider.GetService<AccessService>()?.ImpersonateAsSystem())
+            return hub.GetWorkspace().GetMeshNodeStream(activityPath)
+                .Select(node => node?.ContentAs<ActivityLog>(hub.JsonSerializerOptions, logger))
+                .Where(log => log is not null)
+                .Subscribe(
+                    log =>
+                    {
+                        if (log!.Status.IsTerminal())
+                            settled();
+                        else if (!stated)
+                        {
+                            stated = true;
+                            MarkAwaitingKernel(hub, activityPath);
+                        }
+                    },
+                    ex => logger?.LogWarning(ex,
+                        "CodeNodeType: the overdue run {Activity} cannot be watched; its reply still settles it",
                         activityPath));
     }
 

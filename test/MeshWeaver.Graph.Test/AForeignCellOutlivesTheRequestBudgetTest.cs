@@ -105,6 +105,34 @@ public class AForeignCellOutlivesTheRequestBudgetTest(ITestOutputHelper output) 
         ended.Messages.Should().Contain(m => m.MessageKey == "activity.codeRun.workerLost");
     }
 
+    /// <summary>
+    /// The worker settles the activity and then replies. When the connection drops between the two, the
+    /// run is finished: nothing may be written on it any more, neither a lost worker nor an overdue notice.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task ARunTheWorkerSettled_IsLeftAlone_WhenItsReplyIsLost()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (worker, received) = StartWorker();
+        using var _ = worker;
+        var activity = await Run(await CreatePythonCell(ct), ct);
+        await received.WaitAsync(Bound, ct);
+        await When(activity, log => log.ReplyOverdueSince is not null, ct);
+
+        var access = Mesh.ServiceProvider.GetRequiredService<AccessService>();
+        await access.RunAsSystem(() => Mesh.GetWorkspace().GetMeshNodeStream(activity)
+                .Update<ActivityLog>(log => log with { Status = ActivityStatus.Succeeded, End = DateTime.UtcNow }))
+            .FirstAsync().Timeout(Bound).Await(ct);
+        var settled = await When(activity, log => log.Status == ActivityStatus.Succeeded, ct);
+        presence.Disconnect();
+
+        await Mesh.GetWorkspace().GetMeshNodeStream(activity)
+            .Select(node => node?.ContentAs<ActivityLog>(Mesh.JsonSerializerOptions))
+            .Where(log => log is not null
+                          && (log.Status != ActivityStatus.Succeeded || log.ReplyOverdueSince != settled.ReplyOverdueSince))
+            .Should().NotEmit(ShortBudget * 4, "a settled run is not touched by an elapsed budget");
+    }
+
     [Fact]
     public void AWorkerIsLostOnlyAfterTwoAbsentBudgets_AndThatEndsTheWait()
     {

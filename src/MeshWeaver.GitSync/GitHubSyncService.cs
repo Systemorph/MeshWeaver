@@ -737,9 +737,10 @@ public sealed class GitHubSyncService
     /// <param name="result">The import outcome to judge.</param>
     internal static bool HoldsOnlyRetirements(StaticRepoImportResult result)
         => result.HeldNodeTypePaths.Count > 0
+           && result.Failed == 0
+           && !result.PruneRefused
            && result.Preserved == result.HeldNodeTypePaths.Count
-           && string.Equals(result.Outcome, "Imported", StringComparison.OrdinalIgnoreCase)
-           && result.VerdictIsFinal;
+           && string.Equals(result.Outcome, "Imported", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// 🚨 <b>Whether this source already holds a FINAL verdict on <paramref name="commitSha"/> AS IT

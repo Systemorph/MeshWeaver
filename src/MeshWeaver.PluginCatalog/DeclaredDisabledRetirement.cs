@@ -239,6 +239,8 @@ public static class DeclaredDisabledRetirement
         listing
             .Select(read =>
             {
+                // The store ANSWERED, whatever the rows hold. An unreadable request below stays an Error on
+                // every pass: it is stored data somebody has to repair, and waiting does not end it.
                 health?.Answered();
                 if (!read.Unreadable.IsEmpty)
                     logger?.LogError(
