@@ -5916,6 +5916,7 @@ def self_test() -> int:
     failures += outage_self_test(HEAD, ref_pr, red_read)
     failures += pending_self_test(HEAD)
     failures += trigger_self_test()
+    failures += disarm_step_self_test()
 
     # the merge-queue ref → pull request number
     sha = "0123456789abcdef0123456789abcdef01234567"
@@ -7058,6 +7059,93 @@ def report_outage(e: ApiOutage) -> int:
     _append("GITHUB_OUTPUT", f"outcome=api-outage\noutage-kind={e.kind}\n")
     _append("GITHUB_STEP_SUMMARY", f"⚠️ **API outage — no verdict was taken** ({e.kind}): {e}\n")
     return OUTAGE_EXIT
+
+
+DISARM_STEP_NAME = "Disarm on a push the review has not seen yet"
+
+
+def disarm_step_body(workflow_text: str) -> str:
+    """The `run:` script of auto-arm.yml's disarm step, dedented — the text a runner executes."""
+    lines = workflow_text.split(f"- name: {DISARM_STEP_NAME}\n", 1)[1].split("        run: |\n", 1)[1].split("\n")
+    body = []
+    for line in lines:
+        if line.strip() and not line.startswith(" " * 10):
+            break
+        body.append(line[10:])
+    return "\n".join(body)
+
+
+def disarm_step_self_test() -> int:
+    """auto-arm.yml's disarm step, EXECUTED against a stub `gh` and a stub decision (MeshWeaver#9357).
+    A decision that cannot run is a doubt like any other: the arm comes off. The last case runs the
+    step's former shape through the same harness and must see the arm left on."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(os.path.dirname(here), "workflows", "auto-arm.yml")
+    if not os.path.exists(path):
+        print(f"self-test note disarm step: auto-arm.yml is not beside this copy ({path}) — it is executed in core's tree")
+        return 0
+    with open(path, encoding="utf-8") as f:
+        body = disarm_step_body(f.read())
+    keep = 'open(os.environ["GITHUB_OUTPUT"], "a").write("disarm=false\\n")'
+    # (name, the decision script or None for a missing file, first read answers, armed at start, expect the arm removed)
+    cases = [
+        ("the decision says keep -> kept", f"import os\n{keep}\n", True, True, False),
+        ("the decision says disarm -> taken off", "import os\nopen(os.environ['GITHUB_OUTPUT'], 'a').write('disarm=true\\n')\n", True, True, True),
+        ("the decision script is missing -> taken off", None, True, True, True),
+        ("the decision crashes -> taken off", "raise RuntimeError('boom')\n", True, True, True),
+        ("it said keep, then crashed -> taken off", f"import os\n{keep}\nraise SystemExit(2)\n", True, True, True),
+        ("the first read fails, no decision -> taken off", None, False, True, True),
+        ("not armed -> nothing to do", None, True, False, False),
+    ]
+    stub = """#!/usr/bin/env bash
+echo "$*" >> "$STUB/calls"
+case "$1" in
+  api) if [ ! -e "$STUB/read-once" ]; then touch "$STUB/read-once"; [ -e "$STUB/first-read-fails" ] && exit 1; fi
+       [ -e "$STUB/armed" ] && echo true || echo false ;;
+  pr) rm -f "$STUB/armed" ;;
+esac
+"""
+
+    def removed(script: str, decision: str | None, first_read: bool, armed: bool) -> tuple[bool, int]:
+        with tempfile.TemporaryDirectory() as d:
+            def put(rel: str, text: str) -> str:
+                full = os.path.join(d, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as f:
+                    f.write(text)
+                return full
+            os.chmod(put("bin/gh", stub), 0o755)
+            put("summary", "")
+            if decision is not None:
+                put("mw-core/.github/scripts/check-review-answered.py", decision)
+            if armed:
+                put("armed", "")
+            if not first_read:
+                put("first-read-fails", "")
+            env = {**os.environ, "PATH": os.path.join(d, "bin") + os.pathsep + os.environ["PATH"], "STUB": d,
+                   "RUNNER_TEMP": d, "GITHUB_STEP_SUMMARY": os.path.join(d, "summary"), "GH_TOKEN": "stub",
+                   "PR": "9", "REPO": "Systemorph/MeshWeaver", "PUSHED_AT": "2026-11-12T20:48:30Z", "HEAD_SHA": "a" * 40}
+            rc = subprocess.run(["bash", "-c", script], cwd=d, env=env, capture_output=True, text=True, check=False).returncode
+            calls = ""
+            if os.path.exists(os.path.join(d, "calls")):
+                with open(os.path.join(d, "calls"), encoding="utf-8") as f:
+                    calls = f.read()
+            return "--disable-auto" in calls, rc
+
+    failures = 0
+
+    def report(name: str, ok: bool, detail: str) -> None:
+        nonlocal failures
+        failures += 0 if ok else 1
+        print(f"self-test {'ok' if ok else 'FAIL':4} disarm step: {name} ({detail})")
+
+    for name, decision, first_read, armed, expect in cases:
+        got, rc = removed(body, decision, first_read, armed)
+        report(name, got is expect and rc == 0, f"removed={got} rc={rc}")
+    former = re.sub(r"if ! (GITHUB_OUTPUT=.*?\"\$HEAD_SHA\"); then\n.*?\n *fi\n", r"\1\n", body, count=1, flags=re.DOTALL)
+    got, rc = removed(former, None, True, True)
+    report("NEGATIVE CONTROL: the former shape leaves the arm on", former != body and not got and rc != 0, f"removed={got} rc={rc}")
+    return failures
 
 
 def budget_line(label: str, run=subprocess.run) -> str:
