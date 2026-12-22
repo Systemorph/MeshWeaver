@@ -216,23 +216,30 @@ public static class DeclaredDisabledRetirement
     /// a read failed: a listed request whose content cannot be read keeps the install its id names
     /// (<see cref="RetireKeyOfPath"/>) retiring, and a listing that cannot be read at all answers
     /// <see cref="RetireState.Unknown"/>, under which EVERY install counts as retiring for this pass
-    /// — logged at Error, and the next pass reads again. Never faults.</para>
+    /// — logged at Warning while the reads have failed for less than
+    /// <see cref="FlagRetireReadHealth.EscalateAfter"/>, at Error once they have for longer (#9466), and
+    /// the next pass reads again. Never faults.</para>
     /// </summary>
     /// <param name="hub">The mesh hub.</param>
     /// <param name="logger">Receives a read failure.</param>
     public static IObservable<RetireState> RetiringInstalls(IMessageHub hub, ILogger? logger) =>
         hub.ServiceProvider.GetService<IMeshService>() is null
             ? Observable.Return(RetireState.None)
-            : RetiringFrom(ReadRequests(hub).SelectMany(listed => Refreshed(hub, listed, keys: null, logger)), logger);
+            : RetiringFrom(ReadRequests(hub).SelectMany(listed => Refreshed(hub, listed, keys: null, logger)), logger,
+                hub.ServiceProvider.GetService<FlagRetireReadHealth>());
 
     /// <summary><see cref="RetiringInstalls(IMessageHub, ILogger)"/> over a given listing read — the
     /// seam a test faults deterministically. Never faults.</summary>
     /// <param name="listing">The request listing, read once.</param>
     /// <param name="logger">Receives a read failure.</param>
-    internal static IObservable<RetireState> RetiringFrom(IObservable<RequestListing> listing, ILogger? logger) =>
+    /// <param name="health">How long these reads have been failing in this process; null (not
+    /// registered) reports every failure at Error.</param>
+    internal static IObservable<RetireState> RetiringFrom(
+        IObservable<RequestListing> listing, ILogger? logger, FlagRetireReadHealth? health = null) =>
         listing
             .Select(read =>
             {
+                health?.Answered();
                 if (!read.Unreadable.IsEmpty)
                     logger?.LogError(
                         "[FlagRetire] {Count} flag retire request(s) could not be read: [{Paths}]. FAIL CLOSED — the "
@@ -242,10 +249,19 @@ public static class DeclaredDisabledRetirement
             })
             .Catch((Exception ex) =>
             {
-                logger?.LogError(ex,
-                    "[FlagRetire] the flag retirements in flight could not be read ({Reason}). FAIL CLOSED — this pass "
-                    + "treats EVERY install as possibly being retired, so nothing is updated, repaired or landed "
-                    + "unattended until a pass reads them.", ex.Message);
+                // 🚨 One missed read holds ONE pass and the next pass reads again, so it is a Warning: the
+                // stalled provider or the refused connection behind it reports itself. What needs a person
+                // is a process whose reads KEEP failing — nothing is updated there at all (#9466).
+                if (health?.Failed() is { } failingFor && failingFor < FlagRetireReadHealth.EscalateAfter)
+                    logger?.LogWarning(ex,
+                        "[FlagRetire] the flag retirements in flight could not be read ({Reason}). This pass is held "
+                        + "fail-closed: it treats EVERY install as possibly being retired and updates, repairs or lands "
+                        + "nothing unattended. The next pass reads them again.", ex.Message);
+                else
+                    logger?.LogError(ex,
+                        "[FlagRetire] the flag retirements in flight could not be read ({Reason}). FAIL CLOSED — this pass "
+                        + "treats EVERY install as possibly being retired, so nothing is updated, repaired or landed "
+                        + "unattended until a pass reads them.", ex.Message);
                 return Observable.Return(RetireState.Unknown(ex.Message));
             });
 

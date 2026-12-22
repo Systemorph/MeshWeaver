@@ -192,6 +192,7 @@ public static class SyncSourceFollowsPublication
             RepositoryUrl = decision.RepositoryUrl,
             Subdirectory = decision.Subdirectory,
             LastSyncCommitSha = null,
+            LastContentCommitSha = null,
             LastAttemptedCommitSha = null,
         };
     }

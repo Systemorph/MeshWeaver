@@ -648,6 +648,11 @@ public sealed class GitHubSyncService
                                 // recorded as final.
                                 attemptWasFinal: x.Result.VerdictIsFinal && !anyDeclined,
                                 attemptedConfig: config,
+                                // #9390 — the whole tree landed and only a retirement is held: the
+                                // baseline stays, and this says which content the mesh carries.
+                                contentCommitSha: !x.Hold.Holds && !anyDeclined && HoldsOnlyRetirements(x.Result)
+                                    ? x.CommitSha
+                                    : null,
                                 // 🚨 MeshWeaver#8020 — …but a decline is not "retry on every pass"
                                 // either. When the declines are the ONLY thing keeping this verdict
                                 // from being final, the condition they wait for is recorded, and the
@@ -721,6 +726,20 @@ public sealed class GitHubSyncService
         => result.Preserved == 0
            && result.Failed == 0
            && !string.Equals(result.Outcome, "Failed", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Whether the ONLY thing an import left undone is one or more NodeType retirements held for their
+    /// remaining instances (#9390): every node the commit carries landed, nothing was refused, and the
+    /// kept state is exactly the held types. Such an import does not advance the baseline
+    /// (<see cref="MayAdvanceBaseline"/>), but its commit does describe the mesh's content
+    /// (<see cref="GitHubSyncConfig.LastContentCommitSha"/>). Pure.
+    /// </summary>
+    /// <param name="result">The import outcome to judge.</param>
+    internal static bool HoldsOnlyRetirements(StaticRepoImportResult result)
+        => result.HeldNodeTypePaths.Count > 0
+           && result.Preserved == result.HeldNodeTypePaths.Count
+           && string.Equals(result.Outcome, "Imported", StringComparison.OrdinalIgnoreCase)
+           && result.VerdictIsFinal;
 
     /// <summary>
     /// 🚨 <b>Whether this source already holds a FINAL verdict on <paramref name="commitSha"/> AS IT
@@ -1828,7 +1847,8 @@ public sealed class GitHubSyncService
         string? attemptDeclinedUnder = null,
         ImmutableList<BundleHeldNodeType>? bundleHeld = null,
         ImmutableList<ModuleSyncOutcome>? modules = null,
-        ImmutableDictionary<string, string>? moduleVersions = null)
+        ImmutableDictionary<string, string>? moduleVersions = null,
+        string? contentCommitSha = null)
     {
         var now = DateTimeOffset.UtcNow;
         return hub.GetWorkspace().GetMeshNodeStream(ConfigPath(spacePath, sourceId)).Update(node =>
@@ -1841,6 +1861,8 @@ public sealed class GitHubSyncService
                     LastSyncAttemptAt = now,
                     LastSyncOutcome = outcome,
                     LastSyncCommitSha = seenCommitSha ?? cur.LastSyncCommitSha,
+                    LastContentCommitSha = ContentCommitAfter(
+                        cur.LastContentCommitSha, outcome, seenCommitSha, attemptedCommitSha, contentCommitSha),
                     LastSyncedAt = advanceHorizon ? now : cur.LastSyncedAt,
                     // 🚨 #8953 — the Ignore set a LANDED import applied (a commit the mesh now holds,
                     // read under that set), so the next import reconciles only when it changes again.
@@ -1888,6 +1910,25 @@ public sealed class GitHubSyncService
             };
         });
     }
+
+    /// <summary>
+    /// The <see cref="GitHubSyncConfig.LastContentCommitSha"/> a conclusion leaves behind (#9390). Pure.
+    /// An advanced baseline names the content itself (null); an import that held only retirements names
+    /// its own commit; a conclusion that wrote nothing — no attempt ran, or the attempt was a no-op —
+    /// keeps what was recorded; any other attempt clears it, because no single commit describes the mesh.
+    /// </summary>
+    /// <param name="current">What the config records now.</param>
+    /// <param name="outcome">The conclusion's outcome literal.</param>
+    /// <param name="seenCommitSha">The baseline this conclusion advances to, or null.</param>
+    /// <param name="attemptedCommitSha">The commit an import attempted, or null when none ran.</param>
+    /// <param name="contentCommitSha">The commit an import that held only retirements landed, or null.</param>
+    internal static string? ContentCommitAfter(
+        string? current, string outcome, string? seenCommitSha, string? attemptedCommitSha, string? contentCommitSha)
+        => seenCommitSha is { Length: > 0 } ? null
+            : contentCommitSha is { Length: > 0 } ? contentCommitSha
+            : attemptedCommitSha is null or "" || string.Equals(outcome, "Skipped", StringComparison.OrdinalIgnoreCase)
+                ? current
+                : null;
 
     /// <summary>The outcome literal recorded when a source is held back from a commit (by the
     /// sealed-publication gate, or the reconciler) rather than attempted.</summary>
