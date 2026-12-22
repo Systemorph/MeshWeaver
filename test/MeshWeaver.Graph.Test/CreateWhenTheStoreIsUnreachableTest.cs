@@ -73,6 +73,9 @@ public class CreateWhenTheStoreIsUnreachableTest(ITestOutputHelper output) : Mon
     /// </summary>
     private const string DropsMidBatch = "midbatch-";
 
+    /// <summary>As <see cref="DropsMidBatch"/>, but the adapter EMITS the committed rows before it faults (#9916).</summary>
+    private const string EmitsThenDrops = "midbatch-emits-";
+
     /// <summary>Whether the mid-batch drop has been spent.</summary>
     private int midBatchDropped;
 
@@ -145,7 +148,9 @@ public class CreateWhenTheStoreIsUnreachableTest(ITestOutputHelper output) : Mon
                 ? Fault<IReadOnlyList<MeshNode>>(ex)
                 : nodes.TakeWhile(n => !dropsHere(n)).ToList() is var committed && committed.Count < nodes.Count
                     ? inner.WriteMany(committed, options)
-                        .SelectMany(_ => Fault<IReadOnlyList<MeshNode>>(ConnectTimeout()))
+                        .SelectMany(written => nodes.Any(n => n.Path.Contains(EmitsThenDrops, StringComparison.Ordinal))
+                            ? Observable.Return(written).Concat(Fault<IReadOnlyList<MeshNode>>(ConnectTimeout()))
+                            : Fault<IReadOnlyList<MeshNode>>(ConnectTimeout()))
                     : inner.WriteMany(nodes, options);
 
         public IObservable<bool?> WriteIfVersion(MeshNode node, long expectedVersion, JsonSerializerOptions options)
@@ -445,13 +450,16 @@ public class CreateWhenTheStoreIsUnreachableTest(ITestOutputHelper output) : Mon
     /// 🚨 <b>A store lost MID-BATCH leaves nothing behind, and the same request can be retried</b>
     /// (#9910). The rows committed before the drop have had no post-creation handler run, and a retry
     /// skips every path that already exists — so leaving them meant their handlers never ran at all,
-    /// while the retry answered success.
+    /// while the retry answered success. It holds as well for an adapter that breaks its contract and
+    /// emits the committed rows before it faults (#9916).
     /// </summary>
-    [Fact(Timeout = 240000)]
-    public async Task AStoreLostMidBatch_LeavesNoRowBehind_AndARetryRunsEveryHandler()
+    [Theory(Timeout = 240000)]
+    [InlineData(DropsMidBatch)]
+    [InlineData(EmitsThenDrops)]
+    public async Task AStoreLostMidBatch_LeavesNoRowBehind_AndARetryRunsEveryHandler(string drop)
     {
         var suffix = Guid.NewGuid().ToString("N")[..8];
-        MeshNode[] batch = [Page("landedA" + suffix), Page("landedB" + suffix), Page(DropsMidBatch + suffix)];
+        MeshNode[] batch = [Page("landedA" + suffix), Page("landedB" + suffix), Page(drop + suffix)];
         var paths = batch.Select(n => n.Path).ToArray();
         var cancellationToken = TestContext.Current.CancellationToken;
 

@@ -121,6 +121,10 @@ public interface IStorageAdapter
     /// transaction has no ordering to lose — but the change feed is what wakes the
     /// hubs, so it must still arrive parents-first.</para>
     ///
+    /// <para>🚨 <b>Emits ONCE, when the whole batch is done, or faults without emitting.</b> A
+    /// backend that commits in several transactions may leave rows behind when it faults; it must
+    /// not emit them first, because an emission reads as a finished write (#9916).</para>
+    ///
     /// <para>Nodes this adapter does not own are simply absent from the result, the
     /// same way <see cref="Write"/> emits <c>null</c>, so the try-then-claim chain in
     /// <c>PersistenceService</c> keeps working unchanged.</para>
