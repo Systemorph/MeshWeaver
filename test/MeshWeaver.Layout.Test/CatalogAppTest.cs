@@ -438,10 +438,10 @@ public class CatalogAppTest
 
         var sets = new List<string[]>();
         app.MenuCategories(contributed).Subscribe(cs => sets.Add([.. cs.Select(c => c.Id)]), _ => { });
-        contributed.OnNext([Tab("EslSubmissions", "Submissions"), Tab("EslBook", "Book")]);
+        contributed.OnNext([Tab("WidgetSubmissions", "Submissions"), Tab("WidgetBook", "Book")]);
 
         // Named first, in the host's order (a label or an id, any case); the rest keep their usual order.
-        Assert.Equal([["clients", "deals", "attention"], ["EslSubmissions", "clients", "deals", "attention", "EslBook"]], sets);
+        Assert.Equal([["clients", "deals", "attention"], ["WidgetSubmissions", "clients", "deals", "attention", "WidgetBook"]], sets);
         Assert.Equal(["submissions", "Clients", "no such tab", "CLIENTS"], app.MenuOrder);
         Assert.Same(app.Categories, CatalogApp.Ordered(app.Categories, []));
         // Without contributions (the shortcut render) the app's own tabs follow the order too.

@@ -18,7 +18,7 @@ public class AccessGrantsRecordTest
           "accessGrants": [
             { "scope": "/", "role": "Underwriter", "to": { "allMembers": true } },
             { "role": "Underwriter", "to": { "user": "rbuergi" } },
-            { "scope": "Esl", "role": "AvpEsl", "to": { "group": "EslTeam/EslTeam" } }
+            { "scope": "Widgets", "role": "AvpPricing", "to": { "group": "WidgetTeam/WidgetTeam" } }
           ]
         }
         """;
@@ -48,8 +48,8 @@ public class AccessGrantsRecordTest
         Assert.Equal("true", c["Access__DeclaredGrants__0__AllMembers"]);
         Assert.Equal("rbuergi", c["Access__DeclaredGrants__1__User"]);
         Assert.False(c.ContainsKey("Access__DeclaredGrants__1__AllMembers"));
-        Assert.Equal("Esl", c["Access__DeclaredGrants__2__Scope"]);
-        Assert.Equal("EslTeam/EslTeam", c["Access__DeclaredGrants__2__Group"]);
+        Assert.Equal("Widgets", c["Access__DeclaredGrants__2__Scope"]);
+        Assert.Equal("WidgetTeam/WidgetTeam", c["Access__DeclaredGrants__2__Group"]);
     }
 
     [Fact]

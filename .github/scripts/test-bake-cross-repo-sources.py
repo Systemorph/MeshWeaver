@@ -3,8 +3,8 @@
 
 WHY
 ---
-A NodeType may declare `shared=@X/Source` where X ships from ANOTHER repository (PartnerRe.Memex's
-Esl → MeshWeaver.Plugins' `BusinessRules/RuleBook/Source`, MeshWeaver.Reinsurance's
+A NodeType may declare `shared=@X/Source` where X ships from ANOTHER repository (Globex.Memex's
+Widgets → MeshWeaver.Plugins' `BusinessRules/RuleBook/Source`, MeshWeaver.Reinsurance's
 `Underwriting/Intake/Source`). `node-repo-publish-bake.yml` compiles ONLY its mount, so before the
 compile it stages every such subtree a staged module does not already carry, from the upstreams'
 SEALED publications (upstream-sources.py, MeshWeaver#8660), and after the compile it takes the
@@ -115,21 +115,21 @@ def main() -> int:
             failures.append(f"{label}\n{detail}")
 
     def run(base: Path, specs: list, *, upstreams="plugins reinsurance", registry=True, own=(), stage=stage_block):
-        """Lay out a mount whose Esl NodeType names `specs`, run stage → probe → remove, return (rc, log)."""
+        """Lay out a mount whose Widgets NodeType names `specs`, run stage → probe → remove, return (rc, log)."""
         if base.exists():
             shutil.rmtree(base)
         gate = base / "work" / "mw-platform-gate" / ".github" / "scripts"
         gate.mkdir(parents=True)
         shutil.copy(HERE / "upstream-sources.py", gate / "upstream-sources.py")
         mount = base / "mount"
-        (mount / "Esl" / "Underwriting").mkdir(parents=True)
-        (mount / "Esl" / "index.json").write_text("{}")
-        (mount / "Esl" / "Underwriting" / "RuleBook.json").write_text(nodetype(specs))
+        (mount / "Widgets" / "Underwriting").mkdir(parents=True)
+        (mount / "Widgets" / "index.json").write_text("{}")
+        (mount / "Widgets" / "Underwriting" / "RuleBook.json").write_text(nodetype(specs))
         for pkg in own:   # a package the requires closure staged: a top-level folder of the mount
             (mount / pkg / "RuleBook" / "Source").mkdir(parents=True)
             (mount / pkg / "index.json").write_text("{}")
         bake = base / "bake"; bake.mkdir()
-        (bake / "Esl.zip").write_bytes(b"own")
+        (bake / "Widgets.zip").write_bytes(b"own")
         (bake / "BusinessRules.zip").write_bytes(b"emitted for the staged copy")
         probe = base / "probe"; probe.mkdir()
         script = ("set -euo pipefail\n" + stage
@@ -148,7 +148,7 @@ def main() -> int:
         # 1. Two upstreams, a source from each: staged for the compile, gone from mount and bake after.
         ASKED.clear()
         rc, log, mount, bake, probe = run(t / "c1", ["shared=@BusinessRules/RuleBook/Source",
-                                                     "shared=@Underwriting/Intake/Source", "shared=@Esl/Rating/Source"])
+                                                     "shared=@Underwriting/Intake/Source", "shared=@Widgets/Rating/Source"])
         at = probe / "at-compile"
         check("sources named from TWO upstream publications are in the mount at compile time",
               rc == 0 and (at / "BusinessRules" / "RuleBook" / "Source" / "RuleBook.cs").is_file()
@@ -157,7 +157,7 @@ def main() -> int:
               and sorted((probe / "staged").read_text().split()) == ["BusinessRules", "Underwriting"], f"rc={rc}\n{log}")
         check("after the compile the copies leave the mount and their bundle leaves the bake; the own bundle stays",
               rc == 0 and not (mount / "BusinessRules").exists() and not (mount / "Underwriting").exists()
-              and not (bake / "BusinessRules.zip").exists() and (bake / "Esl.zip").is_file(), f"rc={rc}\n{log}")
+              and not (bake / "BusinessRules.zip").exists() and (bake / "Widgets.zip").is_file(), f"rc={rc}\n{log}")
         check(f"each publication was read through its sealed index (asked {ASKED})",
               f"/api/plugins/bundles/prebuilt/{IDENTITY}/plugins" in ASKED
               and f"/api/plugins/bundles/prebuilt/{IDENTITY}/reinsurance/Underwriting.zip" in ASKED, log)
@@ -174,7 +174,7 @@ def main() -> int:
 
         # 3. No foreign spec, no registry configured: unchanged, nothing asked.
         ASKED.clear()
-        rc, log, *_ = run(t / "c3", ["shared=@Esl/Rating/Source"], upstreams="", registry=False)
+        rc, log, *_ = run(t / "c3", ["shared=@Widgets/Rating/Source"], upstreams="", registry=False)
         check("a tree naming no other repository's source runs exactly as before", rc == 0 and not ASKED, f"rc={rc}\n{log}")
 
         # 4. RED, naming the spec: a package no publication carries, and a subtree its bundle lacks.
