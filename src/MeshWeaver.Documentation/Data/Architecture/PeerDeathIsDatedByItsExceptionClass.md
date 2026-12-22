@@ -260,6 +260,47 @@ filtered to the pod that owned `10.244.9.90` (a `5c444645f8` pod, started 14:09:
 query `Graceful shutdown aborted|Application is shutting down|NT_SIGINFO|Dump successfully written`,
 plus that container's exit reason.
 
+## A third case, 2026-12-22 — a heap-exhausted peer dies in the middle of a roll
+
+[#9923](https://github.com/Systemorph/MeshWeaver/issues/9923),
+[#9924](https://github.com/Systemorph/MeshWeaver/issues/9924) and
+[#9925](https://github.com/Systemorph/MeshWeaver/issues/9925) were filed from instance telemetry within
+six minutes. An image roll was in progress, so roll churn was the obvious reading. It was wrong: the
+silo every line names was not being replaced. It ran out of heap.
+
+| UTC (2026-12-22) | Event | Basis |
+|---|---|---|
+| 17:04:08 | **Another** pod leaves as planned: `Application is shutting down...`, silo stop complete in 4.8 s. None of the three signatures follows it | measured |
+| 17:10:32 | The dying pod's heap reads 4.20 GiB | measured (`[LIVENESS]`) |
+| 17:12:16 → 17:14:23 | Heap 4.36 → 4.31 GiB. Back-to-back stop-the-world collections of about 2.3 s take over; the last tick counts 17.9 s of GC pause in 18.0 s and 18,370 queued work items | measured |
+| 17:13:21 → 17:14:54 | Calls to hubs on that pod fail, and senders are answered `Failed` | measured |
+| 17:14:29.4 | `Unhandled exception. System.OutOfMemoryException`, then signal 6 | measured |
+| 17:14:29.6 → 17:14:52.3 | `createdump` writes 7.2 GB in 22.6 s | measured |
+| 17:14:52.8 | First refused connection on the peers | measured |
+| 17:14:53.5 → 17:14:56.3 | 9 × `Orleans.Messaging[100071]` with its `Polly[3]` twin (#9923, #9924) | measured |
+| 17:14:57.1 | Membership declares the silo dead; the deregistration batch in flight to it breaks (#9925) | measured |
+| 17:15:37.8 | The **same pod** logs `Application started`: a restart in place | measured |
+
+**Two checks separate this from roll churn, and both are cheap:**
+
+- **Did the silo in the address log `Application is shutting down...`?** This one did not. That a roll
+  is running somewhere in the deployment says nothing about the silo that vanished.
+- **Did the same pod name start again?** A rolled pod is replaced under a new name. A crashed container
+  restarts under its old one.
+
+🚨 **The harm comes BEFORE the refusals.** Once the socket is closed, a rejected delivery is re-sent
+through a fresh placement. While the peer is still up but starved, a call to it times out, and a
+`TimeoutException` is terminal for the sender (`Failed`). So the lines that were ticketed mark the
+recoverable phase, and the minute and a half before them is where callers failed.
+
+🚨 **The dead process reports nothing about itself.** Instance telemetry keeps its error ledger in
+memory and sends it every 15 minutes, so the out-of-memory signatures died with the process. All three
+tickets came from survivors. An unexplained burst of these signatures is a reason to look for a crash,
+not evidence that there was none.
+
+**Not established:** what retained the heap (the dump was not analysed), whether any write was lost in
+the dying process, and the final answer given to each of the 9 rejected deliveries.
+
 ## How to use this
 
 1. When a silo "drops", find the two exception classes and the second between them before reading any
