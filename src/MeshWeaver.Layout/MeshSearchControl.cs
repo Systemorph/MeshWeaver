@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using MeshWeaver.Layout.Catalog;
 
 namespace MeshWeaver.Layout;
@@ -536,12 +537,12 @@ public record MeshSearchControl()
     /// <returns>The link, or null to keep <c>/{path}</c>.</returns>
     public static string? ResolveItemHref(string? template, string path)
         => IsItemHrefTemplate(template)
-            ? template!.Replace(PathPlaceholder, Uri.EscapeDataString(path), StringComparison.Ordinal)
+            ? template.Replace(PathPlaceholder, Uri.EscapeDataString(path), StringComparison.Ordinal)
             : null;
 
     // "/x" stays in the portal. "//host" and "/\host" are another site, and a browser drops tabs and
     // line breaks from a url before reading it, so "/<tab>/host" is one too.
-    private static bool IsItemHrefTemplate(string? template)
+    private static bool IsItemHrefTemplate([NotNullWhen(true)] string? template)
         => template is ['/', not '/', ..]
            && template.Contains(PathPlaceholder, StringComparison.Ordinal)
            && !template.Any(c => c == '\\' || char.IsControl(c));
