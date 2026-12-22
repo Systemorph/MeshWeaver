@@ -1459,6 +1459,9 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     /// <para><see cref="Update(Func{MeshNode, MeshNode})"/> keeps the fields that did not conflict,
     /// which is what independent edits want (<see cref="PatchDataRequest.AllOrNothing"/>). The lambda
     /// must carry the guard: return the node unchanged when the transition no longer applies.</para>
+    /// <para>On the hub that OWNS the node both forms are the same write: the lambda runs on
+    /// the current node inside the commit turn, and its result is committed whole. There is no patch and
+    /// no base to conflict with, so nothing can land in part.</para>
     /// </summary>
     /// <param name="update">The guarded transition. It can run more than once.</param>
     public IObservable<MeshNode> UpdateAtomic(Func<MeshNode, MeshNode> update)

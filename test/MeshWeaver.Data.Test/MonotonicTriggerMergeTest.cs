@@ -165,8 +165,8 @@ public class MonotonicTriggerMergeTest
 
     /// <summary>
     /// A mixed patch (MeshWeaver#9586): <c>Status</c> changed on the owner since the writer's base,
-    /// <c>AcceptedAt</c> did not. An all-or-nothing patch leaves the owner's node exactly as it was,
-    /// members in order; the default keeps the field that did not conflict (#2463, #2840).
+    /// <c>AcceptedAt</c> did not. An all-or-nothing patch leaves the owner's node unchanged, down to
+    /// the order of its members. The default keeps the field that did not conflict (#2463, #2840).
     /// </summary>
     [Theory]
     [InlineData(true)]
