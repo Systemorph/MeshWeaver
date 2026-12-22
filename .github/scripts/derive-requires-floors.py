@@ -810,6 +810,8 @@ CORE_REPO = "Systemorph/MeshWeaver"
 CORE_CD_WORKFLOW = "main-cd.yml"
 #: GitHub lists at most 1000 runs of a filtered query (10 pages of 100); core also deletes old runs.
 CORE_RUN_PAGES = 10
+#: Core keeps a run's `promotion-record` 30 days (main-cd.yml `retention-days`); a day of margin.
+RECORD_DAYS = 29
 #: `4.0.16287`: a SemVer-era platform set, MAJOR.MINOR.<core CD run> (resolve-platform.py compose_set_name).
 PLATFORM_SET = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 #: The core line that seals each platform MAJOR (core .github/delivery-lines.json).
@@ -860,7 +862,7 @@ class CoreSets:
     the OLDEST READABLE set: a name absent there was absent at the floor too, so every write is still
     correct, but a name added between the floor and that set is not seen - said in a note."""
 
-    def __init__(self, line, cache, runs=None, url=None, token=None, sources=None, times=None):
+    def __init__(self, line, cache, runs=None, url=None, token=None, sources=None, times=None, unlisted=None):
         self.line = line
         self.cache = pathlib.Path(cache)
         self.url = url or f"https://github.com/{CORE_REPO}.git"
@@ -872,6 +874,7 @@ class CoreSets:
         self._sources = dict(sources if sources is not None else runs or ())
         self._times = dict(times or {})   # ordinal -> (created, finished)
         self._ids = {}                    # ordinal -> workflow run id
+        self._unlisted = unlisted if runs is not None or unlisted is not None else None   # see `_not_successful`
 
     def sets(self):
         if self._runs is None:
@@ -896,30 +899,54 @@ class CoreSets:
         with urllib.request.build_opener(Unsigned).open(req, timeout=30) as r:
             return r.read() if raw else json.load(r)
 
+    def _keep(self, run):
+        """Remember a listed run's id and times; its (ordinal, head), or None when it is not on the line."""
+        n = run.get("run_number")
+        if run.get("head_branch") != self.line or not isinstance(n, int) or not run.get("head_sha"):
+            return None
+        self._ids[n] = run.get("id")
+        self._times[n] = (run.get("created_at") or "", run.get("updated_at") or "")
+        return n, run["head_sha"]
+
+    def _list(self, query, pages):
+        """The runs of one filtered listing, as (run, kept) pairs."""
+        for page in range(1, pages + 1):
+            path = f"actions/workflows/{CORE_CD_WORKFLOW}/runs?branch={self.line}&{query}&per_page=100&page={page}"
+            try:
+                batch = self._get(path).get("workflow_runs") or []
+            except Exception as e:  # noqa: BLE001 - any failure is a refusal, never "no sets"
+                raise SystemExit(f"✗ cannot list core's sealed sets ({path}): {e}")
+            for run in batch:
+                kept = self._keep(run)
+                if kept:
+                    yield run, kept
+            if len(batch) < 100:
+                return
+
     def _read_runs(self):
-        found = {}
-        # A run that FAILED after it promoted its set left a set like any other, so the newest page of
-        # failures is read too; a run without a promotion record is no set (`source`).
-        for status, pages in (("success", CORE_RUN_PAGES), ("failure", 1)):
-            for page in range(1, pages + 1):
-                path = (f"actions/workflows/{CORE_CD_WORKFLOW}/runs"
-                        f"?branch={self.line}&status={status}&per_page=100&page={page}")
-                try:
-                    batch = self._get(path).get("workflow_runs") or []
-                except Exception as e:  # noqa: BLE001 - any failure is a refusal, never "no sets"
-                    raise SystemExit(f"✗ cannot list core's sealed sets ({path}): {e}")
-                for run in batch:
-                    if run.get("head_branch") == self.line and run.get("conclusion") == status \
-                            and isinstance(run.get("run_number"), int) and run.get("head_sha"):
-                        found[run["run_number"]] = run["head_sha"]
-                        self._ids[run["run_number"]] = run.get("id")
-                        self._times[run["run_number"]] = (run.get("created_at") or "", run.get("updated_at") or "")
-                if len(batch) < 100:
-                    break
+        import datetime
+        # A promotion record is kept for a limited time. A run past it says nothing about its set, so it is
+        # not listed: a floor that old is judged against the oldest readable set, and SAID.
+        oldest = (datetime.datetime.now(datetime.timezone.utc)
+                  - datetime.timedelta(days=RECORD_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        found = dict(kept for run, kept in self._list("status=success", CORE_RUN_PAGES)
+                     if run.get("conclusion") == "success" and self._times[kept[0]][0] > oldest)
         if not found:
-            raise SystemExit(f"✗ core line {self.line} lists no successful {CORE_CD_WORKFLOW} run - "
-                             "refusing to judge floors against nothing")
+            raise SystemExit(f"✗ core line {self.line} lists no successful {CORE_CD_WORKFLOW} run whose record is "
+                             "still kept - refusing to judge floors against nothing")
         return sorted(found.items())
+
+    def _not_successful(self, created):
+        """The runs of the day after `created` that finished without success. One of them can have promoted
+        its set and failed, been cancelled or timed out afterwards: that set is served like any other, so
+        it moves a floor. It never becomes one."""
+        if self._unlisted is not None:
+            return list(self._unlisted)
+        import datetime
+        until = (datetime.datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ")
+                 + datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return [kept for run, kept in self._list(f"created={created}..{until}", CORE_RUN_PAGES)
+                if run.get("status") == "completed" and run.get("conclusion") != "success"]
 
     def source(self, ordinal):
         """The core commit set `ordinal` was built from, or None when its run promoted no set. Read once
@@ -929,9 +956,11 @@ class CoreSets:
             import zipfile
             try:
                 listed = self._get(f"actions/runs/{self._ids[ordinal]}/artifacts?name=promotion-record").get("artifacts") or []
-                record = next((a for a in listed if a.get("name") == "promotion-record" and not a.get("expired")), None)
+                record = next((a for a in listed if a.get("name") == "promotion-record"), None)
                 sha = None
                 if record is not None:
+                    if record.get("expired"):
+                        raise ValueError("the record has expired, which is not a run that promoted nothing")
                     with zipfile.ZipFile(io.BytesIO(self._get(f"actions/artifacts/{record['id']}/zip", raw=True))) as z:
                         sha = json.loads(z.read("promotion-record.json"))["core_sha"]
                     if not re.fullmatch(r"[0-9a-f]{40}", str(sha)):
@@ -945,28 +974,37 @@ class CoreSets:
         """The index of the lowest set at or after `start` from which EVERY set declares `name`, or None
         while the newest set lacks it.
 
-        The walk ends at the first run created after that set finished: core's gate refuses a commit
-        older than the newest PUBLISHED set (cd-superseded.py), so only a run that overlapped it can have
-        published one. The newest set is read as well, because that gate falls open on an unreadable
-        answer. A run still in flight is not listed, so it is not seen."""
+        Core's gate refuses a commit older than the newest PUBLISHED set (cd-superseded.py), newest by
+        publication TIME, not by number. So the walk ends at the first run created after a carrying set that
+        was itself created after every lacking run had finished: from then on the newest published set
+        carries the name. Runs before `start` count as lacking without being read (their heads lack it).
+        The newest set is read as well, because that gate falls open on an unreadable answer. A run still in
+        flight is not seen."""
         sets = self.sets()
-        placed, settled, end = None, "", len(sets)
-        for i in range(start, len(sets)):
-            created, finished = self._times.get(sets[i][0], ("", ""))
-            if placed is not None and created > settled:
-                end = i
+        time_of = lambda n: self._times.get(n, ("", ""))
+        lacked_until = max((time_of(n)[1] for n, _ in sets[:start]), default="")
+        index = {n: i for i, (n, _) in enumerate(sets)}
+        walk = sorted({n for n, _ in sets[start:]}
+                      | {n for n, _ in self._not_successful(time_of(sets[start][0])[0]) if n > sets[start][0]})
+        placed, closes = None, ""
+        for n in walk:
+            created, finished = time_of(n)
+            if closes and created > closes:
                 break
-            sha = self.source(sets[i][0])
+            sha = self.source(n)
             if sha is None:
                 continue
             if name not in self.scan(sha)[0]:
-                placed, settled = None, max(settled, finished)
-            elif placed is None:
-                placed, settled = i, max(settled, finished)
+                placed, closes, lacked_until = None, "", max(lacked_until, finished)
+                continue
+            if placed is None and n in index:
+                placed = index[n]
+            if placed is not None and not closes and created > lacked_until:
+                closes = finished
         if placed is None:
             return None
-        newest = next((sha for sha in (self.source(n) for n, _ in reversed(sets[end:])) if sha), None)
-        return placed if newest is None or name in self.scan(newest)[0] else None
+        newest = next(sha for sha in (self.source(n) for n, _ in reversed(sets[placed:])) if sha)
+        return placed if name in self.scan(newest)[0] else None
 
     def _git(self, *args):
         d = self.cache / "core"
@@ -1773,11 +1811,11 @@ def core_cases():
             g(sat, "commit", "-qm", msg)
             return g(sat, "rev-parse", "HEAD")
 
-        def run(base, visible=None, sources=None, times=None):
+        def run(base, visible=None, sources=None, times=None, unlisted=()):
             notes = []
             pkgs = read_pkgs(lambda: ((ix.parent.name, ix.read_text()) for ix in sorted(sat.glob("*/index.json"))))
             cs = CoreSets("main", d / "cache", runs=list(visible or sets), url=str(core), token="",
-                          sources=sources, times=times)
+                          sources=sources, times=times, unlisted=unlisted)
             found, red = derive(sat, pkgs, base, None, notes, cs)
             return [e for f in found for e in f.edits], red, notes
 
@@ -1817,6 +1855,28 @@ def core_cases():
         for lacking in ({"_330": old, "_400": old, "_410": old}, {"_410": old}):
             edits, notes = floor_written(**lacking)
             assert edits == [] and any("newest sealed set does not carry yet" in n for n in notes), (lacking, edits, notes)
+        # A run that promoted its set and was cancelled afterwards still moves the floor, and never becomes it.
+        for gone, want in ((old, ["4.0.330"]), (new, ["4.0.300"])):
+            edits = run(c0, visible=listed, sources={**built, 310: new, 320: new, 325: gone},
+                        times={**clock, 325: ("T045", "T095")}, unlisted=[(325, new)])[0]
+            assert [e.new for e in edits] == want, (gone, edits)
+        # THE GATE COMPARES WITH THE NEWEST SET BY TIME: 310 lacks the name and finishes last, so a run created
+        # after it is still compared with 310 and may lack the name too. The walk goes on past it.
+        slow = {**clock, 310: ("T030", "T300"), 330: ("T050", "T100"), 400: ("T310", "T320"), 410: ("T500", "T550"),
+                420: ("T600", "T650")}
+        edits = run(c0, visible=listed + [(420, new)], sources={**built, 320: new, 400: old, 420: new}, times=slow)[0]
+        assert [e.new for e in edits] == ["4.0.410"], edits
+        # An expired record is a set nobody can read: refused, never "no set".
+        cs = CoreSets("main", d / "cache", runs=[], url=str(core), token="", sources={})
+        cs._ids = {300: 1}
+        cs._get = lambda path, raw=False: {"artifacts": [{"id": 1, "name": "promotion-record", "expired": True}]}
+        try:
+            cs.source(300)
+            raise AssertionError("an expired record must be refused")
+        except SystemExit as refused:
+            assert "expired" in str(refused), refused
+        cs._get = lambda path, raw=False: {"artifacts": []}
+        assert cs.source(300) is None, "a run without a record promoted no set"
         # the head of the floor's own set carries the name, the commit it was built from does not
         assert floor_written(_200=sets[0][1])[0] == ["4.0.330"]
 
