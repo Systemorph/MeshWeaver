@@ -23,6 +23,16 @@ public sealed class ErrorSignatureLoggerProvider(ErrorSignatureCollector collect
     /// <summary>Categories this tap ignores: its own reporter, so a delivery fault never loops.</summary>
     internal const string OwnCategoryPrefix = "MeshWeaver.PluginCatalog.InstanceErrorReporter";
 
+    /// <summary>
+    /// The <see cref="EventId.Name"/> of an Error record whose fault already has its OWN ticket, which this
+    /// tap therefore skips (MeshWeaver.Plugins#7412). An alarm that files a node per fault logs one Error line
+    /// for the log pipeline; the digest keeps only the TEMPLATE, so every alarm of every deployment would
+    /// collapse into one triage item that names neither. Declared at the log site, never a category list
+    /// here, so a genuine fault of the same category is still reported. A caller outside this assembly
+    /// spells the literal.
+    /// </summary>
+    public const string OwnTicketEventName = "MeshWeaver.OwnTicket";
+
     /// <summary>The structured-state key .NET logging stores the template under.</summary>
     internal const string OriginalFormatKey = "{OriginalFormat}";
 
@@ -146,7 +156,7 @@ public sealed class ErrorSignatureLoggerProvider(ErrorSignatureCollector collect
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            if (!IsEnabled(logLevel))
+            if (!IsEnabled(logLevel) || string.Equals(eventId.Name, OwnTicketEventName, StringComparison.Ordinal))
                 return;
             try
             {

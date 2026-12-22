@@ -92,6 +92,11 @@ every instance leaves, not a second inventory.
   registry ACCEPTED — a refused or unreachable delivery marks nothing, so it costs a retry and
   nothing else. A digest carries at most 50 signatures, most frequent first, and at most 24 KB on
   the wire (`ErrorDigestPayloads.Bound`); the registry refuses a larger body before parsing it.
+  One record is skipped on purpose: an Error logged with the event name `MeshWeaver.OwnTicket`
+  (`ErrorSignatureLoggerProvider.OwnTicketEventName`). Its fault already has a ticket — a fleet
+  alarm files a `Hosting/Issue` node per deployment and kind — and the digest, which keeps only the
+  template, would fold every such alarm into one item that names neither. The line still reaches the
+  log pipeline, and every other Error of that category is still collected.
 
 Both are presented with the same credential the instance pulls bundles with, so the registry files
 everything under the instance it **authenticated**, never one the body claims — exactly as the
