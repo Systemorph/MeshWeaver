@@ -476,9 +476,10 @@ public class ArmedMergeMustTriggerMainsPushLanesGuard
 
         Assert.True(
             ExecutableLines(disarm).Any(l =>
-                l.Contains("if: ${{ !cancelled() && steps.arm-token.outcome == 'success' }}", StringComparison.Ordinal)),
+                l.Contains("if: ${{ always() && steps.arm-token.outcome == 'success' }}", StringComparison.Ordinal)),
             "auto-arm.yml's disarm step is skipped again when Python's setup or the predicate's checkout "
-            + "fails: the job goes red and the arm stays on a head the review has not seen (#9357). It must "
+            + "fails (#9357), or when the run times out or is cancelled by hand (#9895): the arm then stays "
+            + "on a head the review has not seen. It must "
             + "run whenever it holds a token, and disarm when it cannot decide.");
 
         Assert.True(

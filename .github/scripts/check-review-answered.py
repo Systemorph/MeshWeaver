@@ -7101,12 +7101,13 @@ def disarm_step_self_test() -> int:
 echo "$*" >> "$STUB/calls"
 case "$1" in
   api) if [ ! -e "$STUB/read-once" ]; then touch "$STUB/read-once"; [ -e "$STUB/first-read-fails" ] && exit 1; fi
-       [ -e "$STUB/armed" ] && echo true || echo false ;;
+       armed=false; [ -e "$STUB/armed" ] && armed=true
+       case "$*" in *head.sha*) echo "$armed $(cat "$STUB/head")" ;; *) echo "$armed" ;; esac ;;
   pr) rm -f "$STUB/armed" ;;
 esac
 """
 
-    def removed(script: str, decision: str | None, first_read: bool, armed: bool) -> tuple[bool, int]:
+    def removed(script: str, decision: str | None, first_read: bool, armed: bool, head: str = "a" * 40) -> tuple[bool, int]:
         with tempfile.TemporaryDirectory() as d:
             def put(rel: str, text: str) -> str:
                 full = os.path.join(d, rel)
@@ -7116,6 +7117,7 @@ esac
                 return full
             os.chmod(put("bin/gh", stub), 0o755)
             put("summary", "")
+            put("head", head)
             if decision is not None:
                 put("mw-core/.github/scripts/check-review-answered.py", decision)
             if armed:
@@ -7142,6 +7144,10 @@ esac
     for name, decision, first_read, armed, expect in cases:
         got, rc = removed(body, decision, first_read, armed)
         report(name, got is expect and rc == 0, f"removed={got} rc={rc}")
+    # A run cancelled by a NEWER push still executes the step (`always()`, #9895), often before the
+    # predicate was checked out: the arm may be a decision about the newer head, whose own run judges it.
+    got, rc = removed(body, None, True, True, head="b" * 40)
+    report("a newer push moved the head, no decision -> left to that push's run", not got and rc == 0, f"removed={got} rc={rc}")
     former = re.sub(r"if ! (GITHUB_OUTPUT=.*?\"\$HEAD_SHA\"); then\n.*?\n *fi\n", r"\1\n", body, count=1, flags=re.DOTALL)
     got, rc = removed(former, None, True, True)
     report("NEGATIVE CONTROL: the former shape leaves the arm on", former != body and not got and rc != 0, f"removed={got} rc={rc}")
