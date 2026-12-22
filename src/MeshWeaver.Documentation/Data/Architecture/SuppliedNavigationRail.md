@@ -42,7 +42,7 @@ index of the Space, with the page being read marked and only the groups on the r
   in order are the chapters of a document, and a table of contents never hides one behind *Load
   more*. To make a set of pages list completely, give each of them an `Order`.
 - **Otherwise a level shows 10 entries at first** (`LevelCap`). Every read of a level is a bounded
-  query — `Cap + 1` rows, the Order leg 101 — ordered **by the store** in the key the level renders
+  query — `Cap + 1` rows, the Order and tie legs 101 — ordered **by the store** in the key the level renders
   by (`DefaultNodeNavigation.LevelQueries`), so a large folder never loads whole. A
   level that holds more ends with two entries: **Load more** (`common.loadMore`) reloads the page
   with `?more={level}:{n}`, raising that one level by 10, up to 100; **Show all** (`common.showAll`)

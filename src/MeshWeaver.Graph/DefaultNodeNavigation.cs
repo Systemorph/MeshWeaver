@@ -107,7 +107,7 @@ public static class DefaultNodeNavigation
         if (sort is { } asked && !IndexSort.All.Contains(asked.Sort))
             logger?.LogWarning("The index sort '{Sort}' requested for {Level} is not one this build knows ({Known}) — the level keeps the default order",
                 asked.Sort, asked.Level, string.Join(", ", IndexSort.All));
-        // 🚨 A level never loads whole: every leg is a query bounded to Cap + 1 — the Order leg to
+        // 🚨 A level never loads whole: every leg is a query bounded to Cap + 1 — the Order and tie legs to
         // MaxCap + 1, since every chapter is shown — ordered BY THE STORE in the key the level renders by
         // (LevelQueries), with internal `_` entries excluded IN the query so they cannot use up the
         // window. A two-key order is several legs whose union holds the first Cap + 1 rows of the
@@ -440,7 +440,7 @@ public static class DefaultNodeNavigation
 
     /// <summary>
     /// The queries that read ONE level of the index for <paramref name="sort"/>, each bounded to
-    /// <paramref name="cap"/> + 1 rows (the Order leg to <see cref="MaxCap"/> + 1, because every
+    /// <paramref name="cap"/> + 1 rows (the Order and tie legs to <see cref="MaxCap"/> + 1, because every
     /// ordered entry is listed — <see cref="ShownCount"/>), ordered by the store in the key the level renders by, and
     /// excluding internal <c>_</c> entries — so the level never reads more than it shows plus the
     /// one row that says there is more, and a hidden row never takes a visible one's place. A
