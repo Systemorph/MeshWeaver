@@ -111,6 +111,18 @@ A refused stamp stays a refusal. If no answer arrives within
 `InstallRecordGate.AnswerBudget`, the writer re-reads the record. Absent means it was removed and the
 write is refused; present means a fault naming the owner that did not answer.
 
+**An owner's write that fails is retried, then explained.** The owner looks again only when the
+pending facts change, so a fold whose own commit failed is retried by `BoundedOwnerWrite`: five
+attempts over 23 seconds, inside `AnswerBudget`. After the last one the owner answers every pending
+fact not-applied (`Transient`), so its writer hears the reason instead of a timeout, and puts the same
+reason on the record as `PackageManifest.OwnerFault`; the next successful fold clears it. An answered
+fact is consumed and never applied later. An `End` is the exception: it stays pending, because losing
+it would refuse every unattended update of the package. If the reason cannot be written on the record
+either, it is in the log only.
+
+This is about the owner's COMMIT, which is in memory. A failed write to the STORE does not fail it: the
+fold runs, and the writer, whose statement is acknowledged from the store, is told at once.
+
 **Re-creation is closed one level down.** A stamp is a `stream.Update`, and a delete wins over an
 update that commits after it (`UpdateNeverResurrectsADeletedNodeTest`). An absent record is created
 (create-only, `CreateNodeRequest`) only by `CreateAllowed` (the default install of a package the
@@ -279,6 +291,12 @@ no dispatch is in flight and no member is pending, ONE new dispatch covers every
   it already reached `AwaitingConfirmation`, and its `ModuleOutcome` says the dispatch faulted and is
   retried.
 - An accepted dispatch is never dispatched again, also not after the coordinator's hub is recycled.
+- The coordinator's own writes are retried the same bounded way as the install record's. Facts it
+  could not take in stay on the node, with the reason in its `Log`; the next request, the reconcile
+  pass (once they are older than `PendingBudget`) or the next activation takes them in. Recording the
+  lane's answer is retried without asking the lane again. After the last attempt the answer is
+  recorded without the next decision, so a dispatch never stays in flight and holds back later
+  restarts; the reconcile pass then decides for the members still waiting.
 
 **Resume-safe across a process restart.** Everything lives on the node. A dispatch that another
 activation left `Dispatching` (most often because the restart it asked for rolled that very process
