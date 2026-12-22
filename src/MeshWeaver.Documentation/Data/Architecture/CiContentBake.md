@@ -132,8 +132,9 @@ no thread parked on a wait.
   blocked behind a red upstream would be a type the serial bake compiled and the parallel one
   dropped — the same exit code over a smaller denominator.
 - **Deterministic output.** A compile never writes the console; it carries its lines back and the fold
-  prints them, adds the results and the bundle entries in ordinal path order. The only new line is
-  `bake: compiled N NodeType(s) in X s wall (Y s of compile work, max-parallel=P)`.
+  prints them, adds the results and the bundle entries in ordinal path order. The only new lines are
+  `bake: compiled N NodeType(s) in X s wall (Y s of compile work, max-parallel=P)` and
+  `bake: slowest: …`, the five types that took the most of that work.
 - **Isolation.** Each compile attempt writes into a directory of its own. The sanitized type name is
   not unique (`Ctrl/A_B` and `Ctrl/A/B` both become `Ctrl_A_B`, and a case-only pair collides on a
   case-insensitive file system), and the bundle reads each entry's bytes back from that path when it

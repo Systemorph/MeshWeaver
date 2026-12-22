@@ -1448,6 +1448,17 @@ or `compile-prebuilt`, which is younger than the cache option). The log says `co
 why it is `OFF`. The cache is keyed on each compile's inputs and the reference surfaces, so a reused
 compile is the bytes a compile would emit and cannot change a verdict.
 
+**A few slow methods can spend the whole budget.** Neither reuse helps a shared source file that
+really changed: every type that includes it compiles again. On 2026-12-22 the largest slot's bake
+took 1,055–1,115 s in three runs in a row although as few as 26 types compiled, and the streak
+alarmed again. Timed per method, one method accounted for about ten seconds of each compile (on an
+18-core arm64 Mac), in every one of the twenty-odd types that share its file: a single expression of `SelectMany` calls whose
+untyped lambdas were nested many levels deep. The compiler binds a lambda body again for each
+overload it tries, at every level, so the cost multiplies with the depth. With the inner steps moved
+into local functions, whose bodies are bound once, the same local bake went from 573 s to 332 s of
+compile work. The bake now prints `bake: slowest: <type> <seconds>, …`, so read that line first when
+a bake is slow while the reuse counts are good.
+
 **The safety net.** The gate's seeder still checks every adopted bundle per NodeType, the same way a
 portal does: framework identity, source fingerprint, and dependency record. A decline turns the
 bake-consumption postcondition red by name, so a wrong reuse decision fails loudly and never passes

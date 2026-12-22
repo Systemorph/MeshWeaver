@@ -958,6 +958,21 @@ public static class TreeBake
     private sealed record TypeOutcome(
         TypeResult Result, string Package, BundleWriter.AssemblyEntry? Entry, ImmutableArray<string> Log);
 
+    /// <summary>How many types <see cref="SlowestLine"/> names.</summary>
+    internal const int SlowestCount = 5;
+
+    /// <summary>
+    /// The line that names where the compile work went. The total above it says a bake is slow, never
+    /// why: one method that takes ten seconds to bind, in a source file twenty types share, looked like
+    /// twenty slow types until each was timed by hand (#8504). Ties are broken by path. Pure.
+    /// </summary>
+    internal static string SlowestLine(IEnumerable<(string Path, TimeSpan Work)> compiles) =>
+        "bake: slowest: " + string.Join(", ", compiles
+            .OrderByDescending(c => c.Work)
+            .ThenBy(c => c.Path, StringComparer.Ordinal)
+            .Take(SlowestCount)
+            .Select(c => FormattableString.Invariant($"{c.Path} {c.Work.TotalSeconds:F1} s")));
+
     /// <summary>
     /// Folds the settled compiles back into the serial bake's shape — results, bundle entries and
     /// log lines in ordinal path order — then writes the bundles, the edge file and the warning
@@ -1003,6 +1018,7 @@ public static class TreeBake
         options.Output.WriteLine(
             $"bake: compiled {results.Count} NodeType(s) in {wall.TotalSeconds:F1} s wall "
             + $"({work.TotalSeconds:F1} s of compile work, max-parallel={options.MaxParallel})");
+        options.Output.WriteLine(SlowestLine(settled.Select(n => (n.Id, n.Work))));
         if (cache is not null)
         {
             var pruned = cache.Prune(DateTimeOffset.UtcNow);
