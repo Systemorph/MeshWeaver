@@ -104,6 +104,26 @@ public class AnAddedContentMemberSurvivesTheUpdateTest(ITestOutputHelper output)
     }
 
     [Fact(Timeout = 240_000)]
+    public async Task TheAddedMembersData_IsStored_WhenTheWriteLandsBeforeTheNewBuildIsPublished()
+    {
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
+        var (typePath, _) = await CreateType("N", TablesCode("N", withAddedMember: false), TablesConfiguration);
+        var instance = await CreateInstance(typePath, "rating", Content("v1"));
+        await AssertServes(instance, "N", "the instance is live on build N");
+        // N+1 exists as SOURCE only: edited, never published. The package installer writes an instance
+        // of a type in this state when it writes the instances before it requests the type's release.
+        await EditSource(typePath, TablesCode("N1", withAddedMember: true));
+        await AssertServes(instance, "N", "an unpublished source edit changes nothing the live activation serves");
+
+        await Upsert(instance, "rating", Content("v2", "[1,2,3]"));
+
+        var stored = await StoredContentOnce(instance, "v2");
+        stored.TryGetProperty("addedMember", out var member).Should()
+            .BeTrue($"the data of a member the next build adds must be stored although that build is not yet published: {stored}");
+        member.GetRawText().Should().Be("[1,2,3]");
+    }
+
+    [Fact(Timeout = 240_000)]
     public async Task TheAddedMembersData_IsStored_WhenItIsTheOnlyChange()
     {
         TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
