@@ -1792,6 +1792,7 @@
   "activity.codeRun.kernelSaturated": "The cell was not run: all {max} kernel slot(s) of this process are busy, and a cell that waits on another cell may not queue behind it. Run it again once other cells have finished.",
   "activity.codeRun.noKernelReplyYet": "No answer from the kernel yet. The run is still in progress and completes when the kernel answers.",
   "activity.codeRun.noWorker": "No {language} worker connected at '{target}'. The language gate is not running in this deployment — see Doc/Architecture/PythonCodeNodes.",
+  "activity.codeRun.workerLost": "The {language} worker at '{target}' disconnected before it finished this run. Run the cell again.",
   "kernel.executionFailed": "Execution failed",
   "activity.compile.started": "Compile started for {path}",
   "activity.compile.invoking": "Invoking compiler…",

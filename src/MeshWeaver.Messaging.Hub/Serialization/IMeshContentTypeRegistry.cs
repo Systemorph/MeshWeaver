@@ -220,12 +220,39 @@ public interface IMeshContentTypeRegistry
     void NoteNewerBuildPublished(string nodeTypePath, string? publishedAssemblyMvid) { }
 
     /// <summary>
-    /// Whether <paramref name="contentType"/> is a build some NodeType has since superseded with a
-    /// published newer one (see <see cref="NoteNewerBuildPublished"/>). Only then may a member it
-    /// does not declare be treated as a member a newer build ADDED.
+    /// Records whether the SOURCE of <paramref name="nodeTypePath"/> has moved past the build this
+    /// registry holds for it, before any newer build is published (MeshWeaver#9604). A member the
+    /// held type lacks is then one the moved source may have ADDED, exactly as after
+    /// <see cref="NoteNewerBuildPublished"/>, so content carrying it is kept whole. The mark is
+    /// taken back when the record says the held build matches its source again. A no-op unless
+    /// <paramref name="recordedAssemblyMvid"/>, the build the NodeType's record describes, IS the
+    /// held type's: the record of another build says nothing about this one.
+    /// </summary>
+    /// <param name="nodeTypePath">The NodeType whose record was read.</param>
+    /// <param name="recordedAssemblyMvid">The MVID ("N" format) of the build the record names.</param>
+    /// <param name="ahead">true when the live source differs from the source of that build.</param>
+    void NoteSourceAhead(string nodeTypePath, string? recordedAssemblyMvid, bool ahead) { }
+
+    /// <summary>
+    /// Holds every content type of the NodeTypes at or under <paramref name="rootPath"/> as
+    /// superseded while a package update runs (MeshWeaver#9604). The installer writes a type's new
+    /// source and then the instances, and requests the release only afterwards, so no build and no
+    /// observed source change can be relied on yet when an instance write is typed: the writer of
+    /// the update is the one party that already knows.
+    /// </summary>
+    /// <param name="rootPath">The root the package installs under.</param>
+    /// <returns>The hold; dispose it when the update ends. Holds nest.</returns>
+    IDisposable HoldForUpdate(string rootPath) => System.Reactive.Disposables.Disposable.Empty;
+
+    /// <summary>
+    /// Whether <paramref name="contentType"/> is behind its NodeType: a newer build is published
+    /// (<see cref="NoteNewerBuildPublished"/>), its source has moved past it
+    /// (<see cref="NoteSourceAhead"/>), or its package is being updated right now
+    /// (<see cref="HoldForUpdate"/>). Only then may a member it does not declare be treated as a
+    /// member a newer build ADDED.
     /// </summary>
     /// <param name="contentType">A registered content type.</param>
-    /// <returns>true when a newer build of it is known.</returns>
+    /// <returns>true when a newer build of it is known or due.</returns>
     bool IsSuperseded(Type contentType) => false;
 
     /// <summary>
@@ -737,6 +764,63 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
         _superseded.AddOrUpdate(held, Tracked);
     }
 
+    // Held builds whose NodeType's source has moved on, with nothing newer published yet. Separate
+    // from _superseded because this mark can be taken back; a publication cannot. Weak keys, as above.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<Type, object> _sourceAhead = new();
+
+    /// <inheritdoc />
+    public void NoteSourceAhead(string nodeTypePath, string? recordedAssemblyMvid, bool ahead)
+    {
+        if (string.IsNullOrEmpty(nodeTypePath)
+            || string.IsNullOrEmpty(recordedAssemblyMvid)
+            || !TryResolveByNodeType(nodeTypePath, out var held)
+            || !held.Assembly.IsCollectible
+            || !string.Equals(MvidOf(held), recordedAssemblyMvid, StringComparison.OrdinalIgnoreCase))
+            return;
+        if (ahead)
+            _sourceAhead.AddOrUpdate(held, Tracked);
+        else
+            _sourceAhead.Remove(held);
+    }
+
+    // Roots of the package updates in flight, with a count because holds nest. Matched by NodeType
+    // PATH at the moment of the question, never resolved to types when the hold opens: a type that
+    // registers during the update must be covered too.
+    private readonly ConcurrentDictionary<string, int> _updating = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <inheritdoc />
+    public IDisposable HoldForUpdate(string rootPath)
+    {
+        if (string.IsNullOrEmpty(rootPath))
+            return System.Reactive.Disposables.Disposable.Empty;
+        lock (_updating)
+            _updating[rootPath] = _updating.GetValueOrDefault(rootPath) + 1;
+        return System.Reactive.Disposables.Disposable.Create(() =>
+        {
+            lock (_updating)
+            {
+                if (_updating.GetValueOrDefault(rootPath) is > 1 and var count)
+                    _updating[rootPath] = count - 1;
+                else
+                    _updating.TryRemove(rootPath, out _);
+            }
+        });
+    }
+
+    private bool IsBeingUpdated(Type contentType)
+    {
+        if (_updating.IsEmpty || !contentType.Assembly.IsCollectible)
+            return false;
+        var roots = _updating.Keys;
+        return _byNodeType.Any(e => ReferenceEquals(e.Value, contentType) && UnderAny(e.Key))
+            || _demotedByNodeType.Any(e =>
+                e.Value.TryGetTarget(out var alive) && ReferenceEquals(alive, contentType) && UnderAny(e.Key));
+
+        bool UnderAny(string path) => roots.Any(root =>
+            path.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+            && (path.Length == root.Length || path[root.Length] == '/'));
+    }
+
     private static string? MvidOf(Type type)
     {
         try
@@ -750,7 +834,10 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
     }
 
     /// <inheritdoc />
-    public bool IsSuperseded(Type contentType) => _superseded.TryGetValue(contentType, out _);
+    public bool IsSuperseded(Type contentType)
+        => _superseded.TryGetValue(contentType, out _)
+           || _sourceAhead.TryGetValue(contentType, out _)
+           || IsBeingUpdated(contentType);
 
     private object? Materialize(JsonElement content, Type contentType, JsonSerializerOptions options)
     {
