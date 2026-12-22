@@ -377,6 +377,25 @@ green and the roll proceeds"*): **allowed, but loud** — not a hold.
   first landed verdict that examined something clears the streak and the next green run closes the
   ledger.
 
+### A run without an answer never erases an answer
+
+`Admin/UpdatePolicy` keeps, per candidate, the last verdict that EXAMINED the build (`Green` or `Red`)
+and, beside it, the last `NotVerifiable` landed after it. Until MeshWeaver.Plugins#8309 the second
+replaced the first: the failing modules disappeared from the record and from the roll's advisories,
+and the streak above jumped to an alarm because the verdict that had ended it was gone.
+
+An examined verdict speaks only for the image and the modules it was measured on, so the two records
+are compared when they are read (image digest, platform, module set, content hash or commit):
+
+| Compared with the later run | `Red` | `Green` |
+|---|---|---|
+| Same image and modules | stands | stands |
+| Cannot be established | stands | set aside: `NotVerifiable` is the answer |
+| Image or modules changed | set aside | set aside |
+
+A new `Green` or `Red` replaces both. A verdict that is set aside stays on the record and is named in
+the clearance's reason. What a verdict does is unchanged: a `Red` is an advisory and never holds a roll.
+
 `NotVerifiable` and *no verdict at all* behave identically and read differently, on purpose: "the
 gate ran and could not answer" and "nothing has ever asked" are different incidents with different
 fixes, and an operator has to be able to tell them apart from the recorded sentence alone.
