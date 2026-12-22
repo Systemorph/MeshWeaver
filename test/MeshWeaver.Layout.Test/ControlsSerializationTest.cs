@@ -64,6 +64,68 @@ public class ControlsSerializationTest(ITestOutputHelper output) : HubTestBase(o
     }
 
     /// <summary>
+    /// <see cref="ButtonControl.StatusPlacement"/> must cross the wire by NAME: a client that reads
+    /// nothing keeps the status beside the button, so a dropped property would fail in silence.
+    /// </summary>
+    [HubFact]
+    public void ButtonStatusPlacementSurvivesSerialization()
+    {
+        var host = GetHost();
+        var button = Controls.Button("Approve selected").WithStatusPlacement(ButtonStatusPlacement.Below);
+
+        var serialized = JsonSerializer.Serialize<UiControl>(button, host.JsonSerializerOptions);
+        serialized.Should().Contain("\"statusPlacement\":\"Below\"");
+        JsonSerializer.Deserialize<UiControl>(serialized, host.JsonSerializerOptions)
+            .Should().BeOfType<ButtonControl>().Subject.StatusPlacement.Should().Be(ButtonStatusPlacement.Below);
+
+        Controls.Button("x").StatusPlacement.Should().BeNull("an existing button says nothing and keeps its place");
+    }
+
+    /// <summary><see cref="MeshSearchControl.ItemHref"/> must cross the wire: a client without it opens the result's own page.</summary>
+    [HubFact]
+    public void MeshSearchItemHrefSurvivesSerialization()
+    {
+        var host = GetHost();
+        var search = Controls.MeshSearch.WithItemHref("/Explorer/Type/{path}");
+
+        var serialized = JsonSerializer.Serialize<UiControl>(search, host.JsonSerializerOptions);
+        serialized.Should().Contain("\"itemHref\":\"/Explorer/Type/{path}\"");
+        JsonSerializer.Deserialize<UiControl>(serialized, host.JsonSerializerOptions)
+            .Should().BeOfType<MeshSearchControl>().Subject.ItemHref.Should().Be("/Explorer/Type/{path}");
+
+        Controls.MeshSearch.ItemHref.Should().BeNull();
+    }
+
+    /// <summary>The path is ONE encoded segment, so a path with separators, spaces or query characters stays a path.</summary>
+    [Theory]
+    [InlineData("Acme/Order", "/Explorer/Type/Acme%2FOrder")]
+    [InlineData("Acme/A b?c#d&e", "/Explorer/Type/Acme%2FA%20b%3Fc%23d%26e")]
+    public void MeshSearchItemHrefEncodesThePath(string path, string expected)
+        => MeshSearchControl.ResolveItemHref("/Explorer/Type/{path}", path).Should().Be(expected);
+
+    /// <summary>A template that leaves the portal, or that would send every result to one place, is refused where it is written and ignored where it is read.</summary>
+    [Theory]
+    [InlineData("https://example.com/{path}")]
+    [InlineData("//example.com/{path}")]
+    [InlineData("/\\example.com/{path}")]
+    [InlineData("/\t/example.com/{path}")]
+    [InlineData("javascript:alert('{path}')")]
+    [InlineData("{path}")]
+    [InlineData("/Explorer/Type")]
+    [InlineData("")]
+    public void MeshSearchItemHrefStaysInThePortal(string template)
+    {
+        MeshSearchControl.ResolveItemHref(template, "Acme/Order").Should().BeNull();
+        Action write = () => Controls.MeshSearch.WithItemHref(template);
+        write.Should().Throw<ArgumentException>();
+    }
+
+    /// <summary>No template: the result keeps its own link.</summary>
+    [Fact]
+    public void MeshSearchWithoutItemHrefKeepsTheResultsOwnLink()
+        => MeshSearchControl.ResolveItemHref(null, "Acme/Order").Should().BeNull();
+
+    /// <summary>
     /// <see cref="MeshSearchControl.ViewModes"/> must cross the wire by NAME, beside the columns the
     /// Table choice shows: the renderer builds its View selector from exactly this list.
     /// </summary>
