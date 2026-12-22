@@ -15,6 +15,10 @@
 # Only the FIRST target is asked, the one the combo lander reads. The token is for the storage
 # resource, not for one account, so it serves every other target too.
 #
+# Of that target only <account> and <share> are used. A <base> is accepted, because the variable may
+# carry one, and IGNORED: the call always asks whether `prebuilt-bundles` exists at the root of the
+# share. "false" takes the token just as well as "true", so this is no check that the publication is there.
+#
 # One real data-plane read, so the token is taken for exactly the scope the later reads ask for.
 # It never fails the job: whether the share CAN be read is decided by the reader that needs it,
 # which refuses. This only says early, with the reason, that it will not be.
