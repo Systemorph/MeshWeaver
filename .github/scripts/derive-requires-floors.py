@@ -91,12 +91,14 @@ Underwriting/Submission (Reinsurance#454); #451 used `[NodeTypeValidator]` (firs
 with the floor at 4.0.14544, hand-raised by #452 (Reinsurance#453). So for every C# name a package's
 change ADDS (comments and strings stripped, its own repository's declarations excluded) that core
 declares public in `src/` at the newest sealed set and that appears nowhere in core's sources at the
-set the floor names, the tool finds the first sealed set that declares it and raises the floor to it
-- the floor the author would have had to type, written instead. A name core already used as a word
+set the floor names, the tool finds the lowest set from which EVERY set declares it and raises the
+floor to it - the floor the author would have had to type, written instead. "The first set that
+declares it" is not that floor: a set's number is the CD run that built it, runs overlap, and a run
+that started later can publish an older commit under the higher number (MeshWeaver.Plugins#8313). A name core already used as a word
 at the floor is never blamed (core re-declaring `Message` says nothing about which `Message` the
 package binds), so the rule misses what only the compiler can attribute (MeshWeaver.Plugins'
 `Missing core surface` job covers that from the compile error); a miss is a rule that stays silent,
-never a wrong floor. The sets are core CD's successful runs on the line, the only readable ones: a
+never a wrong floor. The sets are the core CD runs on the line that promoted one, the only readable ones: a
 floor older than the oldest of them is judged against that oldest set and SAID.
 """
 from __future__ import annotations
@@ -842,8 +844,14 @@ def public_core_names(diff_text):
 
 class CoreSets:
     """Core's sealed platform sets on one line, oldest first, as (ordinal, core commit), and what each
-    declares public in `src/`. The sets are core CD's SUCCESSFUL `main-cd.yml` runs - run number =
-    set ordinal, head sha = the commit it built - read over REST (`runs`, or injected for a test).
+    declares public in `src/`. The candidates are core CD's `main-cd.yml` runs - run number = set
+    ordinal - read over REST (`runs`, or injected for a test).
+
+    🚨 A RUN'S HEAD SHA IS NOT THE COMMIT ITS SET WAS BUILT FROM. It is the line's tip when the run was
+    created; the run's gate builds the newest commit CI vouched for, which can be older (18 of 62 sets
+    measured on 2026-12-22), and many runs publish nothing at all. `source` reads the commit from the
+    run's own `promotion-record`. The head is an upper bound of it, so it still opens the search.
+
     Sources come from a blob-less partial clone of core, one commit deep per set, every blob a set
     needs fetched in ONE request.
 
@@ -852,43 +860,113 @@ class CoreSets:
     the OLDEST READABLE set: a name absent there was absent at the floor too, so every write is still
     correct, but a name added between the floor and that set is not seen - said in a note."""
 
-    def __init__(self, line, cache, runs=None, url=None, token=None):
+    def __init__(self, line, cache, runs=None, url=None, token=None, sources=None, times=None):
         self.line = line
         self.cache = pathlib.Path(cache)
         self.url = url or f"https://github.com/{CORE_REPO}.git"
         self._token = token if token is not None else __import__("os").environ.get("GH_TOKEN", "")
         self._runs = runs
         self._scan = {}
+        # ordinal -> the commit its set was built from (None: the run promoted no set). Injected `runs`
+        # without `sources` are sets built from the commit they name.
+        self._sources = dict(sources if sources is not None else runs or ())
+        self._times = dict(times or {})   # ordinal -> (created, finished)
+        self._ids = {}                    # ordinal -> workflow run id
 
     def sets(self):
         if self._runs is None:
             self._runs = self._read_runs()
         return self._runs
 
-    def _read_runs(self):
+    def _get(self, path, raw=False):
+        """One REST read of core. The token never follows a redirect: an artifact answers with a signed
+        storage URL that refuses a second credential."""
         import urllib.request
+
+        class Unsigned(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args):
+                new = super().redirect_request(*args)
+                if new is not None:
+                    new.remove_header("Authorization")
+                return new
+
+        req = urllib.request.Request(f"https://api.github.com/repos/{CORE_REPO}/{path}",
+                                     headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+                                              **({"Authorization": f"Bearer {self._token}"} if self._token else {})})
+        with urllib.request.build_opener(Unsigned).open(req, timeout=30) as r:
+            return r.read() if raw else json.load(r)
+
+    def _read_runs(self):
         found = {}
-        for page in range(1, CORE_RUN_PAGES + 1):
-            url = (f"https://api.github.com/repos/{CORE_REPO}/actions/workflows/{CORE_CD_WORKFLOW}/runs"
-                   f"?branch={self.line}&status=success&per_page=100&page={page}")
-            req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
-                                                       "X-GitHub-Api-Version": "2022-11-28",
-                                                       **({"Authorization": f"Bearer {self._token}"} if self._token else {})})
-            try:
-                with urllib.request.urlopen(req, timeout=30) as r:
-                    batch = json.load(r).get("workflow_runs") or []
-            except Exception as e:  # noqa: BLE001 - any failure is a refusal, never "no sets"
-                raise SystemExit(f"✗ cannot list core's sealed sets ({url}): {e}")
-            for run in batch:
-                if run.get("head_branch") == self.line and run.get("conclusion") == "success" \
-                        and isinstance(run.get("run_number"), int) and run.get("head_sha"):
-                    found[run["run_number"]] = run["head_sha"]
-            if len(batch) < 100:
-                break
+        # A run that FAILED after it promoted its set left a set like any other, so the newest page of
+        # failures is read too; a run without a promotion record is no set (`source`).
+        for status, pages in (("success", CORE_RUN_PAGES), ("failure", 1)):
+            for page in range(1, pages + 1):
+                path = (f"actions/workflows/{CORE_CD_WORKFLOW}/runs"
+                        f"?branch={self.line}&status={status}&per_page=100&page={page}")
+                try:
+                    batch = self._get(path).get("workflow_runs") or []
+                except Exception as e:  # noqa: BLE001 - any failure is a refusal, never "no sets"
+                    raise SystemExit(f"✗ cannot list core's sealed sets ({path}): {e}")
+                for run in batch:
+                    if run.get("head_branch") == self.line and run.get("conclusion") == status \
+                            and isinstance(run.get("run_number"), int) and run.get("head_sha"):
+                        found[run["run_number"]] = run["head_sha"]
+                        self._ids[run["run_number"]] = run.get("id")
+                        self._times[run["run_number"]] = (run.get("created_at") or "", run.get("updated_at") or "")
+                if len(batch) < 100:
+                    break
         if not found:
             raise SystemExit(f"✗ core line {self.line} lists no successful {CORE_CD_WORKFLOW} run - "
                              "refusing to judge floors against nothing")
         return sorted(found.items())
+
+    def source(self, ordinal):
+        """The core commit set `ordinal` was built from, or None when its run promoted no set. Read once
+        per run, and only for the few runs a floor is decided between."""
+        if ordinal not in self._sources:
+            import io
+            import zipfile
+            try:
+                listed = self._get(f"actions/runs/{self._ids[ordinal]}/artifacts?name=promotion-record").get("artifacts") or []
+                record = next((a for a in listed if a.get("name") == "promotion-record" and not a.get("expired")), None)
+                sha = None
+                if record is not None:
+                    with zipfile.ZipFile(io.BytesIO(self._get(f"actions/artifacts/{record['id']}/zip", raw=True))) as z:
+                        sha = json.loads(z.read("promotion-record.json"))["core_sha"]
+                    if not re.fullmatch(r"[0-9a-f]{40}", str(sha)):
+                        raise ValueError(f"its core_sha is {sha!r}")
+            except Exception as e:  # noqa: BLE001 - any failure is a refusal, never "no set"
+                raise SystemExit(f"✗ cannot read what core CD #{ordinal} was built from (its promotion-record): {e}")
+            self._sources[ordinal] = sha
+        return self._sources[ordinal]
+
+    def declared_from(self, name, start):
+        """The index of the lowest set at or after `start` from which EVERY set declares `name`, or None
+        while the newest set lacks it.
+
+        The walk ends at the first run created after that set finished: core's gate refuses a commit
+        older than the newest PUBLISHED set (cd-superseded.py), so only a run that overlapped it can have
+        published one. The newest set is read as well, because that gate falls open on an unreadable
+        answer. A run still in flight is not listed, so it is not seen."""
+        sets = self.sets()
+        placed, settled, end = None, "", len(sets)
+        for i in range(start, len(sets)):
+            created, finished = self._times.get(sets[i][0], ("", ""))
+            if placed is not None and created > settled:
+                end = i
+                break
+            sha = self.source(sets[i][0])
+            if sha is None:
+                continue
+            if name not in self.scan(sha)[0]:
+                placed, settled = None, max(settled, finished)
+            elif placed is None:
+                placed, settled = i, max(settled, finished)
+        if placed is None:
+            return None
+        newest = next((sha for sha in (self.source(n) for n, _ in reversed(sets[end:])) if sha), None)
+        return placed if newest is None or name in self.scan(newest)[0] else None
 
     def _git(self, *args):
         d = self.cache / "core"
@@ -919,8 +997,8 @@ def derive_core_surface(root, pkgs, uses, core, notes, own=None):
     """RULE 4. For every package whose change adds C#: the names it uses that core declares public at
     the newest set and that appear NOWHERE in core's sources at the set its `minMeshVersion` names
     (absent as a word, so a name core merely re-declared is never blamed). Each is placed on the
-    first set that declares it (binary search: core does not withdraw public surface inside a
-    major), and the floor rises to the latest of them. Returns Findings; what cannot be judged is a
+    lowest set from which every one declares it (binary search over the runs' heads, which only bound
+    what they built, then `declared_from` over the sets around the hit), and the floor rises to the latest of them. Returns Findings; what cannot be judged is a
     note, never red."""
     out = []
     for b, (_refs, idents) in sorted(uses.items()):
@@ -954,25 +1032,31 @@ def derive_core_surface(root, pkgs, uses, core, notes, own=None):
             notes.append(f"{b}: minMeshVersion {raw} is not a core set this lane can read (" + (
                 "older than the oldest, " if at == 0 else "") + f"judged against the next one, "
                 f"{floor[0]}.{floor[1]}.{sets[at][0]}); core surface added between the two is not judged")
-        _, floor_words = core.scan(sets[at][1])
+        _, floor_words = core.scan(core.source(sets[at][0]) or sets[at][1])
         window = sets[at:]
-        need, why = -1, []
+        need, why, unsettled = -1, [], []
         for name in candidates:
             if name in floor_words:
                 continue
             i = first_release(window, lambda k, name=name: name in core.scan(window[k][1])[0])
-            if i is None or i == 0:
+            if i is None:
                 continue
-            if i > need:
-                need, why = i, [name]
-            elif i == need:
+            i = core.declared_from(name, at + i)
+            if i is None:
+                unsettled.append(name)
+            elif i - at > need:
+                need, why = i - at, [name]
+            elif i - at == need:
                 why.append(name)
-        if need < 0:
+        if unsettled:
+            notes.append(f"{b}: uses {', '.join(unsettled)} of core, which the newest sealed set does not carry yet - "
+                         "derived once every later set does")
+        if need <= 0:
             continue
         new = f"{floor[0]}.{floor[1]}.{window[need][0]}"
         out.append(Finding(
-            f"{b}: this change uses {', '.join(why)} of core, first declared in the sealed set {new} (core "
-            f"{window[need][1][:10]}), while {b} declares minMeshVersion {raw}. Derived: minMeshVersion {new} - "
+            f"{b}: this change uses {', '.join(why)} of core, declared in every sealed set from {new} on (core "
+            f"{(core.source(window[need][0]) or window[need][1])[:10]}), while {b} declares minMeshVersion {raw}. Derived: minMeshVersion {new} - "
             f"a mesh on an older platform would sync {b} and fail to compile it.",
             [Edit("platform", b, raw, new)]))
     return out
@@ -1689,10 +1773,11 @@ def core_cases():
             g(sat, "commit", "-qm", msg)
             return g(sat, "rev-parse", "HEAD")
 
-        def run(base, visible=None):
+        def run(base, visible=None, sources=None, times=None):
             notes = []
             pkgs = read_pkgs(lambda: ((ix.parent.name, ix.read_text()) for ix in sorted(sat.glob("*/index.json"))))
-            cs = CoreSets("main", d / "cache", runs=list(visible or sets), url=str(core), token="")
+            cs = CoreSets("main", d / "cache", runs=list(visible or sets), url=str(core), token="",
+                          sources=sources, times=times)
             found, red = derive(sat, pkgs, base, None, notes, cs)
             return [e for f in found for e in f.edits], red, notes
 
@@ -1710,6 +1795,30 @@ def core_cases():
         commit("derived")
         assert run(c0)[0] == [], "once written, nothing more is derived"
         assert write_edits(sat, [Edit("platform", "Underwriting", "4.0.200", "4.0.250")]) == [], "a floor is never lowered"
+
+        # ── SET NUMBERS DO NOT FOLLOW COMMIT ORDER (MeshWeaver.Plugins#8313, the 2026-12-22 shape): set 300
+        # declares the name, 310 and 320 overlapped it and were built from its ancestors, 330 is the first
+        # from which every set declares it. Every run's HEAD already carries the name.
+        g(sat, "reset", "-q", "--hard", c0)
+        put("4.0.200", {"Submission/Source/Validator.cs": "[NodeTypeValidator]\nclass SubmissionCreateValidator { }\n"})
+        commit("#451 again")
+        old, new = sets[3][1], sets[4][1]
+        listed = sets + [(n, new) for n in (310, 315, 320, 330, 400, 410)]
+        built = {**dict(sets), 310: old, 315: None, 320: old, 330: new, 400: new, 410: new}
+        clock = {n: (f"T{n - 280:03}", f"T{n - 230:03}") for n, _ in listed}
+        def floor_written(**changed):
+            sources = {**built, **{int(k[1:]): v for k, v in changed.items()}}
+            edits, red, notes = run(c0, visible=listed, sources=sources, times=clock)
+            assert not red
+            return [e.new for e in edits], notes
+        assert floor_written()[0] == ["4.0.330"], floor_written()
+        assert floor_written(_310=new, _320=new)[0] == ["4.0.300"], "negative control: in commit order the first set IS the floor"
+        assert floor_written(_330=None)[0] == ["4.0.400"], "a run that promoted no set is never the floor"
+        for lacking in ({"_330": old, "_400": old, "_410": old}, {"_410": old}):
+            edits, notes = floor_written(**lacking)
+            assert edits == [] and any("newest sealed set does not carry yet" in n for n in notes), (lacking, edits, notes)
+        # the head of the floor's own set carries the name, the commit it was built from does not
+        assert floor_written(_200=sets[0][1])[0] == ["4.0.330"]
 
         # ── POSITIVE (#345): the floor names a set that is not a run (between 100 and 150) -> the next set judges it
         g(sat, "reset", "-q", "--hard", c0)
