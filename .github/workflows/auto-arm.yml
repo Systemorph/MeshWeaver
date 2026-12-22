@@ -164,9 +164,12 @@ jobs:
       # afterwards: an exit code is the command's opinion, the pull request's `auto_merge` field is
       # the evidence.
       # It runs even when Python's setup or the predicate's checkout failed: the job is red then, and the
-      # arm still comes off. Only without a token is there nothing it could do.
+      # arm still comes off. Only without a token is there nothing it could do. `always()`, because a run
+      # that hit its timeout or was cancelled by hand has no successor to disarm for it (#9895). A run
+      # cancelled by a NEWER PUSH has one: the head has moved, and the step leaves the arm to that run,
+      # whose head it may have been taken for.
       - name: Disarm on a push the review has not seen yet
-        if: ${{ !cancelled() && steps.arm-token.outcome == 'success' }}
+        if: ${{ always() && steps.arm-token.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ steps.arm-token.outputs.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -175,9 +178,14 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          armed=$(gh api "repos/$REPO/pulls/$PR" --jq '.auto_merge != null') || armed=unread
+          state=$(gh api "repos/$REPO/pulls/$PR" --jq '"\(.auto_merge != null) \(.head.sha)"') || state=unread
+          read -r armed head <<< "$state"
           if [ "$armed" = "false" ]; then
             echo "not armed — nothing to take off"
+            exit 0
+          fi
+          if [[ "$head" =~ ^[0-9a-f]{40}$ ]] && [ "$head" != "$HEAD_SHA" ]; then
+            echo "the head moved on to $head — that push's own run decides"
             exit 0
           fi
           out="$RUNNER_TEMP/disarm-decision.out"

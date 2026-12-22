@@ -95,6 +95,7 @@ public static class PluginCatalogConfigurationExtensions
                 // authenticates to, at boot, instead of waiting for a webhook that cannot arrive.
                 // Both are registered unconditionally and both are inert on a deployment that is
                 // not the shape they serve; they hand the same decision to PackageUpdateReconciler.
+                .AddSingleton(sp => new FlagRetireReadHealth(sp.GetService<TimeProvider>() ?? TimeProvider.System))
                 .AddSingleton<RegistryUpdateReconciler>()
                 .AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(
                     sp => sp.GetRequiredService<RegistryUpdateReconciler>())

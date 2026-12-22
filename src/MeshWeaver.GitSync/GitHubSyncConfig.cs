@@ -137,6 +137,35 @@ public record GitHubSyncConfig
     public string? LastSyncCommitSha { get; init; }
 
     /// <summary>
+    /// 🚨 <b>The commit whose whole tree the mesh holds although <see cref="LastSyncCommitSha"/> stays
+    /// behind it</b> (#9390) — written only when the ONE thing an import left undone is a NodeType
+    /// retirement held for its remaining instances
+    /// (<c>StaticRepoImportResult.HeldNodeTypePaths</c>). Every node that commit carries landed; the
+    /// mesh merely still has a type the commit dropped.
+    ///
+    /// <para>The baseline must stay behind (the next diff has to offer the retirement again), and that
+    /// can last for months: until an operator retypes the instances. Anything that asked the baseline
+    /// "what content is here?" was answered with the tree from before the retirement — the combo gate
+    /// verified a Space at a three-month-old commit and read its long-replaced dependency
+    /// ranges as Red. This field answers that question; <see cref="LastSyncCommitSha"/> keeps
+    /// answering "from where does the next diff start?".</para>
+    ///
+    /// <para>Null whenever the baseline itself names the content, and whenever an attempt left
+    /// something else undone, because then no single commit describes the mesh. Read it through
+    /// <see cref="ContentCommitSha"/>. Set by the sync operation; not user-editable.</para>
+    /// </summary>
+    [Browsable(false)]
+    public string? LastContentCommitSha { get; init; }
+
+    /// <summary>The commit that describes the content this source put into the mesh:
+    /// <see cref="LastContentCommitSha"/> when a held retirement keeps the baseline behind, else
+    /// <see cref="LastSyncCommitSha"/>.</summary>
+    [JsonIgnore]
+    [Browsable(false)]
+    public string? ContentCommitSha =>
+        string.IsNullOrWhiteSpace(LastContentCommitSha) ? LastSyncCommitSha : LastContentCommitSha;
+
+    /// <summary>
     /// 🚨 <b>The RECENCY field: when a sync operation last RAN on this source to a verdict.</b>
     /// Stamped by EVERY conclusion — including the ones that deliberately advance nothing else (a
     /// fingerprint-matched no-op, a two-way import that preserved server-newer nodes, an import
