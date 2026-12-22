@@ -967,6 +967,12 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         degradations = meshHub.ServiceProvider.GetService<ContentDegradationRegistry>();
         var onDemand = meshHub.ServiceProvider.GetService<ContentTypeOnDemandRegistration>();
         ensureRegistered = onDemand is null ? null : nodeType => onDemand.EnsureRegistered(meshHub, nodeType);
+        // Plugins#7536 — the read seams register a type on demand, so a $type some converter cannot
+        // resolve while the node travels to them is not a verdict yet: it is written once the
+        // attempt had its time, and only if the name still does not resolve.
+        if (onDemand is not null && contentTypeRegistry is not null)
+            meshHub.RegisterForDisposal(contentTypeRegistry.HoldUnresolvedWarnings(
+                ContentTypeOnDemandRegistration.RecordReadBudget));
         podHubAddressTypes = meshHub.ServiceProvider.GetService<MeshConfiguration>()?.StreamRoutedAddressTypes
             ?? MeshConfiguration.DefaultStreamRoutedAddressTypes;
         _releaseLane = meshHub.ServiceProvider.GetRequiredService<ReleaseLane>();
