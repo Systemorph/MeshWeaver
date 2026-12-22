@@ -237,6 +237,77 @@ public class ASyncedPartitionDoesNotGrowWithoutBoundTest(ITestOutputHelper outpu
         await ConfigWhen(retiredSpace, c => c.LastAttemptedCommitSha == CommitC, ct);
     }
 
+    // ══════════════════════════════════════════════════════════════════════════
+    //  4. A held retirement keeps the baseline behind, and the content commit says what is here
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// <summary>
+    /// (#9390) Commit B drops a NodeType that still has an instance in another Space, and everything
+    /// else of B lands. The baseline stays at A so the next diff offers the retirement again, while the
+    /// source says the mesh carries B's content and the combo is composed from B. Before the fix the combo was
+    /// composed from A for as long as the instance lived.
+    /// NEGATIVE CONTROL: once the instance is gone, C retires the type, the baseline names the content
+    /// itself again and the second field is empty.
+    /// </summary>
+    [Fact(Timeout = 300_000)]
+    public async Task AHeldRetirement_KeepsTheBaseline_AndNamesTheContentTheMeshHolds()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (space, _) = await Arrange("Held", ct);
+        var other = "Elsewhere" + Guid.NewGuid().ToString("N")[..8];
+        await NodeFactory.CreateNode(new MeshNode(other)
+        {
+            NodeType = "Space", Name = "Holds an instance", State = MeshNodeState.Active, Content = new Space(),
+        }).Timeout(TestTimeouts.Convergence).Await(ct);
+        var type = new RepoFile("Gadget.json",
+            """
+            {"$type":"MeshNode","id":"Gadget","name":"Gadget","nodeType":"NodeType","state":"Active",
+             "content":{"$type":"NodeTypeDefinition","description":"retired by commit B"}}
+            """);
+        repoClient.Stage(CommitA, [Page("Lesson"), type]);
+        repoClient.Stage(CommitB, [Page("Lesson"), Page("Added")]);
+        repoClient.Stage(CommitC, [Page("Lesson"), Page("Added"), Page("Third")]);
+
+        await Sync.ReimportAtCommit(space, CommitA, UserId).Timeout(TestTimeouts.CrossSilo).Await(ct);
+        (await ConfigWhen(space, c => c.LastSyncCommitSha == CommitA, ct)).LastContentCommitSha.Should().BeNull(
+            "the baseline itself names the content");
+        var instance = await NodeFactory.CreateNode(new MeshNode("mine", other)
+        {
+            NodeType = $"{space}/Gadget", Name = "Mine", State = MeshNodeState.Active,
+        }).Timeout(TestTimeouts.Convergence).Await(ct);
+        await QueryFinds($"nodeType:{space}/Gadget namespace:{other}", present: true, ct);
+
+        await Sync.ReimportAtCommit(space, CommitB, UserId).Timeout(TestTimeouts.CrossSilo).Await(ct);
+        var held = await ConfigWhen(space, c => c.LastAttemptedCommitSha == CommitB, ct);
+        Output.WriteLine($"held: outcome={held.LastSyncOutcome} note={held.LastSyncNote}");
+        held.LastSyncNote.Should().Contain($"{space}/Gadget", "the type is held for its instance, or this measures nothing");
+        held.LastSyncCommitSha.Should().Be(CommitA, "the next diff must offer the retirement again");
+        held.LastContentCommitSha.Should().Be(CommitB, "every node B carries landed");
+        ComboCommitOf(space, held).Should().Be(CommitB,
+            "the combo is composed from the content the mesh holds, not from the diff baseline");
+
+        await NodeFactory.DeleteNode(instance.Path).Timeout(TestTimeouts.Convergence).Await(ct);
+        await QueryFinds($"nodeType:{space}/Gadget namespace:{other}", present: false, ct);
+        await Sync.ReimportAtCommit(space, CommitC, UserId).Timeout(TestTimeouts.CrossSilo).Await(ct);
+        var settled = await ConfigWhen(space, c => c.LastAttemptedCommitSha == CommitC, ct);
+        settled.LastSyncCommitSha.Should().Be(CommitC, "nothing is held any more, so the baseline advances");
+        settled.LastContentCommitSha.Should().BeNull("the baseline names the content itself again");
+        ComboCommitOf(space, settled).Should().Be(CommitC);
+    }
+
+    private static string? ComboCommitOf(string space, GitHubSyncConfig config) =>
+        MeshWeaver.PluginCatalog.InstanceComboReader.FoldSyncEntries(
+            [new(space, GitHubSyncService.ConfigId, GitHubSyncService.ConfigPath(space), config)])
+            .Coordinates[space].LastSyncCommitSha;
+
+    private Task QueryFinds(string query, bool present, CancellationToken ct)
+        => Observable.Interval(50.Milliseconds()).StartWith(0L)
+            .SelectMany(_ => MeshService.Query<MeshNode>(MeshQueryRequest.FromQuery(query)).Take(1))
+            .Where(c => c.Items.Any() == present)
+            .FirstAsync()
+            .Timeout(TestTimeouts.Convergence)
+            .Await(ct);
+
     // ── arrangement ──────────────────────────────────────────────────────────
 
     private async Task<(string Space, string Owner)> Arrange(string prefix, CancellationToken ct)

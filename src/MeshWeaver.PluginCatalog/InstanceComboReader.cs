@@ -284,7 +284,9 @@ public sealed class InstanceComboReader(IMessageHub hub, ILogger<InstanceComboRe
                         RepositoryUrl = primary.Config.RepositoryUrl,
                         Branch = primary.Config.Branch,
                         Subdirectory = primary.Config.Subdirectory,
-                        LastSyncCommitSha = primary.Config.LastSyncCommitSha,
+                        // #9390 — the content the mesh holds, not the diff baseline a held
+                        // retirement keeps behind it.
+                        LastSyncCommitSha = primary.Config.ContentCommitSha,
                         LastSyncedAt = primary.Config.LastSyncedAt,
                         DeclinedCommitSha = DeclinedAt(primary.Config, out var floor),
                         DeclinedFloor = floor,
