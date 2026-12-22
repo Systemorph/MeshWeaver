@@ -1792,6 +1792,7 @@
   "activity.codeRun.kernelSaturated": "Die Zelle wurde nicht ausgeführt: alle {max} Kernel-Plätze dieses Prozesses sind belegt, und eine Zelle, die auf eine andere Zelle wartet, darf nicht hinter ihr anstehen. Führen Sie sie erneut aus, sobald andere Zellen beendet sind.",
   "activity.codeRun.noKernelReplyYet": "Noch keine Antwort vom Kernel. Der Lauf ist noch nicht beendet und wird abgeschlossen, sobald der Kernel antwortet.",
   "activity.codeRun.noWorker": "Kein {language}-Worker unter '{target}' verbunden. Das Sprach-Gateway läuft in dieser Bereitstellung nicht — siehe Doc/Architecture/PythonCodeNodes.",
+  "activity.codeRun.workerLost": "Der {language}-Worker unter '{target}' hat die Verbindung getrennt, bevor dieser Lauf fertig war. Führen Sie die Zelle erneut aus.",
   "kernel.executionFailed": "Ausführung fehlgeschlagen",
   "activity.compile.started": "Kompilierung gestartet für {path}",
   "activity.compile.invoking": "Compiler wird aufgerufen…",
