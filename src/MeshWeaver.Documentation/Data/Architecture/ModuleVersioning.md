@@ -316,6 +316,31 @@ transitive in-repo `ProjectReference`s and therefore sees riders for free.
 > **If you are reading this while that derivation is still landing:** bump `content.version`'s MINOR
 > by hand for any `src/`-only change to a mixed package, and say in the PR that you did so and why.
 
+### What a module is built WITH — `builderInputs`
+
+A mixed package's assembly also depends on projects no package contains: the module-libraries shelf
+(it resolves the NuGet packages whose files ride the bundle), the build extension, the version pins
+both read. When only those moved, the bundle's content changed under an unchanged version, and every
+consumer that already held that number kept the old bundle for good (MeshWeaver.Plugins#7184: static
+web assets that reached nobody). A repository declares them:
+
+```json
+{"hashModuleSources": true,
+ "builderInputs": ["src/Acme.ModuleLibraries", "src/Directory.Packages.Acme.props"]}
+```
+
+They are hashed into **every** mixed package's `moduleVersion`, so a change to one gives every mixed
+package its next patch number, in one settle. Declaring the key for the first time does the same. An
+entry that is not in the tree is an error naming it; the way past it is to restore the path or to
+remove the entry.
+
+🚨 **Two builds of one version are still not byte-identical, and a registry must not require it.**
+The platform image and the builder inside it are not in the caller's tree, so they cannot be hashed
+here, and a release republishes the same version against the new image on purpose. Measured on two
+consecutive daily runs of one repository: 13 packages kept their version, and 12 of the 13 shipped a
+different main assembly under the same framework identity. A rule that refuses "same version,
+different content" would have refused those releases.
+
 ## 🚨 Version strictness — what a platform roll ADOPTS (`Modules:VersionStrictness`)
 
 > Maintainer directive, 2026-09-08: *"typically it should accept newer platform versions, especially
@@ -537,6 +562,7 @@ witness at all, so it also had no `--resolve` and no self-test.
 |---|---|
 | `skip` | **required** — the top-level directories that are NOT packages. Per-repo by construction (a scratch directory in one repo is a shipping package in another), and `validate-repos.py`'s `package_dirs(root)` must return the same packages `plugin_dirs` does, which the lane's `check-package-enumeration.py` asserts on the checkout and on a fixture (see below). There is no default: a guessed skip list either demands a `manifest.lock` for `scripts/` or silently stops versioning a real module. |
 | `hashModuleSources` | optional, default **false** — the #878 fix (hash a mixed package's `src/` project, and the siblings riding its bundle, into its `moduleVersion`). It needs the caller's `scripts/project-closure.py` to expose `graph_of` / `module_owned` / `riding_siblings`, and asking for it without one is an **error**, never a quiet fall-back to the smaller hash. Default false because turning it on **moves every mixed package's version** — a release event, not a script upgrade. |
+| `builderInputs` | optional, default none, needs `hashModuleSources` — files or directories every mixed package is built WITH, hashed into its `moduleVersion`. See [What a module is built WITH](#what-a-module-is-built-with-builderinputs) |
 | `lockOwner` | optional, `branch` (default) or `main` — **who writes the committed `manifest.lock`**. See [Who writes the lock](#who-writes-the-lock) below. An unknown value is an error, never read as the default. |
 
 Both settings are *declared*, never inferred from whether a file happens to exist: a capability that
