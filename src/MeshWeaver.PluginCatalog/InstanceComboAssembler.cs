@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using MeshWeaver.GitSync;
 using MeshWeaver.Mesh.Threading;
+using MeshWeaver.Plugin.Packaging;
 using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.PluginCatalog;
@@ -212,6 +213,12 @@ public sealed class InstanceComboAssembler
     private sealed record ModulePlan(ModuleCoordinate Module)
     {
         public FetchSpec? Fetch { get; init; }
+
+        /// <summary>What stays installed when the head this plan fetches declares a platform floor the
+        /// candidate does NOT meet: the roll then holds the update, and the installed version is what
+        /// runs. Null for a plan that already names the installed content.</summary>
+        public ModulePlan? Installed { get; init; }
+
         public string ErrorStatus { get; init; } = ModuleAssemblyStatus.Failed;
         public string? Error { get; init; }
 
@@ -251,8 +258,44 @@ public sealed class InstanceComboAssembler
             {
                 Fetch = new FetchSpec(syncRepo, branch, subdirectory, FolderFilter: null,
                     MaterializationPin.Moving, RequireModuleVersionMatch: false),
+                Installed = PlanInstalled(module),
             };
         }
+
+        // 🚨 The same rule for a package installed from the REGISTRY, whose hold is recorded on the
+        // install record instead of a sync entry. Only the sync half was read, so the gate composed
+        // dependents at their newest beside AI, Mail and Process at their OLD installed versions and
+        // reported their unmet `requires` as Reds of the candidate (measured 2026-12-22: nine of
+        // thirteen). A module a sync owns is decided above: its sync, not the registry, lands it.
+        if (syncRepo is null
+            && module.Package is { } held
+            && PackagePlatformFloorGate.HeldFloorOf(held.HeldUpdate) is { } heldFloor
+            && ResolveSourceRepository(held.SourceName) is { } heldRepo
+            && PlatformFloor.Evaluate(heldFloor, options.CandidatePlatform).Kind
+                == PlatformFloorKind.Satisfied)
+        {
+            options.Output.WriteLine(
+                $"  {module.ModuleId}: update held for platform >= {heldFloor}; candidate "
+                + $"{options.CandidatePlatform} meets it, so the roll lands the source's newest — "
+                + $"verified at '{HeadRef}' instead of the installed "
+                + $"{NullIfBlank(held.Version) ?? "(unversioned)"}.");
+            return new ModulePlan(module)
+            {
+                Fetch = new FetchSpec(heldRepo, HeadRef, Subdirectory: null,
+                    NullIfBlank(held.PackageId) ?? module.ModuleId,
+                    MaterializationPin.Moving, RequireModuleVersionMatch: false),
+                Installed = PlanInstalled(module),
+            };
+        }
+        return PlanInstalled(module);
+    }
+
+    /// <summary>The plan for the content the instance has INSTALLED now, whatever update waits.</summary>
+    private ModulePlan PlanInstalled(ModuleCoordinate module)
+    {
+        var syncRepo = NullIfBlank(module.GitSync?.RepositoryUrl);
+        var syncSha = NullIfBlank(module.GitSync?.LastSyncCommitSha);
+        var subdirectory = NullIfBlank(module.GitSync?.Subdirectory);
         var package = module.Package;
         var recordedModuleVersion = NullIfBlank(package?.ModuleVersion);
 
@@ -385,7 +428,12 @@ public sealed class InstanceComboAssembler
                 .Select(member => MaterializeModule(member, snapshot, workRoot))
                 .ToObservable().Concat().ToList()
                 .SelectMany(outcomes => ConfirmRetirement(
-                    repositoryUrl, gitRef, subdirectory, outcomes.ToImmutableList())))
+                        repositoryUrl, gitRef, subdirectory,
+                        outcomes.Where(o => !o.KeepsInstalled).ToImmutableList())
+                    .SelectMany(entries => MaterializeInstalled(
+                            [.. outcomes.Where(o => o.KeepsInstalled).Select(o => o.Plan.Installed!)],
+                            workRoot)
+                        .Select(kept => entries.AddRange(kept)))))
             .Catch((Exception exception) =>
             {
                 var error =
@@ -408,9 +456,57 @@ public sealed class InstanceComboAssembler
             });
     }
 
+    /// <summary>
+    /// Materialises the INSTALLED content of the modules whose newest version the candidate cannot
+    /// take. Terminates: an installed plan carries no <see cref="ModulePlan.Installed"/> of its own.
+    /// </summary>
+    private IObservable<ImmutableList<ModuleAssembly>> MaterializeInstalled(
+        ImmutableList<ModulePlan> plans, string workRoot)
+    {
+        var refused = plans.Where(plan => plan.Fetch is null)
+            .Select(plan => Entry(plan.Module) with { Status = plan.ErrorStatus, Error = plan.Error })
+            .ToImmutableList();
+        return plans.Where(plan => plan.Fetch is not null)
+            .GroupBy(plan => (plan.Fetch!.RepositoryUrl, plan.Fetch.GitRef, plan.Fetch.Subdirectory))
+            .Select(group => MaterializeGroup(group.Key.RepositoryUrl, group.Key.GitRef,
+                group.Key.Subdirectory, [.. group], workRoot))
+            .ToObservable().Concat().ToList()
+            .Select(groups => refused.AddRange(groups.SelectMany(entries => entries)));
+    }
+
+    /// <summary>The platform floor the fetched root declares, or null when it declares none or its
+    /// root cannot be read as JSON (the gate then reports the broken root itself).</summary>
+    private static string? DeclaredFloor(IReadOnlyList<RepoFile> files)
+    {
+        var root = files.FirstOrDefault(file =>
+            string.Equals(file.Path, "index.json", StringComparison.OrdinalIgnoreCase));
+        if (root is null)
+            return null;
+        try
+        {
+            using var document = JsonDocument.Parse(root.Content);
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                   && document.RootElement.TryGetProperty("content", out var content)
+                   && content.ValueKind == JsonValueKind.Object
+                   && content.TryGetProperty("minMeshVersion", out var floor)
+                   && floor.ValueKind == JsonValueKind.String
+                ? NullIfBlank(floor.GetString())
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>One module's materialisation outcome, plus whether its folder was ABSENT from the
     /// fetched tree — the one failure <see cref="ConfirmRetirement"/> re-examines.</summary>
-    private sealed record ModuleOutcome(ModulePlan Plan, ModuleAssembly Entry, bool Absent);
+    private sealed record ModuleOutcome(ModulePlan Plan, ModuleAssembly Entry, bool Absent)
+    {
+        /// <summary>The fetched head is not what the roll would land, so nothing was written and
+        /// <see cref="ModulePlan.Installed"/> is materialised instead.</summary>
+        public bool KeepsInstalled { get; init; }
+    }
 
     private IObservable<ModuleOutcome> MaterializeModule(
         ModulePlan plan, RepoSnapshot snapshot, string workRoot)
@@ -463,6 +559,20 @@ public sealed class InstanceComboAssembler
                         Error = $"the fetched tree carries an unsafe path ({pathReason}) — "
                                 + "refusing to write it.",
                     }, Absent: false));
+
+                // The head may have moved past the floor the hold recorded. A floor the candidate
+                // does not meet is held again on the roll, so the installed version is what runs.
+                if (plan.Installed is not null
+                    && PlatformFloor.Evaluate(DeclaredFloor(files), options.CandidatePlatform)
+                        is { Kind: PlatformFloorKind.Held } unmet)
+                {
+                    options.Output.WriteLine(
+                        $"  {plan.Module.ModuleId}: the newest version needs platform >= {unmet.Floor}, "
+                        + $"above candidate {options.CandidatePlatform}, so the roll keeps the installed "
+                        + "version — verified at that one.");
+                    return Observable.Return(
+                        new ModuleOutcome(plan, baseline, Absent: false) { KeepsInstalled = true });
+                }
 
                 var verdict = VerifyModuleVersion(plan, spec, files, baseline);
                 if (verdict.Failed is not null)

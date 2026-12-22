@@ -1564,6 +1564,27 @@ already names as usable and clean. A compile an earlier handler dispatched would
 terminal result over the settled record, as any compile does. That interleaving is not excluded by
 a guard; it is argued, and was not exercised by a test.
 
+## An update that waits for the platform is verified as the roll lands it
+
+A module whose newest version waits for a newer platform arrives with the roll, so it is verified at
+the newest version when the candidate meets the recorded floor. Two records say so, and both are read:
+
+| How the module is installed | Where the wait is recorded |
+|---|---|
+| git sync | the sync entry's declined commit and floor |
+| registry package | the install record's hold, "needs platform ≥ X" |
+
+Until 2026-12-22 only the first was read. Dependents were then composed at their newest beside
+dependencies at their old installed version, and one run reported nine modules Red for a mix that came
+from the composition.
+
+The newest version can itself declare a floor above the candidate, because the source moved on after
+the hold was recorded. The roll holds that version again, so the **installed** one is verified. The
+log names each choice.
+
+What this does not cover: a dependent at its newest whose dependency stays held for that second reason
+is still composed, and its unmet `requires` still reads Red.
+
 ## Known boundary: the combo moves
 
 A verdict names the `ComboReadAt` of the snapshot it verified. An instance whose modules sync forward
