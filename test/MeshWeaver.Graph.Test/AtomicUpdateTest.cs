@@ -69,10 +69,10 @@ public class AtomicUpdateTest(ITestOutputHelper output) : MonolithMeshTestBase(o
         // Held as a field, not awaited: the client's transition below waits for it INSIDE its lambda,
         // so the client has decided on the pending node before the owner's revocation can reach it.
         var ownStream = owner!.GetWorkspace().GetMeshNodeStream();
-        using var revoked = new ManualResetEventSlim();
+        var revoked = 0;
         using var watch = ownStream
             .Where(n => n is not null && ContentOf(n).Title == Revoked)
-            .Subscribe(_ => revoked.Set(), ex => Output.WriteLine($"owner watch faulted: {ex}"));
+            .Subscribe(_ => Volatile.Write(ref revoked, 1), ex => Output.WriteLine($"owner watch faulted: {ex}"));
 
         var runs = 0;
         var staged = true;
@@ -83,7 +83,7 @@ public class AtomicUpdateTest(ITestOutputHelper output) : MonolithMeshTestBase(o
                 using var write = ownStream
                     .Update(n => n with { Content = ContentOf(n) with { Title = Revoked } })
                     .Subscribe(_ => { }, ex => Output.WriteLine($"revoke faulted: {ex}"));
-                staged = revoked.Wait(TimeSpan.FromSeconds(20), ct);
+                staged = SpinWait.SpinUntil(() => Volatile.Read(ref revoked) == 1, 20.Seconds());
             }
             return content.Title == Pending
                 ? content with { Title = Accepted, ConfirmedBy = "client" }
