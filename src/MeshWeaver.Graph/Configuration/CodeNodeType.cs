@@ -396,10 +396,10 @@ public static class CodeNodeType
                                         using (AsCaller(accessService, caller))
                                             FailActivity(hub, activityPath, reason, fault);
                                     }
-                                    if (connection is not null)
+                                    if (presence is not null && connection is not null)
                                         wait.Add(ForeignRunWaits(
                                                 hub.RequestBudgetElapsed(),
-                                                () => string.Equals(presence!.ConnectionId(submitTarget), connection,
+                                                () => string.Equals(presence.ConnectionId(submitTarget), connection,
                                                     StringComparison.Ordinal))
                                             .Subscribe(
                                                 state =>

@@ -36,6 +36,10 @@ public interface IParticipantPresence
     /// address within seconds. <see cref="IsConnected"/> is true again by then, although the run it was
     /// computing can never be answered (#9903). A caller may wait without a time limit only while this
     /// value is unchanged; null means it must keep its own bound.
+    ///
+    /// <para><b>An implementation must guarantee two things:</b> one connection owns an address at a time
+    /// (the latest one to claim it), and its id stays the same for as long as that connection is open. An
+    /// implementation that cannot returns null, or a healthy run would be given up.</para>
     /// </remarks>
     /// <param name="address">The participant's address.</param>
     string? ConnectionId(Address address) => null;

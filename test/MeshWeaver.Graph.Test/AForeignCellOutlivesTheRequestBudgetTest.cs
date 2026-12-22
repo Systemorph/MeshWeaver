@@ -194,7 +194,9 @@ public class AForeignCellOutlivesTheRequestBudgetTest(ITestOutputHelper output) 
         var activity = await Run(cell, ct);
         await received.WaitAsync(Bound, ct);
 
-        Mesh.GetHostedHub(new Address(cell), HostedHubCreation.Never)!.Dispose();
+        var cellHub = Mesh.GetHostedHub(new Address(cell), HostedHubCreation.Never);
+        Assert.NotNull(cellHub);
+        cellHub.Dispose();
         (await When(activity, log => log.Status.IsTerminal(), ct)).Status.Should().Be(ActivityStatus.Failed);
 
         // Exactly what the Python and Node workers post when a script ends.
@@ -215,7 +217,7 @@ public class AForeignCellOutlivesTheRequestBudgetTest(ITestOutputHelper output) 
     public void ALostWorkerWrittenFromAStaleCopy_DoesNotChangeASettledStatus()
     {
         var options = Mesh.JsonSerializerOptions;
-        JsonObject Json(ActivityLog log) => JsonSerializer.SerializeToNode(log, options)!.AsObject();
+        JsonObject Json(ActivityLog log) => Assert.IsType<JsonObject>(JsonSerializer.SerializeToNode(log, options));
         var running = new ActivityLog(ActivityCategory.Unknown) { Status = ActivityStatus.Running };
         var stale = Json(running);
         var given = Json(running.Append(WorkerLost("python", "py/python-kernel")) with
@@ -229,7 +231,9 @@ public class AForeignCellOutlivesTheRequestBudgetTest(ITestOutputHelper output) 
         patch.ContainsKey("status").Should().BeTrue("the write under test does change the status");
         MeshNodePatchMerge.Apply(live, patch, MeshNodePatchMerge.ExtractBaseValues(stale, patch));
 
-        live.Deserialize<ActivityLog>(options)!.Status.Should().Be(ActivityStatus.Succeeded);
+        var settled = live.Deserialize<ActivityLog>(options);
+        Assert.NotNull(settled);
+        settled.Status.Should().Be(ActivityStatus.Succeeded);
     }
 
     [Fact]
