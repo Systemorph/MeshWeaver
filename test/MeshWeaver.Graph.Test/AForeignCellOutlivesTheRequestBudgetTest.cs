@@ -1,11 +1,15 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reactive;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Data;
+using MeshWeaver.Data.Serialization;
 using MeshWeaver.Fixture;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Kernel;
@@ -31,9 +35,13 @@ public class AForeignCellOutlivesTheRequestBudgetTest(ITestOutputHelper output) 
 
     private sealed class Presence : IParticipantPresence
     {
-        private volatile bool connected = true;
-        public void Disconnect() => connected = false;
-        public bool IsConnected(Address address) => connected;
+        private volatile string? connection = "first";
+        private volatile bool namesConnections = true;
+        public void Disconnect() => connection = null;
+        public void Reconnect() => connection = "second";
+        public void HideConnections() => namesConnections = false;
+        public bool IsConnected(Address address) => connection is not null;
+        public string? ConnectionId(Address address) => namesConnections ? connection : null;
     }
 
     private readonly Presence presence = new();
@@ -106,6 +114,45 @@ public class AForeignCellOutlivesTheRequestBudgetTest(ITestOutputHelper output) 
     }
 
     /// <summary>
+    /// (#9903) A gate that crashed is back at the same address within seconds. It is connected again, but
+    /// it never saw the old run through, so the run must end instead of staying Running for good.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task AWorkerThatReconnected_DoesNotKeepTheRunItLost()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (worker, received) = StartWorker();
+        using var _ = worker;
+        var activity = await Run(await CreatePythonCell(ct), ct);
+        await received.WaitAsync(Bound, ct);
+
+        presence.Reconnect();
+        var ended = await When(activity, log => log.Status.IsTerminal(), ct);
+        ended.Status.Should().Be(ActivityStatus.Failed);
+        ended.Messages.Should().Contain(m => m.MessageKey == "activity.codeRun.workerLost");
+    }
+
+    /// <summary>
+    /// (#9903) Where nobody can tell whether the worker is still there, the request budget is the only
+    /// thing that can end a silent run.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    [ExpectsTimeoutTerminal(TimeoutTerminalKinds.RequestTimeout,
+        "the request budget ending the run is the behaviour under test")]
+    public async Task ARunWhoseConnectionIsUnknown_EndsWithTheRequestBudget()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        presence.HideConnections();
+        var (worker, received) = StartWorker();
+        using var _ = worker;
+        var activity = await Run(await CreatePythonCell(ct), ct);
+        await received.WaitAsync(Bound, ct);
+
+        var ended = await When(activity, log => log.Status.IsTerminal(), ct);
+        ended.Status.Should().Be(ActivityStatus.Failed);
+    }
+
+    /// <summary>
     /// The worker settles the activity and then replies. When the connection drops between the two, the
     /// run is finished: nothing may be written on it any more, neither a lost worker nor an overdue notice.
     /// </summary>
@@ -133,12 +180,68 @@ public class AForeignCellOutlivesTheRequestBudgetTest(ITestOutputHelper output) 
             .Should().NotEmit(ShortBudget * 4, "a settled run is not touched by an elapsed budget");
     }
 
+    /// <summary>
+    /// (#9903) When the cell's hub goes away mid-run, its worker usually goes with it, so the run ends. A
+    /// worker that lives on settles it after all: its result, which carries no base values, wins.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task ARunWhoseHubGoesAway_Ends_AndALivingWorkersResultStillWins()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (worker, received) = StartWorker();
+        using var _ = worker;
+        var cell = await CreatePythonCell(ct);
+        var activity = await Run(cell, ct);
+        await received.WaitAsync(Bound, ct);
+
+        var cellHub = Mesh.GetHostedHub(new Address(cell), HostedHubCreation.Never);
+        Assert.NotNull(cellHub);
+        cellHub.Dispose();
+        (await When(activity, log => log.Status.IsTerminal(), ct)).Status.Should().Be(ActivityStatus.Failed);
+
+        // Exactly what the Python and Node workers post when a script ends.
+        var access = Mesh.ServiceProvider.GetRequiredService<AccessService>();
+        await access.RunAsSystem(() => RequestHub.Observe(
+                new PatchDataRequest(new MeshNodeReference(),
+                    new RawJson("""{"content":{"status":"Succeeded","returnValue":42}}""")),
+                o => o.WithTarget(new Address(activity))))
+            .FirstAsync().Timeout(Bound).Await(ct);
+        await When(activity, log => log.Status == ActivityStatus.Succeeded, ct);
+    }
+
+    /// <summary>
+    /// (#9903) The dispatcher may still see the run as Running when it gives the worker up. Its write is
+    /// then merged by the owner against the settled run, and must not change the worker's verdict.
+    /// </summary>
+    [Fact]
+    public void ALostWorkerWrittenFromAStaleCopy_DoesNotChangeASettledStatus()
+    {
+        var options = Mesh.JsonSerializerOptions;
+        JsonObject Json(ActivityLog log) => Assert.IsType<JsonObject>(JsonSerializer.SerializeToNode(log, options));
+        var running = new ActivityLog(ActivityCategory.Unknown) { Status = ActivityStatus.Running };
+        var stale = Json(running);
+        var given = Json(running.Append(WorkerLost("python", "py/python-kernel")) with
+        {
+            Status = ActivityStatus.Failed, End = DateTime.UtcNow,
+        });
+        var patch = new JsonObject(given.Where(field => !JsonNode.DeepEquals(field.Value, stale[field.Key]))
+            .Select(field => KeyValuePair.Create(field.Key, field.Value?.DeepClone())));
+        var live = Json(running with { Status = ActivityStatus.Succeeded, End = DateTime.UtcNow.AddSeconds(-1) });
+
+        patch.ContainsKey("status").Should().BeTrue("the write under test does change the status");
+        MeshNodePatchMerge.Apply(live, patch, MeshNodePatchMerge.ExtractBaseValues(stale, patch));
+
+        var settled = live.Deserialize<ActivityLog>(options);
+        Assert.NotNull(settled);
+        settled.Status.Should().Be(ActivityStatus.Succeeded);
+    }
+
     [Fact]
     public void AWorkerIsLostOnlyAfterTwoAbsentBudgets_AndThatEndsTheWait()
     {
         var budget = new Subject<Unit>();
         var connected = true;
-        var states = new System.Collections.Generic.List<ForeignRunWait>();
+        var states = new List<ForeignRunWait>();
         var completed = false;
         using var subscription = ForeignRunWaits(budget.Take(1), () => connected)
             .Subscribe(states.Add, () => completed = true);
@@ -147,7 +250,7 @@ public class AForeignCellOutlivesTheRequestBudgetTest(ITestOutputHelper output) 
 
         Elapse(true);
         Elapse(false);
-        Elapse(true); // reconnected in time: keeps its run
+        Elapse(true);
         Elapse(false);
         states.Should().OnlyContain(s => s == ForeignRunWait.Overdue);
         completed.Should().BeFalse();
