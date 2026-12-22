@@ -14,6 +14,7 @@ using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using MeshWeaver.Reactive.Assertions;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -49,7 +50,11 @@ public class AReadAtBootIsTypedNotUntypedTest(ITestOutputHelper output) : Monoli
     private string InstancePath => $"{TestPartition}/Item{suffix}";
 
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder) => base.ConfigureMesh(builder)
-        .ConfigureServices(services => services.AddSingleton<ContentTypeOnDemandRegistration>());
+        .ConfigureServices(services => services
+            .AddSingleton<ContentTypeOnDemandRegistration>()
+            .AddLogging(logging => logging.Services.AddSingleton<ILoggerProvider>(converterLines)));
+
+    private readonly NotRegisteredLines converterLines = new();
 
     private IMeshService MeshService => Mesh.ServiceProvider.GetRequiredService<IMeshService>();
     private IMeshContentTypeRegistry Registry => Mesh.ServiceProvider.GetRequiredService<IMeshContentTypeRegistry>();
@@ -237,5 +242,56 @@ public class AReadAtBootIsTypedNotUntypedTest(ITestOutputHelper output) : Monoli
         read.Content.Should().BeOfType<JsonElement>();
         Registry.TryResolveByNodeType(TypePath, out _).Should().BeFalse();
         (await Stored(ct)).LatestAssemblyPath.Should().BeNullOrEmpty("a read compiled nothing");
+    }
+
+    /// <summary>
+    /// 🚨 Plugins#7536 — a read that comes back TYPED says nothing about a missing registration. The
+    /// converter meets the content before the seam registers the type, and used to write "NOT
+    /// registered in this (receiving) hub … renders empty" about exactly this content. The type
+    /// resolves within the hold, so ending the hold writes nothing either.
+    /// </summary>
+    [Fact]
+    public async Task AReadThatIsAnsweredTyped_NeverSaysTheTypeIsNotRegistered()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await Seed(ct);
+        await Bake(ct);
+        await Storage.Write(Instance, Mesh.JsonSerializerOptions).Take(1)
+            .Should().Within(TestTimeouts.Convergence).Emit("the instance lands in the store", ct);
+        Registry.TryResolveByNodeType(TypePath, out _).Should().BeFalse("CONTROL — the boot state");
+
+        var cache = (MeshNodeStreamCache)Mesh.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
+        var read = await cache.GetQuery($"typed-read-{suffix}", Mesh.JsonSerializerOptions, $"path:{InstancePath}")
+            .Where(nodes => nodes.Any())
+            .FirstAsync()
+            .Should().Within(PerTypeBudget).Emit("the query answers the stored instance", ct);
+
+        read.Single().Content!.GetType().Name.Should().Be(ContentTypeName);
+        converterLines.For(ContentTypeName).Should().BeEmpty();
+        // The verdict was held, not dropped: the name resolves, so nothing is owed.
+        Registry.TryResolveByDiscriminator(ContentTypeName, out _).Should().BeTrue();
+    }
+
+    /// <summary>Every "NOT registered in this (receiving) hub" line the mesh writes.</summary>
+    private sealed class NotRegisteredLines : ILoggerProvider, ILogger
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<string> lines = new();
+
+        public IReadOnlyList<string> For(string typeName) =>
+            lines.Where(line => line.Contains(typeName, StringComparison.Ordinal)).ToArray();
+
+        public ILogger CreateLogger(string categoryName) => this;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            var line = formatter(state, exception);
+            if (line.Contains("NOT registered in this (receiving) hub", StringComparison.Ordinal))
+                lines.Enqueue(line);
+        }
+
+        public void Dispose() { }
     }
 }

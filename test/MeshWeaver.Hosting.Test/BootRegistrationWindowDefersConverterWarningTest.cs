@@ -141,6 +141,52 @@ public class BootRegistrationWindowDefersConverterWarningTest
         Assert.Single(Unregistered(afterSettle));
     }
 
+    /// <summary>
+    /// Plugins#7536 — on a process whose reads register a type on demand, the verdict is held for
+    /// the time that takes. A type registered within the hold is never warned; one that nobody
+    /// registers is warned once, when the hold ends, so the real case keeps its line.
+    /// </summary>
+    [Fact]
+    public void WhileHeld_OnlyATypeNobodyRegistersIsWarned_AndOnlyAfterTheHold()
+    {
+        var time = new Microsoft.Reactive.Testing.TestScheduler();
+        var registry = new MeshContentTypeRegistry();
+        using var hold = registry.HoldUnresolvedWarnings(TimeSpan.FromMinutes(1), time);
+        var registered = new RecordingLogger<ObjectPolymorphicConverter>();
+        var missing = new RecordingLogger<ObjectPolymorphicConverter>();
+
+        Read(registered, registry);
+        Read(missing, registry, """{"$type":"NobodyRegistersThis","title":"x"}""");
+        registry.Register(typeof(ConverterWindowProbePost), ProbeNodeType);
+
+        time.AdvanceBy(TimeSpan.FromSeconds(59).Ticks);
+        Assert.Empty(Unregistered(missing));
+
+        time.AdvanceBy(TimeSpan.FromSeconds(2).Ticks);
+        Assert.Single(Unregistered(missing));
+        Assert.Empty(Unregistered(registered));
+    }
+
+    /// <summary>Ending the hold (the mesh shuts down) decides what it still keeps, and a read after
+    /// it warns at the read again: no line is lost with the process.</summary>
+    [Fact]
+    public void EndingTheHold_WritesWhatIsStillUnresolved_AndTheNextReadWarnsAtTheRead()
+    {
+        var registry = new MeshContentTypeRegistry();
+        var hold = registry.HoldUnresolvedWarnings(TimeSpan.FromHours(1), new Microsoft.Reactive.Testing.TestScheduler());
+        var logger = new RecordingLogger<ObjectPolymorphicConverter>();
+
+        Read(logger, registry);
+        Assert.Empty(Unregistered(logger));
+
+        hold.Dispose();
+        Assert.Single(Unregistered(logger));
+
+        var after = new RecordingLogger<ObjectPolymorphicConverter>();
+        Read(after, registry);
+        Assert.Single(Unregistered(after));
+    }
+
     /// <summary>The window is bounded by what was deferred, and a name the registry refuses as
     /// ambiguous is still warned at the settle — ambiguity is a real verdict, not a boot race.</summary>
     [Fact]
