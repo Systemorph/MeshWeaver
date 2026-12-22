@@ -397,7 +397,13 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
                 void Removed(MeshChangeEvent e) => observer.OnNext(new QueryResultChange<MeshNode>
                 {
                     ChangeType = QueryChangeType.Removed,
-                    Items = new[] { new MeshNode(e.Path) },
+                    // A partition root goes only with everything under it, and a store dropped as a whole
+                    // announces none of those rows (MeshWeaver#9954).
+                    Items = string.IsNullOrEmpty(e.Namespace)
+                        ? [new MeshNode(e.Path), .. pathSet.Value
+                            .Where(p => p.StartsWith(e.Path + "/", StringComparison.OrdinalIgnoreCase))
+                            .Select(p => new MeshNode(p))]
+                        : new[] { new MeshNode(e.Path) },
                     Timestamp = e.Timestamp,
                 });
                 return invalidationFeed is not null

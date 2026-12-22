@@ -314,7 +314,7 @@ public static class PackageUninstallExecutor
                 .Catch((Exception endFault) => Observable.Return(NotReleased(endFault)))
                 .SelectMany(released => Finish(PackageUninstallStatus.Failed, message.Then(released, "; ")));
 
-        private IObservable<Unit> RemoveAndPreview(PackageUninstallRequest request, PackageManifest record, string partition, PackageUninstallPartition preview, RebootText moduleOutcome, bool moduleDisabled, int closed)
+        private IObservable<Unit> RemoveAndPreview(PackageUninstallRequest request, PackageManifest record, string partition, PackageUninstallPartition preview, RebootText moduleOutcome, bool moduleDisabled, string closed)
         {
             var retiredByFlag = request.RetiredByFlag;
             var supersededBy = request.SupersededBy;
@@ -345,7 +345,7 @@ public static class PackageUninstallExecutor
                                     ConfirmedAt = null,
                                 },
                                 Line($"module: {x.moduleOutcome.ToEnglish()}"),
-                                Line($"closed {x.closed} hub(s) under '{partition}'"),
+                                Line(x.closed),
                                 Line(x.removed ? $"install record {PackageInstaller.InstalledPartition}/{record.Id} removed — unattended passes will not re-install it"
                                                : $"install record {PackageInstaller.InstalledPartition}/{record.Id} was already gone"),
                                 Line(retiredByFlag is { } flag
@@ -420,7 +420,7 @@ public static class PackageUninstallExecutor
                                     ConfirmedAt = null,
                                 },
                                 Line($"no install record {PackageInstaller.InstalledPartition}/{partition}: the orphan partition is retired by the declaration"),
-                                Line($"closed {closed} hub(s) under '{partition}'"),
+                                Line(closed),
                                 Line(SupersededLine(supersededBy, partition, preview))))));
         }
 
@@ -758,25 +758,12 @@ public static class PackageUninstallExecutor
                 });
         }
 
-        /// <summary>Disposes every hub this process hosts at or under <paramref name="partition"/> —
-        /// through the off-router issuing hub, never from a hub being disposed. Emits how many.</summary>
-        private IObservable<int> CloseHubs(string partition) => Observable.Defer(() =>
-        {
-            var meshHub = hub.ServiceProvider.GetService<IMessageHub>() ?? hub;
-            var hosted = hub.ServiceProvider.GetService<HostedHubsCollection>()?.Hubs.ToList() ?? [];
-            var targets = hosted
-                .Where(h => h.RunLevel is MessageHubRunLevel.Starting or MessageHubRunLevel.Started)
-                .Select(ActivationRecycle.PathOf)
-                .Where(p => string.Equals(p, partition, StringComparison.OrdinalIgnoreCase)
-                            || p.StartsWith(partition + "/", StringComparison.OrdinalIgnoreCase))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            var issuing = meshHub.NodeOperationIssuingHub();
-            foreach (var target in targets)
-                issuing.Post(new DisposeRequest { Reason = $"package uninstall {ModuleReloadExecutor.PathOf(hub)}: closing '{partition}'" },
-                    o => o.WithTarget(new Address(target)));
-            return Observable.Return(targets.Count);
-        });
+        /// <summary>Closes the live hubs at or under <paramref name="partition"/> on EVERY process. The data
+        /// stays, so a later access opens them again. Emits the sentence for the log.</summary>
+        private IObservable<string> CloseHubs(string partition) =>
+            hub.EvictPartition(partition, removed: false,
+                    $"package uninstall {ModuleReloadExecutor.PathOf(hub)}: closing '{partition}'")
+                .Select(outcome => outcome.Describe());
 
         // ── Phase 2 ──────────────────────────────────────────────────────────────────────────
 
@@ -836,7 +823,9 @@ public static class PackageUninstallExecutor
                     {
                         TornDown = true,
                         TeardownOutcome = $"dropped on {outcome.Providers} storage provider(s); registry record Admin/Partition/{outcome.Partition} "
-                                          + (outcome.RecordDeleted ? "deleted" : "was already absent"),
+                                          + (outcome.RecordDeleted ? "deleted" : "was already absent")
+                                          + (outcome.Eviction is { } eviction ? $"; {eviction.Describe()}" : ""),
+                        UnconfirmedProcesses = outcome.Eviction?.Unconfirmed ?? [],
                     }))
                 .Concat()
                 .ToList()

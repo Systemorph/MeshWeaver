@@ -66,6 +66,17 @@ public interface IMeshInvalidationFeed
     /// other.</para>
     /// </summary>
     IObservable<MeshChangeEvent> DurableCommits => System.Reactive.Linq.Observable.Never<MeshChangeEvent>();
+
+    /// <summary>
+    /// Tells THIS process's caches about a change the storage backend did not announce, and nobody
+    /// else: no logical consumer (<see cref="IMeshChangeFeed"/>) runs, no other process hears it, and
+    /// it is no durable commit. For a removal that announces no row — a partition's store dropped as
+    /// a whole — carried to each process by its own broadcast (<c>PartitionEviction</c>).
+    ///
+    /// <para>Default: does nothing — a feed without process-local subscribers has nobody to tell.</para>
+    /// </summary>
+    /// <param name="change">The change to invalidate for.</param>
+    void InvalidateLocal(MeshChangeEvent change) { }
 }
 
 /// <summary>
