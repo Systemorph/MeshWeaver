@@ -118,6 +118,39 @@ public sealed record BootModuleStep(string Package, string Module)
 }
 
 /// <summary>
+/// How the process a <see cref="BootProgressSnapshot"/> describes is running and how it ended. Written
+/// only by a process that can say goodbye (<see cref="BootProgress.Arm"/>): a record without it — one an
+/// older build wrote, or a host that never armed — says nothing about how that process ended.
+/// </summary>
+/// <param name="Build">The platform build the process runs.</param>
+/// <param name="ProcessId">Its process id on its host.</param>
+public sealed record BootRun(string Build, int ProcessId)
+{
+    /// <summary>When the process was told to stop, or exited in order. Null while it runs — and for ever
+    /// when it died: that absence is the evidence.</summary>
+    public DateTimeOffset? StoppedAt { get; init; }
+    /// <summary>When an unhandled exception ended it, when it could still say so.</summary>
+    public DateTimeOffset? FaultedAt { get; init; }
+    /// <summary>The TYPE of that exception — never its message or stack.</summary>
+    public string? ExceptionType { get; init; }
+}
+
+/// <summary>
+/// The processes of this host that ended without a clean shutdown, folded per exception type: one entry
+/// however often the host restarts (MeshWeaver#9928).
+/// </summary>
+/// <param name="ExceptionType">The unhandled exception's type, or null when the process could not say.</param>
+/// <param name="Build">The build that ended this way most recently.</param>
+/// <param name="Count">How many ended this way on this host.</param>
+/// <param name="FirstAt">The first one: when it faulted, else when the process after it started.</param>
+/// <param name="LastAt">The latest one, on the same terms.</param>
+public sealed record UncleanEnd(string? ExceptionType, string Build, long Count, DateTimeOffset FirstAt, DateTimeOffset LastAt)
+{
+    /// <summary>The <see cref="Count"/> a registry last accepted.</summary>
+    public long ReportedCount { get; init; }
+}
+
+/// <summary>
 /// What <see cref="BootProgress"/> holds: the facts of THIS process's boot, plus the boot of the
 /// same host before it (the process a restart-as-activation replaced), so a reader can say why the
 /// portal restarted and what that boot spent its time on.
@@ -138,6 +171,10 @@ public sealed record BootProgressSnapshot
     public ImmutableList<string> Errors { get; init; } = [];
     /// <summary>The previous boot of the same host, or null.</summary>
     public BootProgressSnapshot? PreviousBoot { get; init; }
+    /// <summary>How this process runs and ended; null when it never armed (<see cref="BootProgress.Arm"/>).</summary>
+    public BootRun? Run { get; init; }
+    /// <summary>The unclean ends of this host's processes, carried from boot to boot (bounded).</summary>
+    public ImmutableList<UncleanEnd>? UncleanEnds { get; init; }
 
     /// <summary>The phase with <paramref name="id"/>, or null.</summary>
     public BootPhase? Phase(string id) => Phases.FirstOrDefault(p => p.Id == id);
@@ -332,6 +369,12 @@ public sealed record BootProgressReport
 /// "restarted to activate 48 modules" instead of starting its story over. Without a configured
 /// module root nothing is written (the default root is the read-only app directory).</para>
 ///
+/// <para><b>Says how the previous process ended.</b> A process out of memory cannot report its own
+/// death, so the NEXT one does (MeshWeaver#9928): an armed process (<see cref="Arm"/>) stamps the same
+/// record when it is told to stop, and a record that was armed and never stamped is a process that
+/// died. Read back, it is folded into <see cref="BootProgressSnapshot.UncleanEnds"/>, which survives a
+/// crash loop and so counts it. No dump, no log line and no message is ever read or recorded.</para>
+///
 /// <para>Lock-free: the state is an immutable snapshot swapped with
 /// <see cref="ImmutableInterlocked.Update{T}(ref T, Func{T, T})"/>; no gate, no lock.</para>
 /// </summary>
@@ -348,6 +391,12 @@ public sealed class BootProgress : IDisposable
     private readonly IDisposable persistence;
     private readonly TimeProvider clock;
     private readonly ILogger? logger;
+    private readonly string? recordDirectory;
+    private readonly AsyncSubject<ImmutableList<UncleanEnd>> uncleanEnds = new();
+    private volatile bool previousRead;
+
+    /// <summary>The most exception types <see cref="BootProgressSnapshot.UncleanEnds"/> keeps, latest first.</summary>
+    public const int MaxUncleanEnds = 8;
 
     /// <summary>A recorder that persists nothing (tests, and a host without a module root).</summary>
     public BootProgress() : this(directory: null, pool: null, logger: null) { }
@@ -362,6 +411,12 @@ public sealed class BootProgress : IDisposable
     public BootProgress(
         string? directory, IIoPool? pool, ILogger? logger, TimeProvider? clock = null, string? host = null,
         DateTimeOffset? processStartedAt = null)
+        : this(directory, pool, logger, clock, host, processStartedAt, machineStartedAt: null) { }
+
+    /// <summary>The recorder, with the machine's own start injected (tests).</summary>
+    internal BootProgress(
+        string? directory, IIoPool? pool, ILogger? logger, TimeProvider? clock, string? host,
+        DateTimeOffset? processStartedAt, DateTimeOffset? machineStartedAt)
     {
         this.clock = clock ?? TimeProvider.System;
         this.logger = logger;
@@ -374,9 +429,13 @@ public sealed class BootProgress : IDisposable
         if (directory is null || pool is null)
         {
             persistence = System.Reactive.Disposables.Disposable.Empty;
+            uncleanEnds.OnNext([]);
+            uncleanEnds.OnCompleted();
             return;
         }
+        recordDirectory = directory;
         var file = Path.Combine(directory, FileName(name));
+        var machineStart = machineStartedAt ?? this.clock.GetUtcNow() - TimeSpan.FromMilliseconds(Environment.TickCount64);
         var previous = pool.InvokeBlocking(ct => ReadPrevious(file, ct))
             .Catch((Exception ex) =>
             {
@@ -386,7 +445,17 @@ public sealed class BootProgress : IDisposable
             .Do(prev =>
             {
                 if (prev is not null)
-                    Update(s => s with { PreviousBoot = prev with { PreviousBoot = null } });
+                {
+                    var ends = CarryForward(prev, state.ProcessStartedAt, machineStart, IsStillRunning);
+                    Update(s => s with
+                    {
+                        PreviousBoot = prev with { PreviousBoot = null, UncleanEnds = null },
+                        UncleanEnds = ends.IsEmpty ? null : ends,
+                    });
+                }
+                previousRead = true;
+                uncleanEnds.OnNext(Current.UncleanEnds ?? []);
+                uncleanEnds.OnCompleted();
             });
         // Sampled, one write at a time (Concat), every write absorbed: a volume that refuses a write
         // costs the next reader the restart story, never the boot.
@@ -394,7 +463,7 @@ public sealed class BootProgress : IDisposable
             // StartWith: a change made while the previous record was being read is not lost —
             // the first sampled write carries whatever the snapshot holds by then.
             .Concat(changed.StartWithInline(Unit.Default).Sample(PersistInterval)
-                .Select(_ => pool.InvokeBlocking(ct => Write(directory, file, Current, ct))
+                .Select(_ => pool.InvokeBlocking(ct => Write(directory, file, ".tmp", ct))
                     .Catch((Exception ex) =>
                     {
                         logger?.LogInformation("[BootProgress] could not write {File}: {Cause}", file, ex.Message);
@@ -518,6 +587,116 @@ public sealed class BootProgress : IDisposable
             Errors = (s.Errors.Count >= MaxErrors ? s.Errors.RemoveAt(0) : s.Errors).Add(message),
         });
 
+    /// <summary>
+    /// The unclean ends known once the previous record was read: one emission, then completion. Empty when
+    /// there is no record, when it could not be read, and when nothing is persisted.
+    /// </summary>
+    public IObservable<ImmutableList<UncleanEnd>> UncleanEnds => uncleanEnds.AsObservable();
+
+    /// <summary>
+    /// States that this process will say how it ends, so its silence means it died. Call it only once
+    /// <see cref="Stopping"/> and <see cref="Faulted"/> are wired: an armed process that is stopped without
+    /// stamping its record reads as a crash.
+    /// </summary>
+    /// <param name="build">The platform build this process runs.</param>
+    public void Arm(string build) =>
+        Update(s => s with { Run = new BootRun(build, Environment.ProcessId) });
+
+    /// <summary>
+    /// Stamps the record: this process was told to stop, or is exiting in order. Written before it returns,
+    /// on the calling thread — the pool's next sampled write may never come in a process that is leaving.
+    /// Never throws. Does nothing for a process that never armed or that already faulted.
+    /// </summary>
+    public void Stopping() =>
+        End(run => run.StoppedAt is null ? run with { StoppedAt = clock.GetUtcNow() } : run);
+
+    /// <summary>
+    /// Stamps the record with the TYPE of the unhandled exception that is ending this process. Best effort
+    /// and on the calling thread, like <see cref="Stopping"/>: a process too short of memory to write it
+    /// leaves the record armed, which the next one reads as an end with an unknown exception.
+    /// </summary>
+    /// <param name="exception">The unhandled exception, when it is one.</param>
+    public void Faulted(Exception? exception) =>
+        End(run => run.StoppedAt is null
+            ? run with { FaultedAt = clock.GetUtcNow(), ExceptionType = TypeNameOf(exception) }
+            : run);
+
+    /// <summary>Records that a registry accepted <paramref name="count"/> ends of <paramref name="exceptionType"/>,
+    /// so the next boot does not report the same ones again.</summary>
+    public void UncleanEndsReported(string? exceptionType, long count) =>
+        Update(s => s with
+        {
+            UncleanEnds = s.UncleanEnds?
+                .Select(e => e.ExceptionType == exceptionType ? e with { ReportedCount = Math.Max(e.ReportedCount, count) } : e)
+                .ToImmutableList(),
+        });
+
+    private void End(Func<BootRun, BootRun> stamp)
+    {
+        try
+        {
+            if (Current.Run is not { FaultedAt: null })
+                return;
+            Update(s => s.Run is { FaultedAt: null } run ? s with { Run = stamp(run) } : s);
+            // Before the previous record was read the file still holds IT; overwriting it now would lose
+            // how that process ended. Left alone, the next boot reads it instead.
+            if (recordDirectory is null || !previousRead)
+                return;
+            // Its own temp name: a sampled write may be in flight on the pool.
+            Write(recordDirectory, Path.Combine(recordDirectory, FileName(Current.Host ?? "")), ".end.tmp", CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            // The process is ending, and nothing this record could say is worth ending it differently.
+            try { logger?.LogInformation("[BootProgress] could not record how this process ends: {Cause}", ex.GetType().Name); }
+            catch (Exception) { /* a logging pipeline already torn down, or no memory left to log with */ }
+        }
+    }
+
+    /// <summary>
+    /// The unclean ends <paramref name="previous"/> carried, plus its own when it ended without a clean
+    /// shutdown. Pure. 🚨 Counts only what is certain — an end is NOT counted when that process
+    /// never armed (an older build's record), stamped its stop (every planned exit, rollout and
+    /// scale-down), is still running (two processes of one host), or was taken down with the machine
+    /// (<paramref name="machineStartedAt"/> is later than its start): none of those is a crash.
+    /// </summary>
+    internal static ImmutableList<UncleanEnd> CarryForward(
+        BootProgressSnapshot previous, DateTimeOffset startedAt, DateTimeOffset machineStartedAt,
+        Func<BootRun, DateTimeOffset, bool> stillRunning)
+    {
+        var ends = previous.UncleanEnds ?? [];
+        if (previous.Run is not { StoppedAt: null } run
+            || run.FaultedAt is null && (machineStartedAt > previous.ProcessStartedAt || stillRunning(run, previous.ProcessStartedAt)))
+            return ends;
+        var at = run.FaultedAt ?? startedAt;
+        var known = ends.FirstOrDefault(e => e.ExceptionType == run.ExceptionType);
+        var folded = known is null
+            ? new UncleanEnd(run.ExceptionType, run.Build, 1, at, at)
+            : known with { Build = run.Build, Count = known.Count + 1, LastAt = at > known.LastAt ? at : known.LastAt };
+        return ends.RemoveAll(e => e.ExceptionType == run.ExceptionType)
+            .Insert(0, folded)
+            .Take(MaxUncleanEnds)
+            .ToImmutableList();
+    }
+
+    private static bool IsStillRunning(BootRun run, DateTimeOffset startedAt)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(run.ProcessId);
+            // The id alone proves nothing: a container's process is id 1 in every run.
+            return (process.StartTime.ToUniversalTime() - startedAt.UtcDateTime).Duration() < TimeSpan.FromSeconds(2);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or NotSupportedException
+                                       or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The exception's type name without the assembly-qualified arguments of a generic one.</summary>
+    private static string? TypeNameOf(Exception? exception) => exception?.GetType().FullName?.Split('[')[0];
+
     /// <inheritdoc />
     public void Dispose() => persistence.Dispose();
 
@@ -555,14 +734,21 @@ public sealed class BootProgress : IDisposable
         return JsonSerializer.Deserialize<BootProgressSnapshot>(File.ReadAllText(file), BootProgressReport.JsonOptions);
     }
 
-    private static Unit Write(string directory, string file, BootProgressSnapshot snapshot, CancellationToken ct)
+    private Unit Write(string directory, string file, string tempSuffix, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         Directory.CreateDirectory(directory);
-        // Atomic: a reader (the next boot) sees the old file or the new one, never half of one.
-        var temp = file + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(snapshot with { PreviousBoot = null }, BootProgressReport.JsonOptions));
-        File.Move(temp, file, overwrite: true);
+        BootProgressSnapshot snapshot;
+        do
+        {
+            snapshot = Current;
+            // Atomic: a reader (the next boot) sees the old file or the new one, never half of one.
+            var temp = file + tempSuffix;
+            File.WriteAllText(temp, JsonSerializer.Serialize(snapshot with { PreviousBoot = null }, BootProgressReport.JsonOptions));
+            File.Move(temp, file, overwrite: true);
+            // A sampled write that raced the stamp of a leaving process would put the unstamped record
+            // back, and a planned stop would read as a crash: write again until the file holds the stamp.
+        } while (snapshot.Run != Current.Run);
         return Unit.Default;
     }
 

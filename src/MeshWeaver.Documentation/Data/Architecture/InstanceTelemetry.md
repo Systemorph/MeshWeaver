@@ -28,6 +28,7 @@ that authentication is the one channel they all share. Telemetry rides it.
 | **Home URL** | the same field — `PluginCatalog:HomeUrl`, what the running instance says about itself (the registrant typed `HomeUrl` once at registration; this one refreshes) | `LastSeenHomeUrl` |
 | **Package summary** | the same field — the package COUNT and an eight-digit digest over the sorted `id@version` set (`87 packages · 3f9a1c2e`), never the list | `LastSeenSummary` |
 | **Error signatures** | `POST /api/instances/errors`, a bounded digest of NEW or ESCALATED signatures since the last accepted digest | one `Feedback/Feedback` submission per (instance, signature) at `Feedback/_Submissions/fb-err-…` on the registry, relayed to the control instance's `Hosting/Triage/feedback/…` |
+| **A process that died** | the same digest, sent by the NEXT process of that host ([below](#a-process-that-died-is-reported-by-the-next-one)) | the same submission, with a count |
 | **Plan** | nothing new — it is the licence already on the record | shown beside the readings |
 
 The full module list of an instance that reports one stays where it is:
@@ -102,6 +103,45 @@ Both are presented with the same credential the instance pulls bundles with, so 
 everything under the instance it **authenticated**, never one the body claims — exactly as the
 consumer inventory does.
 
+## A process that died is reported by the next one
+
+A process that dies takes its ledger with it, and one that is out of memory cannot be relied on to send
+a last digest. Without more, a crash reached triage only as the connection errors its peers logged
+([#9928](https://github.com/Systemorph/MeshWeaver/issues/9928)). So the **next** process of the same host
+reports it, from the record every boot already keeps: `{Modules:Root}/boot/{host}.json` (`BootProgress`).
+
+1. When `InstanceErrorReporter` starts, it **arms** the record: "this process will say how it ends".
+2. On `ApplicationStopping` (SIGTERM, a rollout, a scale-down, the platform's own restart) or an orderly
+   process exit, the process **stamps** the record, before the exit continues. On an unhandled exception it
+   stamps the exception's type and the time instead.
+3. The next process reads the record. **Armed and never stamped as stopped = it ended without a clean
+   shutdown.**
+
+The report is one `Critical` signature per exception type, *"A process of this instance ended without a
+clean shutdown (build …)"*, with the exception type when the process could still write it, the build that
+died, the count, and the first and last time. It carries no message, stack, log line or dump, and no dump
+is opened. When no exception was recorded, the time is the start of the next process: an upper bound.
+
+**A crash loop is one signature with a count.** The count lives in the record, not in the process, and is
+carried from boot to boot until a registry accepts it. The build is in the text but not in the signature,
+so a loop that spans two builds is still one. The report goes out ten seconds after the record is read,
+without waiting for the default install, because a looping process may not live long enough for the first
+regular digest. Once accepted, it is not sent again until the next crash.
+
+| Not reported | Why |
+|---|---|
+| A planned stop, whatever happens after the stamp | It was asked to stop. A liveness-probe restart that still shuts down in order is one of these. |
+| An orderly exit with a non-zero code | A start-up gate that refuses to start returns from `Main`; it did not crash. |
+| A missing, unreadable or older record | It says nothing about how that process ended. The next boot replaces it. |
+| A host whose machine started after the process did | The machine went down, not the process. |
+| A record whose process still runs | Two processes share one host name. |
+| `Development`, a mesh without `Modules:Root`, an instance with reporting switched off | The record is not armed, or not kept. |
+
+🚨 **What it cannot see:** a pod that crashed and was then **replaced** instead of restarted in place. The
+record is keyed by host name, the new pod has another one, and an armed record of another host may belong to
+a process that is alive. A death in the two seconds before the armed record is first written is missed too,
+unless an unhandled exception caused it.
+
 ## Where it lands, who can read it
 
 **The heartbeat** is four fields on the `MeshWeaverInstance` node, in the registering user's
@@ -136,7 +176,8 @@ identity, and "the same error on three instances" is what triage should see.
 
 The heartbeat is four fields that are overwritten on every stamp — nothing accumulates. Error
 submissions follow the Feedback module's lifecycle and the triage items on the control instance
-follow triage's. The in-process ledger is bounded (200 signatures) and dies with the process.
+follow triage's. The in-process ledger is bounded (200 signatures) and dies with the process; the only thing that
+outlives it is how the process ended (above), at most eight exception types per host.
 
 ## The trust model
 
@@ -174,6 +215,7 @@ follow triage's. The in-process ledger is bounded (200 signatures) and dies with
 | `[InstanceErrorReport] Skipped — no credential for this registry` | The instance holds no registry credential; register it (or set `PluginCatalog:Registries:N:Token`). |
 | `[InstanceErrorReport] Refused — …/api/instances/errors: refused 403 …` | The registry has `PluginCatalog:ErrorReports:Enabled=false`, or the instance is disabled. Everything stays pending. |
 | `[InstanceErrorReport] Sent — …: accepted {"received":3,"filed":1,"updated":2,"ignored":0}` | Three signatures went out; one is a new submission, two updated open ones. |
+| `[InstanceErrorReport] N process(es) of this host ended without a clean shutdown …` at boot | The previous process of this pod died. The same reading goes to the registry as a `Critical` signature. |
 | A `Feedback/_Submissions/fb-err-…` whose message counts keep rising | The error is flapping and still open; the submission is being updated, not re-filed. |
 
 ## Related
