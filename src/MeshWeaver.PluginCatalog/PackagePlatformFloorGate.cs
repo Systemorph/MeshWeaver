@@ -102,6 +102,21 @@ public static class PackagePlatformFloorGate
         return end < 0 ? null : Blank(rest[..end]);
     }
 
+    /// <summary>
+    /// The released version a <see cref="HeldSentence"/> holds, or null for any other sentence and for
+    /// a version that is not an ordered one (a content hash or a commit names no release). Pure.
+    /// </summary>
+    /// <param name="heldUpdate">The record's hold sentence, or null.</param>
+    public static string? HeldVersionOf(string? heldUpdate)
+    {
+        const string prefix = "held: ";
+        if (heldUpdate is null || !IsFloorHold(heldUpdate)
+            || !heldUpdate.StartsWith(prefix, StringComparison.Ordinal))
+            return null;
+        var version = heldUpdate[prefix.Length..heldUpdate.IndexOf(FloorHoldMarker, StringComparison.Ordinal)].Trim();
+        return IsOrderedVersion(version) ? version : null;
+    }
+
     /// <summary>The phrase every <see cref="HeldSentence"/> carries and no other hold does.</summary>
     internal const string FloorHoldMarker = "needs platform ≥";
 

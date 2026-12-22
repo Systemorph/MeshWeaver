@@ -23,6 +23,7 @@ public sealed class ComboVerifiesAHeldPackageAtWhatTheRollLandsTest : IDisposabl
 {
     private const string Repo = "https://github.com/Systemorph/ComboFixture";
     private static readonly string InstalledCommit = new('1', 40);
+    private static readonly string ReleasedCommit = new('2', 40);
     private static readonly string HeadCommit = new('3', 40);
     private const string InstalledVersion = "aaaaaaaaaaaaaaaa";
 
@@ -56,21 +57,53 @@ public sealed class ComboVerifiesAHeldPackageAtWhatTheRollLandsTest : IDisposabl
         module.Pin.Should().Be(MaterializationPin.ExactCommit);
     }
 
-    /// <summary>The head moved on since the hold was recorded, past the candidate.</summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ANewestVersionAboveTheCandidate_LeavesTheInstalledOneVerified(bool gitSynced)
+    /// <summary>The head moved past the candidate, while the registry still serves the held release.</summary>
+    [Fact]
+    public async Task AHeadAboveTheCandidate_IsVerifiedAtTheReleaseTheHoldNames()
     {
-        var module = await Assemble("4.0.200", heldFloor: "4.0.150", headFloor: "4.0.201", gitSynced);
+        var module = await Assemble("4.0.200", heldFloor: "4.0.150", headFloor: "4.0.201");
 
-        module.Status.Should().Be(ModuleAssemblyStatus.Materialized, module.Error);
+        module.Status.Should().Be(ModuleAssemblyStatus.Materialized, module.Error ?? "");
+        module.RequestedRef.Should().Be("Widget/v4.3.1");
+        module.ResolvedCommit.Should().Be(ReleasedCommit);
+        Directory.EnumerateFiles(workRoot, "index.json", SearchOption.AllDirectories)
+            .Select(File.ReadAllText).Should().ContainSingle()
+            .Which.Should().Contain("4.0.150");
+    }
+
+    /// <summary>A release that cannot be read is a named failure, never the head and never the
+    /// installed version passed off as what lands.</summary>
+    [Fact]
+    public async Task AReleaseThatCannotBeRead_FailsTheModuleByName()
+    {
+        var module = await Assemble("4.0.200", heldFloor: "4.0.150", headFloor: "4.0.201", tagExists: false);
+
+        module.Status.Should().Be(ModuleAssemblyStatus.Failed);
+        module.Error.Should().Contain("Widget/v4.3.1");
+    }
+
+    /// <summary>A sync declined for a floor names no release, so the installed commit stays.</summary>
+    [Fact]
+    public async Task ADeclinedSyncWhoseHeadIsAboveTheCandidate_LeavesTheInstalledCommitVerified()
+    {
+        var module = await Assemble("4.0.200", heldFloor: "4.0.150", headFloor: "4.0.201", gitSynced: true);
+
+        module.Status.Should().Be(ModuleAssemblyStatus.Materialized, module.Error ?? "");
         module.ResolvedCommit.Should().Be(InstalledCommit);
         module.Pin.Should().Be(MaterializationPin.ExactCommit);
         // What was written is the installed tree, not the refused head.
         Directory.EnumerateFiles(workRoot, "index.json", SearchOption.AllDirectories)
             .Select(File.ReadAllText).Should().ContainSingle()
             .Which.Should().Contain("4.0.100");
+    }
+
+    /// <summary>A head that declares no floor holds nothing: it is what the roll lands.</summary>
+    [Fact]
+    public async Task AHeadWithoutADeclaredFloor_IsVerifiedAtTheHead()
+    {
+        var module = await Assemble("4.0.200", heldFloor: "4.0.150", headFloor: "");
+
+        module.ResolvedCommit.Should().Be(HeadCommit);
     }
 
     /// <summary>A hold for another reason says nothing about the platform.</summary>
@@ -90,22 +123,27 @@ public sealed class ComboVerifiesAHeldPackageAtWhatTheRollLandsTest : IDisposabl
             new PackageManifest { Id = "Widget", Version = "4.3.1" }, verdict);
 
         PackagePlatformFloorGate.HeldFloorOf(sentence).Should().Be("4.0.150");
+        PackagePlatformFloorGate.HeldVersionOf(sentence).Should().Be("4.3.1");
+        PackagePlatformFloorGate.HeldVersionOf(sentence.Replace("4.3.1", "0a8ac47d9dee326f")).Should().BeNull();
+        PackagePlatformFloorGate.HeldVersionOf(null).Should().BeNull();
         PackagePlatformFloorGate.HeldFloorOf("held: 4.3.1 is kept by its sync source").Should().BeNull();
         PackagePlatformFloorGate.HeldFloorOf(null).Should().BeNull();
     }
 
     private async Task<ModuleAssembly> Assemble(
-        string? candidate, string? heldFloor, string headFloor, bool gitSynced = false)
+        string? candidate, string? heldFloor, string headFloor, bool gitSynced = false,
+        bool tagExists = true)
     {
         RepoSnapshot Tree(string gitRef, string? subdirectory)
         {
             var installed = gitRef == InstalledCommit;
+            var released = gitRef == "Widget/v4.3.1";
             var prefix = subdirectory is null ? "Widget/" : "";
-            return new RepoSnapshot(installed ? InstalledCommit : HeadCommit,
+            return new RepoSnapshot(installed ? InstalledCommit : released ? ReleasedCommit : HeadCommit,
             [
                 new RepoFile($"{prefix}index.json", $$"""
                     { "id": "Widget", "nodeType": "Space", "name": "Widget",
-                      "content": { "minMeshVersion": "{{(installed ? "4.0.100" : headFloor)}}" } }
+                      "content": { "minMeshVersion": "{{(installed ? "4.0.100" : released ? "4.0.150" : headFloor)}}" } }
                     """),
                 new RepoFile($"{prefix}{ModuleManifest.FileName}", $$"""
                     { "module": "Widget", "moduleVersion": "{{(installed ? InstalledVersion : "bbbbbbbbbbbbbbbb")}}", "version": "1.0.0", "files": {} }
@@ -114,7 +152,9 @@ public sealed class ComboVerifiesAHeldPackageAtWhatTheRollLandsTest : IDisposabl
         }
 
         var assembler = new InstanceComboAssembler(
-            (_, gitRef, subdirectory, _) => Observable.Return(Tree(gitRef, subdirectory)),
+            (_, gitRef, subdirectory, _) => !tagExists && gitRef.Contains("/v")
+                ? Observable.Throw<RepoSnapshot>(new InvalidOperationException("no such ref"))
+                : Observable.Return(Tree(gitRef, subdirectory)),
             IoPool.Unbounded,
             new ComboAssemblyOptions { DefaultSourceRepository = Repo, CandidatePlatform = candidate });
         var combo = new InstanceCombo

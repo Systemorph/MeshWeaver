@@ -214,10 +214,10 @@ public sealed class InstanceComboAssembler
     {
         public FetchSpec? Fetch { get; init; }
 
-        /// <summary>What stays installed when the head this plan fetches declares a platform floor the
-        /// candidate does NOT meet: the roll then holds the update, and the installed version is what
-        /// runs. Null for a plan that already names the installed content.</summary>
-        public ModulePlan? Installed { get; init; }
+        /// <summary>What the roll lands when the head this plan fetches declares a platform floor the
+        /// candidate does NOT meet: the release the hold names for a registry package, the installed
+        /// content for a git sync. Null for a plan that is not a guess at the head.</summary>
+        public ModulePlan? WhenHeadIsAbove { get; init; }
 
         public string ErrorStatus { get; init; } = ModuleAssemblyStatus.Failed;
         public string? Error { get; init; }
@@ -258,7 +258,7 @@ public sealed class InstanceComboAssembler
             {
                 Fetch = new FetchSpec(syncRepo, branch, subdirectory, FolderFilter: null,
                     MaterializationPin.Moving, RequireModuleVersionMatch: false),
-                Installed = PlanInstalled(module),
+                WhenHeadIsAbove = PlanInstalled(module),
             };
         }
 
@@ -274,6 +274,7 @@ public sealed class InstanceComboAssembler
             && PlatformFloor.Evaluate(heldFloor, options.CandidatePlatform).Kind
                 == PlatformFloorKind.Satisfied)
         {
+            var heldFolder = NullIfBlank(held.PackageId) ?? module.ModuleId;
             options.Output.WriteLine(
                 $"  {module.ModuleId}: update held for platform >= {heldFloor}; candidate "
                 + $"{options.CandidatePlatform} meets it, so the roll lands the source's newest — "
@@ -281,10 +282,19 @@ public sealed class InstanceComboAssembler
                 + $"{NullIfBlank(held.Version) ?? "(unversioned)"}.");
             return new ModulePlan(module)
             {
-                Fetch = new FetchSpec(heldRepo, HeadRef, Subdirectory: null,
-                    NullIfBlank(held.PackageId) ?? module.ModuleId,
+                Fetch = new FetchSpec(heldRepo, HeadRef, Subdirectory: null, heldFolder,
                     MaterializationPin.Moving, RequireModuleVersionMatch: false),
-                Installed = PlanInstalled(module),
+                // The registry serves the last PUBLISHED version, which the head can be ahead of:
+                // main's AI already asked for a newer platform while the registry still served the
+                // version the hold names. That release is what the roll lands then, not the installed
+                // one. A release tag that cannot be read fails the module by name, never a guess.
+                WhenHeadIsAbove = PackagePlatformFloorGate.HeldVersionOf(held.HeldUpdate) is { } heldVersion
+                    ? new ModulePlan(module)
+                    {
+                        Fetch = new FetchSpec(heldRepo, $"{heldFolder}/v{heldVersion}", Subdirectory: null,
+                            heldFolder, MaterializationPin.Moving, RequireModuleVersionMatch: false),
+                    }
+                    : PlanInstalled(module),
             };
         }
         return PlanInstalled(module);
@@ -429,9 +439,9 @@ public sealed class InstanceComboAssembler
                 .ToObservable().Concat().ToList()
                 .SelectMany(outcomes => ConfirmRetirement(
                         repositoryUrl, gitRef, subdirectory,
-                        outcomes.Where(o => !o.KeepsInstalled).ToImmutableList())
-                    .SelectMany(entries => MaterializeInstalled(
-                            [.. outcomes.Where(o => o.KeepsInstalled).Select(o => o.Plan.Installed!)],
+                        outcomes.Where(o => o.LandsInstead is null).ToImmutableList())
+                    .SelectMany(entries => MaterializeWhenHeadIsAbove(
+                            [.. outcomes.Select(o => o.LandsInstead).OfType<ModulePlan>()],
                             workRoot)
                         .Select(kept => entries.AddRange(kept)))))
             .Catch((Exception exception) =>
@@ -457,19 +467,20 @@ public sealed class InstanceComboAssembler
     }
 
     /// <summary>
-    /// Materialises the INSTALLED content of the modules whose newest version the candidate cannot
-    /// take. Terminates: an installed plan carries no <see cref="ModulePlan.Installed"/> of its own.
+    /// Materialises what the roll lands for the modules whose head the candidate cannot take.
+    /// Terminates: such a plan carries no <see cref="ModulePlan.WhenHeadIsAbove"/> of its own.
     /// </summary>
-    private IObservable<ImmutableList<ModuleAssembly>> MaterializeInstalled(
+    private IObservable<ImmutableList<ModuleAssembly>> MaterializeWhenHeadIsAbove(
         ImmutableList<ModulePlan> plans, string workRoot)
     {
         var refused = plans.Where(plan => plan.Fetch is null)
             .Select(plan => Entry(plan.Module) with { Status = plan.ErrorStatus, Error = plan.Error })
             .ToImmutableList();
-        return plans.Where(plan => plan.Fetch is not null)
-            .GroupBy(plan => (plan.Fetch!.RepositoryUrl, plan.Fetch.GitRef, plan.Fetch.Subdirectory))
+        return plans
+            .SelectMany(plan => plan.Fetch is { } spec ? new[] { (Plan: plan, Spec: spec) } : [])
+            .GroupBy(item => (item.Spec.RepositoryUrl, item.Spec.GitRef, item.Spec.Subdirectory))
             .Select(group => MaterializeGroup(group.Key.RepositoryUrl, group.Key.GitRef,
-                group.Key.Subdirectory, [.. group], workRoot))
+                group.Key.Subdirectory, [.. group.Select(item => item.Plan)], workRoot))
             .ToObservable().Concat().ToList()
             .Select(groups => refused.AddRange(groups.SelectMany(entries => entries)));
     }
@@ -503,9 +514,9 @@ public sealed class InstanceComboAssembler
     /// fetched tree — the one failure <see cref="ConfirmRetirement"/> re-examines.</summary>
     private sealed record ModuleOutcome(ModulePlan Plan, ModuleAssembly Entry, bool Absent)
     {
-        /// <summary>The fetched head is not what the roll would land, so nothing was written and
-        /// <see cref="ModulePlan.Installed"/> is materialised instead.</summary>
-        public bool KeepsInstalled { get; init; }
+        /// <summary>The plan for what the roll lands when the fetched head is not it: nothing was
+        /// written, and this is materialised instead. Null when the fetched tree is what lands.</summary>
+        public ModulePlan? LandsInstead { get; init; }
     }
 
     private IObservable<ModuleOutcome> MaterializeModule(
@@ -561,17 +572,17 @@ public sealed class InstanceComboAssembler
                     }, Absent: false));
 
                 // The head may have moved past the floor the hold recorded. A floor the candidate
-                // does not meet is held again on the roll, so the installed version is what runs.
-                if (plan.Installed is not null
+                // does not meet is not what the roll lands.
+                if (plan.WhenHeadIsAbove is { } instead
                     && PlatformFloor.Evaluate(DeclaredFloor(files), options.CandidatePlatform)
                         is { Kind: PlatformFloorKind.Held } unmet)
                 {
                     options.Output.WriteLine(
-                        $"  {plan.Module.ModuleId}: the newest version needs platform >= {unmet.Floor}, "
-                        + $"above candidate {options.CandidatePlatform}, so the roll keeps the installed "
-                        + "version — verified at that one.");
+                        $"  {plan.Module.ModuleId}: the head needs platform >= {unmet.Floor}, above candidate "
+                        + $"{options.CandidatePlatform}, so the roll does not land it — verified at "
+                        + $"'{instead.Fetch?.GitRef ?? "(no readable ref)"}' instead.");
                     return Observable.Return(
-                        new ModuleOutcome(plan, baseline, Absent: false) { KeepsInstalled = true });
+                        new ModuleOutcome(plan, baseline, Absent: false) { LandsInstead = instead });
                 }
 
                 var verdict = VerifyModuleVersion(plan, spec, files, baseline);

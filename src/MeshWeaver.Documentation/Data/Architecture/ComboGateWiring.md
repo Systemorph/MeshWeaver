@@ -1578,12 +1578,14 @@ Until 2026-12-22 only the first was read. Dependents were then composed at their
 dependencies at their old installed version, and one run reported nine modules Red for a mix that came
 from the composition.
 
-The newest version can itself declare a floor above the candidate, because the source moved on after
-the hold was recorded. The roll holds that version again, so the **installed** one is verified. The
-log names each choice.
+The head of the source can itself declare a floor above the candidate, because the source moved on
+after the hold was recorded. The roll does not land that head. A registry package is then verified at
+the **release the hold names**, which is what the registry served, and a git sync at the **installed**
+commit. The log names each choice. A release tag that cannot be read fails the module by name.
 
-What this does not cover: a dependent at its newest whose dependency stays held for that second reason
-is still composed, and its unmet `requires` still reads Red.
+What this does not cover: on a running instance, a dependent whose `requires` the loaded dependency does
+not meet is held at its installed version (`ModuleSyncDecision.DeclineUnmetRequirements`). The gate does
+not model that hold, so it still composes such a dependent at its newest and reads it Red.
 
 ## Known boundary: the combo moves
 
