@@ -367,6 +367,15 @@ names — the one the mesh runs — or is left out when none does, a Warning nam
 whose dependent has NO module to hold back (a content-only package) still refuses the whole set,
 exactly as above. Pinned by `ADependentWhoseFloorIsUnmetHoldsItselfBackNotTheWaveTest`.
 
+**The same holds when the dependency is not here at all.** A version check has nothing to compare then,
+so a dependent whose required package was installed, but whose module never landed, used to be proposed
+without it and failed to link at the next boot. `ModuleDependencyFloor.MissingOnLine` reports it, and the
+dependent stays on the generation the mesh runs until its whole dependency set is there: *"package 'X' is
+MISSING its module: no copy of 'Y' is landed here"*. A module the image ships, a content-only package and
+a package without an install record are not reported, and a content-only dependent never holds anything.
+**The way past a hold:** land the named package (install or update it), or uninstall the dependent. The
+mesh keeps running its present set meanwhile, and no other module waits.
+
 **Why the proposal, and not boot or the per-module landing.** The proposal is the one step that
 moves what the mesh runs (the rule at the top of this page), so it is the one place a set can be
 refused as a whole. A per-module landing would judge a half-landed wave — a dependent landing a
