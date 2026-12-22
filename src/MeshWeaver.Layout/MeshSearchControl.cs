@@ -513,6 +513,39 @@ public record MeshSearchControl()
     /// </summary>
     public object? DrillDownArea { get; init; }
 
+    /// <summary>
+    /// The link each result opens, as a template: <see cref="PathPlaceholder"/> stands for the result's
+    /// path, percent-encoded into ONE url segment — e.g. <c>/DataModelling/Explorer/Type/{path}</c> opens
+    /// every result inside the explorer instead of on the result's own page. Honoured by the List, Table
+    /// and Icons modes. Null keeps today's link, <c>/{path}</c>. Only a link within the portal is accepted
+    /// (<see cref="ResolveItemHref"/>), so a search never sends its reader to another site.
+    /// </summary>
+    public string? ItemHref { get; init; }
+
+    /// <summary>What <see cref="ItemHref"/> writes where the result's encoded path goes.</summary>
+    public const string PathPlaceholder = "{path}";
+
+    /// <summary>
+    /// The link of the result at <paramref name="path"/> under <paramref name="template"/>, or null when
+    /// there is no usable template and the result keeps its own link. Every client resolves through this
+    /// one function, because the template arrives over the wire: a template that names another site, or
+    /// carries no <see cref="PathPlaceholder"/>, is ignored rather than followed.
+    /// </summary>
+    /// <param name="template">The control's <see cref="ItemHref"/>.</param>
+    /// <param name="path">The path the result opens.</param>
+    /// <returns>The link, or null to keep <c>/{path}</c>.</returns>
+    public static string? ResolveItemHref(string? template, string path)
+        => IsItemHrefTemplate(template)
+            ? template!.Replace(PathPlaceholder, Uri.EscapeDataString(path), StringComparison.Ordinal)
+            : null;
+
+    // "/x" stays in the portal. "//host" and "/\host" are another site, and a browser drops tabs and
+    // line breaks from a url before reading it, so "/<tab>/host" is one too.
+    private static bool IsItemHrefTemplate(string? template)
+        => template is ['/', not '/', ..]
+           && template.Contains(PathPlaceholder, StringComparison.Ordinal)
+           && !template.Any(c => c == '\\' || char.IsControl(c));
+
     // Basic fluent methods
     /// <summary>Returns a copy with <paramref name="title"/> as its section title.</summary>
     /// <param name="title">The section title displayed inline with the search bar.</param>
@@ -710,4 +743,14 @@ public record MeshSearchControl()
     /// <summary>Returns a copy with a secondary drill-down affordance pointing to the <paramref name="area"/> sub-area of each result.</summary>
     /// <param name="area">The area name appended to <c>/{path}/{area}</c> for the drill-down link.</param>
     public MeshSearchControl WithDrillDownArea(string area) => this with { DrillDownArea = area };
+
+    /// <summary>Returns a copy whose results open the link built from <paramref name="template"/> (<see cref="ItemHref"/>).</summary>
+    /// <param name="template">A link within the portal holding <see cref="PathPlaceholder"/>, e.g. <c>/DataModelling/Explorer/Type/{path}</c>.</param>
+    /// <exception cref="ArgumentException">The template leaves the portal or has no placeholder.</exception>
+    public MeshSearchControl WithItemHref(string template)
+        => IsItemHrefTemplate(template)
+            ? this with { ItemHref = template }
+            : throw new ArgumentException(
+                $"An item link must start with a single '/' and contain {PathPlaceholder}; '{template}' does not.",
+                nameof(template));
 }

@@ -198,6 +198,21 @@ client navigates to `href` immediately — without waiting for anything the acti
 | `NavigateToHref` | at the click, before anything is sent | plain links styled as buttons |
 | `NavigateOnAccepted` | on the owner's acceptance; a refused click stays on the page and says why | "do X, then show me X happening" — approve → the run's live progress |
 
+## Where the status is shown
+
+The status line, progress bar, Cancel and outcome appear **beside** the button. In a toolbar a long
+line there pushes the other buttons aside, so a bulk action can ask for a line of its own **under
+the button's row**:
+
+```csharp
+Controls.Button("Approve selected")
+    .WithClickAction(ApproveSelected)
+    .WithStatusPlacement(ButtonStatusPlacement.Below);
+```
+
+It is set on the button and not on the click context, because the layout has to reserve the place
+before the first click. A button that says nothing keeps `Beside`.
+
 ## Opening in a new tab
 
 `ButtonControl.WithOpenInNewTab()` sets `OpenInNewTab` and makes `NavigateToHref` open in a **new

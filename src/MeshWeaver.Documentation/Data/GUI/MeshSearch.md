@@ -188,6 +188,24 @@ loaded from the hit's own hub (`MeshNodeCardControl.ActionArea`). The area sits 
 navigation link, because it holds buttons. An `itemArea`, when one is set too, wins: it already owns
 the whole card.
 
+### Results that open somewhere else
+
+A result opens its own page, `/{path}`. When the results belong to a browser of their own (a data
+model explorer, a review queue), give the link as a template:
+
+```csharp
+Controls.MeshSearch
+    .WithHiddenQuery("nodeType:NodeType partitions:all")
+    .WithRenderMode(MeshSearchRenderMode.List)
+    .WithItemHref("/DataModelling/Explorer/Type/{path}")
+```
+
+`{path}` is the result's path percent-encoded into one url segment (`Acme/Order` becomes
+`Acme%2FOrder`). The List, Table and Icons modes honour it. Only a link within the portal is
+accepted: `WithItemHref` throws for a template that starts with anything but a single `/` or has no
+`{path}`, and a client ignores such a template that reached it another way. Clients resolve it with
+`MeshSearchControl.ResolveItemHref`.
+
 Refine with any `With…` of the control (`WithCreateNodeType`/`WithCreateNamespace` for the "+",
 `WithMaxColumns` for a grid). A view that has to COMPUTE something across the set (a total, a KPI)
 computes it beside the catalog, never instead of it.
