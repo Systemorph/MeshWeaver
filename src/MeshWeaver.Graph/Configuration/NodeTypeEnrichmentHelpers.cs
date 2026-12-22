@@ -2870,6 +2870,10 @@ internal static class NodeTypeEnrichmentHelpers
                             onNewerBuildPublished: meshHub.ServiceProvider
                                 .GetService<MeshWeaver.Mesh.Services.IMeshContentTypeRegistry>() is { } contentTypes
                                 ? mvid => contentTypes.NoteNewerBuildPublished(nodeType, mvid)
+                                : null,
+                            onSourceAhead: meshHub.ServiceProvider
+                                .GetService<MeshWeaver.Mesh.Services.IMeshContentTypeRegistry>() is { } registry
+                                ? (mvid, ahead) => registry.NoteSourceAhead(nodeType, mvid, ahead)
                                 : null));
                     }
                     catch (Exception ex)
@@ -2881,6 +2885,17 @@ internal static class NodeTypeEnrichmentHelpers
                 });
         return bound with { HubConfiguration = withWatcher };
     }
+
+    /// <summary>
+    /// Whether the live source of a NodeType is KNOWN to have moved past the build its record names.
+    /// <see cref="NodeTypeDefinition.IsDirty"/> alone is not that: it also reads true when the
+    /// build's own source snapshot was never recorded, which compares nothing. A
+    /// <see cref="BuildProvenance.StaleAdopted"/> build has no snapshot either, but only because the
+    /// adoption established that the source is ahead of it.
+    /// </summary>
+    internal static bool IsSourceAheadOfBuild(NodeTypeDefinition definition) =>
+        definition.BuildProvenance == BuildProvenance.StaleAdopted
+        || (definition.CompiledSources is { Count: > 0 } && definition.IsDirty);
 
     /// <summary>
     /// Watcher core of <see cref="WithStaleAssemblySelfHeal"/>, split out so the firing contract is
@@ -2906,7 +2921,8 @@ internal static class NodeTypeEnrichmentHelpers
         NodeTypeCompilationHelpers.BuildGuards? guards = null,
         bool autoRecycle = false,
         string? boundAssemblyMvid = null,
-        Action<string?>? onNewerBuildPublished = null)
+        Action<string?>? onNewerBuildPublished = null,
+        Action<string?, bool>? onSourceAhead = null)
         // 🚨 ContentAs, never `is NodeTypeDefinition` (#1669): the type node reaches this stream
         // in UN-MATERIALIZED JSON shape whenever the publication just crossed a sync stream — the
         // normal shape for exactly the emission this watcher exists to catch. A CLR type test is
@@ -2920,6 +2936,13 @@ internal static class NodeTypeEnrichmentHelpers
             // (a second ContentAs would also duplicate its degraded-content warning logs).
             .Select(t => (Node: t,
                 Def: t?.ContentAs<NodeTypeDefinition>(instanceHub.JsonSerializerOptions, logger)))
+            // 🚨 The source moves BEFORE a build is published, and a write may land in between
+            // (MeshWeaver#9604): every emission says whether the recorded build is behind it.
+            .Do(x =>
+            {
+                if (x.Def is { } recorded)
+                    onSourceAhead?.Invoke(recorded.LatestAssemblyMvid, IsSourceAheadOfBuild(recorded));
+            })
             // 🚨 EITHER identity may differ, and the second one is the whole of #2471. A PATH is a
             // store key — (nodeTypePath, LastCompiledVersion), resolved per pod through a local
             // cache — so a republication at the SAME key with different bytes is invisible to the

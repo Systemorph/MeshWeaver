@@ -463,6 +463,61 @@ public class MeshContentTypeRegistryTest
     }
 
     /// <summary>
+    /// MeshWeaver#9604: the source moves before any newer build is published. While the record says
+    /// so the held build is behind it, and the mark goes away when the record says it is not. The
+    /// record of ANOTHER build, or of none, says nothing about the held one.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public void ASourceAheadOfTheHeldBuild_MarksIt_UntilTheRecordSaysOtherwise()
+    {
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
+        var registry = new MeshContentTypeRegistry();
+        var article = EmitTypeWithProperty("SST_SourceAhead", "Article", "Title");
+        var held = article.Assembly.ManifestModule.ModuleVersionId.ToString("N");
+        registry.Register(article, "SST/Article");
+
+        registry.NoteSourceAhead("SST/Article", "0123456789abcdef0123456789abcdef", ahead: true);
+        registry.NoteSourceAhead("SST/Article", null, ahead: true);
+        registry.IsSuperseded(article).Should().BeFalse("neither record describes the held build");
+
+        registry.NoteSourceAhead("SST/Article", held, ahead: true);
+        registry.IsSuperseded(article).Should().BeTrue();
+        registry.TryRecoverForNodeType(
+                "SST/Article",
+                JsonSerializer.Deserialize<JsonElement>("""{"Title":"t","abstract":"a"}"""),
+                JsonSerializerOptions.Default)
+            .Should().BeNull("the moved source may have added the member");
+
+        registry.NoteSourceAhead("SST/Article", held, ahead: false);
+        registry.IsSuperseded(article).Should().BeFalse("the held build matches its source again");
+    }
+
+    /// <summary>
+    /// A package update holds the content types under its root, and only those, for as long as it
+    /// runs: also a type that registers while it runs, and until the LAST nested hold ends.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public void AnUpdateInFlight_HoldsTheTypesUnderItsRoot_AndNoOthers()
+    {
+        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
+        var registry = new MeshContentTypeRegistry();
+        var sibling = EmitTypeWithProperty("SST_HoldSibling", "Sibling", "Title");
+        registry.Register(sibling, "PkgOther/Article");
+
+        var outer = registry.HoldForUpdate("Pkg");
+        var inner = registry.HoldForUpdate("Pkg");
+        var article = EmitTypeWithProperty("SST_HoldLate", "Article", "Title");
+        registry.Register(article, "Pkg/Article");
+
+        registry.IsSuperseded(article).Should().BeTrue("it registered under the root while the update runs");
+        registry.IsSuperseded(sibling).Should().BeFalse("a name that merely starts alike is another root");
+        inner.Dispose();
+        registry.IsSuperseded(article).Should().BeTrue("the outer update still runs");
+        outer.Dispose();
+        registry.IsSuperseded(article).Should().BeFalse("no update runs");
+    }
+
+    /// <summary>
     /// Review of #9632: the refusal is decided BEFORE binding, so content that would ALSO fail to
     /// bind is still refused with the warning that names the members. Before, a bind that threw
     /// returned null with nothing logged, and the converter, reading "superseded and lossy" as
