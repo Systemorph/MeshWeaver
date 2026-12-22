@@ -61,8 +61,13 @@ public class ADrainingSiloPlacesNewHubsElsewhereTest(TwoSiloCacheUpdateFixture f
     {
         var hub = silo.GetRequiredService<IMessageHub>().NodeOperationIssuingHub();
         var access = silo.GetRequiredService<AccessService>();
+        // Every node here is up on this silo. Its hub must be GONE before the ping: the recycle's own read can
+        // be answered while the old activation still winds down, and that one refuses the ping.
+        var old = silo.GetRequiredService<IMessageHub>().GetHostedHub(new Address(path), HostedHubCreation.Never);
+        Assert.NotNull(old);
         await access.RunAsSystem(() => hub.RecycleNode(path, reason: "test: re-place the hub"))
             .DefaultIfEmpty().LastAsync().Timeout(TestTimeouts.CrossSilo).Await(ct);
+        await old.DisposalCompleted.DefaultIfEmpty().LastAsync().Timeout(TestTimeouts.CrossSilo).Await(ct);
         await access.RunAsSystem(() => hub.Observe(new PingRequest(), o => o.WithTarget(new Address(path))))
             .Should().Within(TestTimeouts.CrossSilo)
             .Emit($"{path} answers after its recycle", ct);

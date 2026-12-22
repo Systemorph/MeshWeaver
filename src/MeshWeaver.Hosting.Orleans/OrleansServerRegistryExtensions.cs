@@ -154,6 +154,8 @@ public static class OrleansServerRegistryExtensions
             // #9479: a draining silo places new per-node hubs on a silo that stays. Replaces Orleans'
             // prefer-local director in THIS process only, which is what makes it safe in a cluster of
             // two builds — see the class remarks.
+            // The signal is the mesh's own singleton; a silo built without the mesh services gets an idle one.
+            services.TryAddSingleton<HostDrainSignal>();
             services.AddKeyedSingleton<global::Orleans.Runtime.Placement.IPlacementDirector, DrainAwarePreferLocalPlacementDirector>(
                 typeof(global::Orleans.Runtime.PreferLocalPlacement));
             // 🚨 Issue #5037. Placing a [StatelessWorker] (routing/default above all) must never wait
