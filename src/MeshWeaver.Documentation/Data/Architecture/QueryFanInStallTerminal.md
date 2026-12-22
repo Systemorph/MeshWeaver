@@ -791,6 +791,23 @@ where the cause is.
 queued items at the first tick read, 14:28Z. Whether the 1,000-item threshold is the right line: it
 separates every reading above, but it is not calibrated against a larger sample.
 
+## The warning names the I/O pools that had work queued (2026-12-22, Plugins#8116)
+
+A provider that does not answer inside the bound is either slow in the database or still waiting for a
+slot on an I/O pool such as `pg-read:Postgres`. The stall warning could not tell the two apart. It now
+ends with the reading `IoPoolQueueReport.Describe` takes when the terminal runs, in one of three forms:
+
+| the warning says | what it means |
+|---|---|
+| `I/O pools with work queued at that moment: pg-read:Postgres(cap 16) 40 waiting, 16 in flight …` | that pool had a queue when the bound elapsed. It is a lead: the provider's own leaf may be one of the 40, or not |
+| `no I/O pool had work queued at that instant …` | nothing was waiting for a slot at that instant. Look at the statement, not at a cap |
+| `I/O pool queueing was not measured …` | the query runs without a hub, so nothing was asked |
+
+It is a reading of one instant. A leaf that waited for most of the bound and got its slot just before is
+not in it. Covering the whole window would need a snapshot of every pool when each query is armed, and
+every healthy query would pay for it. Only an accepted terminal takes the reading. The exception and its
+message are unchanged. Pinned by `AStalledQueryNamesTheQueuedPoolTest`.
+
 ## The flood was the teardown watchdog (2026-12-10, #8827, #8828)
 
 Two shapes on the public instance on one day. One was a flood that the platform caused itself. The
