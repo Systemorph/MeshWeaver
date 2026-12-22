@@ -47,7 +47,7 @@ public class ADependentWhoseFloorIsUnmetHoldsItselfBackNotTheWaveTest : IDisposa
         GC.SuppressFinalize(this);
     }
 
-    private static PackageManifest Record(string id, string module, params string[] requires) => new()
+    private static PackageManifest Record(string id, string? module, params string[] requires) => new()
     {
         Id = id,
         Name = id,
@@ -137,6 +137,58 @@ public class ADependentWhoseFloorIsUnmetHoldsItselfBackNotTheWaveTest : IDisposa
         proposed.Generations.Keys.Should().Contain([AiModule, AnthropicModule]);
         proposed.Generations.Keys.Should().NotContain(OpenAiModule,
             "no generation of it is proposed yet, and the new one must not reach a boot below its floor");
+    }
+
+    /// <summary>
+    /// A new version needs a module that is installed and never landed: the previous set stays for it, whole, the log
+    /// names the missing package, and the rest of the wave moves. Once the dependency lands both arrive together.
+    /// </summary>
+    [Fact]
+    public async Task ADependentWhoseDependencyIsMissing_KeepsThePreviousSet_UntilTheWholeSetIsThere()
+    {
+        const string Wire = "MeshWeaver.Probe.Wire";
+        using var landing = new ModuleLandingService(baseDirectory: root);
+        await Land(landing, OpenAiModule, "OpenAI", "4.0.13");
+        await Land(landing, AnthropicModule, "Anthropic", "4.0.13");
+        var running = await Written(landing);
+
+        await Land(landing, OpenAiModule, "OpenAI", "4.0.14");
+        await Land(landing, AnthropicModule, "Anthropic", "4.0.14");
+        var openAi = Record("OpenAI", OpenAiModule, "Wire@^1.0.0");
+        var records = new[] { Record("Wire", Wire), openAi, Record("Anthropic", AnthropicModule) };
+        var proposed = await Written(landing, records);
+        proposed.Generations[OpenAiModule].Should().Be(running.Generations[OpenAiModule],
+            "its dependency set is not whole, so the mesh keeps the generation it runs");
+        proposed.Generations[AnthropicModule].Should().NotBe(running.Generations[AnthropicModule], "the other module moves");
+
+        var missing = ModuleDependencyFloor.MissingOnLine(records, ModuleActivationSidecar.Read(root), null, _ => false)
+            .Should().ContainSingle().Subject;
+        missing.Describe().Should().Contain("'OpenAI'").And.Contain("package 'Wire' is MISSING").And.Contain(Wire);
+        missing.DependentModule.Should().Be(OpenAiModule);
+
+        await Land(landing, Wire, "Wire", "1.0.0");
+        var whole = await Written(landing, records);
+        whole.Generations.Keys.Should().Contain(Wire);
+        whole.Generations[OpenAiModule].Should().NotBe(running.Generations[OpenAiModule], "the whole set is there, so all of it moves");
+    }
+
+    /// <summary>What must keep passing: a dependency the image ships, one that is content only, and one nobody installed.</summary>
+    [Fact]
+    public async Task ADependencyThatIsNoLandedModule_HoldsNothingBack()
+    {
+        using var landing = new ModuleLandingService(baseDirectory: root);
+        await Land(landing, OpenAiModule, "OpenAI", "4.0.14");
+        var shipped = typeof(ModuleLandingService).Assembly.GetName().Name!;
+        var records = new[]
+        {
+            Record("Catalog", shipped), Record("Guides", null),
+            Record("OpenAI", OpenAiModule, "Catalog@^1.0.0", "Guides@^1.0.0", "Nobody@^1.0.0"),
+            Record("Course", null, "Absent@^1.0.0"), Record("Absent", "MeshWeaver.Probe.Absent"),
+        };
+        var proposed = await Written(landing, records);
+        proposed.Generations.Keys.Should().Contain(OpenAiModule);
+        ModuleDependencyFloor.MissingOnLine(records, ModuleActivationSidecar.Read(root), null, name => name == shipped)
+            .Should().BeEmpty("only an installed module that is nowhere is missing, and a content-only dependent has nothing to hold");
     }
 
     [Fact]

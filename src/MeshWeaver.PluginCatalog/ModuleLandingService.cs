@@ -1027,6 +1027,9 @@ public sealed class ModuleLandingService : IDisposable
     /// starts one for this generation instead of sharing it.</summary>
     private void MarkServedActivationStale() => Interlocked.Increment(ref servedGeneration);
 
+    // The image's own modules/ folder or app closure, never the landed tree.
+    private static bool ShippedWithImage(string module) => File.Exists(MeshBuilder.ResolveModulePath(module + ".dll", null));
+
     /// <summary>
     /// Proposes the module set the deployment's activation record now describes — the coordination
     /// step that ENDS a landing wave (#3395), and the only thing that moves what the mesh runs.
@@ -1086,7 +1089,10 @@ public sealed class ModuleLandingService : IDisposable
             // 🚨 #6067 — a set in which a declared dependency floor is not met is not a set any
             // replica may boot onto: the dependent's code calls into a dependency build that does
             // not have what it needs, and fails at RUN time with nothing pointing back here.
-            var unmet = ModuleDependencyFloor.Unmet(installed ?? [], landed);
+            // …and neither is a set that carries a module without a module it requires: the dependent and its
+            // whole dependency set move together, or the dependent stays on the generation the mesh runs.
+            var unmet = ModuleDependencyFloor.Unmet(installed ?? [], landed)
+                .AddRange(ModuleDependencyFloor.MissingOnLine(installed ?? [], landed, BundleLine.RunningLine(null), ShippedWithImage));
             var holdBack = ImmutableList<string>.Empty;
             var transitive = ImmutableList<(string Module, string Dependent)>.Empty;
             var identity = platform();
