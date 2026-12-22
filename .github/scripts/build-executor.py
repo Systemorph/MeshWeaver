@@ -482,6 +482,17 @@ def is_trunk(i: Inputs) -> bool:
     return i.event in TRUNK_EVENTS and i.ref_name == i.default_branch
 
 
+def publishes_on_line_channel(i: Inputs, executor: str = HOST) -> str:
+    """Why this run must not be sent to the build queue, or ''. A run of a main branch PUBLISHES, and only `latest`
+    publishes: queued on a delivery line's channel it would end green and publish nothing. Dropping the channel instead
+    would queue it on `latest`, whose host may build another major. So it is not sent, and stays on Actions. A shadow
+    run (`host-forced`) publishes nothing and is unaffected. Pure."""
+    if not is_trunk(i) or executor == HOST_FORCED or i.channel == "latest":
+        return ""
+    return (f"a publishing run of {i.ref_name} never carries a line channel (its line's is '{i.channel}', and only "
+            f"'latest' publishes)")
+
+
 def request_body(i: Inputs, executor: str = HOST) -> dict:
     """The `build-request` — the shape `BuildRequest.Parse` reads (Hosting/Build/Source/BuildEvents.cs).
 
@@ -500,6 +511,8 @@ def request_body(i: Inputs, executor: str = HOST) -> dict:
         ref = {"kind": "branch", "name": i.ref_name}
     body = {"event": "build-request", "repo": i.repo.split("/")[-1], "sha": i.sha, "ref": ref,
             "isTrunk": is_trunk(i), "runId": i.run_id, "runUrl": i.run_url, "runAttempt": i.run_attempt}
+    if refusal := publishes_on_line_channel(i, executor):
+        raise BadInput(refusal)
     # the channel the run is FOR — carried only off latest, so a latest request is byte-for-byte what it was
     if i.channel != "latest":
         body["channel"] = i.channel
@@ -511,6 +524,15 @@ def request_body(i: Inputs, executor: str = HOST) -> dict:
         body["labels"] = i.labels
     body["executor"] = executor
     return body
+
+
+def refusal_reason(text: str) -> str:
+    """`: <reason>` from an inbox's `{"error": "…"}` answer, on one line and bounded; '' when it gave none. Pure."""
+    try:
+        reason = json.loads(text).get("error")
+    except (ValueError, AttributeError):
+        return ""
+    return ": " + " ".join(reason.split())[:300] if isinstance(reason, str) and reason.strip() else ""
 
 
 def sign(secret: str, payload: bytes) -> str:
@@ -580,6 +602,8 @@ def _decide_on_channel(i: Inputs, get: Get, post: Post, routing: Optional[Routin
         return actions("the build queue names no executor (an instance older than H7)")
     if not isinstance(executor, str) or executor.strip().lower() != HOST:
         return actions(f"the instance executes {repo_name} on {executor!s:.40}", warn=False)
+    if refusal := publishes_on_line_channel(i):
+        return actions(refusal)
     # 🚨 A NON-LATEST CHANNEL is queued only where the instance routes the request's channel (review of #7153: an
     # instance that does not queues it on latest, and the follower waits on a run of another channel).
     if unroutable := channel_unroutable(i, answer):
@@ -596,7 +620,7 @@ def _decide_on_channel(i: Inputs, get: Get, post: Post, routing: Optional[Routin
     status, text = post(i.queue_url, payload, {"Content-Type": "application/json", "X-Hub-Signature-256": sign(i.secret, payload),
                                                "User-Agent": "meshweaver-build-executor"})
     if not 200 <= status < 300:
-        return actions(f"the build-request was not accepted ({'transport: ' + text if status == 0 else f'HTTP {status}'})")
+        return actions(f"the build-request was not accepted ({'transport: ' + text if status == 0 else f'HTTP {status}{refusal_reason(text)}'})")
     try:
         verdict = json.loads(text).get("signature") if text.strip() else None
     except (ValueError, AttributeError):
@@ -783,7 +807,10 @@ def _http_post(url: str, payload: bytes, headers: dict) -> tuple[int, str]:
         with _OPENER.open(req, timeout=POST_TIMEOUT_SECONDS) as r:
             return r.status, r.read(65536).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
-        return e.code, ""
+        try:
+            return e.code, e.read(65536).decode("utf-8", "replace")   # the inbox's own reason (`{"error": …}`)
+        except (http.client.HTTPException, OSError, ValueError):
+            return e.code, ""
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         # a truncated chunked body (IncompleteRead) is a transport failure too — `actions`, never a crash
         return 0, type(e).__name__
@@ -1345,6 +1372,26 @@ def self_test() -> int:
     d = decide(L(stages_file=stages), served_q, ok_post)
     check("line-route/... and is host on a served line channel, its live page under the channel's node id",
           d.executor == HOST and d.page_url.endswith("a" * 40 + "-latest3") and d.fallbacks == {}, (d.executor, d.page_url))
+    # a publishing run of a main branch never carries a line channel: not sent at all, on Actions, said
+    trunk = dict(stages_file=stages, event="push", ref_name="main3", default_branch="main3", pr=None, base_ref="")
+    calls.clear()
+    d = decide(L(**trunk), served_q, ok_post)
+    check("line-route/a PUBLISHING trunk run on a line channel is never sent: Actions carries it, said by stage",
+          d.executor == ACTIONS and not any(c[0] == "POST" for c in calls) and "never carries a line channel" in d.why
+          and set(d.fallbacks) == {"compile-check", "gate"}, (d.executor, d.why, calls))
+    try:
+        request_body(with_(event="push", ref_name="main", pr=None, channel="latest4"))
+        check("line-route/request_body refuses to build that request", False)
+    except BadInput as e:
+        check("line-route/request_body refuses to build that request", "never carries a line channel" in str(e), str(e))
+    shadow = request_body(with_(event="push", ref_name="main", pr=None, channel="latest4"), HOST_FORCED)
+    check("line-route/negative control: a SHADOW trunk run keeps its line channel", shadow["isTrunk"] and shadow["channel"] == "latest4", shadow)
+    calls.clear()
+    d = decide(L(**{**trunk, "lines_file": ""}), host_q, ok_post)
+    check("line-route/negative control: a publishing trunk run on `latest` is queued as before, naming no channel",
+          d.executor == HOST and any(c[0] == "POST" for c in calls), (d.executor, d.why))
+    d = decide(L(**{**trunk, "lines_file": ""}), host_q, post_answer(422, {"error": "Not admitted: because"}))
+    check("answer/a refused request names the inbox's reason", d.executor == ACTIONS and "HTTP 422: Not admitted: because" in d.why, d.why)
     d = decide(with_(stages_file=stages), host_q, ok_post)
     check("line-route/negative control: a latest run needs no channelServed (an instance of before is unchanged)", d.executor == HOST, d)
     # review of #8418: the FORCED path exempts `latest` too — a line whose host channel is latest keeps its honoured
@@ -1448,7 +1495,8 @@ def self_test() -> int:
     check("line/the caller's CHANNEL never overrides the declared line's",
           decide(with_(repo="Systemorph/MeshWeaver", lines_file=lines_file, base_ref="main3", channel="latest"), routes_q, ok_post).channel == "latest3")
     d = decide(with_(repo="Systemorph/MeshWeaver", lines_file=lines_file, event="push", ref_name="main", pr=None), routes_q, ok_post)
-    check("line/a trunk push on main runs on its own line's channel", d.channel == "latest4" and d.executor == HOST, d)
+    check("line/a publishing trunk push on main is decided for its line and stays on Actions: only latest publishes",
+          d.channel == "latest4" and d.executor == ACTIONS and "never carries a line channel" in d.why, d)
     d = decide(with_(repo="Systemorph/MeshWeaver", lines_file=lines_file, event="push", ref_name="feat/y", pr=None), routes_q, ok_post)
     check("line/a push to a non-line branch keeps its channel and stays on actions (never red)",
           d.channel == "latest" and d.executor == ACTIONS, d)
