@@ -321,7 +321,7 @@ def main() -> int:
     failures, notices = check(Path(args.root).resolve(), args.org, args.paths,
                               github_lookup(token, args.api.rstrip("/")))
     for n in notices:
-        print(f"::notice title=check-archived-repo-refs: not checked::{n}")
+        print(f"::notice title=Archived check could not read this::{n}")
     for f in failures:
         print(f"::error::{f}")
     print(f"check-archived-repo-refs: {len(failures)} failure(s), {len(notices)} unreadable reference(s)"

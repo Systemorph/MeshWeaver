@@ -59,7 +59,10 @@ def check(props: Path, closures: list[Path]) -> tuple[list[str], int]:
     """(findings, the number of pinned packages compared over all closures)."""
     findings: list[str] = []
     compared = 0
-    pins = read_pins(props)
+    try:
+        pins = read_pins(props)
+    except (OSError, ET.ParseError) as error:
+        return [f"{props} is not a readable props file ({error})"], 0
     if not pins:
         return [f"{props} declares no central pin — nothing could be compared"], 0
     if not closures:
@@ -128,6 +131,8 @@ def self_test() -> int:
         broken = Path(tmp) / "broken.deps.json"
         broken.write_text("{")
         expect("not a readable" in check(props, [broken])[0][0], "reds: an unreadable closure")
+        expect("not a readable" in check(broken, [])[0][0], "reds: a props file that is not XML")
+        expect("not a readable" in check(Path(tmp) / "absent.props", [])[0][0], "reds: a props file that is missing")
     print("self-test:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
