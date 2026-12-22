@@ -952,6 +952,16 @@ public sealed class ModuleLandingService : IDisposable
     /// to fail that write. Null in production.</summary>
     internal Func<MeshNode, MeshNode>? OwnerPromoteSeam { get; init; }
 
+    /// <summary>Seam for the lost-retry pin (InternalsVisibleTo): runs on the owner watcher's own turn,
+    /// right after it issued a promotion write — a test holds the turn there until the write's failure
+    /// has been reported, so the failure precedes the end of the watcher's subscribe. Null in
+    /// production.</summary>
+    internal Action? OwnerPromotionIssuedSeam { get; init; }
+
+    /// <summary>Seam for the lost-retry pin (InternalsVisibleTo): runs right after the owner reported a
+    /// failed promotion write to its watcher. Null in production.</summary>
+    internal Action? OwnerPromotionFailureReportedSeam { get; init; }
+
     /// <summary>One derivation of the list, when it was taken, and the local-write generation it
     /// was taken in (a snapshot from before this process's latest write is never served).</summary>
     private sealed record ServedActivation(ModuleActivationList List, DateTimeOffset ReadAt, long Generation);
