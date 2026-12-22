@@ -123,7 +123,7 @@ public class NuGetAssemblyResolverTest
 
         // Both authentication modes the portal uses: Managed Identity, and Active Directory Default
         // (Azure.Identity's DefaultAzureCredential — AKS workload identity) with the identity's
-        // client id as User Id, the shape of the ESL Office connection string.
+        // client id as User Id, the shape of an Azure SQL connection string.
         const string source = """
             public static class SqlProbe
             {
@@ -156,11 +156,11 @@ public class NuGetAssemblyResolverTest
             var probe = context.LoadFromStream(image).GetType("SqlProbe")!;
             var run = probe.GetMethod("Run")!;
             ((string)run.Invoke(null, [
-                    "Server=tcp:sql.invalid,1433;Database=ESLOffice;"
+                    "Server=tcp:sql.invalid,1433;Database=Widgets;"
                     + "Authentication=Active Directory Managed Identity;Encrypt=True"])!)
                 .Should().Be("tcp:sql.invalid,1433|ActiveDirectoryManagedIdentity|Closed");
             ((string)run.Invoke(null, [
-                    "Server=tcp:sql.invalid,1433;Database=ESLOffice;Authentication=Active Directory Default;"
+                    "Server=tcp:sql.invalid,1433;Database=Widgets;Authentication=Active Directory Default;"
                     + "User Id=00000000-0000-0000-0000-000000000000;Encrypt=True;"])!)
                 .Should().Be("tcp:sql.invalid,1433|ActiveDirectoryDefault|Closed");
             var loadedSqlClient = context.Assemblies.Single(a => a.GetName().Name == "Microsoft.Data.SqlClient");

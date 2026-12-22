@@ -7,7 +7,7 @@ namespace MeshWeaver.Graph.Test;
 /// <summary>
 /// <c>$Model/{Id}</c> on a NodeType: the Id names a type of the instance model, or — the NodeType's own
 /// name, which is how a caller holding only the type node addresses it (the data model explorer's Table
-/// tab: <c>Esl/…/DirCarrier</c>, whose content type is <c>EslOfficeCarrier</c>) — its content type. It
+/// tab: <c>Widgets/…/Supplier</c>, whose content type is <c>WidgetSupplier</c>) — its content type. It
 /// read "Type not found" for every type whose content type is named differently.
 /// </summary>
 public class NodeTypeModelTypeResolutionTest
@@ -34,9 +34,9 @@ public class NodeTypeModelTypeResolutionTest
     [Fact]
     public void TheOwnName_ResolvesToTheContentType_CaseInsensitively()
     {
-        NodeTypeDataModelAreas.ResolveModelType(Model(), "DirCarrier", "Esl/EslOffice/Model/DirCarrier")!.Type
+        NodeTypeDataModelAreas.ResolveModelType(Model(), "Supplier", "Widgets/Office/Model/Supplier")!.Type
             .Should().Be(typeof(Carrier));
-        NodeTypeDataModelAreas.ResolveModelType(Model(), "dircarrier", "Esl/EslOffice/Model/DirCarrier")!.Type
+        NodeTypeDataModelAreas.ResolveModelType(Model(), "supplier", "Widgets/Office/Model/Supplier")!.Type
             .Should().Be(typeof(Carrier), "a URL segment's casing carries no meaning");
     }
 
@@ -49,6 +49,6 @@ public class NodeTypeModelTypeResolutionTest
 
     [Fact]
     public void AnyOtherName_IsNotFound()
-        => NodeTypeDataModelAreas.ResolveModelType(Model(), "Gadget", "Esl/EslOffice/Model/DirCarrier")
+        => NodeTypeDataModelAreas.ResolveModelType(Model(), "Gadget", "Widgets/Office/Model/Supplier")
             .Should().BeNull();
 }

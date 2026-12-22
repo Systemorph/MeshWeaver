@@ -7,7 +7,7 @@ namespace MeshWeaver.Graph.Test;
 /// The provenance line's segments align their label and value at the TOP, never the centre (2026-12-05: "why is
 /// 'type' not vertically aligned"). A <c>Label</c> renders a paragraph with a 16px bottom margin — a 36px box —
 /// while the type value is a <c>Link</c> of 20px, so a centred segment dropped "Markdown" 8px below "Type:".
-/// Measured on partnerre.meshweaver.cloud/PlatformGuide/DeploymentGuide: text tops 195 / 203 centred, 195 / 195
+/// Measured on a client instance's deployment guide page: text tops 195 / 203 centred, 195 / 195
 /// top-aligned. Created and Updated pair two Labels and were level either way.
 /// </summary>
 public class MetaRowAlignmentTest

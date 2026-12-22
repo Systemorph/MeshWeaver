@@ -16,7 +16,7 @@ activities instead, and its record states no grants.
 "accessGrants": [
   { "scope": "/",   "role": "Underwriter", "to": { "allMembers": true } },
   { "scope": "/",   "role": "Underwriter", "to": { "user": "rbuergi" } },
-  { "scope": "Esl", "role": "AvpEsl",      "to": { "group": "EslTeam/EslTeam" } }
+  { "scope": "Widgets", "role": "AvpPricing",      "to": { "group": "WidgetTeam/WidgetTeam" } }
 ]
 ```
 

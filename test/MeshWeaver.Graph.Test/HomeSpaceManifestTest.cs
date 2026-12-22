@@ -123,12 +123,12 @@ public class HomeSpaceManifestTest
     {
         var roots = new[]
         {
-            new MeshNode("Esl"), new MeshNode("Doc"), new MeshNode("Ops"), new MeshNode("Plugins"),
+            new MeshNode("Acme"), new MeshNode("Doc"), new MeshNode("Ops"), new MeshNode("Plugins"),
             new MeshNode("Agent"), new MeshNode("skill"), new MeshNode("Provider"), new MeshNode("Admin"),
         };
 
         RefreshSpacePathsLogonAction.SpacePathsFrom(roots, Owner)
-            .Should().Equal(["Esl"], "a space is a place people work together; platform partitions are reached through their apps");
+            .Should().Equal(["Acme"], "a space is a place people work together; platform partitions are reached through their apps");
     }
 
     [Fact]
@@ -141,12 +141,12 @@ public class HomeSpaceManifestTest
             new MeshNode("a", "Admin/_Access") { MainNode = "Admin" },
             new MeshNode("b", "Provider/_Access") { MainNode = "Provider" },
             new MeshNode("c", "Governance/Activities/x/_Access") { MainNode = "Governance/Activities/x" },
-            new MeshNode("d", "Esl/_Access") { MainNode = "Esl" },
+            new MeshNode("d", "Acme/_Access") { MainNode = "Acme" },
             new MeshNode("e", "Initech/Module/_Access") { MainNode = "Initech/Module" },
         };
 
         UserActivityLayoutAreas.SharedTargetPaths(grants, Owner)
-            .Should().Equal(["Esl", "Initech/Module"], "platform and fleet partitions are reached through their apps");
+            .Should().Equal(["Acme", "Initech/Module"], "platform and fleet partitions are reached through their apps");
     }
 
     [Fact]

@@ -24,7 +24,7 @@ public class AreaIdEncodingTest
     [InlineData("with~tilde")]
     [InlineData("100%/literal%9Z-and%2F-percent")]
     [InlineData("with space/and ümlaut")]
-    [InlineData("Esl/EslOffice/Model/DirCarrier")]
+    [InlineData("Widgets/Office/Model/Supplier")]
     public void Encode_RoundTrips(string id)
     {
         var encoded = (string)WorkspaceReference.Encode(id);
