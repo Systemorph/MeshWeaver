@@ -2892,7 +2892,9 @@ public static class MeshExtensions
                                                 stamped.Count,
                                                 $"Storage accepted {list.Count} of {stamped.Count} nodes — the batch did not land completely.",
                                                 logger)
-                                            .Do(report => PostFail(report, NodeCreationRejectionReason.Unknown))
+                                            // Unknown even when every row was removed: the storage DECLINED
+                                            // part of the batch, and declining is not an outage that ends.
+                                            .Do(rollback => PostFail(rollback.Report, NodeCreationRejectionReason.Unknown))
                                             .SelectMany(_ => Observable.Empty<(ImmutableList<MeshNode>, ImmutableList<string>)>());
                                     }
 
@@ -2997,7 +2999,8 @@ public static class MeshExtensions
                     // through a handler. Removing them is what makes the same request retryable.
                     //
                     // Best-effort probe: a failing read falls back to the plain report rather than
-                    // masking the error.
+                    // masking the error. So does a probe that finds nothing: a commit whose answer was
+                    // lost can still become visible after this read, so it proves no absence either.
                     if (!attempted.IsEmpty && written.Count == 0)
                         persistence.ReadMany(attempted.Select(n => n.Path).ToArray(), options)
                             .Select(n => n.Path)
@@ -3011,7 +3014,7 @@ public static class MeshExtensions
                             .SelectMany(found =>
                             {
                                 if (found.Count == 0)
-                                    return Observable.Return((LocalizableText?)null);
+                                    return Observable.Return(((LocalizableText Report, bool NothingRemains)?)null);
                                 var present = found.ToHashSet(StringComparer.Ordinal);
                                 var landed = attempted.Where(n => present.Contains(n.Path)).ToImmutableList();
                                 logger.LogError(ex,
@@ -3019,17 +3022,20 @@ public static class MeshExtensions
                                     + "rolling them back, because none of their post-creation handlers ran",
                                     landed.Count, attempted.Count);
                                 return RollBackPartialLanding(hub, landed, attempted.Count, ex.Message, logger)
-                                    .Select(report => (LocalizableText?)report);
+                                    .Select(rollback => ((LocalizableText Report, bool NothingRemains)?)rollback);
                             })
                             .Subscribe(
-                                report =>
+                                rolledBack =>
                                 {
-                                    if (report is null)
+                                    if (rolledBack is not { } rollback)
                                         ReportError();
                                     else
-                                        PostFail(report, StoreReachability.IsStoreUnreachable(ex)
-                                            ? NodeCreationRejectionReason.Unavailable
-                                            : NodeCreationRejectionReason.Unknown);
+                                        // 🚨 Unavailable says "retry the same request", and that is only
+                                        // true when no row is left for the retry to skip.
+                                        PostFail(rollback.Report,
+                                            rollback.NothingRemains && StoreReachability.IsStoreUnreachable(ex)
+                                                ? NodeCreationRejectionReason.Unavailable
+                                                : NodeCreationRejectionReason.Unknown);
                                 },
                                 // Every rollback fault is already an Undetermined outcome, so this is
                                 // a defect in the report itself — and the caller is still answered.
@@ -3061,8 +3067,9 @@ public static class MeshExtensions
     /// <param name="attempted">How many nodes the write phase attempted.</param>
     /// <param name="cause">The original failure's own words.</param>
     /// <param name="logger">The create's logger.</param>
-    /// <returns>One report: the cause, then what was removed and what a human has to look at.</returns>
-    private static IObservable<LocalizableText> RollBackPartialLanding(
+    /// <returns>One report — the cause, then what was removed and what a human has to look at — and
+    /// whether nothing remains of the batch.</returns>
+    private static IObservable<(LocalizableText Report, bool NothingRemains)> RollBackPartialLanding(
         IMessageHub hub, ImmutableList<MeshNode> landed, int attempted, string cause, ILogger logger)
         => landed.Reverse()
             .Select(node => CompensateFailedCreate(hub, node, "create", logger))
@@ -3077,12 +3084,12 @@ public static class MeshExtensions
                     .ToImmutableList();
                 // Verbatim for the reason the handler rollback's report is: it is assembled, with a
                 // variable-length tail of per-node outcomes no catalog template can carry.
-                return LocalizableText.Verbatim(
+                return (LocalizableText.Verbatim(
                     $"The batch failed while it was being written: {cause} "
                     + $"{landed.Count} of its {attempted} node(s) had already been written; {removed} of those were rolled back."
                     + (needsAHuman.IsEmpty
-                        ? " Nothing from this batch remains, so the same request can be retried."
-                        : " " + string.Join(" ", needsAHuman)));
+                        ? " Nothing from this batch remains."
+                        : " " + string.Join(" ", needsAHuman))), needsAHuman.IsEmpty);
             });
 
     /// <summary>

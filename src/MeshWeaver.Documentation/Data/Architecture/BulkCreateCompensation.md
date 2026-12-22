@@ -72,9 +72,10 @@ retry skips every path that already exists, answers success, and their handlers 
 
 So the error arm probes which of the attempted paths are durable and removes them with the same
 `CompensateFailedCreate`, in reverse caller order and behind the same lineage check. The caller is told the
-original cause, how many rows had landed and how many were removed. When the store was unreachable the
-answer is `Unavailable`: the same request can be retried. A batch the storage only partly accepted
-takes the same path.
+original cause, how many rows had landed and how many were removed. When the store was unreachable and
+nothing remains, the answer is `Unavailable`: the same request can be retried. If a row had to be left
+for a person to check, it is `Unknown`, because a retry would skip that row. A batch the storage only
+partly accepted is rolled back the same way and stays `Unknown`: declining is not an outage.
 
 **What it cannot do.** If the store is still away when the probe runs, nothing can be read or removed.
 The answer then stays *"an UNKNOWN subset may already be durable"*, and rows that did land keep their
