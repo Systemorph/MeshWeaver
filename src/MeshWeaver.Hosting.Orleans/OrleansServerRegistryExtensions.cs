@@ -151,6 +151,11 @@ public static class OrleansServerRegistryExtensions
             // Silo-only for the same reason as the two above.
             services.TryAddSingleton<ClusterDrainRoster>();
             services.AddHostedService<ClusterDrainAnnouncer>();
+            // #9479: a draining silo places new per-node hubs on a silo that stays. Replaces Orleans'
+            // prefer-local director in THIS process only, which is what makes it safe in a cluster of
+            // two builds — see the class remarks.
+            services.AddKeyedSingleton<global::Orleans.Runtime.Placement.IPlacementDirector, DrainAwarePreferLocalPlacementDirector>(
+                new global::Orleans.Placement.PreferLocalPlacementAttribute().PlacementStrategy.GetType());
             // 🚨 Issue #5037. Placing a [StatelessWorker] (routing/default above all) must never wait
             // on a REMOTE directory partition for an answer that can only be "not registered" — see
             // StatelessWorkerGrainDirectoryResolver. Silo-only for the same reason as the two above:
