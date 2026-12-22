@@ -29,8 +29,9 @@ namespace MeshWeaver.PluginCatalog;
 /// install records before the mesh exists; checking per landing would judge a half-landed wave.</para>
 ///
 /// <para><b>What it deliberately does not judge.</b> A requirement whose dependency has no landed
-/// module entry here (a content-only package, a module the image ships, a package not installed) is
-/// not this check's question — there is no landed version to compare. A range shape it does not
+/// module entry here (a content-only package, a module the image ships, a package not installed) —
+/// there is no landed version to compare. An INSTALLED package whose module is not here at all is
+/// <see cref="MissingOnLine"/>'s question, and the proposal asks both. A range shape it does not
 /// parse is reported as unverifiable by <see cref="Satisfies"/> returning null, never as met and
 /// never as a refusal. The shapes in use across the fleet are all caret ranges (measured: 115 of
 /// 115 <c>requires</c> entries in MeshWeaver.Plugins); <c>~</c>, <c>&gt;=</c>, <c>&gt;</c> and an
@@ -124,6 +125,46 @@ public static class ModuleDependencyFloor
             }
         }
         return unmet.ToImmutable();
+    }
+
+    /// <summary>
+    /// Every requirement whose dependency is ABSENT: the required package is installed here and declares a module, and no
+    /// copy of that module is landed or ships with the image. <see cref="UnmetOnLine"/> compares versions and has none to
+    /// compare then, so the dependent used to be proposed without the module it links against, and failed at boot. Only a
+    /// dependent that lands a module is reported: the proposal holds that module at the generation the mesh runs, and a
+    /// content-only dependent has none to hold. A required package without an install record states no module, so nothing
+    /// is known about it here. Pure; ordered by dependent.
+    /// </summary>
+    /// <param name="installed">The install records.</param>
+    /// <param name="landed">The activation list of the tree the set is derived from.</param>
+    /// <param name="line">That tree's platform line; null judges every record.</param>
+    /// <param name="shippedWithImage">Whether the image itself carries a module, by assembly name.</param>
+    public static ImmutableList<UnmetDependencyFloor> MissingOnLine(
+        IReadOnlyList<PackageManifest> installed, ModuleActivationList landed, int? line, Func<string, bool> shippedWithImage)
+    {
+        ArgumentNullException.ThrowIfNull(installed);
+        ArgumentNullException.ThrowIfNull(landed);
+        ArgumentNullException.ThrowIfNull(shippedWithImage);
+        return
+        [
+            .. from dependent in installed.Where(p => !string.IsNullOrWhiteSpace(p.Id) && OnLine(p, line))
+                   .OrderBy(p => p.Id, StringComparer.OrdinalIgnoreCase)
+               let own = LandedModuleOf(dependent.Id, installed, landed)
+               where own is not null
+               from requirement in dependent.Requires
+               let dependencyId = PackageDependencyGraph.DependencyId(requirement)
+               where dependencyId.Length > 0
+               let module = installed.FirstOrDefault(p =>
+                   string.Equals(p.Id, dependencyId, StringComparison.Ordinal) && OnLine(p, line))?.Module
+               where !string.IsNullOrWhiteSpace(module)
+                     // an entry without a version is there all the same: only its version is unknown
+                     && !landed.Entries.Any(e => e.Enabled && string.Equals(e.Name, module, StringComparison.OrdinalIgnoreCase))
+                     && !shippedWithImage(module)
+               select new UnmetDependencyFloor(dependent.Id, dependent.ReleasedVersion, requirement.Trim(), dependencyId, module, "")
+               {
+                   DependentModule = own.Name,
+               },
+        ];
     }
 
     /// <summary>
@@ -248,7 +289,8 @@ public static class ModuleDependencyFloor
 /// <param name="Requirement">The requirement as declared (<c>AI@^1.20.0</c>).</param>
 /// <param name="Dependency">The required package's id.</param>
 /// <param name="Module">The dependency's module (entry-assembly name).</param>
-/// <param name="LoadedVersion">The version of that module the set would load.</param>
+/// <param name="LoadedVersion">The version of that module the set would load; empty when it is not landed at all
+/// (<see cref="ModuleDependencyFloor.MissingOnLine"/>).</param>
 public sealed record UnmetDependencyFloor(
     string Dependent, string? DependentVersion, string Requirement,
     string Dependency, string Module, string LoadedVersion)
@@ -261,6 +303,8 @@ public sealed record UnmetDependencyFloor(
     /// <summary>The one sentence every surface prints for it — both packages, both versions.</summary>
     public string Describe() =>
         $"'{Dependent}'{(DependentVersion is { Length: > 0 } v ? $" {v}" : "")} requires {Requirement}, "
-        + $"but this set loads '{Module}' (package '{Dependency}') at {LoadedVersion}, which does "
-        + "not satisfy it";
+        + (LoadedVersion.Length == 0
+            ? $"but package '{Dependency}' is MISSING its module: no copy of '{Module}' is landed here"
+            : $"but this set loads '{Module}' (package '{Dependency}') at {LoadedVersion}, which does "
+              + "not satisfy it");
 }
