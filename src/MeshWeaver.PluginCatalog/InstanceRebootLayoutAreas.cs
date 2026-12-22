@@ -123,7 +123,7 @@ public static class InstanceRebootLayoutAreas
                 (nameof(RebootLogRow.Line), T("reboot.view.log"))));
     }
 
-    private static DataGridControl Grid<TRow>(TRow[] rows, params (string Property, string Title)[] columns)
+    internal static DataGridControl Grid<TRow>(TRow[] rows, params (string Property, string Title)[] columns)
         => columns.Aggregate(Controls.DataGrid(rows), (grid, column) => grid.WithColumn(
             new PropertyColumnControl<string> { Property = char.ToLowerInvariant(column.Property[0]) + column.Property[1..] }.WithTitle(column.Title)));
 

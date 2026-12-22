@@ -755,6 +755,7 @@ public class AModuleLandsThroughItsInstallRecordTest(ITestOutputHelper output) :
                 .Select(n => n.ContentAs<PackageUninstallRequest>(Mesh.JsonSerializerOptions))
                 .OfType<PackageUninstallRequest>()
                 .Where(r => r.Status == PackageUninstallStatus.AwaitingConfirmation || PackageUninstallStatus.IsTerminal(r.Status))
+                .Select(KeyedOutcome.Of)
                 .Take(1).Replay();
             using var uninstallConnection = uninstall.Connect();
             await Live("LandFirst", r => r.ModuleOperations?.Values.Any(o =>

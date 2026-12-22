@@ -112,6 +112,7 @@ public class OneRestartCoordinatorTest(ITestOutputHelper output) : MonolithMeshT
             .Select(n => n.ContentAs<PackageUninstallRequest>(Mesh.JsonSerializerOptions))
             .OfType<PackageUninstallRequest>()
             .Where(r => r.Status == PackageUninstallStatus.AwaitingConfirmation || PackageUninstallStatus.IsTerminal(r.Status))
+            .Select(KeyedOutcome.Of)
             .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
 
     /// <summary>The coordinator once it satisfies <paramref name="until"/>. It may not exist yet, so

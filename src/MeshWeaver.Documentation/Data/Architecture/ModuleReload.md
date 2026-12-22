@@ -126,6 +126,12 @@ a step. Pinned by `AModuleReloadStepHoldsItsActivationTest` (MeshWeaver.Hosting.
    instance reboot's agent ([Instance Reboot](../InstanceReboot)) reads the same way. Pinned by
    `ModuleReloadAgentReadsTheAnnouncedCommitTest`, whose unfloored control reports nothing.
 
+**The page.** The request's Overview (`PackageRequestLayoutAreas`) shows the facts, the failure, the
+modules and the log. `Failure` keeps its English and carries a keyed form beside it (`FailureText`, keys
+under `reload.*`), which the page renders in the viewer's language. The rule is the one of
+[Package Uninstall](../PackageUninstall) → "Reading a request in your language". A module's own failure
+inside it, and the log, stay as written.
+
 ## A crash is never final
 
 The system repairs itself, so a step that CRASHED must never end a request. The executor tells two

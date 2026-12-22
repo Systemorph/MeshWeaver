@@ -390,6 +390,7 @@ public class ADisabledFlagRetiresAnInstalledPackageTest(ITestOutputHelper output
             .Select(n => n.ContentAs<PackageUninstallRequest>(Mesh.JsonSerializerOptions))
             .OfType<PackageUninstallRequest>()
             .Where(r => r.Status == PackageUninstallStatus.AwaitingConfirmation || PackageUninstallStatus.IsTerminal(r.Status))
+            .Select(KeyedOutcome.Of)
             .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
 
     private Task<int> Requests(CancellationToken ct) =>
