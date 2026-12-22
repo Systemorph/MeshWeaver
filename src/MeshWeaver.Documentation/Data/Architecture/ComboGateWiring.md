@@ -1564,6 +1564,29 @@ already names as usable and clean. A compile an earlier handler dispatched would
 terminal result over the settled record, as any compile does. That interleaving is not excluded by
 a guard; it is argued, and was not exercised by a test.
 
+## An update that waits for the platform is verified as the roll lands it
+
+A module whose newest version waits for a newer platform arrives with the roll, so it is verified at
+the newest version when the candidate meets the recorded floor. Two records say so, and both are read:
+
+| How the module is installed | Where the wait is recorded |
+|---|---|
+| git sync | the sync entry's declined commit and floor |
+| registry package | the install record's hold, "needs platform ≥ X" |
+
+Until 2026-12-22 only the first was read. Dependents were then composed at their newest beside
+dependencies at their old installed version, and one run reported nine modules Red for a mix that came
+from the composition.
+
+The head of the source can itself declare a floor above the candidate, because the source moved on
+after the hold was recorded. The roll does not land that head. A registry package is then verified at
+the **release the hold names**, which is what the registry served, and a git sync at the **installed**
+commit. The log names each choice. A release tag that cannot be read fails the module by name.
+
+What this does not cover: on a running instance, a dependent whose `requires` the loaded dependency does
+not meet is held at its installed version (`ModuleSyncDecision.DeclineUnmetRequirements`). The gate does
+not model that hold, so it still composes such a dependent at its newest and reads it Red.
+
 ## Known boundary: the combo moves
 
 A verdict names the `ComboReadAt` of the snapshot it verified. An instance whose modules sync forward
