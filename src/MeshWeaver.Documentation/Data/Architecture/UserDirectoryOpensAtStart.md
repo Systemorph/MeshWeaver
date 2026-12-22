@@ -105,6 +105,31 @@ degraded leg for Unavailable falls back to the address's local part as the accou
 verdict, so `WhenDetermined` terminates on it. The lookup logs a Warning with the number of accounts,
 never the address. Tests: `AnAddressResolvesToAtMostOneAccountTest`.
 
+## "Not read yet" is never "no such user"
+
+A miss means "no such user" only when the directory is complete. `Lookup` used to read the entries first
+and the "is it complete?" flag after. When the first snapshot landed between the two reads, the lookup
+paired the empty directory from before it with the authority from after it, and answered a definitive
+"no such user" about a person the snapshot contained
+([MeshWeaver.Plugins#8305](https://github.com/Systemorph/MeshWeaver.Plugins/issues/8305)). The next
+lookup found them. Measured on a real in-memory mesh with callers asking in a tight loop while the
+directory filled: about one in four first verdicts was the false one, and every one of them was Found
+on the next question. After the change: 0 of 20,000.
+
+The entries, whether they are complete, and why the read ended are now ONE immutable state
+(`UserEmailIndex.Snapshot`). A question takes it once and is answered from it entirely. Two rules follow:
+
+- A re-open drops the rows, the authority and the failure in one step.
+- A `Reset` is built aside and published in one step. Until then the complete state it replaces keeps
+  answering. Before, `OwnerEmailOf` answered "nobody owns this id" about a taken id while a `Reset` was
+  being applied, and that answer is what lets a sign-in adopt the id.
+
+**What this does not promise:** the directory follows the store through the change feed, so an account
+created a moment ago is unknown to it until that change arrives. A caller that has just created an
+account must not read the directory as proof that it does not exist. The sign-up gate therefore reads the
+store itself (`OnboardingMiddleware.FindUserByEmail`, MeshWeaver.Plugins). Test:
+`AUserDirectoryAnswerComesFromOneStateTest`.
+
 ## Related
 
 [The Bake Gate Only Stalls a Roll](../TheBakeGateOnlyStallsARoll) ·

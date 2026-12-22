@@ -272,28 +272,10 @@ public sealed class UserIdentityCache : IDisposable
     public IObservable<Unit> IndexChanged { get; }
 
     /// <summary>
-    /// Set once the first <c>Initial</c>/<c>Reset</c> snapshot has been applied. Until then the
-    /// index is EMPTY BUT NOT AUTHORITATIVE, and a miss means "ask again", not "no such user".
-    /// Instance field, written from the query subscription and read from request threads —
-    /// <see cref="Volatile"/> so the flip is visible without a lock.
+    /// Test seam (InternalsVisibleTo): runs inside <see cref="Lookup"/> after the directory state is
+    /// read and before the answer is classified, so a test can land a snapshot exactly there.
     /// </summary>
-    private bool _hydrated;
-
-    /// <summary>
-    /// Set the first time ANY snapshot is applied, and never cleared — unlike
-    /// <see cref="_hydrated"/>, which a <c>Reset</c> or a re-open lowers again. It is what tells
-    /// "this process has never been able to identify anybody" (the boot state readiness gates on,
-    /// #6850) from "the directory is being rebuilt after it had already answered" (a transient that
-    /// <see cref="Lookup"/> already reports as Unavailable and repairs on its own).
-    /// </summary>
-    private bool _everHydrated;
-
-    /// <summary>
-    /// Set when the backing query subscription FAILS. A faulted index never hydrates, so every
-    /// later lookup is unavailable rather than silently, permanently "unknown" — which would make
-    /// a dead subscription look exactly like an empty user directory.
-    /// </summary>
-    private string? _subscriptionFailure;
+    internal Action? OnDirectoryRead { get; set; }
 
     /// <summary>
     /// The directory read this index is built from — exposed so its two non-negotiable properties
@@ -384,7 +366,7 @@ public sealed class UserIdentityCache : IDisposable
     /// <see cref="MeshWeaver.Mesh.QueryProviderStalledException"/> (policy
     /// <c>query-fanin-stall-terminal</c>) — and any provider fault reaches here too. This
     /// subscription used to be opened exactly once in the constructor over a <c>Publish()</c>, so
-    /// ONE such terminal set <see cref="_subscriptionFailure"/> for the life of the PROCESS: every
+    /// ONE such terminal recorded the failure for the life of the PROCESS: every
     /// later <see cref="Lookup"/> answered <c>Unavailable</c>, every <see cref="WhenDetermined"/>
     /// waited on a snapshot that could never arrive, and only a pod restart cleared it. That is the
     /// #1316 lesson — a <c>Replay</c>/<c>Publish</c> latch turns one transient read failure into a
@@ -416,24 +398,20 @@ public sealed class UserIdentityCache : IDisposable
             return;
         if (Interlocked.CompareExchange(ref _opening, 1, 0) != 0)
             return;   // another caller is already opening this chain
-        // 🚨 DOWN FIRST, CLEAR, THEN un-fail — the same order, and for the same reason, as
-        // Apply's Initial/Reset arm. All three writes are observable by a concurrent Lookup, and two
-        // of the six orderings answer a LIE:
+        // 🚨 Rows, authority and failure go in ONE step (UserEmailIndex.Reopen). Dropped one after the
+        // other, a concurrent Lookup could answer a LIE:
         //
-        //  • un-fail before going down → the reader sees failure==null AND hydrated==true over the
-        //    DEAD chain's index, so a MISS is a definitive "no such user" — the false, actionable
-        //    verdict #974/#637 exist to prevent, and the exact input that drives onboarding.
-        //  • go down but keep the rows → Classify answers Found(hit) BEFORE it consults either flag
-        //    (a hit outranks both, by design), so a user deleted or renamed since the terminal is
-        //    still served off a snapshot that has stopped learning. Retaining the unavailable state
-        //    does NOT close this one: the hit wins over that too. Only clearing does.
+        //  • un-failed but still authoritative over the DEAD chain's index → a MISS is a definitive
+        //    "no such user" — the false, actionable verdict #974/#637 exist to prevent, and the exact
+        //    input that drives onboarding.
+        //  • no longer authoritative but the rows kept → ClassifyHolders answers Found(hit) whatever
+        //    the state, by design, so a user deleted or renamed since the terminal is still served off
+        //    a snapshot that has stopped learning.
         //
-        // In this order the worst a concurrent reader observes is Unavailable, which
-        // UntilDetermined turns into a pending question that the replacement chain's first snapshot
-        // resolves. Found by review on #5048.
-        Volatile.Write(ref _hydrated, false);
-        _index.Clear();
-        Volatile.Write(ref _subscriptionFailure, null);
+        // Now a reader gets the state before (failed) or after (empty, not read yet); both read
+        // Unavailable on a miss, which UntilDetermined turns into a pending question that the
+        // replacement chain's first snapshot resolves. Found by review on #5048.
+        _index.Reopen();
         var subscription = new SingleAssignmentDisposable();
         _connections.Add(subscription);
         subscription.Disposable = _mesh
@@ -441,7 +419,7 @@ public sealed class UserIdentityCache : IDisposable
             // 🚨 A snapshot that is a FLOOR is not a snapshot (#6850 review). The fan-in folds a
             // provider that completed without answering, and a provider's own dropped read
             // (SnapshotIncomplete), into SilentProviders; Apply would treat such an Initial/Reset
-            // as authoritative, raise _hydrated/_everHydrated and release readiness while users
+            // as authoritative, mark the directory complete and release readiness while users
             // may be missing — and a miss off it is a definitive "no such user", the false verdict
             // #974 exists to prevent. Refuse it HERE, in the pipeline, so it reaches the error
             // handler below: the failure is recorded and named, the chain is dropped, and the
@@ -460,7 +438,7 @@ public sealed class UserIdentityCache : IDisposable
                     // classification and never a swallow — and then DROP this chain so the next
                     // caller opens a fresh one. The ORDER matters: the reason is published before
                     // the gate is released, so no caller can observe "not opening, not failed".
-                    Volatile.Write(ref _subscriptionFailure,
+                    _index.Fail(
                         $"user index subscription failed: {ex.GetType().Name}: {ex.Message}");
                     _logger.LogWarning(ex,
                         "UserIdentityCache subscription failed — dropped, so the next lookup opens a "
@@ -471,7 +449,7 @@ public sealed class UserIdentityCache : IDisposable
                 {
                     // A COMPLETED directory read is the same defect wearing a quieter face: the
                     // index stops learning and nothing would ever open another one.
-                    Volatile.Write(ref _subscriptionFailure,
+                    _index.Fail(
                         "user index subscription completed — the directory read is no longer live");
                     _logger.LogWarning(
                         "UserIdentityCache subscription COMPLETED, so the index would stop learning "
@@ -519,21 +497,12 @@ public sealed class UserIdentityCache : IDisposable
         {
             case QueryChangeType.Initial:
             case QueryChangeType.Reset:
-                // 🚨 UNHYDRATED while the snapshot is rebuilt. A Reset lands on an index that was
-                // already authoritative; clearing it with the flag still up would let a concurrent
-                // lookup read the half-built index as a definitive "no such user" — the cold-cache
-                // ambiguity #974 exists to prevent — and OwnerEmailOf as "nobody owns this id".
-                // Down first, rebuild, then up again LAST (below).
-                Volatile.Write(ref _hydrated, false);
-                _index.Clear();
-                foreach (var node in change.Items)
-                    if (TryGetEmail(node, out var email))
-                        _index.Upsert(node, email);
-                // The index is authoritative from here on: a miss now genuinely means "no mesh
-                // User node carries this email". Set LAST, after the snapshot is applied, so a
-                // concurrent reader never sees "hydrated" over a half-built index.
-                Volatile.Write(ref _hydrated, true);
-                Volatile.Write(ref _everHydrated, true);
+                // The index is authoritative from here on: a miss now genuinely means "no mesh User
+                // node carries this email". Entries and authority are published TOGETHER, so nobody
+                // reads a half-built index as a definitive "no such user" (#974) or as "nobody owns
+                // this id"; a Reset keeps answering from the complete state it replaces until then.
+                _index.Replace(change.Items.Select(node =>
+                    (node, TryGetEmail(node, out var email) ? email : null)));
                 break;
             case QueryChangeType.Added:
             case QueryChangeType.Updated:
@@ -583,11 +552,13 @@ public sealed class UserIdentityCache : IDisposable
         // timer and no retry loop, the caller IS the trigger.
         EnsureOpen();
 
-        var holders = _index.Resolve(email);
-        var lookup = UserIdentityLookup.ClassifyHolders(
-            holders,
-            Volatile.Read(ref _hydrated),
-            Volatile.Read(ref _subscriptionFailure));
+        // 🚨 ONE state answers the whole question. The entries and "is this complete?" used to be read
+        // one after the other, and the first snapshot landing between the two turned "nothing read
+        // yet" into a definitive "no such user" about a person it contained (MeshWeaver.Plugins#8305).
+        var directory = _index.Current;
+        OnDirectoryRead?.Invoke();
+        var holders = directory.Resolve(email);
+        var lookup = UserIdentityLookup.ClassifyHolders(holders, directory.Hydrated, directory.Failure);
         if (lookup.IsAmbiguous)
             // The address is not logged; the count is.
             _logger.LogWarning(
@@ -606,7 +577,7 @@ public sealed class UserIdentityCache : IDisposable
     /// </summary>
     public void EnsureOpen()
     {
-        if (Volatile.Read(ref _subscriptionFailure) is not null)
+        if (_index.Current.Failure is not null)
             OpenDirectorySubscription();
     }
 
@@ -615,11 +586,18 @@ public sealed class UserIdentityCache : IDisposable
     /// (<c>UserDirectoryReadiness</c> (MeshWeaver.Plugins)), never for a lookup decision: a caller resolving a user
     /// asks <see cref="Lookup"/>, which classifies the same fields per question.
     /// </summary>
-    public UserDirectoryReading Reading => new(
-        Hydrated: Volatile.Read(ref _hydrated),
-        EverHydrated: Volatile.Read(ref _everHydrated),
-        Failure: Volatile.Read(ref _subscriptionFailure),
-        IndexedUsers: _index.AddressCount);
+    public UserDirectoryReading Reading
+    {
+        get
+        {
+            var directory = _index.Current;
+            return new(
+                Hydrated: directory.Hydrated,
+                EverHydrated: directory.EverHydrated,
+                Failure: directory.Failure,
+                IndexedUsers: directory.ByEmail.Count);
+        }
+    }
 
     /// <summary>
     /// The email of the mesh <c>User</c> node whose <c>Id</c> is <paramref name="id"/>, or
@@ -630,9 +608,8 @@ public sealed class UserIdentityCache : IDisposable
     /// </summary>
     public string? OwnerEmailOf(string? id)
     {
-        if (string.IsNullOrEmpty(id) || !Volatile.Read(ref _hydrated))
-            return null;
-        return _index.EmailOf(id);
+        var directory = _index.Current;
+        return string.IsNullOrEmpty(id) || !directory.Hydrated ? null : directory.EmailOf(id);
     }
 
     /// <summary>
