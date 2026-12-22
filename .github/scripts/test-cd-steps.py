@@ -1496,6 +1496,68 @@ def run_image_version_cases(root, case) -> None:
              rc != 0 and "version=" not in outputs, f"rc={rc} out={outputs!r} {log}")
 
 
+# ── The first instance's ACR tag: a copy on the SERVER (MeshWeaver#9215) ─────────────────────────
+# A registry with two repositories' tags in a file. `import` records its arguments and writes the tag
+# (or, with STUB_CORRUPT, the wrong digest); `repository show` answers the digest or fails.
+ACR_COPY_AZ = r'''#!/usr/bin/env python3
+import json, os, sys
+state, args = os.environ["STUB_STATE"], sys.argv[1:]
+tags = json.load(open(state))
+opt = lambda name: args[args.index(name) + 1]
+if args[:3] == ["acr", "repository", "show"]:
+    if opt("--image") not in tags:
+        sys.exit("ERROR: manifest unknown")
+    print(tags[opt("--image")])
+elif args[:2] == ["acr", "import"]:
+    open(os.environ["STUB_CALLS"], "a").write(" ".join(args) + "\\n")
+    digest = opt("--source").split("@")[1]
+    tags[opt("--image")] = os.environ.get("STUB_CORRUPT") or digest
+    json.dump(tags, open(state, "w"))
+else:
+    sys.exit(f"unexpected az {args}")
+'''
+
+
+def run_acr_copy(root: Path, tags: dict[str, str], *refs: str, corrupt: str = "") -> tuple[int, str, dict, str]:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / "bin").mkdir()
+        (tmp / "bin/az").write_text(ACR_COPY_AZ)
+        (tmp / "bin/az").chmod(0o755)
+        # A docker on this path would be the client copy the script replaces: it must never be asked.
+        (tmp / "bin/docker").write_text("#!/usr/bin/env bash\necho CLIENT-COPY >> \"$STUB_CALLS\"\nexit 1\n")
+        (tmp / "bin/docker").chmod(0o755)
+        (tmp / "state").write_text(json.dumps(tags))
+        (tmp / "calls").touch()
+        e = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "STUB_STATE": str(tmp / "state"),
+             "STUB_CALLS": str(tmp / "calls"), "STUB_CORRUPT": corrupt}
+        p = subprocess.run(["bash", str(root / ".github/scripts/copy-image-in-acr.sh"), *refs],
+                           env=e, capture_output=True, text=True)
+        return p.returncode, (tmp / "calls").read_text(), json.loads((tmp / "state").read_text()), p.stdout + p.stderr
+
+
+def run_acr_copy_cases(root, case) -> None:
+    import yaml
+
+    good, other = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+    src, dst = "acme.azurecr.io/portal:staging-1", "acme.azurecr.io/portal-first:4.0.1"
+    rc, calls, tags, log = run_acr_copy(root, {"portal:staging-1": good}, src, dst)
+    case("copy-image-in-acr: imports by the source's digest into a repository with no tag yet, client never used",
+         rc == 0 and f"--source acme.azurecr.io/portal@{good}" in calls and "--image portal-first:4.0.1" in calls
+         and "CLIENT-COPY" not in calls and tags.get("portal-first:4.0.1") == good, f"rc={rc} {calls!r} {log}")
+    rc, _, _, log = run_acr_copy(root, {"portal:staging-1": good}, src, dst, corrupt=other)
+    case("copy-image-in-acr: reds a target that resolves to another digest", rc != 0 and "did NOT land" in log, f"rc={rc} {log}")
+    rc, calls, _, log = run_acr_copy(root, {}, src, dst)
+    case("copy-image-in-acr: an unreadable source copies nothing", rc != 0 and calls == "", f"rc={rc} {calls!r} {log}")
+    rc, calls, _, log = run_acr_copy(root, {"portal:staging-1": good}, src, "cr.example.org/portal-first:4.0.1")
+    case("copy-image-in-acr: refuses two registries", rc == 2 and calls == "", f"rc={rc} {calls!r} {log}")
+    job = yaml.safe_load((root / WORKFLOW).read_text())["jobs"]["first-instance-first"]
+    bodies = "\n".join(line for st in job["steps"] for line in str(st.get("run", "")).splitlines()
+                       if not line.strip().startswith("#"))
+    case("`first-instance-first` writes its ACR tag with copy-image-in-acr.sh and never with a client copy",
+         "copy-image-in-acr.sh" in bodies and "imagetools create" not in bodies, bodies[-600:])
+
+
 # ── Phase D: the line pointers AND `latest` on the portal and the migration ─────────────────────
 # `latest` on memex-portal-ai / memex-migration is the default the Aspire integration and the CLI
 # pull from the fleet registry. Its only producer had been a retired release lane, so it vanished
@@ -2773,6 +2835,7 @@ def main() -> int:
     print()
     print(f"── steps `{IMAGE_VERSION_STEP_NAME}` (every image leg) ──")
     run_image_version_cases(root, case)
+    run_acr_copy_cases(root, case)
 
     print()
     print(f"── step `{POINTERS_B_STEP_ID}` (promote, Phase B: the line's label, `latest` per line) ──")

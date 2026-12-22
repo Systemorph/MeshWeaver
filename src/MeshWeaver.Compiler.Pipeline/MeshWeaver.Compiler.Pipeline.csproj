@@ -43,6 +43,10 @@
          reference) silently downgrades /app to 2.14 and every module built against 3.x is
          refused at load (PlatformCarriedAssemblyFloorsGuard). -->
     <PackageReference Include="Humanizer.Core" />
+    <!-- The same shape: Roslyn's Workspaces brings System.Composition.AttributedModel at 10.0.1, and a
+         central pin binds a DIRECT reference only, so the image shipped 10.0.1 under a pin of 11.0.0
+         (MeshWeaver#9211). check-pinned-closure.py reds the next one in the Build job. -->
+    <PackageReference Include="System.Composition.AttributedModel" />
     <PackageReference Include="Microsoft.Extensions.Caching.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Caching.Memory" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />

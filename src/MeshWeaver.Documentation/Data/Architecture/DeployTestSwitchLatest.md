@@ -90,7 +90,8 @@ Implemented in MeshWeaver.Deploy#8 and core #7200; the design of record is MeshW
 GET /api/builds/hosts
 { "aliases":  { "latest": "<v>", "candidate": "<v>", "previous": "<v>" },
   "versions": [ { "version": "<v>", "deploymentName": "build-<v>", "maxReplicas": N,
-                  "aliases": ["latest", …], "pinned": N, "complete": true|false } ] }
+                  "aliases": ["latest", …], "pinned": N, "complete": true|false,
+                  "tested": "green"|"red"  (owed, P3; absent = not tested) } ] }
 ```
 
 - **A version is deployable once it is `complete`** — its set is whole and its Deployment and
@@ -99,6 +100,13 @@ GET /api/builds/hosts
 - **There is NO `ready` field.** What proves a ready host is a CLAIM: a probe pinned to the version
   (`POST /probes` with `version`) that a host of that version claimed. Nothing reads a readiness
   flag, so nothing can trust a stale one.
+- 🚨 **`complete` says the set was BUILT, never that it works. `tested` is the verdict** (#9598). It
+  is the recorded COMBINED verdict (step 4 below) of the runs that executed on that version's exact
+  set of digests: `green` only when every planned run is recorded `Succeeded`, `red` when one
+  failed. It is absent until all of them ended, and **an absent, unreadable or unknown value counts
+  as NOT tested**. A redeploy of the same set keeps the verdict; a changed digest has none. Every
+  consumer that ADMITS a retained version for module builds asks for `complete` AND
+  `tested: "green"` (§4, §5). The one thing that runs on an untested version is the test itself.
 - `pinned` counts the attempts recorded against the version (the retention rule 4 input, §6);
   `aliases` lists every alias that names it.
 3. **Test the deployment.** Job `build-host-test` queues runs whose claims name the CANDIDATE
@@ -115,12 +123,17 @@ GET /api/builds/hosts
      pinned to the candidate version, and the runs spread across the version's replicas (§9);
    - **the dependents' affected gates**: MeshWeaver.Plugins' and each satellite's `compile-check`
      and `gate` stages (H7, `BuildHosts.md` §5), for the modules the platform delta affects,
-     against the same candidate. Their verdict GATES the switch (§10, D1). Once the policy is in
+     against the same candidate. 🚨 **The plan holds only modules that RESOLVE to the candidate
+     (§4).** A module whose cap forbids the candidate is not in it: it is tested on its cap's own
+     deployment, and that result never enters this verdict, green or red. Otherwise one capped
+     package would hold `latest` for every uncapped one. The plan names each module it left out and
+     the cap that did it, so an exclusion is read and never inferred. Their verdict GATES the switch
+     (§10, D1). Once the policy is in
      force, that is a register exception to `dependents-verify-on-their-side`, scoped to the
      module-facing `latest` switch only; until then that policy holds unexcepted.
 4. **Switch `latest`.** The verdict is COMBINED over the candidate's runs: every shard run, the
-   doc-gate run and every affected dependents' gate run must be `Succeeded`, and one run that is
-   red, missing or unfinished holds the switch. The P4 deploy workflow's `build-host-test` job owns that verdict (§8). When it
+   doc-gate run and every affected dependents' gate run IN THE PLAN (step 3: modules that resolve to
+   the candidate) must be `Succeeded`, and one planned run that is red, missing or unfinished holds the switch. The P4 deploy workflow's `build-host-test` job owns that verdict (§8). When it
    is green, job `build-host-switch` sends `build-host-switch-requested`, naming EVERY run the
    verdict covered (or one parent node that lists them). Its InstanceAction `BuildHostSwitch` moves
    the alias `latest` to the candidate version in ONE record write, never backwards, and only when
@@ -169,7 +182,7 @@ cap allows**.
   ```text
   GET /api/builds/hosts
   { "aliases":  { "latest": "<v>", … },
-    "versions": [ { "version": "<v>", "complete": true|false, … } ] }
+    "versions": [ { "version": "<v>", "complete": true|false, "tested": "green"|"red", … } ] }
   ```
 
   `latest` is `aliases.latest`, never a field at the response root, and it must name a row of
@@ -185,11 +198,13 @@ cap allows**.
 - **With a cap**, the resolver takes the highest version in `versions` that satisfies BOTH bounds:
   at or above the package's `minMeshVersion` and at or below its cap, compared by the one
   comparator `PlatformFloor`, among versions that are `complete` (record completeness, never pod readiness: an incomplete
-  version is skipped; a complete one scaled to zero is a valid target). If no such version lies in that range, the result is
+  version is skipped; a complete one scaled to zero is a valid target) AND carry `tested: "green"`
+  (§2a). A version in range that is complete and not tested green is skipped and NAMED, because a
+  cap-triggered redeploy is `complete` long before its tests end. If no such version lies in that range, the result is
   RED, naming the floor, the cap and the retained versions, and never a silent pick of `latest` or
   of a version below the floor. Once a cap is admitted (§5) retention holds its deployment (§6),
-  so a red after admission is a retention defect; a red before the cap's deployment is `complete` is
-  the admission still in progress, and says so.
+  so a red after admission is a retention defect; a red before the cap's deployment is `complete` and
+  tested green is the admission still in progress, and says so.
 - **Per package, not per repository.** A repository's run partitions its modules by the version
   each one resolves to. Uncapped modules run on `latest`. Capped modules run on their cap's
   deployment, each set built once. **Both publish** (§10, D2): an uncapped module publishes from
@@ -221,11 +236,14 @@ case. A cap carries two companion fields, both required when the cap is present:
 - a cap cannot be added without `capReason` and `capTracking`;
 - **admission reserves the deployment.** A new cap usually names a version that `latest` has just
   left, so its deployment may already be gone. The validator reads `GET /api/builds/hosts`: if the
-  highest version in the cap's range is retained and `complete`, the cap is admitted and rule 5 of §6
-  holds it from the moment the cap is on a default branch. If it is not deployed, the cap's
+  highest version in the cap's range is retained, `complete` and `tested: "green"` (§2a), the cap is
+  admitted and rule 5 of §6 holds it from the moment the cap is on a default branch. If it is
+  retained and carries no verdict, admission requests the test run alone; a recorded `red` refuses
+  the cap, naming the run. If it is not deployed, the cap's
   admission requests `BuildHostDeploy(<v>)` for that SEALED set, followed by the same test run a
   candidate gets (§2 step 3) and NO switch; capped builds of the package are red, naming the
-  pending deployment, until it is `complete`, its pinned probe has been claimed, and its run is green. If the set's images are no longer in the
+  pending deployment, until it is `complete`, its pinned probe has been claimed,
+  and its verdict is recorded green. If the set's images are no longer in the
   registry, the cap cannot be admitted, and the validator says so by name.
 
 **Runtime.** This design gives the cap BUILD-and-TEST meaning only: it selects the deployment a
@@ -315,10 +333,10 @@ retention gap `BuildHosts.md` §6 lists for `mw-build-host` and the hosts' diges
 | P0 | core | this design, the owner's answers (§10) and the two register rows | no |
 | P1 | core | contract: init-only additions to `BuildHostsBlock` (`Retention`, the per-version default), the `v/` and `alias/` key forms, `Package.MaxMeshVersion` + `CapReason` + `CapTracking`, and the cap validator in `node-repo-validate.yml` | no |
 | P2 | MeshWeaver.Deploy | chart (it owns the build-host chart; core's is frozen, `BuildHosts.md` §3): render one Deployment and one ScaledObject per `v/` entry (with `minReplicaCount: 1` while the entry is `warming`, §2), plus the alias label, with `test-build-hosts.sh` fixtures for 0, 1 and 3 versions | no |
-| P3 | MeshWeaver.Plugins | the receiver and the operator: the three events → `BuildHostDeploy` / `BuildHostSwitch` / `BuildHostTeardown`, the version-keyed claim and queue, the stage-log endpoint answering by recorded version, `GET /api/builds/hosts` in the §2a shape (§4 lists the fields the resolver reads), the retention computation. **Follow-up (plugins-e6): the switch accepts a SET of runs.** e6's switch receiver checks a single `run` today; it must take every run the event names (or a parent that lists them), re-read each, and refuse when any is not `Succeeded` or did not record the candidate version (§2 step 4) | no |
+| P3 | MeshWeaver.Plugins | the receiver and the operator: the three events → `BuildHostDeploy` / `BuildHostSwitch` / `BuildHostTeardown`, the version-keyed claim and queue, the stage-log endpoint answering by recorded version, `GET /api/builds/hosts` in the §2a shape (§4 lists the fields the resolver reads), the retention computation. **Follow-up (plugins-e6): the switch accepts a SET of runs.** e6's switch receiver checks a single `run` today; it must take every run the event names (or a parent that lists them), re-read each, and refuse when any is not `Succeeded` or did not record the candidate version (§2 step 4). **Owed: the `tested` field** — the combined verdict stored with the version's set and served by `GET /api/builds/hosts` (§2a) | no |
 | P4 | core | `main-cd.yml`: replace `build-host-latest` with `build-host-deploy` → `build-host-test` → `build-host-switch` + `build-host-report`, a core `.github/build-stages.json`, the follow lane's `version` input (§4), and the `mw-core-tests` image as the set's fifth digest (D3). `build-host-test` submits ONE pinned run per shard and owns the COMBINED verdict over the shard runs and the dependents' gate runs; the switch event names all of them or their parent (§2 steps 3–4) | no |
-| P5 | core | `resolve-platform.py --from-build-hosts`, including per-package resolution under a cap, IMPLEMENTED and self-tested but INERT: no consumer passes the flag, so Plugins and the satellites stay on today's newest-sealed path | no |
-| P6 | MeshWeaver.Plugins + core | the daily cap-debt job (control), the capped-run publish path (D2), the retention of the previous `latest` and the backwards rollback switch (D4), and the `lock-pinned-digests.py` reading of `buildHostSets` (core) | no |
+| P5 | core | `resolve-platform.py --from-build-hosts`, including per-package resolution under a cap, IMPLEMENTED and self-tested but INERT: no consumer passes the flag, so Plugins and the satellites stay on today's newest-sealed path. **Owed before any consumer passes the flag:** the capped branch requires `tested: "green"` (§4); it reads `complete` alone today | no |
+| P6 | MeshWeaver.Plugins + core | the daily cap-debt job (control), the capped-run publish path (D2), the retention of the previous `latest` and the backwards rollback switch (D4), and the `lock-pinned-digests.py` reading of `buildHostSets` (core). **Required:** cap admission asks for the recorded green verdict (§5), and the candidate's plan leaves capped modules out by name (§2 step 3) | no |
 | P7 | Memex | the `buildHosts` block on `mesh/Deployments/control.json`, through the record's approval path | **yes** |
 | P8 | core | `.github/build-hosts.json` `enabled: true`, AFTER P7 (the order `BuildHosts.md` §4 fixes) | **yes** |
 | P9 | control | the roll that renders the first `build-<v>`, then the first green switch. Verify by reading `GET /api/builds/hosts` and the run nodes' recorded version, never the CD job's green | **yes** |

@@ -3311,17 +3311,21 @@ def report(plan: Plan, axis1, axis2: list[OverlayScan], registry_name: str,
                      "reference(s) — declared NOT ours to retain, so no cleanup of ours protects "
                      "them. Listed so the declaration can be checked against what is really pinned")
             else:
-                # 🚨 THE FALLBACK IS NOT A KEEP SENTENCE (#4324 review). An UNDECLARED, malformed or
-                # unreadable entry has already BLOCKED this run (`classify_foreign_registries`), so
-                # the one thing the report must not do is print a verdict over it — an unknown that
-                # reads as actionable is the whole failure mode of this family, and it would be the
-                # shape a reader is most likely to act on: a list of references under "must KEEP",
-                # produced by a run that refused.
+                # 🚨 THE FALLBACK IS NOT A KEEP SENTENCE (#4324 review), AND NOT A BLOCK SENTENCE EITHER
+                # (#9193). It said "the run is BLOCKED" for every undeclared host, but only a LIVE
+                # INSTALLATION on such a host blocks (`classify_foreign_registries`): a pin in a
+                # repository that installs nothing puts no running set at risk. So the report says
+                # what is true of every one of them — no verdict, nothing locked, nothing deleted —
+                # and names a blocker only where this run raised one.
+                blocked = sorted({instance.label for instance in plan.instances
+                                  if host in instance.undeclared_registries})
                 emit(f"      {host} (UNCLASSIFIED — {disposition}): {len(references)} committed "
                      "reference(s), and NO verdict about them. This host is not declared in "
-                     f"`{ROSTER_PATH}`'s `registries` table, so the run is BLOCKED and nothing here "
-                     "says whether anything retains these — declare it before reading this list as "
-                     "anything")
+                     f"`{ROSTER_PATH}`'s `registries` table, so nothing was locked and nothing was "
+                     "deleted for these, and nothing here says whether anything retains them — "
+                     "declare it before reading this list as anything"
+                     + (f". Live installation(s) on it, reported as a blocker: {', '.join(blocked)}"
+                        if blocked else ""))
             for repo, tag, where in references:
                 # 🚨 The floating set, not the string `latest` (#4324 review). `extract_foreign_pins`
                 # PRESERVES a moving tag, and `main`/`master`/`edge`/`stable`/`nightly` move exactly
@@ -4796,7 +4800,8 @@ _TAG_ARGUMENT = re.compile(r"--tag\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))")
 # that half goes through `mirror-image-to-registry.sh <source> <destination>…` — no `--tag` on the
 # line. A publication mechanism the derivation cannot see is a host the table never has to account
 # for, which is this issue one register down.
-_MIRROR_CALL = re.compile(r"mirror-image-to-registry\.sh\s+(.+?)\s*(?:\\|$)")
+# …and `copy-image-in-acr.sh <source> <destination>` is the same shape inside one registry (#9215).
+_MIRROR_CALL = re.compile(r"(?:mirror-image-to-registry|copy-image-in-acr)\.sh\s+(.+?)\s*(?:\\|$)")
 # …and its destinations are often an ARRAY built a line earlier (`mirror+=("…")`), so the appends
 # are collected first and `"${mirror[@]}"` is expanded from them.
 _ARRAY_APPEND = re.compile(r"(\w+)\+=\(\s*\"([^\"]+)\"\s*\)")
@@ -7765,6 +7770,32 @@ ingress:
           f"run REFUSED; a list that reads as actionable is the worst thing it can emit: "
           f"{_undeclared[-1200:]}")
 
+    check("reported as a blocker: " in _undeclared and "BLOCKED" not in _undeclared.split("UNCLASSIFIED")[1].split("\n")[0],
+          f"ARM 33a: a LIVE installation on an undeclared host blocked the run and the report does "
+          f"not say which one: {_undeclared[-1200:]}")
+    # 🚨 …AND THE SAME HOST IN A REPOSITORY THAT INSTALLS NOTHING BLOCKS NOTHING, SO THE REPORT MAY
+    # NOT SAY IT DID (#9193). Run 43537995883 printed "the run is BLOCKED" over two such pins while
+    # its one blocker was an unrelated image — an operator reads that as a second thing to fix
+    # before anything gets locked. The images here are pinned by a manifest with no installation.
+    _uninstalled = _scan2("Systemorph/MeshWeaver.Deploy", FIXTURE_OVERLAY_FOREIGN.replace(
+        '    Hosting__Deployment: "build"\n', '    Some__Setting: "x"\n'), "build-host/job.yaml")
+    check(not _uninstalled.instances and len(_uninstalled.foreign) == 2,
+          f"ARM 33a: the fixture is not a pin outside an installation: {_uninstalled}")
+    plan, _, _ = _drive(clean1, clean2 + [_uninstalled], FakeRegistry(_inventory(), FAKE_TAGS),
+                        probe=_answers())          # no dispositions ⇒ undeclared
+    check(not plan.blockers,
+          f"ARM 33a: an undeclared host in a repository that installs nothing raised a blocker, so "
+          f"no image would be locked over a pin that names no running set: {plan.blockers}")
+    _printed = io.StringIO()
+    with contextlib.redirect_stdout(_printed):
+        report(plan, clean1, clean2 + [_uninstalled], REGISTRY_DEFAULT, _inventory(),
+               apply=False, release_enabled=False, root=str(tempfile.gettempdir()))
+    _line = next((line for line in _printed.getvalue().splitlines() if "UNCLASSIFIED — " in line), "")
+    check("nothing was locked and nothing was deleted" in _line and "NO verdict" in _line,
+          f"ARM 33a: the undeclared host is not reported with what happened to it: {_line!r}")
+    check("block" not in _line.lower(),
+          f"ARM 33a: the report claims a block this run never raised (#9193): {_line!r}")
+
     # 🚨 EVERY floating tag, not the string `latest` (#4324 review). `main`, `master`, `edge`,
     # `stable` and `nightly` move exactly as `latest` does and are PRESERVED by the extractor.
     # …and every LINE POINTER, which membership alone missed: `3.0.0-latest` is what CD actually
@@ -8368,6 +8399,11 @@ ingress:
           f"ARM 34: the fleet's own registry was not derived as a push target: {sorted(_targets)}. "
           f"Its publications go through mirror-image-to-registry.sh, so a derivation that reads "
           f"only `--tag` sees an entire registry as published-to by nothing")
+    # A first-instance repository reaches the ACR through `copy-image-in-acr.sh`, a server-side import
+    # with no `--tag` on the line either (#9215).
+    check(set(_first_instance_repositories(HERE_ROOT)[0]) <= _targets.get(LANE_REGISTRY, set()),
+          f"ARM 34: a declared first-instance repository is not derived as pushed to {LANE_REGISTRY}: "
+          f"{sorted(_targets.get(LANE_REGISTRY, set()))} — copy-image-in-acr.sh went unread")
     # …and the SECOND reader: that script's destinations routinely sit on the line AFTER the source,
     # behind a `\`. Measured 2026-09-15 by disabling the join: the host survives (phase D's call is
     # one line) and `mw-plugin-test` DISAPPEARS — so the host's presence proves nothing about
