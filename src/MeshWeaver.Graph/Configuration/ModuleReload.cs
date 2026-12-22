@@ -131,6 +131,10 @@ public record ModuleReloadRequest
     /// <summary>Why the request is red (or faulted), by name. Executor-owned.</summary>
     public string? Failure { get; init; }
 
+    /// <summary>The keyed form of <see cref="Failure"/> (#9116): what a viewer reads in their own language
+    /// (<see cref="RebootText.Localize"/>) — used only while it reproduces <see cref="Failure"/>.</summary>
+    public RebootText? FailureText { get; init; }
+
     /// <summary>How many times a <see cref="ModuleReloadStatus.Faulted"/> request has been re-armed
     /// (0 on the first run). Drives the retry backoff; never a cap. Written by the re-arm.</summary>
     public int Attempt { get; init; }
@@ -233,13 +237,18 @@ public static partial class ModuleReload
     /// (#3510: an unstated reason costs every later reader), and a module name that is not blank
     /// must not carry path or whitespace characters.
     /// </summary>
-    public static string? Validate(ModuleReloadRequest request)
+    public static string? Validate(ModuleReloadRequest request) => ValidateText(request)?.ToEnglish();
+
+    /// <summary><see cref="Validate"/>, keyed. Pure.</summary>
+    /// <param name="request">The request.</param>
+    /// <returns>The refusal, or null.</returns>
+    public static RebootText? ValidateText(ModuleReloadRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Reason))
-            return "a reload needs a reason — it is carried into the restart announcement and every log line";
+            return RebootText.Of("reload.invalid.noReason");
         if (request.Module is { } module && module.Trim().Length > 0
             && module.Trim().Any(c => char.IsWhiteSpace(c) || c is '/' or '\\' or ':' or '@'))
-            return $"'{ActivationRecycle.SanitizeReason(module)}' is not a module or package name";
+            return RebootText.Of("reload.invalid.module", ("module", ActivationRecycle.SanitizeReason(module)));
         return null;
     }
 
@@ -342,8 +351,8 @@ public static partial class ModuleReload
 
         var swapFailures = counted.Where(r => r.SwapFailure is not null).ToImmutableList();
         if (!swapFailures.IsEmpty)
-            return new ModuleReloadVerdict(false, true,
-                string.Join("; ", swapFailures.Select(r => $"the live swap failed on {r.Process}: {r.SwapFailure}")));
+            return Red(swapFailed: true, RebootText.Join("; ", swapFailures.Select(r => RebootText.Of("reload.verdict.swapFailed",
+                ("process", r.Process), ("failure", r.SwapFailure ?? "")))));
 
         var unreported = aliveMembers is null
             ? ImmutableList<string>.Empty
@@ -355,7 +364,8 @@ public static partial class ModuleReload
                           from item in targets
                           let loaded = replica.Loaded.TryGetValue(item.Module, out var v) ? v : "nothing reported"
                           where !string.Equals(loaded, item.TargetVersion, StringComparison.OrdinalIgnoreCase)
-                          select $"{replica.Process} loads {item.Module} {loaded}, not {item.TargetVersion}")
+                          select RebootText.Of("reload.verdict.loads",
+                              ("process", replica.Process), ("module", item.Module), ("loaded", loaded), ("target", item.TargetVersion ?? "")))
             .ToImmutableList();
         if (mismatches.IsEmpty && !unreported.IsEmpty)
             return null;
@@ -363,7 +373,10 @@ public static partial class ModuleReload
             ? new ModuleReloadVerdict(true, false,
                 $"{counted.Count} replica(s) report "
                 + string.Join(", ", targets.Select(i => $"{i.Module} {i.TargetVersion}")) + " loaded")
-            : new ModuleReloadVerdict(false, false, string.Join("; ", mismatches));
+            : Red(swapFailed: false, RebootText.Join("; ", mismatches));
+
+        static ModuleReloadVerdict Red(bool swapFailed, RebootText detail) =>
+            new(false, swapFailed, detail.ToEnglish()) { DetailText = detail };
     }
 }
 
@@ -426,6 +439,7 @@ public static partial class ModuleReload
         RestartRequestedAt = null,
         Replicas = ImmutableDictionary<string, ModuleReloadReplica>.Empty,
         Failure = null,
+        FailureText = null,
         FaultedAt = null,
         CompletedAt = null,
         Log = request.Log.Add($"{now:u} retry {request.Attempt + 1}: re-armed after the fault '{request.Failure}'"),
@@ -500,4 +514,8 @@ public static partial class ModuleReload
 /// <param name="Loaded">Every counted replica loads every target version.</param>
 /// <param name="SwapFailed">A live swap failed on a counted replica — the fallback is one restart.</param>
 /// <param name="Detail">The sentence that says which replica loads what.</param>
-public sealed record ModuleReloadVerdict(bool Loaded, bool SwapFailed, string Detail);
+public sealed record ModuleReloadVerdict(bool Loaded, bool SwapFailed, string Detail)
+{
+    /// <summary>The keyed form of <see cref="Detail"/>, on a red verdict (#9116); null on a green one, which only the log carries.</summary>
+    public RebootText? DetailText { get; init; }
+}
