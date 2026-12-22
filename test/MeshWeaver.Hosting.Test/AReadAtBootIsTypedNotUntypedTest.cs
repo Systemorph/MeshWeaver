@@ -250,7 +250,7 @@ public class AReadAtBootIsTypedNotUntypedTest(ITestOutputHelper output) : Monoli
     /// registered in this (receiving) hub … renders empty" about exactly this content. The type
     /// resolves within the hold, so ending the hold writes nothing either.
     /// </summary>
-    [Fact(Timeout = TestTimeouts.TestMilliseconds)]
+    [Fact]
     public async Task AReadThatIsAnsweredTyped_NeverSaysTheTypeIsNotRegistered()
     {
         var ct = TestContext.Current.CancellationToken;

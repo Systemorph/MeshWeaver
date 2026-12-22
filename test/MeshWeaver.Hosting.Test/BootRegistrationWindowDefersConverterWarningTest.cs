@@ -151,7 +151,7 @@ public class BootRegistrationWindowDefersConverterWarningTest
     {
         var time = new Microsoft.Reactive.Testing.TestScheduler();
         var registry = new MeshContentTypeRegistry();
-        using var hold = registry.HoldUnresolvedWarnings(TimeSpan.FromSeconds(30), time);
+        using var hold = registry.HoldUnresolvedWarnings(TimeSpan.FromMinutes(1), time);
         var registered = new RecordingLogger<ObjectPolymorphicConverter>();
         var missing = new RecordingLogger<ObjectPolymorphicConverter>();
 
@@ -159,7 +159,7 @@ public class BootRegistrationWindowDefersConverterWarningTest
         Read(missing, registry, """{"$type":"NobodyRegistersThis","title":"x"}""");
         registry.Register(typeof(ConverterWindowProbePost), ProbeNodeType);
 
-        time.AdvanceBy(TimeSpan.FromSeconds(29).Ticks);
+        time.AdvanceBy(TimeSpan.FromSeconds(59).Ticks);
         Assert.Empty(Unregistered(missing));
 
         time.AdvanceBy(TimeSpan.FromSeconds(2).Ticks);
