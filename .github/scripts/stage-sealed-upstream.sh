@@ -6,7 +6,7 @@
 # stage-sealed-upstream.sh --self-test
 #
 # 🚨 SEVERAL STAGE REPOS (`--upstream`, repeatable; `--repo`/`--source` is the one-upstream form).
-# A consumer may require packages from more than one repository — PartnerRe.Memex's Esl requires
+# A consumer may require packages from more than one repository — a client estate repository's package requires
 # Underwriting (MeshWeaver.Reinsurance), whose own `requires` reach Process (MeshWeaver.Plugins). The
 # closure below therefore spans every upstream: each module is staged from the upstream whose
 # sealed per-package LISTING names it (its bytes are sealed there — the first listing that names it
@@ -627,7 +627,7 @@ FAKE_GIT
     "$([ $rc != 0 ] && [ $((s1 - s0)) -le 6 ] && grep -q 'did not answer within the 2 s budget' "$t/c19/log" && [ ! -d "$t/c19/out/Store" ]; echo $?)" \
     "rc=$rc; took $((s1 - s0)) s; $(cat "$t/c19/log")"
 
-  # ── several stage repos (MeshWeaver: PartnerRe.Memex's Esl requires Reinsurance AND Plugins packages) ──
+  # ── several stage repos (MeshWeaver: a client estate repository's package requires Reinsurance AND Plugins packages) ──
   # `plat` is a Plugins-shaped upstream (Store, Proc, Crm), `reins` a Reinsurance-shaped one whose
   # Uw requires Proc and Store from `plat`, and which ALSO carries a Crm directory of its own.
   local plat="$t/plat" reins="$t/reins"

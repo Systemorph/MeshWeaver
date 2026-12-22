@@ -604,7 +604,7 @@ replica's boot and their own shutdown line.
 
 so they cannot disagree. The provider re-resolves when the record's build coordinates change.
 
-`schema/{T}` names a type of the instance model. The NodeType's **own name** (`schema/DirCarrier`, `$Model/DirCarrier`) addresses its content type when no type of that name exists. A type only the definition hub knows (`schema/NodeTypeDefinition`) falls back to the hub's own registry. An untyped read on a type with no resolvable build answers the empty schema; it is never `NodeTypeDefinition` presented as content.
+`schema/{T}` names a type of the instance model. The NodeType's **own name** (`schema/Supplier`, `$Model/Supplier`) addresses its content type when no type of that name exists. A type only the definition hub knows (`schema/NodeTypeDefinition`) falls back to the hub's own registry. An untyped read on a type with no resolvable build answers the empty schema; it is never `NodeTypeDefinition` presented as content.
 
 **What it replaced** (measured on a client instance, 2026-11-03):
 - `$Schema` on a NodeType was the generic node-schema area and rendered `Content Type: NodeTypeDefinition`.

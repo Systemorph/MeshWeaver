@@ -53,7 +53,7 @@ public class AMeshCompiledTypesSchemaDescribesItsContentTest(ITestOutputHelper o
 
     private readonly string suffix = Guid.NewGuid().ToString("N")[..8];
 
-    // The type's own name differs from its content type's — as Esl/…/DirCarrier → EslOfficeCarrier does.
+    // The type's own name differs from its content type's — as Widgets/…/Supplier → WidgetSupplier does.
     private string TypeId => $"Carrier{suffix}";
     private string TypePath => $"{TestPartition}/{TypeId}";
     private string ContentTypeName => $"CarrierContent{suffix}";

@@ -73,8 +73,8 @@ internal static class NodeTypeDataModelAreas
     /// <summary>
     /// The type a <c>$Model</c> Id names in a NodeType's instance model: a registered type of that
     /// name, else — when the Id is the NodeType's OWN name (the last segment of its path, which is how
-    /// a caller that knows only the type node addresses it, e.g. <c>Esl/…/DirCarrier</c> whose content
-    /// type is <c>EslOfficeCarrier</c>) — the content type.
+    /// a caller that knows only the type node addresses it, e.g. <c>Widgets/…/Supplier</c> whose content
+    /// type is <c>WidgetSupplier</c>) — the content type.
     /// </summary>
     internal static ITypeDefinition? ResolveModelType(NodeTypeInstanceModel model, string typeName, string nodeTypePath)
         => model.AllTypes.FirstOrDefault(td => td.Type.Name == typeName)

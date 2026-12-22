@@ -18,9 +18,9 @@ Maintainer requirement: *"module uninstall must be doable in migration (e.g. whe
 
 A package that is renamed, or merged into another, leaves its old self behind on every instance that had it:
 the old partition with its `Store/Plugin` root, its NodeTypes (shown twice in the data model explorer next to the
-new package's), sometimes its install record, sometimes not. Measured on partnerre-test (2026-11-30): the
-packages `EslOfficeSync` and `EslUnderwriting` were consolidated into `Esl`; their partitions and types stayed,
-with NO `Plugins/EslOfficeSync` install record, so `uninstall_package` refused them ("not an installed package
+new package's), sometimes its install record, sometimes not. Measured on a client instance (2026-11-30): the
+packages `WidgetSync` and `WidgetPricing` were consolidated into `Widgets`; their partitions and types stayed,
+with NO `Plugins/WidgetSync` install record, so `uninstall_package` refused them ("not an installed package
 here"). The governed `package.remove` then failed on the recursive delete: a node of a leftover type whose module
 can no longer compile has a hub that never answers the delete's `ValidateDeleteRequest`.
 
@@ -31,7 +31,7 @@ The package that replaces others names them in its root's content:
 ```json
 "content": {
   "$type": "PluginContent",
-  "supersedes": ["EslOfficeSync", "EslUnderwriting"],
+  "supersedes": ["WidgetSync", "WidgetPricing"],
   …
 }
 ```
@@ -46,7 +46,7 @@ a partition that merely looks like a leftover, is never retired here.
 
 `PackageSupersession` runs **after every install through the funnel** (`PackageInstaller.Install`,
 `InstallNodeRepoDelta`: an update is an install) and in the **boot default install**, after the registry
-retirements (over every install record, so an already up-to-date `Esl` still acts). For each declared id
+retirements (over every install record, so an already up-to-date `Widgets` still acts). For each declared id
 (`PackageSupersession.Decide`, pure):
 
 - skipped and named: a malformed id, the package itself, or an id installed from **another source** (a package

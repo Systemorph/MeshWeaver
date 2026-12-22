@@ -96,7 +96,7 @@ name: Node repo publish-bake (reusable)
 #       stage-modules: Store                         # what this repo USES; their `requires`
 #                                                    # closure is staged with them, never listed
 #       # SEVERAL stage repos (one owner): whitespace/newline-separated, each optionally
-#       # `owner/name=segment`; the requires closure spans them (PartnerRe.Memex's Esl):
+#       # `owner/name=segment`; the requires closure spans them (a client estate repository's package):
 #       #   upstream-sources: plugins reinsurance
 #       #   stage-repo: Systemorph/MeshWeaver.Plugins Systemorph/MeshWeaver.Reinsurance
 #     secrets:
@@ -304,7 +304,7 @@ on:
           All must share ONE owner (one App installation token reads them all) and every segment
           must be in upstream-sources. The requires closure then spans them: a package is staged
           from the repo whose sealed listing names it, else from the FIRST declared repo carrying it
-          (stage-sealed-upstream.sh). E.g. PartnerRe.Memex's Esl:
+          (stage-sealed-upstream.sh). E.g. a client estate repository's package:
           `Systemorph/MeshWeaver.Plugins Systemorph/MeshWeaver.Reinsurance`.
           🚧 Transitional. The directive is that a repo builds only what it OWNS and consumes its
           upstreams as pre-built released artifacts; `upstream-sources` above is the half of that
@@ -1622,7 +1622,7 @@ jobs:
           set -euo pipefail
           # stage-repo may name SEVERAL repositories (whitespace/newline-separated, each optionally
           # `owner/name=segment`): a consumer whose packages require packages of more than one
-          # repository (PartnerRe.Memex's Esl: MeshWeaver.Reinsurance AND MeshWeaver.Plugins).
+          # repository (a client estate repository's package: MeshWeaver.Reinsurance AND MeshWeaver.Plugins).
           read -r -a stage_items <<< "$(printf '%s' "$STAGE_REPO" | tr '\n' ' ')"
           if [ "${#stage_items[@]}" -gt 1 ] && [ -n "$STAGE_SOURCE" ]; then
             echo "::error::stage-source ('$STAGE_SOURCE') names ONE bake source, but stage-repo names ${#stage_items[@]} repositories — write each as owner/name=segment in stage-repo instead."

@@ -500,7 +500,7 @@ The gate lanes stayed green because they seed the whole sealed upstream, not a l
 
 #### Several stage repositories — the closure spans them
 
-A consumer may require packages that more than one repository ships. PartnerRe.Memex's `Esl` requires
+A consumer may require packages that more than one repository ships. A client estate repository's package requires
 `Reinsurance`, `Claims`, `Underwriting` and `LossModelling` (MeshWeaver.Reinsurance) and `Crm`, `AI`
 and `BusinessRules` (MeshWeaver.Plugins), and Reinsurance's `Underwriting` in turn requires Plugins'
 `Process`. So `stage-repo` takes several repositories, whitespace- or newline-separated, each
