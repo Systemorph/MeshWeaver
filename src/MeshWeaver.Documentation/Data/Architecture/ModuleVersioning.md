@@ -858,7 +858,16 @@ that platform.
      the repository that owns it — carrying every node type (`"nodeType": "Process/Book"`) and public
      C# name the change adds. A surface no published release carries yet is SAID on the run and left
      alone; it is derived once that release is tagged, so a cross-repository pair lands its upstream
-     half first.
+     half first;
+   - core surface — the package's `minMeshVersion`: a C# name the change adds that core declares
+     public at the newest sealed set, and that appears nowhere in core's sources at the set the floor
+     names, raises the floor to the FIRST sealed set declaring it. A repository that compiles only
+     against the newest set stays green without it (MeshWeaver.Reinsurance: Underwriting used
+     `ChipBarTemplate` and later `[NodeTypeValidator]` with floors admitting sets that lacked them, and
+     an older instance recorded `CS0103`). The sets are core CD's successful runs that GitHub still
+     lists. A floor older than those is judged against the next readable set, and the run says so.
+     A name core already used as a word at the floor is never blamed. What only the compiler can
+     attribute is left to the compile error.
 
    The derivation is `.github/scripts/derive-requires-floors.py` here, run by the reusable lane
    `.github/workflows/node-repo-derive-floors.yml` that every node repository calls on its pull

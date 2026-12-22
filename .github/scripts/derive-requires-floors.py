@@ -13,6 +13,11 @@
       --upstream-cache DIR                                       where their partial clones are kept
       env MW_UPSTREAM_TOKEN                                      a token that can read them (private repositories)
 
+    core surface (rule 4, needs --base):
+      --core-surface main         the core line whose sealed sets a package's `minMeshVersion` names
+      --core-cache DIR            where core's partial clone is kept
+      env GH_TOKEN                a token for the REST listing of core's CD runs (core is public; raises the limit)
+
 THE CANONICAL COPY lives in Systemorph/MeshWeaver `.github/scripts/` and is fetched by the reusable lane
 `.github/workflows/node-repo-derive-floors.yml` at the lane's own vintage. It acts on `--root` (default:
 the working directory's repository), never on wherever this file sits. It began as
@@ -75,6 +80,24 @@ raises the floor to that exact version (`Process@^4.3.0` -> `Process@^4.5.0`). A
 published release carries yet (the dependency's pull request has not merged or not been tagged) is
 SAID, never written and never red: nothing can be derived until it is published, and the floor the
 author holds is left alone. A floor is only ever raised; the search stays inside the floor's MAJOR.
+
+RULE 4 - CORE SURFACE -> minMeshVersion (against --base, with --core-surface). A package's
+`content.minMeshVersion` admits every platform set at or above it, so a change that uses core surface
+NEWER than that set ships a package an older mesh syncs and cannot compile. Measured twice in
+MeshWeaver.Reinsurance, whose CI compiles only against the newest sealed set and so stayed green:
+#345 moved Underwriting onto core's `ChipBarTemplate` (first sealed in 4.0.14544) with the floor at
+4.0.13190, and an instance on an older core recorded `CS0103 'ChipBarTemplate'` for
+Underwriting/Submission (Reinsurance#454); #451 used `[NodeTypeValidator]` (first sealed in 4.0.16287)
+with the floor at 4.0.14544, hand-raised by #452 (Reinsurance#453). So for every C# name a package's
+change ADDS (comments and strings stripped, its own repository's declarations excluded) that core
+declares public in `src/` at the newest sealed set and that appears nowhere in core's sources at the
+set the floor names, the tool finds the first sealed set that declares it and raises the floor to it
+- the floor the author would have had to type, written instead. A name core already used as a word
+at the floor is never blamed (core re-declaring `Message` says nothing about which `Message` the
+package binds), so the rule misses what only the compiler can attribute (MeshWeaver.Plugins'
+`Missing core surface` job covers that from the compile error); a miss is a rule that stays silent,
+never a wrong floor. The sets are core CD's successful runs on the line, the only readable ones: a
+floor older than the oldest of them is judged against that oldest set and SAID.
 """
 from __future__ import annotations
 
@@ -167,7 +190,8 @@ def bumped_minor(version):
 @dataclass
 class Edit:
     """One derived write. kind `requires`: in `package`'s requires, the entry for `dependency` moves
-    `old` -> `new`. kind `version`: `package`'s content.version moves `old` -> `new`."""
+    `old` -> `new`. kind `version`: `package`'s content.version moves `old` -> `new`. kind `platform`:
+    `package`'s content.minMeshVersion moves `old` -> `new` (rule 4)."""
     kind: str
     package: str
     old: str
@@ -177,6 +201,8 @@ class Edit:
     def describe(self):
         if self.kind == "requires":
             return f"{self.package}/index.json requires {self.old} -> {self.new}"
+        if self.kind == "platform":
+            return f"{self.package}/index.json content.minMeshVersion {self.old} -> {self.new}"
         return f"{self.package}/index.json content.version {self.old} -> {self.new}"
 
 
@@ -387,7 +413,7 @@ def read_pkgs(read):
             continue
         c = c.get("content", c)
         pkgs[name] = {"version": c.get("version"), "requires": c.get("requires") or [],
-                      "module": c.get("module")}
+                      "module": c.get("module"), "minMeshVersion": c.get("minMeshVersion")}
     return pkgs
 
 
@@ -776,7 +802,183 @@ def derive_external(root, pkgs, uses, upstreams, notes):
     return out
 
 
-def derive(root, pkgs, base=None, upstreams=None, notes=None):
+# ─────────────────────────── RULE 4: core surface -> the package's minMeshVersion ───────────────────────────
+
+CORE_REPO = "Systemorph/MeshWeaver"
+CORE_CD_WORKFLOW = "main-cd.yml"
+#: GitHub lists at most 1000 runs of a filtered query (10 pages of 100); core also deletes old runs.
+CORE_RUN_PAGES = 10
+#: `4.0.16287`: a SemVer-era platform set, MAJOR.MINOR.<core CD run> (resolve-platform.py compose_set_name).
+PLATFORM_SET = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+#: The core line that seals each platform MAJOR (core .github/delivery-lines.json).
+LINE_OF_MAJOR = {4: "main"}
+CORE_SOURCES = (":(glob)src/**/*.cs",)
+
+
+def platform_set(text):
+    """(major, minor, ordinal) of a SemVer-era platform set, or None (a `-ci.` or `rc` floor, junk). Pure."""
+    m = PLATFORM_SET.match((text or "").strip())
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def public_core_names(diff_text):
+    """(names declared public, every capitalised identifier) on the `+` lines of a diff from the empty
+    tree. An attribute class also declares its short name: `[NodeTypeValidator]` uses
+    `NodeTypeValidatorAttribute`. Pure."""
+    declared, words = set(), set()
+    for line in diff_text.splitlines():
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        body = line[1:]
+        words.update(IDENTIFIER.findall(body))
+        for k in (PUBLIC_TYPE, PUBLIC_MEMBER):
+            m = k.match(body)
+            if m:
+                declared.add(m.group(1))
+                if m.group(1).endswith("Attribute") and len(m.group(1)) > len("Attribute"):
+                    declared.add(m.group(1)[:-len("Attribute")])
+    return declared, words
+
+
+class CoreSets:
+    """Core's sealed platform sets on one line, oldest first, as (ordinal, core commit), and what each
+    declares public in `src/`. The sets are core CD's SUCCESSFUL `main-cd.yml` runs - run number =
+    set ordinal, head sha = the commit it built - read over REST (`runs`, or injected for a test).
+    Sources come from a blob-less partial clone of core, one commit deep per set, every blob a set
+    needs fetched in ONE request.
+
+    🚨 THE HISTORY IS FINITE. GitHub lists at most 1000 runs of a query and core's old runs are
+    deleted, so the oldest readable set is a few weeks old. A floor older than that is judged against
+    the OLDEST READABLE set: a name absent there was absent at the floor too, so every write is still
+    correct, but a name added between the floor and that set is not seen - said in a note."""
+
+    def __init__(self, line, cache, runs=None, url=None, token=None):
+        self.line = line
+        self.cache = pathlib.Path(cache)
+        self.url = url or f"https://github.com/{CORE_REPO}.git"
+        self._token = token if token is not None else __import__("os").environ.get("GH_TOKEN", "")
+        self._runs = runs
+        self._scan = {}
+
+    def sets(self):
+        if self._runs is None:
+            self._runs = self._read_runs()
+        return self._runs
+
+    def _read_runs(self):
+        import urllib.request
+        found = {}
+        for page in range(1, CORE_RUN_PAGES + 1):
+            url = (f"https://api.github.com/repos/{CORE_REPO}/actions/workflows/{CORE_CD_WORKFLOW}/runs"
+                   f"?branch={self.line}&status=success&per_page=100&page={page}")
+            req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
+                                                       "X-GitHub-Api-Version": "2022-11-28",
+                                                       **({"Authorization": f"Bearer {self._token}"} if self._token else {})})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    batch = json.load(r).get("workflow_runs") or []
+            except Exception as e:  # noqa: BLE001 - any failure is a refusal, never "no sets"
+                raise SystemExit(f"✗ cannot list core's sealed sets ({url}): {e}")
+            for run in batch:
+                if run.get("head_branch") == self.line and run.get("conclusion") == "success" \
+                        and isinstance(run.get("run_number"), int) and run.get("head_sha"):
+                    found[run["run_number"]] = run["head_sha"]
+            if len(batch) < 100:
+                break
+        if not found:
+            raise SystemExit(f"✗ core line {self.line} lists no successful {CORE_CD_WORKFLOW} run - "
+                             "refusing to judge floors against nothing")
+        return sorted(found.items())
+
+    def _git(self, *args):
+        d = self.cache / "core"
+        if not (d / "HEAD").exists():
+            d.mkdir(parents=True, exist_ok=True)
+            for a in (["init", "-q", "--bare"], ["remote", "add", "origin", self.url],
+                      ["config", "remote.origin.promisor", "true"],
+                      ["config", "remote.origin.partialclonefilter", "blob:none"]):
+                subprocess.run(["git", *a], cwd=d, capture_output=True, text=True)
+        return subprocess.run(["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args], cwd=d,
+                              capture_output=True, text=True, encoding="utf-8", errors="surrogateescape")
+
+    def scan(self, sha):
+        """(declared public, every identifier) of core's `src/` C# at `sha`. Cached per commit."""
+        if sha not in self._scan:
+            r = self._git("fetch", "-q", "--no-tags", "--depth=1", "--filter=blob:none", "origin", sha)
+            if r.returncode != 0:
+                raise SystemExit(f"✗ cannot fetch core commit {sha[:12]}: {(r.stderr or '').strip()[-300:]}")
+            # A diff from the empty tree prefetches every blob in ONE request (see Upstreams.public_names).
+            r = self._git("diff-tree", "-r", "-p", "--no-renames", "--no-color", EMPTY_TREE, sha, "--", *CORE_SOURCES)
+            if r.returncode != 0 or not r.stdout:
+                raise SystemExit(f"✗ cannot read core's sources at {sha[:12]}: {(r.stderr or '').strip()[-300:]}")
+            self._scan[sha] = public_core_names(r.stdout)
+        return self._scan[sha]
+
+
+def derive_core_surface(root, pkgs, uses, core, notes, own=None):
+    """RULE 4. For every package whose change adds C#: the names it uses that core declares public at
+    the newest set and that appear NOWHERE in core's sources at the set its `minMeshVersion` names
+    (absent as a word, so a name core merely re-declared is never blamed). Each is placed on the
+    first set that declares it (binary search: core does not withdraw public surface inside a
+    major), and the floor rises to the latest of them. Returns Findings; what cannot be judged is a
+    note, never red."""
+    out = []
+    for b, (_refs, idents) in sorted(uses.items()):
+        if not idents:
+            continue
+        raw = pkgs[b].get("minMeshVersion")
+        floor = platform_set(raw)
+        if floor is None:
+            if raw:
+                notes.append(f"{b}: minMeshVersion {raw!r} is not a platform set (MAJOR.MINOR.<run>) - its core "
+                             "surface is not judged")
+            continue
+        if LINE_OF_MAJOR.get(floor[0]) != core.line:
+            notes.append(f"{b}: minMeshVersion {raw} is on platform {floor[0]}.x, not on core line {core.line} - "
+                         "its core surface is not judged")
+            continue
+        sets = core.sets()
+        if own is None:
+            own = declared_in_tree(root)
+            own |= {n[:-len("Attribute")] for n in own if n.endswith("Attribute") and len(n) > len("Attribute")}
+        newest_declared, _ = core.scan(sets[-1][1])
+        candidates = sorted(idents & newest_declared - own)
+        if not candidates:
+            continue
+        if floor[2] > sets[-1][0]:
+            notes.append(f"{b}: minMeshVersion {raw} is above the newest sealed set {floor[0]}.{floor[1]}.{sets[-1][0]} "
+                         "- left as written")
+            continue
+        at = next(i for i, (n, _sha) in enumerate(sets) if n >= floor[2])
+        if sets[at][0] != floor[2]:
+            notes.append(f"{b}: minMeshVersion {raw} is not a core set this lane can read (" + (
+                "older than the oldest, " if at == 0 else "") + f"judged against the next one, "
+                f"{floor[0]}.{floor[1]}.{sets[at][0]}); core surface added between the two is not judged")
+        _, floor_words = core.scan(sets[at][1])
+        window = sets[at:]
+        need, why = -1, []
+        for name in candidates:
+            if name in floor_words:
+                continue
+            i = first_release(window, lambda k, name=name: name in core.scan(window[k][1])[0])
+            if i is None or i == 0:
+                continue
+            if i > need:
+                need, why = i, [name]
+            elif i == need:
+                why.append(name)
+        if need < 0:
+            continue
+        new = f"{floor[0]}.{floor[1]}.{window[need][0]}"
+        out.append(Finding(
+            f"{b}: this change uses {', '.join(why)} of core, first declared in the sealed set {new} (core "
+            f"{window[need][1][:10]}), while {b} declares minMeshVersion {raw}. Derived: minMeshVersion {new} - "
+            f"a mesh on an older platform would sync {b} and fail to compile it.",
+            [Edit("platform", b, raw, new)]))
+    return out
+
+
+def derive(root, pkgs, base=None, upstreams=None, notes=None, core=None):
     """Every derived floor the tree does not carry: rule 2 (against `base`) first, then rule 1 over
     the versions rule 2 bumps, so one write converges. Returns (findings, red) - `red` are problems
     no write can fix. Pure on `pkgs` (a copy is bumped)."""
@@ -807,9 +1009,13 @@ def derive(root, pkgs, base=None, upstreams=None, notes=None):
     seen = {(e.package, e.dependency) for f in findings for e in f.edits if e.kind == "requires"}
     findings += [f for f in evaluate(work, moved)
                  if (f.edits[0].package, f.edits[0].dependency) not in seen]
+    uses = None
     if base and upstreams is not None:
         uses = external_uses(root, work, point, set(names))
         findings += derive_external(root, work, uses, upstreams, notes if notes is not None else [])
+    if base and core is not None:
+        uses = uses if uses is not None else external_uses(root, work, point, set(names))
+        findings += derive_core_surface(root, work, uses, core, notes if notes is not None else [])
     return findings, red
 
 
@@ -824,7 +1030,18 @@ def write_edits(root, edits):
             raise SystemExit(f"✗ {path}: no such package to write {e.describe()} into")
         text = path.read_text(encoding="utf-8")
         content = json.loads(text).get("content") or {}
-        if e.kind == "version":
+        if e.kind == "platform":
+            cur = content.get("minMeshVersion")
+            have, want = platform_set(cur), platform_set(e.new)
+            if want is None:
+                raise SystemExit(f"✗ {path}: {e.describe()} names no platform set")
+            if have is not None and have[:2] == want[:2] and have[2] >= want[2]:
+                continue
+            new, n = re.subn(r'("minMeshVersion"\s*:\s*)"' + re.escape(cur or "") + '"',
+                             lambda m: f'{m.group(1)}"{e.new}"', text)
+            check = lambda c: c.get("minMeshVersion") == e.new
+            what = Edit("platform", e.package, cur, e.new)
+        elif e.kind == "version":
             cur = content.get("version")
             if mm(cur) and mm(cur) >= mm(e.new):
                 continue
@@ -923,7 +1140,11 @@ def main(argv):
         repos = FLEET_UPSTREAMS if opt("--upstream") == "fleet" else tuple(opt("--upstream").split(","))
         import tempfile
         upstreams = Upstreams(repos, opt("--upstream-cache") or pathlib.Path(tempfile.gettempdir()) / "mw-upstream-releases")
-    findings, red = derive(root, pkgs, base, upstreams, notes)
+    core = None
+    if opt("--core-surface"):
+        import tempfile
+        core = CoreSets(opt("--core-surface"), opt("--core-cache") or pathlib.Path(tempfile.gettempdir()) / "mw-core-sets")
+    findings, red = derive(root, pkgs, base, upstreams, notes, core)
     for n in notes:
         print(f"::notice title=Floor not derived (yet)::{n}")
     edits = [e for f in findings for e in f.edits]
@@ -937,7 +1158,7 @@ def main(argv):
             print(f"wrote {e.describe()}")
         findings = []
     if findings or red:
-        print("::error::a requires floor is below the one derived from its dependency's version", file=sys.stderr)
+        print("::error::a floor (requires or minMeshVersion) is below the one derived from what the change uses", file=sys.stderr)
         for f in findings + red:
             print("  " + f.message, file=sys.stderr)
         if findings:
@@ -947,7 +1168,9 @@ def main(argv):
         return 1
     print(f"✓ {len(pkgs)} package(s); every requires floor is satisfiable and at least the floor derived from "
           "its dependencies' versions" + ("" if base else " (no --base: rules 2 and 3 not evaluated).")
-          + ("" if upstreams is None or not base else f" Rule 3 read the releases of {', '.join(upstreams.repos)}."))
+          + ("" if upstreams is None or not base else f" Rule 3 read the releases of {', '.join(upstreams.repos)}.")
+          + ("" if core is None or not base else (f" Rule 4 read core line {core.line}'s sealed sets "
+             f"{core._runs[0][0]}..{core._runs[-1][0]}." if core._runs else " Rule 4 found no core surface to judge.")))
     return 0
 
 
@@ -999,6 +1222,7 @@ def self_test():
     finally:
         _module_project_dir = real
     git_cases()
+    core_cases()
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         (pathlib.Path(d) / "scripts").mkdir()
@@ -1078,7 +1302,7 @@ def self_test():
     # review of #5578: a message never prints 'None' for a missing base version
     msg = evaluate_new_members(pk3, None, new, used)
     assert msg and "None" not in msg[0] and "AI ? -> 1.43" in msg[0], msg
-    print("✓ self-test passed: the TimeTracking/Crm positive control derives and writes Crm@^4.3.0; a settled stale floor is derived once; the window stays shut for a dependent changed before the bump or untouched (an unrelated pull request), and for the 2026-11-30 storm as it really happened (a stale recorded base); bump-and-use in one pull request in either commit order; a bump that arrived on main through a merge; rule 2 bumps the minor and raises the floor in one write; plans apply onto another tree and never lower; rule 3 reads another repository's release tags - a node type and a C# name each raise the floor to the first release carrying them, an old surface, a mention or a namesake raise nothing, an unpublished surface or a floor ahead of the releases is said and left, a bare entry gains a floor")
+    print("✓ self-test passed: the TimeTracking/Crm positive control derives and writes Crm@^4.3.0; a settled stale floor is derived once; the window stays shut for a dependent changed before the bump or untouched (an unrelated pull request), and for the 2026-11-30 storm as it really happened (a stale recorded base); bump-and-use in one pull request in either commit order; a bump that arrived on main through a merge; rule 2 bumps the minor and raises the floor in one write; plans apply onto another tree and never lower; rule 3 reads another repository's release tags - a node type and a C# name each raise the floor to the first release carrying them, an old surface, a mention or a namesake raise nothing, an unpublished surface or a floor ahead of the releases is said and left, a bare entry gains a floor; rule 4 raises minMeshVersion to the first sealed core set declaring a name the change uses (#451 -> 4.0.300, #345 -> 4.0.200), never for old surface, a mention, a namesake, a name core already used or one only core tests declare, and says what it cannot judge")
 
 
 def git_cases():
@@ -1405,6 +1629,126 @@ def external_cases(quiet):
         write_edits(sat, edits)
         assert json.loads((sat / "Home" / "index.json").read_text())["content"]["requires"] == ["Proc@^4.1.0", "Elsewhere"]
         assert first_release([], lambda i: True) is None and first_release([1, 2, 3], lambda i: i >= 1) == 1
+
+
+def core_cases():
+    """RULE 4 on scratch repositories: a CORE whose three sealed sets add `ChipBarTemplate` (set 200) and
+    `NodeTypeValidatorAttribute` (set 300), and a satellite whose Underwriting package declares a floor -
+    the Reinsurance #451/#452 positive control first, then every way nothing may be written."""
+    import tempfile
+
+    quiet = ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.fsmonitor=false",
+             "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+
+        def g(cwd, *a):
+            return subprocess.run(["git", *quiet, *a], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+        core = d / "core"
+        core.mkdir()
+        g(core, "init", "-q")
+        g(core, "config", "uploadpack.allowFilter", "true")
+        g(core, "config", "uploadpack.allowAnySHA1InWant", "true")
+        sets = []
+
+        def seal(ordinal, files):
+            for name, text in files.items():
+                (core / name).parent.mkdir(parents=True, exist_ok=True)
+                (core / name).write_text(text)
+            g(core, "add", "-A")
+            g(core, "commit", "-qm", f"set {ordinal}")
+            sets.append((ordinal, g(core, "rev-parse", "HEAD")))
+
+        seal(100, {"src/MeshWeaver.Layout/Controls.cs": "public static class Controls\n{\n    public static object Stack() => null;\n}\n",
+                   "src/MeshWeaver.Data/Message.cs": "internal sealed class Envelope { public string Message { get; init; } }\n"})
+        seal(150, {"src/MeshWeaver.Data/Other.cs": "public sealed class Unrelated\n{\n}\n"})
+        seal(200, {"src/MeshWeaver.Layout/ChipBar.cs": "public static class ChipBarTemplate\n{\n}\n",
+                   "src/MeshWeaver.Data/Message.cs": "public sealed class Envelope { public string Message { get; init; } }\n"})
+        seal(250, {"src/MeshWeaver.Data/Other.cs": "public sealed class Unrelated\n{\n    public int X { get; init; }\n}\n"})
+        seal(300, {"src/MeshWeaver.Graph/NodeTypeValidatorAttribute.cs":
+                   "public sealed class NodeTypeValidatorAttribute : System.Attribute\n{\n}\n",
+                   "test/MeshWeaver.Graph.Test/Only.cs": "public sealed class OnlyInCoreTests\n{\n}\n"})
+
+        sat = d / "satellite"
+        sat.mkdir()
+        g(sat, "init", "-q")
+
+        def put(floor, files=None, name="Underwriting"):
+            (sat / name).mkdir(exist_ok=True)
+            content = {"version": "4.48", "requires": []}
+            if floor is not None:
+                content["minMeshVersion"] = floor
+            (sat / name / "index.json").write_text(json.dumps({"id": name, "content": content}, indent=2) + "\n")
+            for f, text in (files or {}).items():
+                (sat / name / f).parent.mkdir(parents=True, exist_ok=True)
+                (sat / name / f).write_text(text)
+
+        def commit(msg):
+            g(sat, "add", "-A")
+            g(sat, "commit", "-qm", msg)
+            return g(sat, "rev-parse", "HEAD")
+
+        def run(base, visible=None):
+            notes = []
+            pkgs = read_pkgs(lambda: ((ix.parent.name, ix.read_text()) for ix in sorted(sat.glob("*/index.json"))))
+            cs = CoreSets("main", d / "cache", runs=list(visible or sets), url=str(core), token="")
+            found, red = derive(sat, pkgs, base, None, notes, cs)
+            return [e for f in found for e in f.edits], red, notes
+
+        put("4.0.200", {"Submission/Source/Form.cs": "class Form { object c = ChipBarTemplate.Build(); }\n"})
+        c0 = commit("base")
+
+        # ── POSITIVE (#451): an attribute first sealed in 300, the floor at 200 -> derived 4.0.300 and written
+        put("4.0.200", {"Submission/Source/Validator.cs": "[NodeTypeValidator]\nclass SubmissionCreateValidator { }\n"})
+        commit("#451")
+        edits, red, notes = run(c0)
+        assert not red and edits == [Edit("platform", "Underwriting", "4.0.200", "4.0.300")], (edits, red, notes)
+        before = (sat / "Underwriting" / "index.json").read_text()
+        write_edits(sat, edits)
+        assert (sat / "Underwriting" / "index.json").read_text() == before.replace('"4.0.200"', '"4.0.300"')
+        commit("derived")
+        assert run(c0)[0] == [], "once written, nothing more is derived"
+        assert write_edits(sat, [Edit("platform", "Underwriting", "4.0.200", "4.0.250")]) == [], "a floor is never lowered"
+
+        # ── POSITIVE (#345): the floor names a set that is not a run (between 100 and 150) -> the next set judges it
+        g(sat, "reset", "-q", "--hard", c0)
+        put("4.0.120", {"Submission/Source/Form.cs": "class Form { object c = ChipBarTemplate.Build(); object s = Controls.Stack(); }\n"})
+        commit("#345")
+        edits, _, notes = run(c0)
+        assert edits == [Edit("platform", "Underwriting", "4.0.120", "4.0.200")], edits
+        assert any("judged against the next one, 4.0.150" in n for n in notes), notes
+
+        # ── NEGATIVE: surface the floor's set already declares; a mention; a namesake the satellite declares;
+        # a name core used as a word before declaring it public (`Message`); a name only core's TESTS declare
+        g(sat, "reset", "-q", "--hard", c0)
+        put("4.0.200", {"Submission/Source/A.cs": "class A { object c = ChipBarTemplate.Build(); // NodeTypeValidator\n"
+                                                  "  string s = \"NodeTypeValidator\"; string m = e.Message; object o = new OnlyInCoreTests(); }\n"})
+        commit("old surface and mentions")
+        assert run(c0)[0] == [], run(c0)
+        put("4.0.200", {"Submission/Source/V.cs": "[NodeTypeValidator]\nclass V { }\n",
+                        "Submission/Source/Own.cs": "internal sealed class NodeTypeValidatorAttribute : System.Attribute { }\n"})
+        commit("a namesake of its own")
+        assert run(c0)[0] == [], "a name the satellite declares itself is its own, not core's"
+
+        # ── NOTES, never written: no floor / a pre-SemVer floor / another major; a floor above the newest
+        # set; a floor older than the oldest readable set (judged against that set, and SAID)
+        for floor, said in ((None, None), ("3.0.0-ci.7845", "not a platform set"), ("3.1.500", "not on core line"),
+                            ("4.0.900", "above the newest sealed set")):
+            g(sat, "reset", "-q", "--hard", c0)
+            put(floor, {"Submission/Source/V.cs": "[NodeTypeValidator]\nclass V { }\n"})
+            commit(f"floor {floor}")
+            edits, red, notes = run(c0)
+            assert edits == [] and not red and (said is None or any(said in n for n in notes)), (floor, edits, notes)
+        g(sat, "reset", "-q", "--hard", c0)
+        put("4.0.50", {"Submission/Source/V.cs": "[NodeTypeValidator]\nclass V { }\n"})
+        commit("floor before the readable history")
+        edits, red, notes = run(c0, visible=sets[1:])
+        assert edits == [Edit("platform", "Underwriting", "4.0.50", "4.0.300")], edits
+        assert any("older than the oldest" in n for n in notes), notes
+        assert platform_set("4.0.16287") == (4, 0, 16287) and platform_set("3.0.0-ci.7845") is None
+        assert public_core_names("+public sealed class NodeTypeValidatorAttribute : Attribute\n")[0] == \
+            {"NodeTypeValidatorAttribute", "NodeTypeValidator"}
 
 
 if __name__ == "__main__":

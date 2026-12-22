@@ -1,0 +1,17 @@
+{
+  "id": "MRoe_Access",
+  "namespace": "MeshWeaver/_Access",
+  "name": "MRoe Access",
+  "icon": "/static/NodeTypeIcons/shield.svg",
+  "nodeType": "AccessAssignment",
+  "content": {
+    "$type": "AccessAssignment",
+    "accessObject": "MRoe",
+    "displayName": "Max Roe",
+    "roles": [
+      {
+        "role": "Viewer"
+      }
+    ]
+  }
+}

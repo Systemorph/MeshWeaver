@@ -46,7 +46,9 @@ namespace MeshWeaver.Graph.Security;
 /// <list type="bullet">
 ///   <item><see cref="WellKnownUsers.System"/> — middleware, onboarding, eager partition
 ///     provisioning. This is exactly the identity that writes the mirror and creates new
-///     partition schemas; it bypasses both rules.</item>
+///     partition schemas; it bypasses both rules. One write it cannot make: a create under the
+///     retired <c>User</c> partition while every writable store says that partition is not there
+///     (MeshWeaver#9123, <see cref="RefuseWhenRetiredUserPartitionIsAbsent"/>).</item>
 ///   <item>The caller's <b>own</b> partition (<c>{userId}/…</c>) — always exists after
 ///     onboarding.</item>
 ///   <item>Creating a <c>Space</c> — the explicit partition-creation path, owned by
@@ -116,7 +118,9 @@ public sealed class PartitionWriteGuardValidator : INodeValidator, IOwnerEnforce
         // path that legitimately writes the mirror AND creates new partition schemas, so
         // it bypasses both rules.
         if (string.Equals(userId, WellKnownUsers.System, StringComparison.OrdinalIgnoreCase))
-            return Observable.Return(NodeValidationResult.Valid());
+            return context.Operation == NodeOperation.Create && IsUnderRetiredUserPartition(context.Node.Path)
+                ? RefuseWhenRetiredUserPartitionIsAbsent(context)
+                : Observable.Return(NodeValidationResult.Valid());
 
         var partition = GetFirstSegment(context.Node.Path);
         if (string.IsNullOrEmpty(partition))
@@ -284,6 +288,60 @@ public sealed class PartitionWriteGuardValidator : INodeValidator, IOwnerEnforce
 
                 // Mixed (some provider unsure) or all indeterminate → allow.
                 return NodeValidationResult.Valid();
+            });
+    }
+
+    /// <summary>The pre-v10 user layout, <c>User/{id}/…</c>. The partition's own name is no write into it.</summary>
+    private static bool IsUnderRetiredUserPartition(string? path) =>
+        path is not null && path.StartsWith("User/", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The one refusal the System identity meets (MeshWeaver#9123): a create at <c>User/{id}/…</c> on a
+    /// store that has no <c>User</c> partition. V27 renamed its schema to <c>auth</c>, and a user's
+    /// home has been the partition <c>{id}</c> since v10, so such a create can never land. It reached
+    /// the store and came back as an unexplained <c>42P01 relation "user.mesh_nodes" does not exist</c>,
+    /// logged at Error as an unexpected failure — on the control instance, system agents writing scratch
+    /// nodes to what they took for their home.
+    ///
+    /// <para>Refused only when EVERY writable provider says the partition does not exist. A store that
+    /// still holds the legacy layout, and one that cannot tell (in-memory, file system, a failed probe),
+    /// keep accepting the write. A read-only provider cannot take the write, so it has no vote.</para>
+    /// </summary>
+    private IObservable<NodeValidationResult> RefuseWhenRetiredUserPartitionIsAbsent(NodeValidationContext context)
+    {
+        var writable = _hub.ServiceProvider.GetServices<IPartitionStorageProvider>()
+            .Where(p => !p.IsReadOnly)
+            .ToList();
+        if (writable.Count == 0)
+            return Observable.Return(NodeValidationResult.Valid());
+
+        return Observable.CombineLatest(writable
+                .Select(p => Observable.Defer(() => p.PartitionExists("User"))
+                    .Take(1)
+                    .Timeout(TimeSpan.FromSeconds(5))
+                    // No answer is indeterminate, never absent — and it must not leave the create unanswered.
+                    .DefaultIfEmpty(null)
+                    .Catch<bool?, Exception>(ex =>
+                    {
+                        _logger.LogDebug(ex,
+                            "PartitionWriteGuard: existence probe failed for 'User' via {Provider}; treating as indeterminate",
+                            p.Name);
+                        return Observable.Return<bool?>(null);
+                    }))
+                .ToList())
+            .Take(1)
+            .Select(answers =>
+            {
+                if (!answers.All(exists => exists == false))
+                    return NodeValidationResult.Valid();
+                _logger.LogWarning(
+                    "PartitionWriteGuard: blocked Create by System at {Path} — this store has no 'User' partition",
+                    context.Node.Path);
+                return NodeValidationResult.Invalid(
+                    $"Cannot create '{context.Node.Path}': this store has no 'User' partition. "
+                    + "A user's home is the partition named after the user ('{id}/…'), not 'User/{id}/…'. "
+                    + "Nothing was written; create the node in a partition that exists.",
+                    NodeRejectionReason.InvalidPath);
             });
     }
 

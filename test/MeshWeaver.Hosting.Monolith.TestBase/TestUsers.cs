@@ -17,15 +17,15 @@ public static class TestUsers
     /// </summary>
     public static readonly AccessContext Admin = new()
     {
-        ObjectId = "Roland",
-        Name = "Roland",
-        Email = "rbuergi@systemorph.com",
+        ObjectId = "MMuster",
+        Name = "MMuster",
+        Email = "mmuster@example.com",
         Roles = ["Admin"]
     };
 
     /// <summary>
     /// Dedicated test user with Admin access.
-    /// Has Roland_Access.json and TestUser_Access.json in all sample data folders.
+    /// Has MMuster_Access.json and TestUser_Access.json in all sample data folders.
     /// </summary>
     public static readonly AccessContext TestUser = new()
     {
@@ -58,7 +58,7 @@ public static class TestUsers
 
     // TestUser is the default test-circuit identity (TestUsers.TestUser), so it leads the list.
     private static readonly string[] SampleUserNames =
-        ["TestUser", "Roland", "Samuel", "Alice", "Bob", "Carol", "David", "Emma"];
+        ["TestUser", "MMuster", "MRoe", "Alice", "Bob", "Carol", "David", "Emma"];
 
     /// <summary>
     /// AccessAssignment granting Public users Admin rights.
@@ -121,7 +121,7 @@ public static class TestUsers
     /// the evaluator folded them into every node's permissions, undeniably; see
     /// PaywallRealGateShapeTests). Tests used to free-ride on <c>Roles = ["Admin"]</c>; access
     /// now comes from assignment NODES, in tests exactly as in production. Deliberately grants
-    /// <see cref="Admin"/> (Roland) ONLY — the harness's ambient setup identity.
+    /// <see cref="Admin"/> (MMuster) ONLY — the harness's ambient setup identity.
     /// <see cref="TestUser"/> is excluded on purpose: suites use it as a SUBJECT (grant it
     /// Viewer/Editor per test and assert the resulting affordances — MenuAccessControlTest), and
     /// a baked-in root Admin would shadow every such role. Public, Anonymous, groups and
@@ -130,7 +130,7 @@ public static class TestUsers
     /// </summary>
     public static MeshNode[] DevLoginAdminAccess() =>
         // Node id deliberately differs from the runtime convention ({subject}_Access): several
-        // suites CREATE `_Access/Roland_Access` themselves in SetupAccessRightsAsync, and a
+        // suites CREATE `_Access/MMuster_Access` themselves in SetupAccessRightsAsync, and a
         // static node at the same path makes that create collide (completes empty). The
         // evaluator folds assignments by accessObject, not node id, so this grants identically.
         new[] { Admin }.Select(u => new MeshNode($"{u.ObjectId}_DevLoginAccess", "_Access")
