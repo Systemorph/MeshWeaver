@@ -296,7 +296,7 @@ public class AFailedOwnerWriteIsRetriedTest(ITestOutputHelper output) : Monolith
     /// <summary>
     /// What a failed STORE write does, measured: it is not this failure. The owner's own commit is in
     /// memory and does not wait for the store, so the fold runs; the writer, whose statement is
-    /// acknowledged from the store, is told at once and nothing hangs. No commit was retried.
+    /// acknowledged from the store, is told at once and nothing hangs.
     /// </summary>
     [Fact(Timeout = 120_000)]
     public async Task AFailedStoreWrite_IsToldToTheWriter_AndDoesNotStopTheFold()
@@ -304,8 +304,10 @@ public class AFailedOwnerWriteIsRetriedTest(ITestOutputHelper output) : Monolith
         var ct = TestContext.Current.CancellationToken;
         await Write("StoreOnce", "1.0.0", PackageRecordWriteIntent.CreateAllowed, ct);
         var injector = Mesh.ServiceProvider.GetRequiredService<FaultInjectingStorageAdapter>();
-        injector.FailOperations(RecordPath("StoreOnce"), StorageLegs.Write,
-            _ => new InvalidOperationException("the store is down (test fault)"), times: 1);
+        // Down for every write of the record, never for one: a background service writes this record too
+        // (the auto-update policy), and a one-shot fault can be spent on it.
+        using var down = injector.FailOperations(RecordPath("StoreOnce"), StorageLegs.Write,
+            _ => new InvalidOperationException("the store is down (test fault)"));
 
         var told = await InstallRecordGate.Write(Mesh, (await Access.RunAsSystem(() => Mesh.GetMeshNodeStream(RecordPath("StoreOnce")))
                 .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct)) with
@@ -314,8 +316,6 @@ public class AFailedOwnerWriteIsRetriedTest(ITestOutputHelper output) : Monolith
             }, PackageRecordWriteIntent.Restamp, NullLogger.Instance)
             .Select(_ => (Exception?)null).Catch((Exception ex) => Observable.Return<Exception?>(ex))
             .Timeout(TestTimeouts.Convergence).Await(ct);
-        Output.WriteLine($"PROBE writer told: {told?.GetType().Name}: {told?.Message}");
-
         var record = await Live<PackageManifest>(RecordPath("StoreOnce"), r => r.Version == "1.1.0" && r.RecordFacts is null, ct);
         Assert.Null(record.OwnerFault);
         Assert.NotNull(told);
