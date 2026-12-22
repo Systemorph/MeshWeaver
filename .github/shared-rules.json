@@ -75,20 +75,18 @@
     "Systemorph/MeshWeaver.Plugins",
     "Systemorph/MeshWeaver.Education",
     "Systemorph/MeshWeaver.Reinsurance",
-    "Systemorph/Memex"
+    "Systemorph/Memex",
+    "Systemorph/MeshWeaver.Deploy"
   ],
   "pair-only-repos-note": [
     "Repositories a `Pairs-with:` counterpart may ALSO be declared in, read only by",
-    "scripts/check-cross-repo-pair.py (never by the shared-rules gate, which reads `repos`). They",
-    "consume this repository by CHECKOUT and ProjectReference its paths, so a removal here can red",
-    "their required checks, but they are not in the shared-rule baseline. MeshWeaver#7415:",
-    "MeshWeaver.Deploy's chart guards compile against core's project paths, and before this list a",
-    "declaration naming Deploy was refused as 'not a sibling repository'. A repo added here must also",
-    "be added to the cross-repo-pair job's fleet-reader mint in dotnet-test.yml."
+    "scripts/check-cross-repo-pair.py (never by the shared-rules gate, which reads `repos`): they",
+    "consume this repository by CHECKOUT and ProjectReference its paths (MeshWeaver#7415), but carry",
+    "no shared rule. None today: MeshWeaver.Deploy, the one this list was made for, carries the",
+    "process blocks and is in `repos`. A repo added here must also be added to the cross-repo-pair",
+    "job's fleet-reader mint in dotnet-test.yml."
   ],
-  "pair-only-repos": [
-    "Systemorph/MeshWeaver.Deploy"
-  ],
+  "pair-only-repos": [],
   "hubs-note": [
     "There are TWO hubs, and which one is authoritative depends on the KIND of rule. This is not",
     "a proposal — it is what the seven files already say about themselves (measured 2026-08-30):",
@@ -123,7 +121,8 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/Memex"
+        "Systemorph/Memex",
+        "Systemorph/MeshWeaver.Deploy"
       ],
       "slots": [],
       "why": [
@@ -160,7 +159,8 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/Memex"
+        "Systemorph/Memex",
+        "Systemorph/MeshWeaver.Deploy"
       ],
       "slots": [
         "doc-home",
@@ -305,7 +305,8 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/Memex"
+        "Systemorph/Memex",
+        "Systemorph/MeshWeaver.Deploy"
       ],
       "slots": [],
       "why": [
@@ -372,7 +373,8 @@
         "Systemorph/MeshWeaver",
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
-        "Systemorph/Memex"
+        "Systemorph/Memex",
+        "Systemorph/MeshWeaver.Deploy"
       ],
       "slots": [],
       "why": [
@@ -449,7 +451,8 @@
         "Systemorph/MeshWeaver.Plugins",
         "Systemorph/MeshWeaver.Education",
         "Systemorph/MeshWeaver.Reinsurance",
-        "Systemorph/Memex"
+        "Systemorph/Memex",
+        "Systemorph/MeshWeaver.Deploy"
       ],
       "slots": [],
       "why": [
@@ -492,7 +495,12 @@
       "id": "outside-pull-requests",
       "hub": "Systemorph/MeshWeaver",
       "required-in": [
-        "Systemorph/MeshWeaver"
+        "Systemorph/MeshWeaver",
+        "Systemorph/MeshWeaver.Plugins",
+        "Systemorph/MeshWeaver.Education",
+        "Systemorph/MeshWeaver.Reinsurance",
+        "Systemorph/Memex",
+        "Systemorph/MeshWeaver.Deploy"
       ],
       "slots": [],
       "why": [
@@ -501,12 +509,9 @@
         "without write access is the exception, so the same instructions applied to it.",
         "",
         "A PROCESS block: it governs how an agent handles a pull request, which is the same in every repository, so it is",
-        "required in every registered repo once the spokes carry it.",
+        "required in every registered repo.",
         "",
-        "No slots. The text names no signal a reviewer looks for: this repository is public.",
-        "",
-        "🚧 ADDITION IN FLIGHT — step 1 of 3 (this register's header): required-in names the hub only. Step 2: the",
-        "spokes copy the hub text. Step 3: widen required-in to every registered repo and delete this paragraph."
+        "No slots. The text names no signal a reviewer looks for: this repository is public."
       ]
     },
     {

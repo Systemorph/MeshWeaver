@@ -4114,7 +4114,7 @@ jobs:
         private-key: ${{ secrets.FLEET_READER_APP_PRIVATE_KEY }}
         owner: Systemorph
         repositories: >-
-          MeshWeaver,MeshWeaver.Plugins,MeshWeaver.Education,MeshWeaver.Reinsurance,Memex
+          MeshWeaver,MeshWeaver.Plugins,MeshWeaver.Education,MeshWeaver.Reinsurance,Memex,MeshWeaver.Deploy
         permission-contents: read
 
     # PRESENT is not VALID. Prove the capability this gate actually needs — reading each repo —
@@ -4297,7 +4297,7 @@ jobs:
         app-id: ${{ secrets.FLEET_READER_APP_ID }}
         private-key: ${{ secrets.FLEET_READER_APP_PRIVATE_KEY }}
         owner: Systemorph
-        # The register's `repos` PLUS its `pair-only-repos` (MeshWeaver.Deploy, #7415): a
+        # The register's `repos` PLUS its `pair-only-repos` (#7415; none today): a
         # repository that consumes core by checkout can be a declared counterpart, so the token
         # must be able to resolve one there. The probe below reads both lists and fails on any
         # repo this mint does not reach.
