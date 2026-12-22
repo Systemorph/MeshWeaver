@@ -2724,11 +2724,13 @@ public static class MeshExtensions
         // What WriteMany reported as committed — read by the terminal error path so a storage
         // failure mid-batch reports what actually landed instead of guessing.
         var written = ImmutableList<MeshNode>.Empty;
-        // The paths the write phase ATTEMPTED (set right before WriteMany subscribes). WriteMany
-        // can throw after partially committing (Postgres windows commit per table, then a later
-        // window rethrows) WITHOUT emitting — `written` then stays empty although nodes exist.
-        // The error path probes these to keep the failure report honest.
-        string[]? attemptedPaths = null;
+        // The nodes the write phase ATTEMPTED, exactly as stamped (set right before WriteMany
+        // subscribes). WriteMany can throw after partially committing (Postgres windows commit per
+        // table, then a later window rethrows) WITHOUT emitting — `written` then stays empty although
+        // nodes exist. The error path probes these paths and rolls back what landed; the STAMPED
+        // nodes are kept, not just their paths, because the rollback recognises its own rows by the
+        // creation stamp this request minted.
+        ImmutableList<MeshNode> attempted = ImmutableList<MeshNode>.Empty;
 
         // ——— Phase 1: existence — ONE batched authoritative read plus the static/config fallback
         // the singular create consults (a definition-only catalog type-def is NOT a real node). ———
@@ -2874,7 +2876,7 @@ public static class MeshExtensions
                             // write goes through; the installer's System-side bulk path skipped
                             // it and left nodes in storage that the running mesh could not
                             // resolve. ———
-                            attemptedPaths = stamped.Select(n => n.Path).ToArray();
+                            attempted = stamped;
                             return persistence.WriteManyAndPublishCreated(stamped, options, changeFeed)
                                 .Select(list => list.ToImmutableList())
                                 .Do(list => written = list)
@@ -2882,13 +2884,16 @@ public static class MeshExtensions
                                 {
                                     if (list.Count != stamped.Count)
                                     {
-                                        PostFail(
-                                            LocalizableText.Keyed(
+                                        // No handler has run for ANY of these rows, so they are the
+                                        // same ghosts a mid-batch storage fault leaves: roll them back.
+                                        var accepted = list.Select(n => n.Path).ToHashSet(StringComparer.Ordinal);
+                                        return RollBackPartialLanding(
+                                                hub, stamped.Where(n => accepted.Contains(n.Path)).ToImmutableList(),
+                                                stamped.Count,
                                                 $"Storage accepted {list.Count} of {stamped.Count} nodes — the batch did not land completely.",
-                                                "activity.node.bulkCreate.incompleteLanding",
-                                                ("accepted", list.Count), ("total", stamped.Count)),
-                                            NodeCreationRejectionReason.Unknown, created: list);
-                                        return Observable.Empty<(ImmutableList<MeshNode>, ImmutableList<string>)>();
+                                                logger)
+                                            .Do(report => PostFail(report, NodeCreationRejectionReason.Unknown))
+                                            .SelectMany(_ => Observable.Empty<(ImmutableList<MeshNode>, ImmutableList<string>)>());
                                     }
 
                                     // ——— Phase 7: post-creation handlers per created node,
@@ -2939,7 +2944,7 @@ public static class MeshExtensions
                             // transaction). A partially-landed batch keeps its own louder report,
                             // whatever made the rest fail.
                             //
-                            // The count is the REQUEST's, never `attemptedPaths` — the store can be
+                            // The count is the REQUEST's, never `attempted` — the store can be
                             // unreachable at the phase-1 existence ReadMany, long before anything is
                             // stamped, and "Bulk creation of 0 node(s)" would then be the one number
                             // in the sentence that is wrong.
@@ -2948,17 +2953,17 @@ public static class MeshExtensions
                                 + "{ExceptionMessage} — {Durability}. The fault is the data store, "
                                 + "not this batch; the caller is answered Unavailable.",
                                 nodes.Count, ex.GetType().Name, ex.Message,
-                                attemptedPaths is { Length: > 0 }
+                                !attempted.IsEmpty
                                     ? "the write had STARTED, so an unknown subset may be durable"
                                     : "nothing was written");
                             // 🚨 Which sentence is a claim about the DATA, so pick it on evidence.
-                            // `attemptedPaths` is set once the batch has been stamped and handed to
+                            // `attempted` is set once the batch has been stamped and handed to
                             // the store, so a fault after that point may have landed part of it.
                             // Saying "nothing was written" there would be false, and the caller's
                             // natural response — retry the whole batch — would double-write
                             // whatever did land.
                             PostFail(
-                                attemptedPaths is { Length: > 0 }
+                                !attempted.IsEmpty
                                     ? StoreReachability.BulkCreationMayHavePartiallyLanded(nodes.Count)
                                     : StoreReachability.BulkCreationNotAttempted(nodes.Count),
                                 NodeCreationRejectionReason.Unavailable);
@@ -2983,29 +2988,102 @@ public static class MeshExtensions
                     // WriteMany can partially COMMIT and then throw without emitting (Postgres
                     // windows are each their own transaction) — `written` is then empty although
                     // nodes exist. The attempted paths were all absent before the write (existence-
-                    // filtered), so anything present NOW landed in this batch: probe and report it,
-                    // never claim a clean refusal for a half-landed batch. Best-effort probe: a
-                    // failing read falls back to the plain report rather than masking the error.
-                    if (attemptedPaths is { Length: > 0 } probe && written.Count == 0)
-                        persistence.ReadMany(probe, options)
+                    // filtered), so anything present NOW landed in this batch.
+                    //
+                    // 🚨 And it is ROLLED BACK, not merely reported (#9910). Not one post-creation
+                    // handler has run for these rows, and the obvious next step — retrying the batch —
+                    // skips every path that already exists, so their handlers would NEVER run: the
+                    // invisible ghost population of #4449, reached through the store instead of
+                    // through a handler. Removing them is what makes the same request retryable.
+                    //
+                    // Best-effort probe: a failing read falls back to the plain report rather than
+                    // masking the error.
+                    if (!attempted.IsEmpty && written.Count == 0)
+                        persistence.ReadMany(attempted.Select(n => n.Path).ToArray(), options)
+                            .Select(n => n.Path)
                             .ToList()
-                            .Catch<IList<MeshNode>, Exception>(probeEx =>
+                            .Catch<IList<string>, Exception>(probeEx =>
                             {
                                 logger.LogWarning(probeEx,
                                     "[CreateNodes] partial-landing probe failed — reporting without it");
-                                return Observable.Return((IList<MeshNode>)new List<MeshNode>());
+                                return Observable.Return((IList<string>)new List<string>());
                             })
-                            .Subscribe(found =>
+                            .SelectMany(found =>
                             {
-                                written = found.ToImmutableList();
-                                ReportError();
-                            });
+                                if (found.Count == 0)
+                                    return Observable.Return((LocalizableText?)null);
+                                var present = found.ToHashSet(StringComparer.Ordinal);
+                                var landed = attempted.Where(n => present.Contains(n.Path)).ToImmutableList();
+                                logger.LogError(ex,
+                                    "[CreateNodes] the write failed AFTER {Written} of {Count} node(s) were persisted — "
+                                    + "rolling them back, because none of their post-creation handlers ran",
+                                    landed.Count, attempted.Count);
+                                return RollBackPartialLanding(hub, landed, attempted.Count, ex.Message, logger)
+                                    .Select(report => (LocalizableText?)report);
+                            })
+                            .Subscribe(
+                                report =>
+                                {
+                                    if (report is null)
+                                        ReportError();
+                                    else
+                                        PostFail(report, StoreReachability.IsStoreUnreachable(ex)
+                                            ? NodeCreationRejectionReason.Unavailable
+                                            : NodeCreationRejectionReason.Unknown);
+                                },
+                                // Every rollback fault is already an Undetermined outcome, so this is
+                                // a defect in the report itself — and the caller is still answered.
+                                rollbackEx =>
+                                {
+                                    logger.LogError(rollbackEx,
+                                        "[CreateNodes] rolling back a partial landing failed");
+                                    ReportError();
+                                });
                     else
                         ReportError();
                 });
 
         return request.Processed();
     }
+
+    /// <summary>
+    /// Rolls back the rows of a bulk create whose WRITE did not land completely (#9910), and says
+    /// what remains. Storage commits a batch in several transactions, so a fault in a later one
+    /// leaves the earlier rows durable — and no post-creation handler has run for any of them. A
+    /// retry skips existing paths, so those handlers would never run at all.
+    ///
+    /// <para>Reverse caller order (children before parents) and the per-row lineage check are
+    /// <see cref="CompensateFailedCreate"/>'s contract, the same one a failed handler uses: a row
+    /// this request did not write is left alone and named.</para>
+    /// </summary>
+    /// <param name="hub">The handling hub.</param>
+    /// <param name="landed">The rows found durable, AS THIS REQUEST STAMPED THEM, in caller order.</param>
+    /// <param name="attempted">How many nodes the write phase attempted.</param>
+    /// <param name="cause">The original failure's own words.</param>
+    /// <param name="logger">The create's logger.</param>
+    /// <returns>One report: the cause, then what was removed and what a human has to look at.</returns>
+    private static IObservable<LocalizableText> RollBackPartialLanding(
+        IMessageHub hub, ImmutableList<MeshNode> landed, int attempted, string cause, ILogger logger)
+        => landed.Reverse()
+            .Select(node => CompensateFailedCreate(hub, node, "create", logger))
+            .Concat()
+            .ToList()
+            .Select(outcomes =>
+            {
+                var removed = outcomes.Count(o => o.Disposition == RollbackDisposition.Removed);
+                var needsAHuman = outcomes
+                    .Where(o => o.Disposition is RollbackDisposition.LeftInPlace or RollbackDisposition.Undetermined)
+                    .Select(o => o.Message)
+                    .ToImmutableList();
+                // Verbatim for the reason the handler rollback's report is: it is assembled, with a
+                // variable-length tail of per-node outcomes no catalog template can carry.
+                return LocalizableText.Verbatim(
+                    $"The batch failed while it was being written: {cause} "
+                    + $"{landed.Count} of its {attempted} node(s) had already been written; {removed} of those were rolled back."
+                    + (needsAHuman.IsEmpty
+                        ? " Nothing from this batch remains, so the same request can be retried."
+                        : " " + string.Join(" ", needsAHuman)));
+            });
 
     /// <summary>
     /// PHASE 7 of the bulk create: the post-creation handlers, per created node, in caller order —
