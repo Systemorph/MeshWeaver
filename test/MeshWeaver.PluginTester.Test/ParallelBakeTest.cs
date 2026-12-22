@@ -367,6 +367,7 @@ public partial class ParallelBakeTest(ITestOutputHelper output)
             var serial = Bake(repo, serialOut, maxParallel: 1);
             var serialAgain = Bake(repo, serialAgainOut, maxParallel: 1);
             var parallel = Bake(repo, parallelOut, maxParallel: 6);
+            Assert.Matches(@"(?m)^bake: slowest: \S+ [0-9]+\.[0-9] s", parallel.Log);
 
             // THE BASELINE: two SERIAL bakes of one tree agree once the per-emit fields are masked.
             // That is the strongest equality the serial bake itself offers, so it is the bar.
@@ -463,6 +464,19 @@ public partial class ParallelBakeTest(ITestOutputHelper output)
         ];
     }
 
+    /// <summary>The bake names the types that took the most compile work, longest first (#8504).</summary>
+    [Fact]
+    public void SlowestLine_NamesTheLongestCompiles_LongestFirst_AndNoMoreThanItsCount()
+    {
+        var compiles = Enumerable.Range(1, TreeBake.SlowestCount + 2)
+            .Select(i => ($"Pkg/T{i}", TimeSpan.FromSeconds(i)))
+            .Append(("Pkg/A", TimeSpan.FromSeconds(TreeBake.SlowestCount + 2)));
+
+        Assert.Equal(
+            "bake: slowest: Pkg/A 7.0 s, Pkg/T7 7.0 s, Pkg/T6 6.0 s, Pkg/T5 5.0 s, Pkg/T4 4.0 s",
+            TreeBake.SlowestLine(compiles));
+    }
+
     private sealed record BakeRun(TreeBake.Report Report, string Log);
 
     private BakeRun Bake(string repo, string outDir, int maxParallel)
@@ -491,6 +505,7 @@ public partial class ParallelBakeTest(ITestOutputHelper output)
     [
         .. log.Split('\n')
             .Where(l => !l.StartsWith("bake: compiled ", StringComparison.Ordinal))
+            .Where(l => !l.StartsWith("bake: slowest: ", StringComparison.Ordinal))
             .Select(l => l.Replace(outDir, "<out>", StringComparison.Ordinal)),
     ];
 
