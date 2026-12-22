@@ -23,6 +23,10 @@ worker runs the script and writes the result back onto the same **Activity node*
 already watches, so a python **or** js/ts run surfaces output **identically** to a C# one. With no
 worker connected the run reports that in the same output pane — nothing hangs.
 
+A run has no time limit while its worker is connected. When the dispatcher's request budget elapses
+without a reply, the pane says that no answer has come yet and the run stays Running. If the worker is
+still disconnected one budget later, the run ends as Failed and says that the worker was lost.
+
 ## Inside the node
 
 The node above is nothing more than a `CodeConfiguration` with `Language = "python"` and

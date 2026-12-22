@@ -264,11 +264,20 @@ public static class PackageInstaller
     private static IObservable<InstallResult> HoldRootDuringInstall(
         IMessageHub hub, PackageManifest manifest, IObservable<InstallResult> install)
     {
+        // 🚨 MeshWeaver#9604: the update writes a type's new source, then the instances, and only then
+        // requests the release. An instance written in between is typed by the build still held, which
+        // cannot declare a member the new source adds. The installer is the one party that knows the
+        // source is moving before anything can observe it, so it says so for as long as it runs. Same
+        // Using shape as the lease below: released on every ending.
+        var contentTypes = hub.ServiceProvider.GetService<IMeshContentTypeRegistry>();
+        var lossless = contentTypes is null
+            ? install
+            : Observable.Using(() => contentTypes.HoldForUpdate(InstallRootOf(manifest)), _ => install);
         var leases = hub.ServiceProvider.GetService<PackageRootInstallLeases>();
         return leases is null
-            ? install
+            ? lossless
             : leases.HoldDuring(
-                InstallRootOf(manifest), InstallLeaseHolder(manifest), install);
+                InstallRootOf(manifest), InstallLeaseHolder(manifest), lossless);
     }
 
     private static IObservable<InstallResult> InstallCore(

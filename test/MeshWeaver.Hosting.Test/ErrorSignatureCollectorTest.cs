@@ -53,6 +53,23 @@ public class ErrorSignatureCollectorTest
             "a digest carries the template, never the values the line was formatted with");
     }
 
+    /// <summary>
+    /// An alarm that files its own ticket (Plugins#7412) logs one Error line for the log pipeline and is
+    /// skipped here; the same category's ordinary Error, and another named event, are still collected.
+    /// </summary>
+    [Fact]
+    public void AnErrorWithItsOwnTicket_IsNotCollected_AndTheSameCategoryStillIs()
+    {
+        var (collector, logger) = Tap();
+
+        logger.LogError(new EventId(0, ErrorSignatureLoggerProvider.OwnTicketEventName), "{Kind} on {Deployment} RAISED", "RollStuck", "globex");
+        collector.Pending().Should().BeEmpty("the fault already has a ticket that names it");
+
+        logger.LogError("The sweep of {Deployment} failed", "globex");
+        logger.LogError(new EventId(7, "Other"), "{Kind} could not be judged", "RollStuck");
+        collector.Pending().Should().HaveCount(2, "only the marked record is skipped, never its category");
+    }
+
     [Fact]
     public void DifferentTemplatesOrExceptions_AreDifferentSignatures_AndCriticalWins()
     {

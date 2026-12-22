@@ -330,15 +330,16 @@ took the token skip, reported `Imported`, and left two drifted Markdown rows unt
 > Two-way generalizes this to *every* server-side edit (no explicit claim needed) as long as it
 > post-dates the last sync.
 
-### The four facts on a sync source — and why they disagree on purpose
+### The five facts on a sync source — and why they disagree on purpose
 
-A sync source records **four separate facts**, and reading any one of them as the answer to
+A sync source records **five separate facts**, and reading any one of them as the answer to
 another's question is how an investigation goes wrong. They are deliberately independent:
 
 | Field | The question it answers | When it moves |
 |---|---|---|
 | `lastSyncAttemptAt` + `lastSyncOutcome` | *When did a sync last RUN here, and what did it conclude?* | **Every** conclusion — an import, a no-op, one that preserved server-side edits, one that landed nothing. |
 | `lastSyncCommitSha` | *Which repo commit has this Space already got?* | Whenever the mesh genuinely reached that commit — **including** a no-op update, so a repo commit touching no node files does not leave the Space forever "behind". |
+| `lastContentCommitSha` | *Which commit describes the content in the mesh while a retirement is held?* | Set when an import landed everything and only holds a NodeType the repository dropped (its instances still exist), so `lastSyncCommitSha` stays behind. The combo gate reads it first. Empty in every other state. |
 | `lastSyncedAt` | *When were mesh and repo last RECONCILED?* — the two-way **conflict horizon** | Only on an import that really reconciled: **not** on a fingerprint-matched no-op, **not** when server-newer nodes were preserved, **not** when something failed to land. |
 | `lastAttemptedCommitSha` + `lastAttemptWasFinal` (+ `lastAttemptedConfigFingerprint`) | *Have we already LOOKED at exactly these bytes, as this source is configured now, and could looking again change the answer?* | On every import conclusion, a refusal included; **cleared** by an export and by a hold. This is the pair that makes a green build or a publication announcement free for a source that cannot converge, and the fingerprint is what lets an edit of the source re-attempt at the same commit — see [What a Green Build Costs a Synced Space](/Doc/Architecture/GitSyncTriggerCost). |
 

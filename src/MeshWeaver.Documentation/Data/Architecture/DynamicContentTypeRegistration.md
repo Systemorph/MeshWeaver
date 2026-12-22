@@ -611,6 +611,21 @@ before its settle window, for a path advance only, and only for a compiled, coll
 MVID differs from the published one). With the mark, the two seams below keep the JSON; without it,
 the content is typed and the drop is logged, as before (#1388).
 
+**A build that is DUE counts like one that is published.** The installer writes a type's new source,
+then the instances, and requests the release last, so a package update always writes its nodes
+BEFORE a newer build exists. Until 2026-12-22 the mark came only with the publication, and that
+order still lost the added member's data. Two more signals close it, and `IsSuperseded` answers for
+all three:
+
+- **The source moved** (`NoteSourceAhead`): the same watcher reports, on every emission of the
+  type's record, whether the source is known to be ahead of the build the record names. "Known"
+  means a recorded source snapshot that differs, or a `StaleAdopted` build; a build whose snapshot
+  was never recorded proves nothing. The mark is taken back when the record says the build matches
+  its source again.
+- **The package is being updated** (`HoldForUpdate`): the installer holds every content type under
+  its root for as long as an install or incremental update runs. It is the only party that knows the
+  source is moving before anything can observe it.
+
 Two seams (`ContentMemberCoverage`):
 
 - **Recovery is refused when it would drop a member of a superseded type.**
@@ -636,7 +651,11 @@ the newer build), `MeshContentTypeRegistryTest` (`…WithNoNewerBuildKnown_IsTyp
 `APublicationOfTheHeldBuild_OrOfANonBuildType_MarksNothing`) and `ContentMemberCoverageTest`
 (converter-backed and dictionary types drop nothing).
 
-**Not covered:** a mark lives in the process that saw the publication. A replica on which no
+`APackageUpdateStoresAnAddedMembersDataTest` drives the installer itself, full and incremental.
+
+**Not covered:** the installer's hold is held in the process that installs. A node whose activation
+lives on ANOTHER replica depends on that replica's watcher having seen the source move, which is a
+short race the hold does not close. And a mark lives in the process that saw the publication. A replica on which no
 activation of the type is live learns nothing, so a read there types with a warning; its next
 activation binds the newer build anyway. A restart clears the marks with the held types.
 
