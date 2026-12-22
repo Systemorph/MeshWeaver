@@ -35,6 +35,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1671,6 +1672,49 @@ def run_acr_copy_cases(root, case) -> None:
          "copy-image-in-acr.sh" in bodies and "imagetools create" not in bodies, bodies[-600:])
 
 
+# ── The arm script's self-test runs in jobs with a PARTIAL checkout (#9962) ─────────────────────
+# #9947 added a self-test case that read main-cd.yml. The pull request's CI has the whole tree, so it
+# passed; `arm`, `control-first` and control-always-latest check out only some paths, so it crashed there
+# and every CD run stopped offering builds. Each such job's self-test is run here on exactly the files
+# that job checks out.
+ARM_SCRIPT = ".github/scripts/arm-promoted-set.py"
+
+
+def run_arm_self_test(root: Path, paths: list[str]) -> tuple[int, str]:
+    with tempfile.TemporaryDirectory() as td:
+        for rel in paths:
+            src, dst = root / rel, Path(td) / rel
+            if src.is_dir():
+                shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))
+            elif src.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(src, dst)
+        p = subprocess.run([sys.executable, ARM_SCRIPT, "--self-test"], cwd=td, capture_output=True, text=True)
+        return p.returncode, (p.stdout + p.stderr)[-600:]
+
+
+def run_partial_checkout_cases(root, case) -> None:
+    import yaml
+
+    seen = []
+    for wf in sorted((root / ".github/workflows").glob("*.yml")):
+        if f"{ARM_SCRIPT} --self-test" not in wf.read_text():
+            continue
+        for name, job in yaml.safe_load(wf.read_text())["jobs"].items():
+            steps = job.get("steps") or []
+            if not any(f"{ARM_SCRIPT} --self-test" in str(s.get("run", "")) for s in steps):
+                continue
+            sparse = [str((s.get("with") or {}).get("sparse-checkout", "")).split() for s in steps
+                      if str(s.get("uses", "")).startswith("actions/checkout")
+                      and "repository" not in (s.get("with") or {})]
+            if not sparse or not sparse[0]:
+                continue  # the whole tree
+            seen.append(name)
+            rc, log = run_arm_self_test(root, sparse[0])
+            case(f"arm self-test passes on the partial checkout of `{wf.name}` / `{name}`", rc == 0, log)
+    case("the partial-checkout cases found the arm and control-first jobs", {"arm", "control-first"} <= set(seen), str(seen))
+
+
 # ── The ladder: a registry blip is retried, and is never a link verdict (#9944) ─────────────────
 # main-cd run 51154156717: `docker run` pulled the tester implicitly, the registry answered EOF once,
 # and the promoted set was refused for the fleet as if a module did not link. Both steps are EXECUTED
@@ -1729,6 +1773,10 @@ def run_ladder_cases(root, case) -> None:
          stage != 0 and link is None and not any(c.startswith("run ") for c in docker) and "not a verdict" in log,
          f"stage={stage} link={link} {docker} {log}")
     jobs = yaml.safe_load((root / WORKFLOW).read_text())["jobs"]
+    prefix = re.search(r'^LADDER_LINK_STEP_PREFIX = "(.+)"$', (root / ARM_SCRIPT).read_text(), re.M)
+    case("ladder: main-cd.yml names the link step arm-promoted-set.py looks for",
+         prefix is not None and any(str(s.get("name", "")).startswith(prefix.group(1))
+                                    for s in jobs["platform-ladder-compat"]["steps"]), str(prefix))
     for job in ("platform-ladder-compat", "published-modules"):
         implicit = [line.strip() for st in jobs[job]["steps"] for line in str(st.get("run", "")).splitlines()
                     if re.search(r"\bdocker (run|create)\b", line) and "--pull never" not in line]
@@ -3016,6 +3064,7 @@ def main() -> int:
     print()
     print(f"── steps `{IMAGE_VERSION_STEP_NAME}` (every image leg) ──")
     run_image_version_cases(root, case)
+    run_partial_checkout_cases(root, case)
     run_ladder_cases(root, case)
     run_acr_copy_cases(root, case)
 
