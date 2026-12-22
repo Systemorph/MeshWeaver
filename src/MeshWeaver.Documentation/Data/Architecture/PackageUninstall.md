@@ -180,6 +180,10 @@ So nothing outside the record's own hub lands or removes a package's module
   and runs it again. This is the resume path a new activation takes, so it is idempotent the same way,
   and the operations queued behind it are not held until a recycle. A failed promotion of a queued
   operation recovers the same way: an unchanged queue would never wake the owner again.
+  The pending failure is held as state until an opening of the watcher consumes it. It is not an
+  event: the record is replayed while the watcher is still subscribing, so a write it issues can fail
+  before the watcher listens for failures. An event would then be lost, and the operation would wait
+  for the next submission or a recycle.
 - **A refusal is an answer, and a fault says whether it may clear.** A refused landing reaches the
   adoption as its named `Failure`, with nothing landed. A removal the owner did not carry out faults
   with the owner's words. A landing that FAULTS on the owner (an I/O error on the volume, a timeout)

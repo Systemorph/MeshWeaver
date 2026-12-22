@@ -56,6 +56,11 @@ public class AModuleLandsThroughItsInstallRecordTest(ITestOutputHelper output) :
     private int hideStagedOnce;
     private int hidden;
     private int promoteFailures;
+    // Holds the owner watcher's turn after its first promotion was issued, until that write's failure
+    // has been REPORTED — the order in which the retry used to be lost (#8832).
+    private int holdPromotionTurnOnce;
+    private volatile int promotionFailureReported;
+    private volatile int reportedBeforeTurnEnded;
     private ModuleLandingService? landing;
     private readonly FakeRegistry registry = new();
 
@@ -100,6 +105,14 @@ public class AModuleLandsThroughItsInstallRecordTest(ITestOutputHelper output) :
                             return node;
                         Interlocked.Increment(ref promoteFailures);
                         throw new InvalidOperationException("the owner's promotion write failed (test fault)");
+                    },
+                    OwnerPromotionFailureReportedSeam = () => promotionFailureReported = 1,
+                    OwnerPromotionIssuedSeam = () =>
+                    {
+                        if (Interlocked.Exchange(ref holdPromotionTurnOnce, 0) != 1)
+                            return;
+                        if (SpinWait.SpinUntil(() => promotionFailureReported == 1, TestTimeouts.Quick))
+                            reportedBeforeTurnEnded = 1;
                     },
                     OwnerAnswerSeam = node =>
                     {
@@ -865,15 +878,29 @@ public class AModuleLandsThroughItsInstallRecordTest(ITestOutputHelper output) :
     /// the promotion failure only logged, the landing is never answered and this times out red.
     /// </summary>
     [Fact(Timeout = 300_000)]
-    public async Task AFailedPromotion_OfAPersistedQueuedOperation_IsPromotedAgain()
+    public Task AFailedPromotion_OfAPersistedQueuedOperation_IsPromotedAgain() =>
+        AFailedPromotionIsPromotedAgain("LandUnpromoted", "Acme.Unpromoted.Module", TestContext.Current.CancellationToken);
+
+    /// <summary>
+    /// (18b) The same, in the order that LOST the retry (#8832): the promotion's failure is reported
+    /// while the owner's watcher is still inside the subscribe that replayed the queued head, before it
+    /// listens for failures. The failure is state the watcher reads when it gets there. Control, in the
+    /// test: the failure was reported before the turn ended, so the order was really forced. Negative
+    /// control (measured): with the pending failure held in a plain Subject, the landing is never
+    /// answered and this times out red.
+    /// </summary>
+    [Fact(Timeout = 300_000)]
+    public Task APromotionFailingBeforeTheWatcherListens_IsPromotedAgain() =>
+        AFailedPromotionIsPromotedAgain("LandUnheard", "Acme.Unheard.Module", TestContext.Current.CancellationToken, forceOrder: true);
+
+    private async Task AFailedPromotionIsPromotedAgain(string id, string module, CancellationToken ct, bool forceOrder = false)
     {
-        var ct = TestContext.Current.CancellationToken;
-        const string module = "Acme.Unpromoted.Module";
         const string key = "module-land-unpromoted";
-        await Landing.StageLanding(key, Bytes(module, "1.0.0", RecordPath("LandUnpromoted")))
+        await Landing.StageLanding(key, Bytes(module, "1.0.0", RecordPath(id)))
             .Timeout(TestTimeouts.Convergence).Await(ct);
         Interlocked.Exchange(ref failPromoteOnce, 1);
-        var record = Record("LandUnpromoted", module);
+        Interlocked.Exchange(ref holdPromotionTurnOnce, forceOrder ? 1 : 0);
+        var record = Record(id, module);
         await Create(record with
         {
             Content = record.ContentAs<PackageManifest>(Mesh.JsonSerializerOptions)! with
@@ -882,7 +909,7 @@ public class AModuleLandsThroughItsInstallRecordTest(ITestOutputHelper output) :
                 {
                     Kind = PackageModuleOperationKind.Land,
                     Module = module,
-                    PackagePath = RecordPath("LandUnpromoted"),
+                    PackagePath = RecordPath(id),
                     Version = "1.0.0",
                     State = PackageModuleOperationState.Queued,
                     At = DateTimeOffset.UtcNow.AddMinutes(-1),
@@ -890,7 +917,11 @@ public class AModuleLandsThroughItsInstallRecordTest(ITestOutputHelper output) :
             },
         }, ct);
 
-        var answered = await Live("LandUnpromoted", r => r.FactOutcomes?.ContainsKey(key) == true, ct);
+        if (forceOrder)
+            SpinWait.SpinUntil(() => reportedBeforeTurnEnded == 1, TestTimeouts.Convergence)
+                .Should().BeTrue("the failure was reported while the watcher's turn was held");
+
+        var answered = await Live(id, r => r.FactOutcomes?.ContainsKey(key) == true, ct);
         Volatile.Read(ref promoteFailures).Should().Be(1, "the owner's first promotion write failed");
         answered.FactOutcomes![key].Applied.Should().BeTrue(answered.FactOutcomes[key].Detail);
         answered.ModuleOperations.Should().BeNull("nothing is left queued");
