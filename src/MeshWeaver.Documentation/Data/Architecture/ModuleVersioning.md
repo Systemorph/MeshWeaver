@@ -897,7 +897,8 @@ that platform.
      2026-12-22 set 16524 carried a name that 16525 and 16527 lacked, and every set from 16532 on
      carries it (MeshWeaver.Plugins#8313). So each set is read at the commit its `promotion-record`
      names, never at the run's head, and while the newest set lacks the name nothing is written and the
-     run says so. A run that promoted its set and then failed, was cancelled or timed out counts as well.
+     run says so. A run that promoted its set and then failed, was cancelled or timed out counts as well,
+     below the floor, within the range read and as the newest set.
      A record that has expired is refused, never read as "no set". A run still in flight is not seen.
      A name core already used as a word at the floor is never blamed. What only the compiler can
      attribute is left to the compile error.
