@@ -1208,6 +1208,10 @@ public sealed record AuthenticatedInstance(MeshWeaverInstance Instance, PluginGr
     public bool Allows(string sourceName, string packageId, string? packageTier) =>
         Allows(sourceName, packageId, packageTier, DateTimeOffset.UtcNow);
 
+    /// <summary>The first-setup defaults this caller's plan declares — what a listing carries as
+    /// <see cref="RegistryListing.DefaultPackages"/> (MeshWeaver#9199).</summary>
+    public IReadOnlyList<string> DefaultPackages => Ranks.DefaultPackagesOf(Instance.Plan);
+
     /// <summary>
     /// 🚨 The typed refusal for a package this caller's grant REACHES but its plan does not cover
     /// (#4097) — <see cref="PluginGrant.TierRefusal"/> decided with the caller's ladder and the
