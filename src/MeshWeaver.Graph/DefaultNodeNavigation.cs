@@ -92,7 +92,8 @@ public static class DefaultNodeNavigation
         // space. A folder off the path is listed but not opened: one bounded probe per such line
         // (ChildProbeQuery, one row) decides whether it offers an expander, and its level loads
         // only when the reader opens it (SuppliedNavigationRail.FolderArea) or the page.
-        // A level SHOWS at most LevelCap entries; "Load more" raises ONE level's cap by MoreStep
+        // A level SHOWS its first LevelCap entries, and always every entry with a declared Order —
+        // the chapters of a document (ShownCount); "Load more" raises ONE level's cap by MoreStep
         // through the page's own ?more={level}:{n} parameter, "Show all" opens the level in the
         // mesh search, and ?sort={level}:{mode} re-sorts ONE level (the dropdown on its heading).
         var more = ParseMore(host.Reference.HasParameter(MoreParameter)
@@ -106,8 +107,8 @@ public static class DefaultNodeNavigation
         if (sort is { } asked && !IndexSort.All.Contains(asked.Sort))
             logger?.LogWarning("The index sort '{Sort}' requested for {Level} is not one this build knows ({Known}) — the level keeps the default order",
                 asked.Sort, asked.Level, string.Join(", ", IndexSort.All));
-        // 🚨 A level reads only what it SHOWS, plus one row to know there is more: every leg is a
-        // query bounded to Cap + 1, ordered BY THE STORE in the key the level renders by
+        // 🚨 A level never loads whole: every leg is a query bounded to Cap + 1 — the Order leg to
+        // MaxCap + 1, since every chapter is shown — ordered BY THE STORE in the key the level renders by
         // (LevelQueries), with internal `_` entries excluded IN the query so they cannot use up the
         // window. A two-key order is several legs whose union holds the first Cap + 1 rows of the
         // combined order — see LevelQueries and TieLegQuery for why each leg is there.
@@ -158,8 +159,10 @@ public static class DefaultNodeNavigation
                 .CombineLatest(rootNode, anchorRows, (read, rootRow, onPath) =>
                 {
                     var shown = read
-                        .Select(l => (l.Level, Cap: CapOf(l.Level), Sort: SortOf(l.Level), l.Rows,
+                        .Select(l => (l.Level, Sort: SortOf(l.Level), l.Rows,
                             Visible: VisibleInOrder(l.Rows.Nodes.Values, SortOf(l.Level), l.Rows.ViewedRank)))
+                        // A document's chapters are always all listed, whatever the cap.
+                        .Select(l => (l.Level, Cap: ShownCount(l.Visible, l.Sort, CapOf(l.Level)), l.Sort, l.Rows, l.Visible))
                         .ToImmutableList();
                     var views = shown.ToImmutableDictionary(
                         l => l.Level,
@@ -202,8 +205,7 @@ public static class DefaultNodeNavigation
     }
 
     /// <summary>
-    /// ONE level of the index, read as <see cref="LevelQueries"/> says: every leg bounded to
-    /// <paramref name="cap"/> + 1 rows, ordered by the store, each painting on its own — plus, for
+    /// ONE level of the index, read as <see cref="LevelQueries"/> says: every leg bounded, ordered by the store, each painting on its own — plus, for
     /// the default order, the TIE leg once the Order leg names its cut value.
     /// </summary>
     private static IObservable<LevelRows> ReadLevel(
@@ -221,10 +223,10 @@ public static class DefaultNodeNavigation
         // first, once the Order leg says which value it is.
         if (IsDefaultOrder(levelSort))
             legs = legs.Add(legs[0]
-                .Select(rows => TieOrder(rows.Values, cap))
+                .Select(rows => TieOrder(rows.Values, MaxCap))
                 .DistinctUntilChanged()
                 .Select(tie => tie is { } order
-                    ? Read(TieLegQuery(ns, order, cap))
+                    ? Read(TieLegQuery(ns, order, MaxCap))
                     : Observable.Return(ImmutableDictionary<string, MeshNode>.Empty))
                 .Switch());
         return legs.CombineLatest().Select(read => LevelRows.Of(levelSort, read));
@@ -336,7 +338,7 @@ public static class DefaultNodeNavigation
 
     /// <summary>
     /// The lines of ONE folder of the index, opened on demand (<see cref="SuppliedNavigationRail.FolderArea"/>):
-    /// its first <see cref="LevelCap"/> children in the default order, each probed for children of
+    /// its first children in the default order (<see cref="ShownCount"/>), each probed for children of
     /// its own, then "Show all" when it holds more. Emits an empty list at once, and a fault reads
     /// as an empty folder after <paramref name="logger"/> has seen it. A folder that mixes kinds of
     /// node reads as sections headed in <paramref name="viewer"/>'s locale (<see cref="IndexSections"/>).
@@ -372,7 +374,7 @@ public static class DefaultNodeNavigation
         return ReadLevel(meshService, folder, IndexSort.Order, LevelCap, viewer)
             .Select(rows => VisibleInOrder(rows.Nodes.Values))
             .Publish(level => level.CombineLatest(
-                FolderProbes(meshService, level.Select(v => v.Take(LevelCap).Select(n => n.Path)
+                FolderProbes(meshService, level.Select(v => v.Take(ShownCount(v, IndexSort.Order, LevelCap)).Select(n => n.Path)
                     .ToImmutableSortedSet(StringComparer.Ordinal)), viewer, logger),
                 (visible, withChildren) => FolderEntries(folder, visible, currentPath, withChildren, showAllLabel, sectionLabel)))
             .Catch((Exception ex) =>
@@ -384,7 +386,7 @@ public static class DefaultNodeNavigation
     }
 
     /// <summary>
-    /// The entries of one folder opened on demand: the first <see cref="LevelCap"/> of
+    /// The entries of one folder opened on demand: the first <see cref="ShownCount"/> of
     /// <paramref name="visible"/> (already in rail order), a line with children marked
     /// <see cref="NodeNavigationEntry.HasUnloadedChildren"/>, then "Show all" when there are more. Pure.
     /// </summary>
@@ -414,7 +416,8 @@ public static class DefaultNodeNavigation
         string folder, IReadOnlyList<MeshNode> visible, string currentPath,
         IReadOnlySet<string> withChildren, string showAllLabel, Func<string?, string> sectionLabel)
     {
-        var entries = IndexSections.Group(folder, [.. visible.Take(LevelCap)
+        var shown = ShownCount(visible, IndexSort.Order, LevelCap);
+        var entries = IndexSections.Group(folder, [.. visible.Take(shown)
             .Select(n => (n.NodeType, new NodeNavigationEntry(
                 n.Name ?? n.Id,
                 n.Path,
@@ -423,7 +426,7 @@ public static class DefaultNodeNavigation
             {
                 HasUnloadedChildren = withChildren.Contains(n.Path),
             }))], sectionLabel);
-        if (visible.Count > LevelCap)
+        if (visible.Count > shown)
         {
             var all = ShowAllHref(folder, IndexSort.Order);
             entries = entries.Add(new NodeNavigationEntry(showAllLabel, all.TrimStart('/')) { Href = all });
@@ -437,7 +440,8 @@ public static class DefaultNodeNavigation
 
     /// <summary>
     /// The queries that read ONE level of the index for <paramref name="sort"/>, each bounded to
-    /// <paramref name="cap"/> + 1 rows, ordered by the store in the key the level renders by, and
+    /// <paramref name="cap"/> + 1 rows (the Order leg to <see cref="MaxCap"/> + 1, because every
+    /// ordered entry is listed — <see cref="ShownCount"/>), ordered by the store in the key the level renders by, and
     /// excluding internal <c>_</c> entries — so the level never reads more than it shows plus the
     /// one row that says there is more, and a hidden row never takes a visible one's place. A
     /// two-key order is several legs whose union contains the first <c>cap + 1</c> rows of the
@@ -469,7 +473,7 @@ public static class DefaultNodeNavigation
             IndexSort.Modified => [newest],
             IndexSort.Name => [$"{read} sort:lower(name)-asc"],
             IndexSort.Viewed => [$"{read} source:accessed sort:lastModified-desc", newest],
-            _ => [$"{read} sort:order-asc", newest],
+            _ => [$"{LevelRead(level, MaxCap)} sort:order-asc", newest],
         };
     }
 
@@ -564,7 +568,23 @@ public static class DefaultNodeNavigation
             .Select(g => g.First())
             .ToImmutableList();
 
-    /// <summary>The most children one level of the index lists at first; a level that holds more
+    /// <summary>
+    /// How many of a level's entries the rail lists. In the default order every entry with a
+    /// declared <see cref="MeshNode.Order"/> is listed, up to <see cref="MaxCap"/>: an author who
+    /// orders the pages wrote a document, and a document's table of contents never hides a chapter
+    /// behind "Load more". <paramref name="cap"/> limits only the unordered rest. A sort the reader
+    /// chose lists the first <paramref name="cap"/> of that sort. Pure.
+    /// </summary>
+    /// <param name="visible">The level's visible entries.</param>
+    /// <param name="sort">How the level is sorted.</param>
+    /// <param name="cap">The level's cap (<see cref="LevelCap"/>, or raised by "Load more").</param>
+    public static int ShownCount(IReadOnlyList<MeshNode> visible, string sort, int cap)
+        => IsDefaultOrder(sort)
+            ? Math.Max(cap, Math.Min(MaxCap, visible.Count(n => n.Order is not null)))
+            : cap;
+
+    /// <summary>The most entries WITHOUT a declared Order one level of the index lists at first
+    /// (ordered ones are always listed — <see cref="ShownCount"/>); a level that holds more
     /// ends with "Load more" and "Show all" entries (policy <c>explorer-navigation</c>).</summary>
     public const int LevelCap = 10;
 
