@@ -2110,6 +2110,24 @@ public sealed class InstanceAutoRegistrationService(
             .ToList();
 
     /// <summary>
+    /// Whether <paramref name="package"/> can run on this host (<see cref="PackageHosts.Runs"/>). One that
+    /// cannot is skipped by the default install and named in the log.
+    /// </summary>
+    /// <param name="logger">Where a skipped package is named.</param>
+    /// <param name="package">The selected package.</param>
+    /// <param name="hostPlatform">The deployment's <see cref="PackageHosts.ConfigurationKey"/>, or null.</param>
+    internal static bool RunsHere(ILogger logger, PackageManifest package, string? hostPlatform)
+    {
+        if (PackageHosts.Runs(package.Hosts, hostPlatform))
+            return true;
+        logger.LogInformation(
+            "[DefaultInstall] {Id} runs only on [{Hosts}] and this host is '{Host}' — not installed. "
+            + "A package that requires it will miss it here.",
+            package.Id, string.Join(", ", package.Hosts ?? []), hostPlatform);
+        return false;
+    }
+
+    /// <summary>
     /// Whether the environment's flags EXCLUDE this package — the declared-but-disabled side of the
     /// composition. Pure, and deliberately checked against every other signal (the platform
     /// baseline included): "this environment does not have that" is an explicit statement and the
@@ -2323,8 +2341,12 @@ public sealed class InstanceAutoRegistrationService(
                 // policy (PackageDependencyGraph.InstallClosure).
                 var ordered = PackageDependencyGraph.InDependencyOrder(withDependencies, logger);
                 var bySource = catalog.ToDictionary(c => c.Package.Id, StringComparer.Ordinal);
+                var hostPlatform = hub.ServiceProvider.GetService<IConfiguration>()?[PackageHosts.ConfigurationKey];
                 return new CandidateSelection(ordered
                     .Select(p => bySource[p.Id])
+                    // A package for another host (#9199), after the closure for the same reason as the
+                    // exclusion below: whichever lane or requirement selected it, it cannot load here.
+                    .Where(c => RunsHere(logger, c.Package, hostPlatform))
                     // 🚨 The EXCLUSION is applied LAST — after the dependency closure, so it also
                     // removes a package the closure pulled back in as somebody's requirement. That
                     // is the honest reading of "this environment does not have that": the operator's

@@ -106,7 +106,8 @@ public sealed class PlanTierLadder(IMessageHub hub, ILogger<PlanTierLadder> logg
                 retired.Path, retired.Id, retired.Id, PlanTierRanks.SuccessorOf(retired.Id));
         var plans = items.Select(Plan).ToList();
         var ranks = PlanTierRanks.From(plans.Select(p => (p.Id, p.Rank, p.AllAccess)))
-            .WithMembers(plans.Where(p => p.Members.Count > 0).Select(p => (p.Id, (IEnumerable<string>)p.Members)));
+            .WithMembers(plans.Where(p => p.Members.Count > 0).Select(p => (p.Id, (IEnumerable<string>)p.Members)))
+            .WithDefaultPackages(plans.Where(p => p.Defaults.Count > 0).Select(p => (p.Id, (IEnumerable<string>)p.Defaults)));
         if (ranks.Ranks.Count == 0)
             logger.LogInformation(
                 "Plan ladder: no tier nodes under {Namespace} — plan-scoped grant entries license nothing here",
@@ -116,13 +117,13 @@ public sealed class PlanTierLadder(IMessageHub hub, ILogger<PlanTierLadder> logg
     }
 
     /// <summary>One tier node → <c>(id, rank, allAccess)</c>. The id is the node's, the two fields
-    /// are read off the content whatever CLR shape it arrived in (typed Store content on a mesh
+    /// and the two package lists are read off the content whatever CLR shape it arrived in (typed Store content on a mesh
     /// that runs the Store, a <see cref="JsonElement"/> anywhere else); a missing rank reads 0.</summary>
-    private (string Id, int Rank, bool AllAccess, IReadOnlyList<string> Members) Plan(MeshNode node)
+    private (string Id, int Rank, bool AllAccess, IReadOnlyList<string> Members, IReadOnlyList<string> Defaults) Plan(MeshNode node)
     {
         var rank = 0;
         var allAccess = false;
-        var members = new List<string>();
+        IReadOnlyList<string> members = [], defaults = [];
         try
         {
             var content = node.Content is JsonElement json
@@ -133,31 +134,40 @@ public sealed class PlanTierLadder(IMessageHub hub, ILogger<PlanTierLadder> logg
                 if (Property(content, "rank") is { ValueKind: JsonValueKind.Number } r && r.TryGetInt32(out var parsed))
                     rank = parsed;
                 allAccess = Property(content, "allAccess") is { ValueKind: JsonValueKind.True };
-                // The plan's declared members (content.members) — package ids it includes beside its rank.
-                switch (Property(content, "members"))
-                {
-                    case { ValueKind: JsonValueKind.Array } list:
-                        foreach (var m in list.EnumerateArray())
-                            if (m.ValueKind == JsonValueKind.String && m.GetString() is { } id && !string.IsNullOrWhiteSpace(id))
-                                members.Add(id);
-                            else
-                                logger.LogWarning(
-                                    "Plan ladder: tier node {Path} lists a member that is not a package id ({Kind}) — skipped; the plan includes nothing for it",
-                                    node.Path, m.ValueKind);
-                        break;
-                    case { ValueKind: not (JsonValueKind.Null or JsonValueKind.Undefined) } other:
-                        logger.LogWarning(
-                            "Plan ladder: tier node {Path} carries 'members' as {Kind}, not a list of package ids — ignored; the plan includes no member",
-                            node.Path, other.ValueKind);
-                        break;
-                }
+                // The plan's declared members (content.members): package ids it includes beside its rank.
+                members = PackageIds(content, "members", node.Path);
+                // What the plan suggests at first setup (content.defaultPackages); it licenses nothing.
+                defaults = PackageIds(content, "defaultPackages", node.Path);
             }
         }
         catch (Exception ex) when (ex is JsonException or NotSupportedException)
         {
             logger.LogWarning(ex, "Plan ladder: could not read tier node {Path}", node.Path);
         }
-        return (node.Id ?? "", rank, allAccess, members);
+        return (node.Id ?? "", rank, allAccess, members, defaults);
+    }
+
+    /// <summary>A tier node's list of package ids; an entry that is not one is skipped and named.</summary>
+    private IReadOnlyList<string> PackageIds(JsonElement content, string name, string? path)
+    {
+        if (Property(content, name) is not { ValueKind: not (JsonValueKind.Null or JsonValueKind.Undefined) } list)
+            return [];
+        if (list.ValueKind != JsonValueKind.Array)
+        {
+            logger.LogWarning(
+                "Plan ladder: tier node {Path} carries '{Name}' as {Kind}, not a list of package ids — ignored",
+                path, name, list.ValueKind);
+            return [];
+        }
+        var ids = new List<string>();
+        foreach (var entry in list.EnumerateArray())
+            if (entry.ValueKind == JsonValueKind.String && entry.GetString() is { } id && !string.IsNullOrWhiteSpace(id))
+                ids.Add(id);
+            else
+                logger.LogWarning(
+                    "Plan ladder: tier node {Path} lists an entry in '{Name}' that is not a package id ({Kind}) — skipped",
+                    path, name, entry.ValueKind);
+        return ids;
     }
 
     /// <summary>Case-insensitive property lookup — the content is camelCase on the wire, PascalCase
