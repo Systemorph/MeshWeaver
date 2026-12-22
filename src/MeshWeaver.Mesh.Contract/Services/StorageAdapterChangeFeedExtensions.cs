@@ -126,6 +126,13 @@ public static class StorageAdapterChangeFeedExtensions
     /// <para>Nodes absent from the adapter's result were not claimed/written (see
     /// <see cref="IStorageAdapter.WriteMany"/>), so they are not announced — same rule as the
     /// singular helper's null sentinel.</para>
+    ///
+    /// <para>🚨 <b>Emits once, after the adapter has COMPLETED, or faults without emitting</b> (#9916).
+    /// That is <see cref="IStorageAdapter.WriteMany"/>'s contract and every shipped adapter keeps it,
+    /// but a caller decides on it what is durable: an adapter that emitted part of a batch and then
+    /// threw would have its rows taken for a finished write. So the emission is held back here until
+    /// completion. The announcements are not — what an adapter reported as written is announced
+    /// even when a later part fails, because those rows are in storage.</para>
     /// </summary>
     public static IObservable<IReadOnlyList<MeshNode>> WriteManyAndPublishCreated(
         this IStorageAdapter adapter,
@@ -137,7 +144,11 @@ public static class StorageAdapterChangeFeedExtensions
             {
                 foreach (var saved in written)
                     changeFeed?.Publish(MeshChangeEvent.Created(saved));
-            });
+            })
+            .ToList()
+            .Select(parts => parts.Count == 1
+                ? parts[0]
+                : (IReadOnlyList<MeshNode>)parts.SelectMany(part => part).ToList());
 
     /// <summary>
     /// Deletes <paramref name="path"/> via <paramref name="adapter"/> and publishes a

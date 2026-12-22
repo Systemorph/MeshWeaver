@@ -63,6 +63,25 @@ drop them: provisioning is idempotent, so leaving an empty schema costs the retr
 DROPping one is not reversible and would destroy data whenever the schema was not introduced by this
 create.
 
+### A store lost MID-BATCH is the same ghost, and it is rolled back too (#9910)
+
+"Phase 6 is ONE ordered `WriteMany`" is one call, not one transaction. PostgreSQL commits a batch per
+subtree lane and per table, so a connection lost in a later part leaves the earlier rows durable. No
+handler has run for **any** of them, and the caller's natural next step made that permanent: the
+retry skips every path that already exists, answers success, and their handlers never run.
+
+So the error arm probes which of the attempted paths are durable and removes them with the same
+`CompensateFailedCreate`, in reverse caller order and behind the same lineage check. The caller is told the
+original cause, how many rows had landed and how many were removed. When the store was unreachable and
+nothing remains, the answer is `Unavailable`: the same request can be retried. If a row had to be left
+for a person to check, it is `Unknown`, because a retry would skip that row. A batch the storage only
+partly accepted is rolled back the same way and stays `Unknown`: declining is not an outage.
+
+**What it cannot do.** If the store is still away when the probe runs, nothing can be read or removed.
+The answer then stays *"an UNKNOWN subset may already be durable"*, and rows that did land keep their
+missing handlers until somebody deletes and re-creates them. Writes are also never retried
+automatically: only reads are, because a write whose answer was lost may have been applied.
+
 ## The stop is a FAULT, not a `Take(1)` — measured
 
 The obvious shape is to catch each node's fault into a failure element, `Concat` them, and take the
@@ -266,6 +285,10 @@ through the real bulk verb with a critical handler that faults on index 2, and a
 - the handler ran for `N0`, `N1`, `N2` **and never for `N3`/`N4`** — which is what pins the stop, and
   what would go red if the `Take(1)` shape above ever came back;
 - a control batch with nothing faulting lands in full, with nothing rolled back.
+
+`CreateWhenTheStoreIsUnreachableTest` (same project) loses the store in the middle of a batch and
+asserts that no row remains, that the answer is `Unavailable`, and that the retried request runs every
+node's handlers exactly once.
 
 `RollbackLineageSurvivesTheStoresTimestampResolutionTest` (same project) asserts the half above —
 that the rollback recognises its OWN rows through a microsecond-resolution column, that every stamp
