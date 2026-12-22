@@ -224,6 +224,13 @@ The fix is a cluster-wide drain signal plus a fixed ranking:
   the same as with no survivor at all. It does not move onto a pod that is also leaving. SIGTERM's
   `IsLeaving()` takes over from there.
 
+**New activations follow the same rule (#9479).** `DrainAwarePreferLocalPlacementDirector` replaces
+Orleans' prefer-local director for `MessageHubGrain`. A draining silo places a hub that is not up yet
+on the silo this ranking names, so a node opened or recycled during a roll is served by the build that
+stays. Hubs that are already up are not moved. Pod-bound grains stay local. It is a director and not a
+placement filter, because a filter is part of the cluster manifest, which silos of two builds share
+during a roll.
+
 Remaining limit: pods that SIGTERM together without a `preStop` drain announce nothing. There the
 hop is bounded and loud, as before.
 
