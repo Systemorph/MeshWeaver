@@ -1452,6 +1452,38 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
         => UpdateQueued(update, pendingSelfWrite: null);
 
     /// <summary>
+    /// <see cref="Update(Func{MeshNode, MeshNode})"/> for a write that is ONE decision: a transition
+    /// that reads a field and changes several (<c>Status</c> Pending → Accepted together with
+    /// <c>AcceptedAt</c>). When another writer changed one of those fields first, the owner commits
+    /// NOTHING of this write, and the lambda runs again on the fresh node, where its own guard decides.
+    /// <para><see cref="Update(Func{MeshNode, MeshNode})"/> keeps the fields that did not conflict,
+    /// which is what independent edits want (<see cref="PatchDataRequest.AllOrNothing"/>). The lambda
+    /// must carry the guard: return the node unchanged when the transition no longer applies.</para>
+    /// </summary>
+    /// <param name="update">The guarded transition. It can run more than once.</param>
+    public IObservable<MeshNode> UpdateAtomic(Func<MeshNode, MeshNode> update)
+        => UpdateQueued(update, pendingSelfWrite: null, allOrNothing: true);
+
+    /// <summary>
+    /// The typed form of <see cref="UpdateAtomic(Func{MeshNode, MeshNode})"/>, with the content
+    /// contract of <see cref="Update{TContent}(Func{TContent, TContent})"/>.
+    /// </summary>
+    /// <typeparam name="TContent">The content type the caller knows this node carries.</typeparam>
+    /// <param name="update">Receives the current content, returns the replacement (or the same
+    /// instance when the transition no longer applies).</param>
+    public IObservable<MeshNode> UpdateAtomic<TContent>(Func<TContent, TContent> update)
+        where TContent : class
+    {
+        ArgumentNullException.ThrowIfNull(update);
+        return UpdateAtomic(node =>
+        {
+            var content = RequireContent<TContent>(node);
+            var updated = update(content);
+            return ReferenceEquals(content, updated) ? node : node with { Content = updated };
+        });
+    }
+
+    /// <summary>
     /// <c>Update</c> with the state the PREVIOUS write on this path's serial queue computed locally.
     /// Only <see cref="IMeshNodeStreamCache"/>'s per-path queue may pass one — it is the single caller
     /// that can prove the two writes are ordered and come from this same mirror. See
@@ -1486,10 +1518,12 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     /// start alongside it) but it may never publish a base — a re-attempt runs asynchronously and
     /// could land after a LATER write already published, replacing a newer base with an older one.</para>
     /// </param>
+    /// <param name="allOrNothing">True for <c>UpdateAtomic</c>: a refused field refuses the whole patch.</param>
     internal IObservable<MeshNode> UpdateQueued(
         Func<MeshNode, MeshNode> update,
         MeshNode? pendingSelfWrite,
-        Action<MeshNode?>? onLocalState = null)
+        Action<MeshNode?>? onLocalState = null,
+        bool allOrNothing = false)
     {
         // 🚨 AccessContext capture for the LAMBDA invocation. The user's
         // `update` lambda runs on whatever thread the underlying writer fires
@@ -1568,7 +1602,9 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             (IsOwn
                 ? UpdateOwn(wrappedUpdate, auditContext: capturedForLambda)
                 : _cache is not null && _path is not null
-                    ? _cache.Update(_path, wrappedUpdate, _jsonOptions)
+                    ? allOrNothing
+                        ? _cache.UpdateAtomic(_path, wrappedUpdate, _jsonOptions)
+                        : _cache.Update(_path, wrappedUpdate, _jsonOptions)
                     : _bypassCache
                         // 🚨 Field-merge writes go through the CORRELATED PatchDataRequest
                         // path, NOT the sync-stream write. UpdateViaSyncStream emits an
@@ -1588,7 +1624,8 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                         // Overwrite (full-replace, static-repo import) stays on the
                         // sync-stream path — see Overwrite below.
                         ? UpdateRemote(wrappedUpdate,
-                            pendingSelfWrite: pendingSelfWrite, onLocalState: onLocalState)
+                            pendingSelfWrite: pendingSelfWrite, onLocalState: onLocalState,
+                            allOrNothing: allOrNothing)
                         : throw new InvalidOperationException(
                             $"Cross-hub MeshNode write to '{_path}' requires an IMeshNodeStreamCache "
                             + $"on hub '{_workspace.Hub.Address}', but none is registered. All non-own "
@@ -2202,10 +2239,11 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     /// already carries the write the owner just refused, and re-read from the OWNER instead. See
     /// <see cref="ReattemptBaseSource"/> for why the mirror cannot answer that question.
     /// </param>
+    /// <param name="allOrNothing">Sent as <see cref="PatchDataRequest.AllOrNothing"/> on every attempt.</param>
     private IObservable<MeshNode> UpdateRemote(
         Func<MeshNode, MeshNode> update, int attempt = 0, long refusedBaseVersion = 0,
         MeshNode? pendingSelfWrite = null, Action<MeshNode?>? onLocalState = null,
-        string? correlationId = null, bool ownerSaidNeverApplied = false)
+        string? correlationId = null, bool ownerSaidNeverApplied = false, bool allOrNothing = false)
         => Observable.Create<MeshNode>(observer =>
         {
             // Minted here on the FIRST attempt only; a re-enqueue passes the parent's through.
@@ -2506,7 +2544,8 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             {
                                 BaseValues = baseValues is null
                                     ? null
-                                    : new RawJson(baseValues.ToJsonString(jsonOpts))
+                                    : new RawJson(baseValues.ToJsonString(jsonOpts)),
+                                AllOrNothing = allOrNothing
                             };
                             Func<PostOptions, PostOptions> patchPostOptions = o =>
                             {
@@ -2823,7 +2862,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                                     onLocalState: onLocalState is null
                                                         ? null
                                                         : _ => onLocalState(null),
-                                                    correlationId: corr,
+                                                    correlationId: corr, allOrNothing: allOrNothing,
                                                     // 🚨 #3477: OwnerDisposing / OwnerNotReady mean
                                                     // "no merge the owner kept", so a mirror base
                                                     // that already carries this write is a phantom
@@ -2889,7 +2928,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                     ChainTerminal(
                                         AfterTheRefusingOwnerIsGone(() => UpdateRemote(update, attempt + 1, 0,
                                             onLocalState: null,
-                                            correlationId: corr,
+                                            correlationId: corr, allOrNothing: allOrNothing,
                                             ownerSaidNeverApplied: true)),
                                         attachToCaller: false);
                                     return;
@@ -3039,7 +3078,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                                             onLocalState: onLocalState is null
                                                                 ? null
                                                                 : _ => onLocalState(null),
-                                                            correlationId: corr,
+                                                            correlationId: corr, allOrNothing: allOrNothing,
                                                             // 🚨 #3477 — same rule as the LATE arm.
                                                             ownerSaidNeverApplied: err.Code
                                                                 is MeshNodeErrorCode.OwnerDisposing
@@ -3237,7 +3276,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                                     onLocalState: onLocalState is null
                                                         ? null
                                                         : _ => onLocalState(null),
-                                                    correlationId: corr,
+                                                    correlationId: corr, allOrNothing: allOrNothing,
                                                     ownerSaidNeverApplied: true),
                                                     // Nothing landed: a join that expires releases the
                                                     // queue slot exactly as the re-attempt would have.
