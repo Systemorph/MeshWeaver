@@ -36,6 +36,7 @@ on:
     paths:
       - ".github/shared-rules.json"
       - ".github/scripts/check-shared-rules.py"
+      - ".github/scripts/check-archived-repo-refs.py"
       - ".github/scripts/probe-fleet-read.py"
       - "scripts/read-current-pr-body.py"
       - ".github/workflows/shared-rules.yml"
@@ -52,7 +53,7 @@ jobs:
       - uses: actions/checkout@v7
         with: { fetch-depth: 1 }
 
-      # No `if:` in this job. It asserts and fails; it does not decide whether to run.
+      # No input-shaped `if:` in this job. It asserts and fails; it does not decide whether to run.
       - name: Assert the cross-repo read credential, or fail naming what to provision
         env:
           FLEET_READER_APP_ID: ${{ secrets.FLEET_READER_APP_ID }}
@@ -107,6 +108,20 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.fleet-token.outputs.token }}
         run: python3 .github/scripts/check-shared-rules.py
+
+      # Core's own configuration must not name an ARCHIVED or renamed repository (MeshWeaver#9676).
+      # HERE and not on a pull request: the state changes when somebody archives a repository, so a
+      # pull request would go red over something it did not touch. `always()` because the two verdicts
+      # are independent — a drifted block must not hide a dead reference. A repository this token
+      # cannot read is a notice naming file and line, never part of the clean count.
+      - name: "No configuration here names an archived repository"
+        if: always() && steps.fleet-token.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.fleet-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/check-archived-repo-refs.py --self-test
+          python3 .github/scripts/check-archived-repo-refs.py --org Systemorph --root .
 
   # ─────────────────────── A RED HERE HAS AN AUDIENCE (#7416) ───────────────────────
   # Drift between the fleet's instruction files is found ONLY here while core is quiet.
