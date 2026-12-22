@@ -65,8 +65,8 @@ public static class PackageRequestLayoutAreas
                 ("uninstall.view.confirmedBy", request.ConfirmedBy),
                 ("uninstall.view.completedAt", At(request.CompletedAt))));
 
-        page = Sentence(page, T("reboot.view.failure"), KeyedSentence.Localize(request.Failure, request.FailureText, locale));
-        page = Sentence(page, T("uninstall.view.moduleOutcome"), KeyedSentence.Localize(request.ModuleOutcome, request.ModuleOutcomeText, locale));
+        page = Sentence(page, T("reboot.view.failure"), RebootText.Localize(request.Failure, request.FailureText, locale));
+        page = Sentence(page, T("uninstall.view.moduleOutcome"), RebootText.Localize(request.ModuleOutcome, request.ModuleOutcomeText, locale));
         page = Sentence(page, T("uninstall.view.confirmationRefusal"), request.ConfirmationRefusal);
 
         if (!request.Partitions.IsEmpty)
@@ -104,7 +104,7 @@ public static class PackageRequestLayoutAreas
                 ("reboot.view.requestedAt", InstanceReboot.Stamp(request.RequestedAt)),
                 ("uninstall.view.completedAt", At(request.CompletedAt))));
 
-        page = Sentence(page, T("reboot.view.failure"), KeyedSentence.Localize(request.Failure, request.FailureText, locale));
+        page = Sentence(page, T("reboot.view.failure"), RebootText.Localize(request.Failure, request.FailureText, locale));
 
         if (!request.Items.IsEmpty)
             page = page

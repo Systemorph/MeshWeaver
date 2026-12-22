@@ -162,19 +162,19 @@ public static class PackageUninstallExecutor
 
     // The clauses several sentences of a request share. Every sentence is written keyed (#9116): its English is the
     // wire value and the log line, its keys are what the request's page renders in the viewer's language.
-    private static readonly KeyedSentence NothingTouched = KeyedSentence.Of("uninstall.nothingTouched");
-    private static readonly KeyedSentence RecordKept = KeyedSentence.Of("uninstall.recordKept");
-    private static readonly KeyedSentence Released = KeyedSentence.Of("uninstall.released");
+    private static readonly RebootText NothingTouched = RebootText.Of("uninstall.nothingTouched");
+    private static readonly RebootText RecordKept = RebootText.Of("uninstall.recordKept");
+    private static readonly RebootText Released = RebootText.Of("uninstall.released");
 
-    private static readonly KeyedSentence NothingLanded = KeyedSentence.Of("uninstall.module.nothingLanded");
-    private static readonly KeyedSentence ModuleDisabled = KeyedSentence.Of("uninstall.module.disabled");
-    private static readonly KeyedSentence NoModuleRecord = KeyedSentence.Of("uninstall.module.noRecord");
+    private static readonly RebootText NothingLanded = RebootText.Of("uninstall.module.nothingLanded");
+    private static readonly RebootText ModuleDisabled = RebootText.Of("uninstall.module.disabled");
+    private static readonly RebootText NoModuleRecord = RebootText.Of("uninstall.module.noRecord");
 
-    private static KeyedSentence NotReleased(Exception fault) => KeyedSentence.Of("uninstall.notReleased", ("message", fault.Message));
+    private static RebootText NotReleased(Exception fault) => RebootText.Of("uninstall.notReleased", ("message", fault.Message));
 
-    private static KeyedSentence Refused(KeyedSentence why) => KeyedSentence.Of("uninstall.refused").Then(why);
+    private static RebootText Refused(RebootText why) => RebootText.Of("uninstall.refused").Then(why);
 
-    private static KeyedSentence RefusedUntouched(KeyedSentence why) => Refused(why).Then(NothingTouched, "; ");
+    private static RebootText RefusedUntouched(RebootText why) => Refused(why).Then(NothingTouched, "; ");
 
     private static string Number(int value) => value.ToString(CultureInfo.InvariantCulture);
 
@@ -193,7 +193,7 @@ public static class PackageUninstallExecutor
                 return Observable.Empty<Unit>();
             if (!string.Equals(node.CreatedBy, WellKnownUsers.System, StringComparison.OrdinalIgnoreCase))
                 return Once(ref finished, () => Finish(PackageUninstallStatus.Failed,
-                    KeyedSentence.Of("uninstall.failure.notSystem", ("by", node.CreatedBy ?? ""))));
+                    RebootText.Of("uninstall.failure.notSystem", ("by", node.CreatedBy ?? ""))));
             if (PackageUninstall.ValidateText(request) is { } invalid)
                 return Once(ref finished, () => Finish(PackageUninstallStatus.Failed, invalid));
             return request.Status switch
@@ -204,7 +204,7 @@ public static class PackageUninstallExecutor
                 PackageUninstallStatus.AwaitingConfirmation => Observable.Empty<Unit>(),
                 PackageUninstallStatus.TearingDown => Once(ref phase2, () => Phase2(request)),
                 _ => Once(ref finished, () => Finish(PackageUninstallStatus.Failed,
-                    KeyedSentence.Of("reboot.finish.unknownStatus", ("status", request.Status)))),
+                    RebootText.Of("reboot.finish.unknownStatus", ("status", request.Status)))),
             };
         }
 
@@ -227,12 +227,12 @@ public static class PackageUninstallExecutor
                             // Doc/Architecture/PackageSupersession). The declaration retires it all the same.
                             ? RetireOrphan(request, installed, supersededBy)
                             : Finish(PackageUninstallStatus.Failed,
-                                KeyedSentence.Of("uninstall.failure.notInstalled", ("package", request.Package),
+                                RebootText.Of("uninstall.failure.notInstalled", ("package", request.Package),
                                     ("record", $"{PackageInstaller.InstalledPartition}/{request.Package}")).Then(NothingTouched, "; "));
                     if (request.SupersededBy is not null && RequiredBy(installed, record.Id) is { Count: > 0 } dependents)
                         return Finish(PackageUninstallStatus.Failed,
-                            RefusedUntouched(KeyedSentence.Of("uninstall.failure.stillRequired", ("package", record.Id), ("packages", string.Join(", ", dependents)))
-                                .Then(KeyedSentence.Of("uninstall.failure.superseding"), " — ")));
+                            RefusedUntouched(RebootText.Of("uninstall.failure.stillRequired", ("package", record.Id), ("packages", string.Join(", ", dependents)))
+                                .Then(RebootText.Of("uninstall.failure.superseding"), " — ")));
                     var partition = PackageInstaller.TargetPartitionOf(record.Id, record);
                     var sharers = installed
                         .Where(m => !string.Equals(m.Id, record.Id, StringComparison.OrdinalIgnoreCase)
@@ -241,10 +241,10 @@ public static class PackageUninstallExecutor
                         .ToList();
                     if (sharers.Count > 0)
                         return Finish(PackageUninstallStatus.Failed,
-                            RefusedUntouched(KeyedSentence.Of("uninstall.failure.shared",
+                            RefusedUntouched(RebootText.Of("uninstall.failure.shared",
                                 ("partition", partition), ("packages", string.Join(", ", sharers)), ("package", record.Id))));
                     if (PartitionTeardown.Refusal(hub, partition, requireSystem: false) is { } never)
-                        return Finish(PackageUninstallStatus.Failed, RefusedUntouched(KeyedSentence.Verbatim(never)));
+                        return Finish(PackageUninstallStatus.Failed, RefusedUntouched(RebootText.Verbatim(never)));
                     // 🚨 A flag retire never drops (policy package-uninstall-request, #8020): the
                     // census guards phase 2 only, so a flag-issued phase 1 records "not measured"
                     // instead of being refused by it. A person's uninstall is measured unchanged.
@@ -252,7 +252,7 @@ public static class PackageUninstallExecutor
                         ? Observable.Return(new Measured(NotMeasured(partition), null))
                         : Measure(partition);
                     return measure.SelectMany(measured => measured is not { Preview: { } preview }
-                        ? Finish(PackageUninstallStatus.Failed, RefusedUntouched(measured.Refusal ?? KeyedSentence.Of("uninstall.census.failed")))
+                        ? Finish(PackageUninstallStatus.Failed, RefusedUntouched(measured.Refusal ?? RebootText.Of("uninstall.census.failed")))
                         // 🚨 The install record's OWN hub grants the retirement first
                         // (MeshWeaver.Plugins#5055, InstallRecordGate): from here it refuses every
                         // unattended stamp, so no repair or update re-writes the record while this
@@ -268,13 +268,13 @@ public static class PackageUninstallExecutor
                                     .Select(_ => Released)
                                     .Catch((Exception endFault) => Observable.Return(NotReleased(endFault)))
                                     .SelectMany(released => Finish(PackageUninstallStatus.Failed,
-                                        KeyedSentence.Of("uninstall.failure.noAnswer", ("message", fault.Message))
-                                            .Then(KeyedSentence.Of("uninstall.nothingTouchedAnd"), "; ").Then(released)))
+                                        RebootText.Of("uninstall.failure.noAnswer", ("message", fault.Message))
+                                            .Then(RebootText.Of("uninstall.nothingTouchedAnd"), "; ").Then(released)))
                                 : begun.Refusal is { } refusal
-                                    ? Finish(PackageUninstallStatus.Failed, RefusedUntouched(KeyedSentence.Verbatim(refusal)))
+                                    ? Finish(PackageUninstallStatus.Failed, RefusedUntouched(RebootText.Verbatim(refusal)))
                                     : Retire(request, record, partition, preview)));
                 })
-                .Catch((Exception ex) => Finish(PackageUninstallStatus.Failed, KeyedSentence.Of("uninstall.failure.phase1", ("message", ex.Message))));
+                .Catch((Exception ex) => Finish(PackageUninstallStatus.Failed, RebootText.Of("uninstall.failure.phase1", ("message", ex.Message))));
 
         private string RequestPath => ModuleReloadExecutor.PathOf(hub);
 
@@ -297,24 +297,24 @@ public static class PackageUninstallExecutor
                                     .Select(displaced => (x.moduleOutcome, x.Disabled, x.closed, displaced)))
                                 .SelectMany(x => x.displaced is { } displaced
                                     ? Finish(PackageUninstallStatus.Failed,
-                                        KeyedSentence.Of("uninstall.failure.stopped").Then(KeyedSentence.Verbatim(displaced)).Then(RecordKept, "; ")
-                                            .InBrackets(KeyedSentence.Of("uninstall.moduleWord").Then(x.moduleOutcome)))
+                                        RebootText.Of("uninstall.failure.stopped").Then(RebootText.Verbatim(displaced)).Then(RecordKept, "; ")
+                                            .InBrackets(RebootText.Of("uninstall.moduleWord").Then(x.moduleOutcome)))
                                     : RemoveAndPreview(request, record, partition, preview, x.moduleOutcome, x.Disabled, x.closed)))
                 .Catch((Exception ex) => WithdrawPending()
                     .SelectMany(_ => InstallRecordGate.EndRetirement(hub, record.Id, RequestPath, logger))
                     .Select(_ => Released)
                     .Catch((Exception endFault) => Observable.Return(NotReleased(endFault)))
                     .SelectMany(released => Finish(PackageUninstallStatus.Failed,
-                        KeyedSentence.Of("uninstall.failure.phase1Granted", ("message", ex.Message)).Then(released, "; "))));
+                        RebootText.Of("uninstall.failure.phase1Granted", ("message", ex.Message)).Then(released, "; "))));
 
         /// <summary>Releases the held retirement, then fails the request naming whether the release landed.</summary>
-        private IObservable<Unit> ReleaseThenFail(PackageManifest record, KeyedSentence message) =>
+        private IObservable<Unit> ReleaseThenFail(PackageManifest record, RebootText message) =>
             InstallRecordGate.EndRetirement(hub, record.Id, RequestPath, logger)
                 .Select(_ => Released)
                 .Catch((Exception endFault) => Observable.Return(NotReleased(endFault)))
                 .SelectMany(released => Finish(PackageUninstallStatus.Failed, message.Then(released, "; ")));
 
-        private IObservable<Unit> RemoveAndPreview(PackageUninstallRequest request, PackageManifest record, string partition, PackageUninstallPartition preview, KeyedSentence moduleOutcome, bool moduleDisabled, int closed)
+        private IObservable<Unit> RemoveAndPreview(PackageUninstallRequest request, PackageManifest record, string partition, PackageUninstallPartition preview, RebootText moduleOutcome, bool moduleDisabled, int closed)
         {
             var retiredByFlag = request.RetiredByFlag;
             var supersededBy = request.SupersededBy;
@@ -388,24 +388,24 @@ public static class PackageUninstallExecutor
                 .ToList();
             if (claimants.Count > 0)
                 return Finish(PackageUninstallStatus.Failed,
-                    RefusedUntouched(KeyedSentence.Of("uninstall.failure.claimed", ("partition", partition), ("packages", string.Join(", ", claimants)))));
+                    RefusedUntouched(RebootText.Of("uninstall.failure.claimed", ("partition", partition), ("packages", string.Join(", ", claimants)))));
             if (RequiredBy(installed, partition) is { Count: > 0 } dependents)
                 return Finish(PackageUninstallStatus.Failed,
-                    RefusedUntouched(KeyedSentence.Of("uninstall.failure.stillRequired", ("package", partition), ("packages", string.Join(", ", dependents)))));
+                    RefusedUntouched(RebootText.Of("uninstall.failure.stillRequired", ("package", partition), ("packages", string.Join(", ", dependents)))));
             if (PartitionTeardown.Refusal(hub, partition, requireSystem: false) is { } never)
-                return Finish(PackageUninstallStatus.Failed, RefusedUntouched(KeyedSentence.Verbatim(never)));
+                return Finish(PackageUninstallStatus.Failed, RefusedUntouched(RebootText.Verbatim(never)));
             var storage = hub.ServiceProvider.GetService<IStorageAdapter>();
             if (storage is null)
-                return Finish(PackageUninstallStatus.Failed, RefusedUntouched(KeyedSentence.Of("uninstall.failure.noStorage")));
+                return Finish(PackageUninstallStatus.Failed, RefusedUntouched(RebootText.Of("uninstall.failure.noStorage")));
             return storage.Read(partition, hub.JsonSerializerOptions).Take(1).DefaultIfEmpty(null)
                 .SelectMany(root => root is null
                     ? Settle($"nothing to retire: '{partition}' has neither an install record nor a partition root here — superseded by '{supersededBy}'")
                     : !string.Equals(root.NodeType, SupersededRootNodeType, StringComparison.Ordinal)
                         ? Finish(PackageUninstallStatus.Failed,
-                            RefusedUntouched(KeyedSentence.Of("uninstall.failure.notPackageRoot",
+                            RefusedUntouched(RebootText.Of("uninstall.failure.notPackageRoot",
                                 ("partition", partition), ("type", root.NodeType ?? ""), ("expected", SupersededRootNodeType))))
                         : Measure(partition).SelectMany(measured => measured is not { Preview: { } preview }
-                            ? Finish(PackageUninstallStatus.Failed, RefusedUntouched(measured.Refusal ?? KeyedSentence.Of("uninstall.census.failed")))
+                            ? Finish(PackageUninstallStatus.Failed, RefusedUntouched(measured.Refusal ?? RebootText.Of("uninstall.census.failed")))
                             : CloseHubs(partition).SelectMany(closed => Write(r => r with
                                 {
                                     ModuleOutcome = NoModuleRecord.ToEnglish(),
@@ -439,13 +439,13 @@ public static class PackageUninstallExecutor
             Unmeasured = [FlagRetireNotMeasured],
         };
 
-        private sealed record Measured(PackageUninstallPartition? Preview, KeyedSentence? Refusal);
+        private sealed record Measured(PackageUninstallPartition? Preview, RebootText? Refusal);
 
         private IObservable<Measured> Measure(string partition)
         {
             var storage = hub.ServiceProvider.GetService<IStorageAdapter>();
             if (storage is null)
-                return Observable.Return(new Measured(null, KeyedSentence.Of("uninstall.census.noStorage")));
+                return Observable.Return(new Measured(null, RebootText.Of("uninstall.census.noStorage")));
             var stores = hub.ServiceProvider.GetServices<IPartitionStorageProvider>()
                 .Select(p => p.PartitionExists(partition).Take(1).DefaultIfEmpty(null)
                     .Catch<bool?, Exception>(_ => Observable.Return<bool?>(null)))
@@ -457,7 +457,7 @@ public static class PackageUninstallExecutor
                 .Select(paths => paths.Append(partition).Distinct(StringComparer.OrdinalIgnoreCase).ToImmutableList())
                 .SelectMany(paths => paths.Count > MaxInspectedNodes
                     ? Observable.Return(new Measured(null,
-                        KeyedSentence.Of("uninstall.census.tooMany",
+                        RebootText.Of("uninstall.census.tooMany",
                             ("partition", partition), ("count", Number(paths.Count)), ("max", Number(MaxInspectedNodes)))))
                     : paths.ToObservable()
                         .Select(p => storage.Read(p, hub.JsonSerializerOptions).Take(1).DefaultIfEmpty(null)
@@ -473,16 +473,16 @@ public static class PackageUninstallExecutor
                             var faults = read.Where(x => x.Fault is not null).OrderBy(x => x.Path, StringComparer.Ordinal).ToList();
                             if (faults.Count > 0)
                                 return new Measured(null,
-                                    KeyedSentence.Of("uninstall.census.unreadable", ("count", Number(faults.Count)), ("partition", partition),
+                                    RebootText.Of("uninstall.census.unreadable", ("count", Number(faults.Count)), ("partition", partition),
                                         ("examples", string.Join(", ", faults.Take(5).Select(f => $"{f.Path}: {f.Fault}")))));
                             var user = read.Where(x => IsUserCreated(x.CreatedBy)).OrderBy(x => x.Path, StringComparer.Ordinal).ToList();
                             if (user.Count > 0)
                                 return new Measured(null,
-                                    KeyedSentence.Of("uninstall.census.userData", ("partition", partition), ("count", Number(user.Count)))
-                                        .Then(KeyedSentence.Join(", ", user.Take(5).Select(u =>
-                                            KeyedSentence.Of("uninstall.census.nodeBy", ("path", u.Path), ("person", u.CreatedBy ?? "")))))
-                                        .Then(KeyedSentence.Verbatim(")"), "")
-                                        .Then(KeyedSentence.Of("uninstall.census.notOwned")));
+                                    RebootText.Of("uninstall.census.userData", ("partition", partition), ("count", Number(user.Count)))
+                                        .Then(RebootText.Join(", ", user.Take(5).Select(u =>
+                                            RebootText.Of("uninstall.census.nodeBy", ("path", u.Path), ("person", u.CreatedBy ?? "")))))
+                                        .Then(RebootText.Verbatim(")"), "")
+                                        .Then(RebootText.Of("uninstall.census.notOwned")));
                             var rows = paths
                                 .GroupBy(p => TableOf(partition, p), StringComparer.Ordinal)
                                 .ToImmutableDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
@@ -505,10 +505,10 @@ public static class PackageUninstallExecutor
         /// <summary>What retiring the module did: the outcome sentence, whether the landed generation is
         /// disabled (now, or by an earlier interrupted run), and — for an every-replica retire only — why
         /// it must FAIL instead.</summary>
-        private sealed record ModuleRetired(KeyedSentence Outcome, bool Disabled, KeyedSentence? Failure = null)
+        private sealed record ModuleRetired(RebootText Outcome, bool Disabled, RebootText? Failure = null)
         {
             /// <summary>An every-replica retire that must fail: nothing was disabled, and why.</summary>
-            public static ModuleRetired Failed(KeyedSentence why) => new(KeyedSentence.Empty, false, why);
+            public static ModuleRetired Failed(RebootText why) => new(RebootText.Empty, false, why);
         }
 
         /// <summary>
@@ -531,7 +531,7 @@ public static class PackageUninstallExecutor
         {
             var module = record.Module?.Trim();
             if (string.IsNullOrWhiteSpace(module))
-                return Observable.Return(new ModuleRetired(KeyedSentence.Of("uninstall.module.none"), false));
+                return Observable.Return(new ModuleRetired(RebootText.Of("uninstall.module.none"), false));
             if (request.RetireOnEveryReplica)
                 return RetireForEveryReplica(request, record, module)
                     // What is on disk is recorded the moment it is true (#7972 review), on this lane too.
@@ -546,7 +546,7 @@ public static class PackageUninstallExecutor
                         : WithdrawPending().Select(_ => retired));
             var landing = hub.ServiceProvider.GetService<ModuleLandingService>();
             var removed = landing is null
-                ? Observable.Return(new ModuleRetired(KeyedSentence.Of("uninstall.module.noLanding"), false))
+                ? Observable.Return(new ModuleRetired(RebootText.Of("uninstall.module.noLanding"), false))
                 : landing.GetCheckedActivation().Take(1).SelectMany(activation =>
                     activation.Entries.FirstOrDefault(e => string.Equals(e.Name, module, StringComparison.OrdinalIgnoreCase)) switch
                     {
@@ -565,7 +565,7 @@ public static class PackageUninstallExecutor
                         // ModuleLandingOwner): it queues behind any landing in flight there, so the
                         // tombstone is written last; a removal the owner did not carry out faults.
                         { Enabled: false } => ModuleLandingOwner.Remove(hub, record.Id, module, RequestPath, logger).Select(_ => new ModuleRetired(
-                            KeyedSentence.Of("uninstall.module.alreadyDisabled"), true)),
+                            RebootText.Of("uninstall.module.alreadyDisabled"), true)),
                         _ => ModuleLandingOwner.Remove(hub, record.Id, module, RequestPath, logger)
                             .Select(_ => new ModuleRetired(ModuleDisabled, true)),
                     });
@@ -652,8 +652,8 @@ public static class PackageUninstallExecutor
             // load — proceeding would remove the install record over a generation still enabled.
             if (landing is null)
             {
-                var cannot = KeyedSentence.Of("uninstall.module.cannotDisable", ("module", module));
-                return Observable.Return(ModuleRetired.Failed(loaded ? cannot.InBrackets(KeyedSentence.Of("uninstall.module.andLoadedHere")) : cannot));
+                var cannot = RebootText.Of("uninstall.module.cannotDisable", ("module", module));
+                return Observable.Return(ModuleRetired.Failed(loaded ? cannot.InBrackets(RebootText.Of("uninstall.module.andLoadedHere")) : cannot));
             }
             var reason = $"package uninstall {ModuleReloadExecutor.PathOf(hub)}: {request.Reason}";
             // 🚨 Read WHOLE (GetCheckedActivation, #7972): an unreadable record faults and the retire
@@ -666,23 +666,23 @@ public static class PackageUninstallExecutor
                     return ModuleLandingOwner.Remove(hub, record.Id, module, RequestPath, logger)
                         .SelectMany(outcome => entry is null && outcome == ModuleLandingOwner.NothingToRemove
                             ? Observable.Return(loaded
-                                ? ModuleRetired.Failed(KeyedSentence.Of("uninstall.module.loadedButWas", ("module", module)).Then(NothingLanded)
-                                    .Then(KeyedSentence.Of("uninstall.module.imageCarried"), " — "))
-                                : new ModuleRetired(Named(module, NothingLanded).Then(KeyedSentence.Of("uninstall.module.nothingToDisable"), ", "), false))
+                                ? ModuleRetired.Failed(RebootText.Of("uninstall.module.loadedButWas", ("module", module)).Then(NothingLanded)
+                                    .Then(RebootText.Of("uninstall.module.imageCarried"), " — "))
+                                : new ModuleRetired(Named(module, NothingLanded).Then(RebootText.Of("uninstall.module.nothingToDisable"), ", "), false))
                             : (loaded
                                     ? LiveRetire(module, reason).Select(o => o.Retired
-                                        ? KeyedSentence.Of("uninstall.module.retiredLiveHere")
-                                        : KeyedSentence.Of("uninstall.module.stillLoadedHere").InBrackets(o.Why))
-                                    : Observable.Return(KeyedSentence.Of("uninstall.module.notLoadedHere")))
+                                        ? RebootText.Of("uninstall.module.retiredLiveHere")
+                                        : RebootText.Of("uninstall.module.stillLoadedHere").InBrackets(o.Why))
+                                    : Observable.Return(RebootText.Of("uninstall.module.notLoadedHere")))
                                 .Select(local => new ModuleRetired(
-                                    Named(module, KeyedSentence.Of("uninstall.module.disabledShared")).Then(local, "; "), true)));
+                                    Named(module, RebootText.Of("uninstall.module.disabledShared")).Then(local, "; "), true)));
                 })
                 .Catch((Exception ex) => Observable.Return(ModuleRetired.Failed(
-                    KeyedSentence.Of("uninstall.module.disableFaulted", ("module", module), ("message", ex.Message)))));
+                    RebootText.Of("uninstall.module.disableFaulted", ("module", module), ("message", ex.Message)))));
         }
 
         /// <summary>What happened, after the module's name.</summary>
-        private static KeyedSentence Named(string module, KeyedSentence what) => KeyedSentence.Verbatim($"{module}:").Then(what);
+        private static RebootText Named(string module, RebootText what) => RebootText.Verbatim($"{module}:").Then(what);
 
         /// <summary>
         /// 🚨 Every replica drops a flag-retired module at ONE restart, and that restart is the
@@ -692,26 +692,26 @@ public static class PackageUninstallExecutor
         /// the batch's last request is ready, and waiting here would hold each earlier phase 1 for the
         /// answer budget. A resumed phase 1 states it again; a covered member is never dispatched again.
         /// </summary>
-        private IObservable<KeyedSentence> ReadyForEveryReplica(string module, string reason)
+        private IObservable<RebootText> ReadyForEveryReplica(string module, string reason)
         {
             if (hub.ServiceProvider.GetService<IModuleActivationRestart>() is null)
-                return WithdrawPending().Select(_ => KeyedSentence.Of("uninstall.restart.noPathAnyReplica"));
+                return WithdrawPending().Select(_ => RebootText.Of("uninstall.restart.noPathAnyReplica"));
             return PackageRestartCoordinator.StateReady(hub, RequestPath, module, reason, logger)
-                .Select(_ => KeyedSentence.Of("uninstall.restart.batch", ("path", PackageRestartCoordinator.Path)))
-                .Catch((Exception ex) => Observable.Return(KeyedSentence.Of("uninstall.restart.notTold", ("message", ex.Message))));
+                .Select(_ => RebootText.Of("uninstall.restart.batch", ("path", PackageRestartCoordinator.Path)))
+                .Catch((Exception ex) => Observable.Return(RebootText.Of("uninstall.restart.notTold", ("message", ex.Message))));
         }
 
         /// <summary>Unloads the module in place where this process can: whether it did, and why not.</summary>
-        private IObservable<(bool Retired, KeyedSentence Why)> LiveRetire(string module, string reason)
+        private IObservable<(bool Retired, RebootText Why)> LiveRetire(string module, string reason)
         {
             var live = hub.ServiceProvider.GetService<IModuleLiveActivation>();
             return live is not null && live.CanSwap(module)
-                ? live.Retire(module, reason).Take(1).Select(o => (o.Swapped, KeyedSentence.Verbatim(o.Failure)))
-                    .Catch((Exception ex) => Observable.Return((false, KeyedSentence.Verbatim(ex.Message))))
-                : Observable.Return((false, KeyedSentence.Of(live is null ? "uninstall.module.noLiveLoader" : "uninstall.module.cannotUnload")));
+                ? live.Retire(module, reason).Take(1).Select(o => (o.Swapped, RebootText.Verbatim(o.Failure)))
+                    .Catch((Exception ex) => Observable.Return((false, RebootText.Verbatim(ex.Message))))
+                : Observable.Return((false, RebootText.Of(live is null ? "uninstall.module.noLiveLoader" : "uninstall.module.cannotUnload")));
         }
 
-        private IObservable<KeyedSentence> RetireLoaded(PackageUninstallRequest request, string module, bool loaded, KeyedSentence landed)
+        private IObservable<RebootText> RetireLoaded(PackageUninstallRequest request, string module, bool loaded, RebootText landed)
         {
             // 🚨 A request persisted before the restart coordinator existed may already have asked its
             // one restart itself (it stamped RestartRequestedAt first): never asked again — the
@@ -722,14 +722,14 @@ public static class PackageUninstallExecutor
             var retired = Named(module, landed);
             if (legacy is { } askedAt)
                 return WithdrawPending().Select(_ =>
-                    retired.Then(KeyedSentence.Of("uninstall.module.askedBefore", ("at", $"{askedAt:u}")), "; "));
+                    retired.Then(RebootText.Of("uninstall.module.askedBefore", ("at", $"{askedAt:u}")), "; "));
             if (!loaded)
-                return WithdrawPending().Select(_ => retired.Then(KeyedSentence.Of("uninstall.module.notInProcess"), "; "));
+                return WithdrawPending().Select(_ => retired.Then(RebootText.Of("uninstall.module.notInProcess"), "; "));
             var reason = $"package uninstall {ModuleReloadExecutor.PathOf(hub)}: {request.Reason}";
             return LiveRetire(module, reason).SelectMany(outcome => outcome.Retired
-                ? WithdrawPending().Select(_ => retired.Then(KeyedSentence.Of("uninstall.module.retiredLive"), "; "))
+                ? WithdrawPending().Select(_ => retired.Then(RebootText.Of("uninstall.module.retiredLive"), "; "))
                 : Restart(module, request.Reason).Select(restart => retired
-                    .Then(KeyedSentence.Of("uninstall.module.notRetiredLive"), "; ").InBrackets(outcome.Why).Then(restart, " — ")));
+                    .Then(RebootText.Of("uninstall.module.notRetiredLive"), "; ").InBrackets(outcome.Why).Then(restart, " — ")));
         }
 
         /// <summary>
@@ -739,22 +739,22 @@ public static class PackageUninstallExecutor
         /// retries a faulted dispatch without repeating this phase, and never dispatches an accepted
         /// one again. This waits for the dispatch's answer only to say it in the module outcome.
         /// </summary>
-        private IObservable<KeyedSentence> Restart(string module, string reason)
+        private IObservable<RebootText> Restart(string module, string reason)
         {
             if (hub.ServiceProvider.GetService<IModuleActivationRestart>() is null)
-                return WithdrawPending().Select(_ => KeyedSentence.Of("uninstall.restart.noPath"));
+                return WithdrawPending().Select(_ => RebootText.Of("uninstall.restart.noPath"));
             return PackageRestartCoordinator.Ready(hub, RequestPath, module, reason, logger)
                 .Select(dispatch => dispatch switch
                 {
-                    null => KeyedSentence.Of("uninstall.restart.enrolled",
+                    null => RebootText.Of("uninstall.restart.enrolled",
                         ("path", PackageRestartCoordinator.Path), ("budget", $"{PackageRestartCoordinator.AnswerBudget}")),
-                    { State: PackageRestartDispatchState.Accepted } d => KeyedSentence.Of("uninstall.restart.accepted",
+                    { State: PackageRestartDispatchState.Accepted } d => RebootText.Of("uninstall.restart.accepted",
                         ("kind", d.Kind ?? ""), ("detail", d.Detail ?? ""), ("id", d.Id), ("count", Number(d.Covers.Count))),
                     { State: PackageRestartDispatchState.Faulted } d =>
-                        KeyedSentence.Of("uninstall.restart.faulted", ("id", d.Id), ("detail", d.Detail ?? "")),
+                        RebootText.Of("uninstall.restart.faulted", ("id", d.Id), ("detail", d.Detail ?? "")),
                     { State: PackageRestartDispatchState.Interrupted } d =>
-                        KeyedSentence.Of("uninstall.restart.interrupted", ("id", d.Id)),
-                    var d => KeyedSentence.Of("uninstall.restart.refused", ("kind", d.Kind ?? ""), ("detail", d.Detail ?? "")),
+                        RebootText.Of("uninstall.restart.interrupted", ("id", d.Id)),
+                    var d => RebootText.Of("uninstall.restart.refused", ("kind", d.Kind ?? ""), ("detail", d.Detail ?? "")),
                 });
         }
 
@@ -825,7 +825,7 @@ public static class PackageUninstallExecutor
         private IObservable<Unit> Phase2(PackageUninstallRequest request) =>
             request.RetiredByFlag is { } flag
                 ? Finish(PackageUninstallStatus.Failed,
-                    Refused(KeyedSentence.Of("uninstall.failure.flagNeverDrops", ("flag", flag))))
+                    Refused(RebootText.Of("uninstall.failure.flagNeverDrops", ("flag", flag))))
                 : request.Partitions.ToObservable()
                 .Select(p => CloseHubs(p.Partition)
                     .SelectMany(_ => Access.RunAsSystem(() => hub.TearDownPartition(p.Partition,
@@ -848,11 +848,11 @@ public static class PackageUninstallExecutor
                     }, [.. torn.Select(t => Line($"'{t.Partition}': {t.TeardownOutcome}"))]))
                 .Do(_ => Interlocked.Exchange(ref finished, 1))
                 .Catch((Exception ex) => Finish(PackageUninstallStatus.Failed,
-                    KeyedSentence.Of("uninstall.failure.phase2", ("message", ex.Message))));
+                    RebootText.Of("uninstall.failure.phase2", ("message", ex.Message))));
 
         // ── Writes ───────────────────────────────────────────────────────────────────────────
 
-        private IObservable<Unit> Finish(string status, KeyedSentence why)
+        private IObservable<Unit> Finish(string status, RebootText why)
         {
             var failure = why.ToEnglish();
             Interlocked.Exchange(ref finished, 1);
@@ -861,7 +861,7 @@ public static class PackageUninstallExecutor
             {
                 Status = status,
                 Failure = r.Failure is null ? failure : $"{r.Failure}; {failure}",
-                FailureText = KeyedSentence.Appended(r.Failure, r.FailureText, why),
+                FailureText = RebootText.Appended(r.Failure, r.FailureText, why),
                 CompletedAt = DateTimeOffset.UtcNow,
             }, Line(failure));
         }

@@ -26,7 +26,7 @@ namespace MeshWeaver.Hosting.Test;
 /// <summary>
 /// #9116 — an uninstall and a reload request stored <c>ModuleOutcome</c> / <c>Failure</c> as English prose and
 /// had no page of their own, so a German viewer read English. Each sentence now carries a keyed form
-/// (<see cref="KeyedSentence"/>) beside the English, and each request has a page that renders it in the VIEWER's
+/// (<see cref="RebootText"/>) beside the English, and each request has a page that renders it in the VIEWER's
 /// language. The English stays the wire value; a sentence with no faithful key is shown as stored.
 /// </summary>
 public class PackageRequestOutcomeLocalizedTest(ITestOutputHelper output) : MonolithMeshTestBase(output)
@@ -86,9 +86,9 @@ public class PackageRequestOutcomeLocalizedTest(ITestOutputHelper output) : Mono
     public async Task TheModuleOutcome_IsLocalized()
     {
         var ct = TestContext.Current.CancellationToken;
-        var outcome = KeyedSentence.Verbatim("MeshWeaver.X:").Then(KeyedSentence.Of("uninstall.module.disabled"))
-            .Then(KeyedSentence.Of("uninstall.module.notRetiredLive"), "; ").InBrackets(KeyedSentence.Of("uninstall.module.cannotUnload"))
-            .Then(KeyedSentence.Of("uninstall.restart.noPath"), " — ");
+        var outcome = RebootText.Verbatim("MeshWeaver.X:").Then(RebootText.Of("uninstall.module.disabled"))
+            .Then(RebootText.Of("uninstall.module.notRetiredLive"), "; ").InBrackets(RebootText.Of("uninstall.module.cannotUnload"))
+            .Then(RebootText.Of("uninstall.restart.noPath"), " — ");
         outcome.ToEnglish().Should().Be("MeshWeaver.X: landed generation disabled; not retired live (it cannot be unloaded in place) — "
                                         + "no self-update restart path on this host: it unloads at the next restart");
         var path = await Stored(new PackageUninstallRequest { Package = "X", Reason = "test", ModuleOutcome = outcome.ToEnglish(), ModuleOutcomeText = outcome }, ct);
@@ -104,7 +104,7 @@ public class PackageRequestOutcomeLocalizedTest(ITestOutputHelper output) : Mono
     {
         var ct = TestContext.Current.CancellationToken;
         const string stored = "refused: something an older build said";
-        foreach (var keyed in new[] { null, KeyedSentence.Of("uninstall.failure.fromTheFuture"), KeyedSentence.Of("uninstall.failure.noStorage") })
+        foreach (var keyed in new[] { null, RebootText.Of("uninstall.failure.fromTheFuture"), RebootText.Of("uninstall.failure.noStorage") })
         {
             var path = await Stored(new PackageUninstallRequest { Package = "X", Reason = "test", Failure = stored, FailureText = keyed }, ct);
             await Page(path, "de", stored, ct);
@@ -115,7 +115,7 @@ public class PackageRequestOutcomeLocalizedTest(ITestOutputHelper output) : Mono
     [Fact]
     public void ARearmedReload_KeepsNoKeyedFailure()
     {
-        var why = KeyedSentence.Of("reload.failure.landing", ("message", "boom"));
+        var why = RebootText.Of("reload.failure.landing", ("message", "boom"));
         var rearmed = ModuleReload.Rearm(new ModuleReloadRequest { Reason = "test", Failure = why.ToEnglish(), FailureText = why }, DateTimeOffset.UnixEpoch);
         rearmed.Failure.Should().BeNull();
         rearmed.FailureText.Should().BeNull();
@@ -173,7 +173,7 @@ internal static class KeyedOutcome
         Check(request.ModuleOutcome, request.ModuleOutcomeText);
         return request;
 
-        static void Check(string? english, KeyedSentence? keyed)
+        static void Check(string? english, RebootText? keyed)
         {
             if (english is null)
                 return;

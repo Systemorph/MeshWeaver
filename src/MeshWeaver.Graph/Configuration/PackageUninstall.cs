@@ -77,8 +77,8 @@ public record PackageUninstallRequest
     public string? ModuleOutcome { get; init; }
 
     /// <summary>The keyed form of <see cref="ModuleOutcome"/> (#9116): what a viewer reads in their own language
-    /// (<see cref="KeyedSentence.Localize"/>) — used only while it reproduces <see cref="ModuleOutcome"/>.</summary>
-    public KeyedSentence? ModuleOutcomeText { get; init; }
+    /// (<see cref="RebootText.Localize"/>) — used only while it reproduces <see cref="ModuleOutcome"/>.</summary>
+    public RebootText? ModuleOutcomeText { get; init; }
 
     /// <summary>Whether the module's landed generation is DISABLED on the volume — by this run of
     /// phase 1, or by an earlier one that was interrupted after its removal (a resumed phase 1 counts
@@ -124,7 +124,7 @@ public record PackageUninstallRequest
     public string? Failure { get; init; }
 
     /// <summary>The keyed form of <see cref="Failure"/> (#9116) — used only while it reproduces <see cref="Failure"/>.</summary>
-    public KeyedSentence? FailureText { get; init; }
+    public RebootText? FailureText { get; init; }
 
     /// <summary>When it reached a terminal status. Executor-owned.</summary>
     public DateTimeOffset? CompletedAt { get; init; }
@@ -219,14 +219,14 @@ public static class PackageUninstall
     /// <summary><see cref="Validate"/>, keyed. Pure.</summary>
     /// <param name="request">The request.</param>
     /// <returns>The refusal, or null.</returns>
-    public static KeyedSentence? ValidateText(PackageUninstallRequest request)
+    public static RebootText? ValidateText(PackageUninstallRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Package))
-            return KeyedSentence.Of("uninstall.invalid.noPackage");
+            return RebootText.Of("uninstall.invalid.noPackage");
         if (request.Package.Trim().Any(c => char.IsWhiteSpace(c) || c is '/' or '\\' or ':' or '@'))
-            return KeyedSentence.Of("uninstall.invalid.package", ("package", ActivationRecycle.SanitizeReason(request.Package)));
+            return RebootText.Of("uninstall.invalid.package", ("package", ActivationRecycle.SanitizeReason(request.Package)));
         if (string.IsNullOrWhiteSpace(request.Reason))
-            return KeyedSentence.Of("uninstall.invalid.noReason");
+            return RebootText.Of("uninstall.invalid.noReason");
         return null;
     }
 

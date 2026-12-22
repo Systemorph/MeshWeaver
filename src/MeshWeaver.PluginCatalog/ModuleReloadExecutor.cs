@@ -138,7 +138,7 @@ public static class ModuleReloadExecutor
             if (!string.Equals(node.CreatedBy, WellKnownUsers.System, StringComparison.OrdinalIgnoreCase))
                 return Interlocked.Exchange(ref finished, 1) == 0
                     ? Held("refusal", Finish(ModuleReloadStatus.Failed,
-                        KeyedSentence.Of("reload.failure.notSystem", ("by", node.CreatedBy ?? ""))))
+                        RebootText.Of("reload.failure.notSystem", ("by", node.CreatedBy ?? ""))))
                     : Observable.Empty<Unit>();
             if (ModuleReload.ValidateText(request) is { } invalid)
                 return Interlocked.Exchange(ref finished, 1) == 0
@@ -153,7 +153,7 @@ public static class ModuleReloadExecutor
                     Interlocked.Exchange(ref restartStarted, 1) == 0 ? Held("restart", IssueRestart(request)) : Observable.Empty<Unit>(),
                 ModuleReloadStatus.AwaitingRestart or ModuleReloadStatus.Activating => Evaluate(request),
                 _ => Interlocked.Exchange(ref finished, 1) == 0
-                    ? Held("refusal", Finish(ModuleReloadStatus.Failed, KeyedSentence.Of("reboot.finish.unknownStatus", ("status", request.Status))))
+                    ? Held("refusal", Finish(ModuleReloadStatus.Failed, RebootText.Of("reboot.finish.unknownStatus", ("status", request.Status))))
                     : Observable.Empty<Unit>(),
             };
         }
@@ -166,9 +166,9 @@ public static class ModuleReloadExecutor
                 + $"against the configured registries — reason: {request.Reason}"))
             .SelectMany(_ => resolveAndLand(hub, request.Module))
             .SelectMany(landed => landed.Problem is { } problem
-                ? Finish(ModuleReloadStatus.Failed, KeyedSentence.Faithful(problem, landed.ProblemText))
+                ? Finish(ModuleReloadStatus.Failed, RebootText.Faithful(problem, landed.ProblemText))
                 : Decide(landed.Items))
-            .Catch((Exception ex) => Fault(KeyedSentence.Of("reload.failure.landing", ("message", ex.Message))));
+            .Catch((Exception ex) => Fault(RebootText.Of("reload.failure.landing", ("message", ex.Message))));
 
         private IObservable<Unit> Decide(ImmutableList<ModuleReloadItem> items)
         {
@@ -180,8 +180,8 @@ public static class ModuleReloadExecutor
                             && !string.Equals(i.TargetVersion, i.RunningVersion, StringComparison.OrdinalIgnoreCase))
                 .ToImmutableList();
             // Each module's own failure is another lane's sentence, carried as written.
-            var failures = items.Where(i => i.Failure is not null).Select(i => KeyedSentence.Verbatim($"{i.Module}: {i.Failure}")).ToImmutableList();
-            var failureText = failures.IsEmpty ? null : KeyedSentence.Join("; ", failures);
+            var failures = items.Where(i => i.Failure is not null).Select(i => RebootText.Verbatim($"{i.Module}: {i.Failure}")).ToImmutableList();
+            var failureText = failures.IsEmpty ? null : RebootText.Join("; ", failures);
             var failure = failureText?.ToEnglish();
 
             if (needing.IsEmpty)
@@ -238,7 +238,7 @@ public static class ModuleReloadExecutor
             var restart = hub.ServiceProvider.GetService<IModuleActivationRestart>();
             if (restart is null)
                 return Finish(ModuleReloadStatus.Failed,
-                    KeyedSentence.Of("reload.failure.noRestartPath", ("modules",
+                    RebootText.Of("reload.failure.noRestartPath", ("modules",
                         string.Join(", ", request.Items.Where(i => i.Failure is null).Select(i => $"{i.Module} {i.TargetVersion}")))));
             var reason = $"module reload {PathOf(hub)}: {request.Reason}";
             // 🚨 Exactly ONE restart ACROSS requests too: an auto-update wave files a request per
@@ -263,10 +263,10 @@ public static class ModuleReloadExecutor
                             : string.Equals(outcome.Kind, ModuleRestartKinds.Faulted, StringComparison.Ordinal)
                                 ? Fault(Refused(outcome))
                                 : Finish(ModuleReloadStatus.Failed, Refused(outcome))))
-                .Catch((Exception ex) => Fault(KeyedSentence.Of("reboot.restart.faulted", ("message", ex.Message))));
+                .Catch((Exception ex) => Fault(RebootText.Of("reboot.restart.faulted", ("message", ex.Message))));
 
-            static KeyedSentence Refused(ModuleRestartOutcome outcome) =>
-                KeyedSentence.Of("reboot.finish.restartRefused", ("kind", outcome.Kind), ("detail", outcome.Detail));
+            static RebootText Refused(ModuleRestartOutcome outcome) =>
+                RebootText.Of("reboot.finish.restartRefused", ("kind", outcome.Kind), ("detail", outcome.Detail));
         }
 
         /// <summary>Another open request's restart that THIS process has not been through yet, or
@@ -332,8 +332,8 @@ public static class ModuleReloadExecutor
                 return Observable.Empty<Unit>();
             if (!verdict.Loaded)
                 return Held("verdict", Finish(ModuleReloadStatus.Failed,
-                    KeyedSentence.Of(request.Status == ModuleReloadStatus.AwaitingRestart ? "reload.failure.afterRestart" : "reload.failure.afterSwap")
-                        .Then(KeyedSentence.Faithful(verdict.Detail, verdict.DetailText))));
+                    RebootText.Of(request.Status == ModuleReloadStatus.AwaitingRestart ? "reload.failure.afterRestart" : "reload.failure.afterSwap")
+                        .Then(RebootText.Faithful(verdict.Detail, verdict.DetailText))));
             return Held("verdict", Write(r =>
             {
                 var status = ModuleReload.OutcomeOf(r.Items, r.Failure);
@@ -420,7 +420,7 @@ public static class ModuleReloadExecutor
 
         /// <summary>A step CRASHED: <see cref="ModuleReloadStatus.Faulted"/>, never final — the
         /// reconcile pass re-arms it (<see cref="ModuleReload.RetryFaulted"/>).</summary>
-        private IObservable<Unit> Fault(KeyedSentence why)
+        private IObservable<Unit> Fault(RebootText why)
         {
             var failure = why.ToEnglish();
             Interlocked.Exchange(ref finished, 1);
@@ -430,12 +430,12 @@ public static class ModuleReloadExecutor
             {
                 Status = ModuleReloadStatus.Faulted,
                 Failure = r.Failure is null ? failure : $"{r.Failure}; {failure}",
-                FailureText = KeyedSentence.Appended(r.Failure, r.FailureText, why),
+                FailureText = RebootText.Appended(r.Failure, r.FailureText, why),
                 FaultedAt = DateTimeOffset.UtcNow,
             }, Line($"faulted (attempt {Volatile.Read(ref attempt)}): {failure} — retried by the next reconcile pass once due"));
         }
 
-        private IObservable<Unit> Finish(string status, KeyedSentence why)
+        private IObservable<Unit> Finish(string status, RebootText why)
         {
             var failure = why.ToEnglish();
             Interlocked.Exchange(ref finished, 1);
@@ -444,7 +444,7 @@ public static class ModuleReloadExecutor
             {
                 Status = status,
                 Failure = r.Failure is null ? failure : $"{r.Failure}; {failure}",
-                FailureText = KeyedSentence.Appended(r.Failure, r.FailureText, why),
+                FailureText = RebootText.Appended(r.Failure, r.FailureText, why),
                 CompletedAt = DateTimeOffset.UtcNow,
             }, Line(failure));
         }
@@ -505,7 +505,7 @@ public static class ModuleReloadExecutor
                 var reconciler = hub.ServiceProvider.GetService<RegistryUpdateReconciler>();
                 var landing = hub.ServiceProvider.GetService<ModuleLandingService>();
                 if (reconciler is null || landing is null)
-                    return Observable.Return(ModuleReloadLanding.Unresolved(KeyedSentence.Of("reload.failure.noServices")));
+                    return Observable.Return(ModuleReloadLanding.Unresolved(RebootText.Of("reload.failure.noServices")));
                 return ReloadEach(reconciler, targets.Modules, onLanded)
                     .SelectMany(outcomes => landing.GetActivation().Take(1)
                         .Select(activation =>
@@ -539,7 +539,7 @@ public static class ModuleReloadExecutor
                     : Observable.Return(done.ToImmutableList())));
     }
 
-    private static IObservable<(ImmutableList<(string Package, string Module)> Modules, KeyedSentence? Problem)> Targets(IMessageHub hub, string? wanted) =>
+    private static IObservable<(ImmutableList<(string Package, string Module)> Modules, RebootText? Problem)> Targets(IMessageHub hub, string? wanted) =>
         ModuleDependencyFloor.ReadInstalled(hub)
             .Select(installed =>
             {
@@ -551,14 +551,14 @@ public static class ModuleReloadExecutor
                     .ToImmutableList();
                 if (wanted is null)
                     return declaring.IsEmpty
-                        ? (declaring, (KeyedSentence?)KeyedSentence.Of("reload.failure.noModules"))
+                        ? (declaring, (RebootText?)RebootText.Of("reload.failure.noModules"))
                         : (declaring, null);
                 var match = declaring
                     .Where(t => string.Equals(t.Module, wanted, StringComparison.OrdinalIgnoreCase)
                                 || string.Equals(t.Package, wanted, StringComparison.OrdinalIgnoreCase))
                     .ToImmutableList();
                 return match.IsEmpty
-                    ? (match, KeyedSentence.Of("reload.failure.notInstalled", ("module", wanted)))
+                    ? (match, RebootText.Of("reload.failure.notInstalled", ("module", wanted)))
                     : (match, null);
             });
 
@@ -821,11 +821,11 @@ public sealed class ModuleReloadAgent
 public sealed record ModuleReloadLanding(ImmutableList<ModuleReloadItem> Items, string? Problem)
 {
     /// <summary>The keyed form of <see cref="Problem"/> (#9116).</summary>
-    public KeyedSentence? ProblemText { get; init; }
+    public RebootText? ProblemText { get; init; }
 
     /// <summary>Nothing could be resolved or landed, and why.</summary>
     /// <param name="problem">Why.</param>
     /// <returns>The landing, with no items.</returns>
-    public static ModuleReloadLanding Unresolved(KeyedSentence problem) =>
+    public static ModuleReloadLanding Unresolved(RebootText problem) =>
         new(ImmutableList<ModuleReloadItem>.Empty, problem.ToEnglish()) { ProblemText = problem };
 }

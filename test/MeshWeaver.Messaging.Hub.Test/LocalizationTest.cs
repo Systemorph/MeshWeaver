@@ -126,7 +126,7 @@ public class LocalizationTest
     /// <summary>
     /// 🚨 A PERSISTED key must use NAMED placeholders. <c>activity.*</c> (a transcript line, #3236)
     /// and <c>notification.*</c> (a bell row, #4373), and the sentences of a reboot, uninstall or reload request
-    /// (<c>reboot.*</c>, <c>uninstall.*</c>, <c>reload.*</c> — KeyedSentence, #7322/#9116), are written with no viewer in scope and
+    /// (<c>reboot.*</c>, <c>uninstall.*</c>, <c>reload.*</c> — RebootText, #7322/#9116), are written with no viewer in scope and
     /// resolved when somebody reads them, which is why their arguments are stored by NAME: a row
     /// written months ago must still bind correctly to a template a translator has since reordered.
     ///

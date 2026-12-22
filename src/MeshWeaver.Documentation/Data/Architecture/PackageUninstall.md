@@ -335,7 +335,7 @@ The request's page (its Overview, `PackageRequestLayoutAreas`) shows the facts, 
 happened to the module, a refused confirmation, the partitions and the log, bound to the request's own
 node stream. It is read-only; a confirmation goes through the surfaces below. `ModuleOutcome` and
 `Failure` keep their English, the wire value that logs, tests and MCP read. Beside each is its keyed form
-(`ModuleOutcomeText`, `FailureText`): the `KeyedSentence` of [Instance Reboot](../InstanceReboot), with
+(`ModuleOutcomeText`, `FailureText`): the `RebootText` of [Instance Reboot](../InstanceReboot), with
 its keys under `uninstall.*`. The page renders the keyed form in the viewer's language while it still
 reproduces the stored English, and shows the stored sentence otherwise: an older request, a missing key.
 What another part of the platform said, such as an exception's message or the install record's refusal,

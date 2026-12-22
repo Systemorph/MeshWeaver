@@ -53,7 +53,7 @@ System. This is the same trust rule as [Module Reload](../ModuleReload).
 The request page (the node's Overview, `InstanceRebootLayoutAreas`) shows the facts, the failure, the
 steps, the modules, each replica's checks and the log, built from the platform's controls and bound
 to the request's own node stream. Each sentence the platform writes is stored twice. The English is
-the wire value that logs, tests and the watchdog read. Beside it is a keyed form (`KeyedSentence`): a
+the wire value that logs, tests and the watchdog read. Beside it is a keyed form (`RebootText`): a
 sequence of catalog keys (`reboot.*` in `strings.{en,de}.json`) with named arguments, each part glued
 to the one before it by punctuation only. This is the `KeyedText` carrier of the compile refusals
 (see [Localization](../Localization)), extended with the glue that the reboot's `; `, `, ` and

@@ -132,8 +132,8 @@ public record ModuleReloadRequest
     public string? Failure { get; init; }
 
     /// <summary>The keyed form of <see cref="Failure"/> (#9116): what a viewer reads in their own language
-    /// (<see cref="KeyedSentence.Localize"/>) — used only while it reproduces <see cref="Failure"/>.</summary>
-    public KeyedSentence? FailureText { get; init; }
+    /// (<see cref="RebootText.Localize"/>) — used only while it reproduces <see cref="Failure"/>.</summary>
+    public RebootText? FailureText { get; init; }
 
     /// <summary>How many times a <see cref="ModuleReloadStatus.Faulted"/> request has been re-armed
     /// (0 on the first run). Drives the retry backoff; never a cap. Written by the re-arm.</summary>
@@ -242,13 +242,13 @@ public static partial class ModuleReload
     /// <summary><see cref="Validate"/>, keyed. Pure.</summary>
     /// <param name="request">The request.</param>
     /// <returns>The refusal, or null.</returns>
-    public static KeyedSentence? ValidateText(ModuleReloadRequest request)
+    public static RebootText? ValidateText(ModuleReloadRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Reason))
-            return KeyedSentence.Of("reload.invalid.noReason");
+            return RebootText.Of("reload.invalid.noReason");
         if (request.Module is { } module && module.Trim().Length > 0
             && module.Trim().Any(c => char.IsWhiteSpace(c) || c is '/' or '\\' or ':' or '@'))
-            return KeyedSentence.Of("reload.invalid.module", ("module", ActivationRecycle.SanitizeReason(module)));
+            return RebootText.Of("reload.invalid.module", ("module", ActivationRecycle.SanitizeReason(module)));
         return null;
     }
 
@@ -351,7 +351,7 @@ public static partial class ModuleReload
 
         var swapFailures = counted.Where(r => r.SwapFailure is not null).ToImmutableList();
         if (!swapFailures.IsEmpty)
-            return Red(swapFailed: true, KeyedSentence.Join("; ", swapFailures.Select(r => KeyedSentence.Of("reload.verdict.swapFailed",
+            return Red(swapFailed: true, RebootText.Join("; ", swapFailures.Select(r => RebootText.Of("reload.verdict.swapFailed",
                 ("process", r.Process), ("failure", r.SwapFailure ?? "")))));
 
         var unreported = aliveMembers is null
@@ -364,7 +364,7 @@ public static partial class ModuleReload
                           from item in targets
                           let loaded = replica.Loaded.TryGetValue(item.Module, out var v) ? v : "nothing reported"
                           where !string.Equals(loaded, item.TargetVersion, StringComparison.OrdinalIgnoreCase)
-                          select KeyedSentence.Of("reload.verdict.loads",
+                          select RebootText.Of("reload.verdict.loads",
                               ("process", replica.Process), ("module", item.Module), ("loaded", loaded), ("target", item.TargetVersion ?? "")))
             .ToImmutableList();
         if (mismatches.IsEmpty && !unreported.IsEmpty)
@@ -373,9 +373,9 @@ public static partial class ModuleReload
             ? new ModuleReloadVerdict(true, false,
                 $"{counted.Count} replica(s) report "
                 + string.Join(", ", targets.Select(i => $"{i.Module} {i.TargetVersion}")) + " loaded")
-            : Red(swapFailed: false, KeyedSentence.Join("; ", mismatches));
+            : Red(swapFailed: false, RebootText.Join("; ", mismatches));
 
-        static ModuleReloadVerdict Red(bool swapFailed, KeyedSentence detail) =>
+        static ModuleReloadVerdict Red(bool swapFailed, RebootText detail) =>
             new(false, swapFailed, detail.ToEnglish()) { DetailText = detail };
     }
 }
@@ -517,5 +517,5 @@ public static partial class ModuleReload
 public sealed record ModuleReloadVerdict(bool Loaded, bool SwapFailed, string Detail)
 {
     /// <summary>The keyed form of <see cref="Detail"/>, on a red verdict (#9116); null on a green one, which only the log carries.</summary>
-    public KeyedSentence? DetailText { get; init; }
+    public RebootText? DetailText { get; init; }
 }
