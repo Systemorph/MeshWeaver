@@ -15,7 +15,11 @@
 #   3. a dependency in ANOTHER REPOSITORY (Reinsurance's `Process`, Manufacturing's `Publish`): the
 #      floor becomes the FIRST PUBLISHED release — its `<Package>/vX.Y.Z` tag in the repository that
 #      owns it — carrying every node type and public C# name the change adds. A surface no published
-#      release carries yet is SAID (a notice), never written: it is derived once that release is tagged.
+#      release carries yet is SAID (a notice), never written: it is derived once that release is tagged;
+#   4. core surface: a C# name the change adds that core declares public at the newest sealed set and
+#      that appears nowhere in core at the set the package's `minMeshVersion` names raises that floor to
+#      the FIRST sealed set declaring it (MeshWeaver.Reinsurance#453/#454: Underwriting used core's
+#      `ChipBarTemplate`, then `[NodeTypeValidator]`, with floors that admitted sets lacking them).
 #
 # It began as MeshWeaver.Plugins `.github/workflows/derive-floors.yml` (Plugins #6214), which only
 # that repository could run — so every satellite typed its floors by hand (Reinsurance #365 typed
@@ -55,6 +59,13 @@ on:
     inputs:
       scripts-ref:
         description: The ref of Systemorph/MeshWeaver the derivation is fetched at (the lane's own vintage).
+        required: false
+        type: string
+        default: main
+      core-line:
+        description: >-
+          The core delivery line whose sealed sets a package's `minMeshVersion` names (rule 4); empty
+          skips rule 4.
         required: false
         type: string
         default: main
@@ -180,6 +191,9 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           UPSTREAM: ${{ steps.upstreams.outputs.repos }}
           MW_UPSTREAM_TOKEN: ${{ steps.read.outputs.token }}
+          CORE_LINE: ${{ inputs.core-line }}
+          # Rule 4 lists core's CD runs over REST (core is public; the token only raises the limit).
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           plan="$RUNNER_TEMP/floor-plan.json"
@@ -191,6 +205,9 @@ jobs:
             args+=(--upstream "$UPSTREAM" --upstream-cache "$RUNNER_TEMP/upstream-releases")
           else
             echo "::notice title=Cross-repository floors not evaluated::no read token for the upstream repositories (see 'Can this lane write onto the branch?') - rules 1 and 2 only"
+          fi
+          if [ -n "${CORE_LINE:-}" ]; then
+            args+=(--core-surface "$CORE_LINE" --core-cache "$RUNNER_TEMP/core-sets")
           fi
           # 🚨 `|| rc=$?`, never a bare call then `rc=$?`: GitHub runs this step as `bash -e {0}`, and
           # `set -uo pipefail` does not turn -e off. The derivation exits 1 exactly when it HAS edits to
@@ -244,7 +261,7 @@ jobs:
           git -C "$wt" add -- '*/index.json'
           git -C "$wt" add -A -- ':(glob)*/manifest.lock'
           {
-            echo "floors: derive the requires floors this change owes"
+            echo "floors: derive the floors this change owes"
             echo
             echo "Written by the Derive dependency floors lane (Systemorph/MeshWeaver"
             echo ".github/workflows/node-repo-derive-floors.yml): a floor is computed from"
