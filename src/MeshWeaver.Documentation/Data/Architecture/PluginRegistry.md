@@ -410,6 +410,14 @@ name the consequence without a new parameter on a host compiled against the prev
 The vocabulary is #4091's binding-conflict sentence ("⛔ Not installed on this platform: it needs
 YamlDotNet 18.1.0.0, this platform provides 16.3.0.0") with the nouns of a plan.
 
+### The listing names the plan's first-setup packages
+
+A plan may declare which packages a first setup ticks: `content.defaultPackages` on its tier node
+(`Admin/Tiers/{plan}`). The registry reads it with the ladder, and a listing carries the caller's plan's list as
+`defaultPackages: ["Voice", …]` in the declared order (`RegistryListing.DefaultPackages`). It is a suggestion and
+licenses nothing: an id the plan refuses, or the listing does not carry, stays unavailable. A plan that declares
+none writes no member, and a consumer that finds none keeps its own defaults (MeshWeaver#9199).
+
 #### A package the deployment configuration NAMES and the pass does not select is an Error (2026-11)
 
 The #4097 verdict covers only the registry's own default set. A package the operator names in

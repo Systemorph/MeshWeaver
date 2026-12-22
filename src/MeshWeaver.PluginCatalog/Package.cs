@@ -333,6 +333,15 @@ public record PackageManifest
     public bool DefaultApp { get; init; }
 
     /// <summary>
+    /// The host platforms this package can run on (<c>"hosts": ["mac"]</c> on the package root's content),
+    /// or null for any host. Carried by the listing so an instance that reads the registry applies the
+    /// same gate as one that reads the repository (<see cref="PackageHosts"/>): the default install skips
+    /// a package whose hosts exclude the host. Null from a registry that predates the field, which keeps
+    /// that instance's behaviour as it was.
+    /// </summary>
+    public ImmutableList<string>? Hosts { get; init; }
+
+    /// <summary>
     /// What this package must be TOLD before it works, as its own manifest declares it — carried
     /// from the plugin's <c>content.configuration</c> so a CONSUMER (the first-run setup wizard)
     /// can render the declaration instead of hard-coding a form per plugin.

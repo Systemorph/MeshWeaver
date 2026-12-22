@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http;
 using System.Reactive.Linq;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Messaging;
@@ -255,14 +256,20 @@ public static class PluginRegistryPayloads
     public static string List(
         IReadOnlyList<PackageManifest> packages, IReadOnlyList<PlanTierRefusal>? refused,
         IReadOnlyList<RetiredPackage>? retired) =>
-        (refused is { Count: > 0 }, retired is { Count: > 0 }) switch
-        {
-            (true, true) => JsonSerializer.Serialize(new { packages, refused, retired }, Json),
-            (true, false) => JsonSerializer.Serialize(new { packages, refused }, Json),
-            (false, true) => JsonSerializer.Serialize(new { packages, retired }, Json),
-            // Nothing refused or retired ⇒ neither member is written — the pre-#4097 bytes exactly.
-            _ => JsonSerializer.Serialize(new { packages }, Json),
-        };
+        List(new RegistryListing { Packages = packages, Refused = refused ?? [], Retired = retired ?? [] });
+
+    /// <summary>
+    /// Serializes a whole listing. A member with nothing to say is not written, so a listing of packages
+    /// alone is the pre-#4097 bytes exactly; an old consumer ignores the siblings it does not know, and an
+    /// old registry never writes them — additive both ways.
+    /// </summary>
+    /// <param name="listing">The listing the registry decided for one caller.</param>
+    public static string List(RegistryListing listing) =>
+        JsonSerializer.Serialize(new ListResponse(
+            listing.Packages,
+            listing.Refused is { Count: > 0 } refused ? refused : null,
+            listing.Retired is { Count: > 0 } retired ? retired : null,
+            listing.DefaultPackages is { Count: > 0 } defaults ? defaults : null), Json);
 
     /// <summary>Parses the list-catalog response the <c>List</c> overloads wrote.</summary>
     public static RegistryListing ParseList(string json)
@@ -273,12 +280,15 @@ public static class PluginRegistryPayloads
             Packages = parsed?.Packages ?? [],
             Refused = parsed?.Refused ?? [],
             Retired = parsed?.Retired ?? [],
+            DefaultPackages = parsed?.DefaultPackages ?? [],
         };
     }
 
     private sealed record ListResponse(
-        IReadOnlyList<PackageManifest>? Packages, IReadOnlyList<PlanTierRefusal>? Refused,
-        IReadOnlyList<RetiredPackage>? Retired);
+        IReadOnlyList<PackageManifest>? Packages,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<PlanTierRefusal>? Refused,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<RetiredPackage>? Retired,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? DefaultPackages);
 
     /// <summary>Serializes the fetch-files response: <c>{ files: [PackageFile…] }</c>.</summary>
     public static string Files(IReadOnlyList<PackageFile> files) =>
@@ -347,6 +357,15 @@ public sealed record RegistryListing
     /// here is. Empty from a registry that predates the declaration.
     /// </summary>
     public IReadOnlyList<RetiredPackage> Retired { get; init; } = [];
+
+    /// <summary>
+    /// The packages this instance's PLAN declares as its first-setup defaults
+    /// (<c>content.defaultPackages</c> on the plan's tier node), in the declared order: what the setup
+    /// wizard ticks. A suggestion, not a licence — an id the plan refuses or the listing does not carry
+    /// stays unavailable. Empty when the plan declares none and from a registry that predates the member;
+    /// the consumer then keeps its own defaults (MeshWeaver#9199).
+    /// </summary>
+    public IReadOnlyList<string> DefaultPackages { get; init; } = [];
 }
 
 /// <summary>
