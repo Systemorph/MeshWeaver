@@ -369,14 +369,25 @@ public static class ModuleLandingOwner
         // subscription reads the head anew, and the Executing operation, no longer started, runs
         // again — the resume path a new activation takes, and idempotent the same way (a landing
         // re-reads the same staged bytes, which the writer drops only on an answer).
-        var unanswered = new Subject<Exception>();
-        var promoteSeam = hub.ServiceProvider.GetService<ModuleLandingService>()?.OwnerPromoteSeam;
+        // 🚨 STATE, never an event (#8832): the head is replayed INSIDE the watcher's subscribe, so a
+        // write it issues can fail before the second leg below is subscribed. A plain Subject dropped
+        // that failure and the queue stayed latched until the next submission or a recycle. The pending failure is
+        // held until an opening of the watcher consumes it, and cleared as the next opening begins —
+        // before that opening reads the head, so a failure reported earlier is covered by the read.
+        var unanswered = new BehaviorSubject<Exception?>(null);
+        var service = hub.ServiceProvider.GetService<ModuleLandingService>();
+        var promoteSeam = service?.OwnerPromoteSeam;
         hub.RegisterForDisposal(ActivityControlPlaneExtensions.SubscribeHubWatcher(
             hub,
-            () => workspace.GetMeshNodeStream()
-                .Select(node => Head(node, options))
-                .DistinctUntilChanged()
-                .MergeInline(unanswered.Take(1).SelectMany(ex => Observable.Throw<OperationHead>(ex))),
+            () =>
+            {
+                unanswered.OnNext(null);
+                return workspace.GetMeshNodeStream()
+                    .Select(node => Head(node, options))
+                    .DistinctUntilChanged()
+                    .MergeInline(unanswered
+                        .SelectMany(ex => ex is null ? Observable.Empty<OperationHead>() : Observable.Throw<OperationHead>(ex)));
+            },
             head =>
             {
                 if (head.ExecutingKey is { } key && head.Executing is { } operation)
@@ -400,6 +411,7 @@ public static class ModuleLandingOwner
                     }
                 }
                 else if (head.Queued > 0)
+                {
                     workspace.GetMeshNodeStream()
                         .Update(node => PromoteNode(promoteSeam?.Invoke(node) ?? node, options, DateTimeOffset.UtcNow))
                         .Subscribe(_ => { }, ex =>
@@ -411,7 +423,10 @@ public static class ModuleLandingOwner
                             // is never re-emitted through DistinctUntilChanged, so the watcher is
                             // re-established and reads the queue anew.
                             unanswered.OnNext(ex);
+                            service?.OwnerPromotionFailureReportedSeam?.Invoke();
                         });
+                    service?.OwnerPromotionIssuedSeam?.Invoke();
+                }
             },
             logger,
             "module landing owner"));
