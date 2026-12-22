@@ -590,8 +590,10 @@ def ladder_of(jobs: list[dict] | None) -> str | None:
     """The ladder's conclusion in one run's jobs: its `conclusion` once completed, `missing` when the
     run has no ladder job at all (a refusal — a promoted set nobody linked the modules against),
     `ambiguous` when SEVERAL jobs answer to the ladder's name (a refusal — a green first one must
-    never mask a red later one; a matrix ladder would need this reading rewritten, not guessed), None
-    while it runs or when the run could not be read. Pure."""
+    never mask a red later one; a matrix ladder would need this reading rewritten, not guessed),
+    `unmeasured` when the job ended badly but its LINK step did not itself fail (a refusal — the job died
+    on a registry pull or an input, so nothing was linked and nothing is known to be broken: main-cd run
+    51154156717, #9944), None while it runs or when the run could not be read. Pure."""
     if jobs is None:
         return None
     hits = [j for j in jobs if str(j.get("name", "")).rstrip().endswith(LADDER_JOB_SUFFIX)]
@@ -600,7 +602,15 @@ def ladder_of(jobs: list[dict] | None) -> str | None:
     if len(hits) > 1:
         return "ambiguous"
     j = hits[0]
-    return str(j.get("conclusion")) if j.get("status") == "completed" and j.get("conclusion") else None
+    if j.get("status") != "completed" or not j.get("conclusion"):
+        return None
+    conclusion = str(j["conclusion"])
+    steps = [s for s in j.get("steps") or [] if isinstance(s, dict)]
+    if conclusion != "success" and steps and not any(
+            str(s.get("name", "")).startswith(LADDER_LINK_STEP_PREFIX) and s.get("conclusion") == "failure"
+            for s in steps):
+        return "unmeasured"
+    return conclusion
 
 
 def control_given_at(jobs: list[dict] | None, prefix: str = "") -> str | None:
@@ -830,6 +840,8 @@ def load_control_instance(path: Path) -> dict:
 
 
 LADDER_JOB_SUFFIX = "(ladder)"
+# main-cd.yml's step that links and does nothing else; every step before it is transport and inputs.
+LADDER_LINK_STEP_PREFIX = "Link the deployed plugins"
 CONTROL_FIRST_JOB_PREFIX = "Deploy control first"
 # The job that hands a line's DECLARED first instance its build (main-cd `first-instance-first`).
 FIRST_INSTANCE_JOB_PREFIX = "Deploy the line's first instance first"
@@ -857,7 +869,8 @@ def judge(rec: dict, ladder: str | None, control: dict) -> tuple[str, str]:
          {"commit", "healthy", "contains": {core_sha: True|False|None}, "why"}.
 
     A still-running (or unreadable) ladder is WAITING. A ladder that is `missing` (the run has no
-    ladder job), `ambiguous` (several jobs answer to its name) or ended any other way than `success`
+    ladder job), `ambiguous` (several jobs answer to its name), `unmeasured` (it died before its link
+    step gave a verdict) or ended any other way than `success`
     is REFUSED — each with its own sentence. Control not (yet) on the set, unreadable, or unhealthy
     is WAITING: the fleet is offered a build only after control proved it, and
     `control-always-latest` alarms on a control that does not take it. Silence is never a pass."""
@@ -869,6 +882,10 @@ def judge(rec: dict, ladder: str | None, control: dict) -> tuple[str, str]:
     if ladder == "ambiguous":
         return "refused", ("its run has SEVERAL jobs answering to the ladder's name — one verdict cannot be read "
                            "off them (a green leg must never mask a red one); fix the workflow, not the set")
+    if ladder == "unmeasured":
+        return "refused", ("its compatibility ladder ended before it linked anything (a registry pull or an input "
+                           "failed) — NO module was found broken and none was proven to link; re-run that job, "
+                           "or let a newer green set supersede this one")
     if ladder != "success":
         return "refused", (f"its compatibility ladder ended `{ladder}` — the published module set does not link "
                            "against this platform; fix compatibility (or declare an epoch bump), never re-bake")
@@ -1543,6 +1560,25 @@ def self_test() -> int:
     st, text = judge(c, "ambiguous", ctl(c))
     check("judge: an AMBIGUOUS ladder is refused with its OWN sentence",
           st == "refused" and "SEVERAL jobs" in text and "does not link" not in text, text)
+    def ladder_job(*steps: tuple[str, str], conclusion: str = "failure") -> list[dict]:
+        return [{"name": "Compatibility: x (ladder)", "status": "completed", "conclusion": conclusion,
+                 "steps": [{"name": n, "conclusion": c} for n, c in steps]}]
+    link = "Link the deployed plugins against the PROMOTED portal image — types, versions, members"
+    pull = "Stage the promoted images (transport — a red here linked nothing)"
+    check("ladder_of: the job died before its link step ran → `unmeasured`, not a link verdict (#9944)",
+          ladder_of(ladder_job((pull, "failure"), (link, "skipped"))) == "unmeasured")
+    check("ladder_of: a link step that was cut off gave no verdict → `unmeasured`",
+          ladder_of(ladder_job((pull, "success"), (link, "cancelled"), conclusion="cancelled")) == "unmeasured")
+    check("ladder_of: negative control — a RED link step stays `failure`",
+          ladder_of(ladder_job((pull, "success"), (link, "failure"))) == "failure")
+    check("ladder_of: a green job is `success` whatever its steps read",
+          ladder_of(ladder_job((pull, "success"), (link, "success"), conclusion="success")) == "success")
+    st, text = judge(c, "unmeasured", ctl(c))
+    check("judge: an UNMEASURED ladder is refused (never armed) without claiming a module broke",
+          st == "refused" and "before it linked anything" in text and "does not link" not in text, text)
+    workflow = Path(__file__).resolve().parents[1] / "workflows" / "main-cd.yml"
+    check("main-cd.yml still names the link step the reading above looks for",
+          f'- name: "{LADDER_LINK_STEP_PREFIX}' in workflow.read_text(encoding="utf-8"), str(workflow))
     # ── a re-run that never started does not erase what attempt 1 ran (main-cd #11961/#11966) ──
     ladder_ok = [{"name": "Compatibility: the published module set links against this platform (ladder)",
                   "status": "completed", "conclusion": "success"}]

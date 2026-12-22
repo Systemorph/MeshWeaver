@@ -1671,6 +1671,70 @@ def run_acr_copy_cases(root, case) -> None:
          "copy-image-in-acr.sh" in bodies and "imagetools create" not in bodies, bodies[-600:])
 
 
+# ── The ladder: a registry blip is retried, and is never a link verdict (#9944) ─────────────────
+# main-cd run 51154156717: `docker run` pulled the tester implicitly, the registry answered EOF once,
+# and the promoted set was refused for the fleet as if a module did not link. Both steps are EXECUTED
+# here against a stub registry whose tester pull fails the first N times.
+LADDER_DOCKER = r'''#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$DOCKER_CALLS"
+case "$1" in
+  pull) case "$*" in *mw-plugin-test*)
+          n=$(grep -c '^pull .*mw-plugin-test' "$DOCKER_CALLS")
+          [ "$n" -gt "$PULL_FAILS" ] || { echo "failed to fetch oauth token: EOF" >&2; exit 1; } ;; esac ;;
+  create) echo cid ;;
+esac
+'''
+
+
+def run_ladder(root: Path, pull_fails: int) -> tuple[int, int | None, list[str], str]:
+    """(stage exit code, link exit code or None when it never ran, docker calls, log)."""
+    import yaml
+
+    steps = yaml.safe_load((root / WORKFLOW).read_text())["jobs"]["platform-ladder-compat"]["steps"]
+    bodies = [next(s["run"] for s in steps if str(s.get("name", "")).startswith(prefix))
+              for prefix in ("Stage the promoted images", "Link the deployed plugins")]
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / "bin").mkdir()
+        for name, text in (("docker", LADDER_DOCKER), ("az", "#!/usr/bin/env bash\n"), ("sleep", "#!/usr/bin/env bash\n")):
+            (tmp / "bin" / name).write_text(text)
+            (tmp / "bin" / name).chmod(0o755)
+        (tmp / "deployed-plugins").mkdir()
+        (tmp / "deployed-plugins/x.module.nupkg").touch()
+        calls = tmp / "docker"
+        calls.touch()
+        digest = "@sha256:" + "a" * 64
+        e = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "DOCKER_CALLS": str(calls),
+             "PULL_FAILS": str(pull_fails), "RUNNER_TEMP": str(tmp), "GITHUB_WORKSPACE": str(root),
+             "PORTAL": "acme.azurecr.io/memex-portal-ai" + digest, "TESTER": "acme.azurecr.io/mw-plugin-test" + digest,
+             "BASE_EPOCH": "1"}
+        codes, log = [], ""
+        for body in bodies:
+            p = subprocess.run(["bash", "-c", body], env=e, cwd=root, capture_output=True, text=True)
+            codes.append(p.returncode)
+            log += p.stdout + p.stderr
+            if p.returncode:
+                break
+        return codes[0], codes[1] if len(codes) > 1 else None, calls.read_text().splitlines(), log
+
+
+def run_ladder_cases(root, case) -> None:
+    import yaml
+
+    stage, link, docker, log = run_ladder(root, 1)
+    case("ladder: ONE failed tester pull is retried and the modules are linked",
+         stage == 0 and link == 0 and any(c.startswith("run ") and "platform-link" in c for c in docker), f"{docker} {log}")
+    stage, link, docker, log = run_ladder(root, 99)
+    case("ladder: a registry that stays down reds the STAGE step — the link step gives no verdict",
+         stage != 0 and link is None and not any(c.startswith("run ") for c in docker) and "not a verdict" in log,
+         f"stage={stage} link={link} {docker} {log}")
+    jobs = yaml.safe_load((root / WORKFLOW).read_text())["jobs"]
+    for job in ("platform-ladder-compat", "published-modules"):
+        implicit = [line.strip() for st in jobs[job]["steps"] for line in str(st.get("run", "")).splitlines()
+                    if re.search(r"\bdocker (run|create)\b", line) and "--pull never" not in line]
+        case(f"`{job}` never pulls an image implicitly (docker run/create carry --pull never)", not implicit, str(implicit))
+
+
 # ── Phase D: the line pointers AND `latest` on the portal and the migration ─────────────────────
 # `latest` on memex-portal-ai / memex-migration is the default the Aspire integration and the CLI
 # pull from the fleet registry. Its only producer had been a retired release lane, so it vanished
@@ -2952,6 +3016,7 @@ def main() -> int:
     print()
     print(f"── steps `{IMAGE_VERSION_STEP_NAME}` (every image leg) ──")
     run_image_version_cases(root, case)
+    run_ladder_cases(root, case)
     run_acr_copy_cases(root, case)
 
     print()
