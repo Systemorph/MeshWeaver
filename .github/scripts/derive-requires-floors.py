@@ -848,7 +848,7 @@ class CoreSets:
     ordinal - read over REST (`runs`, or injected for a test).
 
     🚨 A RUN'S HEAD SHA IS NOT THE COMMIT ITS SET WAS BUILT FROM. It is the line's tip when the run was
-    created; the run's gate builds the newest commit CI vouched for, which can be older (18 of 62 sets
+    created; the run's gate builds the newest commit CI vouched for, which can be older (46 of 160 sets
     measured on 2026-12-22), and many runs publish nothing at all. `source` reads the commit from the
     run's own `promotion-record`. The head is an upper bound of it, so it still opens the search.
 
