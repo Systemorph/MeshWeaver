@@ -1408,10 +1408,11 @@ public static class JsonSynchronizationStream
                     // AND RoutingGrain.PostFailureToSender both skip [CanBeIgnored]) — no NotFound storm,
                     // nothing to observe. A recycled/restarted owner is re-detected by the change-feed
                     // resubscribe below, and by the owner's own answer to a heartbeat naming a stream it
-                    // does not serve (see the note after this one, #6047). A permanently-gone owner (a one-shot import-activity lock whose
-                    // change feed fires no pulse) is simply heart-beaten into routing's ignore path every
-                    // interval — a benign dropped post, not a storm — until this subscriber hub is itself
-                    // collected (the weak-ref check above disposes the timer then).
+                    // does not serve (see the note after this one, #6047). A permanently-gone owner whose
+                    // change feed fired no pulse (a one-shot import-activity lock, a dropped partition store)
+                    // has nobody left to answer, so on Orleans the ROUTER answers the named heartbeat with
+                    // StreamEndedEvent when it finds no node there (GoneOwnerHeartbeat, Plugins#7486): the
+                    // re-ask is refused NotFound, and that verdict stops this timer.
                     //
                     // 🚨 …but the heartbeat is no longer only a keep-alive (#6047). While the owner
                     // has acknowledged this stream it NAMES it, and an owner activation that does not

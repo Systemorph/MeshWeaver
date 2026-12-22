@@ -101,6 +101,15 @@ that [#2776](https://github.com/Systemorph/MeshWeaver/issues/2776) was filed on.
 > the first beat and over five periods; the unspread schedule is the negative control, all 3000 in
 > one window).
 
+> **A heartbeat to a node that is gone ends its stream (Plugins#7486).** An owner answers a heartbeat for a
+> stream it does not serve, but a removed node has no owner. A partition teardown drops the store without
+> announcing its rows, so a mirror another replica held on one of them heard nothing and beat on the missing
+> address, one `[ROUTE] NotFound` line per beat, for as long as it was held. When path resolution finds no
+> node at the exact address, the routing grain now answers a heartbeat that NAMES a stream with
+> `StreamEndedEvent`. The mirror re-asks once, that re-ask is refused `NotFound`, and the verdict ends the
+> stream and its keep-alive. A heartbeat that names no stream stays unanswered.
+> Test: `AHeartbeatToADroppedNodeEndsTheHeldStreamTest`.
+
 ## The two arithmetic traps
 
 #2776 was filed as *"the activity node's owner ends its streams ~5 s in"*, and two hypotheses — a
