@@ -489,6 +489,27 @@
       ]
     },
     {
+      "id": "outside-pull-requests",
+      "hub": "Systemorph/MeshWeaver",
+      "required-in": [
+        "Systemorph/MeshWeaver"
+      ],
+      "slots": [],
+      "why": [
+        "Policy `outside-pull-requests` (Doc/Architecture/PolicyNotProse carries when and by whom). finish-autonomously and",
+        "pr-lifecycle tell an agent to carry a green pull request to merged; nothing said that a pull request by somebody",
+        "without write access is the exception, so the same instructions applied to it.",
+        "",
+        "A PROCESS block: it governs how an agent handles a pull request, which is the same in every repository, so it is",
+        "required in every registered repo once the spokes carry it.",
+        "",
+        "No slots. The text names no signal a reviewer looks for: this repository is public.",
+        "",
+        "🚧 ADDITION IN FLIGHT — step 1 of 3 (this register's header): required-in names the hub only. Step 2: the",
+        "spokes copy the hub text. Step 3: widen required-in to every registered repo and delete this paragraph."
+      ]
+    },
+    {
       "id": "pr-lifecycle",
       "hub": "Systemorph/MeshWeaver",
       "required-in": [
