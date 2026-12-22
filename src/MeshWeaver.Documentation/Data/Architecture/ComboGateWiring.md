@@ -377,6 +377,25 @@ green and the roll proceeds"*): **allowed, but loud** — not a hold.
   first landed verdict that examined something clears the streak and the next green run closes the
   ledger.
 
+### A run without an answer never erases an answer
+
+`Admin/UpdatePolicy` keeps, per candidate, the last verdict that EXAMINED the build (`Green` or `Red`)
+and, beside it, the last `NotVerifiable` landed after it. Until MeshWeaver.Plugins#8309 the second
+replaced the first: the failing modules disappeared from the record and from the roll's advisories,
+and the streak above jumped to an alarm because the verdict that had ended it was gone.
+
+An examined verdict speaks only for the image and the modules it was measured on, so the two records
+are compared when they are read (image digest, platform, module set, content hash or commit):
+
+| Compared with the later run | `Red` | `Green` |
+|---|---|---|
+| Same image and modules | stands | stands |
+| Cannot be established | stands | set aside: `NotVerifiable` is the answer |
+| Image or modules changed | set aside | set aside |
+
+A new `Green` or `Red` replaces both. A verdict that is set aside stays on the record and is named in
+the clearance's reason. What a verdict does is unchanged: a `Red` is an advisory and never holds a roll.
+
 `NotVerifiable` and *no verdict at all* behave identically and read differently, on purpose: "the
 gate ran and could not answer" and "nothing has ever asked" are different incidents with different
 fixes, and an operator has to be able to tell them apart from the recorded sentence alone.
@@ -1120,6 +1139,29 @@ What the lane does now:
    the composed root read-only at `/ext` and appends `--module /ext/modules/<Name>/<Name>.dll`, the
    same argv the node-repo gate lane builds.
 
+### The storage token is taken right after the login (2026-12-22)
+
+`azure/login` gives the Azure CLI a GitHub assertion that is accepted for about ten minutes. The CLI
+exchanges it for a token the first time a job touches a resource. The lander reads the sealed
+publications only after it has assembled the combo and pulled two images, which on the largest slot
+can take longer than that. The first storage read then fails, and so does every later one.
+
+Measured on that slot on 2026-12-22, as the time from the login to the step just before the first
+read of the share:
+
+| Time since the login | Runs | Outcome |
+|---|---|---|
+| 6 min 27 s to 9 min 37 s | 21 | every publication was read |
+| 9 min 57 s to 11 min 22 s | 5 | every read failed, and nothing was verified |
+
+The verify job therefore runs `prime-storage-token.sh` directly after the logins. The token is cached
+for the rest of the job. `check-combo-verify.py` fails when that step is missing or runs later.
+
+`compose-sealed-modules.sh` keeps three answers apart. *Present* composes. *Absent* is refused as "no
+SEALED publication". *Could not be read* is retried twice, and is then refused under its own message
+with the reason the CLI gave. It is never reported as an absent publication, because the remedy for
+an absent one is a republish, and that does not repair a login.
+
 ### What the composed set refuses, and what it only names
 
 The verifier treats each of these as a broken instrument: it exits with code 3, writes no verdict,
@@ -1540,6 +1582,29 @@ handler for that very flip, before the handler dispatches anything, and only for
 already names as usable and clean. A compile an earlier handler dispatched would still stamp its own
 terminal result over the settled record, as any compile does. That interleaving is not excluded by
 a guard; it is argued, and was not exercised by a test.
+
+## An update that waits for the platform is verified as the roll lands it
+
+A module whose newest version waits for a newer platform arrives with the roll, so it is verified at
+the newest version when the candidate meets the recorded floor. Two records say so, and both are read:
+
+| How the module is installed | Where the wait is recorded |
+|---|---|
+| git sync | the sync entry's declined commit and floor |
+| registry package | the install record's hold, "needs platform ≥ X" |
+
+Until 2026-12-22 only the first was read. Dependents were then composed at their newest beside
+dependencies at their old installed version, and one run reported nine modules Red for a mix that came
+from the composition.
+
+The head of the source can itself declare a floor above the candidate, because the source moved on
+after the hold was recorded. The roll does not land that head. A registry package is then verified at
+the **release the hold names**, which is what the registry served, and a git sync at the **installed**
+commit. The log names each choice. A release tag that cannot be read fails the module by name.
+
+What this does not cover: on a running instance, a dependent whose `requires` the loaded dependency does
+not meet is held at its installed version (`ModuleSyncDecision.DeclineUnmetRequirements`). The gate does
+not model that hold, so it still composes such a dependent at its newest and reads it Red.
 
 ## Known boundary: the combo moves
 

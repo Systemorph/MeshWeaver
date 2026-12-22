@@ -670,6 +670,7 @@ def handover_problems(doc: dict) -> list[str]:
         problems.append("jobs.verdict needs exactly `permissions: {actions: read}` to list the "
                         "run's jobs.")
     problems.extend(ledger_problems(doc))
+    problems.extend(storage_token_problems(doc))
     return problems
 
 
@@ -1106,6 +1107,26 @@ def ledger_problems(doc: dict) -> list[str]:
     return problems
 
 
+def storage_token_problems(doc: dict) -> list[str]:
+    """The verify job takes its storage token directly after signing in (2026-12-22).
+
+    The login assertion is accepted for about ten minutes; the lander's first share read comes later
+    than that on the largest slot, and a first token asked for then is refused for the whole job.
+    """
+    steps = (doc.get("jobs", {}).get("verify") or {}).get("steps") or []
+
+    def at(field: str, needle: str) -> int:
+        return next((i for i, step in enumerate(steps) if needle in str(step.get(field, ""))), -1)
+
+    login, acr = at("uses", "azure/login"), at("run", "acr-login.sh")
+    prime = at("run", "prime-storage-token.sh")
+    if -1 < login < prime <= max(login, acr) + 1:
+        return []
+    return ["jobs.verify must run prime-storage-token.sh directly after the Azure and registry logins. "
+            "Later than about ten minutes after azure/login, a first storage token is refused and the "
+            "slot verifies nothing."]
+
+
 def check_verdict(script: str) -> int:
     """The verdict step's real shell, over the per-instance job counts (#3848)."""
     failures = 0
@@ -1339,7 +1360,18 @@ def self_test(root: Path) -> int:
         change(copy["jobs"])
         return handover_problems(copy)
 
+    def move_prime(jobs: dict, to_end: bool) -> None:
+        steps = jobs["verify"]["steps"]
+        prime = next(s for s in steps if "prime-storage-token.sh" in str(s.get("run", "")))
+        steps.remove(prime)
+        if to_end:
+            steps.append(prime)
+
     mutations = {
+        "no storage token taken after the login (run 51086626820)":
+            lambda jobs: move_prime(jobs, to_end=False),
+        "the storage token taken only after the verification":
+            lambda jobs: move_prime(jobs, to_end=True),
         "the job count read once, with no settle loop (run 45066775860)":
             lambda jobs: [step.update({"run": "gh api repos/x/actions/runs/1/jobs?filter=latest "
                                               "'^Verify instance slot [0-9]+ against its roll target$'"})
