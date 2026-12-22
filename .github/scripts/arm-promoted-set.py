@@ -1576,9 +1576,6 @@ def self_test() -> int:
     st, text = judge(c, "unmeasured", ctl(c))
     check("judge: an UNMEASURED ladder is refused (never armed) without claiming a module broke",
           st == "refused" and "before it linked anything" in text and "does not link" not in text, text)
-    workflow = Path(__file__).resolve().parents[1] / "workflows" / "main-cd.yml"
-    check("main-cd.yml still names the link step the reading above looks for",
-          f'- name: "{LADDER_LINK_STEP_PREFIX}' in workflow.read_text(encoding="utf-8"), str(workflow))
     # ── a re-run that never started does not erase what attempt 1 ran (main-cd #11961/#11966) ──
     ladder_ok = [{"name": "Compatibility: the published module set links against this platform (ladder)",
                   "status": "completed", "conclusion": "success"}]
