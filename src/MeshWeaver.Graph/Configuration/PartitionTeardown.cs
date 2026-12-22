@@ -13,7 +13,11 @@ namespace MeshWeaver.Graph.Configuration;
 /// <param name="Partition">The partition that was torn down.</param>
 /// <param name="Providers">How many storage providers were asked to drop their store of it.</param>
 /// <param name="RecordDeleted">Whether <c>Admin/Partition/{partition}</c> was deleted (false: it was already absent).</param>
-public sealed record PartitionTeardownOutcome(string Partition, int Providers, bool RecordDeleted);
+public sealed record PartitionTeardownOutcome(string Partition, int Providers, bool RecordDeleted)
+{
+    /// <summary>Which processes confirmed that nothing of the partition is left in their memory.</summary>
+    public PartitionEvictionOutcome? Eviction { get; init; }
+}
 
 /// <summary>
 /// 🚨 The DIRECT, whole-partition teardown — the platform's own partition drop, called for a
@@ -46,13 +50,16 @@ public sealed record PartitionTeardownOutcome(string Partition, int Providers, b
 ///     copy of it) and evicts the process-wide queries anchored to the partition;</description></item>
 ///   <item><description>deletes <c>Admin/Partition/{partition}</c> as system — still inside the
 ///     claim, so <c>StrandedPartitionTeardownValidator</c> reads the deletion in flight and stands
-///     down instead of dropping a second time.</description></item>
+///     down instead of dropping a second time;</description></item>
+///   <item><description>empties every process's memory of the partition
+///     (<see cref="PartitionEviction.EvictPartition"/>): the drop announces no row, so a process that is not
+///     told keeps answering readers with the deleted content (MeshWeaver#9954). The outcome names each
+///     running process that did not confirm.</description></item>
 /// </list>
 /// <para>A drop that faults lifts the tombstone, keeps the record (the retry handle) and propagates.
 /// Idempotent: tearing down a partition whose store is already gone drops nothing and succeeds.</para>
 ///
-/// <para><b>What it does NOT do.</b> It dispatches no per-node post-deletion handler — the caller
-/// disposes the partition's hubs first (a governed <c>DeleteSpace</c> does, as its first step), and
+/// <para><b>What it does NOT do.</b> It dispatches no per-node post-deletion handler, and
 /// a per-path in-memory registry keyed by a NodeType inside the partition (the compile park
 /// registry) keeps its entry until the process restarts or that path is recreated.</para>
 /// </summary>
@@ -163,7 +170,10 @@ public static class PartitionTeardown
                                 partition);
                             return Observable.Throw<PartitionTeardownOutcome>(new InvalidOperationException(
                                 $"the teardown of partition '{partition}' failed — {ex.GetType().Name}: {ex.Message}", ex));
-                        });
+                        })
+                        // After the Catch: the store is gone, so nothing here may bring the tombstone down.
+                        .SelectMany(outcome => hub.EvictPartition(partition, removed: true, $"partition teardown: {because}")
+                            .Select(eviction => outcome with { Eviction = eviction }));
                 });
         });
 
