@@ -874,7 +874,7 @@ class CoreSets:
         self._sources = dict(sources if sources is not None else runs or ())
         self._times = dict(times or {})   # ordinal -> (created, finished)
         self._ids = {}                    # ordinal -> workflow run id
-        self._unlisted = unlisted if runs is not None or unlisted is not None else None   # see `_not_successful`
+        self._unlisted = unlisted if runs is not None or unlisted is not None else None   # see `_walk`
 
     def sets(self):
         if self._runs is None:
@@ -936,17 +936,27 @@ class CoreSets:
                              "still kept - refusing to judge floors against nothing")
         return sorted(found.items())
 
-    def _not_successful(self, created):
-        """The runs of the day after `created` that finished without success. One of them can have promoted
-        its set and failed, been cancelled or timed out afterwards: that set is served like any other, so
-        it moves a floor. It never becomes one."""
-        if self._unlisted is not None:
-            return list(self._unlisted)
+    def _walk(self, start):
+        """The ordinals from set `start` upwards, lowest first: every listed set, and every run that finished
+        WITHOUT success. One of those can have promoted its set and failed, been cancelled or timed out
+        afterwards: that set is served like any other, so it moves a floor. It never becomes one. They are
+        listed day by day as the walk advances, so the listing covers exactly the range walked."""
         import datetime
-        until = (datetime.datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ")
-                 + datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        return [kept for run, kept in self._list(f"created={created}..{until}", CORE_RUN_PAGES)
-                if run.get("status") == "completed" and run.get("conclusion") != "success"]
+        sets = [n for n, _ in self.sets()[start:]]
+        if self._unlisted is not None:
+            yield from sorted({*sets, *(n for n, _ in self._unlisted if n > sets[0])})
+            return
+        form = "%Y-%m-%dT%H:%M:%SZ"
+        day = datetime.datetime.strptime(self._times[sets[0]][0], form)
+        now, seen = datetime.datetime.now(datetime.timezone.utc).strftime(form), set()
+        while (since := day.strftime(form)) <= now:
+            day += datetime.timedelta(days=1)
+            until = day.strftime(form)
+            found = {n for n in sets if since <= self._times[n][0] <= until}
+            found |= {n for run, (n, _) in self._list(f"created={since}..{until}", CORE_RUN_PAGES)
+                      if n > sets[0] and run.get("status") == "completed" and run.get("conclusion") != "success"}
+            yield from sorted(found - seen)
+            seen |= found
 
     def source(self, ordinal):
         """The core commit set `ordinal` was built from, or None when its run promoted no set. Read once
@@ -984,10 +994,8 @@ class CoreSets:
         time_of = lambda n: self._times.get(n, ("", ""))
         lacked_until = max((time_of(n)[1] for n, _ in sets[:start]), default="")
         index = {n: i for i, (n, _) in enumerate(sets)}
-        walk = sorted({n for n, _ in sets[start:]}
-                      | {n for n, _ in self._not_successful(time_of(sets[start][0])[0]) if n > sets[start][0]})
         placed, closes = None, ""
-        for n in walk:
+        for n in self._walk(start):
             created, finished = time_of(n)
             if closes and created > closes:
                 break
@@ -1866,6 +1874,23 @@ def core_cases():
                 420: ("T600", "T650")}
         edits = run(c0, visible=listed + [(420, new)], sources={**built, 320: new, 400: old, 420: new}, times=slow)[0]
         assert [e.new for e in edits] == ["4.0.410"], edits
+        # The unsuccessful runs are listed for the whole range walked, not for its first day only.
+        cs = CoreSets("main", d / "cache", runs=[(300, new), (310, new), (400, new), (410, new)], url=str(core), token="",
+                      sources={300: new, 310: old, 390: old, 400: new, 410: new},
+                      times={300: ("2026-01-01T00:00:00Z", "2026-01-01T05:00:00Z"), 310: ("2026-01-01T01:00:00Z", "2026-01-04T12:00:00Z"),
+                             400: ("2026-01-04T11:00:00Z", "2026-01-04T13:00:00Z"), 410: ("2026-01-05T00:00:00Z", "2026-01-05T01:00:00Z")})
+        cs._unlisted, asked = None, []
+        failed = {"run_number": 390, "head_branch": "main", "head_sha": new, "status": "completed", "conclusion": "failure",
+                  "created_at": "2026-01-04T10:00:00Z", "updated_at": "2026-01-04T14:00:00Z"}
+        def listing(path, raw=False):
+            asked.append(path)
+            since, until = re.search(r"created=([^.]+)\.\.([^&]+)&", path).groups()
+            return {"workflow_runs": [failed] if since <= failed["created_at"] <= until else []}
+        cs._get = listing
+        assert cs.declared_from("NodeTypeValidator", 0) == 2 and list(cs._walk(0)) == [300, 310, 390, 400, 410], asked
+        asked.clear()
+        cs._sources.update({310: new, 390: new})
+        assert cs.declared_from("NodeTypeValidator", 0) == 0 and len(asked) == 4, asked
         # An expired record is a set nobody can read: refused, never "no set".
         cs = CoreSets("main", d / "cache", runs=[], url=str(core), token="", sources={})
         cs._ids = {300: 1}
