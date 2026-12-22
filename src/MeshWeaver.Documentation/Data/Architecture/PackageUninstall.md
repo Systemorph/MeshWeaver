@@ -54,8 +54,8 @@ landed".
 Then, in order: the **module** is retired (its landed generation disabled; unloaded live through
 `IModuleLiveActivation.Retire` where the loader can, else by the ONE restart the instance's restart
 coordinator dispatches, see "One restart for every retirement" below);
-the partition's **hubs are closed** (`DisposeRequest` to
-every hosted hub at or under it, from the off-router issuing hub); the **install record is
+the partition's **hubs are closed on every process** (`PartitionEviction`, see
+[Partition Teardown](../PartitionTeardown)); the **install record is
 removed**; and the request moves to `AwaitingConfirmation` with the **preview** — per partition:
 whether a storage provider reports a per-partition store (Postgres: the schema), rows per table
 (`mesh_nodes`, and each satellite segment `_Access`, `_Thread`, …), whether a sync configuration
@@ -353,6 +353,12 @@ partition's NodeType nodes go too), the cached queries anchored to it evicted, a
 `Admin/Partition/{partition}` registry record deleted. The request records each partition's
 teardown sentence and ends `Done`. Never raw SQL.
 
+**`Done` says who no longer serves it.** The drop announces no row, so each running process is asked to
+forget the partition and must confirm it. `unconfirmedProcesses` on the request's partition is empty when
+all did: no reader, signed in or anonymous, gets the old pages. Otherwise it names each process that did
+not, and `uninstall_package` repeats them in its answer; such a process may show the deleted content
+until it restarts.
+
 ## Reading a request in your language
 
 The request's page (its Overview, `PackageRequestLayoutAreas`) shows the facts, the failure, what
@@ -390,9 +396,6 @@ opens the page as a German and as an English viewer.
 - **A Postgres run.** The tests run on the monolith's in-memory store, where the teardown sweeps the
   partition's rows; the Postgres `DROP SCHEMA` path is the platform's existing one and was not
   exercised here.
-- **Other replicas' hubs.** Hubs are closed on the executor's process; a hub another replica hosts
-  under the partition is torn down by the store drop's write refusal and its next activation, not
-  by a `DisposeRequest` from here.
 - **The restart coordinator on more than one replica.** Its tests run on the monolith. On Orleans the
   coordinator is one grain, so one activation decides. That was not exercised here.
 - **Two uninstalls minutes apart restart twice.** The coordinator batches requests whose phase 1

@@ -236,6 +236,33 @@ teardown and the recreate's grant write, that fold starts empty and waits for th
 any other. Nothing about this fix claims to remove eventual consistency from the security fold — it
 removes the *asymmetry* that made a recreate worse than a create.
 
+## Every process forgets the partition, and says so
+
+`DROP SCHEMA … CASCADE` fires no row trigger, so no other process hears that the nodes are gone. Until
+2026-12-23 `TearDownPartition` told nobody: another replica kept its cached route (which carries the root
+node) and its live hub, and served the deleted page to signed-in and anonymous readers while the
+teardown reported success (MeshWeaver#9954).
+
+`PartitionEviction.EvictPartition` runs after the drop, inside the teardown's claim:
+
+1. **This process does its share.** Every storage provider drops its memos of the partition
+   (`IPartitionStorageProvider.ForgetPartition`), the process's caches hear one local `Deleted` for the
+   root (`IMeshInvalidationFeed.InvalidateLocal`), its anchored queries go, and every hub at or under the
+   partition is closed. The close is posted on the hub itself: the store is gone, so the router would
+   refuse the delivery.
+2. **The others are asked** with an `ActivationRecycleRequest` that names the `partition`
+   ([Stale State Until a Recycle](../StaleStateUntilRecycle)). Each does the same and writes its report.
+   Without other cluster members nothing is written.
+3. **The outcome names who confirmed.** `PartitionTeardownOutcome.Eviction.Unconfirmed` lists each running
+   process that did not report within the budget, or still had a hub open. It is never read as success.
+
+🚨 **A closing hub saves its node one last time.** Only the process that ran the teardown holds the deletion
+mark that drops such a save, so on any other process the closing hub wrote the deleted rows back. Each
+process marks the paths it closes for as long as the close takes.
+
+Pinned by `ARemovedPartitionIsGoneOnEveryReplicaTest` (two silos, a store dropped without any change event).
+A root deleted node by node announces its rows and does not need this.
+
 ## The guards, and what each can actually catch
 
 Two, deliberately, because they fail in different places.

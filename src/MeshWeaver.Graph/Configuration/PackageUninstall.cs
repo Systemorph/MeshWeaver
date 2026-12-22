@@ -197,6 +197,12 @@ public record PackageUninstallPartition
     /// <summary>Whether phase 2 dropped it. Executor-owned.</summary>
     public bool TornDown { get; init; }
 
+    /// <summary>The running processes that did not confirm, within the budget, that nothing of the partition
+    /// is left in their memory — each with why. Until such a process restarts it may still answer readers
+    /// with the deleted content. Empty: gone everywhere. <c>null</c>: nobody asked — the store is not
+    /// dropped yet, or a build before this field dropped it. Executor-owned.</summary>
+    public ImmutableList<string>? UnconfirmedProcesses { get; init; }
+
     /// <summary>The teardown's own sentence (providers asked, registry record deleted). Executor-owned.</summary>
     public string? TeardownOutcome { get; init; }
 }
