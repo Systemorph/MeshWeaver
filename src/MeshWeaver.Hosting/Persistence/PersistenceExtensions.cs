@@ -695,10 +695,10 @@ public static class PersistenceExtensions
         services.TryAddSingleton<IMeshQueryCore>(sp =>
             // 🚨 The budget ladder is passed EXPLICITLY here, and it has to be: this instance is
             // built with a null hub (the unsecured surface takes options per call), so the fan-in's
-            // own lazy `hub.ServiceProvider` lookup cannot reach it — it would silently take the
-            // DEFAULT rung and ignore a configured WithMeshOperationTimeout. The security fold reads
-            // through THIS registration, so that silence would mean the ladder's innermost rung was
-            // the one value nobody could configure.
+            // own lazy `hub.ServiceProvider` lookup cannot reach it. `sp` is the MESH's
+            // provider: it sees MeshBuilder.WithMeshOperationTimeout and NOT a value registered on a
+            // hub's own services (MeshWeaver#9201). The security fold reads through THIS
+            // registration, so the ladder's innermost rung is configured there or nowhere.
             new MeshQuery(
                 sp.GetServices<IMeshQueryProvider>(), hub: null!,
                 sp.GetService<MeshOperationOptions>() ?? new MeshOperationOptions()));
@@ -801,10 +801,10 @@ public static class PersistenceExtensions
         services.TryAddSingleton<IMeshQueryCore>(sp =>
             // 🚨 The budget ladder is passed EXPLICITLY here, and it has to be: this instance is
             // built with a null hub (the unsecured surface takes options per call), so the fan-in's
-            // own lazy `hub.ServiceProvider` lookup cannot reach it — it would silently take the
-            // DEFAULT rung and ignore a configured WithMeshOperationTimeout. The security fold reads
-            // through THIS registration, so that silence would mean the ladder's innermost rung was
-            // the one value nobody could configure.
+            // own lazy `hub.ServiceProvider` lookup cannot reach it. `sp` is the MESH's
+            // provider: it sees MeshBuilder.WithMeshOperationTimeout and NOT a value registered on a
+            // hub's own services (MeshWeaver#9201). The security fold reads through THIS
+            // registration, so the ladder's innermost rung is configured there or nowhere.
             new MeshQuery(
                 sp.GetServices<IMeshQueryProvider>(), hub: null!,
                 sp.GetService<MeshOperationOptions>() ?? new MeshOperationOptions()));

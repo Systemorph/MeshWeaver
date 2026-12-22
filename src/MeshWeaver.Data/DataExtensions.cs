@@ -2104,7 +2104,10 @@ public static class DataExtensions
     /// was refused (refusals &gt; 0 and the node is unchanged): a refused write did not land, and
     /// acking it Success is the silent acked-write-loss of #648. Monotonic-trigger DROPS are not
     /// counted — a backward move of a strictly-increasing trigger is a legal merge outcome
-    /// (superseded by the newer instant), not a lost write.</returns>
+    /// (superseded by the newer instant), not a lost write. An
+    /// <see cref="PatchDataRequest.AllOrNothing"/> patch with a refused key leaves
+    /// <paramref name="currentNode"/> as it was, so the caller's "nothing was applied" answer is
+    /// the true one.</returns>
     /// </summary>
     internal static int ApplyMeshNodeMerge(
         System.Text.Json.Nodes.JsonObject currentNode,
@@ -2157,8 +2160,21 @@ public static class DataExtensions
         string hubPath,
         out bool changed)
     {
-        var before = currentNode.DeepClone();
+        var before = currentNode.DeepClone().AsObject();
         var refused = ApplyMeshNodeMergeBody(currentNode, patchNode, message, jsonOpts, logger, hubPath);
+        if (refused > 0 && message.AllOrNothing)
+        {
+            // One refused key means the writer decided against a state that is gone, so nothing of
+            // that decision may land. Restored in place: both callers go on with THIS object.
+            currentNode.Clear();
+            foreach (var key in before.Select(property => property.Key).ToArray())
+            {
+                before.Remove(key, out var value);
+                currentNode[key] = value;
+            }
+            changed = false;
+            return refused;
+        }
         changed = !System.Text.Json.Nodes.JsonNode.DeepEquals(before, currentNode);
         return refused;
     }

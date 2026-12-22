@@ -108,7 +108,7 @@ public class PlanMemberListTest(ITestOutputHelper output) : MonolithMeshTestBase
         await access.RunAsSystem(() => NodeFactory.CreateNode(MeshNode.FromPath($"{PlanTierLadder.Namespace}/selfhosting") with
             {
                 NodeType = "Markdown",
-                Content = JsonSerializer.SerializeToElement(new { rank = 5, allAccess = false, members = new[] { "Hosting", "ClaudeCode" } }),
+                Content = JsonSerializer.SerializeToElement(new { rank = 5, allAccess = false, members = new[] { "Hosting", "ClaudeCode" }, defaultPackages = new[] { "Voice", "Hosting", "voice", " " } }),
             }))
             .Should().Within(TestTimeouts.Convergence).Emit("the tier is seeded", cancellationToken: ct);
         await access.RunAsSystem(() => NodeFactory.CreateNode(MeshNode.FromPath($"{PlanTierLadder.Namespace}/pro") with
@@ -128,5 +128,9 @@ public class PlanMemberListTest(ITestOutputHelper output) : MonolithMeshTestBase
         Assert.True(read.CoversInstance("selfhosting", "enterprise", "Hosting"));
         Assert.False(read.CoversInstance("selfhosting", "pro", "Codex"));
         Assert.False(read.IsMember("pro", "Hosting"), "a plan with no members declares none");
+        Assert.Equal(["Voice", "Hosting"], read.DefaultPackagesOf("selfhosting"));
+        Assert.Empty(read.DefaultPackagesOf("pro"));
+        Assert.Empty(read.DefaultPackagesOf(null));
+        Assert.False(read.CoversInstance("selfhosting", "pro", "Voice"), "a suggested package is not licensed by the suggestion");
     }
 }

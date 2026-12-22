@@ -302,6 +302,9 @@ public sealed class NodeRepoPackageSource : IPackageSource
                         // PackageSupersession retires them by. Same dead-metadata rationale: unread,
                         // a rename's declaration would retire nothing anywhere.
                         Supersedes = peeked.Supersedes ?? [],
+                        // The hosts it can run on. Unread, the registry's listing dropped the
+                        // declaration and every consumer's host gate let the package through (#9199).
+                        Hosts = peeked.Hosts,
                     });
                 }
                 return (IReadOnlyList<PackageManifest>)manifests
@@ -415,7 +418,7 @@ public sealed class NodeRepoPackageSource : IPackageSource
         string? License, string? ContactEmail, string? Module, string? MinMeshVersion,
         ImmutableList<PackageParameter> Parameters, string? Tier,
         string? MaxMeshVersion = null, string? CapReason = null, string? CapTracking = null,
-        ImmutableList<string>? Supersedes = null);
+        ImmutableList<string>? Supersedes = null, ImmutableList<string>? Hosts = null);
 
     // Reads the node's type/name/description — plus the storefront card fields (category/icon on
     // the node, price/currency/poster inside the content) — straight from the JSON: no MeshNode
@@ -450,6 +453,7 @@ public sealed class NodeRepoPackageSource : IPackageSource
             var parameters = ImmutableList<PackageParameter>.Empty;
             var supersedes = ImmutableList<string>.Empty;
             string? tier = null;
+            ImmutableList<string>? hosts = null;
             if (r.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Object)
             {
                 // The package's PLAN ("tier": free / personal / pro / dedicated / enterprise) — what a
@@ -526,6 +530,13 @@ public sealed class NodeRepoPackageSource : IPackageSource
                     && floor.ValueKind == JsonValueKind.String
                     && !string.IsNullOrWhiteSpace(floor.GetString()))
                     minMeshVersion = floor.GetString();
+                hosts = PackageHosts.Read(content);
+                if (hosts is null && content.TryGetProperty("hosts", out var declaredHosts)
+                    && declaredHosts is not { ValueKind: JsonValueKind.Null }
+                    && !(declaredHosts.ValueKind == JsonValueKind.Array && declaredHosts.GetArrayLength() == 0))
+                    logger?.LogWarning(
+                        "Node-repo catalog: {Path} declares `hosts` as {Hosts}, which names no platform — "
+                        + "the package is offered on every host.", path, declaredHosts.GetRawText());
                 // The authored upper platform CAP and its two companions (policy
                 // `package-mesh-version-cap`): build-and-test meaning only — the version a capped
                 // package's modules build against — read so it is carried, not dropped.
@@ -564,7 +575,7 @@ public sealed class NodeRepoPackageSource : IPackageSource
                 r.TryGetProperty("icon", out var ic) ? ic.GetString() : null,
                 price, currency, poster, preInstalled, defaultApp, requires, publicSegments, protectedSegments,
                 license, contactEmail, module, minMeshVersion, parameters, tier,
-                maxMeshVersion, capReason, capTracking, supersedes);
+                maxMeshVersion, capReason, capTracking, supersedes, hosts);
         }
         catch (JsonException ex)
         {

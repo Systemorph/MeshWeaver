@@ -915,6 +915,15 @@ jobs:
       # the gate explicit at the CI build step. NuGet restore advisories (NU19xx vulnerabilities) stay
       # warnings (WarningsNotAsErrors in Directory.Build.props) — handled via dependency overrides.
       run: dotnet build --no-restore -c Release -p:CIRun=true -warnaserror
+    # Transitive pinning is off, so a central pin binds only what a project references directly: a
+    # pinned package reached through another one ships at whatever that one asks for, and the platform
+    # ladder goes red days later on a module compiled against the pin (MeshWeaver#9211). The tester's
+    # deps.json is what the BUILD resolved for the platform closure this repository ships.
+    - name: "No pinned package resolves below its central pin in the platform closure"
+      run: |
+        set -euo pipefail
+        python3 .github/scripts/check-pinned-closure.py --self-test
+        python3 .github/scripts/check-pinned-closure.py tools/MeshWeaver.PluginTester/bin/Release/*/mw-plugin-test.deps.json
     - name: "Every test project is in the solution"
       # 🚨 shard-assign.sh globs `find test -name '*.csproj'`, but the build builds
       # MeshWeaver.slnx. A test project missing from the solution is therefore ASSIGNED to a

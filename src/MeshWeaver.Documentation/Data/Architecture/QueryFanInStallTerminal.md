@@ -83,10 +83,20 @@ neither.
 
 🚨 **The ladder reaches the unsecured surface only because it is passed explicitly.** The
 `IMeshQueryCore` registration constructs `MeshQuery` with a **null hub**, so the fan-in's own lazy
-`hub.ServiceProvider` lookup cannot see a configured `WithMeshOperationTimeout` — and the security
-fold reads through exactly that registration. `PersistenceExtensions` therefore hands it
-`sp.GetService<MeshOperationOptions>()`. Without that the innermost rung would have been the one value
-nobody could configure, which no test would have noticed.
+`hub.ServiceProvider` lookup cannot run — and the security fold reads through exactly that
+registration. `PersistenceExtensions` therefore hands it `sp.GetService<MeshOperationOptions>()`,
+where `sp` is the MESH's provider.
+
+**So the ladder is configured on the mesh, never on a hub:**
+
+```csharp
+builder.WithMeshOperationTimeout(TimeSpan.FromSeconds(10));
+```
+
+The older `ConfigureHub(c => c.WithMeshOperationTimeout(…))` registers the options in one hub's own
+services. The mesh's provider cannot see them, so the operation used the configured bound while the
+fan-in inside it kept the default 15 s — an inner bound longer than the outer one, the shape #1198
+rules out (MeshWeaver#9201). That overload is `[Obsolete]`.
 
 ## The exception is deliberately not a `TimeoutException`
 

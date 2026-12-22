@@ -3175,7 +3175,9 @@ jobs:
           # The SOURCE is this run's PROMOTED portal (promote copied the same staging manifest to its
           # identity tags). cr first: `done` is decided from ACR's version tag, so ACR is the LAST write.
           .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/memex-portal-ai:$STAGING" "${{ env.REGISTRY }}/$FIRST_IMAGE:$V_PORTAL"
-          docker buildx imagetools create --tag "${{ env.ACR }}/$FIRST_IMAGE:$V_PORTAL" "${{ env.ACR }}/memex-portal-ai:$STAGING"
+          # On the server, never through this runner: a client copy into a repository's FIRST tag loses
+          # its upload session (MeshWeaver#9215). The script proves the digest it landed.
+          .github/scripts/copy-image-in-acr.sh "${{ env.ACR }}/memex-portal-ai:$STAGING" "${{ env.ACR }}/$FIRST_IMAGE:$V_PORTAL"
           echo "- $FIRST DEPLOYED FIRST: \`$FIRST_IMAGE:$V_PORTAL\` (ACR + ${{ env.REGISTRY }}) — the fleet is offered it once $FIRST runs it" >> "$GITHUB_STEP_SUMMARY"
       - name: Already tagged — say so
         if: env.FIRST != 'none' && steps.tags.outputs.action == 'done'
