@@ -343,6 +343,40 @@ public class DefaultNodeNavigationTest
         Node(path, name, order) with { LastModified = new DateTimeOffset(2026, 10, 18, 12, 0, 0, TimeSpan.Zero).AddMinutes(-minutesAgo) };
 
     [Fact]
+    public void EveryChapterIsListed_WhateverTheCap()
+    {
+        // Thirteen ordered pages are a document's chapters; two unordered notes sit beside them.
+        // The rail used to stop at ten and hide chapters 11–13 behind "Load more".
+        var chapters = Enumerable.Range(1, 13).Select(i => Node($"Plan/C{i:00}", $"Chapter {i}", i)).ToList();
+        var level = DefaultNodeNavigation.VisibleInOrder([Node("Plan/NoteA"), .. chapters, Node("Plan/NoteB")]);
+
+        DefaultNodeNavigation.ShownCount(level, IndexSort.Order, DefaultNodeNavigation.LevelCap).Should().Be(13);
+        level.Take(13).Select(n => n.Path).Should().Equal(chapters.Select(n => n.Path), "the chapters lead, in their order");
+
+        // Opened on demand it lists the same, and still says that there is more than the chapters.
+        var opened = DefaultNodeNavigation.FolderEntries("Plan", level, "Other", ImmutableHashSet<string>.Empty, "Show all");
+        opened.Take(13).Select(e => e.Path).Should().Equal(chapters.Select(n => n.Path));
+        opened[^1].Label.Should().Be("Show all");
+        DefaultNodeNavigation.FolderEntries("Plan", chapters, "Other", ImmutableHashSet<string>.Empty, "Show all")
+            .Should().HaveCount(13, "a document of chapters alone hides nothing, so it offers no Show all");
+    }
+
+    [Fact]
+    public void OnlyTheUnorderedRestIsCut_AndTheHardBoundHolds()
+    {
+        var unordered = Enumerable.Range(1, 40).Select(i => Node($"S/N{i:00}")).ToList();
+        DefaultNodeNavigation.ShownCount(unordered, IndexSort.Order, DefaultNodeNavigation.LevelCap)
+            .Should().Be(DefaultNodeNavigation.LevelCap);
+        DefaultNodeNavigation.ShownCount([Node("S/A", order: 1), .. unordered], IndexSort.Order, 20)
+            .Should().Be(20, "Load more still raises the level");
+        var many = Enumerable.Range(1, 150).Select(i => Node($"S/C{i:000}", order: i)).ToList();
+        DefaultNodeNavigation.ShownCount(many, IndexSort.Order, DefaultNodeNavigation.LevelCap)
+            .Should().Be(DefaultNodeNavigation.MaxCap);
+        DefaultNodeNavigation.ShownCount(many, IndexSort.Name, DefaultNodeNavigation.LevelCap)
+            .Should().Be(DefaultNodeNavigation.LevelCap, "a sort the reader chose is a listing, not the table of contents");
+    }
+
+    [Fact]
     public void ALevelShowsTenAtFirst()
     {
         DefaultNodeNavigation.LevelCap.Should().Be(10, "the rail loads a short level, then Load more / Show all");
@@ -408,10 +442,11 @@ public class DefaultNodeNavigationTest
     {
         var order = DefaultNodeNavigation.LevelQueries("S", IndexSort.Order, 10);
         order.Should().HaveCount(2, "the ordered rows and the newest rows (the tie leg is added once the first answers)");
-        order.Should().OnlyContain(q => q.Contains("namespace:S ") && q.Contains("limit:11") && q.Contains("-id:_*"),
+        order.Should().OnlyContain(q => q.Contains("namespace:S ") && q.Contains("limit:") && q.Contains("-id:_*"),
             "never the whole level, and a hidden `_` row never takes a visible row's place in the window");
-        order[0].Should().Contain("sort:order-asc");
-        order[1].Should().Contain("sort:lastModified-desc");
+        order[0].Should().Contain("sort:order-asc").And.Contain($"limit:{DefaultNodeNavigation.MaxCap + 1}",
+            "every ordered row is a chapter and is listed, so the Order leg reads up to the hard bound");
+        order[1].Should().Contain("sort:lastModified-desc").And.Contain("limit:11");
         DefaultNodeNavigation.LevelQueries("S", IndexSort.Modified, 20).Should().ContainSingle()
             .Which.Should().Contain("sort:lastModified-desc").And.Contain("limit:21");
         var viewed = DefaultNodeNavigation.LevelQueries("S", IndexSort.Viewed, 10);
@@ -492,7 +527,7 @@ public class DefaultNodeNavigationTest
         {
             var parsed = parser.Parse(query);
             parsed.TextSearch.Should().BeNullOrEmpty($"'{query}' must parse to qualifiers only");
-            parsed.Limit.Should().Be(11, query);
+            parsed.Limit.Should().Be(query.Contains("sort:order-asc") ? DefaultNodeNavigation.MaxCap + 1 : 11, query);
             parsed.OrderBy.Should().NotBeNull($"'{query}' is clipped, so the store must order it");
         }
 
@@ -625,7 +660,7 @@ public class DefaultNodeNavigationTest
     public void AFolderOpenedOnDemandListsItsFirstLevelAndMarksItsOwnFolders()
     {
         var children = Enumerable.Range(1, DefaultNodeNavigation.LevelCap + 1)
-            .Select(i => Node($"Doc/Chapter/P{i:00}", $"Page {i}", i))
+            .Select(i => Node($"Doc/Chapter/P{i:00}", $"Page {i}"))
             .ToList();
 
         var entries = DefaultNodeNavigation.FolderEntries("Doc/Chapter", children, "Doc/Other",
