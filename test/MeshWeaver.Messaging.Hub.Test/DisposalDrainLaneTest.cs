@@ -57,31 +57,43 @@ public class DisposalDrainLaneTest : HubTestBase
             .Emit("the hub must be fully started before its disposal is put under test",
                 cancellationToken: TestContext.Current.CancellationToken);
 
-        var reachedQuiescing = hub.RunLevelChanged
+        // Read at the instant the hub advances, on the thread that advanced it: was the pool still held, and
+        // was it a pool thread? The advance then RELEASES the pool itself. Without that release this test
+        // hung on its own backlog: its continuation is a pool work item too, and when the advance landed
+        // after the await below had subscribed, that item queued behind every spinner until the test timed out.
+        var advance = hub.RunLevelChanged
             .Where(level => level >= MessageHubRunLevel.Quiescing)
+            .Take(1)
+            .Select(_ => (
+                PoolStillHeld: Interlocked.Exchange(ref release, 1) == 0,
+                OnPoolThread: Thread.CurrentThread.IsThreadPoolThread))
             .Replay(1);
-        using var connection = reachedQuiescing.Connect();
+        using var connection = advance.Connect();
 
         // Far more spinners than the pool will ever inject threads for during the test: FIFO order
-        // keeps anything queued after them waiting. Bounded spin, released in the finally.
+        // keeps anything queued after them waiting. They all give up at ONE shared deadline, past the
+        // bound of the wait below, so a hub that never advances fails that wait instead of leaving its
+        // verdict queued behind them. Released by the advance, or in the finally.
         var spinners = Math.Max(500, Environment.ProcessorCount * 100);
+        var giveUpAt = Environment.TickCount64 + (long)(TestTimeouts.Quick + TimeSpan.FromSeconds(5)).TotalMilliseconds;
         try
         {
             for (var i = 0; i < spinners; i++)
                 ThreadPool.QueueUserWorkItem(_ =>
-                    SpinWait.SpinUntil(() => Volatile.Read(ref release) == 1, TestTimeouts.Convergence));
-            // Let the workers the pool has actually be occupied.
-            await Task.Delay(300, TestContext.Current.CancellationToken);
+                    SpinWait.SpinUntil(
+                        () => Volatile.Read(ref release) == 1 || Environment.TickCount64 >= giveUpAt,
+                        TestTimeouts.Convergence));
 
             hub.Dispose();
 
-            await reachedQuiescing.Should().Within(TestTimeouts.Quick)
+            var (poolStillHeld, onPoolThread) = await advance.Should().Within(TestTimeouts.Quick)
                 .Emit("Dispose() must not queue the hub's shutdown behind the thread pool's backlog — it "
                     + "runs on the mesh's dedicated disposal lane (#5799)",
                     cancellationToken: TestContext.Current.CancellationToken);
-            Volatile.Read(ref release).Should().Be(0,
+            poolStillHeld.Should().BeTrue(
                 "the hub advanced while the pool was STILL saturated — that, and not the advance alone, "
                 + "says its drain did not ride the pool");
+            onPoolThread.Should().BeFalse("the shutdown runs on a thread of the disposal lane");
         }
         finally
         {
