@@ -73,6 +73,34 @@ public sealed record PlanTierRanks(
     }
 
     /// <summary>
+    /// The packages each plan declares as its first-setup defaults (<c>content.defaultPackages</c> on the
+    /// tier node), in the declared order. What a setup wizard ticks; it licenses nothing.
+    /// </summary>
+    public ImmutableDictionary<string, ImmutableList<string>> DefaultPackages { get; init; } =
+        ImmutableDictionary.Create<string, ImmutableList<string>>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>This ladder with <paramref name="defaults"/> as its plans' first-setup defaults: ids are
+    /// trimmed, blanks and repeats dropped, the order kept. Pure.</summary>
+    /// <param name="defaults">Each plan's declared default package ids.</param>
+    public PlanTierRanks WithDefaultPackages(IEnumerable<(string Plan, IEnumerable<string> Packages)> defaults)
+    {
+        var builder = ImmutableDictionary.CreateBuilder<string, ImmutableList<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (plan, packages) in defaults)
+            if (Canonical(plan) is { Length: > 0 } key)
+                builder[key] = (builder.GetValueOrDefault(key) ?? [])
+                    .Concat(packages.Select(p => (p ?? "").Trim()).Where(p => p.Length > 0))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToImmutableList();
+        return this with { DefaultPackages = builder.ToImmutable() };
+    }
+
+    /// <summary>The first-setup defaults of an instance on <paramref name="instancePlan"/> (blank =
+    /// <see cref="BaselinePlan"/>); empty when that plan declares none. Pure.</summary>
+    /// <param name="instancePlan">The plan on the instance record.</param>
+    public ImmutableList<string> DefaultPackagesOf(string? instancePlan) =>
+        DefaultPackages.GetValueOrDefault(
+            string.IsNullOrWhiteSpace(instancePlan) ? BaselinePlan : Canonical(instancePlan) ?? "") ?? [];
+
+    /// <summary>
     /// Whether <paramref name="packageId"/> is a declared member of <paramref name="plan"/>. Pure. The plan id is
     /// read through <see cref="Canonical"/>, so a RETIRED id resolves to its successor's members exactly as it
     /// resolves to the successor's rank. Both coverage overloads honour members only for a plan the ladder RANKS

@@ -164,6 +164,56 @@ public class MonotonicTriggerMergeTest
     }
 
     /// <summary>
+    /// A mixed patch (MeshWeaver#9586): <c>Status</c> changed on the owner since the writer's base,
+    /// <c>AcceptedAt</c> did not. An all-or-nothing patch leaves the owner's node unchanged, down to
+    /// the order of its members. The default keeps the field that did not conflict (#2463, #2840).
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AMixedPatch_LeavesNothing_OnlyWhenItIsAllOrNothing(bool allOrNothing)
+    {
+        var live = Node(("Status", 2), ("AcceptedAt", null), ("Note", "kept"));
+        var before = live.ToJsonString();
+        var patch = Node(("Status", 1), ("AcceptedAt", Instant(T1)));
+        var message = new PatchDataRequest(new MeshNodeReference(), new RawJson(patch.ToJsonString(Options)))
+        {
+            BaseValues = new RawJson(Node(("Status", 0), ("AcceptedAt", null)).ToJsonString(Options)),
+            AllOrNothing = allOrNothing,
+        };
+
+        var refused = DataExtensions.ApplyMeshNodeMerge(
+            live, patch, isMeshNode: true, message, Options, logger: null, HubPath);
+
+        Assert.Equal(1, refused);
+        if (allOrNothing)
+            Assert.Equal(before, live.ToJsonString());
+        else
+        {
+            Assert.Equal(2, live["Content"]!["Status"]!.GetValue<int>());
+            Assert.NotNull(live["Content"]!["AcceptedAt"]);
+        }
+    }
+
+    /// <summary>With nothing refused, an all-or-nothing patch lands whole.</summary>
+    [Fact]
+    public void AnAllOrNothingPatchWithoutAConflict_Lands()
+    {
+        var live = Node(("Status", 0), ("AcceptedAt", null));
+        var patch = Node(("Status", 1), ("AcceptedAt", Instant(T1)));
+        var message = new PatchDataRequest(new MeshNodeReference(), new RawJson(patch.ToJsonString(Options)))
+        {
+            BaseValues = new RawJson(Node(("Status", 0), ("AcceptedAt", null)).ToJsonString(Options)),
+            AllOrNothing = true,
+        };
+
+        Assert.Equal(0, DataExtensions.ApplyMeshNodeMerge(
+            live, patch, isMeshNode: true, message, Options, logger: null, HubPath));
+        Assert.Equal(1, live["Content"]!["Status"]!.GetValue<int>());
+        Assert.NotNull(live["Content"]!["AcceptedAt"]);
+    }
+
+    /// <summary>
     /// The concurrent-write case, and the reason #1009's resubmit was re-run: the writer's base
     /// stamp (T1) is stale because another writer stamped T2 first, and this writer stamps T3.
     /// Refusing that would report a Conflict for a write with no disagreement in it at all.

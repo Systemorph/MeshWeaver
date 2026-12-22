@@ -799,7 +799,10 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         // 🚨 Conflict-retry counter. A Conflict NACK from the owner means "re-read and re-apply";
         // this queue re-invokes Update on the CURRENT mirror on every attempt, so a bounded
         // re-enqueue IS that prescription. See the failure handler in BuildUpdateQueueObservable.
-        int Attempt = 0);
+        int Attempt = 0,
+        // UpdateAtomic: the owner commits all of the patch or none of it. Rides every retry with the
+        // request (`req with { Attempt = … }`).
+        bool AllOrNothing = false);
 
     /// <summary>
     /// Cached effective-permission probe with expiry, stamped with the fold-input
@@ -3306,7 +3309,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     // MUST pass JsonSerializerOptions (Update(path, fn, options)) so an update
     // reading `curr.Content as MyType` sees the real value instead of null (which
     // returned the node unchanged → the write silently no-opped).
-    private IObservable<MeshNode> UpdateRaw(string path, Func<MeshNode, MeshNode> update)
+    private IObservable<MeshNode> UpdateRaw(
+        string path, Func<MeshNode, MeshNode> update, bool allOrNothing = false)
     {
         // The underlying MeshNodeStreamHandle.Update already wraps with
         // CarryAccessContext, so writes through the cache automatically carry
@@ -3357,7 +3361,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             "[UpdateQueue] ENQUEUE path={Path} seq={Seq} enteredAt={EnteredAt}",
             path, seq, DateTimeOffset.UtcNow);
         EnqueueUpdate(new UpdateRequest(
-            update, result, path, seq, DateTimeOffset.UtcNow, FullNode: null, Caller: CaptureCaller()));
+            update, result, path, seq, DateTimeOffset.UtcNow, FullNode: null, Caller: CaptureCaller(),
+            AllOrNothing: allOrNothing));
         return result;
     }
 
@@ -3572,7 +3577,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                             if (local is not null)
                                 queue.SetPendingSelfWrite(local);
                             SettleHandoff();
-                        });
+                        },
+                        allOrNothing: req.AllOrNothing);
 
                 // 🚨 Deliver the write's terminal to the caller's result on a subscription
                 // whose lifetime is INDEPENDENT of the queue slot. entry.Handle.Update is
@@ -3823,6 +3829,20 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         string path,
         Func<MeshNode, MeshNode> update,
         JsonSerializerOptions options)
+        => UpdateTyped(path, update, options, allOrNothing: false);
+
+    /// <inheritdoc />
+    public IObservable<MeshNode> UpdateAtomic(
+        string path,
+        Func<MeshNode, MeshNode> update,
+        JsonSerializerOptions options)
+        => UpdateTyped(path, update, options, allOrNothing: true);
+
+    private IObservable<MeshNode> UpdateTyped(
+        string path,
+        Func<MeshNode, MeshNode> update,
+        JsonSerializerOptions options,
+        bool allOrNothing)
     {
         Func<MeshNode, MeshNode> wrapped = node =>
         {
@@ -3848,7 +3868,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         // UpdateRemote settles the caller on the owner's verdict wherever it arrives, early or
         // late (LatePatchResponseRegistry now watches DeliveryFailure as well as
         // PatchDataResponse), and never on a bound expiring.
-        return UpdateRaw(path, wrapped);
+        return UpdateRaw(path, wrapped, allOrNothing);
     }
 
     /// <inheritdoc />

@@ -107,6 +107,14 @@ install:
 | **`Features:Flags:{name}:Packages`** | the **environment** | **every boot** | "this environment always has X". |
 | `PluginCatalog:InstallByDefault` | the operator | every boot, **once per package** (ledger-gated) | seeds what it has never delivered, except a package newly listed under a whole-source pattern on an already-seeded instance, which is HELD for a governed `package.provision` (no ledger entry); a commercial package that passes the hold is recorded as `skipped`, never installed. |
 
+**A package for another host is skipped in every lane.** A package root may name the platforms it runs on
+(`"hosts": ["mac"]`), and the deployment may state its own in `InstanceSetup:HostPlatform`. When both are
+stated and differ, the pass does not install the package and logs `[DefaultInstall] {Id} runs only on […]`:
+at **Error** when `InstallByDefault` names it exactly, since the record then asks for something this host
+cannot run, and at Information otherwise.
+When either is missing, nothing changes (`PackageHosts.Runs`). The registry's listing carries the field as
+`PackageManifest.Hosts`, so an instance that reads the registry decides as one that reads the repository.
+
 🚨 **`InstallByDefault` cannot express a per-environment policy, and that is by design, not an
 oversight.** It seeds — the ledger records what it has delivered and it never re-asserts — so an
 admin who later uninstalls a package is not fought by the next restart. The consequence is that on an
