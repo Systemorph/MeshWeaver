@@ -178,7 +178,7 @@ public class ADependentWhoseFloorIsUnmetHoldsItselfBackNotTheWaveTest : IDisposa
     {
         using var landing = new ModuleLandingService(baseDirectory: root);
         await Land(landing, OpenAiModule, "OpenAI", "4.0.14");
-        var shipped = typeof(ModuleLandingService).Assembly.GetName().Name!;
+        var shipped = typeof(ModuleLandingService).Assembly.GetName().Name;
         var records = new[]
         {
             Record("Catalog", shipped), Record("Guides", null),
