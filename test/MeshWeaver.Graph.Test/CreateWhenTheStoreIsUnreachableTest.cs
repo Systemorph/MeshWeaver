@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Data.Common;
 using System.Linq;
 using System.Reactive.Linq;
 using System.Text.Json;
+using System.Threading;
 using MeshWeaver.Data;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting.Monolith.TestBase;
@@ -64,6 +66,22 @@ public class CreateWhenTheStoreIsUnreachableTest(ITestOutputHelper output) : Mon
     /// </summary>
     private const string BrokenQuery = "brokenquery-";
 
+    /// <summary>
+    /// The first batch that carries this marker commits every node BEFORE the marked one and then
+    /// loses the store — PostgreSQL's own shape, where a batch is several transactions (#9910). The
+    /// next batch lands whole, so a test can retry the same request.
+    /// </summary>
+    private const string DropsMidBatch = "midbatch-";
+
+    /// <summary>As <see cref="DropsMidBatch"/>, but the adapter EMITS the committed rows before it faults (#9916).</summary>
+    private const string EmitsThenDrops = "midbatch-emits-";
+
+    /// <summary>Whether the mid-batch drop has been spent.</summary>
+    private int midBatchDropped;
+
+    /// <summary>Every node of the mid-batch tests whose post-creation handler ran, in order.</summary>
+    private readonly ConcurrentQueue<string> handlerRan = new();
+
     // ——— the harness ————————————————————————————————————————————————————————————————————
 
     /// <summary>
@@ -103,7 +121,8 @@ public class CreateWhenTheStoreIsUnreachableTest(ITestOutputHelper output) : Mon
     /// </summary>
     private sealed class PathFaultingStorageAdapter(
         IStorageAdapter inner, Func<string, Exception?> faultFor,
-        Func<string, Exception?> readFaultFor)
+        Func<string, Exception?> readFaultFor,
+        Func<MeshNode, bool> dropsHere)
         : IStorageAdapter
     {
         private static IObservable<T> Fault<T>(Exception ex) => Observable.Throw<T>(ex);
@@ -127,7 +146,12 @@ public class CreateWhenTheStoreIsUnreachableTest(ITestOutputHelper output) : Mon
             IReadOnlyCollection<MeshNode> nodes, JsonSerializerOptions options)
             => nodes.Select(n => faultFor(n.Path)).FirstOrDefault(e => e is not null) is { } ex
                 ? Fault<IReadOnlyList<MeshNode>>(ex)
-                : inner.WriteMany(nodes, options);
+                : nodes.TakeWhile(n => !dropsHere(n)).ToList() is var committed && committed.Count < nodes.Count
+                    ? inner.WriteMany(committed, options)
+                        .SelectMany(written => nodes.Any(n => n.Path.Contains(EmitsThenDrops, StringComparison.Ordinal))
+                            ? Observable.Return(written).Concat(Fault<IReadOnlyList<MeshNode>>(ConnectTimeout()))
+                            : Fault<IReadOnlyList<MeshNode>>(ConnectTimeout()))
+                    : inner.WriteMany(nodes, options);
 
         public IObservable<bool?> WriteIfVersion(MeshNode node, long expectedVersion, JsonSerializerOptions options)
             => faultFor(node.Path) is { } ex ? Fault<bool?>(ex) : inner.WriteIfVersion(node, expectedVersion, options);
@@ -189,8 +213,30 @@ public class CreateWhenTheStoreIsUnreachableTest(ITestOutputHelper output) : Mon
                     Materialise(registered, sp), FaultFor,
                     path => string.Equals(path, unreadableExistingRoot, StringComparison.Ordinal)
                         ? ConnectTimeout()
-                        : null));
+                        : null,
+                    node => node.Id.StartsWith(DropsMidBatch, StringComparison.Ordinal)
+                            && Interlocked.Exchange(ref midBatchDropped, 1) == 0))
+                .AddSingleton<INodePostCreationHandler>(new RecordingHandler(handlerRan.Enqueue));
         });
+
+    /// <summary>Records which of the mid-batch tests' nodes had their post-creation handlers run.</summary>
+    private sealed class RecordingHandler(Action<string> record) : INodePostCreationHandler
+    {
+        /// <summary>Diagnostic label only — <see cref="Matches"/> decides.</summary>
+        public string NodeType => "Markdown";
+
+        /// <inheritdoc />
+        public bool Matches(MeshNode createdNode)
+            => createdNode.Id.StartsWith("landed", StringComparison.Ordinal)
+               || createdNode.Id.StartsWith(DropsMidBatch, StringComparison.Ordinal);
+
+        /// <inheritdoc />
+        public IObservable<System.Reactive.Unit> Handle(MeshNode createdNode, string? createdBy)
+        {
+            record(createdNode.Path);
+            return Observable.Return(System.Reactive.Unit.Default);
+        }
+    }
 
     private static IStorageAdapter Materialise(ServiceDescriptor descriptor, IServiceProvider sp)
         => descriptor.ImplementationFactory is { } factory
@@ -398,5 +444,43 @@ public class CreateWhenTheStoreIsUnreachableTest(ITestOutputHelper output) : Mon
             + "a batch that was never attempted is not a batch that was refused");
         response.Error.Should().NotBeNull();
         response.Error!.Should().Contain("Nothing was written");
+    }
+
+    /// <summary>
+    /// 🚨 <b>A store lost MID-BATCH leaves nothing behind, and the same request can be retried</b>
+    /// (#9910). The rows committed before the drop have had no post-creation handler run, and a retry
+    /// skips every path that already exists — so leaving them meant their handlers never ran at all,
+    /// while the retry answered success. It holds as well for an adapter that breaks its contract and
+    /// emits the committed rows before it faults (#9916).
+    /// </summary>
+    [Theory(Timeout = 240000)]
+    [InlineData(DropsMidBatch)]
+    [InlineData(EmitsThenDrops)]
+    public async Task AStoreLostMidBatch_LeavesNoRowBehind_AndARetryRunsEveryHandler(string drop)
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        MeshNode[] batch = [Page("landedA" + suffix), Page("landedB" + suffix), Page(drop + suffix)];
+        var paths = batch.Select(n => n.Path).ToArray();
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        var failed = await CreateMany(cancellationToken, batch);
+
+        failed.Success.Should().BeFalse("the store went away before the batch was complete");
+        failed.RejectionReason.Should().Be(NodeCreationRejectionReason.Unavailable,
+            "the store was lost and nothing remains, so retrying the same request is meaningful");
+        failed.Error.Should().Contain("Failed to connect", "the original cause survives the rollback report");
+        failed.Error.Should().Contain("2 of its 3 node(s) had already been written; 2 of those were rolled back");
+        failed.Created.Should().BeEmpty("no node of this batch is left for the caller to account for");
+        handlerRan.Should().BeEmpty("the write never completed, so no handler was due");
+        (await Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>()
+                .ReadMany(paths, Mesh.JsonSerializerOptions).Select(n => n.Path).ToList()
+                .Timeout(60.Seconds()).Await(cancellationToken))
+            .Should().BeEmpty("a row whose handlers never ran is indistinguishable from a created node");
+
+        var retried = await CreateMany(cancellationToken, batch);
+
+        retried.Success.Should().BeTrue($"the store answers again: {retried.Error}");
+        retried.Existing.Should().BeEmpty("a path reported as existing is a path whose handlers are skipped");
+        handlerRan.Should().Equal(paths, "every node's handlers run exactly once, in caller order");
     }
 }
