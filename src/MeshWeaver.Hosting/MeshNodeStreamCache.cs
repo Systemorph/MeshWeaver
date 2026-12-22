@@ -4275,8 +4275,29 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     // just evicted, because the check is against whatever raw the caller resolved.
     // The two mechanisms compose: the SIGNATURE selects WHICH query set's wrapper this
     // is, and the paired RAW detects that that set's chain has since been evicted.
-    private readonly ConcurrentDictionary<(object Id, string Signature, JsonSerializerOptions Options),
-        (IObservable<IEnumerable<MeshNode>> Raw, IObservable<IEnumerable<MeshNode>> Wrapper)> _optionsWrappedQueries = new();
+    //
+    // 🚨 The options are held WEAKLY. There is one instance per hub, it carries that hub's whole
+    // serializer metadata cache, and the queries live as long as the process: a strong key kept the
+    // metadata of every hub that ever read a query, long after the hub was disposed. A
+    // ConditionalWeakTable lets the wrappers close over their options without keeping them alive,
+    // so a hub's wrappers go with the hub (AHubsQueryWrappersGoWithItsOptionsTest).
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<JsonSerializerOptions, OptionsWrappers>
+        _optionsWrappedQueries = new();
+
+    /// <summary>The memoised wrappers of ONE hub's options, keyed by (id, query-set signature).</summary>
+    private sealed class OptionsWrappers : ConcurrentDictionary<(object Id, string Signature),
+        (IObservable<IEnumerable<MeshNode>> Raw, IObservable<IEnumerable<MeshNode>> Wrapper)>;
+
+    // Drops the wrappers of one evicted query from every hub's table. A table added while this
+    // enumerates is not a gap: its wrapper pairs with the raw it resolved, and GetQuery re-wraps on
+    // a raw that no longer matches.
+    private void ForgetWrappers(object id, string? signature = null)
+    {
+        foreach (var (_, wrappers) in _optionsWrappedQueries)
+            foreach (var key in wrappers.Keys)
+                if (Equals(key.Id, id) && (signature is null || key.Signature == signature))
+                    wrappers.TryRemove(key, out _);
+    }
 
     // Raw builder — PRIVATE. The public surface (hub/workspace.GetQuery → the
     // internal options overload below) always injects the caller hub's
@@ -4609,9 +4630,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             //
             // Drop the memoised options wrappers for this id, or the eviction would be invisible
             // from the public surface (the #1316 lesson, same as EvictFaultedQuery).
-            foreach (var key in _optionsWrappedQueries.Keys)
-                if (Equals(key.Id, id) && key.Signature == signature)
-                    _optionsWrappedQueries.TryRemove(key, out _);
+            ForgetWrappers(id, signature);
 
             logger.LogWarning(
                 "MeshNodeStreamCache: query '{QueryId}' (query set '{QuerySet}') answered its first "
@@ -4751,9 +4770,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             // Drop the memoised option wrappers that closed over the released chains — otherwise
             // the eviction would be invisible from the public surface, exactly as #1316 documents
             // for the faulted case.
-            foreach (var key in _optionsWrappedQueries.Keys)
-                if (Equals(key.Id, id))
-                    _optionsWrappedQueries.TryRemove(key, out _);
+            ForgetWrappers(id);
 
             logger.LogDebug(
                 "MeshNodeStreamCache: dropped query '{QueryId}' ({Count} query set(s)) after partition "
@@ -4805,8 +4822,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         // decision is made against the raw this caller actually resolved, so a
         // concurrent call can never re-install a wrapper over a raw that has since
         // been evicted (its own GetQueryRaw would have returned the replacement).
-        return _optionsWrappedQueries.AddOrUpdate(
-            (id, signature, options),
+        return _optionsWrappedQueries.GetValue(options, static _ => new OptionsWrappers()).AddOrUpdate(
+            (id, signature),
             static (_, state) => (state.raw, WrapWithOptions(state.raw, state.options, state.logger, state.registry, state.degradations, state.ensureRegistered)),
             static (_, existing, state) => ReferenceEquals(existing.Raw, state.raw)
                 ? existing

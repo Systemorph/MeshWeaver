@@ -7,6 +7,7 @@ using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Text;
 using System.Text.Json;
+using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Messaging;
@@ -31,6 +32,11 @@ namespace MeshWeaver.PluginCatalog;
 /// console has no other way to say it is failing. An instance with no registry credential sends
 /// nothing and says so once. A digest is marked reported only once a registry ACCEPTED it, so a
 /// refused or unreachable delivery costs nothing but a retry on the next tick.</para>
+///
+/// <para>A process that dies takes its ledger with it, so the NEXT one reports its end
+/// (MeshWeaver#9928): this service arms the <see cref="BootProgress"/> record of the process and stamps
+/// it on the way out, and what the record says of the processes before it goes out in a digest of its
+/// own, ahead of the clock — a crash loop may never live long enough for the first regular one.</para>
 /// </summary>
 public sealed class InstanceErrorReporter(
     IMessageHub hub, ErrorSignatureCollector collector, ILogger<InstanceErrorReporter> logger)
@@ -49,10 +55,15 @@ public sealed class InstanceErrorReporter(
     /// transient noise has a chance to stop recurring before it is reported.</summary>
     public static readonly TimeSpan FirstDelay = TimeSpan.FromMinutes(2);
 
+    /// <summary>An unclean end of the previous process is reported this long after it was read, without
+    /// waiting for the default install.</summary>
+    public static readonly TimeSpan UncleanEndDelay = TimeSpan.FromSeconds(10);
+
     private static readonly TimeSpan DeliveryBudget = TimeSpan.FromSeconds(30);
     private static readonly HttpClient SharedHttp = new() { Timeout = DeliveryBudget };
 
     private readonly CompositeDisposable subscriptions = new();
+    private ImmutableDictionary<string, UncleanEnd> uncleanEnds = ImmutableDictionary<string, UncleanEnd>.Empty;
 
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
@@ -100,9 +111,19 @@ public sealed class InstanceErrorReporter(
         var defaultsDone = autoRegistration?.Completed.Take(1).Select(_ => Unit.Default)
             ?? Observable.Return(Unit.Default);
 
+        var boot = hub.ServiceProvider.GetService<BootProgress>();
+        ArmBoot(boot, hub.ServiceProvider.GetService<IHostApplicationLifetime>(), hub.ServiceProvider.GetService<IHostEnvironment>());
+        var uncleanEnd = EnterUncleanEnds(boot)
+            .Where(found => found)
+            .Delay(UncleanEndDelay, TaskPoolScheduler.Default)
+            .Select(_ => Observable.Defer(() => ReportNow(collector.Pending()
+                .RemoveAll(signature => !uncleanEnds.ContainsKey(signature.Signature)))));
+
         subscriptions.Add(defaultsDone
             .SelectMany(_ => Observable.Timer(FirstDelay, interval, TaskPoolScheduler.Default))
-            .Select(_ => Report().Catch((Exception exception) =>
+            .Select(_ => Report())
+            .MergeInline(uncleanEnd)
+            .Select(report => report.Catch((Exception exception) =>
             {
                 logger.LogWarning(exception,
                     "[InstanceErrorReport] the digest failed; the next one runs in {Interval}.", interval);
@@ -117,19 +138,79 @@ public sealed class InstanceErrorReporter(
     }
 
     /// <summary>
+    /// Arms the record of this process and wires every way it can still say how it ends. 🚨 Armed only
+    /// where every PLANNED exit is seen: under a host lifetime (its <c>ApplicationStopping</c> is SIGTERM, a
+    /// rollout, a scale-down and the platform's own restart), and never in Development, where stopping the
+    /// debugger is an ordinary way to end a process. The three handlers live as long as the process —
+    /// after the container is disposed is exactly when a failed start still has to be told from a clean one.
+    /// </summary>
+    internal static void ArmBoot(BootProgress? boot, IHostApplicationLifetime? lifetime, IHostEnvironment? environment)
+    {
+        if (boot is null || lifetime is null || environment is null || environment.IsDevelopment())
+            return;
+        // Armed BEFORE the stop is wired: a stop already under way then stamps the record at once, where the
+        // other order would let it pass unseen and leave an armed record behind a planned exit.
+        boot.Arm(BuildName());
+        lifetime.ApplicationStopping.Register(boot.Stopping);
+        // Main returned, or Environment.Exit: in order, whatever the code. Not raised by a crash.
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => boot.Stopping();
+        AppDomain.CurrentDomain.UnhandledException += (_, fault) =>
+        {
+            if (fault.IsTerminating)
+                boot.Faulted(fault.ExceptionObject as Exception);
+        };
+    }
+
+    private static string BuildName()
+    {
+        var version = PlatformBuildInfo.RunningPlatformVersion ?? "unknown";
+        return PlatformBuildInfo.CommitHash is { Length: > 0 } commit
+            ? $"{version}, commit {(commit.Length > 10 ? commit[..10] : commit)}"
+            : version;
+    }
+
+    /// <summary>
+    /// Enters the unclean ends no registry has accepted yet into the ledger; emits once, true when there
+    /// were any. From there they are ordinary signatures: a refused digest leaves them pending.
+    /// </summary>
+    internal IObservable<bool> EnterUncleanEnds(BootProgress? boot) =>
+        boot is null
+            ? Observable.Return(false)
+            : boot.UncleanEnds.Select(ends =>
+            {
+                foreach (var end in ends.Where(end => end.Count > end.ReportedCount))
+                {
+                    logger.LogWarning(
+                        "[InstanceErrorReport] {Count} process(es) of this host ended without a clean shutdown, last at {LastAt:u} on build {Build}, exception {ExceptionType}.",
+                        end.Count, end.LastAt, end.Build, end.ExceptionType ?? "unknown");
+                    uncleanEnds = uncleanEnds.SetItem(collector.RecordUncleanEnd(end), end);
+                }
+                return !uncleanEnds.IsEmpty;
+            });
+
+    /// <summary>Marks what a registry accepted, in the ledger and in the record the next boot reads.</summary>
+    internal void Accepted(IReadOnlyCollection<ErrorSignature> signatures)
+    {
+        collector.MarkReported(signatures);
+        var boot = hub.ServiceProvider.GetService<BootProgress>();
+        foreach (var signature in signatures)
+            if (uncleanEnds.TryGetValue(signature.Signature, out var end))
+                boot?.UncleanEndsReported(end.ExceptionType, end.Count);
+    }
+
+    /// <summary>
     /// Compose and deliver ONE digest now. Cold; emits one outcome; errors only on a fault composing
     /// the digest (a delivery refusal is an outcome, not an error).
     /// </summary>
-    public IObservable<ErrorDigestOutcome> Report() => Observable.Defer(ReportNow);
+    public IObservable<ErrorDigestOutcome> Report() => Observable.Defer(() => ReportNow(collector.Pending()));
 
     /// <summary>The body of <see cref="Report"/>, evaluated at SUBSCRIPTION — so a tick queued behind
     /// a slow delivery reads the ledger after that delivery marked its signatures, not before.</summary>
-    private IObservable<ErrorDigestOutcome> ReportNow()
+    private IObservable<ErrorDigestOutcome> ReportNow(ImmutableList<ErrorSignature> pending)
     {
         var configuration = hub.ServiceProvider.GetService<IConfiguration>();
         if (!IsEnabled(configuration))
             return Observable.Return(ErrorDigestOutcome.Skipped($"switched off ({EnabledKey}=false)"));
-        var pending = collector.Pending();
         if (pending.IsEmpty)
             return Observable.Return(ErrorDigestOutcome.Skipped(
                 collector.Dropped > 0
@@ -166,7 +247,7 @@ public sealed class InstanceErrorReporter(
                     {
                         var accepted = deliveries.Where(d => d.Accepted).ToList();
                         if (accepted.Count > 0)
-                            collector.MarkReported(request.Signatures);
+                            Accepted(request.Signatures);
                         var detail = string.Join("; ", deliveries.Select(d => d.Detail));
                         return accepted.Count > 0
                             ? ErrorDigestOutcome.Sent(request.Signatures.Count, detail)
