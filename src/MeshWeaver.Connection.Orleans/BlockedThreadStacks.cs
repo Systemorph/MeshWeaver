@@ -553,7 +553,8 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
     /// </summary>
     internal const string UnreadRegistersNote =
         "(no managed method could be read: the thread is in native code the runtime's walk cannot leave, "
-        + "and its registers could not be read from the dump, so its frame pointers were not followed)";
+        + "and its registers could not be read (they are not in the dump, or this architecture is not covered), "
+        + "so its frame pointers were not followed)";
 
     /// <summary>
     /// The managed frames <paramref name="thread"/>'s registers and stack memory lead to, or <c>null</c> when
