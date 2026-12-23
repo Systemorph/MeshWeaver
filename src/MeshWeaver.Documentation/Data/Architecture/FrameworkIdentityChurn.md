@@ -458,8 +458,10 @@ waiting or re-running is the remedy.
 
 **2. Is the lag over?** The portal's `/health` carries a `publication-seal` entry that states,
 for the identity it is serving, how many sources are sealed under it; the portal's log names each one.
-Read them before re-running — if that identity does not hold a `plugins` seal, a re-run reproduces the
-404:
+If that identity does not hold a `plugins` seal, a re-run reproduces the 404. The count alone cannot
+tell you that: whether `plugins` is among the sealed sources is in the portal's log, which needs log
+access to the instance. Without it, read the identity here and let the lane's own fetch step answer —
+it asks for the seal of `plugins` by identity:
 
 ```
 publication-seal: Healthy — framework identity <I> holds 8 publication(s), 8 sealed; last read ….
