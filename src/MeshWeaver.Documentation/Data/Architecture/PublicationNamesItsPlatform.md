@@ -158,6 +158,16 @@ each composed upstream's record at the identity the wake's version addresses:
 The script, `publication-platform.py` and the declaration are read at core `main`, the vintage of
 the lane file every caller floats on.
 
+### The publish-bake lane: nothing is carried from a newer set
+
+A narrowed bake rebuilds what changed and carries every other bundle from the live publication. A
+carried bundle states the set it was baked on as its floor. When the live publication was sealed on a
+NEWER set of the same major than this bake runs on, those floors are above the portal the new
+publication names, and the floor gate refuses it. An unchanged package would never be rebuilt, so every
+later run would fail the same way. `bake-scope.sh` therefore reads the live publication's
+`platform-set.json` before it narrows, and answers *full bake* in that case, naming both sets. A
+publication without the record, an older or equal set, and a run with nothing to build are unchanged.
+
 ## What this does not cover
 
 - The CI platform volume (`/opt/platform`) keeps the newest sealed sets and each subscribed
