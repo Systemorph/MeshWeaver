@@ -1871,7 +1871,7 @@ portal's log names them. The two readings together are the complete list.
 |  | Azure OIDC federated credential | Build principal |
 |---|---|---|
 | what is stored | a subject rule, in Entra | a subject rule, on a mesh node |
-| who can see which repos may fetch | whoever has tenant access | `search nodeType:BuildPrincipal partitions:all`, plus the portal's log for a declared one; `/health` → `build_principals` gives its numeric repository id only (which can never carry a fetch scope) |
+| who can see which repos may fetch | whoever has tenant access | `search nodeType:BuildPrincipal partitions:all`, plus the portal's log for a declared one (which can never carry a fetch scope); `/health` → `build_principals` gives its numeric repository id only |
 | PR vs main | one credential per event subject, per subject *format* | one node; `event_name` is a claim it reads |
 | secret in the repo | none (already) | none |
 | verified by | Azure | the mesh, the way it already verifies `mwa_` tokens |
