@@ -103,6 +103,17 @@ the same 94 runs a push run started eight times while a lower-numbered run was s
 none of the eight produced an inversion. If one does, the same hand-over fits: a push run whose
 commit is behind the newest green commit gives its delivery to a fresh run.
 
+Two runs in different lanes can also publish side by side in the right order, and the newer one can
+finish its platform bake first. The older run then seals no platform content, because it never seals
+backwards, but its images are promoted and the set is complete. On 2026-12-23 that was 4.0.16609,
+overtaken by 4.0.16610 while both were baking. The resolver reads such a set in two ways:
+
+- **Looking for the newest set**, it passes the older one over and says so.
+- **Given the set by name** (a freeze, or the channel of the build servers), it takes exactly that
+  set and says that a newer publication of the same framework identity holds the platform content.
+  Every set reaches that state as soon as the next one bakes, so it is no reason to refuse one that
+  control and the fleet already run. A receipt that does not verify is still refused.
+
 The rule applies to a line once that line's copy of `main-cd.yml` carries it. It is on `main` only.
 
 ## See also
