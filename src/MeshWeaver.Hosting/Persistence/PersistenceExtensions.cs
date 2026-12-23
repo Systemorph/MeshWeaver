@@ -905,6 +905,7 @@ public static class PersistenceExtensions
         // upstream subscription per path serves every consumer.
         services.TryAddSingleton<MeshNodeStreamCache>();
         services.TryAddSingleton<IMeshNodeStreamCache>(sp => sp.GetRequiredService<MeshNodeStreamCache>());
+        services.TryAddSingleton<MeshWeaver.Layout.INodeBoundListWriter, MeshWeaver.Mesh.NodeBoundListWriter>();
         // The synchronous view of the account-lock register (Admin/_AccountLock), read through the
         // cache above by the query boundary and the portal's admission — Doc/Architecture/AccountLockout.
         services.TryAddSingleton<MeshWeaver.Mesh.Security.AccountLockCatalog>();
