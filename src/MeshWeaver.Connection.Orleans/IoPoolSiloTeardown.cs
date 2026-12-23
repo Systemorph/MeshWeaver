@@ -201,13 +201,12 @@ public sealed class IoPoolSiloTeardown(
         // store was still taking it.
         var stopping = System.Diagnostics.Stopwatch.StartNew();
         var total = DisposalBudget + budget;
-        var join = budget;
         return registry.WhenAcceptedWritesSettled(DisposalBudget, DisposalBudget + budget / 2)
             .Do(left =>
             {
                 if (left.StillRunning.Count > 0)
                     logger.LogError(
-                        "IoPoolSiloTeardown: {Count} hub disposal(s) did not finish within {Budget} — their "
+                        "IoPoolSiloTeardown: {Count} hub disposal(s) did not finish within {Waited} — their "
                         + "dispose flush is refused by the lane disposal that follows and its pending state is "
                         + "NOT saved: {Owners}",
                         left.StillRunning.Count, left.Waited,
@@ -227,7 +226,7 @@ public sealed class IoPoolSiloTeardown(
                 // What the wait above took beyond its own budget comes off the join, so the two together
                 // stay inside the bound they always had.
                 var remaining = total - stopping.Elapsed;
-                join = remaining < budget ? remaining : budget;
+                var join = remaining < budget ? remaining : budget;
                 // Dispose CANCELS every leaf and RETURNS — a live change-feed leaf never completes on
                 // its own, so a wait-without-cancel would burn the budget and then release over live
                 // work. It does not join; Disposed is what completes once the last leaf has unwound.
@@ -237,8 +236,8 @@ public sealed class IoPoolSiloTeardown(
                     // A timeout means a leaf never unwound. Report it as a failed join rather than
                     // faulting: shutdown must continue, and the log below is the only attribution a
                     // later SIGSEGV gets.
-                    .Select(_ => true)
-                    .Catch<bool, Exception>(_ => Observable.Return(false));
+                    .Select(_ => (Joined: true, Join: join))
+                    .Catch<(bool Joined, TimeSpan Join), Exception>(_ => Observable.Return((Joined: false, Join: join)));
             })
             .Do(_ =>
             {
@@ -251,7 +250,7 @@ public sealed class IoPoolSiloTeardown(
                         + "closed — nothing waited for their dispose flush, which may have been refused",
                         late);
             })
-            .SelectMany(joined => Report(joined, registry, join))
+            .SelectMany(end => Report(end.Joined, registry, end.Join))
             .FirstAsync()
             .ObserveCompletion(
                 ex => logger.LogError(ex,

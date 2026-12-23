@@ -476,9 +476,7 @@ public sealed class IoPoolRegistry : IDisposable
             var look = start();
             return Observable.Interval(TimeSpan.FromMilliseconds(20))
                 .StartWithInline(-1L)
-                .Select(_ => look())
-                .Where(result => result is not null)
-                .Select(result => result!)
+                .SelectMany(_ => look() is { } result ? Observable.Return(result) : Observable.Empty<T>())
                 .Take(1);
         });
 
