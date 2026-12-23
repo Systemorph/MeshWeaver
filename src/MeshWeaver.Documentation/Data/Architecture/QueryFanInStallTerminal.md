@@ -120,11 +120,15 @@ few field writes, plus one small object for each row checked, let go when the fi
   exists, so the detail is in the log alone.
 - **The added detail names no path and no identity.** A NodeType can lie in a person's home, so only the
   last segment of its path is printed, and an input's partition never is.
-- **"No shared permission input is waiting"** means every input had answered and the check still gave no
-  verdict: look at the validator, or at the hand-over of its answer, not at the store.
+- **"No permission input ... is waiting for its first answer"** covers the inputs shared by the whole mesh,
+  those of the `Admin` partition and those of EVERY partition with an open check. They had all answered and
+  the check still gave no verdict: look at the validator, or at the hand-over of its answer, not at the store.
+- **"could not be looked up"** means this process has no stream cache to ask. It says nothing about the inputs.
 - An input is reported when anybody in this process waits for its first answer, so it is a lead, not proof
   that this row's check waited for that one.
-- The PostgreSQL provider does not report a stage yet; its stalls read `not reported by the provider`.
+- A provider in another assembly reports its stage by implementing the public `IReportsInitialStage` on
+  the very object its `Query` returns; an operator chained around that object hides the report. A provider
+  that does not implement it reads `not reported by the provider`.
 
 ## The exception is deliberately not a `TimeoutException`
 

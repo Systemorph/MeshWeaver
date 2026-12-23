@@ -4734,16 +4734,18 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 : null;
 
     /// <summary>
-    /// The KINDS of permission input a row in <paramref name="partition"/> is decided from that have been
-    /// asked for and have not answered yet: the global ones, and that partition's own. Read by the query
-    /// fan-in's stall report only (Doc/Architecture/QueryFanInStallTerminal); it walks the registry, so it
-    /// is not for a normal read. Another partition's input is left out, and no partition is named.
+    /// The KINDS of permission input a row in one of <paramref name="partitions"/> is decided from that have
+    /// been asked for and have not answered yet: the global ones, the Admin partition's (a rule may ask
+    /// whether the reader administers the platform, wherever the row is) and those partitions' own. Read by
+    /// the query fan-in's stall report only (Doc/Architecture/QueryFanInStallTerminal); it walks the registry
+    /// once, so it is not for a normal read. Another partition's input is left out, and no partition is named.
     /// </summary>
-    internal IReadOnlyCollection<string> UnansweredFoldInputs(string partition)
+    internal IReadOnlyCollection<string> UnansweredFoldInputs(IReadOnlySet<string> partitions)
         => _queries
             .Where(entry => entry.Value.BySignature.Values.Any(chain => chain.FoldInput is { IsAwaited: true }))
             .Where(entry => !SecurityQueries.TryGetAnchoredPartition(entry.Key, out var anchored)
-                || string.Equals(anchored, partition, StringComparison.OrdinalIgnoreCase))
+                || string.Equals(anchored, PermissionEvaluator.AdminScope, StringComparison.OrdinalIgnoreCase)
+                || partitions.Contains(anchored))
             .Select(entry => SecurityQueries.InputKind(entry.Key))
             .Distinct(StringComparer.Ordinal)
             .ToArray();

@@ -45,7 +45,8 @@ public class AStalledQueryNamesItsStageTest : MonolithMeshTestBase
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder) => ConfigureMeshBase(builder)
         .ConfigureServices(services => services
             .AddSingleton<ILoggerProvider>(stalls)
-            .AddSingleton<IMeshQueryProvider>(new SilentFor($"path:{Home} scope:descendants id:_Policy")));
+            .AddSingleton<IMeshQueryProvider>(new SilentFor($"path:{Home} scope:descendants id:_Policy"))
+            .AddSingleton<IMeshQueryProvider>(new SilentFor(NeverAnswered)));
 
     /// <summary>The stall rung is an eighth of this; the bound is the subject.</summary>
     private static MeshOperationOptions ShortLadder => new() { Timeout = TimeSpan.FromSeconds(4) };
@@ -82,8 +83,8 @@ public class AStalledQueryNamesItsStageTest : MonolithMeshTestBase
                 SecurityQueries.PartitionPolicies(Home))
             .Subscribe(_ => { }, _ => { });
 
-        cache.UnansweredFoldInputs(Home).Should().Contain("access policies");
-        cache.UnansweredFoldInputs("another").Should().NotContain("access policies",
+        cache.UnansweredFoldInputs(In(Home)).Should().Contain("access policies");
+        cache.UnansweredFoldInputs(In("another")).Should().NotContain("access policies",
             "that partition's rows are not decided from this one's policies");
 
         var (fault, line) = await Stall(new SilentCheck(), ct);
@@ -124,6 +125,53 @@ public class AStalledQueryNamesItsStageTest : MonolithMeshTestBase
         foreach (var id in ids)
             SecurityQueries.InputKind(id).Should().NotBe(SecurityQueries.InputKind("unknown"), id).And.NotContain(Home);
     }
+
+    private static IReadOnlySet<string> In(params string[] partitions)
+        => partitions.ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// "None is waiting" is said only when it is so (MeshWeaver#9975): rows of more partitions than the line
+    /// names node types are all asked about, and a lookup that could not be made is not an empty one.
+    /// </summary>
+    [Fact]
+    public void NoInputIsWaiting_IsSaidOnlyWhenEveryPartitionWasAsked()
+    {
+        string Line(Func<IReadOnlySet<string>, IReadOnlyCollection<string>?> unanswered)
+        {
+            var progress = new InitialProgress(secured: true, unanswered);
+            progress.ReadStarts();
+            for (var i = 0; i < 12; i++)
+                progress.CheckStarts(new MeshNode(Row, $"{Home}{i}") { NodeType = "Markdown" });
+            return progress.DescribeForLog();
+        }
+
+        for (var i = 0; i < 12; i++)
+        {
+            var waiting = $"{Home}{i}";
+            Line(partitions => partitions.Contains(waiting) ? ["access policies"] : [])
+                .Should().EndWith("Permission inputs still without an answer: access policies", waiting)
+                .And.NotContain(Home);
+        }
+        Line(_ => []).Should().Contain("No permission input shared by the whole mesh");
+        Line(_ => null).Should().Contain("could not be looked up").And.NotContain("No permission input");
+    }
+
+    /// <summary>
+    /// The Admin partition's inputs decide whether the reader administers the platform, so a row anywhere may
+    /// wait for them: they are not "another partition's" (MeshWeaver#9975).
+    /// </summary>
+    [Fact]
+    public void AnUnansweredAdminInput_IsNamedForARowAnywhere()
+    {
+        var cache = (MeshNodeStreamCache)Mesh.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
+        cache.UnansweredFoldInputs(In("another")).Should().NotContain("repository sync configuration");
+        using var asked = cache.GetQuery(SecurityQueries.PartitionSyncConfigQueryId("Admin"), Mesh.JsonSerializerOptions, NeverAnswered)
+            .Subscribe(_ => { }, _ => { });
+
+        cache.UnansweredFoldInputs(In("another")).Should().Contain("repository sync configuration");
+    }
+
+    private const string NeverAnswered = "path:nobodyanswersthis scope:exact";
 
     private const string SecuredRead = "reading rows and deciding which of them may be shown";
 
