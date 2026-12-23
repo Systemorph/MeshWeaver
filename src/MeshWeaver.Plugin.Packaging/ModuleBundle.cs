@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 
 namespace MeshWeaver.Plugin.Packaging;
 
@@ -36,8 +37,26 @@ public sealed class ModuleBundleEntry
         using var source = Open();
         var bytes = GC.AllocateUninitializedArray<byte>(checked((int)Length));
         source.ReadExactly(bytes);
+        // Reading past the last byte is what makes a checked stream give its verdict.
+        if (source.ReadByte() >= 0)
+            throw new InvalidDataException($"'{Path}' is longer than the {Length} byte(s) it declares");
         return bytes;
     }
+
+    /// <summary>This entry, refusing bytes that are not the ones <paramref name="sha256"/> names: whoever
+    /// reads it to the end gets <see cref="InvalidDataException"/> when the source answers differently from
+    /// the time the digest was taken. What is hashed first and copied later is then provably one content.</summary>
+    /// <param name="sha256">The SHA-256 of the entry's bytes.</param>
+    /// <returns>The checked entry.</returns>
+    public ModuleBundleEntry ExpectingDigest(byte[] sha256)
+        => new(Path, Length, () => new DigestCheckedStream(open(), sha256, Path));
+
+    /// <summary>An entry whose bytes are opened on demand from wherever <paramref name="open"/> finds them.</summary>
+    /// <param name="path">The file's name or module-relative path.</param>
+    /// <param name="length">Its length in bytes.</param>
+    /// <param name="open">Opens a fresh stream over the bytes; called once per read.</param>
+    /// <returns>The entry.</returns>
+    public static ModuleBundleEntry From(string path, long length, Func<Stream> open) => new(path, length, open);
 
     /// <summary>An entry over bytes already in memory.</summary>
     /// <param name="path">The file's name or module-relative path.</param>
@@ -45,6 +64,50 @@ public sealed class ModuleBundleEntry
     /// <returns>The entry.</returns>
     public static ModuleBundleEntry Of(string path, byte[]? bytes)
         => new(path, bytes?.Length ?? 0, () => new MemoryStream(bytes ?? [], writable: false));
+}
+
+/// <summary>Hashes what is read through it and refuses, at the end, content that is not the expected one.</summary>
+internal sealed class DigestCheckedStream(Stream source, byte[] sha256, string path) : Stream
+{
+    private readonly IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+    private bool ended;
+
+    public override int Read(Span<byte> buffer)
+    {
+        var read = source.Read(buffer);
+        if (read > 0)
+            hash.AppendData(buffer[..read]);
+        else if (buffer.Length > 0 && !ended)
+        {
+            ended = true;
+            if (!hash.GetHashAndReset().AsSpan().SequenceEqual(sha256))
+                throw new InvalidDataException(
+                    $"'{path}' changed while it was being read: its bytes are not the ones measured before");
+        }
+        return read;
+    }
+
+    public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            source.Dispose();
+            hash.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 }
 
 /// <summary>
