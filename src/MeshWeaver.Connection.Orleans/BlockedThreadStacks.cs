@@ -529,9 +529,12 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
         if (walked.Length == 0 || walked.Any(frame => frame.Kind == ClrStackFrameKind.ManagedMethod))
             return (walked.Select(RenderFrame).ToArray(), null);
         var recovered = FramesFromFramePointers(thread, max, live);
+        var lookup = live.Failure is { } failure
+            ? $"{Environment.NewLine}   (the running process could not be asked for the names the dump lacks: {failure})"
+            : "";
         return recovered.Count > 0
-            ? (recovered, RecoveredNote)
-            : (walked.Select(RenderFrame).ToArray(), UnwalkableNote);
+            ? (recovered, RecoveredNote + lookup)
+            : (walked.Select(RenderFrame).ToArray(), UnwalkableNote + lookup);
     }
 
     /// <summary>Printed under frames read from the frame pointers.</summary>
@@ -597,8 +600,11 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
         Func<ulong, ulong?> read, Func<ulong, string?> method, int max)
     {
         const ulong word = 8;
+        // The return address of the record the frames start from.
+        var firstReturn = 0UL;
         (ImmutableList<string> Frames, bool Whole) Follow(ulong record)
         {
+            firstReturn = read(record + word) ?? 0;
             var frames = ImmutableList<string>.Empty;
             for (var i = 0; i < max; i++)
             {
@@ -629,7 +635,7 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
 
         // The register still names the innermost caller when the leaf made no call of its own. When the
         // leaf saved it, the first record holds the same address, and it is not a second frame.
-        return link != 0 && method(link) is { } caller && read(framePointer + word) != link
+        return link != 0 && method(link) is { } caller && firstReturn != link
             ? found.Insert(0, caller).Take(max).ToArray()
             : found;
     }

@@ -30,6 +30,9 @@ internal sealed class LiveMethodNames(IDataReader dump, Func<ClrInfo, ClrRuntime
     private ClrRuntime? runtime;
     private bool opened;
 
+    /// <summary>Why the first lookup that failed did, or <c>null</c>; an address that is no method's is not a failure.</summary>
+    public string? Failure { get; private set; }
+
     /// <summary>The method compiled at <paramref name="address"/>, or <c>null</c> when it cannot be named.</summary>
     /// <param name="address">An address inside the method's code.</param>
     public string? At(ulong address)
@@ -39,9 +42,10 @@ internal sealed class LiveMethodNames(IDataReader dump, Func<ClrInfo, ClrRuntime
             return Open()?.GetMethodByInstructionPointer(address)?.Signature;
         }
         // The name is an addition to a stack that is already read: whatever keeps this process's memory
-        // from being read, the capture keeps what the dump gave, and its note says a caller can be missing.
-        catch (Exception)
+        // from being read, the capture keeps what the dump gave, and prints why under the stack.
+        catch (Exception ex)
         {
+            Failure ??= $"{ex.GetType().Name}: {ex.Message}";
             return null;
         }
     }
@@ -52,10 +56,12 @@ internal sealed class LiveMethodNames(IDataReader dump, Func<ClrInfo, ClrRuntime
             return runtime;
         opened = true;
         if (!OwnMemoryReader.IsSupported)
-            return null;
+            throw new PlatformNotSupportedException("reading this process's own memory is implemented for Linux and macOS");
         memory = new OwnMemoryReader(dump);
         target = new DataTarget(memory, BlockedThreadStacks.OwnDumpOptions());
-        return runtime = target.ClrVersions.Length == 0 ? null : createRuntime(target.ClrVersions[0]);
+        return runtime = target.ClrVersions.Length == 0
+            ? throw new InvalidOperationException("no runtime was found in this process's modules")
+            : createRuntime(target.ClrVersions[0]);
     }
 
     /// <inheritdoc />

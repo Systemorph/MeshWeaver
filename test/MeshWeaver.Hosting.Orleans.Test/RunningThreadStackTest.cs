@@ -43,7 +43,8 @@ public class RunningThreadStackTest
             captured[spinning.ManagedThreadId].Should().Contain(nameof(SpinningInTheRuntimeHelper),
                 "a thread inside a runtime helper still has the caller the report is for");
             captured[reading.ManagedThreadId].Should().Contain(nameof(ReadingTheClock),
-                "a thread inside a clock read still has the caller the report is for");
+                "a thread inside a clock read still has the caller the report is for")
+                .And.NotContain("could not be asked", "the lookup in the running process works on this system");
         }
         finally
         {
@@ -101,6 +102,8 @@ public class RunningThreadStackTest
         memory[0x1060] = 0;
         memory[0x1068] = 104;
         Recover(memory, 0xDEAD).Should().Be("M3 < M4");
+        Recover(memory, 0xDEAD, link: 103).Should().Be("M3 < M4", "the record the search found holds the link register's caller");
+        Recover(memory, 0xDEAD, link: 107).Should().Be("M7 < M3 < M4");
     }
 
     [Fact]
