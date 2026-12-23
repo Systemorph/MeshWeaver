@@ -28,7 +28,9 @@ namespace MeshWeaver.Mesh.Services;
 ///   <item><see cref="BroadGrantKind.SystemForOther"/> — a grant written under the System identity
 ///     whose subject is not the one user the write is for (<see cref="AccessContext.OnBehalfOf"/>).
 ///     A user's own acquisition (subscription, coupon, purchase) stamps <c>OnBehalfOf</c> and
-///     passes; a sweep, a backfill or an admin enrolling somebody else does not.</item>
+///     passes; a sweep, a backfill or an admin enrolling somebody else does not. The one structural
+///     exemption is the Store's plan-tier grant: one Viewer grant to ONE tier group
+///     (<see cref="IsPlanTierGrant"/>, Systemorph/MeshWeaver#9421).</item>
 ///   <item><see cref="BroadGrantKind.AccessPolicy"/> — a <c>PartitionAccessPolicy</c>
 ///     (<c>{scope}/_Policy</c>) written by anyone: it caps or opens a whole partition at once.</item>
 ///   <item><see cref="BroadGrantKind.GrantRule"/> — a <see cref="GrantRule"/>
@@ -173,7 +175,8 @@ public static class BroadGrantGuard
 
         if (IsSystem(writer)
             && !string.Equals(subject, WellKnownUsers.System, StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(subject, writer.OnBehalfOf?.Trim(), StringComparison.OrdinalIgnoreCase))
+            && !string.Equals(subject, writer.OnBehalfOf?.Trim(), StringComparison.OrdinalIgnoreCase)
+            && !IsPlanTierGrant(node.Path, assignment, subject)))
             return new BroadGrantFinding(BroadGrantKind.SystemForOther, node.Path, subject, Writer(writer));
 
         return null;
@@ -183,6 +186,62 @@ public static class BroadGrantGuard
     public static bool IsBroadSubject(string? subject) =>
         string.Equals(subject, WellKnownUsers.Public, StringComparison.OrdinalIgnoreCase)
         || string.Equals(subject, WellKnownUsers.Anonymous, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The id prefix of the Store's plan-tier grants: <c>{scope}/_Access/plantier-{tier}</c>
+    /// (<c>PlanGroups.TierGrant</c> in MeshWeaver.Plugins).
+    /// </summary>
+    public const string PlanTierGrantIdPrefix = "plantier-";
+
+    /// <summary>
+    /// The namespace of the plan-tier group nodes (<c>Admin/Tiers/{tier}</c>) that the Store's plan-tier
+    /// grants name as their subject.
+    /// </summary>
+    public const string PlanTierGroupNamespace = "Admin/Tiers/";
+
+    /// <summary>The one role a plan-tier grant carries.</summary>
+    private const string PlanTierGrantRole = "Viewer";
+
+    /// <summary>
+    /// Whether this grant is the Store's plan-tier grant (Systemorph/MeshWeaver#9421): the node sits at
+    /// <c>{scope}/_Access/plantier-{tier}</c>, its subject is <c>Admin/Tiers/</c> followed by exactly ONE
+    /// segment (a tier GROUP), and every role it grants is exactly <c>Viewer</c>.
+    ///
+    /// <para>The Store's gating sweep (<c>PluginGate.SeedGating</c>) writes one such grant per plan tier as
+    /// System, under no governed activity. A group can never be the one user a write is for
+    /// (<see cref="AccessContext.OnBehalfOf"/>), so without this shape every one of them read as
+    /// <see cref="BroadGrantKind.SystemForOther"/> and Enforce would have closed every plan-gated package to
+    /// its plan subscribers. The exemption is structural and narrow: a grant to a person, to any other
+    /// group, to <c>Public</c>/<c>Anonymous</c>, with any other role or at any other id is not covered. All
+    /// comparisons are ordinal, as the permission fold matches subjects. Pure.</para>
+    /// </summary>
+    /// <param name="path">The grant node's path.</param>
+    /// <param name="assignment">The grant's content.</param>
+    /// <param name="subject">The grant's subject, trimmed.</param>
+    public static bool IsPlanTierGrant(string? path, AccessAssignment? assignment, string? subject)
+    {
+        if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(subject) || assignment?.Roles is not { } roles)
+            return false;
+
+        var slash = path.LastIndexOf('/');
+        if (slash <= 0)
+            return false;
+        var id = path[(slash + 1)..];
+        if (!path[..slash].EndsWith("/_Access", StringComparison.Ordinal)
+            || !id.StartsWith(PlanTierGrantIdPrefix, StringComparison.Ordinal)
+            || id.Length == PlanTierGrantIdPrefix.Length)
+            return false;
+
+        if (!subject.StartsWith(PlanTierGroupNamespace, StringComparison.Ordinal))
+            return false;
+        var tier = subject[PlanTierGroupNamespace.Length..];
+        if (string.IsNullOrWhiteSpace(tier) || tier.Contains('/'))
+            return false;
+
+        var granted = roles.Where(r => !r.Denied && !string.IsNullOrWhiteSpace(r.Role)).ToList();
+        return granted.Count > 0
+               && granted.All(r => string.Equals(r.Role, PlanTierGrantRole, StringComparison.Ordinal));
+    }
 
     /// <summary>The write runs as the platform's own identity. Pure.</summary>
     public static bool IsSystem([NotNullWhen(true)] AccessContext? writer) =>
