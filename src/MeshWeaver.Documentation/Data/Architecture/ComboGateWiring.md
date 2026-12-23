@@ -911,11 +911,12 @@ the record; the grant now travels the same route.
   narrowed into something that passes — and so is every declaration of a repository declared twice.
   An unknown key refuses it too, so a typo cannot silently drop a restriction.
 - **Visible.** A declared principal is in no node, so `search nodeType:BuildPrincipal` no longer
-  lists everything an instance trusts. The public `/health` body carries a `build_principals` line
-  that prints whatever its status: the repository, both ids, each event with its refs and the
-  scopes of every declaration in force; each refused declaration with the rule it broke (Degraded);
-  and, when principals are declared but no audience is, that the whole leg is off (Degraded). It
-  names declarations only — nodes are not listed there.
+  lists everything an instance trusts. The `/health` body carries a `build_principals` line
+  that prints whatever its status: the numeric repository id and the scopes of every declaration in
+  force; where each refused declaration stands in the configuration (Degraded); and, when principals
+  are declared but no audience is, that the whole leg is off (Degraded). The full reading, with
+  repositories, events, refs and the rule a refused declaration broke, is in the portal's log. Both
+  cover declarations only — nodes are not listed there.
 - **Overridden by a node.** The authenticator reads the node first and consults the declaration
   only when no node exists for the repository. A node narrower than the declaration narrows it, and
   a node carrying `requestedAction: Revoke` stops a declared principal on the next request, with no
