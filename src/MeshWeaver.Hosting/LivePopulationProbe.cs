@@ -43,7 +43,11 @@ internal sealed class LivePopulationProbe : IDisposable
         {
             InstrumentPublished = (instrument, l) =>
             {
-                if (instrument.Meter.Name == OrleansMeterName && instrument.Name == ActivationsInstrumentName)
+                // Observable only: it is measured inside RecordObservableInstruments below, on the
+                // heartbeat thread. A pushed counter would arrive on any thread and add deltas, so it
+                // could not be read this way; the field would then be absent, never wrong.
+                if (instrument.IsObservable
+                    && instrument.Meter.Name == OrleansMeterName && instrument.Name == ActivationsInstrumentName)
                     l.EnableMeasurementEvents(instrument);
             }
         };

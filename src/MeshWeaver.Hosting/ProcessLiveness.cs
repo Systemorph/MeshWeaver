@@ -95,8 +95,8 @@ public sealed record ProcessLivenessReading(
 
         // Printed only where they were read: a host without a mesh or a silo has no such population,
         // and "0" would claim it had counted one.
-        if (c.NodeHubs is { } nodeHubs)
-            line.Append(CultureInfo.InvariantCulture, $" nodeHubs={nodeHubs} otherHubs={c.OtherHubs}");
+        if (c is { NodeHubs: { } nodeHubs, OtherHubs: { } otherHubs })
+            line.Append(CultureInfo.InvariantCulture, $" nodeHubs={nodeHubs} otherHubs={otherHubs}");
         if (c.Activations is { } activations)
             line.Append(CultureInfo.InvariantCulture, $" activations={activations}");
 

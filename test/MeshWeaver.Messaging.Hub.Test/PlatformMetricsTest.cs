@@ -299,7 +299,8 @@ public class PlatformMetricsTest(ITestOutputHelper output) : HubTestBase(output)
     {
         var host = GetHost();
         var before = LiveHubCounts.Of(host, h => h.Address.Type == "victim");
-        var child = host.GetHostedHub(new Address("victim", "counts-1"), c => c)!;
+        var child = host.GetHostedHub(new Address("victim", "counts-1"), c => c);
+        child.Should().NotBeNull();
         child.GetHostedHub(new Address("sync", "counts-1"), c => c).Should().NotBeNull();
 
         var after = LiveHubCounts.Of(host, h => h.Address.Type == "victim");
