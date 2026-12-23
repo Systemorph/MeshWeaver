@@ -1865,13 +1865,13 @@ That is the shape of the plaintext-provider-key incident: **a security fact with
 can point at.** Here the rule IS a node — `search nodeType:BuildPrincipal partitions:all` lists every
 repository this mesh trusts through a node and exactly what each may do, and revoking one is a node
 write. An instance may also DECLARE a principal in its configuration (below); those are in no node,
-and the public `/health` body lists them on its `build_principals` line. The two readings together
-are the complete list.
+and the `build_principals` line of `/health` counts them and gives each one's numeric repository id; the
+portal's log names them. The two readings together are the complete list.
 
 |  | Azure OIDC federated credential | Build principal |
 |---|---|---|
 | what is stored | a subject rule, in Entra | a subject rule, on a mesh node |
-| who can see which repos may fetch | whoever has tenant access | `search nodeType:BuildPrincipal partitions:all`, plus `/health` → `build_principals` for a declared one (which can never carry a fetch scope) |
+| who can see which repos may fetch | whoever has tenant access | `search nodeType:BuildPrincipal partitions:all`, plus the portal's log for a declared one; `/health` → `build_principals` gives its numeric repository id only (which can never carry a fetch scope) |
 | PR vs main | one credential per event subject, per subject *format* | one node; `event_name` is a claim it reads |
 | secret in the repo | none (already) | none |
 | verified by | Azure | the mesh, the way it already verifies `mwa_` tokens |
@@ -1956,8 +1956,9 @@ unreadable node never falls through to it. "No roll" is not "the same instant": 
 reads the node from the process-wide mirror the change feed keeps current, on every replica, so a
 node write decides from the moment that feed has delivered it — the same propagation every node
 revoke on this leg has always had. Because a declared principal is in no node, the search above is no
-longer the complete list on an instance that declares one; the public `/health` body names every
-declaration in force, and every refused one, on its `build_principals` line. Shape and rules:
+longer the complete list on an instance that declares one; the `build_principals` line of
+`/health` gives the numeric repository id of every declaration in force and the configuration place of
+every refused one, and the portal's log names both. Shape and rules:
 [Combo gate wiring](../ComboGateWiring) → *Provisioning an instance*.
 
 **The scope split is the security tie.** The identity that publishes a source is the identity that
