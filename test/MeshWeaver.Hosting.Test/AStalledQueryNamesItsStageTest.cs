@@ -38,6 +38,7 @@ public class AStalledQueryNamesItsStageTest : MonolithMeshTestBase
     private const string Row = "privatething";
 
     private readonly StallLines stalls = new();
+    private readonly SilentFor silentForever = new(NeverAnswered);
 
     public AStalledQueryNamesItsStageTest(ITestOutputHelper output) : base(output) { }
 
@@ -46,7 +47,7 @@ public class AStalledQueryNamesItsStageTest : MonolithMeshTestBase
         .ConfigureServices(services => services
             .AddSingleton<ILoggerProvider>(stalls)
             .AddSingleton<IMeshQueryProvider>(new SilentFor($"path:{Home} scope:descendants id:_Policy"))
-            .AddSingleton<IMeshQueryProvider>(new SilentFor(NeverAnswered)));
+            .AddSingleton<IMeshQueryProvider>(silentForever));
 
     /// <summary>The stall rung is an eighth of this; the bound is the subject.</summary>
     private static MeshOperationOptions ShortLadder => new() { Timeout = TimeSpan.FromSeconds(4) };
@@ -161,13 +162,19 @@ public class AStalledQueryNamesItsStageTest : MonolithMeshTestBase
     /// wait for them: they are not "another partition's" (MeshWeaver#9975).
     /// </summary>
     [Fact]
-    public void AnUnansweredAdminInput_IsNamedForARowAnywhere()
+    public async Task AnUnansweredAdminInput_IsNamedForARowAnywhere()
     {
+        var ct = TestContext.Current.CancellationToken;
         var cache = (MeshNodeStreamCache)Mesh.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
         cache.UnansweredFoldInputs(In("another")).Should().NotContain("repository sync configuration");
         using var asked = cache.GetQuery(SecurityQueries.PartitionSyncConfigQueryId("Admin"), Mesh.JsonSerializerOptions, NeverAnswered)
             .Subscribe(_ => { }, _ => { });
 
+        // The input counts as awaited from the subscribe on. What has to be waited for is that the provider
+        // which never answers is the one being asked: without it the query completes, empty, within
+        // milliseconds, and the assertion held only while it was faster than that (MeshWeaver#10000).
+        await silentForever.Asked.Should().Within(TestTimeouts.Convergence)
+            .Emit("the provider that never answers is asked", ct);
         cache.UnansweredFoldInputs(In("another")).Should().Contain("repository sync configuration");
     }
 
@@ -211,19 +218,29 @@ public class AStalledQueryNamesItsStageTest : MonolithMeshTestBase
     /// <summary>Never answers one query and owns nothing of any other.</summary>
     private sealed class SilentFor(string queryPart) : IMeshQueryProvider
     {
-        public string Name => nameof(SilentFor);
+        private readonly System.Reactive.Subjects.AsyncSubject<Unit> asked = new();
+
+        /// <summary>One name per query: the fan-in keeps ONE provider of a name and drops the others.</summary>
+        public string Name => $"{nameof(SilentFor)} {queryPart}";
+
+        /// <summary>Emits once this provider has been asked the query it never answers.</summary>
+        public IObservable<Unit> Asked => asked;
 
         public bool Matches(IReadOnlyList<string> queryNamespaces) => true;
 
         public IObservable<QueryResultChange<T>> Query<T>(MeshQueryRequest request, JsonSerializerOptions options)
-            => request.EffectiveQueries.Any(q => q.Contains(queryPart, StringComparison.OrdinalIgnoreCase))
-                ? Observable.Never<QueryResultChange<T>>()
-                : Observable.Return(new QueryResultChange<T>
+        {
+            if (!request.EffectiveQueries.Any(q => q.Contains(queryPart, StringComparison.OrdinalIgnoreCase)))
+                return Observable.Return(new QueryResultChange<T>
                 {
                     ChangeType = QueryChangeType.Initial,
                     Items = Array.Empty<T>(),
                     Timestamp = DateTimeOffset.UtcNow,
                 });
+            asked.OnNext(Unit.Default);
+            asked.OnCompleted();
+            return Observable.Never<QueryResultChange<T>>();
+        }
 
         public IObservable<IReadOnlyCollection<QueryResult>> Query(MeshQueryRequest request, JsonSerializerOptions options)
             => Observable.Return((IReadOnlyCollection<QueryResult>)Array.Empty<QueryResult>());
