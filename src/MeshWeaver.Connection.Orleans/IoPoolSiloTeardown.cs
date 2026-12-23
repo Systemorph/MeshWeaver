@@ -221,6 +221,25 @@ public sealed class IoPoolSiloTeardown(
 
                 static int Running(SerialWriteLaneReading lane) => lane.InFlight + (lane.AwaitingBudget ? 1 : 0);
             })
+            // 🚨 Whatever went wrong above, the disposal below still runs (MeshWeaver#10030): a fault here
+            // used to skip it, leaving every lane and pool live under a released silo. The wait itself only
+            // reads counters; what can throw is the REPORT — an ILogger rethrows its providers' failures.
+            .Catch<IoPoolRegistry.StopSettlement, Exception>(ex =>
+            {
+                try
+                {
+                    logger.LogError(ex,
+                        "IoPoolSiloTeardown: waiting for the accepted writes, or reporting what was left of them, "
+                        + "failed — writes may have been given up without being named; the stop goes on");
+                }
+                catch (Exception logFailure)
+                {
+                    // The logger is what failed. The container's own output is the last channel left.
+                    Console.Error.WriteLine(
+                        $"IoPoolSiloTeardown: the stop goes on after {ex}; logging that failed too: {logFailure}");
+                }
+                return Observable.Return(new IoPoolRegistry.StopSettlement([], [], stopping.Elapsed));
+            })
             .SelectMany(_ =>
             {
                 // What the wait above took beyond its own budget comes off the join, so the two together
