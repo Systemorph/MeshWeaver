@@ -814,14 +814,11 @@ public static class SpaceDeletion
     /// storage adapter, a fault, a timeout or an empty completion), which is never read as "none".
     /// Never errors. Cold.
     ///
-    /// <para>🚨 Enumerated through <see cref="IStorageAdapter.ListDescendantPaths"/>, never
-    /// <see cref="IStorageAdapter.ListChildPaths"/>: the child listing is a best-effort surface whose
-    /// production composite (<c>PersistenceService</c>) and routed handler
-    /// (<c>PartitionStorageHubExtensions.HandleListChildPaths</c>) turn a storage fault into an EMPTY
-    /// listing, so a fault would never reach the <c>Catch</c> below and would read as "no install
-    /// record" — and, with the record not yet in the query index, plan the deletion of a still-installed
-    /// package's partition. The descendant enumeration is the recursive-delete verifier's contract:
-    /// every layer of it (the composite, the routed request, the routing proxy) PROPAGATES a fault.
+    /// <para>🚨 Enumerated through <see cref="IStorageAdapter.ListDescendantPaths"/>, the recursive-delete
+    /// verifier's contract: every layer of it (the composite, the routed request, the routing proxy)
+    /// PROPAGATES a fault. A fault read as an empty listing would read as "no install record" and, with the
+    /// record not yet in the query index, plan the deletion of a still-installed package's partition.
+    /// (The child listing did exactly that until MeshWeaver#9995; it propagates a fault too now.)
     /// Only the direct children are kept — an install record is <c>Plugins/{id}</c>.</para>
     /// </summary>
     private static IObservable<ImmutableList<string>?> StoredInstallRecordPaths(IMessageHub hub, IStorageAdapter? storage)

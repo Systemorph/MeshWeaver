@@ -364,6 +364,10 @@ public interface IStorageAdapter
     /// Lists child paths under a parent path.
     /// Returns both node paths (records present at that level) and directory paths
     /// (intermediate folders that have nodes under them but no node at the folder level).
+    ///
+    /// <para>An empty listing means "there is nothing under this parent", a missing table or directory
+    /// included. A listing that could not be read FAULTS; a composite over several providers faults with
+    /// <see cref="ChildListingIncompleteException"/>, which carries the rows that were read.</para>
     /// </summary>
     /// <param name="parentPath">Parent path (empty/null for root level).</param>
     IObservable<(IEnumerable<string> NodePaths, IEnumerable<string> DirectoryPaths)> ListChildPaths(string? parentPath);

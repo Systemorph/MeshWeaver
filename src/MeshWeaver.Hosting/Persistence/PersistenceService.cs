@@ -575,27 +575,80 @@ public sealed class PersistenceService : IStorageAdapter
                         : best);
 
     /// <summary>
-    /// Root-level listing fans out to every adapter; non-root listings ask
-    /// each adapter (per-adapter scoping returns empty for paths it doesn't
-    /// own).
+    /// Union of every provider's child listing: root-level listings fan out to every adapter, and
+    /// non-root listings ask each adapter (per-adapter scoping answers empty for paths it doesn't own).
+    ///
+    /// <para>🚨 A provider that faults, or completes without emitting, faults the listing with
+    /// <see cref="ChildListingIncompleteException"/>, which carries the rows the other providers
+    /// returned (MeshWeaver#9995). It used to count as an empty answer, so callers that decide on the
+    /// ABSENCE of children decided on a storage fault. "There is nothing under this parent" (a missing
+    /// table, schema or directory included) is answered by the adapter itself, as an empty listing.</para>
+    ///
+    /// <para>Not a missing answer: a provider that does not support ROOT-level listing
+    /// (<see cref="NotSupportedException"/>: its roots are a query concern), and a fault of a provider
+    /// whose declared partition cannot contain <paramref name="parentPath"/>. A teardown cancellation
+    /// propagates unchanged, so a walk over a draining pool stops instead of recording a fault.</para>
     /// </summary>
     public IObservable<(IEnumerable<string> NodePaths, IEnumerable<string> DirectoryPaths)>
         ListChildPaths(string? parentPath)
         => _allOrdered
             .ToInlineObservable()
-            .SelectMany(p => p.Adapter.ListChildPaths(parentPath)
-                .Catch<(IEnumerable<string>, IEnumerable<string>), Exception>(_ =>
-                    Observable.Return<(IEnumerable<string>, IEnumerable<string>)>(([], []))))
+            .SelectMany(p => ListChildPathsOf(p, parentPath))
             .Aggregate(
                 seed: (Nodes: new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                       Dirs: new HashSet<string>(StringComparer.OrdinalIgnoreCase)),
+                       Dirs: new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                       Failed: (string?)null, Fault: (Exception?)null),
                 accumulator: (acc, level) =>
                 {
-                    foreach (var n in level.Item1 ?? Enumerable.Empty<string>()) acc.Nodes.Add(n);
-                    foreach (var d in level.Item2 ?? Enumerable.Empty<string>()) acc.Dirs.Add(d);
-                    return acc;
+                    foreach (var n in level.NodePaths) acc.Nodes.Add(n);
+                    foreach (var d in level.DirectoryPaths) acc.Dirs.Add(d);
+                    return acc.Fault is null && level.Fault is not null
+                        ? acc with { Failed = level.Provider, Fault = level.Fault }
+                        : acc;
                 })
-            .Select(acc => ((IEnumerable<string>)acc.Nodes, (IEnumerable<string>)acc.Dirs));
+            .SelectMany(acc => acc is { Failed: { } failed, Fault: { } fault }
+                ? Observable.Throw<(IEnumerable<string>, IEnumerable<string>)>(
+                    new ChildListingIncompleteException(parentPath, failed, acc.Nodes, acc.Dirs, fault))
+                : Observable.Return(((IEnumerable<string>)acc.Nodes, (IEnumerable<string>)acc.Dirs)));
+
+    /// <summary>One provider's share of <see cref="ListChildPaths"/>: its rows, or the fault that kept it from answering.</summary>
+    private IObservable<(string Provider, IEnumerable<string> NodePaths, IEnumerable<string> DirectoryPaths, Exception? Fault)>
+        ListChildPathsOf(IPartitionStorageProvider provider, string? parentPath)
+    {
+        var who = DescribeProvider(provider);
+        // Defer: an adapter that throws when CALLED faults this share like one that faults when subscribed.
+        return Observable.Defer(() => provider.Adapter.ListChildPaths(parentPath))
+            .RequireAnswer(who, parentPath)
+            .Select(level => (who, level.NodePaths ?? [], level.DirectoryPaths ?? [], (Exception?)null))
+            .Catch<(string, IEnumerable<string>, IEnumerable<string>, Exception?), Exception>(ex =>
+            {
+                if (FaultClassifier.Classify(ex).IsCancellation)
+                    return Observable.Throw<(string, IEnumerable<string>, IEnumerable<string>, Exception?)>(ex);
+
+                var holdsNothingHere = string.IsNullOrEmpty(parentPath)
+                    ? ex is NotSupportedException
+                    : !CanContain(provider, parentPath);
+                if (holdsNothingHere)
+                    _logger?.LogDebug(ex,
+                        "[Persistence] {Provider} does not serve the child listing of '{Parent}'.", who, parentPath);
+
+                return Observable.Return<(string, IEnumerable<string>, IEnumerable<string>, Exception?)>(
+                    (who, [], [], holdsNothingHere ? null : ex));
+            });
+    }
+
+    /// <summary>
+    /// Whether <paramref name="provider"/> can hold children of <paramref name="parentPath"/>: always
+    /// for a provider without a declared namespace, otherwise only where the two paths lie on one line.
+    /// </summary>
+    private static bool CanContain(IPartitionStorageProvider provider, string parentPath)
+        => provider.PartitionDefinition?.Namespace is not { Length: > 0 } served
+           || IsAtOrUnder(parentPath, served)
+           || IsAtOrUnder(served, parentPath);
+
+    private static bool IsAtOrUnder(string path, string root)
+        => path.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+           && (path.Length == root.Length || path[root.Length] == '/');
 
     /// <summary>
     /// Authoritative subtree enumeration for the recursive-delete planner and its

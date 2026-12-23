@@ -63,7 +63,8 @@ public record ListChildPathsRequest(string? ParentPath)
 /// <summary>Result of a <see cref="ListChildPathsRequest"/>.</summary>
 public record ListChildPathsResponse(
     ImmutableList<string> NodePaths,
-    ImmutableList<string> DirectoryPaths);
+    ImmutableList<string> DirectoryPaths,
+    string? Error = null);
 
 /// <summary>
 /// Enumerates every strict descendant node path under a root inside this
