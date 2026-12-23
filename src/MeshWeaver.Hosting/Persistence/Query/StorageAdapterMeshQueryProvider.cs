@@ -2000,17 +2000,14 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
                                     },
                                     ex => observer.OnError(ex)));
 
-                        // Publish the live buffer and flip the gate in ONE critical section, so
-                        // the feeding subscription's next notification routes to exactly one of
-                        // the two and can never fall between them.
-                        lock (earlyLock)
-                        {
-                            backlog = earlyBacklog.ToArray();
-                            earlyBacklog.Clear();
-                            liveBuffer = changeBuffer;
-                            initialDone = true;
-                        }
-
+                        // 🚨 The Initial goes out BEFORE the live buffer is published, so it is delivered
+                        // ALONE. A re-query runs on another thread and emits from ProcessBatch: with the
+                        // live route already open, its Added could start while this thread was still
+                        // inside OnNext(Initial), and the merge above (MeshQuery: RetryTransientConnect,
+                        // Rx's RetryWhen) DISCARDS an OnNext that arrives while another is in progress.
+                        // The row was then in currentItems, so no later re-query announced it: a node
+                        // created in that window stayed missing from the live list. Until the lock below
+                        // a notification waits in the backlog, which is drained right after it.
                         observer.OnNext(new QueryResultChange<T>
                         {
                             ChangeType = QueryChangeType.Initial,
@@ -2033,6 +2030,17 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
                             // does not exist" and a per-node hub was refused over a working node.
                             SnapshotIncomplete = completeness.AnyReadDropped,
                         });
+
+                        // Publish the live buffer and flip the gate in ONE critical section, so
+                        // the feeding subscription's next notification routes to exactly one of
+                        // the two and can never fall between them.
+                        lock (earlyLock)
+                        {
+                            backlog = earlyBacklog.ToArray();
+                            earlyBacklog.Clear();
+                            liveBuffer = changeBuffer;
+                            initialDone = true;
+                        }
 
                         // Push backlog through the same serialised pipeline
                         // rather than running a parallel RunQuery that would race
