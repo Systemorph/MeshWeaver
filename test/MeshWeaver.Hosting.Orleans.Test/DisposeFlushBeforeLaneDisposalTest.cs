@@ -32,6 +32,10 @@ public class DisposeFlushBeforeLaneDisposalTest
     {
         private readonly List<(LogLevel Level, string Message)> entries = [];
 
+        /// <summary>An entry containing this is written and then throws, as <c>ILogger</c> does when one
+        /// of its providers failed.</summary>
+        public string? FailsOn { get; init; }
+
         public IReadOnlyList<(LogLevel Level, string Message)> Entries
         {
             get { lock (entries) return entries.ToArray(); }
@@ -45,7 +49,10 @@ public class DisposeFlushBeforeLaneDisposalTest
             LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            lock (entries) entries.Add((logLevel, formatter(state, exception)));
+            var message = formatter(state, exception);
+            lock (entries) entries.Add((logLevel, message));
+            if (FailsOn is { } marker && message.Contains(marker, StringComparison.Ordinal))
+                throw new AggregateException("a log provider failed", new ObjectDisposedException("provider"));
         }
     }
 
@@ -163,6 +170,38 @@ public class DisposeFlushBeforeLaneDisposalTest
             "writes the stop gives up on are lost state and must be reported");
         await Observable.Interval(TimeSpan.FromMilliseconds(20)).Where(_ => refused is not null)
             .Should().Within(Budget).Emit("the queued write is answered, not dropped", TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>
+    /// 🚨 A failure of the wait or of its report must not end the stop there (#10030): the lanes and pools
+    /// are still disposed, the queued write is still answered, and the log says what failed. The failure
+    /// that can really happen is the logger's: a provider that is already gone makes it throw.
+    /// </summary>
+    [Fact]
+    public async Task Stop_WhenReportingWhatIsLeftFails_StillDisposesTheLanesAndSaysSo()
+    {
+        var (registry, provider) = NewContainer();
+        await using var _provider = provider;
+        var logger = new CapturingLogger { FailsOn = "accepted write(s) had not run" };
+        var observer = (ILifecycleObserver)new IoPoolSiloTeardown(provider, logger)
+        {
+            DisposalBudget = TimeSpan.FromMilliseconds(300),
+        };
+        await observer.OnStart(TestContext.Current.CancellationToken);
+
+        var lane = registry.GetSerialLane("pg:test:unreported", registry.Get(IoPoolNames.FileSystem));
+        using var stuck = lane.Run(ct => Task.Delay(Timeout.Infinite, ct).ContinueWith(_ => Unit.Default, TaskScheduler.Default))
+            .Subscribe(_ => { }, _ => { });
+        Exception? refused = null;
+        using var behind = lane.Run(_ => Task.FromResult(Unit.Default)).Subscribe(_ => { }, ex => refused = ex);
+
+        await observer.OnStop(TestContext.Current.CancellationToken).WaitAsync(Budget, TestContext.Current.CancellationToken);
+
+        logger.Entries.Should().Contain(
+            e => e.Level == LogLevel.Error && e.Message.Contains("the stop goes on", StringComparison.Ordinal),
+            "a stop that could not report what it gave up must say that");
+        await Observable.Interval(TimeSpan.FromMilliseconds(20)).Where(_ => refused is not null)
+            .Should().Within(Budget).Emit("the lanes are disposed all the same", TestContext.Current.CancellationToken);
     }
 
     /// <summary>

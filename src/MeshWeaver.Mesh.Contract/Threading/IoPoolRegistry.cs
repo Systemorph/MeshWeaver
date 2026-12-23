@@ -406,8 +406,9 @@ public sealed class IoPoolRegistry : IDisposable
     /// The silo stop's wait (MeshWeaver#9543, #9684): emits once every write this process ACCEPTED has had
     /// its turn — every tracked hub disposal has settled (<see cref="TrackDisposalBeforeRelease"/>), and
     /// then every write already queued on a serial lane has run — or once it gives up, naming what is
-    /// left. Never faults. Call it once, right before <see cref="Dispose"/>, which refuses whatever is
-    /// still queued.
+    /// left. It has nothing to fault on: a look only reads counters and snapshots of the two dictionaries
+    /// (#10030). A subscriber's own fault is the subscriber's to handle. Call it once, right before
+    /// <see cref="Dispose"/>, which refuses whatever is still queued.
     ///
     /// <para>🚨 <b>It gives up on a STANDSTILL, not on a clock.</b> The hubs of one partition flush
     /// through one lane, one write at a time, so the time a stop needs is the length of that queue times
