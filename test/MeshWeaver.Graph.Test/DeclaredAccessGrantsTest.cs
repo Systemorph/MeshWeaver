@@ -133,7 +133,7 @@ public class DeclaredAccessGrantsTest(ITestOutputHelper output) : DeclaredAccess
             ("1", "/", RoleId, "a", "g", false),
             ("2", "_Access", RoleId, "a", null, false),
             ("3", "/", RoleId, WellKnownUsers.Anonymous, null, false),
-            ("4", "Esl/", RoleId, null, "EslTeam/EslTeam", false),
+            ("4", "Widgets/", RoleId, null, "WidgetTeam/WidgetTeam", false),
             ("5", "/", "PlatformAdmin", null, null, true),
             ("6", "/", "admin", "a", null, false),
             ("7", "Admin", RoleId, "a", null, false),
@@ -152,9 +152,9 @@ public class DeclaredAccessGrantsTest(ITestOutputHelper output) : DeclaredAccess
         problems[8].Should().Contain("every member is declared with allMembers");
         problems[9].Should().Contain("the system or a service identity");
         var grant = grants.Should().ContainSingle().Subject;
-        grant.Should().Be(new DeclaredAccessGrant(4, "Esl", RoleId, "EslTeam/EslTeam"));
+        grant.Should().Be(new DeclaredAccessGrant(4, "Widgets", RoleId, "WidgetTeam/WidgetTeam"));
         var node = DeclaredAccessGrants.ToNode(grant);
-        node.Namespace.Should().Be("Esl/_Access");
+        node.Namespace.Should().Be("Widgets/_Access");
         var assignment = node.Content.Should().BeOfType<AccessAssignment>().Subject;
         assignment.GovernedBy.Should().Be("record:Access:DeclaredGrants:4");
         DeclaredAccessGrants.IsRecordOwned(assignment).Should().BeTrue();

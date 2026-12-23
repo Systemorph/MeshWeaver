@@ -98,6 +98,38 @@ services. The mesh's provider cannot see them, so the operation used the configu
 fan-in inside it kept the default 15 s — an inner bound longer than the outer one, the shape #1198
 rules out (MeshWeaver#9201). That overload is `[Obsolete]`.
 
+## The stall names the stage
+
+Naming the provider says where the fan-in saw the stall, not what the provider was doing. The read
+check of a row (`ValidateRead`) has a bound and a warning of its own, but that bound is
+`PermissionEstablishmentBudget` (20 s) and the fan-in around it ends at `QueryInitialBudget` (15 s).
+For a first answer the inner warning can therefore never appear, and a permission check that never
+answered was reported as a slow store (Plugins#8335). No budget moves: the outer terminal reports the
+inner state.
+
+`StorageAdapterMeshQueryProvider` returns a query that can say how far it has got
+(`IReportsInitialStage`). The fan-in asks only when the terminal runs. While the query runs it costs a
+few field writes, plus one small object for each row checked, let go when the first answer is out.
+
+| where | what it says |
+|---|---|
+| **the log line**, `Stage reached:` | opening the change feeds, reading rows, or checking access: how many checks have not answered, their node type and validator, and the KINDS of permission input without a first answer (access assignments, access policies, group memberships, account locks, …) |
+| **the exception** (`QueryProviderStalledException.Stage`) | the stage only, and one sentence for "reading" and "checking" |
+
+- 🚨 **The exception reaches the caller.** "Checking a row" would tell them that a row they may not read
+  exists, so the detail is in the log alone.
+- **The added detail names no path and no identity.** A NodeType can lie in a person's home, so only the
+  last segment of its path is printed, and an input's partition never is.
+- **"No permission input ... is waiting for its first answer"** covers the inputs shared by the whole mesh,
+  those of the `Admin` partition and those of EVERY partition with an open check. They had all answered and
+  the check still gave no verdict: look at the validator, or at the hand-over of its answer, not at the store.
+- **"could not be looked up"** means this process has no stream cache to ask. It says nothing about the inputs.
+- An input is reported when anybody in this process waits for its first answer, so it is a lead, not proof
+  that this row's check waited for that one.
+- A provider in another assembly reports its stage by implementing the public `IReportsInitialStage` on
+  the very object its `Query` returns; an operator chained around that object hides the report. A provider
+  that does not implement it reads `not reported by the provider`.
+
 ## The exception is deliberately not a `TimeoutException`
 
 `QueryProviderStalledException` lives in `MeshWeaver.Data.Contract` — the same assembly, and for the

@@ -215,7 +215,10 @@ bound NodeType is T"* (optionally narrowed to some addresses, or to the activati
   why, which types, and what each silo did.
 - **Once.** A process handles a request path once, and a hub already tearing down is never selected,
   so no activation is disposed twice.
-- **Always type-scoped.** A request names at least one NodeType; `Paths` (exact addresses) and
+- **Type-scoped, or one whole partition.** A request with `partition` closes every hub at or under it,
+  whatever its type, and names nothing else; with `partitionRemoved` each process also forgets what it
+  cached for it. It is what a [Partition Teardown](../PartitionTeardown) writes. Any other request names
+  at least one NodeType; `Paths` (exact addresses) and
   `UnderPath` (one subtree) only narrow it, and the filters combine conjunctively, so an address
   recycle never reaches a same-type sibling.
 - **Refused, with nothing written:** no reason, no NodeType, a blank entry, an unknown NodeType, the

@@ -76,6 +76,10 @@ public record PackageUninstallRequest
     /// <summary>How the module was retired — live, by a restart, or why not. Executor-owned.</summary>
     public string? ModuleOutcome { get; init; }
 
+    /// <summary>The keyed form of <see cref="ModuleOutcome"/> (#9116): what a viewer reads in their own language
+    /// (<see cref="RebootText.Localize"/>) — used only while it reproduces <see cref="ModuleOutcome"/>.</summary>
+    public RebootText? ModuleOutcomeText { get; init; }
+
     /// <summary>Whether the module's landed generation is DISABLED on the volume — by this run of
     /// phase 1, or by an earlier one that was interrupted after its removal (a resumed phase 1 counts
     /// an already-disabled entry as done, never as "never landed"). Every replica that loaded the module
@@ -118,6 +122,9 @@ public record PackageUninstallRequest
 
     /// <summary>Why the request is red, by name. Executor-owned.</summary>
     public string? Failure { get; init; }
+
+    /// <summary>The keyed form of <see cref="Failure"/> (#9116) — used only while it reproduces <see cref="Failure"/>.</summary>
+    public RebootText? FailureText { get; init; }
 
     /// <summary>When it reached a terminal status. Executor-owned.</summary>
     public DateTimeOffset? CompletedAt { get; init; }
@@ -190,6 +197,12 @@ public record PackageUninstallPartition
     /// <summary>Whether phase 2 dropped it. Executor-owned.</summary>
     public bool TornDown { get; init; }
 
+    /// <summary>The running processes that did not confirm, within the budget, that nothing of the partition
+    /// is left in their memory — each with why. Until such a process restarts it may still answer readers
+    /// with the deleted content. Empty: gone everywhere. <c>null</c>: nobody asked — the store is not
+    /// dropped yet, or a build before this field dropped it. Executor-owned.</summary>
+    public ImmutableList<string>? UnconfirmedProcesses { get; init; }
+
     /// <summary>The teardown's own sentence (providers asked, registry record deleted). Executor-owned.</summary>
     public string? TeardownOutcome { get; init; }
 }
@@ -207,14 +220,19 @@ public sealed record PackageUninstallTicket(string? Path, string? Refusal)
 public static class PackageUninstall
 {
     /// <summary>Why the request must not be written, or null. Pure.</summary>
-    public static string? Validate(PackageUninstallRequest request)
+    public static string? Validate(PackageUninstallRequest request) => ValidateText(request)?.ToEnglish();
+
+    /// <summary><see cref="Validate"/>, keyed. Pure.</summary>
+    /// <param name="request">The request.</param>
+    /// <returns>The refusal, or null.</returns>
+    public static RebootText? ValidateText(PackageUninstallRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Package))
-            return "an uninstall needs a package id";
+            return RebootText.Of("uninstall.invalid.noPackage");
         if (request.Package.Trim().Any(c => char.IsWhiteSpace(c) || c is '/' or '\\' or ':' or '@'))
-            return $"'{ActivationRecycle.SanitizeReason(request.Package)}' is not a package id";
+            return RebootText.Of("uninstall.invalid.package", ("package", ActivationRecycle.SanitizeReason(request.Package)));
         if (string.IsNullOrWhiteSpace(request.Reason))
-            return "an uninstall needs a reason";
+            return RebootText.Of("uninstall.invalid.noReason");
         return null;
     }
 

@@ -389,6 +389,39 @@ public static class SecurityQueries
     public static bool IsFoldInput(object? queryId)
         => queryId is string id && id.StartsWith(QueryIdPrefix, StringComparison.Ordinal);
 
+    /// <summary>The query id of the mesh's custom roles.</summary>
+    internal const string RolesQueryId = QueryIdPrefix + "roles";
+
+    /// <summary>The query id of every group membership.</summary>
+    internal const string MembershipsQueryId = QueryIdPrefix + "memberships";
+
+    /// <summary>The query id of every access assignment, whatever its partition.</summary>
+    internal const string AllAssignmentsQueryId = QueryIdPrefix + "assignments-all";
+
+    /// <summary>Prefix of the query ids of the gated nodes, one per gated NodeType.</summary>
+    internal const string GatedNodesQueryIdPrefix = QueryIdPrefix + "gated:";
+
+    /// <summary>
+    /// What a permission-fold read contributes, in words for a log line: the KIND of input, never the
+    /// partition or type its id carries, because a partition can be a person's home.
+    /// </summary>
+    /// <param name="queryId">A stream-cache query id.</param>
+    /// <returns>The kind, or <c>"another permission input"</c> for an id this class does not know.</returns>
+    internal static string InputKind(object? queryId) => (queryId as string) switch
+    {
+        AccountLocks.QueryId => "account locks",
+        MembershipsQueryId => "group memberships",
+        RolesQueryId => "roles",
+        GrantRulesQueryId => "grant rules",
+        AllAssignmentsQueryId => "access assignments",
+        { } id when id.StartsWith(AssignmentsQueryIdPrefix, StringComparison.Ordinal) => "access assignments",
+        { } id when id.StartsWith(PoliciesQueryIdPrefix, StringComparison.Ordinal) => "access policies",
+        { } id when id.StartsWith(SyncConfigQueryIdPrefix, StringComparison.Ordinal) => "repository sync configuration",
+        { } id when id.StartsWith(PartitionRootQueryIdPrefix, StringComparison.Ordinal) => "partition root",
+        { } id when id.StartsWith(GatedNodesQueryIdPrefix, StringComparison.Ordinal) => "gated nodes",
+        _ => "another permission input",
+    };
+
     /// <summary>
     /// Whether the stream cache serves <paramref name="queryId"/> from the PLATFORM's query providers
     /// only (<see cref="MeshQueryRequest.PlatformProvidersOnly"/>): no module provider is a member of

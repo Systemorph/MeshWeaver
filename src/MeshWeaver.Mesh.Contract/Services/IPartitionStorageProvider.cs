@@ -189,6 +189,18 @@ public interface IPartitionStorageProvider
         => System.Reactive.Linq.Observable.Return(System.Reactive.Unit.Default);
 
     /// <summary>
+    /// Drops what THIS process remembers about a partition whose store another process has dropped —
+    /// "provisioned" and "registered" memos — so <see cref="PartitionExists"/> asks the store again
+    /// instead of answering <c>true</c> from memory. Touches no store. Idempotent; the partition may
+    /// already be back, and the next question then finds it.
+    ///
+    /// <para>Default: nothing is remembered, so there is nothing to forget.</para>
+    /// </summary>
+    /// <param name="namespace">The partition (first path segment).</param>
+    void ForgetPartition(string @namespace) { }
+
+
+    /// <summary>
     /// Contexts this partition opts into. Consumers iterating
     /// partitions for a given context (search, autocomplete, browse)
     /// skip every partition that doesn't include the context. The

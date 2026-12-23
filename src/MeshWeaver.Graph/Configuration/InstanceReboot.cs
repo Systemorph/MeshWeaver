@@ -590,9 +590,7 @@ public static class InstanceReboot
         {
             Status = InstanceRebootStatus.Failed,
             Failure = current.Failure is null ? $"{StalledMarker}{why}" : $"{current.Failure}; {StalledMarker}{why}",
-            FailureText = current.Failure is null
-                ? stalled
-                : RebootText.Faithful(current.Failure, current.FailureText).Then(stalled, glue: "; "),
+            FailureText = RebootText.Appended(current.Failure, current.FailureText, stalled),
             CompletedAt = now,
             RequestedEndIfStalledAt = null,
         }, 0, RebootText.Verbatim(Stamp(now)).Then(RebootText.Of("reboot.log.endedStalled")).Then(whyText));

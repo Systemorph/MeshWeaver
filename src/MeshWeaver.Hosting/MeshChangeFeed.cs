@@ -150,6 +150,14 @@ public class InProcessMeshChangeFeed : IMeshChangeFeed, IMeshInvalidationFeed, I
     }
 
     /// <inheritdoc />
+    public void InvalidateLocal(MeshChangeEvent change)
+    {
+        if (_disposed)
+            return;
+        _invalidations.OnNext(change);
+    }
+
+    /// <inheritdoc />
     /// <remarks>Each subscriber isolated, as <see cref="Gaps"/> is: one that throws must not keep the
     /// next from seeing the commit.</remarks>
     public IObservable<MeshChangeEvent> DurableCommits => Observable.Create<MeshChangeEvent>(observer =>

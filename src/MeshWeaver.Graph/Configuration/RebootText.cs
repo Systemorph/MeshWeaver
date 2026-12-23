@@ -5,11 +5,13 @@ using MeshWeaver.Mesh;
 namespace MeshWeaver.Graph.Configuration;
 
 /// <summary>
-/// The persisted, language-neutral form of one sentence an instance reboot writes about itself
-/// (MeshWeaver#7322): a sequence of <see cref="KeyedText"/> parts — the carrier the compile refusals
-/// use (#7355) — each with the punctuation that GLUES it to the part before it.
+/// The persisted, language-neutral form of one sentence a control-plane request writes about itself —
+/// an instance reboot (MeshWeaver#7322), a package uninstall, a module reload (#9116): a sequence of
+/// <see cref="KeyedText"/> parts — the carrier the compile refusals use (#7355) — each with the punctuation that GLUES it to the part before it.
 ///
-/// <para>The reboot's sentences join clauses with <c>"; "</c>, list facts with <c>", "</c> and wrap
+/// <para>The name is the first user's. It is a public type modules bind, so it keeps that name.</para>
+///
+/// <para>Such sentences join clauses with <c>"; "</c>, list facts with <c>", "</c> and wrap
 /// notes in brackets, which a space-joined part list (<see cref="KeyedTexts.Render"/>) cannot
 /// express. The glue is punctuation, never a word, so it is the same in every language; every word
 /// lives in a catalog key.</para>
@@ -68,6 +70,22 @@ public sealed record RebootText
         => Parts.IsEmpty ? next
             : next.Parts.IsEmpty ? this
             : new() { Parts = Parts.Add(next.Parts[0] with { Glue = glue }).AddRange(next.Parts.Skip(1)) };
+
+    /// <summary>This sentence followed by <paramref name="aside"/> in brackets.</summary>
+    /// <param name="aside">What the brackets hold.</param>
+    /// <returns>The joined sentence.</returns>
+    public RebootText InBrackets(RebootText aside) => Then(aside, glue: " (").Then(Verbatim(")"), glue: "");
+
+    /// <summary>
+    /// A request's failure once <paramref name="next"/> is added to it: alone when it had none, else after
+    /// the stored one (keyed while its keys still reproduce it), joined with <c>"; "</c>.
+    /// </summary>
+    /// <param name="english">The failure already stored, or null.</param>
+    /// <param name="keyed">Its keyed form, or null.</param>
+    /// <param name="next">The failure to add.</param>
+    /// <returns>The whole failure; its English is what the record stores.</returns>
+    public static RebootText Appended(string? english, RebootText? keyed, RebootText next)
+        => english is null ? next : Faithful(english, keyed).Then(next, glue: "; ");
 
     /// <summary>The items glued with <paramref name="glue"/> — <see cref="Empty"/> when there are none.</summary>
     /// <param name="glue">The punctuation between items.</param>

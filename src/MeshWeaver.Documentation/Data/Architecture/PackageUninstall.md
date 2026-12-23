@@ -54,8 +54,8 @@ landed".
 Then, in order: the **module** is retired (its landed generation disabled; unloaded live through
 `IModuleLiveActivation.Retire` where the loader can, else by the ONE restart the instance's restart
 coordinator dispatches, see "One restart for every retirement" below);
-the partition's **hubs are closed** (`DisposeRequest` to
-every hosted hub at or under it, from the off-router issuing hub); the **install record is
+the partition's **hubs are closed on every process** (`PartitionEviction`, see
+[Partition Teardown](../PartitionTeardown)); the **install record is
 removed**; and the request moves to `AwaitingConfirmation` with the **preview** — per partition:
 whether a storage provider reports a per-partition store (Postgres: the schema), rows per table
 (`mesh_nodes`, and each satellite segment `_Access`, `_Thread`, …), whether a sync configuration
@@ -110,6 +110,18 @@ durability step fails for an applied stamp, the write **faults** instead of repo
 A refused stamp stays a refusal. If no answer arrives within
 `InstallRecordGate.AnswerBudget`, the writer re-reads the record. Absent means it was removed and the
 write is refused; present means a fault naming the owner that did not answer.
+
+**An owner's write that fails is retried, then explained.** The owner looks again only when the
+pending facts change, so a fold whose own commit failed is retried by `BoundedOwnerWrite`: five
+attempts over 23 seconds, inside `AnswerBudget`. After the last one the owner answers every pending
+fact not-applied (`Transient`), so its writer hears the reason instead of a timeout, and puts the same
+reason on the record as `PackageManifest.OwnerFault`; the next successful fold clears it. An answered
+fact is consumed and never applied later. An `End` is the exception: it stays pending, because losing
+it would refuse every unattended update of the package. Its writer is told it was not released. If the reason cannot be written on the record
+either, it is in the log only.
+
+This is about the owner's COMMIT, which is in memory. A failed write to the STORE does not fail it: the
+fold runs, and the writer, whose statement is acknowledged from the store, is told at once.
 
 **Re-creation is closed one level down.** A stamp is a `stream.Update`, and a delete wins over an
 update that commits after it (`UpdateNeverResurrectsADeletedNodeTest`). An absent record is created
@@ -180,6 +192,10 @@ So nothing outside the record's own hub lands or removes a package's module
   and runs it again. This is the resume path a new activation takes, so it is idempotent the same way,
   and the operations queued behind it are not held until a recycle. A failed promotion of a queued
   operation recovers the same way: an unchanged queue would never wake the owner again.
+  The pending failure is held as state until an opening of the watcher consumes it. It is not an
+  event: the record is replayed while the watcher is still subscribing, so a write it issues can fail
+  before the watcher listens for failures. An event would then be lost, and the operation would wait
+  for the next submission or a recycle.
 - **A refusal is an answer, and a fault says whether it may clear.** A refused landing reaches the
   adoption as its named `Failure`, with nothing landed. A removal the owner did not carry out faults
   with the owner's words. A landing that FAULTS on the owner (an I/O error on the volume, a timeout)
@@ -275,6 +291,14 @@ no dispatch is in flight and no member is pending, ONE new dispatch covers every
   it already reached `AwaitingConfirmation`, and its `ModuleOutcome` says the dispatch faulted and is
   retried.
 - An accepted dispatch is never dispatched again, also not after the coordinator's hub is recycled.
+- The coordinator's own writes are retried the same bounded way as the install record's. Facts it
+  could not take in stay on the node, with the reason in its `Log`; the next request, the reconcile
+  pass (once they are older than `PendingBudget`) or the next activation takes them in. Recording the
+  lane's answer is retried without asking the lane again. After the last attempt the answer is
+  recorded without the next decision, so a dispatch never stays in flight and holds back later
+  restarts; the reconcile pass then decides for the members still waiting. If even that write
+  fails, the reconcile pass ends the dispatch as `Interrupted` once it has been in flight for
+  `PendingBudget`, again without asking the lane a second time.
 
 **Resume-safe across a process restart.** Everything lives on the node. A dispatch that another
 activation left `Dispatching` (most often because the restart it asked for rolled that very process
@@ -329,6 +353,29 @@ partition's NodeType nodes go too), the cached queries anchored to it evicted, a
 `Admin/Partition/{partition}` registry record deleted. The request records each partition's
 teardown sentence and ends `Done`. Never raw SQL.
 
+**`Done` says who no longer serves it.** The drop announces no row, so each running process is asked to
+forget the partition and must confirm it. `unconfirmedProcesses` on the request's partition is empty when
+all did: no reader, signed in or anonymous, gets the old pages. Otherwise it names each process that did
+not, and `uninstall_package` repeats them in its answer; such a process may show the deleted content
+until it restarts.
+
+## Reading a request in your language
+
+The request's page (its Overview, `PackageRequestLayoutAreas`) shows the facts, the failure, what
+happened to the module, a refused confirmation, the partitions and the log, bound to the request's own
+node stream. It is read-only; a confirmation goes through the surfaces below. `ModuleOutcome` and
+`Failure` keep their English, the wire value that logs, tests and MCP read. Beside each is its keyed form
+(`ModuleOutcomeText`, `FailureText`): the `RebootText` of [Instance Reboot](../InstanceReboot), with
+its keys under `uninstall.*`. The page renders the keyed form in the viewer's language while it still
+reproduces the stored English, and shows the stored sentence otherwise: an older request, a missing key.
+What another part of the platform said, such as an exception's message or the install record's refusal,
+is carried as written inside the sentence. The log, the audit trail, stays English, and so do a refused
+confirmation and a partition's teardown sentence.
+
+An executor path that writes an outcome without a keyed form is red in the executor's own tests: every
+uninstall request they wait for passes through `KeyedOutcome.Of`. `PackageRequestOutcomeLocalizedTest`
+opens the page as a German and as an English viewer.
+
 ## Surfaces
 
 | surface | how |
@@ -349,9 +396,6 @@ teardown sentence and ends `Done`. Never raw SQL.
 - **A Postgres run.** The tests run on the monolith's in-memory store, where the teardown sweeps the
   partition's rows; the Postgres `DROP SCHEMA` path is the platform's existing one and was not
   exercised here.
-- **Other replicas' hubs.** Hubs are closed on the executor's process; a hub another replica hosts
-  under the partition is torn down by the store drop's write refusal and its next activation, not
-  by a `DisposeRequest` from here.
 - **The restart coordinator on more than one replica.** Its tests run on the monolith. On Orleans the
   coordinator is one grain, so one activation decides. That was not exercised here.
 - **Two uninstalls minutes apart restart twice.** The coordinator batches requests whose phase 1

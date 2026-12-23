@@ -48,6 +48,14 @@ public record ActivationRecycleRequest
     /// <summary>Optional: only activations at or under this path (e.g. one partition).</summary>
     public string? UnderPath { get; init; }
 
+    /// <summary>A whole partition instead of a type: every live hub at or under it is closed, whatever its
+    /// NodeType (<see cref="PartitionEviction"/>). Alone — no type, address or path narrows it.</summary>
+    public string? Partition { get; init; }
+
+    /// <summary>With <see cref="Partition"/>: its store is gone, so each process also forgets the routes,
+    /// reads and query results it cached for it.</summary>
+    public bool PartitionRemoved { get; init; }
+
     /// <summary>WHY — carried onto every <see cref="DisposeRequest"/> and so into each target's [QUIESCE-START]. Required.</summary>
     public string Reason { get; init; } = "";
 
@@ -78,6 +86,10 @@ public record ActivationRecycleReport
 
     /// <summary>The disposed addresses, at most <see cref="ActivationRecycle.MaxReportedPaths"/> of them.</summary>
     public ImmutableList<string> Paths { get; init; } = ImmutableList<string>.Empty;
+
+    /// <summary>For a <see cref="ActivationRecycleRequest.Partition"/> request: the hubs still not down when the
+    /// process reported. Empty means nothing of the partition is left on it.</summary>
+    public ImmutableList<string> Remaining { get; init; } = ImmutableList<string>.Empty;
 
     /// <summary>When the last disposal was posted.</summary>
     public DateTimeOffset At { get; init; }
@@ -202,8 +214,8 @@ public static class ActivationRecycle
 
     /// <summary>
     /// Why <paramref name="request"/> must not be written, or null. Pure. Refused: no reason (#3510:
-    /// an unstated reason cost six occurrences and four bake seals); no NodeType (a request is always
-    /// TYPE-scoped — <see cref="ActivationRecycleRequest.Paths"/> and
+    /// an unstated reason cost six occurrences and four bake seals); no NodeType (a request that does not
+    /// name a whole <see cref="ActivationRecycleRequest.Partition"/> is always TYPE-scoped — <see cref="ActivationRecycleRequest.Paths"/> and
     /// <see cref="ActivationRecycleRequest.UnderPath"/> only narrow it); a blank type or address; and
     /// any of <see cref="RefusedNodeTypes"/>. The per-process agent applies the same check to what it
     /// reads, so a request that bypassed <see cref="Request"/> is refused there too.
@@ -212,6 +224,12 @@ public static class ActivationRecycle
     {
         if (string.IsNullOrWhiteSpace(request.Reason))
             return "a recycle needs a reason — it is carried into every target's [QUIESCE-START] line";
+        if (request.Partition is { } partition)
+            return !PartitionDefinition.IsValidPartitionSegment(partition)
+                ? $"'{SanitizeReason(partition)}' is not a partition"
+                : !request.NodeTypes.IsEmpty || !request.Paths.IsEmpty || request.UnderPath is not null
+                    ? "a request for a whole partition names nothing else"
+                    : null;
         if (request.NodeTypes.IsEmpty)
             return "a recycle must name at least one NodeType — addresses and a path only narrow it";
         if (request.NodeTypes.Any(t => string.IsNullOrWhiteSpace(t)))
@@ -257,7 +275,7 @@ public static class ActivationRecycle
                         $"unknown NodeType(s): {string.Join(", ", unknown)} — nothing was recycled"));
                 var node = new MeshNode(nodeId, ActivationRecycleRequest.Namespace)
                 {
-                    Name = $"Recycle {string.Join(", ", request.NodeTypes.Concat(request.Paths).Take(3))}",
+                    Name = $"Recycle {string.Join(", ", request.NodeTypes.Concat(request.Paths).Take(3))}{request.Partition}",
                     NodeType = ActivationRecycleRequest.NodeType,
                     Content = request with { RequestedAt = request.RequestedAt == default ? DateTimeOffset.UtcNow : request.RequestedAt },
                 };
@@ -617,12 +635,14 @@ public static class ActivationRecycle
                         path, why);
                     return Observable.Empty<Unit>();
                 }
-                return RecycleLocal(meshHub, request, path)
+                return (request.Partition is { } partition
+                        ? PartitionEviction.EvictLocal(meshHub, partition, request.PartitionRemoved, request.Reason, path)
+                        : RecycleLocal(meshHub, request, path))
                     .SelectMany(report =>
                     {
                         logger?.LogInformation(
                             "[ActivationRecycle] {Path}: process {Process} matched {Matched} live activation(s) of {Types} and disposed {Disposed} — reason: {Reason}",
-                            path, report.Process, report.Matched, string.Join(", ", request.NodeTypes.Concat(request.Paths)), report.Disposed, request.Reason);
+                            path, report.Process, report.Matched, string.Join(", ", request.NodeTypes.Concat(request.Paths)) + request.Partition, report.Disposed, request.Reason);
                         var node = new MeshNode(Segment(report.Process), path)
                         {
                             Name = $"{report.Process}: {report.Disposed} disposed",

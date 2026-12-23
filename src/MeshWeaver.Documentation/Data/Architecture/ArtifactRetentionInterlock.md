@@ -109,6 +109,17 @@ from it is **live**, so forgetting an entry makes a run stricter and never loose
 needs a `state` (`not-installed` / `retired`) and a `reason`, and an entry naming an installation no
 overlay declares is red — a stale exemption hides the next one.
 
+**Retiring an installation takes a declaration, and the declaration comes first.** Archiving its
+deployments repository and deleting its DNS name retire nothing here: the overlays are still read, the
+installation is still expected to answer, and the next nightly run is red with `Name or service not
+known` (2026-12-23, MeshWeaver#9976). Add a `retired` entry with a `reason` for each installation
+before its name goes away. A client installation's entry belongs in the `ACR_RETENTION_PRIVATE_ROSTER`
+secret, never in the committed file.
+
+A read of `/api/version` that ends without a verdict (a timeout, a reset, a 429, 500, 502, 503 or 504) is asked up to
+three times, because an installation that is being rolled can miss one. A name that does not exist is
+a verdict and is not asked again. An installation that stays silent is still a refusal.
+
 ### 🚨 An installation's identity is `owner/name:id`, not `id` — and a second deployments repository proved it
 
 `Hosting__Deployment` is unique inside **one** deployments repository and inside nothing larger.

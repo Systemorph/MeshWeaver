@@ -62,6 +62,7 @@ internal sealed class OrleansTestBackingStore
         if (sharedChanges is not null)
             services.DeclareCrossProcessChangeDelivery(
                 "test: one change feed shared by every silo (the PostgreSQL LISTEN/NOTIFY model)");
+        services.AddSingleton(this);
         services.Replace(ServiceDescriptor.Singleton<InMemoryStorageAdapter>(sp =>
             sharedChanges is { } shared
                 ? new InMemoryStorageAdapter(
@@ -94,6 +95,18 @@ internal sealed class OrleansTestBackingStore
     /// Read-only by design — a test observes this store, it never mutates or clears it.
     /// </summary>
     public bool TryGetNode(string path, out MeshNode? node) => nodes.TryGetValue(path, out node);
+
+    /// <summary>
+    /// Removes a partition the way <c>DROP SCHEMA … CASCADE</c> does: every row at or under it goes at once
+    /// and NO change event names one, on any host.
+    /// </summary>
+    public void DropPartitionSilently(string partition)
+    {
+        foreach (var path in nodes.Keys)
+            if (string.Equals(path, partition, StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith(partition + "/", StringComparison.OrdinalIgnoreCase))
+                nodes.TryRemove(path, out _);
+    }
 }
 
 /// <summary>

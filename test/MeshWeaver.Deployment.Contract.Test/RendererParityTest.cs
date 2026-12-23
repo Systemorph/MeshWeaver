@@ -202,7 +202,7 @@ public class RendererParityTest
             .WithGracePeriod(14)
             .WithWebhookInbox("GitHub", "GitHub__WebhookSecret")
             .WithAccessGrant("/", "Underwriter", allMembers: true)
-            .WithAccessGrant("Esl", "AvpEsl", group: "EslTeam/EslTeam")
+            .WithAccessGrant("Widgets", "AvpPricing", group: "WidgetTeam/WidgetTeam")
             .WithAccessGrant("/", "Underwriter", user: "rbuergi")
             .WithPortalConfig("Embedding__Endpoint", "https://openrouter.ai/api/v1");
 

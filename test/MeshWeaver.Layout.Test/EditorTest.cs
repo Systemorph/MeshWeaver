@@ -103,9 +103,22 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
         var host = GetHost();
         var workspace = host.GetWorkspace();
         var area = workspace.GetStream(new LayoutAreaReference(nameof(EditorWithoutResult)));
-        var control = await area
-            .GetControlStream(nameof(EditorWithoutResult))
-            .Should().Within(10.Seconds()).Match(x => x is not null);
+        object? control;
+        try
+        {
+            control = await area
+                .GetControlStream(nameof(EditorWithoutResult))
+                .Should().Within(10.Seconds()).Match(x => x is not null);
+        }
+        catch (ObservableAssertionException ex)
+        {
+            // Twice in CI this stream delivered not even its base frame, and nothing said where it stopped
+            // (#3413, #9956). Each hub's run level, closed gates and queue tell the cases apart: a stream hub
+            // still starting behind a gate, a turn never scheduled, or every hub idle and the frame lost.
+            throw new ObservableAssertionException(
+                $"{ex.Message}\nThe area's stream holds {(area?.Current is null ? "NO frame" : "a frame")}. Hubs:\n"
+                + Mesh.GetDisposalDiagnostics());
+        }
 
         var editor = control.Should().BeOfType<EditorControl>().Subject;
         editor.Areas.Should()

@@ -371,6 +371,28 @@ Two cases are never deferred:
 **Pinned by** `BootRegistrationWindowDefersConverterWarningTest` (MeshWeaver.Hosting.Test). Its
 negative control is the same read with no window, which warns at the read.
 
+### After the window, the converter's verdict is held for the length of an on-demand attempt
+
+The window closes when the pass ends, but a type can still be built and not registered on this
+replica afterwards: one released or adopted later, on another replica. A read of it is cured by the
+on-demand registration of the next section, and its reader gets typed content. The converters still
+meet the node first. One `GetMeshNodeStream` read parses the content in three places before the seam
+registers anything: the synchronization stream that carries the node, the stream handle, and the
+seam's own first parse. Each wrote *"NOT registered in this (receiving) hub … renders empty"* about
+content its reader then received typed
+([Plugins#7536](https://github.com/Systemorph/MeshWeaver.Plugins/issues/7536)).
+
+So a process that registers on demand holds that verdict (`IMeshContentTypeRegistry.HoldUnresolvedWarnings`,
+armed by `MeshNodeStreamCache`) for `ContentTypeOnDemandRegistration.RecordReadBudget`, and then
+writes it only if the `$type` still does not resolve by name. **No warning is dropped:** a type nobody
+registers is still named once, 30 s later, and ending the mesh writes whatever is still held. No type
+name is exempted. A host without the on-demand registration warns at the read, as before. Pinned by
+`AReadThatIsAnsweredTyped_NeverSaysTheTypeIsNotRegistered` (`AReadAtBootIsTypedNotUntypedTest`) and by
+the two hold cases in `BootRegistrationWindowDefersConverterWarningTest`.
+
+A typed **write** (`GetMeshNodeStream(path).Update(…)`) does not register the type. A producer that
+patches a record of a type it does not compile reads the record first, which does.
+
 **Acceptance on a portal:** after the roll that carries this, `|~ "NOT registered in this \\(receiving\\) hub"`
 over a pod's first minute drops from about 90 lines to the types the pass could not register.
 
@@ -582,7 +604,7 @@ replica's boot and their own shutdown line.
 
 so they cannot disagree. The provider re-resolves when the record's build coordinates change.
 
-`schema/{T}` names a type of the instance model. The NodeType's **own name** (`schema/DirCarrier`, `$Model/DirCarrier`) addresses its content type when no type of that name exists. A type only the definition hub knows (`schema/NodeTypeDefinition`) falls back to the hub's own registry. An untyped read on a type with no resolvable build answers the empty schema; it is never `NodeTypeDefinition` presented as content.
+`schema/{T}` names a type of the instance model. The NodeType's **own name** (`schema/Supplier`, `$Model/Supplier`) addresses its content type when no type of that name exists. A type only the definition hub knows (`schema/NodeTypeDefinition`) falls back to the hub's own registry. An untyped read on a type with no resolvable build answers the empty schema; it is never `NodeTypeDefinition` presented as content.
 
 **What it replaced** (measured on a client instance, 2026-11-03):
 - `$Schema` on a NodeType was the generic node-schema area and rendered `Content Type: NodeTypeDefinition`.

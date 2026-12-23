@@ -927,9 +927,14 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     {
         // O(1) subscribe and dispose — the global fold inputs are the most widely shared chains there are.
         private readonly LatestValueSubject<T> buffer = new();
+        private bool answered;
+
+        /// <summary><c>true</c> while this input has been asked for and has not given its first answer.</summary>
+        public bool IsAwaited => !Volatile.Read(ref answered) && buffer.ObserverCount > 0;
 
         public void OnNext(T value)
         {
+            Volatile.Write(ref answered, true);
             BeginFoldInputCommit(counters);
             try
             {
@@ -967,6 +972,12 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         degradations = meshHub.ServiceProvider.GetService<ContentDegradationRegistry>();
         var onDemand = meshHub.ServiceProvider.GetService<ContentTypeOnDemandRegistration>();
         ensureRegistered = onDemand is null ? null : nodeType => onDemand.EnsureRegistered(meshHub, nodeType);
+        // Plugins#7536 — the read seams register a type on demand, so a $type some converter cannot
+        // resolve while the node travels to them is not a verdict yet: it is written once the
+        // attempt had its time, and only if the name still does not resolve.
+        if (onDemand is not null && contentTypeRegistry is not null)
+            meshHub.RegisterForDisposal(contentTypeRegistry.HoldUnresolvedWarnings(
+                ContentTypeOnDemandRegistration.RecordReadBudget));
         podHubAddressTypes = meshHub.ServiceProvider.GetService<MeshConfiguration>()?.StreamRoutedAddressTypes
             ?? MeshConfiguration.DefaultStreamRoutedAddressTypes;
         _releaseLane = meshHub.ServiceProvider.GetRequiredService<ReleaseLane>();
@@ -4179,6 +4190,9 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         /// chain on every subscription.</summary>
         public IObservable<IEnumerable<MeshNode>> Connected { get; set; } = Observable.Empty<IEnumerable<MeshNode>>();
 
+        /// <summary>This chain's replay when the query is a permission input, else <c>null</c>.</summary>
+        public FoldInputReplay<IEnumerable<MeshNode>>? FoldInput { get; init; }
+
         /// <summary>What callers are handed for this (id, query set) — see <c>FollowQuery</c>.</summary>
         public IObservable<IEnumerable<MeshNode>> Handle { get; set; } = Observable.Empty<IEnumerable<MeshNode>>();
 
@@ -4415,6 +4429,9 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             // first subscriber's thread (TaskPoolScheduler thanks to
             // SubscribeOn), constructs the SyncedQueryMeshNodes, and the
             // Replay(1) caches its emissions for all later subscribers.
+            var foldInput = SecurityQueries.IsFoldInput(id)
+                ? new FoldInputReplay<IEnumerable<MeshNode>>(FoldInputCountersFor(id), FoldInputCommitAnnouncer(id))
+                : null;
             var stream = Observable.Defer(() =>
                 {
                     // 🚨 This factory runs on the POOL, whenever the pool gets to it — so it is the
@@ -4500,12 +4517,11 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 // A permission-fold input reports each committed snapshot, so verdicts cached from
                 // the previous one stop being served (see AccessGeneration). Everything else is a
                 // plain Replay(1).
-                .Multicast(SecurityQueries.IsFoldInput(id)
-                    ? new FoldInputReplay<IEnumerable<MeshNode>>(FoldInputCountersFor(id), FoldInputCommitAnnouncer(id))
+                .Multicast((ISubject<IEnumerable<MeshNode>>?)foldInput
                     // Replay(1) whose subscribe and dispose are O(1): every reader of this chain attaches
                     // here, and Rx's ReplaySubject copied the whole reader list on each attach and detach —
                     // quadratic on a chain thousands of permission folds share (MeshWeaver#8869).
-                    : (ISubject<IEnumerable<MeshNode>>)new LatestValueSubject<IEnumerable<MeshNode>>())
+                    ?? new LatestValueSubject<IEnumerable<MeshNode>>())
                 // AutoConnect(1): connect the upstream on the FIRST subscriber
                 // and keep it alive thereafter (AutoConnect doesn't track
                 // disconnect). Lazy connect matters under CAS contention —
@@ -4566,7 +4582,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             // directions once one id holds several query sets: it would MISS (the pair check
             // fails against a sibling set's chain, so the poisoned one is replayed forever —
             // #1316 undone) or OVER-EVICT (drop a healthy set that merely shares the id).
-            var chain = new QueryChain(connectionOwner);
+            var chain = new QueryChain(connectionOwner) { FoldInput = foldInput };
             // (The faulted chain's CONNECTION needs no release here: AutoConnectOwnedBy drops a
             // terminated chain's handle from _queryConnections itself, so the registry tracks
             // LIVE connections only.)
@@ -4717,6 +4733,23 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 ? AsTheReader(latest.Handle)
                 : null;
 
+    /// <summary>
+    /// The KINDS of permission input a row in one of <paramref name="partitions"/> is decided from that have
+    /// been asked for and have not answered yet: the global ones, the Admin partition's (a rule may ask
+    /// whether the reader administers the platform, wherever the row is) and those partitions' own. Read by
+    /// the query fan-in's stall report only (Doc/Architecture/QueryFanInStallTerminal); it walks the registry
+    /// once, so it is not for a normal read. Another partition's input is left out, and no partition is named.
+    /// </summary>
+    internal IReadOnlyCollection<string> UnansweredFoldInputs(IReadOnlySet<string> partitions)
+        => _queries
+            .Where(entry => entry.Value.BySignature.Values.Any(chain => chain.FoldInput is { IsAwaited: true }))
+            .Where(entry => !SecurityQueries.TryGetAnchoredPartition(entry.Key, out var anchored)
+                || string.Equals(anchored, PermissionEvaluator.AdminScope, StringComparison.OrdinalIgnoreCase)
+                || partitions.Contains(anchored))
+            .Select(entry => SecurityQueries.InputKind(entry.Key))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
     /// <inheritdoc />
     public void InvalidatePartition(string partition)
     {
@@ -4729,6 +4762,12 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         // mints its own with, so what is created and what is dropped cannot drift.
         foreach (var id in MeshWeaver.Mesh.Security.SecurityQueries.PartitionAnchoredQueryIds(partition))
             EvictQueryId(id, partition);
+        // The node streams too (MeshWeaver#9954): dropping a store deletes no node by node, so nobody calls
+        // Invalidate per path, and the replay goes on answering with the node as it was.
+        foreach (var path in _streams.Keys.Where(path =>
+                     path.Equals(partition, StringComparison.OrdinalIgnoreCase)
+                     || path.StartsWith(partition + "/", StringComparison.OrdinalIgnoreCase)))
+            Invalidate(path);
     }
 
     /// <summary>

@@ -25,24 +25,24 @@ namespace MeshWeaver.Hosting.Test;
 /// </summary>
 public class PackageSupersessionDecisionTest
 {
-    private static PackageManifest Pkg(string id, string source = "PartnerRe", params string[] supersedes) =>
+    private static PackageManifest Pkg(string id, string source = "Globex", params string[] supersedes) =>
         new() { Id = id, Name = id, Source = source, Version = "4.10", TargetPartition = id, Supersedes = [.. supersedes] };
 
     [Fact]
     public void ADeclaration_RetiresEachNamedId()
     {
-        var esl = Pkg("Esl", "PartnerRe", "EslOfficeSync", "EslUnderwriting");
-        var (retire, refused) = PackageSupersession.Decide([esl], [esl]);
+        var widgets = Pkg("Widgets", "Globex", "WidgetSync", "WidgetPricing");
+        var (retire, refused) = PackageSupersession.Decide([widgets], [widgets]);
         Assert.Empty(refused);
-        Assert.Equal(["EslOfficeSync", "EslUnderwriting"], retire.Select(r => r.Superseded));
-        Assert.All(retire, r => Assert.Equal("Esl", r.SupersededBy));
+        Assert.Equal(["WidgetSync", "WidgetPricing"], retire.Select(r => r.Superseded));
+        Assert.All(retire, r => Assert.Equal("Widgets", r.SupersededBy));
     }
 
     /// <summary>The negative control: no declaration, nothing retired — however much it looks like a leftover.</summary>
     [Fact]
     public void NoDeclaration_RetiresNothing()
     {
-        var (retire, refused) = PackageSupersession.Decide([Pkg("Esl")], [Pkg("Esl"), Pkg("EslOfficeSync")]);
+        var (retire, refused) = PackageSupersession.Decide([Pkg("Widgets")], [Pkg("Widgets"), Pkg("WidgetSync")]);
         Assert.Empty(retire);
         Assert.Empty(refused);
     }
@@ -50,7 +50,7 @@ public class PackageSupersessionDecisionTest
     [Fact]
     public void ItselfAMalformedIdAndAnotherSourcesPackage_AreRefused()
     {
-        var b = Pkg("B", "PartnerRe", "B", "a/b", " Padded", "Crm");
+        var b = Pkg("B", "Globex", "B", "a/b", " Padded", "Crm");
         var (retire, refused) = PackageSupersession.Decide([b], [b, Pkg("Crm", "Plugins")]);
         Assert.Empty(retire);
         Assert.Equal(4, refused.Count);
@@ -60,10 +60,10 @@ public class PackageSupersessionDecisionTest
     [Fact]
     public void TheRequestId_IsStablePerVersion_AndNewForANewVersion()
     {
-        var one = new PackageSupersession.Retirement("EslOfficeSync", "Esl", "4.10");
+        var one = new PackageSupersession.Retirement("WidgetSync", "Widgets", "4.10");
         Assert.Equal(PackageSupersession.RequestIdFor(one), PackageSupersession.RequestIdFor(one with { }));
         Assert.NotEqual(PackageSupersession.RequestIdFor(one), PackageSupersession.RequestIdFor(one with { Version = "4.11" }));
-        Assert.StartsWith("supersede-EslOfficeSync-by-Esl-", PackageSupersession.RequestIdFor(one));
+        Assert.StartsWith("supersede-WidgetSync-by-Widgets-", PackageSupersession.RequestIdFor(one));
     }
 }
 
@@ -90,7 +90,7 @@ public class APackageSupersedesWhatItReplacesTest(ITestOutputHelper output) : Mo
                 State = MeshNodeState.Active,
                 Content = new PackageManifest
                 {
-                    Id = id, Name = id, Source = "PartnerRe", Version = "4.10", TargetPartition = id,
+                    Id = id, Name = id, Source = "Globex", Version = "4.10", TargetPartition = id,
                     InstalledAtUtc = new DateTimeOffset(2026, 10, 12, 19, 44, 0, TimeSpan.Zero),
                     Supersedes = [.. supersedes ?? []],
                     Requires = [.. requires ?? []],
@@ -98,7 +98,7 @@ public class APackageSupersedesWhatItReplacesTest(ITestOutputHelper output) : Mo
             })).Timeout(TestTimeouts.Convergence).Await(ct);
 
     /// <summary>The package's own seed, written as the installer writes it (System), with a NodeType whose
-    /// configuration can never compile and a node typed by it — the incident's <c>EslOfficeSync/Connection</c>
+    /// configuration can never compile and a node typed by it — the incident's <c>WidgetSync/Connection</c>
     /// shape, whose hub never answers a recursive delete's validation.</summary>
     private Task Seed(string partition, CancellationToken ct, string? userNodeBy = null)
     {
@@ -129,6 +129,7 @@ public class APackageSupersedesWhatItReplacesTest(ITestOutputHelper output) : Mo
             .Select(n => n.ContentAs<PackageUninstallRequest>(Mesh.JsonSerializerOptions))
             .OfType<PackageUninstallRequest>()
             .Where(r => PackageUninstallStatus.IsTerminal(r.Status) || r.Status == PackageUninstallStatus.AwaitingConfirmation)
+            .Select(KeyedOutcome.Of)
             .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
 
     /// <summary>Rename A→B: B's install record declares <c>supersedes: [A]</c>; A's install record and its
@@ -157,22 +158,22 @@ public class APackageSupersedesWhatItReplacesTest(ITestOutputHelper output) : Mo
         Assert.Equal(["OldName"], again.NotHere);
     }
 
-    /// <summary>The orphan seen on partnerre-test: partition, package root and an uncompilable type, but NO
+    /// <summary>The orphan seen on a client instance: partition, package root and an uncompilable type, but NO
     /// install record — <c>uninstall_package</c> refuses it; the declaration retires it.</summary>
     [Fact(Timeout = 240_000)]
     public async Task AnOrphanWithoutAnInstallRecord_IsRetiredByTheDeclaration()
     {
         var ct = TestContext.Current.CancellationToken;
-        await Seed("EslOfficeSync", ct);
-        await Record("Esl", ct, supersedes: ["EslOfficeSync"]);
+        await Seed("WidgetSync", ct);
+        await Record("Widgets", ct, supersedes: ["WidgetSync"]);
 
         var outcome = await PackageSupersession.Retire(Mesh, Log).Timeout(TestTimeouts.Convergence).Await(ct);
         var request = await Settled(Assert.Single(outcome.Requested), ct);
 
         Assert.True(request.Status == PackageUninstallStatus.Done, $"{request.Status}: {request.Failure} | {string.Join(" / ", request.Log)}");
-        Assert.False(await Exists("EslOfficeSync/Connections/AzureSql", ct));
-        Assert.False(await Exists("EslOfficeSync/Connection", ct), "the leftover NodeType goes with its partition");
-        Assert.False(await Exists("EslOfficeSync", ct));
+        Assert.False(await Exists("WidgetSync/Connections/AzureSql", ct));
+        Assert.False(await Exists("WidgetSync/Connection", ct), "the leftover NodeType goes with its partition");
+        Assert.False(await Exists("WidgetSync", ct));
     }
 
     /// <summary>User data refuses the retirement by name, and nothing is touched — not the record, not a node.</summary>

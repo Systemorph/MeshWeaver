@@ -5197,7 +5197,13 @@ public partial class MeshOperations
                     PackageUninstallStatus.AwaitingConfirmation =>
                         $"UNINSTALLED, data RETAINED. To DROP the data listed in partitions (irreversible), call again with "
                         + $"requestPath='{path}' and confirmation='{r.ConfirmationRequired}'.",
-                    PackageUninstallStatus.Done => "uninstalled and its partition storage dropped",
+                    PackageUninstallStatus.Done when r.Partitions.SelectMany(p => p.UnconfirmedProcesses ?? []).ToList() is { Count: > 0 } left =>
+                        "uninstalled and its partition storage dropped, but NOT confirmed gone from memory on "
+                        + $"{string.Join(", ", left)}: such a process may still show the deleted content until it restarts",
+                    PackageUninstallStatus.Done when r.Partitions.All(p => p.UnconfirmedProcesses is not null) =>
+                        "uninstalled and its partition storage dropped; every running process confirmed it is gone",
+                    PackageUninstallStatus.Done =>
+                        "uninstalled and its partition storage dropped; whether every process stopped serving it was not recorded",
                     _ => r.Failure ?? r.Status,
                 },
             }, hub.JsonSerializerOptions))

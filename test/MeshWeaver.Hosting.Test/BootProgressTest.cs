@@ -270,7 +270,9 @@ public class BootProgressTest
         Assert.Equal("401 from the registry", seen?.Message);
         var row = RegisterRow(progress);
         Assert.Equal(BootStepStates.Failed, row.State);
-        Assert.Equal("401 from the registry", row.Detail);
+        Assert.Equal(nameof(InvalidOperationException), row.Detail);
+        Assert.Equal("HttpRequestException (HTTP 401)", InstanceAutoRegistrationService.BootCause(
+            new HttpRequestException("refused", null, System.Net.HttpStatusCode.Unauthorized)));
     }
 
     [Fact]

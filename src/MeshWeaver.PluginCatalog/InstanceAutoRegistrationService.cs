@@ -3465,9 +3465,9 @@ public sealed class InstanceAutoRegistrationService(
                 }))
             .Catch((Exception ex) =>
             {
-                progress?.ModulesAbandoned($"the module phase faulted: {ex.Message}");
-                progress?.PhaseEnded(BootPhaseIds.Modules, BootStepStates.Failed, $"the module phase faulted: {ex.Message}");
-                progress?.Error($"module phase: {ex.Message}");
+                progress?.ModulesAbandoned($"the module phase faulted: {BootCause(ex)}");
+                progress?.PhaseEnded(BootPhaseIds.Modules, BootStepStates.Failed, $"the module phase faulted: {BootCause(ex)}");
+                progress?.Error($"module phase: {BootCause(ex)}");
                 logger.LogError(ex,
                     "[DefaultInstall] module phase faulted: {Cause}. The content phase runs as before — "
                     + "each package's module still follows its content on the install funnel. No module of "
@@ -3510,13 +3510,19 @@ public sealed class InstanceAutoRegistrationService(
 
     /// <summary>
     /// Closes the register phase from the registration call itself: Done with the registry on its
-    /// value, Failed with the error message on its error — which still propagates (observed, never
+    /// value, Failed with <see cref="BootCause"/> on its error — which still propagates (observed, never
     /// swallowed).
     /// </summary>
     internal static IObservable<Unit> RecordRegistration(IObservable<Unit> registration, BootProgress? progress, string registryUrl) =>
         registration.Do(
             _ => progress?.PhaseEnded(BootPhaseIds.Register, BootStepStates.Done, $"registered at {registryUrl}"),
-            ex => progress?.PhaseEnded(BootPhaseIds.Register, BootStepStates.Failed, OrDefault(ex.Message, ex.GetType().Name)));
+            ex => progress?.PhaseEnded(BootPhaseIds.Register, BootStepStates.Failed, BootCause(ex)));
+
+    /// <summary>What the boot page says about an exception: its type, and the HTTP status when it carries
+    /// one. The message is on the log line written beside it.</summary>
+    /// <param name="ex">The exception.</param>
+    internal static string BootCause(Exception ex) =>
+        ex is HttpRequestException { StatusCode: { } status } ? $"{ex.GetType().Name} (HTTP {(int)status})" : ex.GetType().Name;
 
     private static string OrDefault(string? text, string fallback) =>
         string.IsNullOrWhiteSpace(text) ? fallback : text;
