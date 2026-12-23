@@ -127,7 +127,7 @@ name: Node repo gate (reusable)
 #     the tester **as a process** on a .NET installed by `actions/setup-dotnet` under
 #     `DOTNET_INSTALL_DIR=/home/runner/.dotnet`. No daemon, no registry credential, no pull.
 #   * **container** — `/opt/platform` is absent, or its complete tester set contains another valid
-#     portal digest. The shard takes the pre-#4113 path: login, pull BOTH run-pinned images by
+#     portal digest, or the refresh moved past the run's pinned set. The shard takes the pre-#4113 path: login, pull BOTH run-pinned images by
 #     digest, `docker cp`, four `docker run`s. The pair miss is a loud warning and requires a
 #     Docker-capable runner. This repo's own calls use this mode when the mount is absent.
 #
