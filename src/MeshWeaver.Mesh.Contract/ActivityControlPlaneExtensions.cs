@@ -515,7 +515,13 @@ public static class ActivityControlPlaneExtensions
             // host (#2468's shape, #3026's crash). Defer forwards a factory throw to OnError, where
             // the classifier below owns it like any other fault.
             using var asInstalled = access?.SwitchAccessContext(installedAs);
-            serial.Disposable = Observable.Defer(source).Subscribe(
+            // 🚨 The slot is handed over BEFORE the subscribe. A source that faults inside its subscribe
+            // schedules the re-open from there, and the re-open can run before that Subscribe returns
+            // (a thread held up for longer than the delay). Assigned afterwards, the finished opening
+            // replaced the live one and disposed it: the watcher was gone with nothing logged.
+            var opening = new System.Reactive.Disposables.SingleAssignmentDisposable();
+            serial.Disposable = opening;
+            opening.Disposable = Observable.Defer(source).Subscribe(
                 x =>
                 {
                     if (consecutive > 0)
@@ -593,7 +599,13 @@ public static class ActivityControlPlaneExtensions
                     }
                     onTransientFault?.Invoke();
                     if (!disposed)
-                        pendingReEstablish.Disposable = scheduleAfter(delay, Establish);
+                    {
+                        // Handed over first for the same reason: the tick can run, fault and schedule
+                        // the next re-open before this call returns, and must not lose it.
+                        var pending = new System.Reactive.Disposables.SingleAssignmentDisposable();
+                        pendingReEstablish.Disposable = pending;
+                        pending.Disposable = scheduleAfter(delay, Establish);
+                    }
                 });
         }
 
