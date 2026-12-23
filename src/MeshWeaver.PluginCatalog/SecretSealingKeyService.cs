@@ -211,7 +211,10 @@ public sealed class SecretSealingKeyService(IMessageHub hub, ILogger<SecretSeali
                 ProtectedCurrentPrivateKey = protector.Protect(Convert.ToBase64String(privateKey))
                     ?? throw new InvalidOperationException("The sealing key cannot be stored: no master key is configured."),
                 CurrentMlKemPublicKey = Convert.ToBase64String(mlKemPublicKey),
-                ProtectedCurrentMlKemPrivateKey = protector.Protect(Convert.ToBase64String(mlKemSeed)) ?? "",
+                ProtectedCurrentMlKemPrivateKey = mlKemSeed.Length == 0
+                    ? ""
+                    : protector.Protect(Convert.ToBase64String(mlKemSeed))
+                      ?? throw new InvalidOperationException("The ML-KEM sealing key cannot be stored: no master key is configured."),
                 CurrentIssuedAt = now,
                 RotateAfter = now.Add(SecretSealingKeys.RotationInterval),
             };
