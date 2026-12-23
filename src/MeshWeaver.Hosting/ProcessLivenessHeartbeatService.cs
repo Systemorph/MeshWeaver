@@ -91,6 +91,9 @@ internal sealed class ProcessLivenessHeartbeatService(
         // this thread for the life of the host; a sampler that cannot start leaves the heartbeat
         // exactly as it was, and the [HEAPSTEP] line then SAYS it could not name anything.
         var sampler = StartSampler();
+        // What the heap is mostly made of (Doc/Architecture/PortalHeapIsHubs): without these counts a
+        // growing heap= cannot be told apart from a growing number of hubs.
+        using var population = new LivePopulationProbe(services, logger);
         // OPTIONAL by design: the stack reader lives with the Orleans connection (it needs ClrMD and the
         // runtime's DAC), and a host without it still reports the stall — saying it cannot name the frame.
         var workerStacks = ResolveWorkerStacks();
@@ -121,7 +124,7 @@ internal sealed class ProcessLivenessHeartbeatService(
 
             try
             {
-                var sample = ProcessLiveness.Probe(++tick, clock.Elapsed);
+                var sample = population.Complete(ProcessLiveness.Probe(++tick, clock.Elapsed));
                 var reading = ProcessLiveness.Read(previous, sample, period);
                 var step = ProcessLiveness.DescribeHeapStep(
                     previous, sample, sampler?.Drain());

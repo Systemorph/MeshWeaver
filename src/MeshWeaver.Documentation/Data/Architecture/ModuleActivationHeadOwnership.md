@@ -236,6 +236,15 @@ watcher filed those as two incidents. #8067 had made the ENTRY fault one line an
 fault; the record fault was the remaining case, and it is now one line too
 (`UnreadableLandingRecordIsOneLineTest`).
 
+**A refusal that says "try again" is tried again (#10005).** On 2026-12-23 at 06:38:42Z one pod of the
+public instance failed to open one per-module entry file, errno 11 at OPEN with no advisory lock taken:
+the same transport refusal, once, and the module was dropped from that read. `EAGAIN` says nothing about
+the file, so `LockFreeRead.ReadTextWithWriteTime` now re-tries exactly that error, after 50 ms and again
+after 150 ms. A read that then succeeds reports nothing and drops nothing. Every other fault is answered
+at once, and a refusal that outlasts both pauses is reported and drops the module as before. Every record
+is published whole and never rewritten, so reading it again cannot give a mixed answer. Pinned by
+`LockFreeReadTest`.
+
 **Folding the record faults moved the seam a drain test used.** A drain that arrives inside one
 module's record log must stop before the next record: the pool's token is checked before every record
 file, outside the per-record catch, so a cancel is never reported as a corrupt record. MeshWeaver.Plugins

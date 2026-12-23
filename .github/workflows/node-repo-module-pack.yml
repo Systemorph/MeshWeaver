@@ -7,8 +7,8 @@ name: node-repo module pack
 # twelve sub-minute legs either (see "Batched legs" below).
 #
 # 🚨 The bundle's identity comes from the CONTENT side, never from workflow inputs: the released
-# SemVer from `{package}/manifest.lock` and the landing floor from `{package}/index.json`'s
-# `content.minMeshVersion` — the ONE declaration `NodeRepoPackageSource` reads. The job asserts
+# SemVer from `{package}/manifest.lock`. The landing floor is the platform set the bundle was compiled
+# against, never below `{package}/index.json`'s `content.minMeshVersion` (checked). The job asserts
 # that `content.module` names the module it is packing, so the two halves of a mixed package
 # cannot drift apart silently.
 #
@@ -3245,8 +3245,16 @@ jobs:
               fi
               python3 "$GITHUB_WORKSPACE/meshweaver/.github/scripts/check-module-platform-floor.py" \
                 --package "$PACKAGE" --floor "$floor" --platform-version "$platform"
+              # 🚨 THE BUNDLE STATES THE SET IT WAS BUILT AGAINST. The declared floor is the set an
+              # EARLIER run verified; these bytes bind to THIS run's platform image, and a call can
+              # bind to an overload that only the newer set has. The check above proved image ≥ declared,
+              # so the image's version is the honest floor, and an older instance waits instead of
+              # taking a build nobody ran there. A source build (no image) keeps the declared floor:
+              # its version names a line, not a published set.
+              declared_floor="$floor"
+              if [ -n "${PLATFORM_VERSION:-}" ]; then floor="$PLATFORM_VERSION"; fi
               bk set --module "$MODULE" "version=$version" "floor=$floor"
-              echo "packing $MODULE as $PACKAGE@$version, platform floor $floor"
+              echo "packing $MODULE as $PACKAGE@$version, platform floor $floor (declared in index.json: $declared_floor)"
             )
             rc=$?
             set -e
@@ -4139,7 +4147,7 @@ jobs:
               jq -e --arg d "$MODULE.dll" '.module.assemblies | index($d) != null' "$manifest" > /dev/null \
                 || { echo "::error::manifest module.assemblies misses the entry DLL"; exit 1; }
               jq -e --arg f "$FLOOR" '.module.minMeshVersion == $f' "$manifest" > /dev/null \
-                || { echo "::error::manifest floor differs from content.minMeshVersion"; exit 1; }
+                || { echo "::error::manifest floor is not $FLOOR, the platform set this bundle was built against"; exit 1; }
               # 🚨 THE BUILT-AGAINST IDENTITY, ASSERTED ON THE BYTES — not inferred from the packer's
               # exit code (#3211). The packer refuses to omit it, so this reads the artifact back and
               # says so: a manifest with no `frameworkMvid` is a bundle whose consumers can never tell

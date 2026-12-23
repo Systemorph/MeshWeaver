@@ -159,6 +159,10 @@ Neither cache has memory-pressure eviction or any other TTL:
 So the live-stream count is bounded only by *(distinct paths × identities) touched since process
 start*, with the per-path floor above added on top.
 
+**Since then** `MeshNodeStreamCache._streams` is bounded twice: in time by the idle window (§10.2) and
+in number by `MeshNodeStreamCacheOptions.MaxUnwatchedReadStreams` (§11). `_remoteStreamCache` is not
+bounded in number.
+
 ## 6. 🚨 What is NOT established
 
 🚨 **Partly superseded.** [The Evicted-Stream Retention](../EvictedStreamRetention) closes the
@@ -555,6 +559,49 @@ inherits.
 **Not established:** the before/after on a live replica. The reading to take is the per-address
 census of §10.1 inside the first 30 minutes of a generation, compared with the same window on a
 generation running this change.
+
+## 11. A burst of one-shot reads is bounded in number, not only in time
+
+§10.2 says how LONG an activation outlives a one-shot read: the cache's idle window, ten minutes. It
+says nothing about how MANY there can be, and nothing limited that. A caller that reads many distinct
+nodes once, such as an agent working through a partition or an MCP client, held a mirror and with it
+the node's hubs for every one of them.
+
+**Measured** in the Orleans rig, one silo, nodes of about 20,000 characters, read through
+`MeshOperations.Get` under a user's identity:
+
+- 200 reads take 3.5 s and hold 200 node hubs and 1,000 other hubs: about 0.7 MB for each node read.
+- Nothing leaks. With the idle window shortened to 20 s, every one of those hubs was gone within 30 s
+  and the heap was back where it started. The population is exactly the distinct nodes read inside the
+  window.
+
+**The bound.** The cache keeps the most recently used 256 UNWATCHED mirrors
+(`MaxUnwatchedReadStreams`) and releases the others early, least recently used first. It checks every
+five seconds (`ReadStreamTrimInterval`), because a burst opens thousands of mirrors between two idle
+sweeps. A watched mirror is never released, nor is one whose path has an update queue, because an
+in-flight write uses the mirror without subscribing to it. The idle window itself is unchanged.
+
+| 1,000 distinct nodes read once | without the bound | with it |
+|---|---|---|
+| node hubs live 15 s after the last read | 1,001 | 257 |
+| managed heap at that point (start: 75 MB) | 764 MB | 259 MB |
+| reading one of the last 50 again | 0.1 ms, no store read | 0.1 ms, no store read |
+| reading one of the first 50 again | 0.2 ms, no store read | 18 ms, one store point read |
+
+**What it costs.** One activation, so one point read of the store, for a node that is read again after
+256 other nodes were used. A process whose unwatched working set inside ten minutes is smaller than the
+bound pays nothing. Shortening the window instead would have charged every process for the burst of one.
+
+**What it does not bound.** An activation a PERSON reached directly (§10.2), for example through
+`{node}/schema/` or `{node}/content/…`, which is a request to the owner and not a read through the
+cache. It keeps Orleans' idle collection after its last stream has ended.
+
+**Pinned by** `ABurstOfReadsHoldsABoundedNumberOfHubsTest` (MeshWeaver.Hosting.Orleans.Test), under the
+production idle window: the burst's hubs fall to the bound, a watched node that was used before all of
+them stays, the latest reads stay, and a released node is read again like any other.
+
+**Not established:** how large the unwatched population is on a live replica. The `nodeHubs` field of
+the `[LIVENESS]` line is the reading to take ([Which Kind of Silence](../WhichKindOfSilence)).
 
 ## Related
 
