@@ -204,12 +204,16 @@ public static class EditorExtensions
     private static EditorControl EditObservable<T>(
         IServiceProvider serviceProvider, IObservable<T> observable, string? id, string? viewerLocale)
     {
+        // The form's data id is allocated HERE, before the form is built: Bind would otherwise allocate it
+        // afterwards, and a [MeshNodeCollection] field (it reads and writes the whole edited object at this id)
+        // could not be dispatched to it (#9327).
+        var dataId = id ?? Guid.NewGuid().AsString();
         Func<EditorControl, PropertyInfo, EditorControl> map =
-            (editor, property) => serviceProvider.MapToSkinnedControl<EditorControl, EditorSkin>(editor, property, viewerLocale);
+            (editor, property) => serviceProvider.MapToSkinnedControl<EditorControl, EditorSkin>(editor, property, viewerLocale, dataId);
         return observable.Bind(_ =>
                 typeof(T).GetProperties()
                     .Aggregate(new EditorControl() { Style = "width: 100%;" }, map),
-            id!);
+            dataId);
     }
     /// <summary>
     /// Primary type-based implementation: renders an auto-generated editor for <paramref name="type"/>
@@ -225,7 +229,7 @@ public static class EditorExtensions
     private static EditorControl EditType(IServiceProvider serviceProvider, Type type, string id, string? viewerLocale)
         => type.GetProperties()
                     .Aggregate(new EditorControl(),
-                        (editor, property) => serviceProvider.MapToSkinnedControl<EditorControl, EditorSkin>(editor, property, viewerLocale)) with
+                        (editor, property) => serviceProvider.MapToSkinnedControl<EditorControl, EditorSkin>(editor, property, viewerLocale, id)) with
         { DataContext = LayoutAreaReference.GetDataPointer(id), Style = "width: 100%;" };
 
 
@@ -623,7 +627,8 @@ public static class EditorExtensions
         this IServiceProvider serviceProvider,
         T editor,
         PropertyInfo propertyInfo,
-        string? viewerLocale)
+        string? viewerLocale,
+        string? dataId = null)
         where T : ContainerControlWithItemSkin<T, TSkin, PropertySkin>
         where TSkin : Skin<TSkin>
     {
@@ -728,6 +733,18 @@ public static class EditorExtensions
             return editor.WithView(Described((host, _) => RenderControl(host, typeof(DateTimeControl), propertyInfo, label, jsonPointerReference)), skinConfiguration);
         if (propertyInfo.PropertyType == typeof(bool) || propertyInfo.PropertyType == typeof(bool?))
             return editor.WithView(Described((host, _) => RenderControl(host, typeof(CheckBoxControl), propertyInfo, label, jsonPointerReference)), skinConfiguration);
+
+        // #9327: a list declared [MeshNodeCollection] is the collection section (the items and the add button),
+        // the renderer the node content editor uses. It reads and writes the WHOLE edited object at the form's
+        // one /data id, so it needs that id: the forms that allocate it before dispatching (EditObservable,
+        // EditType) pass it; the public MapToControl<T, TSkin> is handed none and still leaves the property out.
+        // The property skin paints the caption, so the section does not paint it a second time.
+        if (propertyInfo.GetCustomAttribute<MeshNodeCollectionAttribute>() != null && dataId is { } formDataId)
+        {
+            var isEditable = propertyInfo.GetCustomAttribute<EditableAttribute>()?.AllowEdit != false
+                             && !propertyInfo.HasAttribute<KeyAttribute>();
+            return editor.WithView(Described((host, _) => BuildCollectionSection(host, propertyInfo, formDataId, isEditable, showCaption: false)), skinConfiguration);
+        }
 
         // TODO V10: Need so see if we can at least return some readonly display (20.09.2024, Roland Bürgi)
         return editor;
@@ -1890,23 +1907,24 @@ public static class EditorExtensions
     /// <param name="property">The collection property to render.</param>
     /// <param name="dataId">The data ID used for data binding.</param>
     /// <param name="isEditable">Whether delete and add controls are shown.</param>
+    /// <param name="showCaption">Whether the section paints its own caption; false where a property skin already paints it.</param>
     private static UiControl BuildCollectionSection(
         LayoutAreaHost host,
         PropertyInfo property,
         string dataId,
-        bool isEditable)
+        bool isEditable,
+        bool showCaption = true)
     {
         var propName = property.Name.ToCamelCase()!;
-        var displayName = GetToggleableDisplayName(property, host);
-
         var stack = Controls.Stack
             .WithWidth("100%")
-            .WithStyle("margin-top: 16px;")
-            .WithView(Controls.Label(displayName)
-                .WithStyle("font-weight: 600; color: var(--neutral-foreground-hint); font-size: 0.875rem; margin-bottom: 8px;"))
-            .WithView((h, _) =>
-                h.Stream.GetDataStream<JsonElement>(dataId)
-                    .Select(data => BuildCollectionChips(h, data, propName, dataId, isEditable)));
+            .WithStyle("margin-top: 16px;");
+        if (showCaption)
+            stack = stack.WithView(Controls.Label(GetToggleableDisplayName(property, host))
+                .WithStyle("font-weight: 600; color: var(--neutral-foreground-hint); font-size: 0.875rem; margin-bottom: 8px;"));
+        stack = stack.WithView((h, _) =>
+            h.Stream.GetDataStream<JsonElement>(dataId)
+                .Select(data => BuildCollectionChips(h, data, propName, dataId, isEditable)));
 
         // Add "+" button when editable
         if (isEditable)
