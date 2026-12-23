@@ -100,9 +100,30 @@ public sealed class QueryProviderStalledException
     public QueryProviderStalledException(
         string providers, TimeSpan budget, string? query, string? userId,
         long? threadPoolPending, int? threadPoolThreads)
-        : base(Compose(providers, budget, query, userId,
-            RequirePair(threadPoolPending, threadPoolThreads), threadPoolThreads))
+        : this(providers, budget, query, userId, threadPoolPending, threadPoolThreads, stage: null)
     {
+    }
+
+    /// <summary>Raises the terminal with the ThreadPool reading and the stage the provider(s) had reached.</summary>
+    /// <param name="providers">Comma-joined names of the providers that had not emitted an Initial.</param>
+    /// <param name="budget">The fan-in's own bound, i.e. the budget that elapsed.</param>
+    /// <param name="query">The query text the fan-in was serving, for attribution.</param>
+    /// <param name="userId">The identity the query ran under, for attribution.</param>
+    /// <param name="threadPoolPending">The ThreadPool's queued work items when the terminal ran, or
+    /// <c>null</c> when it was not read.</param>
+    /// <param name="threadPoolThreads">The ThreadPool's thread count when the terminal ran, or
+    /// <c>null</c> when it was not read.</param>
+    /// <param name="stage">How far the provider(s) had got, or <c>null</c> when none of them reports it.
+    /// 🚨 This exception reaches the caller, so the text must be the same whether or not a row the caller
+    /// may not read exists. The detail belongs in the log.</param>
+    /// <exception cref="ArgumentException">Exactly one of the two readings is given.</exception>
+    public QueryProviderStalledException(
+        string providers, TimeSpan budget, string? query, string? userId,
+        long? threadPoolPending, int? threadPoolThreads, string? stage)
+        : base(Compose(providers, budget, query, userId,
+            RequirePair(threadPoolPending, threadPoolThreads), threadPoolThreads, stage))
+    {
+        Stage = stage;
         Providers = providers;
         Budget = budget;
         Query = query;
@@ -121,7 +142,7 @@ public sealed class QueryProviderStalledException
 
     private static string Compose(
         string providers, TimeSpan budget, string? query, string? userId,
-        long? threadPoolPending, int? threadPoolThreads)
+        long? threadPoolPending, int? threadPoolThreads, string? stage)
     {
         var head = $"Query provider(s) [{providers}] did not emit an Initial within the query fan-in's "
             + FormattableString.Invariant($"{budget.TotalSeconds:0.###}")
@@ -129,7 +150,8 @@ public sealed class QueryProviderStalledException
             + "Initial gates on EVERY provider, so this query has NO snapshot to answer with — it is "
             + "reported as unavailable (retryable) rather than left hanging with no error. This is an "
             + "availability failure, never a permission verdict: a consumer deciding access must fail "
-            + "CLOSED and say it could not establish the answer.";
+            + "CLOSED and say it could not establish the answer."
+            + (stage is null ? "" : $" Stage reached: {stage}; the server log says what was still missing.");
         if (threadPoolPending is not { } pending)
             return head + " Fix the stalled provider; never bump the consumer's timeout.";
         var threads = threadPoolThreads!.Value.ToString(CultureInfo.InvariantCulture);
@@ -160,6 +182,10 @@ public sealed class QueryProviderStalledException
     /// <summary>The fan-in's own bound (<c>MeshOperationOptions.QueryInitialBudget</c>), never a
     /// consumer's.</summary>
     public TimeSpan Budget { get; }
+
+    /// <summary>How far the provider(s) had got when the bound elapsed, in words that say nothing about
+    /// which rows exist; <c>null</c> when none of them reports a stage.</summary>
+    public string? Stage { get; }
 
     /// <summary>The query text the fan-in was serving.</summary>
     public string? Query { get; }

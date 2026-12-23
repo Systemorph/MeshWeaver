@@ -931,6 +931,22 @@ class PublicationSource(NamedTuple):
     set_name: str
 
 
+class SupersededPublication(ProvenanceUnavailable):
+    """The bake's receipt VERIFIES, and says a newer publication of the same framework identity was
+    sealed first. `source` is what the receipt states: the commit and release this run baked.
+
+    A scan for the newest set passes such a run over: the run that overtook it is newer. A freeze,
+    or the build hosts' channel, NAMES the set, and nothing about it is unverified: its images are
+    promoted, its source is stated, and the shelf holds ONE publication per identity, so every
+    set is in this state as soon as the next one bakes. Refusing it turned every
+    MeshWeaver.Plugins run red while the fleet itself ran the set (4.0.16609, 2026-12-23: #16610
+    baked beside it and sealed 25 s earlier)."""
+
+    def __init__(self, message: str, source: PublicationSource):
+        super().__init__(message)
+        self.source = source
+
+
 def receipt_fields(record: str) -> dict[str, str] | None:
     """`key=value` tokens of one final receipt, or None when one is malformed or repeated."""
     fields: dict[str, str] = {}
@@ -945,7 +961,9 @@ def receipt_fields(record: str) -> dict[str, str] | None:
 def receipt_superseded(fields: dict[str, str]) -> bool:
     """A SUPERSEDED no-op: every target already held a NEWER sealed publication, so this bake
     deliberately sealed nothing (publish-bake-bundles.sh, "Not sealing backwards; skipping") and
-    succeeded. Valid — never a red — and never a candidate: this content is live nowhere."""
+    succeeded. Valid — never a red — and never a candidate for "the newest set": the run whose
+    publication overtook it is the newer one. A caller that NAMES this very set still gets it
+    (`SupersededPublication`)."""
     def count(key: str) -> int | None:
         value = fields.get(key, "0")
         return int(value) if re.fullmatch(r"[0-9]+", value) else None
@@ -1051,6 +1069,7 @@ def publication_source(fetch: Fetch, jobs: list[dict], run_number: int,
     Architecture identities may differ, but source and release must agree across every leg.
     """
     sources: set[PublicationSource] = set()
+    superseded: list[int] = []
     for job in jobs:
         if not str(job.get("name", "")).startswith(REQUIRED_JOBS[2][1]):
             continue
@@ -1078,17 +1097,17 @@ def publication_source(fetch: Fetch, jobs: list[dict], run_number: int,
             raise ProvenanceUnavailable(
                 f"platform-bake job {job_id} has an incomplete or inconsistent final publication "
                 f"receipt: {refusal}")
-        if receipt_superseded(fields):
-            raise ProvenanceUnavailable(
-                f"platform-bake job {job_id} sealed nothing: every target already held a NEWER "
-                "publication (superseded) — a valid no-op, and not a candidate set")
         sha = fields["source-sha"]
         release = match_set_name(fields["release"])
         version = release.group(1)
         # The receipt NAMES its release — keep that spelling rather than re-composing it from the
         # line, which cannot tell the withdrawn slip's `3.1.0-ci.<n>` from `3.1.<n>`.
         receipt = PublicationSource(sha, version, canonical_set_name(fields["release"]))
-        receipts[job_id, run_number] = receipt
+        if receipt_superseded(fields):
+            # Not cached: a cached receipt reads as a publication that is a candidate.
+            superseded.append(job_id)
+        else:
+            receipts[job_id, run_number] = receipt
         sources.add(receipt)
     # 🚨 ZERO AND TWO ARE DIFFERENT SENTENCES (#4242). This said "successful platform bakes
     # disagree on source/release (found 0 distinct receipts)" for a run that has NO successful
@@ -1108,6 +1127,11 @@ def publication_source(fetch: Fetch, jobs: list[dict], run_number: int,
             f"successful platform bakes DISAGREE on source/release — {len(sources)} distinct "
             "receipts in one run, where every leg must name the same source and release: "
             + "; ".join(sorted(f"{s.sha[:9]}/{s.set_name}" for s in sources)))
+    if superseded:
+        raise SupersededPublication(
+            f"platform-bake job {', '.join(map(str, superseded))} sealed nothing: every target already "
+            "held a NEWER publication (superseded) — a valid no-op, and not a candidate set",
+            next(iter(sources)))
     return next(iter(sources))
 
 
@@ -2423,6 +2447,9 @@ def choose(fetch: Fetch, resolve: Resolve | None, tester: str, portal: str,
                 # actually matches is ever reached. Under `--verify-source` the set's sha IS the
                 # receipt's, and that is the option's entire definition.
                 freeze_names_this_run = attributed[0] == freeze_value
+            elif isinstance(attribution_error, SupersededPublication):
+                # A superseded bake still states its source, and that statement is the answer.
+                freeze_names_this_run = attribution_error.source.sha == freeze_value
             else:
                 # No receipt could be read, so `head_sha` is the only evidence there is. An
                 # escalation here is still right: the ProvenanceUnavailable arm below says
@@ -2456,6 +2483,14 @@ def choose(fetch: Fetch, resolve: Resolve | None, tester: str, portal: str,
                 # freeze names one set and may never substitute another.
                 if attributed is None and attribution_error is None:
                     attributed, attribution_error = attribution_of(fetch, jobs, number, receipts)
+                if freeze_names_this_run and isinstance(attribution_error, SupersededPublication):
+                    # The caller NAMED this set, so this is that set and not a substitute.
+                    attributed, attribution_error = attribution_error.source, None
+                    log(f"::notice title=The named set's bake was superseded::{label}: "
+                        f"{attributed.set_name} (core {attributed.sha[:9]}) is taken because it was "
+                        "named. A newer publication of the same framework identity was sealed first, so "
+                        "the shelf holds that newer platform content; this set's images and source are "
+                        "its own. A run that names no set passes this one over.")
                 try:
                     if attribution_error is not None:
                         raise attribution_error
@@ -6216,6 +6251,65 @@ def self_test() -> int:
                         _registry(full), tester, portal, freeze="3.0.0-ci.8207",
                         log=logs.append, verify_source=True),
          lambda message: "unverified" in message and "Refusing to substitute" in message)
+    # 🚨 A NAMED SET WHOSE BAKE WAS SUPERSEDED IS THAT SET. The real receipt of core CD #16609's bake
+    # (job 158205256058): the build hosts' channel named 4.0.16609, #16610 had sealed first, and
+    # every MeshWeaver.Plugins run was refused at "Resolve the released platform".
+    overtaken_sha, newer_sha = "151aa54ba08016324ce28db02bdca308a475b6ef", "a044331d822ff7be21e809aa25e0d43e66c24815"
+    overtaken_log = ("2026-12-23T01:37:17Z bake published: identity=c004e001 arch=linux-x64 "
+                     f"source=meshweaver-content source-sha={overtaken_sha} bundles=1 surface=true "
+                     "targets-published=0 targets-converged=0 targets-already=0 targets-superseded=2 "
+                     "release=4.0.16609 release-markers=2 release-surfaces=2\n")
+    overtaken_runs = [_run(16610, newer_sha), _run(16609, B), _run(16606, A)]
+    overtaken_jobs = {1000 + 16610: _jobs_with_bake_id(80010), 1000 + 16609: _jobs_with_bake_id(80009),
+                      1000 + 16606: _jobs_with_bake_id(80006)}
+    overtaken_logs = {80010: _receipt(newer_sha, "4.0.16610"), 80009: overtaken_log,
+                      80006: _receipt(A, "4.0.16606")}
+    overtaken_images = {(image, f"4.0.{n}"): digest for n in (16610, 16609, 16606)
+                        for image, digest in (("mw-plugin-test", D1), ("memex-portal-ai", D2))}
+
+    def overtaken(freeze=None, runs=None, text=None, images=None):
+        logs.clear()
+        base = _fetch_with_logs({**overtaken_logs, **({80009: text} if text else {})},
+                                runs=runs or overtaken_runs, jobs=overtaken_jobs)
+        built = {16610: newer_sha, 16609: overtaken_sha, 16606: A}
+
+        def fetch(path: str):   # each run also carries its promotion record
+            if "/artifacts?name=promotion-record" in path:
+                number = int(path.split("/runs/")[1].split("/")[0]) - 1000
+                return {"total_count": 1, "artifacts": [
+                    {"id": number, "name": "promotion-record", "expired": False}]}
+            if path.endswith("/zip"):
+                number = int(path.rsplit("/", 2)[1])
+                core, release, buffer = built[number], f"4.0.{number}", io.BytesIO()
+                with zipfile.ZipFile(buffer, "w") as zipped:
+                    zipped.writestr("promotion-record.json", json.dumps({
+                        "run_number": number, "core_sha": core, "plugins_sha": C, "short": core[:7],
+                        "plugins_short": C[:7], "key": f"pair-{core[:7]}-p{C[:7]}",
+                        "v_portal": release, "v_plugin": release, "v_migration": release}))
+                return buffer.getvalue()
+            return base(path)
+        return choose(fetch, _registry(overtaken_images if images is None else images), tester, portal,
+                      freeze=freeze, log=logs.append, verify_source=True)
+
+    case("a channel naming a set whose bake was superseded gets THAT set, and the log says so", True,
+         lambda: overtaken("4.0.16609"),
+         lambda c: c.set_name == "4.0.16609" and c.sha == overtaken_sha
+                   and any("::notice title=The named set's bake was superseded" in line for line in logs))
+    case("…by the commit it was built from too, past the newer run", True,
+         lambda: overtaken(overtaken_sha), lambda c: c.set_name == "4.0.16609")
+    case("…never by the run's HEAD, which is not what it built", False,
+         lambda: overtaken(B), lambda message: "matched no" in message)
+    case("the newest-set scan still passes a superseded run over, and says so", True,
+         lambda: overtaken(runs=overtaken_runs[1:]),
+         lambda c: c.set_name == "4.0.16606" and any("skip" in line and "superseded" in line for line in logs))
+    case("a named set whose receipt reached nothing and was NOT superseded stays RED", False,
+         lambda: overtaken("4.0.16609", text=overtaken_log.replace("targets-superseded=2", "targets-superseded=0")),
+         lambda message: "unverified" in message and "Refusing to substitute" in message)
+    case("a superseded receipt naming ANOTHER release stays RED", False,
+         lambda: overtaken("4.0.16609", text=overtaken_log.replace("release=4.0.16609", "release=4.0.16606")),
+         lambda message: "Refusing a different or unverifiable release version" in message)
+    case("a superseded named set whose images are gone stays RED", False,
+         lambda: overtaken("4.0.16609", images={}), lambda message: "Refusing to substitute" in message)
     # …and a freeze BY SHA is matched against the receipt's sha, which is the whole point: the
     # run's head sha is a different value and would match nothing.
     case("a freeze by sha matches the RECEIPT's sha, not the run's head sha", True,

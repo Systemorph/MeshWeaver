@@ -180,6 +180,13 @@ def _(root: Path) -> None:
         code, out, calls, _ = run(root, ["admit", "s", "cr.meshweaver.cloud"], [transient])
         check(code == 1 and "gave no recorded answer" in out and f"HTTP {transient}" in out and len(calls) >= 2,
               f"🚨 admit: a {transient} still there at the bound is RED, never an admission — got {code}, {len(calls)} call(s) {out[-300:]!r}")
+    # MeshWeaver#9985 — no HTTP answer at all (a control roll seen as a hanging call) is the same wait.
+    code, out, calls, _ = run(root, ["admit", "s", "cr.meshweaver.cloud"], ["unreachable", "unreachable", 200])
+    check(code == 0 and len(calls) == 3 and "ADMITTED" in out,
+          f"admit: an unreachable control that comes back is waited out and then admitted — got {code}, {len(calls)} call(s) {out[-300:]!r}")
+    code, out, calls, _ = run(root, ["admit", "s", "cr.meshweaver.cloud"], ["unreachable"])
+    check(code == 1 and "could not be reached" in out and len(calls) >= 2,
+          f"🚨 admit: a control still unreachable at the bound is RED, never an admission — got {code}, {len(calls)} call(s) {out[-300:]!r}")
     # Negative control: a refusal that IS a verdict is not retried.
     code, out, calls, _ = run(root, ["admit", "s", "cr.meshweaver.cloud"], [401, 200])
     check(code == 1 and len(calls) == 1, f"admit: a 401 is a verdict, asked once — got {code}, {len(calls)} call(s)")
@@ -187,8 +194,7 @@ def _(root: Path) -> None:
 
 @scenario("admit: every other answer is RED")
 def _(root: Path) -> None:
-    for plan, needle in (([401], "REFUSED the signature"), ([404], "no /api/registry-maintenance/admission"),
-                         (["unreachable"], "could not be reached")):
+    for plan, needle in (([401], "REFUSED the signature"), ([404], "no /api/registry-maintenance/admission")):
         code, out, _, _ = run(root, ["admit", "s", "cr.meshweaver.cloud"], plan)
         check(code == 1 and needle in out, f"admit: {plan[0]} is RED by name ({needle!r}) — got {code} {out[-300:]!r}")
     code, out, _, _ = run(root, ["admit", "s", "cr.meshweaver.cloud"], [200], secret="wrong-secret")
@@ -341,7 +347,7 @@ if failures:
         print("  ✗ " + f)
     sys.exit(1)
 print("registry-publish-admission self-test: 9 scenarios held (governs reads the record; a free lease admits with the "
-      "documented signed body; a held lease is waited out, and red naming the holder at the bound; 502/503/504 are waited out, then red; 401/404/"
-      "unreachable/no-secret are each red and the last asks nothing; a completion is reported and an unrecorded one "
+      "documented signed body; a held lease is waited out, and red naming the holder at the bound; 502/503/504 and an unreachable control are waited out, then red; 401/404/"
+      "no-secret are each red and the last asks nothing; a completion is reported and an unrecorded one "
       "is a warning; a mirror during a held lease copies nothing; an admitted mirror copies then completes, also on a "
       "failed copy; an ACR-only mirror asks control nothing) — offline, fake curl verifies the HMAC")

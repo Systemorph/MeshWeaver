@@ -55,6 +55,13 @@ public static class PartitionEviction
     /// answer but the log, so one silent process must not hold the caller for long.</summary>
     public static readonly TimeSpan CloseConfirmationBudget = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// How long a process keeps closing hubs of a removed partition that open AFTER it reported. An opening
+    /// that had already read its node when the cached routes were dropped still finishes, a moment later, and
+    /// that hub would live on and serve the deleted page.
+    /// </summary>
+    public static readonly TimeSpan LateOpenWindow = TimeSpan.FromMinutes(2);
+
     /// <summary>Evicts <paramref name="partition"/> from every process. Cold; emits exactly once; never faults.</summary>
     /// <param name="hub">Any hub outside the partition.</param>
     /// <param name="partition">The partition (first path segment).</param>
@@ -65,7 +72,9 @@ public static class PartitionEviction
         this IMessageHub hub, string partition, bool removed, string reason)
         => Observable.Defer(() =>
         {
-            var meshHub = hub.ServiceProvider.GetService<IMessageHub>() ?? hub;
+            // 🚨 Not `GetService<IMessageHub>()`: every hub registers ITSELF under that service, and the caller
+            // is usually a request node's own hub (the uninstall executor), whose collection hosts no page.
+            var meshHub = hub.GetMeshHub();
             var membership = hub.ServiceProvider.GetService<IClusterMembership>();
             var self = ActivationRecycle.ProcessIdentity(meshHub);
             var roster = membership?.AliveMembers;
@@ -169,7 +178,11 @@ public static class PartitionEviction
                 services.GetService<IMeshNodeStreamCache>()?.InvalidatePartition(partition);
             }
 
-            var targets = (services.GetService<HostedHubsCollection>()?.Hubs ?? [])
+            var hosted = services.GetService<HostedHubsCollection>();
+            // Listening BEFORE the scan, so no hub falls between the two.
+            if (removed && hosted is not null)
+                CloseLateOpenings(meshHub, hosted, partition, reason, requestPath);
+            var targets = (hosted?.Hubs ?? [])
                 .Where(h => h.RunLevel != MessageHubRunLevel.Dead)
                 .Select(h => (Hub: h, Path: ActivationRecycle.PathOf(h)))
                 .Where(t => IsAtOrUnder(t.Path, partition))
@@ -187,12 +200,8 @@ public static class PartitionEviction
                 .Where(path => !tombstones.IsRecentlyDeleted(path)).ToImmutableList();
             foreach (var path in marked)
                 tombstones!.MarkDeleted(path);
-            // 🚨 Posted ON the hub, never routed to its address: the store is gone, so the router finds no
-            // node there and refuses the delivery — and the hub would live on.
-            using (services.GetRequiredService<AccessService>().ImpersonateAsSystem())
-                foreach (var (target, _) in running)
-                    target.Post(new DisposeRequest { Reason = ActivationRecycle.SanitizeReason(reason), CascadedFrom = requestPath },
-                        o => o.WithTarget(target.Address));
+            foreach (var (target, _) in running)
+                Close(target, services, reason, requestPath);
 
             return targets
                 .Select(t => t.Hub.DisposalCompleted.Take(1).DefaultIfEmpty(Unit.Default))
@@ -201,6 +210,10 @@ public static class PartitionEviction
                 .LastOrDefaultAsync()
                 .Do(_ =>
                 {
+                    // Again, now that the hubs are down: a read that arrived in between may have cached the
+                    // node from a hub that was still closing.
+                    if (removed)
+                        services.GetService<IMeshNodeStreamCache>()?.InvalidatePartition(partition);
                     if (targets.All(t => t.Hub.RunLevel == MessageHubRunLevel.Dead))
                         foreach (var path in marked)
                             tombstones!.Clear(path);
@@ -228,6 +241,55 @@ public static class PartitionEviction
                 At = DateTimeOffset.UtcNow,
             });
         });
+
+    /// <summary>
+    /// Closes every hub of the removed partition that opens within <see cref="LateOpenWindow"/>. Only when the
+    /// partition's root is NOT stored: one created again under the same name opens its hubs normally.
+    /// </summary>
+    private static void CloseLateOpenings(
+        IMessageHub meshHub, HostedHubsCollection hosted, string partition, string reason, string? requestPath)
+    {
+        var services = meshHub.ServiceProvider;
+        var access = services.GetRequiredService<AccessService>();
+        var logger = services.GetService<ILoggerFactory>()?.CreateLogger(typeof(PartitionEviction));
+        hosted.HubAdded
+            .Select(opened => (Hub: opened, Path: ActivationRecycle.PathOf(opened)))
+            .Where(t => IsAtOrUnder(t.Path, partition))
+            // The collection announces a hub from its constructor and again once it is built.
+            .Distinct(t => t.Hub)
+            .TakeUntil(Observable.Timer(LateOpenWindow, Scheduler.Default))
+            .TakeUntil(meshHub.DisposalCompleted)
+            .SelectMany(t => access.RunAsSystem(() => meshHub.ReadStoredNodes([partition]).Take(1))
+                .Select(stored => stored.IsEmpty)
+                // Unknown is closed: a hub closed by mistake opens again on the next visit, one left open by
+                // mistake serves deleted content.
+                .Catch((Exception ex) =>
+                {
+                    logger?.LogWarning(ex,
+                        "[PartitionEviction] could not tell whether '{Partition}' is stored again; closing the hub of '{Path}'",
+                        partition, t.Path);
+                    return Observable.Return(true);
+                })
+                .Where(gone => gone)
+                .Select(_ => t))
+            .Subscribe(
+                t =>
+                {
+                    logger?.LogInformation(
+                        "[PartitionEviction] closing the hub of '{Path}': it opened after its partition was removed", t.Path);
+                    Close(t.Hub, services, reason, requestPath);
+                },
+                ex => logger?.LogError(ex, "[PartitionEviction] stopped watching for late openings under '{Partition}'", partition));
+    }
+
+    // 🚨 Posted ON the hub, never routed to its address: the store is gone, so the router finds no node there
+    // and refuses the delivery — and the hub would live on.
+    private static void Close(IMessageHub target, IServiceProvider services, string reason, string? requestPath)
+    {
+        using (services.GetRequiredService<AccessService>().ImpersonateAsSystem())
+            target.Post(new DisposeRequest { Reason = ActivationRecycle.SanitizeReason(reason), CascadedFrom = requestPath },
+                o => o.WithTarget(target.Address));
+    }
 
     /// <summary>Whether <paramref name="path"/> is the partition's root or a node inside it. Pure.</summary>
     internal static bool IsAtOrUnder(string path, string partition) =>

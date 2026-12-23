@@ -202,6 +202,31 @@ It forces the interleaving with a joined helper thread, so the result does not d
 the old code it fails because the second run's subscription is disposed, and its negative control, a
 third trigger, never starts a run.
 
+## The Initial is delivered alone
+
+**A provider emits its Initial first and opens its live route second.** `StorageAdapterMeshQueryProvider`
+did it the other way round. A write that landed between the two was re-queried at once on another thread,
+and its `Added` started while the first thread was still inside `OnNext(Initial)`.
+
+Rx does not allow two `OnNext` calls at a time, and the merge above every provider is where it costs a
+row: `MeshQuery` wraps each provider in `RetryTransientConnect`, and Rx's `RetryWhen` **discards** an
+`OnNext` that arrives while another is in progress, with a `Trace` line and nothing else. The provider had
+already recorded the row as delivered, so no later re-query announced it again. A node created in that
+window stayed missing from the live list until that node itself changed. A new query listed it at once.
+
+The measured case is `AgentListOneChainTest.OneChain_RacingACreate_NeverRegressesFromHasToLacks` in
+MeshWeaver.Plugins, which failed now and then on CI because one agent of fifteen was not listed within
+30 s. No trace of a failing CI run exists, so that match is inferred from the signature. Load alone did not reproduce it in 50,000 creates. Random pauses of up to 25 ms at the hand-off
+points did, and the traces that were read show one order: the re-query answers with the new row before the
+Initial has been handed over, and the `Added` never reaches the fold.
+
+Now a notification that arrives while the Initial is being handed over waits in the backlog, like one that
+arrives during the first read, and the backlog is drained through the one re-query pipeline afterwards.
+The Postgres providers have worked this way since the review of MeshWeaver.Plugins#4662.
+
+`LiveQueryInitialIsDeliveredAloneTest` (MeshWeaver.Hosting.Test) writes a row from inside the Initial's
+handler, so the write is in the window without any timing. Without the fix the row never arrives.
+
 ## What this does not claim
 
 - That this race is the only way a fold input can go stale. The Education evidence fits it: the

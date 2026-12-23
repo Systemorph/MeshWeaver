@@ -125,6 +125,7 @@ import json
 import os
 import shlex
 import re
+import socket
 import sys
 import tempfile
 import textwrap
@@ -2024,6 +2025,11 @@ def redact_private_prose(value, key: str | None = None):
     return value
 ROSTER_STATES = {"live", "not-installed", "retired"}
 INSTANCE_PROBE_TIMEOUT = 25
+# An installation that is being rolled can miss ONE read of `/api/version`, and one missed read used to
+# red the whole nightly run (MeshWeaver#9976). So a read that got no verdict is asked again, spaced to
+# outlast a pod switch. Bounded: an installation that stays silent is still a refusal.
+INSTANCE_PROBE_ATTEMPTS = 3
+INSTANCE_PROBE_PAUSE = 10.0
 VERSION_ROUTE = "/api/version"
 
 # 🚨 WHERE A HOSTED RUNNER REACHES AN INSTALLATION WHOSE HOST HAS NO PUBLIC ROUTE (owner, 2026-11-30:
@@ -2449,6 +2455,21 @@ def _gate_headers(url: str) -> dict:
         return {}
 
 
+def is_transient_probe_failure(exc: Exception) -> bool:
+    """Did this read of `/api/version` end WITHOUT a verdict, so that asking again can change it?
+
+    A timeout, a reset connection, a status in `REGISTRY_TRANSIENT_STATUSES` (429, 500, 502,
+    503, 504) and a resolver that failed to answer are not verdicts. A
+    name that does not exist is one (the zone answered), and so are any other HTTP status and a body
+    that is not JSON."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in REGISTRY_TRANSIENT_STATUSES
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(cause, socket.gaierror):
+        return cause.errno == socket.EAI_AGAIN
+    return isinstance(cause, OSError)
+
+
 def probe_running_commit(host: str) -> tuple[str | None, str | None, str]:
     """(commit, version, error) from the installation's own `/api/version`.
 
@@ -2456,14 +2477,26 @@ def probe_running_commit(host: str) -> tuple[str | None, str | None, str]:
     instance's own answer rather than the cluster's or the record's: the overlay is what an
     instance SHOULD run and this is what it DOES. A non-answer is an error, never a zero."""
     url = f"{reach_base(host)}{VERSION_ROUTE}"
-    request = urllib.request.Request(url, headers={"User-Agent": "lock-pinned-digests", **_gate_headers(url)})
-    try:
-        with urllib.request.urlopen(request, timeout=INSTANCE_PROBE_TIMEOUT) as response:
-            if response.status != 200:
-                return None, None, f"{url} answered HTTP {response.status}"
-            payload = json.loads(response.read().decode("utf-8", "replace"))
-    except Exception as exc:                                  # noqa: BLE001 — every failure is one
-        return None, None, f"{url} could not be read: {type(exc).__name__}: {exc}"
+    for attempt in range(1, INSTANCE_PROBE_ATTEMPTS + 1):
+        # The headers are asked for per attempt: the gate's token is short-lived.
+        request = urllib.request.Request(url, headers={"User-Agent": "lock-pinned-digests",
+                                                       **_gate_headers(url)})
+        try:
+            with urllib.request.urlopen(request, timeout=INSTANCE_PROBE_TIMEOUT) as response:
+                if response.status != 200:
+                    return None, None, f"{url} answered HTTP {response.status}"
+                payload = json.loads(response.read().decode("utf-8", "replace"))
+            break
+        except Exception as exc:                              # noqa: BLE001 — every failure is one
+            error = f"{url} could not be read: {type(exc).__name__}: {exc}"
+            if not is_transient_probe_failure(exc):
+                return None, None, error
+        if attempt == INSTANCE_PROBE_ATTEMPTS:
+            return None, None, f"{error} ({attempt} attempts)"
+        time.sleep(INSTANCE_PROBE_PAUSE * attempt)
+    if not isinstance(payload, dict):
+        return None, None, (f"{url} answered JSON that is not an object ({type(payload).__name__}). "
+                            "The route is the contract this axis reads; a changed shape is a refusal.")
     commit = str(payload.get("commit", "")).strip()
     version = str(payload.get("version", "")).strip() or None
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -7352,6 +7385,50 @@ whisper:
           f"ARM 22: an installation that did not answer did not red, naming it: {plan.blockers}")
     check(not plan.inventory_complete,
           "ARM 22: an installation that did not answer still reported a COMPLETE inventory")
+
+    # ── ARM 22b (MeshWeaver#9976): one missed read is asked again; a silent installation still reds ──
+    def _probe_9976(*answers):
+        """Drive the REAL probe over scripted answers (an exception, or a JSON payload); the last one
+        repeats. Returns (result, number of reads)."""
+        reads: list[int] = []
+
+        class _Response(io.BytesIO):
+            status = 200
+
+        def _urlopen(_request, timeout=None):
+            answer = answers[min(len(reads), len(answers) - 1)]
+            reads.append(1)
+            if isinstance(answer, Exception):
+                raise answer
+            return _Response(json.dumps(answer).encode())
+
+        saved_urlopen, saved_sleep = urllib.request.urlopen, time.sleep
+        urllib.request.urlopen, time.sleep = _urlopen, lambda _seconds: None
+        try:
+            return probe_running_commit("portal.example.com"), len(reads)
+        finally:
+            urllib.request.urlopen, time.sleep = saved_urlopen, saved_sleep
+
+    _running_9976 = {"commit": RUNNING_COMMIT, "version": "4.0.0"}
+
+    def _http_9976(code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError("https://portal.example.com", code, "x", None, None)
+
+    for _missed in (TimeoutError("The read operation timed out"), ConnectionResetError("reset"),
+                    *(_http_9976(code) for code in (429, 500, 502, 503, 504)),
+                    urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "try again"))):
+        (_commit, _, _error), _reads = _probe_9976(_missed, _running_9976)
+        check(_commit == RUNNING_COMMIT and not _error and _reads == 2,
+              f"ARM 22b: one missed read ({_missed!r}) was final: {_error}, {_reads} read(s)")
+    (_commit, _, _error), _reads = _probe_9976(TimeoutError("timed out"))
+    check(_commit is None and "could not be read" in _error and _reads == INSTANCE_PROBE_ATTEMPTS,
+          f"ARM 22b: an installation that stayed silent did not end in an error after "
+          f"{INSTANCE_PROBE_ATTEMPTS} reads: {_commit}, {_error!r}, {_reads} read(s)")
+    for _verdict in (urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, "not known")),
+                     _http_9976(404), _http_9976(501), [], None, "maintenance"):
+        (_commit, _, _error), _reads = _probe_9976(_verdict, _running_9976)
+        check(_commit is None and bool(_error) and _reads == 1,
+              f"ARM 22b: a verdict ({_verdict!r}) was asked again: {_error!r}, {_reads} read(s)")
 
     # ── ARM 23: an incomplete inventory REFUSES the unlock arm (the #3859 interlock) ────────────
     stale = _inventory(locked={("memex-portal-ai", PORTAL)})

@@ -361,10 +361,10 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
                 if (Volatile.Read(ref _activeOperations) > 0)
                 {
                     var runBoundTicks = Volatile.Read(ref _runBoundTicks);
-                    if (LongRunningOperationCapExceeded(
+                    if (KeepAliveCapExceeded(
                             Volatile.Read(ref _longRunningStartedTicks),
                             DateTime.UtcNow.Ticks,
-                            runBoundTicks == 0 ? MaxLongRunningOperationDuration.Ticks : runBoundTicks))
+                            runBoundTicks))
                     {
                         // #147: a long-running operation (typically a hung AI stream with no timeout) has
                         // been active past the cap. STOP re-arming DelayDeactivation — let Orleans
@@ -1111,6 +1111,19 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
     /// </summary>
     internal static bool LongRunningOperationCapExceeded(long startedTicks, long nowTicks, long maxDurationTicks)
         => startedTicks != 0 && nowTicks - startedTicks > maxDurationTicks;
+
+    /// <summary>
+    /// Pure decision of ONE keep-alive tick (#9566): the run has outlived the bound it DECLARED -
+    /// <paramref name="runBoundTicks"/>, the field <see cref="HoldActivation"/> writes under the lifetime gate
+    /// through <see cref="RunBoundAfterJoin"/> - or the default cap when none was recorded (0: no run, or no hold
+    /// declared one). The timer hands over the RAW field, so the fall-back to the default lives here, in one place
+    /// a test drives, instead of in an inline expression inside a grain-timer lambda that no test could reach.
+    /// The behaviour is the expression the timer carried before; only its home changed.
+    /// </summary>
+    internal static bool KeepAliveCapExceeded(long startedTicks, long nowTicks, long runBoundTicks)
+        => LongRunningOperationCapExceeded(
+            startedTicks, nowTicks,
+            runBoundTicks == 0 ? MaxLongRunningOperationDuration.Ticks : runBoundTicks);
 
     /// <summary>
     /// Starts a long-running operation scope.

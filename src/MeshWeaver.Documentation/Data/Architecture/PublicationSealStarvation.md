@@ -32,7 +32,7 @@ remedy" turned into a bootstrap deadlock: the thing that plans the roll depended
 it has. Each module is judged alone by the content hash in its `manifest.lock`, a module whose
 declared platform floor is above the running platform is the one per-module decline, and the seal
 decides only whether a NodeType adopts bytes or compiles. What follows is kept as the history of why.
-`/health`'s `publication-seal` entry now also prints every module's last outcome.
+`/health`'s `publication-seal` entry now also counts the modules' last outcomes; the portal's log names them.
 
 ## 0. Under the ladder (policy `platform-backwards-compatibility`)
 
@@ -262,6 +262,7 @@ after its last green build*. `SealedSyncCensus` holds it — the identity, every
 under it (source, producing repository, baked commit, sealed or torn), and every repository the gate
 is currently holding, with the hold reason and how long **this replica** has observed it. The boot
 sweep and every green-build delivery record into it, so the reading is as fresh as the deliveries.
+`/health` prints the counts and since when; the portal's log carries the names and the reasons.
 
 🚨 It is **census-tagged**, so the clean reading prints too. A freeze and a quiet week are both "no
 import happened", and an entry that printed only while unhappy would be byte-identical on the wire

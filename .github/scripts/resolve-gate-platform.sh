@@ -14,8 +14,9 @@
 #              tester as a PROCESS on the runner's .NET and needs no Docker daemon, no registry
 #              credential and no pull.
 #   container  `<volume-root>` does not exist, OR it has a complete tester set paired with a
-#              different valid portal digest. The shard pulls BOTH run-pinned images by digest and
-#              runs the tester in a container. A pair miss needs a Docker-capable runner.
+#              different valid portal digest, OR the refresh has moved PAST the run's set. The shard
+#              pulls BOTH run-pinned images by digest and runs the tester in a container. On a
+#              mounted volume that needs a Docker-capable runner; the lane asserts the daemon.
 #
 # 🚨 A missing, half-written or corrupt set stays RED and names `ci-platform-refresh`; a silent
 # fallback there would hide a dead refresh job. A COMPLETE set with a DIFFERENT valid portal digest
@@ -76,6 +77,15 @@
 # and SAYS so (::notice). Only when NO sealed set of that major is servable does it stay RED. The lane
 # records the set each shard gated in the shard's gate log and the fold REFUSES shards that disagree,
 # so a fan-out whose parts gated different platforms can never report green.
+#
+# 🚨 A SET THE REFRESH MOVED PAST, WHEN THE CALLER'S SET MUST NOT MOVE (MeshWeaver.Plugins, 2026-12-23).
+# Without `--follow-newer` the shard has to gate EXACTLY the set it was handed — its run's bake was
+# compiled against it. A repository that follows its line's build server hands over the set that server
+# runs, and a newer set can seal before the refresh installs that one: no refresh brings it back, so
+# every shard of every run was red (set 4.0.16609, volume newest #16628). GONE with BOTH digests pinned
+# therefore selects the CONTAINER path, by exact digest, with a ::warning. Nothing is substituted, and a
+# dead refresh is not hidden: the class needs a NEWER complete set on the volume, which only a refresh
+# that ran can put there. ARRIVING, AHEAD and an unclassifiable absence stay what they were.
 #
 # WHAT IT DOES NOT DO: it never runs `docker`, never reaches a registry, and never writes to the
 # volume. It is pure enough to be self-tested against synthetic directories, which is the only way
@@ -293,7 +303,7 @@ if [ "${1:-}" = "--self-test" ]; then
   grep -q 'could not be parsed.*truncated' <<<"$o" || fail "an unparsable verdict must be printed whole (got: $o)"
   rm -f "$ahead/retention.json"
 
-  # 5d. OVERTAKEN inside the kept window: the volume holds #8400 and #8600, the caller wants #8547.
+  # 5d. OVERTAKEN inside the kept window, by a caller that pins no portal (so no exact pair to pull): the volume holds #8400 and #8600, the caller wants #8547.
   #     Absent and bracketed ⇒ it was never installed and never will be, so this is RED AT ONCE
   #     even with a generous deadline. The elapsed assertion is what proves the CLASSIFICATION
   #     decided it rather than the clock: remove the early exit and this case waits 600 s.
@@ -301,7 +311,7 @@ if [ "${1:-}" = "--self-test" ]; then
   make_set "$past" "$D3" "$P1" "3.0.0-ci.8400" > /dev/null
   printf '%s\n' "$D2" > "$past/current"
   started=$(date +%s)
-  o="$("$self" --volume-root "$past" --tester-digest "$D1" --portal-digest "$P1" \
+  o="$("$self" --volume-root "$past" --tester-digest "$D1" \
        --set 3.0.0-ci.8547 --wait-seconds 600 2>&1)"; rc=$?
   elapsed=$(( $(date +%s) - started ))
   [ "$rc" -ne 0 ] || fail "an overtaken set must be refused (got: $o)"
@@ -311,7 +321,7 @@ if [ "${1:-}" = "--self-test" ]; then
   # 5e. BELOW the oldest kept ⇒ RED at once, and the message must name BOTH histories (purged /
   #     overtaken) rather than asserting one, and point at the retention issue.
   gone="$tmp/gone"; make_set "$gone" "$D2" "$P1" "3.0.0-ci.8600" > /dev/null
-  o="$("$self" --volume-root "$gone" --tester-digest "$D1" --portal-digest "$P1" \
+  o="$("$self" --volume-root "$gone" --tester-digest "$D1" \
        --set 3.0.0-ci.8001 --wait-seconds 0 2>&1)"; rc=$?
   [ "$rc" -ne 0 ] || fail "a set older than retention must be refused (got: $o)"
   grep -q 'below the OLDEST set kept' <<<"$o" || fail "the retention refusal must name retention (got: $o)"
@@ -341,6 +351,21 @@ number written here goes stale the first time it moves (got: $o)"
     && fail "no refusal may count the sets kept — see above (got: $o)"
   grep -q 'only ever installs the NEWEST' <<<"$o" \
     && fail "the refresh also installs a missing main-passed set — Memex#329 (got: $o)"
+
+  # 5j. The same two absences with BOTH digests pinned ⇒ the container path at once, naming the exact
+  #     pair, exporting no cached path and substituting no set.
+  for where in "$past 3.0.0-ci.8547" "$gone 3.0.0-ci.8001"; do
+    started=$(date +%s)
+    o="$("$self" --volume-root "${where% *}" --tester-digest "$D1" --portal-digest "$P2" \
+         --set "${where##* }" --wait-seconds 600 2>&1)"; rc=$?
+    elapsed=$(( $(date +%s) - started ))
+    [ "$rc" -eq 0 ] && grep -q '^mode=container$' <<<"$o" \
+      || fail "a pinned pair the refresh moved past must take the container path (got: $o)"
+    [ "$elapsed" -le 20 ] || fail "a set that never comes back must not be waited for (${elapsed}s)"
+    grep -q "tester $D1, portal $P2" <<<"$o" || fail "the container path must name the run's exact pair (got: $o)"
+    grep -qE '^(tester_app|portal_app|set|tester_digest)=|^rebased=true$' <<<"$o" \
+      && fail "the container path must export no cached set (got: $o)"
+  done
 
   # 5g. An EMPTY volume with a pinned caller: the refresh has completed no run, which is the same
   #     "has not caught up" family — waited out, then RED naming the empty volume, never retention.
@@ -398,11 +423,12 @@ number written here goes stale the first time it moves (got: $o)"
   #    6c. A set that is NOT overtaken is not rebased: the happy path emits rebased=false.
   o="$("$self" --volume-root "$good" --tester-digest "$D1" --portal-digest "$P1" --set 3.0.0-ci.1 --follow-newer 2>&1)"
   grep -q '^rebased=false$' <<<"$o" || fail "a served set must report rebased=false (got: $o)"
-  #    6d. The version rule: a newer set of ANOTHER MAJOR is not a substitute. Still RED.
+  #    6d. The version rule: a newer set of ANOTHER MAJOR is not a substitute: the exact pair, by container.
   major="$tmp/other-major"; make_set "$major" "$D2" "$P1" "4.0.9000" > /dev/null
   o="$("$self" --volume-root "$major" --tester-digest "$D1" --portal-digest "$P1" \
        --set 3.0.0-ci.8547 --wait-seconds 0 --follow-newer 2>&1)"; rc=$?
-  [ "$rc" -ne 0 ] || fail "a newer set of another major must NOT be substituted (got: $o)"
+  [ "$rc" -eq 0 ] && grep -q '^mode=container$' <<<"$o" \
+    || fail "with only another major newer, the run's OWN pair is pulled (got: $o)"
   grep -q '^rebased=true$' <<<"$o" && fail "no cross-major re-resolution (got: $o)"
   #    6e. Nothing newer is servable (the volume is OLDER than the caller, AHEAD case) ⇒ stays RED.
   older="$tmp/only-older"; make_set "$older" "$D2" "$P1" "3.0.0-ci.8400" > /dev/null
@@ -413,7 +439,19 @@ number written here goes stale the first time it moves (got: $o)"
   #        servable newer set present.
   o="$("$self" --volume-root "$past" --tester-digest "$D1" --portal-digest "$P1" \
        --set 3.0.0-ci.8547 --wait-seconds 0 2>&1)"; rc=$?
-  [ "$rc" -ne 0 ] || fail "a pin (no --follow-newer) must never be re-resolved (got: $o)"
+  grep -q '^rebased=true$' <<<"$o" && fail "a pin (no --follow-newer) must never be re-resolved (got: $o)"
+  grep -q '^mode=container$' <<<"$o" || fail "an overtaken pin must be gated by its exact pair (got: $o)"
+  #    6h. A PIN overtaken WHILE WAITING: the same exact pair by container, within a poll.
+  pin_root="$tmp/pin-overtaken-while-waiting"; make_set "$pin_root" "$D3" "$P1" "3.0.0-ci.8400" > /dev/null
+  ( sleep 4; make_set "$pin_root" "$D2" "$P1" "3.0.0-ci.8600" > /dev/null ) &
+  started=$(date +%s)
+  o="$("$self" --volume-root "$pin_root" --tester-digest "$D1" --portal-digest "$P1" \
+       --set 3.0.0-ci.8547 --wait-seconds 60 2>&1)"; rc=$?
+  elapsed=$(( $(date +%s) - started ))
+  wait
+  [ "$rc" -eq 0 ] && grep -q '^mode=container$' <<<"$o" \
+    || fail "a pin overtaken WHILE WAITING must take the container path (got: $o)"
+  [ "$elapsed" -ge 3 ] && [ "$elapsed" -le 40 ] || fail "6h must wait, then end with the overtaking (${elapsed}s)"
   #    6g. THE MANUFACTURING#158 SHAPE: the shard is WAITING for set #8547 (AHEAD of the volume's
   #        #8400), and a refresh installs the NEWER #8600 instead. It must re-resolve to #8600 within
   #        a poll, not die "was overtaken".
@@ -429,7 +467,7 @@ number written here goes stale the first time it moves (got: $o)"
     || fail "the waiting shard must end on the newer set (got: $o)"
   [ "$elapsed" -le 40 ] || fail "the re-resolution must end the wait, not run it to the deadline (${elapsed}s)"
 
-  echo "resolve-gate-platform.sh self-test: OK (2 container cases, 2 volume cases, 9 refusals, 3 usage refusals, 7 wait cases, 2 notation cases, 7 follow-newer cases)"
+  echo "resolve-gate-platform.sh self-test: OK (2 container cases, 2 volume cases, 9 refusals, 3 usage refusals, 7 wait cases, 3 overtaken-pin cases, 2 notation cases, 7 follow-newer cases)"
   exit 0
 fi
 
@@ -709,6 +747,19 @@ try_rebase() {
   return 0
 }
 
+# GONE, with the run's exact pair pinned: hand the shard to the container path (see the header). Returns
+# 1 — and prints nothing — unless the caller's set is known to be older than a complete set on the
+# volume and BOTH digests are pinned, so every `die` below stays the answer otherwise.
+container_for_overtaken() {
+  local newest_now="$1"
+  [ -n "$CALLER_RUN" ] && [ -n "$newest_now" ] && [ "$newest_now" -gt "$CALLER_RUN" ] || return 1
+  [ -n "$TESTER_DIGEST" ] && [ -n "$PORTAL_DIGEST" ] || return 1
+  echo "::warning title=Platform set not on the volume::the refresh has moved PAST ${SET_LABEL}tester ${resolved}: the volume's newest set is core CD #$newest_now, and no refresh re-installs this one unless it is the set a subscribed repository's main last passed. This shard gates the SAME set, by exact digest, through the container path: tester ${TESTER_DIGEST}, portal ${PORTAL_DIGEST}. No other set is substituted. The volume holds:$(listing)."
+  emit mode container
+  emit rebased false
+  exit 0
+}
+
 SET_LABEL="${CALLER_SET:+set $CALLER_SET (core CD #$CALLER_RUN), }"
 NO_PULL="🚨 This shard does NOT fall back to 'docker pull': a gate that quietly reached the registry would hide a dead refresh job for as long as the registry answers."
 NOT_THE_DIGEST="Do NOT bump the caller's image-digest/platform-image-digest: this run resolved a set that exists and is sealed, and the pin is right."
@@ -744,6 +795,7 @@ if ! set_is_complete; then
   fi
 
   if [ "$reason" = gone ]; then
+    container_for_overtaken "$newest" || true
     oldest="$(oldest_installed)"
     # 🚨 BELOW THE OLDEST KEPT IS GENUINELY AMBIGUOUS and the message says so rather than picking
     # one. The volume cannot tell "installed once, then purged" from "never installed, because a
@@ -778,6 +830,7 @@ if ! set_is_complete; then
     if [ -z "$flight" ] && [ ! -d "$SET_DIR" ] && [ -n "$CALLER_RUN" ] && [ -n "$newest" ] \
        && [ "$newest" -gt "$CALLER_RUN" ]; then
       if try_rebase; then break; fi
+      container_for_overtaken "$newest" || true
       die "while this shard waited ${waited}s for ${SET_LABEL}tester ${resolved}, $REFRESH_JOB installed core CD #$newest instead — #$CALLER_RUN was overtaken. $KEPT $REMEDY $RERUN $NOT_THE_DIGEST The volume holds:$(listing). $NO_PULL"
     fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
