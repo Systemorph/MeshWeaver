@@ -161,11 +161,13 @@ public class ARemovedPartitionIsGoneOnEveryReplicaTest(ARemovedPartitionIsGoneOn
         var partition = "late" + Guid.NewGuid().ToString("N")[..8];
         var outcome = await AsSystem(0, () => Mesh(0).TearDownPartition(partition, "test: the package is uninstalled"))
             .FirstAsync().Timeout(TestTimeouts.CrossSilo).Await(ct);
-        outcome.Eviction!.Unconfirmed.Should().BeEmpty();
+        Assert.NotNull(outcome.Eviction);
+        outcome.Eviction.Unconfirmed.Should().BeEmpty();
 
         foreach (var silo in new[] { 0, 1 })
         {
-            var late = Mesh(silo).GetHostedHub(new Address(partition), c => c)!;
+            var late = Mesh(silo).GetHostedHub(new Address(partition), c => c);
+            Assert.NotNull(late);
             await late.DisposalCompleted.Take(1).DefaultIfEmpty().Timeout(TestTimeouts.CrossSilo).Await(ct);
             LiveUnder(silo, partition).Should().BeEmpty($"the late hub on silo {silo} was closed");
         }
@@ -174,7 +176,9 @@ public class ARemovedPartitionIsGoneOnEveryReplicaTest(ARemovedPartitionIsGoneOn
                 new MeshNode(partition) { Name = "Created again", NodeType = "Markdown", State = MeshNodeState.Active },
                 Mesh(0).JsonSerializerOptions))
             .Should().Within(TestTimeouts.Convergence).Emit("the partition is stored again", ct);
-        var again = Mesh(1).GetHostedHub(new Address(partition), c => c)!;
+        var again = Mesh(1).GetHostedHub(new Address(partition), c => c);
+        Assert.NotNull(again);
+        // Not a wait for the row (both silos read one store): time for the watcher to close the hub wrongly.
         await Observable.Timer(TimeSpan.FromSeconds(1)).Await(ct);
         again.RunLevel.Should().Be(MessageHubRunLevel.Started, "a partition created again opens its hubs normally");
     }

@@ -237,8 +237,8 @@ public static class PartitionEviction
         });
 
     /// <summary>
-    /// Closes every hub of the removed partition that opens within <see cref="LateOpenWindow"/>. Only when its
-    /// node is NOT stored: a partition created again under the same name opens its hubs normally.
+    /// Closes every hub of the removed partition that opens within <see cref="LateOpenWindow"/>. Only when the
+    /// partition's root is NOT stored: one created again under the same name opens its hubs normally.
     /// </summary>
     private static void CloseLateOpenings(
         IMessageHub meshHub, HostedHubsCollection hosted, string partition, string reason, string? requestPath)
@@ -253,15 +253,19 @@ public static class PartitionEviction
             .Distinct(t => t.Hub)
             .TakeUntil(Observable.Timer(LateOpenWindow, Scheduler.Default))
             .TakeUntil(meshHub.DisposalCompleted)
-            .SelectMany(t => access.RunAsSystem(() => meshHub.ReadStoredNodes([t.Path]).Take(1))
-                .Where(stored => stored.IsEmpty)
-                .Select(_ => t)
+            .SelectMany(t => access.RunAsSystem(() => meshHub.ReadStoredNodes([partition]).Take(1))
+                .Select(stored => stored.IsEmpty)
+                // Unknown is closed: a hub closed by mistake opens again on the next visit, one left open by
+                // mistake serves deleted content.
                 .Catch((Exception ex) =>
                 {
                     logger?.LogWarning(ex,
-                        "[PartitionEviction] could not tell whether '{Path}' is stored again; its hub stays open", t.Path);
-                    return Observable.Empty<(IMessageHub Hub, string Path)>();
-                }))
+                        "[PartitionEviction] could not tell whether '{Partition}' is stored again; closing the hub of '{Path}'",
+                        partition, t.Path);
+                    return Observable.Return(true);
+                })
+                .Where(gone => gone)
+                .Select(_ => t))
             .Subscribe(
                 t =>
                 {
