@@ -55,8 +55,12 @@ flowchart TB
   in only the ingress namespace and lets out only DNS and HTTPS (issuer, DERP map). Chart:
   MeshWeaver.Deploy `deploy/headscale`.
 - **Client.** The stock Tailscale app or daemon on every device, pointed at the estate's server
-  (`--login-server`, or the `LoginURL` MDM policy). For Headscale 0.29.7 the minimum is v1.80.0, and
-  v1.104.4 or newer is recommended.
+  (`--login-server`, or the `LoginURL` MDM policy). For Headscale 0.29.9 the minimum is v1.80.0.
+  Two clients on v1.106 or newer use a hybrid post-quantum handshake (X25519 + ML-KEM-768) by themselves;
+  with an older client on either side the pair falls back to the classical one, silently, and no setting
+  refuses that. `tailscale status --verbose` (v1.106.4 or newer) marks a pair `hybrid-pq`. Upgrade the
+  server before any client: under Headscale older than 0.29.8 a v1.106 client and an older one cannot
+  connect at all.
 - **Addresses and names.** Each machine gets an address in `100.64.0.0/10` and a MagicDNS name
   `<machine>.<base-domain>`. The base domain is private and is never a public zone. A public name such
   as `<mac>.<public-domain>` is a different thing: an ingress host served through the bridge (§4).
