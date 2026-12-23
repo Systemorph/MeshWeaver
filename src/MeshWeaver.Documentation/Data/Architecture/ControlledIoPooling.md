@@ -816,6 +816,16 @@ first-in-process script-reference build, on the Compile pool) on the strength of
   (`Mismatched dac … expected: 0.0`). There the match is proven by location instead: the dump is of
   this process, so the runtime it names must be loaded from the directory the pinned DAC sits in, and
   any other directory is refused. Where the dump does carry the version, ClrMD's own check stands.
+  A thread that is RUNNING, not waiting, can be inside a native leaf that records no transition frame: a
+  runtime helper (`Thread.SpinWait`) or a call that skips the GC transition (a clock read). The runtime's
+  stack walk cannot leave such a leaf, and the report then read `at DebuggerU2MCatchHandlerFrame` and named
+  no method (24 of 24 captures of two such threads on Linux arm64). The registers and the stack memory are
+  in the same dump, so where the walk names no managed method the frames are read from the thread's frame
+  pointers. The dump also lacks the runtime's record of a compiled method its own writer did not walk
+  through, so a return address the dump cannot name is looked up in the running process's memory, through
+  the same pinned DAC and with nothing suspended (`LiveMethodNames`). Such a stack carries a line saying
+  it was read this way: native frames are left out, and the innermost managed caller can be missing. When
+  that fails too, the report says no managed method could be read. Pinned by `RunningThreadStackTest`.
   A thread that EXITS while the dump is taken voids that dump, never the capture: on Linux createdump
   lists the process's threads, attaches to each and then reads each one's `/proc/<tid>/status`, and a
   thread that was already exiting when it attached is gone by then — createdump then fails the WHOLE

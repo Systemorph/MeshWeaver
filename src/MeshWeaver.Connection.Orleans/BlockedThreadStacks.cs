@@ -189,10 +189,10 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
     /// </summary>
     /// <param name="managedThreadIds">The managed thread ids whose stacks are wanted.</param>
     public IReadOnlyDictionary<int, string> Capture(IReadOnlyCollection<int> managedThreadIds)
-        => Read(runtime => (IReadOnlyDictionary<int, string>)managedThreadIds.Distinct().ToDictionary(
+        => Read((runtime, live) => (IReadOnlyDictionary<int, string>)managedThreadIds.Distinct().ToDictionary(
             id => id,
             id => runtime.Threads.FirstOrDefault(t => t.ManagedThreadId == id) is { } thread
-                ? Format(thread)
+                ? Format(thread, live)
                 : "(no such thread in the dump — the leaf returned, or its thread ended, after the join expired)"));
 
     /// <summary>
@@ -221,20 +221,22 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
     {
         var self = Environment.CurrentManagedThreadId;
         var shown = Math.Clamp(maxFrames, 1, MaxStallFrames);
-        return Read(runtime =>
+        return Read((runtime, live) =>
         {
             // The WALK is bounded here, not only the rendering: Frames stops the stack enumeration
             // after MaxStallFrames, so a corrupt, looping walk ends.
             var threads = runtime.Threads
                 .Where(thread => thread.IsAlive && thread.ManagedThreadId != self)
-                .Select(thread => (thread, frames: Frames(thread, MaxStallFrames)))
+                .Select(thread => (thread, stack: Walk(thread, MaxStallFrames, live)))
+                .Select(t => (t.thread, frames: t.stack.Frames, t.stack.Note))
                 .Where(t => t.frames.Count > 0)
                 .ToArray();
-            bool IsWorker((ClrThread thread, IReadOnlyList<string> frames) t) =>
+            bool IsWorker((ClrThread thread, IReadOnlyList<string> frames, string? note) t) =>
                 t.thread.State.HasFlag(ClrThreadState.TS_TPWorkerThread)
                 || t.frames.Any(frame => frame.Contains(PoolWorkerLoop, StringComparison.Ordinal));
-            string Render((ClrThread thread, IReadOnlyList<string> frames) t) =>
-                string.Join(Environment.NewLine, t.frames.Take(shown).Select(frame => "at " + frame));
+            string Render((ClrThread thread, IReadOnlyList<string> frames, string? note) t) =>
+                string.Join(Environment.NewLine, t.frames.Take(shown).Select(frame => "at " + frame)
+                    .Concat(t.note is null ? [] : [t.note]));
             return new ThreadPoolStacks(
                 threads.Where(IsWorker).Select(Render).ToArray(),
                 threads.Where(t => !IsWorker(t)).Select(Render).ToArray());
@@ -258,7 +260,10 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
     /// <typeparam name="T">What the read produces.</typeparam>
     /// <param name="read">Reads the dump's runtime; it must not keep the runtime past its return.</param>
     /// <returns>What <paramref name="read"/> produced.</returns>
-    internal T Read<T>(Func<ClrRuntime, T> read)
+    internal T Read<T>(Func<ClrRuntime, T> read) => Read((runtime, _) => read(runtime));
+
+    /// <summary>As <see cref="Read{T}(Func{ClrRuntime, T})"/>, with the names the dump itself may lack.</summary>
+    private T Read<T>(Func<ClrRuntime, LiveMethodNames, T> read)
     {
         // Pinned FIRST, and nothing is dumped without it: see PinDac.
         PinDac();
@@ -274,7 +279,8 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
             // (a symbol server, a file locator) that the pin does not hold and its unload would then
             // pull out from under every thread that ran it.
             using var runtime = CreateRuntime(target.ClrVersions[0]);
-            return read(runtime);
+            using var live = new LiveMethodNames(target.DataReader, CreateRuntime);
+            return read(runtime, live);
         }
         finally
         {
@@ -501,11 +507,138 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
         stream.Position = offset;
     }
 
-    private static IReadOnlyList<string> Frames(ClrThread thread, int max) =>
-        thread.EnumerateStackTrace()
-            .Select(RenderFrame)
-            .Take(max)
-            .ToArray();
+    /// <summary>
+    /// The frames of one thread, innermost first, and — when they are not the runtime's own walk — what a
+    /// reader has to know about them.
+    ///
+    /// <para>🚨 <b>A RUNNING thread can have no walkable stack.</b> The runtime's walk leaves native code
+    /// through the transition frame a P/Invoke records. Some native leaves record none: a runtime helper
+    /// (<c>Thread.SpinWait</c>), or a call marked <c>SuppressGCTransition</c> (a clock read). A thread caught
+    /// inside one is read as its base <c>DebuggerU2MCatchHandlerFrame</c> alone, and the capture named no
+    /// method at all. Measured: 24 of 24 captures of threads in those two states on Linux, and the CI shard
+    /// that caught a <c>SpinWait.SpinUntil</c> there once. The registers and the stack memory are in the same
+    /// dump, so where the walk names no managed method the frames are read from the frame pointers.</para>
+    /// </summary>
+    /// <param name="thread">The thread.</param>
+    /// <param name="max">How many frames are read at most.</param>
+    /// <param name="live">Names the methods the dump has no record of.</param>
+    private static (IReadOnlyList<string> Frames, string? Note) Walk(ClrThread thread, int max, LiveMethodNames live)
+    {
+        var walked = thread.EnumerateStackTrace().Take(max).ToArray();
+        // No frame at all is a thread that is not in managed code; a method is a walk that worked.
+        if (walked.Length == 0 || walked.Any(frame => frame.Kind == ClrStackFrameKind.ManagedMethod))
+            return (walked.Select(RenderFrame).ToArray(), null);
+        var recovered = FramesFromFramePointers(thread, max, live);
+        var lookup = live.Failure is { } failure
+            ? $"{Environment.NewLine}   (the running process could not be asked for the names the dump lacks: {failure})"
+            : "";
+        return recovered.Count > 0
+            ? (recovered, RecoveredNote + lookup)
+            : (walked.Select(RenderFrame).ToArray(), UnwalkableNote + lookup);
+    }
+
+    /// <summary>Printed under frames read from the frame pointers.</summary>
+    internal const string RecoveredNote =
+        "(read from the thread's frame pointers: it was running native code the runtime's walk cannot leave; "
+        + "native frames are left out, and the innermost managed caller can be missing)";
+
+    /// <summary>Printed when neither the walk nor the frame pointers named a managed method.</summary>
+    internal const string UnwalkableNote =
+        "(no managed method could be read: the thread is in native code the runtime's walk cannot leave, "
+        + "and its frame pointers lead to none)";
+
+    /// <summary>The managed frames <paramref name="thread"/>'s registers and stack memory lead to.</summary>
+    private static IReadOnlyList<string> FramesFromFramePointers(ClrThread thread, int max, LiveMethodNames live)
+    {
+        var runtime = thread.Runtime;
+        var reader = runtime.DataTarget.DataReader;
+        // Where the thread context keeps the registers, and the CONTEXT_FULL flags that ask for them
+        // (winnt.h's CONTEXT, which the runtime uses on every OS).
+        var layout = reader.Architecture switch
+        {
+            Architecture.X64 => (Size: 1232, Flags: 0x10000Bu, StackPointer: 0x98, FramePointer: 0xA0, Link: -1),
+            Architecture.Arm64 => (Size: 912, Flags: 0x400007u, StackPointer: 0x100, FramePointer: 0xF0, Link: 0xF8),
+            _ => default,
+        };
+        if (layout.Size == 0)
+            return [];
+        var context = new byte[layout.Size];
+        if (!reader.GetThreadContext(thread.OSThreadId, layout.Flags, context))
+            return [];
+        ulong Register(int offset) => BitConverter.ToUInt64(context, offset);
+        return FramesFromFramePointers(
+            Register(layout.StackPointer),
+            Register(layout.FramePointer),
+            layout.Link < 0 ? 0 : Register(layout.Link),
+            address => reader.ReadPointer(address, out var value) ? value : null,
+            // A return address is the instruction AFTER the call, which can be past the method's end.
+            returnAddress => returnAddress == 0
+                ? null
+                : runtime.GetMethodByInstructionPointer(returnAddress - 1)?.Signature ?? live.At(returnAddress - 1),
+            max);
+    }
+
+    /// <summary>How many words above the stack pointer are searched for a frame record when the chain is broken.</summary>
+    internal const int MaxScannedWords = 8192;
+
+    /// <summary>
+    /// The managed methods a chain of frame records leads to, innermost first. A record is the caller's
+    /// frame pointer followed by the return address, the shape managed code and the runtime both keep on x64
+    /// and arm64. A native leaf may use the frame-pointer register for something else; the chain then breaks
+    /// at once, and the first record above the stack pointer whose return address is managed starts it
+    /// instead. A chain that ENDS (a zero frame pointer) is whole, and nothing is searched: a leftover record
+    /// in a native frame must not be reported as a stack.
+    /// </summary>
+    /// <param name="stackPointer">The thread's stack pointer.</param>
+    /// <param name="framePointer">The thread's frame-pointer register.</param>
+    /// <param name="link">The return address held in a register (arm64), or 0.</param>
+    /// <param name="read">The word at an address, or <c>null</c> when the dump does not hold it.</param>
+    /// <param name="method">The managed method a return address is in, or <c>null</c>.</param>
+    /// <param name="max">How many frames are read at most, native ones included.</param>
+    internal static IReadOnlyList<string> FramesFromFramePointers(
+        ulong stackPointer, ulong framePointer, ulong link,
+        Func<ulong, ulong?> read, Func<ulong, string?> method, int max)
+    {
+        const ulong word = 8;
+        // The return address of the record the frames start from.
+        var firstReturn = 0UL;
+        (ImmutableList<string> Frames, bool Whole) Follow(ulong record)
+        {
+            firstReturn = read(record + word) ?? 0;
+            var frames = ImmutableList<string>.Empty;
+            for (var i = 0; i < max; i++)
+            {
+                if (record == 0)
+                    return (frames, true);
+                if (record < stackPointer || record % word != 0
+                    || read(record) is not { } next || read(record + word) is not { } returnAddress)
+                    return (frames, false);
+                if (method(returnAddress) is { } name)
+                    frames = frames.Add(name);
+                // The caller's record is always further up the stack; anything else is a corrupt chain.
+                if (next != 0 && next <= record)
+                    return (frames, false);
+                record = next;
+            }
+            return (frames, true);
+        }
+
+        var (found, whole) = Follow(framePointer);
+        for (var i = 0; found.IsEmpty && !whole && i < MaxScannedWords; i++)
+        {
+            var candidate = stackPointer + (ulong)i * word;
+            if (read(candidate) is not { } next)
+                break;
+            if (next > candidate && read(candidate + word) is { } returnAddress && method(returnAddress) is not null)
+                found = Follow(candidate).Frames;
+        }
+
+        // The register still names the innermost caller when the leaf made no call of its own. When the
+        // leaf saved it, the first record holds the same address, and it is not a second frame.
+        return link != 0 && method(link) is { } caller && firstReturn != link
+            ? found.Insert(0, caller).Take(max).ToArray()
+            : found;
+    }
 
     /// <summary>
     /// One frame as the capture prints it: a managed method by its signature, a RUNTIME frame (a
@@ -556,14 +689,15 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
         return clr.CreateRuntime(dac, ignoreMismatch: true);
     }
 
-    private static string Format(ClrThread thread)
+    private static string Format(ClrThread thread, LiveMethodNames live)
     {
-        var frames = Frames(thread, MaxFrames + 1);
+        var (frames, note) = Walk(thread, MaxFrames + 1, live);
         if (frames.Count == 0)
             return "(no managed frame on the thread — it is in native code or between managed calls)";
         var shown = frames.Take(MaxFrames).Select(f => "   at " + f);
         return Environment.NewLine + string.Join(Environment.NewLine, shown)
-               + (frames.Count > MaxFrames ? $"{Environment.NewLine}   … (deeper frames omitted)" : "");
+               + (frames.Count > MaxFrames ? $"{Environment.NewLine}   … (deeper frames omitted)" : "")
+               + (note is null ? "" : $"{Environment.NewLine}   {note}");
     }
 
     /// <summary>
