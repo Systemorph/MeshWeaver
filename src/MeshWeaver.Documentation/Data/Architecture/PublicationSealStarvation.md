@@ -53,7 +53,8 @@ the hold below became unsatisfiable. Publications are now keyed on the platform 
   the hold with both versions — *"sealed at C only by platform P, which is NEWER than the running
   platform R … this source advances when the PLATFORM roll lands, and a platform roll does not wait
   for this seal"* — and the Space's activity carries it as `activity.gitsync.seal.heldNewerPlatform`.
-  An unknown producer (a bundle from before the field) or an unknown running build holds nothing.
+  An unknown producer (a bundle that states none) or an unknown running build holds nothing here; the
+  bytes of an unknown producer are measured member by member when they are adopted.
 
 The shape this settles was measured on the control instance on 2026-09-25: it ran
 `3.0.0-ci.9218`, `Hosting/_GitSync` was Held at `7545d355`, and MeshWeaver.Plugins `1470fbf3` was
