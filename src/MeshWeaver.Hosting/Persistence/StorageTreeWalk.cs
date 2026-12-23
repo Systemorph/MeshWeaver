@@ -27,7 +27,17 @@ internal static class StorageTreeWalk
                 Roots: (IEnumerable<string>)roots,
                 Seed: ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase)
                     .Union(roots)))
-            : storage.ListChildPaths(null).Take(1).Select(level =>
+            : storage.ListChildPaths(null).Take(1)
+                // Per-provider tolerance, the root-level twin of the per-root one below: the partitions
+                // of a provider that cannot be listed are not covered, the others are.
+                .Catch<(IEnumerable<string> NodePaths, IEnumerable<string> DirectoryPaths), ChildListingIncompleteException>(ex =>
+                {
+                    logger?.LogWarning(ex,
+                        "[{Sweep}] the root listing is incomplete; no partition of {Provider} is covered by this sweep",
+                        sweep, ex.Provider);
+                    return Observable.Return<(IEnumerable<string>, IEnumerable<string>)>((ex.NodePaths, ex.DirectoryPaths));
+                })
+                .Select(level =>
             {
                 var nodes = (level.NodePaths ?? []).Where(p => !string.IsNullOrEmpty(p)).ToArray();
                 var directories = (level.DirectoryPaths ?? []).Where(p => !string.IsNullOrEmpty(p));

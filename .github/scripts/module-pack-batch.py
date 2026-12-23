@@ -857,13 +857,18 @@ def self_test(workflow_path: Path | None = None) -> int:
         handover_problems = workflow_entry_handover_problems(workflow)
         check("publish-newest-only reads the WHOLE matrix entry through `entry`, never `get`",
               not handover_problems, "; ".join(handover_problems))
-        floor_problems = workflow_bundle_floor_problems(workflow)
+        # Judged on the lane file of THIS script's own commit, not on `--workflow`: a run freezes its
+        # lane when it is created and may resolve this script later, so a rule the lane gained in
+        # between would red a run that never loaded it.
+        own = Path(__file__).resolve().parents[1] / "workflows" / "node-repo-module-pack.yml"
+        lane = own.read_text(encoding="utf-8") if own.is_file() else workflow
+        floor_problems = workflow_bundle_floor_problems(lane)
         check("a bundle's platform floor is the set it was compiled against", not floor_problems,
               "; ".join(floor_problems))
         check("NEGATIVE CONTROL: a lane that packs the declared floor is caught",
-              bool(workflow_bundle_floor_problems(workflow.replace(FLOOR_IS_BUILT_SET, "", 1))))
+              bool(workflow_bundle_floor_problems(lane.replace(FLOOR_IS_BUILT_SET, "", 1))))
         check("NEGATIVE CONTROL: a floor raised after the fact was recorded is caught",
-              bool(workflow_bundle_floor_problems(workflow.replace(FLOOR_IS_BUILT_SET, "", 1).replace(
+              bool(workflow_bundle_floor_problems(lane.replace(FLOOR_IS_BUILT_SET, "", 1).replace(
                   FLOOR_FACT, FLOOR_FACT + "\n" + FLOOR_IS_BUILT_SET, 1))))
         # `publish-withhold` (per-package publication): the caller withholds packages; the lane
         # must leave exactly their hand-over out and say so on the receipt.

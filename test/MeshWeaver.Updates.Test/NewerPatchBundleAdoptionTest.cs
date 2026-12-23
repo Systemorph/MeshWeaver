@@ -104,14 +104,34 @@ public class NewerPatchBundleAdoptionTest : IDisposable
     [Theory]
     [InlineData("4.0.14099")]
     [InlineData("4.0.14000")]
-    [InlineData(null)]
-    public void AnOlderOrEqualOrUnknownProducer_AdoptsWithoutALinkCheck(string? producer)
+    public void AnOlderOrEqualProducer_AdoptsWithoutALinkCheck(string producer)
     {
         var decision = Decide(VersionStrictness.Family, producer);
 
         Assert.True(decision.Adopts, decision.Reason);
         Assert.False(decision.LinkCheckRequired);
         Assert.False(decision.CrossesFloor);
+    }
+
+    /// <summary>
+    /// 🚨 MeshWeaver#10011 — a producer nobody stated (or stated in a form that cannot be ordered) is
+    /// UNKNOWN, never "older": the bytes adopt only after the member-level measurement, whatever the
+    /// strictness, and the record is stamped with the build they were measured on.
+    /// </summary>
+    [Theory]
+    [InlineData(VersionStrictness.Family, null)]
+    [InlineData(VersionStrictness.Minimum, null)]
+    [InlineData(VersionStrictness.Exact, null)]
+    [InlineData(VersionStrictness.Family, "  ")]
+    [InlineData(VersionStrictness.Family, "not-a-version")]
+    public void AnUnknownProducer_IsNotReadAsOlder_ItsMembersAreMeasured(VersionStrictness strictness, string? producer)
+    {
+        var decision = Decide(strictness, producer);
+
+        Assert.True(decision.Adopts, decision.Reason);
+        Assert.True(decision.LinkCheckRequired, "nothing says these bytes are not from a newer build");
+        Assert.Same(ModuleLinkOptions.WithMembers, PrebuiltAdoptionPolicy.LinkOptionsFor(decision));
+        Assert.Equal(Running, PrebuiltAdoptionPolicy.StampedPlatformVersion(decision, Running, producer));
     }
 
     /// <summary>A different compatibility key (a declared break) is not a floor question: still declined.</summary>
@@ -255,6 +275,17 @@ public class NewerPatchBundleAdoptionTest : IDisposable
         Assert.Empty(Shipped(Producer, "Plugin/Type", File.ReadAllBytes(path)));
     }
 
+    /// <summary>🚨 MeshWeaver#10011, install time: with NO producer stated the same bytes are measured
+    /// and not shipped, and bytes that link still are.</summary>
+    [Fact]
+    public void InstallTime_AnUnstatedProducer_IsMeasured()
+    {
+        Assert.Empty(Shipped(null, "Plugin/Type", NeedsNewerSurface("InstallUnstatedNeedsNewer")));
+
+        var links = Module("InstallUnstatedLinks", "public static class Probe { }");
+        Assert.Single(Shipped(null, "Plugin/Type", File.ReadAllBytes(links)));
+    }
+
     /// <summary>Install time honours Modules:VersionStrictness=Exact like the sweep: the plain floor decline.</summary>
     [Fact]
     public void InstallTime_UnderExact_ANewerPatchBundle_IsDeclinedWhole()
@@ -292,7 +323,21 @@ public class NewerPatchBundleAdoptionTest : IDisposable
         Assert.True(exact.HeldForNewerPlatform);
     }
 
-    private static System.Collections.Generic.List<MetadataReference> References(string? excluding = null) =>
+    /// <summary>Bytes compiled against a "newer" platform: the same assembly and type as the running
+    /// one, with a method (<c>NewInThisBuild</c>) the running build lacks.</summary>
+    internal static byte[] NeedsNewerSurface(string assemblyName)
+    {
+        const string hub = "MeshWeaver.Messaging.Hub";
+        var newerHub = Emit(hub, """
+            [assembly: System.Reflection.AssemblyVersion("4.0.0.0")]
+            namespace MeshWeaver.Reactive { public static class ParallelReadExtensions { public static int NewInThisBuild() => 1; } }
+            """, References(excluding: hub));
+        return Emit(assemblyName, """
+            public static class Probe { public static int Go() => MeshWeaver.Reactive.ParallelReadExtensions.NewInThisBuild(); }
+            """, [.. References(excluding: hub), MetadataReference.CreateFromImage(newerHub)]);
+    }
+
+    internal static System.Collections.Generic.List<MetadataReference> References(string? excluding = null) =>
         [.. CompileReferences.Default.Where(r => r.Display is { } p && p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
             && !string.Equals(Path.GetFileNameWithoutExtension(p), excluding, StringComparison.OrdinalIgnoreCase))];
 
@@ -309,7 +354,7 @@ public class NewerPatchBundleAdoptionTest : IDisposable
         return path;
     }
 
-    private static byte[] Emit(string assemblyName, string source, System.Collections.Generic.IEnumerable<MetadataReference> references)
+    internal static byte[] Emit(string assemblyName, string source, System.Collections.Generic.IEnumerable<MetadataReference> references)
     {
         var compilation = CSharpCompilation.Create(assemblyName, [CSharpSyntaxTree.ParseText(source)], references,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));

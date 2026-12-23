@@ -320,7 +320,10 @@ public sealed class RoutingProxyAdapter : IStorageAdapter
                 : _callerHub
                     .Observe<ListChildPathsResponse>(new ListChildPathsRequest(parentPath), o => o.WithTarget(addr))
                     .Take(1)
-                    .Select(d => ((IEnumerable<string>)d.Message.NodePaths, (IEnumerable<string>)d.Message.DirectoryPaths)));
+                    .SelectMany(d => d.Message.Error != null
+                        ? Observable.Throw<(IEnumerable<string>, IEnumerable<string>)>(
+                            new InvalidOperationException(d.Message.Error))
+                        : Observable.Return(((IEnumerable<string>)d.Message.NodePaths, (IEnumerable<string>)d.Message.DirectoryPaths))));
     }
 
     /// <inheritdoc/>

@@ -152,8 +152,8 @@ public static class BundleWriter
         => WriteCore(destination, plugin, version, frameworkMvid, assemblies, sourceSha, content,
             sourceIncluded, producerPlatformVersion, platformCeiling);
 
-    /// <summary>The pre-floor overload: writes no producer platform version (a consumer reads it as
-    /// "unknown producer = older").</summary>
+    /// <summary>The pre-floor overload: writes no producer platform version (a consumer
+    /// reads it as unknown and measures the bytes before adopting them).</summary>
     /// <param name="destination">Target stream.</param>
     /// <param name="plugin">Plugin / package id.</param>
     /// <param name="version">The package's released version, or null.</param>
