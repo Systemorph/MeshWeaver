@@ -79,14 +79,52 @@ public static class LockFreeRead
     /// </summary>
     /// <param name="path">The published file.</param>
     /// <returns>The text and the write time, or <c>null</c> for "not there".</returns>
+    /// <remarks>
+    /// 🚨 A refusal that says "try again" is tried again (MeshWeaver#10005). With no advisory lock taken,
+    /// <c>EAGAIN</c> is the SMB client's mapping of a throttled or timed-out request: it says nothing
+    /// about the file, and one refused open used to drop a whole module from an activation read. Only that
+    /// error is re-tried, after the pauses in <see cref="RetryDelays"/> (at most 200 ms for one file); an
+    /// absence, a denial or any other fault is answered at once, and a refusal that outlasts the pauses
+    /// is thrown as before. Repeating is safe because the file is published whole and never rewritten.
+    /// </remarks>
     /// <exception cref="LockFreeReadException">The file exists and could not be opened or read; it
     /// names the step that failed.</exception>
     public static (string Text, DateTime WrittenAtUtc)? ReadTextWithWriteTime(string path)
+        => ReadTextWithWriteTime(path, Open, Thread.Sleep);
+
+    /// <summary>The pause before each re-try of a read the volume refused with <c>EAGAIN</c>.</summary>
+    internal static readonly System.Collections.Immutable.ImmutableArray<TimeSpan> RetryDelays =
+        [TimeSpan.FromMilliseconds(50), TimeSpan.FromMilliseconds(150)];
+
+    /// <summary><see cref="ReadTextWithWriteTime(string)"/> over a given open and pause: the seam a test
+    /// uses to refuse an open the way a share does, which no local file system can be made to do.</summary>
+    internal static (string Text, DateTime WrittenAtUtc)? ReadTextWithWriteTime(
+        string path, Func<string, SafeFileHandle> open, Action<TimeSpan> pause)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return ReadOnce(path, open);
+            }
+            catch (LockFreeReadException e) when (attempt < RetryDelays.Length && IsTryAgain(e.ErrorNumber))
+            {
+                pause(RetryDelays[attempt]);
+            }
+        }
+    }
+
+    /// <summary>Whether <paramref name="errorNumber"/> is this platform's <c>EAGAIN</c>.</summary>
+    internal static bool IsTryAgain(int errorNumber) =>
+        OperatingSystem.IsLinux() ? errorNumber == Posix.LinuxEAgain
+        : OperatingSystem.IsMacOS() && errorNumber == Posix.MacEAgain;
+
+    private static (string Text, DateTime WrittenAtUtc)? ReadOnce(string path, Func<string, SafeFileHandle> open)
     {
         SafeFileHandle handle;
         try
         {
-            handle = Open(path);
+            handle = open(path);
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -131,6 +169,9 @@ public static class LockFreeRead
     private static class Posix
     {
         public const int EINTR = 4;
+        // EAGAIN is not the same number on both.
+        public const int LinuxEAgain = 11;
+        public const int MacEAgain = 35;
         private const int EPERM = 1;
         private const int ENOENT = 2;
         private const int EACCES = 13;
