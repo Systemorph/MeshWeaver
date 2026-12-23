@@ -116,7 +116,7 @@ known` (2026-12-23, MeshWeaver#9976). Add a `retired` entry with a `reason` for 
 before its name goes away. A client installation's entry belongs in the `ACR_RETENTION_PRIVATE_ROSTER`
 secret, never in the committed file.
 
-A read of `/api/version` that ends without a verdict (a timeout, a reset, a 429 or 5xx) is asked up to
+A read of `/api/version` that ends without a verdict (a timeout, a reset, a 429, 500, 502, 503 or 504) is asked up to
 three times, because an installation that is being rolled can miss one. A name that does not exist is
 a verdict and is not asked again. An installation that stays silent is still a refusal.
 

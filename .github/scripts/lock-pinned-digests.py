@@ -2458,7 +2458,8 @@ def _gate_headers(url: str) -> dict:
 def is_transient_probe_failure(exc: Exception) -> bool:
     """Did this read of `/api/version` end WITHOUT a verdict, so that asking again can change it?
 
-    A timeout, a reset connection, a 429/5xx and a resolver that failed to answer are not verdicts. A
+    A timeout, a reset connection, a status in `REGISTRY_TRANSIENT_STATUSES` (429, 500, 502,
+    503, 504) and a resolver that failed to answer are not verdicts. A
     name that does not exist is one (the zone answered), and so are any other HTTP status and a body
     that is not JSON."""
     if isinstance(exc, urllib.error.HTTPError):
@@ -2493,6 +2494,9 @@ def probe_running_commit(host: str) -> tuple[str | None, str | None, str]:
         if attempt == INSTANCE_PROBE_ATTEMPTS:
             return None, None, f"{error} ({attempt} attempts)"
         time.sleep(INSTANCE_PROBE_PAUSE * attempt)
+    if not isinstance(payload, dict):
+        return None, None, (f"{url} answered JSON that is not an object ({type(payload).__name__}). "
+                            "The route is the contract this axis reads; a changed shape is a refusal.")
     commit = str(payload.get("commit", "")).strip()
     version = str(payload.get("version", "")).strip() or None
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -7411,7 +7415,7 @@ whisper:
         return urllib.error.HTTPError("https://portal.example.com", code, "x", None, None)
 
     for _missed in (TimeoutError("The read operation timed out"), ConnectionResetError("reset"),
-                    _http_9976(503),
+                    *(_http_9976(code) for code in (429, 500, 502, 503, 504)),
                     urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "try again"))):
         (_commit, _, _error), _reads = _probe_9976(_missed, _running_9976)
         check(_commit == RUNNING_COMMIT and not _error and _reads == 2,
@@ -7421,7 +7425,7 @@ whisper:
           f"ARM 22b: an installation that stayed silent did not end in an error after "
           f"{INSTANCE_PROBE_ATTEMPTS} reads: {_commit}, {_error!r}, {_reads} read(s)")
     for _verdict in (urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, "not known")),
-                     _http_9976(404)):
+                     _http_9976(404), _http_9976(501), [], None, "maintenance"):
         (_commit, _, _error), _reads = _probe_9976(_verdict, _running_9976)
         check(_commit is None and bool(_error) and _reads == 1,
               f"ARM 22b: a verdict ({_verdict!r}) was asked again: {_error!r}, {_reads} read(s)")
