@@ -729,6 +729,30 @@ def workflow_publish_withhold_problems(workflow: str) -> list[str]:
     return problems
 
 
+FLOOR_IS_BUILT_SET = 'if [ -n "${PLATFORM_VERSION:-}" ]; then floor="$PLATFORM_VERSION"; fi\n'
+FLOOR_FACT = 'bk set --module "$MODULE" "version=$version" "floor=$floor"'
+
+
+def workflow_bundle_floor_problems(workflow: str) -> list[str]:
+    """A bundle's floor is the platform set its bytes were COMPILED against, not the older one declared.
+
+    `content.minMeshVersion` names the set an earlier run verified. A run that compiles on a newer image
+    and packs the declared floor tells an instance between the two sets that the bundle is made for it.
+    The raise must come AFTER the satisfiability check (which judges the DECLARED floor) and BEFORE the
+    fact the packer and the manifest inspection both read.
+    """
+    check = workflow.find('--package "$PACKAGE" --floor "$floor" --platform-version "$platform"')
+    raised = workflow.find(FLOOR_IS_BUILT_SET)
+    fact = workflow.find(FLOOR_FACT)
+    if workflow.count(FLOOR_IS_BUILT_SET) != 1 or workflow.count(FLOOR_FACT) != 1:
+        return ["the pack step must raise the bundle's floor to the platform image it compiles against, exactly "
+                f"once (`{FLOOR_IS_BUILT_SET.strip()}`), and record one `floor` fact"]
+    if not 0 <= check < raised < fact:
+        return ["the floor must be raised after the declared floor is checked and before the `floor` fact is "
+                "recorded — otherwise the check judges the raised value, or the bundle carries the declared one"]
+    return []
+
+
 def self_test(workflow_path: Path | None = None) -> int:
     import subprocess
 
@@ -833,6 +857,14 @@ def self_test(workflow_path: Path | None = None) -> int:
         handover_problems = workflow_entry_handover_problems(workflow)
         check("publish-newest-only reads the WHOLE matrix entry through `entry`, never `get`",
               not handover_problems, "; ".join(handover_problems))
+        floor_problems = workflow_bundle_floor_problems(workflow)
+        check("a bundle's platform floor is the set it was compiled against", not floor_problems,
+              "; ".join(floor_problems))
+        check("NEGATIVE CONTROL: a lane that packs the declared floor is caught",
+              bool(workflow_bundle_floor_problems(workflow.replace(FLOOR_IS_BUILT_SET, "", 1))))
+        check("NEGATIVE CONTROL: a floor raised after the fact was recorded is caught",
+              bool(workflow_bundle_floor_problems(workflow.replace(FLOOR_IS_BUILT_SET, "", 1).replace(
+                  FLOOR_FACT, FLOOR_FACT + "\n" + FLOOR_IS_BUILT_SET, 1))))
         # `publish-withhold` (per-package publication): the caller withholds packages; the lane
         # must leave exactly their hand-over out and say so on the receipt.
         withhold_problems = workflow_publish_withhold_problems(workflow)
