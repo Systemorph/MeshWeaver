@@ -64,6 +64,34 @@ public class DisposalWatchdogRegistryTest
         seen.Should().HaveCount(2, "a stall that persists is looked at again every budget");
     }
 
+    /// <summary>
+    /// #9996: a process that spends 83 % of its time paused for garbage collection has little time to turn any pump.
+    /// The budget counts running time, so the pause alone is never a deadlock, and a real stall is still judged.
+    /// </summary>
+    [Fact]
+    public void TimeInWhichTheProcessWasPausedDoesNotCount_AndARealStallIsStillJudged()
+    {
+        var clock = new TestScheduler();
+        var start = clock.Now;
+        var paused = true;
+        var pausedFor = TimeSpan.Zero;
+        var registry = new DisposalWatchdogRegistry(Resolution, Budget, clock,
+            () => pausedFor + (paused ? (clock.Now - start) * 0.83 : TimeSpan.Zero));
+        var judged = 0;
+        registry.Arm(_ => judged++, "hub Dispose() called");
+
+        clock.AdvanceBy(TimeSpan.FromSeconds(40).Ticks);
+        judged.Should().Be(0, "in 40 s at 83 % pause the process ran for less than 7 s");
+
+        clock.AdvanceBy(TimeSpan.FromSeconds(10).Ticks);
+        judged.Should().Be(1, "after 8 s of running time without progress it is a stall");
+
+        pausedFor = (clock.Now - start) * 0.83;
+        paused = false;
+        clock.AdvanceBy(Budget.Ticks + Resolution.Ticks);
+        judged.Should().Be(2, "without pauses the budget is wall-clock time, as before");
+    }
+
     [Fact]
     public void ADisposedWatchIsNeverJudged()
     {
