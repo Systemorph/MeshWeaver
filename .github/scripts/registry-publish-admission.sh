@@ -20,10 +20,11 @@
 #             WAITS, re-asking every MW_REGISTRY_ADMISSION_POLL_SECONDS (60), for at most
 #             MW_REGISTRY_ADMISSION_WAIT_SECONDS (1200, capped at 1800 so the job's 45-minute cut is
 #             never the thing that ends it) — then RED, naming the holder. 503 (the lease store gave
-#             no answer, nothing was recorded) and 502/504 (control did not answer the ingress) are
-#             waited out the same way within the same bound (MeshWeaver#9403) — then RED. Every other
-#             answer is RED by name, and nothing is written: control unreachable, a signature control
-#             refuses, a route that does not exist.
+#             no answer, nothing was recorded), 502/504 (control did not answer the ingress) and no
+#             HTTP answer at all (control unreachable, or silent past the 60 s call bound) are waited
+#             out the same way within the same bound (MeshWeaver#9403, #9985) — then RED. Every other
+#             answer is RED by name, and nothing is written: a signature control refuses, a route
+#             that does not exist.
 #   complete  reports that the write finished. A failure is a WARNING, never a red: an admission that
 #             was never completed keeps holding maintenance back until its bound (60 min), which is
 #             the safe direction — the push itself already landed and was verified.
@@ -150,20 +151,25 @@ while :; do
       fi
       echo "registry-publish-admission: $registry is under maintenance — waiting ${poll_s}s and asking again (until $(date -u -d "@$deadline" +%H:%M:%SZ 2>/dev/null || echo "+${wait_s}s")): $answer"
       sleep "$poll_s" ;;
-    502|503|504)
+    000|502|503|504)
       # 🚨 An UNRECORDED answer is a wait, not a verdict (MeshWeaver#9403). 503 is control saying the
       # registry-maintenance lease could not be read or written in its budget — nothing was decided,
-      # nothing recorded; 502/504 is the ingress saying control did not answer (a control roll). The
+      # nothing recorded; 502/504 is the ingress saying control did not answer (a control roll); 000 is
+      # curl getting no HTTP answer at all, as when a roll is seen as a call that hangs (MeshWeaver#9985:
+      # one 60 s silence cost set 4.0.16614 its promotion). The
       # admission is keyed by publisher/run/step and re-admitting the same key replaces it, so asking
       # again cannot double-admit. Measured 2026-12-16..18: 21 such 503s on control in 72 h, each one
       # a red CD image job that a re-run then passed. Bounded by the same deadline as a held lease.
       if [ $(( $(date +%s) + poll_s )) -gt "$deadline" ]; then
-        echo "::error::registry-publish-admission: control gave no recorded answer for ${wait_s}s (last HTTP $code: $answer) — $step was NOT admitted, so it does not write $registry."
+        if [ "$code" = 000 ]; then
+          echo "::error::registry-publish-admission: control could not be reached at $URL for ${wait_s}s — $step was NOT admitted, so it does not write $registry. This is never skipped: a publish nobody admitted could race a cleanup."
+        else
+          echo "::error::registry-publish-admission: control gave no recorded answer for ${wait_s}s (last HTTP $code: $answer) — $step was NOT admitted, so it does not write $registry."
+        fi
         exit 1
       fi
       echo "registry-publish-admission: control recorded no decision (HTTP $code) — waiting ${poll_s}s and asking again: $answer"
       sleep "$poll_s" ;;
-    000) echo "::error::registry-publish-admission: control could not be reached at $URL — $step was NOT admitted, so it does not write $registry. This is never skipped: a publish nobody admitted could race a cleanup."; exit 1 ;;
     401) echo "::error::registry-publish-admission: control REFUSED the signature (401) — secrets.CONTROL_WEBHOOK_SECRET and control's Hosting:PlatformWebhookSecret are not byte-identical. $step was NOT admitted: $answer"; exit 1 ;;
     404) echo "::error::registry-publish-admission: control has no $ROUTE (404) — the control instance does not run the build that admits publishes yet. $step was NOT admitted."; exit 1 ;;
     *)   echo "::error::registry-publish-admission: control did not admit $step (HTTP $code): $answer — nothing was written to $registry."; exit 1 ;;

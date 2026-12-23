@@ -210,16 +210,15 @@ every mirror push, pointer move and release retag.
   then WAITS, asking again every 60 s for up to 20 minutes, and after that it is RED naming the holder.
   It never writes.
 - **An unrecorded answer is a wait, too.** A 503 (the lease store gave no answer in its budget, so
-  nothing was decided or recorded) and a 502/504 (control did not answer the ingress, as during a
+  nothing was decided or recorded), no HTTP answer within the 60 s call bound, and a 502/504 (control did not answer the ingress, as during a
   control roll) are waited out the same way, inside the same 20-minute bound, and only then RED.
   Asking again cannot admit twice: an admission is keyed by publisher, run and step, and a repeated
   key replaces the earlier one. Before this, each such answer failed the CD image job at once: 21 on
   control in 72 hours (2026-12-16 to 12-18), each passed by a re-run (MeshWeaver#9403).
 - **Fail closed, never skipped.** These are all red, and nothing is written:
-  - control unreachable;
   - a signature control refuses (401);
   - no route (404, a control image that predates the route);
-  - a lease that still cannot be recorded at the 20-minute bound (503, 502, 504);
+  - a lease that still cannot be recorded at the 20-minute bound (503, 502, 504, or no HTTP answer);
   - a missing secret on the step;
   - an unreadable record.
 
