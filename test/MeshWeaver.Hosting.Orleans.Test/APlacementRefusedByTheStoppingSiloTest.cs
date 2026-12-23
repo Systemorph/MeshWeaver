@@ -55,11 +55,11 @@ public class APlacementRefusedByTheStoppingSiloTest(
         foreach (var record in records.All)
             output.WriteLine($"record: {record.Level}: {record.Exception?.GetType().Name}: {record.Exception?.Message}");
 
-        outcome.Should().BeOfType<SiloUnavailableException>(
-            "the caller is told, rather than left to wait out its response timeout");
-        OrleansRoutingService.IsResendableDeliveryFailure(outcome!).Should().BeTrue(
+        // The caller is told, rather than left to wait out its response timeout.
+        var refusal = Assert.IsType<SiloUnavailableException>(outcome);
+        OrleansRoutingService.IsResendableDeliveryFailure(refusal).Should().BeTrue(
             "the router resolves the target again and sends again on this answer");
-        RoutingGrain.IsShutdownShaped(outcome!).Should().BeTrue(
+        RoutingGrain.IsShutdownShaped(refusal).Should().BeTrue(
             "and a sender whose retries run out is told ShuttingDown, never a permanent failure");
 
         records.All.Should().NotBeEmpty("Orleans logs the refusal — without it the level below proves nothing");
