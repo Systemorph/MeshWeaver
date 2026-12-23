@@ -28,9 +28,9 @@ namespace MeshWeaver.Mesh.Services;
 ///   <item><see cref="BroadGrantKind.SystemForOther"/> — a grant written under the System identity
 ///     whose subject is not the one user the write is for (<see cref="AccessContext.OnBehalfOf"/>).
 ///     A user's own acquisition (subscription, coupon, purchase) stamps <c>OnBehalfOf</c> and
-///     passes; a sweep, a backfill or an admin enrolling somebody else does not. The one structural
-///     exemption is the Store's plan-tier grant: one Viewer grant to ONE tier group
-///     (<see cref="IsPlanTierGrant"/>, Systemorph/MeshWeaver#9421).</item>
+///     passes; a sweep, a backfill or an admin enrolling somebody else does not. The write boundary
+///     lets ONE shape of it through without a governed activity: the plan-tier grant on a package root
+///     (<see cref="PlanTierGrantScope"/>, Systemorph/MeshWeaver#9421).</item>
 ///   <item><see cref="BroadGrantKind.AccessPolicy"/> — a <c>PartitionAccessPolicy</c>
 ///     (<c>{scope}/_Policy</c>) written by anyone: it caps or opens a whole partition at once.</item>
 ///   <item><see cref="BroadGrantKind.GrantRule"/> — a <see cref="GrantRule"/>
@@ -175,8 +175,7 @@ public static class BroadGrantGuard
 
         if (IsSystem(writer)
             && !string.Equals(subject, WellKnownUsers.System, StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(subject, writer.OnBehalfOf?.Trim(), StringComparison.OrdinalIgnoreCase)
-            && !IsPlanTierGrant(node.Path, assignment, subject)))
+            && !string.Equals(subject, writer.OnBehalfOf?.Trim(), StringComparison.OrdinalIgnoreCase))
             return new BroadGrantFinding(BroadGrantKind.SystemForOther, node.Path, subject, Writer(writer));
 
         return null;
@@ -187,60 +186,47 @@ public static class BroadGrantGuard
         string.Equals(subject, WellKnownUsers.Public, StringComparison.OrdinalIgnoreCase)
         || string.Equals(subject, WellKnownUsers.Anonymous, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>The node type a partition root must carry for a plan-tier grant on it to be exempt.</summary>
+    public const string PackageRootNodeType = "Store/Plugin";
+
     /// <summary>
-    /// The id prefix of the Store's plan-tier grants: <c>{scope}/_Access/plantier-{tier}</c>
-    /// (<c>PlanGroups.TierGrant</c> in MeshWeaver.Plugins).
+    /// The plan tiers whose group may be granted by the exempt shape: the PAID plans. The free plan is
+    /// deliberately absent (every signed-in viewer holds it, so a grant to its group is a grant to
+    /// everybody by another name), and so is any id not listed here: a new plan is a reviewed change.
     /// </summary>
-    public const string PlanTierGrantIdPrefix = "plantier-";
+    private static readonly ImmutableHashSet<string> PlanTiers = ImmutableHashSet.Create(
+        StringComparer.Ordinal, "personal", "pro", "dedicated", "enterprise");
 
     /// <summary>
-    /// The namespace of the plan-tier group nodes (<c>Admin/Tiers/{tier}</c>) that the Store's plan-tier
-    /// grants name as their subject.
-    /// </summary>
-    public const string PlanTierGroupNamespace = "Admin/Tiers/";
-
-    /// <summary>The one role a plan-tier grant carries.</summary>
-    private const string PlanTierGrantRole = "Viewer";
-
-    /// <summary>
-    /// Whether this grant is the Store's plan-tier grant (Systemorph/MeshWeaver#9421): the node sits at
-    /// <c>{scope}/_Access/plantier-{tier}</c>, its subject is <c>Admin/Tiers/</c> followed by exactly ONE
-    /// segment (a tier GROUP), and every role it grants is exactly <c>Viewer</c>.
+    /// The partition root a plan-tier grant (Systemorph/MeshWeaver#9421) sits on, or null when this
+    /// assignment is not of that shape. The shape is exactly what the Store's gating pass writes:
+    /// <c>{root}/_Access/plantier-{tier}</c>, where <c>{root}</c> is ONE segment and never <c>Admin</c>,
+    /// the subject is <c>Admin/Tiers/{tier}</c> for the SAME tier, the tier is a paid plan, and
+    /// the assignment holds one role entry, a granted <c>Viewer</c>. Every comparison is ordinal.
     ///
-    /// <para>The Store's gating sweep (<c>PluginGate.SeedGating</c>) writes one such grant per plan tier as
-    /// System, under no governed activity. A group can never be the one user a write is for
-    /// (<see cref="AccessContext.OnBehalfOf"/>), so without this shape every one of them read as
-    /// <see cref="BroadGrantKind.SystemForOther"/> and Enforce would have closed every plan-gated package to
-    /// its plan subscribers. The exemption is structural and narrow: a grant to a person, to any other
-    /// group, to <c>Public</c>/<c>Anonymous</c>, with any other role or at any other id is not covered. All
-    /// comparisons are ordinal, as the permission fold matches subjects. Pure.</para>
+    /// <para>🚨 <b>The shape alone authorises nothing.</b> <see cref="Evaluate"/> still reports it as
+    /// <see cref="BroadGrantKind.SystemForOther"/>; the write boundary lets it through only when the root
+    /// it names really is a <see cref="PackageRootNodeType"/>, which takes a read this pure predicate
+    /// cannot do.</para>
+    ///
+    /// <para>🚨 <b>What it does NOT prove: who wrote it, or that the package is sold by plan.</b> Any
+    /// code running as System can write this shape on any package root. Core cannot read the package's
+    /// plan or audience declaration, so a package that is priced on its own, or limited to an audience,
+    /// is not protected by this check. Pure.</para>
     /// </summary>
-    /// <param name="path">The grant node's path.</param>
-    /// <param name="assignment">The grant's content.</param>
-    /// <param name="subject">The grant's subject, trimmed.</param>
-    public static bool IsPlanTierGrant(string? path, AccessAssignment? assignment, string? subject)
+    /// <param name="node">The grant being written.</param>
+    /// <param name="assignment">Its content.</param>
+    public static string? PlanTierGrantScope(MeshNode? node, AccessAssignment? assignment)
     {
-        if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(subject) || assignment?.Roles is not { } roles)
-            return false;
-
-        var slash = path.LastIndexOf('/');
-        if (slash <= 0)
-            return false;
-        var id = path[(slash + 1)..];
-        if (!path[..slash].EndsWith("/_Access", StringComparison.Ordinal)
-            || !id.StartsWith(PlanTierGrantIdPrefix, StringComparison.Ordinal)
-            || id.Length == PlanTierGrantIdPrefix.Length)
-            return false;
-
-        if (!subject.StartsWith(PlanTierGroupNamespace, StringComparison.Ordinal))
-            return false;
-        var tier = subject[PlanTierGroupNamespace.Length..];
-        if (string.IsNullOrWhiteSpace(tier) || tier.Contains('/'))
-            return false;
-
-        var granted = roles.Where(r => !r.Denied && !string.IsNullOrWhiteSpace(r.Role)).ToList();
-        return granted.Count > 0
-               && granted.All(r => string.Equals(r.Role, PlanTierGrantRole, StringComparison.Ordinal));
+        if (node?.Path is not { } path || assignment is not { Roles: [{ Denied: false, Role: "Viewer" }] })
+            return null;
+        if (path.Split('/') is not [{ Length: > 0 } root, AccessAssignmentGuard.AccessFolder, var id]
+            || string.Equals(root, "Admin", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return PlanTiers.Any(tier => string.Equals(id, $"plantier-{tier}", StringComparison.Ordinal)
+                                     && string.Equals(assignment.AccessObject, $"Admin/Tiers/{tier}", StringComparison.Ordinal))
+            ? root
+            : null;
     }
 
     /// <summary>The write runs as the platform's own identity. Pure.</summary>

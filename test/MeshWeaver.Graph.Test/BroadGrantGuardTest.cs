@@ -68,69 +68,124 @@ public class BroadGrantGuardTest
             BroadGrantKind.SystemForOther, node.Path, "jdoe", WellKnownUsers.System));
     }
 
+    // ── the plan-tier shape (Systemorph/MeshWeaver#9421) ───────────────────────────────────
+
     /// <summary>
-    /// Systemorph/MeshWeaver#9421: the Store's plan-tier grant - <c>{scope}/_Access/plantier-{tier}</c>, Viewer to
-    /// the tier GROUP <c>Admin/Tiers/{tier}</c>, written as System with no OnBehalfOf and no governedBy - is not a
-    /// broad grant. A group can never be the one user a write is for, so every such grant used to read as
-    /// <see cref="BroadGrantKind.SystemForOther"/>.
+    /// The Store's plan-tier grant is recognised, and is STILL a finding: the pure predicate never lets it
+    /// through. Only the write boundary does, after reading that the root is a package.
     /// </summary>
     [Theory]
+    [InlineData("personal")]
     [InlineData("pro")]
     [InlineData("dedicated")]
     [InlineData("enterprise")]
-    public void ThePlanTierGrantOfTheStore_IsNotBroad(string tier)
+    public void ThePlanTierGrantOfTheStore_IsRecognised_AndStillAFinding(string tier)
     {
         var (node, assignment) = PlanTierGrant(tier);
-        BroadGrantGuard.Evaluate(node, assignment, System).Should().BeNull();
+        BroadGrantGuard.PlanTierGrantScope(node, assignment).Should().Be("SocialMedia");
+        (BroadGrantGuard.Evaluate(node, assignment, System)?.Kind).Should().Be(BroadGrantKind.SystemForOther);
     }
 
-    /// <summary>Negative control: the exemption is Viewer only. A higher role on the same node is still broad.</summary>
+    /// <summary>Exactly ONE role entry, a granted built-in Viewer, spelled as the platform spells it.</summary>
     [Theory]
     [InlineData("Editor")]
     [InlineData("Commenter")]
     [InlineData("Admin")]
-    public void ATierGroupGrantAboveViewer_IsStillBroad(string role)
-    {
-        var (node, assignment) = PlanTierGrant("pro", roles: [role]);
-        (BroadGrantGuard.Evaluate(node, assignment, System)?.Kind).Should().Be(BroadGrantKind.SystemForOther);
-    }
+    [InlineData("viewer")]
+    [InlineData("Viewer ")]
+    [InlineData("SocialMedia/Viewer")]
+    [InlineData("Viewer", "Commenter")]
+    [InlineData("Viewer", "Viewer")]
+    [InlineData("Viewer", "")]
+    public void AnyOtherRoleList_IsNotThePlanTierShape(params string[] roles) =>
+        NotThePlanTierShape(PlanTierGrant("pro", roles: roles));
 
+    /// <summary>A denied entry beside the Viewer, or a denied Viewer alone, is not what the Store writes.</summary>
     [Fact]
-    public void AViewerPlusAnotherRoleOnATierGroupGrant_IsStillBroad()
+    public void ADenyEntry_IsNotThePlanTierShape()
     {
-        var (node, assignment) = PlanTierGrant("pro", roles: ["Viewer", "Commenter"]);
-        (BroadGrantGuard.Evaluate(node, assignment, System)?.Kind).Should().Be(BroadGrantKind.SystemForOther);
+        var (node, assignment) = PlanTierGrant("pro");
+        NotThePlanTierShape((node, assignment with
+        {
+            Roles = [new RoleAssignment { Role = "Viewer" }, new RoleAssignment { Role = "Editor", Denied = true }],
+        }));
+        BroadGrantGuard.PlanTierGrantScope(node, assignment with
+        {
+            Roles = [new RoleAssignment { Role = "Viewer", Denied = true }],
+        }).Should().BeNull();
     }
 
-    /// <summary>Negative control: exactly ONE group under Admin/Tiers - never a person, a deeper path or another group.</summary>
+    /// <summary>The subject is the group of the tier the id names: no person, no other group, no variant spelling.</summary>
     [Theory]
     [InlineData("jdoe")]
+    [InlineData("Admin/Tiers/enterprise")]
     [InlineData("Admin/Tiers/pro/extra")]
+    [InlineData("Admin/Tiers/pro/")]
+    [InlineData(" Admin/Tiers/pro")]
     [InlineData("Admin/Tiers/")]
     [InlineData("Admin/Tiers")]
-    [InlineData("Admin/Groups/pro")]
+    [InlineData("Admin/Tiers/Pro")]
     [InlineData("admin/tiers/pro")]
-    public void APlanTierIdGrantToAnotherSubjectThanATierGroup_IsStillBroad(string subject)
-    {
-        var (node, assignment) = PlanTierGrant("pro", subject: subject);
-        (BroadGrantGuard.Evaluate(node, assignment, System)?.Kind).Should().Be(BroadGrantKind.SystemForOther);
-    }
+    [InlineData("Admin/Groups/pro")]
+    [InlineData("SocialMedia/Tiers/pro")]
+    public void AnotherSubject_IsNotThePlanTierShape(string subject) =>
+        NotThePlanTierShape(PlanTierGrant("pro", subject: subject));
 
-    /// <summary>Negative control: a Viewer grant to a tier group at an id that is not a plan-tier grant's is still broad.</summary>
+    /// <summary>
+    /// Only the paid plans. The free plan is held by every signed-in viewer, so its group is everybody by
+    /// another name, and a group somebody adds under <c>Admin/Tiers</c> is not a plan the platform knows.
+    /// </summary>
+    [Theory]
+    [InlineData("free")]
+    [InlineData("everyone")]
+    [InlineData("selfhosting")]
+    [InlineData("PRO")]
+    [InlineData("")]
+    public void AnUnlistedTier_IsNotThePlanTierShape(string tier) =>
+        NotThePlanTierShape(PlanTierGrant(tier));
+
     [Theory]
     [InlineData("tiergrant")]
     [InlineData("plantier-")]
-    public void AViewerGrantToATierGroupAtAnotherIdThanAPlanTierId_IsStillBroad(string id)
+    [InlineData("Plantier-pro")]
+    [InlineData("plantier-pro_Access")]
+    [InlineData("plantier-pro/more")]
+    public void AnotherId_IsNotThePlanTierShape(string id) =>
+        NotThePlanTierShape(PlanTierGrant("pro", id: id));
+
+    /// <summary>
+    /// One partition root and nothing else: not a path inside a partition, not the Admin partition, not a
+    /// second <c>_Access</c> below the first (whose grant takes effect at the FIRST one's scope).
+    /// </summary>
+    [Theory]
+    [InlineData("SocialMedia/Deep/_Access", "SocialMedia/Deep")]
+    [InlineData("Admin/_Access", "Admin")]
+    [InlineData("admin/_Access", "admin")]
+    [InlineData("Admin/_Access/x/_Access", "Admin")]
+    [InlineData("SocialMedia/_access", "SocialMedia")]
+    public void AnotherScope_IsNotThePlanTierShape(string container, string scope)
     {
-        var (node, assignment) = PlanTierGrant("pro", id: id);
-        (BroadGrantGuard.Evaluate(node, assignment, System)?.Kind).Should().Be(BroadGrantKind.SystemForOther);
+        var (node, assignment) = PlanTierGrant("pro");
+        NotThePlanTierShape((new MeshNode(node.Id, container)
+        {
+            NodeType = node.NodeType, MainNode = scope, Content = assignment,
+        }, assignment));
     }
 
-    [Fact]
-    public void APlanTierIdGrantToEveryone_IsStillBroad()
+    [Theory]
+    [InlineData("Public")]
+    [InlineData("Anonymous")]
+    public void AGrantToEveryoneAtAPlanTierId_IsStillAPublicGrant(string subject)
     {
-        var (node, assignment) = PlanTierGrant("pro", subject: "Public");
+        var (node, assignment) = PlanTierGrant("pro", subject: subject);
+        BroadGrantGuard.PlanTierGrantScope(node, assignment).Should().BeNull();
         (BroadGrantGuard.Evaluate(node, assignment, System)?.Kind).Should().Be(BroadGrantKind.PublicSubject);
+    }
+
+    private static void NotThePlanTierShape((MeshNode Node, AccessAssignment Assignment) grant)
+    {
+        BroadGrantGuard.PlanTierGrantScope(grant.Node, grant.Assignment).Should().BeNull();
+        (BroadGrantGuard.Evaluate(grant.Node, grant.Assignment, System)?.Kind).Should().Be(BroadGrantKind.SystemForOther);
     }
 
     private static (MeshNode Node, AccessAssignment Assignment) PlanTierGrant(

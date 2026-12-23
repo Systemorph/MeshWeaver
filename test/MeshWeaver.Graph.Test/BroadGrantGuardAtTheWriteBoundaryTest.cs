@@ -301,104 +301,128 @@ public class BroadGrantGuardEnforcedAtTheWriteBoundaryTest(ITestOutputHelper out
     }
 
     /// <summary>
-    /// Systemorph/MeshWeaver#9421, the CreateNode seat: the Store's gating sweep writes one Viewer grant per
-    /// plan tier to the tier GROUP, as System, under no governed activity and with no OnBehalfOf (a group can
-    /// never be the one user a write is for). Under Enforce that grant was refused as SystemForOther, which
-    /// closes every plan-gated package to its plan subscribers.
+    /// Systemorph/MeshWeaver#9421, both seats: the Store's gating pass writes one Viewer grant per paid plan
+    /// to that plan's group, as System, under no governed activity. On a package root it lands.
     /// </summary>
     [Theory]
+    [InlineData("personal")]
     [InlineData("pro")]
     [InlineData("dedicated")]
     [InlineData("enterprise")]
-    public async Task ThePlanTierGrantOfTheStoresSweep_IsWritten_AtTheCreateSeat(string tier)
+    public async Task ThePlanTierGrantOfTheStore_IsWritten_AtBothSeats(string tier)
     {
-        var failure = await Create(TierGrant($"plantiercreate{tier}", tier), System);
+        await WriteRoot($"PlanCreate{tier}", BroadGrantGuard.PackageRootNodeType);
+        await WriteRoot($"PlanUpsert{tier}", BroadGrantGuard.PackageRootNodeType);
 
-        failure.Should().BeNull("a Viewer grant to ONE tier group is the Store's plan gating, not a broad grant");
-    }
-
-    /// <summary>The same grant at the UpsertNode seat (the sweep's CreateOrUpdate).</summary>
-    [Theory]
-    [InlineData("pro")]
-    [InlineData("dedicated")]
-    [InlineData("enterprise")]
-    public async Task ThePlanTierGrantOfTheStoresSweep_IsWritten_AtTheUpsertSeat(string tier)
-    {
-        var response = await Upsert(TierGrant($"plantierupsert{tier}", tier), System);
-
-        response.Success.Should().BeTrue($"a Viewer grant to ONE tier group is the Store's plan gating - {response.Error}");
+        (await Create(TierGrant($"PlanCreate{tier}", tier), System)).Should().BeNull("a package opens to a paid plan");
+        var upsert = await Upsert(TierGrant($"PlanUpsert{tier}", tier), System);
+        upsert.Success.Should().BeTrue($"a package opens to a paid plan - {upsert.Error}");
     }
 
     /// <summary>
-    /// Negative controls for the two tests above: the exemption is the Store's grant and nothing wider.
-    /// A role above Viewer on the same node stays refused.
+    /// The grant that lands on a package is refused on every root that is not one: a person's home, a
+    /// Space, a root that does not exist, a root whose type only resembles the package type.
     /// </summary>
     [Theory]
-    [InlineData("Editor")]
-    [InlineData("Commenter")]
-    [InlineData("Admin")]
-    public async Task ATierGroupGrantOfAnotherRoleThanViewer_IsRefused(string role)
+    [InlineData("planhome", "User")]
+    [InlineData("PlanSpace", "Space")]
+    [InlineData("PlanLookalike", "store/plugin")]
+    [InlineData("PlanNoRoot", null)]
+    public async Task ThePlanTierGrantOnARootThatIsNoPackage_IsRefused(string root, string? rootType)
     {
-        var failure = await Create(TierGrant($"plantierrole{role.ToLowerInvariant()}", "pro", roles: [role]), System);
+        if (rootType is not null)
+            await WriteRoot(root, rootType);
 
-        failure.Should().NotBeNull("only a Viewer grant to a tier group is the Store's plan gating");
-        (failure?.RefusalText()?.MessageKey).Should().Be(BroadGrantGuard.RefusalKey);
+        await RefusedAtBothSeats(TierGrant(root, "pro"));
     }
 
-    /// <summary>A Viewer plus another role is not exactly Viewer: refused.</summary>
-    [Fact]
-    public async Task ATierGroupGrantOfViewerPlusAnotherRole_IsRefused()
+    /// <summary>Every variation of the shape on a real package root stays refused at both seats.</summary>
+    [Theory]
+    [InlineData("Editor", null, null)]
+    [InlineData("Viewer,Commenter", null, null)]
+    [InlineData("Viewer", "jdoe", null)]
+    [InlineData("Viewer", "Admin/Tiers/free", null)]
+    [InlineData("Viewer", "Admin/Tiers/free", "plantier-free")]
+    [InlineData("Viewer", "Admin/Tiers/everyone", "plantier-everyone")]
+    [InlineData("Viewer", "Admin/Tiers/pro/extra", null)]
+    [InlineData("Viewer", "Admin/Groups/pro", null)]
+    [InlineData("Viewer", "Public", null)]
+    [InlineData("Viewer", null, "tiergrant")]
+    public async Task AnyVariationOnAPackage_IsRefused(string roles, string? subject, string? id)
     {
-        var failure = await Create(TierGrant("plantiermixedroles", "pro", roles: ["Viewer", "Commenter"]), System);
+        await WriteRoot("PlanVariation", BroadGrantGuard.PackageRootNodeType);
 
-        failure.Should().NotBeNull("a grant that adds a role beyond Viewer is not the Store's plan gating");
-        (failure?.RefusalText()?.MessageKey).Should().Be(BroadGrantGuard.RefusalKey);
+        await RefusedAtBothSeats(TierGrant("PlanVariation", "pro", roles.Split(','), subject, id));
+    }
+
+    /// <summary>A path inside the package, and the Admin partition even if its root claimed to be a package.</summary>
+    [Fact]
+    public async Task AnotherScopeThanAPackageRoot_IsRefused()
+    {
+        await WriteRoot("PlanScope", BroadGrantGuard.PackageRootNodeType);
+
+        await RefusedAtBothSeats(TierGrant("PlanScope/Child", "pro"));
+        await RefusedAtBothSeats(TierGrant("Admin", "pro"));
     }
 
     /// <summary>
-    /// A Viewer grant at a plan-tier id to anything that is not exactly ONE tier group - a person, a path
-    /// below a tier group, a group outside Admin/Tiers - stays refused.
+    /// Raw content that spells the subject twice. The platform and the permission projection both read
+    /// <c>accessObject</c> exactly, so the guard judges the subject that is granted: everybody there is
+    /// refused, and everybody under the other spelling is a subject nobody reads.
     /// </summary>
-    [Theory]
-    [InlineData("jdoe", "plantierplainuser")]
-    [InlineData("Admin/Tiers/pro/extra", "plantiertoodeep")]
-    [InlineData("Admin/Groups/pro", "plantierothergroup")]
-    public async Task AViewerGrantAtAPlanTierIdToAnotherSubjectThanATierGroup_IsRefused(string subject, string scope)
-    {
-        var failure = await Create(TierGrant(scope, "pro", subject: subject), System);
-
-        failure.Should().NotBeNull("the exemption names exactly one group under Admin/Tiers");
-        (failure?.RefusalText()?.MessageKey).Should().Be(BroadGrantGuard.RefusalKey);
-    }
-
-    /// <summary>A Viewer grant to a tier group at an id that is not a plan-tier grant's stays refused.</summary>
     [Fact]
-    public async Task AViewerGrantToATierGroupAtAnOrdinaryId_IsRefused()
+    public async Task ContentNamingTwoSubjects_IsJudgedByTheOneThatIsGranted()
     {
-        var failure = await Create(TierGrant("plantierordinaryid", "pro", id: "tiergrant"), System);
+        await WriteRoot("PlanTwoSubjects", BroadGrantGuard.PackageRootNodeType);
 
-        failure.Should().NotBeNull("the exemption is the Store's plan-tier grant, not any grant to a tier group");
-        (failure?.RefusalText()?.MessageKey).Should().Be(BroadGrantGuard.RefusalKey);
+        await RefusedAtBothSeats(TwoSubjects(granted: WellKnownUsers.Public, ignored: "Admin/Tiers/pro"));
+
+        var harmless = TwoSubjects(granted: "Admin/Tiers/pro", ignored: WellKnownUsers.Public);
+        (await Create(harmless, System)).Should().BeNull("the granted subject is the plan's group");
+        var stored = await Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>()
+            .Read(harmless.Path, Mesh.JsonSerializerOptions).Should().Emit();
+        (stored.ContentAs<AccessAssignment>(Mesh.JsonSerializerOptions)?.AccessObject).Should().Be("Admin/Tiers/pro");
+
+        static MeshNode TwoSubjects(string granted, string ignored) => TierGrant("PlanTwoSubjects", "pro") with
+        {
+            Content = new JsonObject
+            {
+                ["$type"] = "AccessAssignment",
+                ["AccessObject"] = ignored,
+                ["accessObject"] = granted,
+                ["roles"] = new JsonArray(new JsonObject { ["$type"] = "RoleAssignment", ["role"] = "Viewer" }),
+            },
+        };
     }
 
-    /// <summary>A grant to everybody at a plan-tier id is still the broad grant the guard exists for.</summary>
+    /// <summary>
+    /// 🚨 What the exemption does NOT stop, pinned so nobody reads it as more than it is: the writer is not
+    /// identified. Any code running as System, on any package root, gets the same answer as the Store.
+    /// Nothing about the package's price, plan or audience is consulted.
+    /// </summary>
     [Fact]
-    public async Task APlanTierIdGrantToEveryone_IsRefused()
+    public async Task AnySystemWriter_OnAnyPackage_Passes_WhateverThePackageDeclares()
     {
-        var failure = await Create(TierGrant("plantierpublic", "pro", subject: WellKnownUsers.Public), System);
+        await WriteRoot("PlanNotSoldByPlan", BroadGrantGuard.PackageRootNodeType,
+            new JsonObject { ["tier"] = "enterprise", ["price"] = 900 });
 
-        failure.Should().NotBeNull("a plan-tier id is no way past a grant to everyone");
+        (await Create(TierGrant("PlanNotSoldByPlan", "personal"), System)).Should().BeNull(
+            "core cannot read the Store's plan rule, so this residual is part of the decision on #9421");
+    }
+
+    private async Task RefusedAtBothSeats(MeshNode grant)
+    {
+        var failure = await Create(grant, System);
+        failure.Should().NotBeNull($"{grant.Path} is not the Store's plan-tier grant");
         (failure?.RefusalText()?.MessageKey).Should().Be(BroadGrantGuard.RefusalKey);
+        (await Upsert(grant, System)).Success.Should().BeFalse($"{grant.Path} is not the Store's plan-tier grant");
     }
 
-    /// <summary>The Upsert seat refuses a role above Viewer on a tier group's grant too.</summary>
-    [Fact]
-    public async Task AnUpsertOfATierGroupGrantOfAnotherRole_IsRefused()
-    {
-        var response = await Upsert(TierGrant("plantierupsertrole", "pro", roles: ["Editor"]), System);
-
-        response.Success.Should().BeFalse("only a Viewer grant to a tier group is the Store's plan gating");
-    }
+    private Task WriteRoot(string root, string nodeType, JsonObject? content = null) =>
+        Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>().Write(
+                new MeshNode(root) { Name = root, NodeType = nodeType, State = MeshNodeState.Active, Content = content },
+                Mesh.JsonSerializerOptions)
+            .Should().Emit();
 
     /// <summary>A user's own acquisition stamps OnBehalfOf: Enforce must not refuse every System grant.</summary>
     [Fact]

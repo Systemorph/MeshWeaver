@@ -333,7 +333,17 @@ A `Denied` assignment only removes access and always passes; a person sharing th
 
 **The guard does not stop anyone from becoming System.** User-authored code that the mesh compiles at runtime, and gates on the trusted gRPC port, can still act as System for everything except a broad grant. For the log-only guards that measure this and the options for closing it, see [In-Mesh Impersonation](../InMeshImpersonation).
 
-**The Store's plan-tier grants are not a broad grant.** The Store's gating sweep (`PluginGate.SeedGating`) writes, as System and under no governed activity, one Viewer grant per plan tier to the tier GROUP: `{scope}/_Access/plantier-{tier}`, subject `Admin/Tiers/{tier}`. A group can never be the one user a write is for (`OnBehalfOf`), so every such grant read as `SystemForOther`, and `Enforce` would have closed every plan-gated package to its plan subscribers (#9421; memex-cloud, 2026-12-01: six `WOULD REFUSE` lines for `SocialMedia/_Access/plantier-{pro,dedicated,enterprise}`, one per seat). `BroadGrantGuard.IsPlanTierGrant` exempts exactly that shape and nothing wider: the node id starts with `plantier-` under a scope's `_Access`, the subject is `Admin/Tiers/` plus ONE segment, and every granting role is `Viewer`. A grant to `Public`/`Anonymous`, to a person, to any other group, with any other role, or at any other id stays refused. Writing these grants through a governed activity instead (a `governedBy` route in the Store) is the alternative, and the maintainer's choice; this exemption is the narrower change in core.
+**One ungoverned shape passes: the plan-tier grant on a package root (#9421).** The Store's gating pass (`PluginGate.SeedGating`) writes, as System and under no governed activity, one Viewer grant per paid plan that covers a package, to that plan's group. A group can never be the one user a write is for (`OnBehalfOf`), so each reads as `SystemForOther`, and `Enforce` would close plan-gated packages to their subscribers (public instance, 2026-12-01: six `WOULD REFUSE` lines, three grants at two seats). `BroadGrantGuard.PlanTierGrantScope` recognises the shape and the write boundary lets it through, with an Information line, only when all of this holds:
+
+| Checked | Must be |
+|---|---|
+| Path | `{root}/_Access/plantier-{tier}`, `{root}` one segment and not `Admin` |
+| Root, read from the store | node type `Store/Plugin`; a home, a Space or a missing root is refused |
+| Subject | `Admin/Tiers/{tier}`, the same tier as the id |
+| Tier | `personal`, `pro`, `dedicated` or `enterprise`; never `free`, which every signed-in viewer holds |
+| Roles | one entry, a granted `Viewer` |
+
+🚨 **What this does not prove.** It does not identify the writer: any code running as System can write this grant on any package. It does not know whether the package is sold by plan: core cannot read the Store's price, plan or audience declaration, so a package priced on its own or limited to an audience is not protected. The governed alternatives (a grant rule per plan, or the grants written by the `package.provision` executor) close both. The gating pass also writes its audience grants, entitlement repairs and `_Policy` as System with no governed activity; those stay findings, so this shape alone does not make `Enforce` safe for the Store.
 
 **Break-glass** once no person holds standing platform admin: a deployment pull request adds the name back to `Auth:GlobalAdmins` (applied by CD, so it is reviewed and on record), together with the Azure subscription Owner role through PIM for the infrastructure side. Nothing else is built for it.
 
