@@ -8,6 +8,7 @@ using MeshWeaver.Data;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
+using MeshWeaver.Plugin.Packaging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -97,19 +98,20 @@ public sealed record PackageModuleOperation
     public bool ReinstallByPerson { get; init; }
 }
 
-/// <summary>Every argument of one module landing, bytes included — the in-memory form of a landing
-/// a writer stages and the owner reads back.</summary>
+/// <summary>Every argument of one module landing — what a writer stages and the owner reads back. The
+/// files are entries opened one at a time, never the closure in memory; whatever they read from stays
+/// open until the landing has answered.</summary>
 /// <param name="Name">The module's entry-assembly name.</param>
-/// <param name="Assemblies">The module's closure, file name and bytes.</param>
-internal sealed record ModuleLandingArguments(string Name, IReadOnlyList<(string FileName, byte[] Bytes)> Assemblies)
+/// <param name="Assemblies">The module's closure, by file name.</param>
+internal sealed record ModuleLandingArguments(string Name, IReadOnlyList<ModuleBundleEntry> Assemblies)
 {
     public string? FrameworkMvid { get; init; }
     public string? PackagePath { get; init; }
     public string? Version { get; init; }
     public string? MinMeshVersion { get; init; }
-    public IReadOnlyList<(string RelativePath, byte[] Bytes)>? StaticAssets { get; init; }
+    public IReadOnlyList<ModuleBundleEntry> StaticAssets { get; init; } = [];
     public string? SourceCommit { get; init; }
-    public IReadOnlyList<(string RelativePath, byte[] Bytes)>? NativeAssets { get; init; }
+    public IReadOnlyList<ModuleBundleEntry> NativeAssets { get; init; } = [];
 }
 
 /// <summary>What became of one landing: landed, or the named refusal.</summary>

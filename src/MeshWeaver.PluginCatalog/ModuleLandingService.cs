@@ -774,6 +774,39 @@ public sealed class ModuleLandingService : IDisposable
             .Do(_ => AnnounceActivationChanged());
 
     /// <summary>
+    /// <see cref="ShelveModule"/> for a bundle read one entry at a time (MeshWeaver.Plugins#8031): the
+    /// same landing under the same rules, with the closure copied from the archive to the shelf instead
+    /// of held in memory. At most one entry's bytes are held at once.
+    ///
+    /// <para>🚨 The landing reads <paramref name="bundle"/> on the pool, so its stream must stay open until
+    /// this observable TERMINATES, also when the caller has stopped waiting for it. A bundle closed
+    /// earlier fails the landing before its commit, and leaves nothing on the shelf.</para>
+    /// </summary>
+    /// <param name="name">The module name — its entry DLL name without extension.</param>
+    /// <param name="bundle">The opened, verified bundle. Not disposed here.</param>
+    /// <param name="frameworkMvid">See <see cref="LandModule"/>.</param>
+    /// <param name="packagePath">See <see cref="LandModule"/>.</param>
+    /// <param name="version">See <see cref="LandModule"/>.</param>
+    /// <param name="minMeshVersion">See <see cref="LandModule"/>.</param>
+    /// <param name="sourceCommit">See <see cref="LandModule"/>.</param>
+    public IObservable<ModuleLandingOutcome> ShelveBundle(
+        string name,
+        ModuleBundle bundle,
+        string? frameworkMvid = null,
+        string? packagePath = null,
+        string? version = null,
+        string? minMeshVersion = null,
+        string? sourceCommit = null)
+        => pool.InvokeBlocking(ct =>
+            LandCore(name, bundle.Files, frameworkMvid, packagePath, version, minMeshVersion,
+                bundle.StaticAssets, sourceCommit, bundle.NativeAssets,
+                holdUnloadable: true, keepNewerHead: true, ct))
+            .Do(_ => AnnounceActivationChanged());
+
+    private static IReadOnlyList<ModuleBundleEntry> Entries(IReadOnlyList<(string Path, byte[] Bytes)>? files)
+        => [.. (files ?? []).Select(f => ModuleBundleEntry.Of(f.Path, f.Bytes))];
+
+    /// <summary>
     /// Validates one module-relative asset path: forward slashes, no rooting, no traversal, and
     /// every segment a legal file name. These strings become PATHS UNDER the module folder, so a
     /// segment that escapes it is a write anywhere the process can reach — refused here, before
@@ -1281,29 +1314,31 @@ public sealed class ModuleLandingService : IDisposable
         => ReadPool.InvokeBlocking(ct =>
         {
             ValidateFileName(landing.Name, "module name");
-            foreach (var (relativePath, _) in landing.StaticAssets ?? [])
-                ValidateAssetPath(relativePath, landing.Name);
-            foreach (var (relativePath, _) in landing.NativeAssets ?? [])
-                ValidateNativePath(relativePath, landing.Name);
-            foreach (var (fileName, _) in landing.Assemblies)
-                ValidateFileName(fileName, $"assembly file of module '{landing.Name}'");
+            foreach (var asset in landing.StaticAssets)
+                ValidateAssetPath(asset.Path, landing.Name);
+            foreach (var native in landing.NativeAssets)
+                ValidateNativePath(native.Path, landing.Name);
+            foreach (var assembly in landing.Assemblies)
+                ValidateFileName(assembly.Path, $"assembly file of module '{landing.Name}'");
             var target = StagedLandingDirectory(key);
             var temporary = target + ".tmp-" + Guid.NewGuid().ToString("N")[..8];
             try
             {
-                void Write(string folder, string relativePath, byte[] bytes)
+                void Write(string folder, ModuleBundleEntry file)
                 {
                     ct.ThrowIfCancellationRequested();
-                    var path = Path.Combine([temporary, folder, .. relativePath.Split('/')]);
+                    var path = Path.Combine([temporary, folder, .. file.Path.Split('/')]);
                     Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                    File.WriteAllBytes(path, bytes);
+                    using var source = file.Open();
+                    using var destination = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+                    source.CopyTo(destination);
                 }
-                foreach (var (fileName, bytes) in landing.Assemblies)
-                    Write("a", fileName, bytes);
-                foreach (var (relativePath, bytes) in landing.StaticAssets ?? [])
-                    Write("s", relativePath, bytes);
-                foreach (var (relativePath, bytes) in landing.NativeAssets ?? [])
-                    Write("n", relativePath, bytes);
+                foreach (var file in landing.Assemblies)
+                    Write("a", file);
+                foreach (var file in landing.StaticAssets)
+                    Write("s", file);
+                foreach (var file in landing.NativeAssets)
+                    Write("n", file);
                 Directory.CreateDirectory(temporary);
                 Directory.Move(temporary, target);
                 AfterStagingSeam?.Invoke(key);
@@ -1331,8 +1366,8 @@ public sealed class ModuleLandingService : IDisposable
         });
 
     /// <summary>
-    /// The OWNER's landing of a staged module (<see cref="ModuleLandingOwner"/>): reads the staged
-    /// bytes back and lands them exactly as <see cref="LandModule"/> does — unless the module's
+    /// The OWNER's landing of a staged module (<see cref="ModuleLandingOwner"/>): opens the staged
+    /// files one at a time and lands them exactly as <see cref="LandModule"/> does — unless the module's
     /// newest event is an UNINSTALL, which refuses it (<see cref="LandUnlessUninstalled"/>). Cold;
     /// a refusal is an answer, a landing-service refusal (the link probe) faults as before.
     /// </summary>
@@ -1345,23 +1380,22 @@ public sealed class ModuleLandingService : IDisposable
                     ct.ThrowIfCancellationRequested();
                     if (!Directory.Exists(directory))
                         return null;
-                    (string, byte[])[] Files(string folder)
+                    ModuleBundleEntry[] Files(string folder)
                     {
                         var root = Path.Combine(directory, folder);
                         return Directory.Exists(root)
                             ? [.. Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
                                 .Order(StringComparer.Ordinal)
-                                // Between files: a drain stops the read at the next file, never
-                                // midway through one.
+                                // Between files: a drain stops the listing at the next one.
                                 .Select(f =>
                                 {
                                     ct.ThrowIfCancellationRequested();
-                                    return (Path.GetRelativePath(root, f).Replace('\\', '/'), File.ReadAllBytes(f));
+                                    return ModuleBundleEntry.From(
+                                        Path.GetRelativePath(root, f).Replace('\\', '/'),
+                                        new FileInfo(f).Length, () => File.OpenRead(f));
                                 })]
                             : [];
                     }
-                    var natives = Files("n");
-                    var assets = Files("s");
                     return new ModuleLandingArguments(operation.Module, Files("a"))
                     {
                         FrameworkMvid = operation.FrameworkMvid,
@@ -1369,8 +1403,8 @@ public sealed class ModuleLandingService : IDisposable
                         Version = operation.Version,
                         MinMeshVersion = operation.MinMeshVersion,
                         SourceCommit = operation.SourceCommit,
-                        StaticAssets = assets.Length > 0 ? assets : null,
-                        NativeAssets = natives.Length > 0 ? natives : null,
+                        StaticAssets = Files("s"),
+                        NativeAssets = Files("n"),
                     };
                 })
                 .SelectMany(landing => landing is null
@@ -1437,8 +1471,11 @@ public sealed class ModuleLandingService : IDisposable
     /// </summary>
     public static IReadOnlyList<string> BundledPlatformAssemblies(
         string name, IReadOnlyList<(string FileName, byte[] Bytes)> assemblies) =>
-        assemblies
-            .Select(a => Path.GetFileNameWithoutExtension(a.FileName))
+        BundledPlatformAssemblies(name, assemblies.Select(a => a.FileName));
+
+    private static IReadOnlyList<string> BundledPlatformAssemblies(string name, IEnumerable<string> fileNames) =>
+        fileNames
+            .Select(fileName => Path.GetFileNameWithoutExtension(fileName))
             .Where(simple => !string.Equals(simple, name, StringComparison.OrdinalIgnoreCase)
                              && MeshWeaver.Compiler.PlatformShippedAssemblies.IsPlatformAssemblyName(simple)
                              && MeshWeaver.Mesh.ModuleContexts.IsImageBound(simple))
@@ -1486,26 +1523,48 @@ public sealed class ModuleLandingService : IDisposable
         bool holdUnloadable,
         bool keepNewerHead,
         CancellationToken cancellationToken)
+        => LandCore(name, Entries(assemblies), frameworkMvid, packagePath, version, minMeshVersion,
+            Entries(staticAssets), sourceCommit, Entries(nativeAssets), holdUnloadable, keepNewerHead,
+            cancellationToken);
+
+    private ModuleLandingOutcome LandCore(
+        string name,
+        IReadOnlyList<ModuleBundleEntry> assemblies,
+        string? frameworkMvid,
+        string? packagePath,
+        string? version,
+        string? minMeshVersion,
+        IReadOnlyList<ModuleBundleEntry> staticAssets,
+        string? sourceCommit,
+        IReadOnlyList<ModuleBundleEntry> nativeAssets,
+        bool holdUnloadable,
+        bool keepNewerHead,
+        CancellationToken cancellationToken)
     {
-        foreach (var (relativePath, _) in staticAssets ?? [])
-            ValidateAssetPath(relativePath, name);
-        foreach (var (relativePath, _) in nativeAssets ?? [])
-            ValidateNativePath(relativePath, name);
+        foreach (var asset in staticAssets)
+            ValidateAssetPath(asset.Path, name);
+        foreach (var native in nativeAssets)
+            ValidateNativePath(native.Path, name);
         ValidateFileName(name, "module name");
         if (assemblies is not { Count: > 0 })
             throw new ArgumentException($"Module '{name}': no assemblies to land.", nameof(assemblies));
-        foreach (var (fileName, bytes) in assemblies)
+        foreach (var assembly in assemblies)
         {
-            ValidateFileName(fileName, $"assembly file of module '{name}'");
-            if (bytes is not { Length: > 0 })
+            ValidateFileName(assembly.Path, $"assembly file of module '{name}'");
+            if (assembly.Length == 0)
                 throw new ArgumentException(
-                    $"Module '{name}': assembly '{fileName}' has no bytes.", nameof(assemblies));
+                    $"Module '{name}': assembly '{assembly.Path}' has no bytes.", nameof(assemblies));
         }
         var entryDll = name + ".dll";
-        if (!assemblies.Any(a => string.Equals(a.FileName, entryDll, StringComparison.OrdinalIgnoreCase)))
+        var entryFile = assemblies.FirstOrDefault(a => string.Equals(a.Path, entryDll, StringComparison.OrdinalIgnoreCase));
+        if (entryFile is null)
             throw new ArgumentException(
                 $"Module '{name}': the assembly list does not contain its entry '{entryDll}' — "
                 + "such a folder could never load.", nameof(assemblies));
+        // Read ONCE and held: the bytes the link probe below measures are the bytes that are hashed and
+        // written, wherever the entries come from.
+        var entryBytes = entryFile.ReadAllBytes();
+        assemblies = [.. assemblies.Select(a => ReferenceEquals(a, entryFile) ? ModuleBundleEntry.Of(a.Path, entryBytes) : a)];
         // 🚨 A module never bundles a platform contract (policy module-live-update-default): it
         // resolves every one from the RUNNING platform, which is what lets it update independently of
         // the platform. A bundle carrying a MeshWeaver.* assembly this platform ships is refused, by
@@ -1513,7 +1572,7 @@ public sealed class ModuleLandingService : IDisposable
         // --platform-app`), so one that arrives here was packed without the witness. Only the ADOPT
         // path refuses: the registry's shelf stocks bundles for other platforms and the consumer's own
         // landing measures them.
-        if (!holdUnloadable && BundledPlatformAssemblies(name, assemblies) is { Count: > 0 } bundled)
+        if (!holdUnloadable && BundledPlatformAssemblies(name, assemblies.Select(a => a.Path)) is { Count: > 0 } bundled)
             throw new InvalidOperationException(
                 $"Module '{name}' refused: its bundle carries platform assembl{(bundled.Count == 1 ? "y" : "ies")} "
                 + $"{string.Join(", ", bundled)} that this platform ships. A module resolves every platform "
@@ -1583,13 +1642,11 @@ public sealed class ModuleLandingService : IDisposable
 
         ModuleLinkVerdict LinkVerdict()
         {
-            var entryBytes = assemblies.First(a =>
-                string.Equals(a.FileName, entryDll, StringComparison.OrdinalIgnoreCase)).Bytes;
             // The module's own closure travels WITH it, so a reference into it is not this gate's
             // question — the two were built together — UNLESS the platform carries the same
             // simple name and its copy is what binds (#4083); the probe decides which.
             var closure = assemblies
-                .Select(a => Path.GetFileNameWithoutExtension(a.FileName))
+                .Select(a => Path.GetFileNameWithoutExtension(a.Path))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             return ModulePlatformLink.Check(entryBytes, name, closure, surface, ModuleLinkOptions.WithMembers);
         }
@@ -1613,7 +1670,17 @@ public sealed class ModuleLandingService : IDisposable
         // it should always have been, so no conflicting record is ever written. A GENUINE conflict
         // (two replicas landing different content) still derives two sets and is still reported;
         // that report is now about something that actually differs.
-        var generation = $"{name}@{GenerationIdOf(assemblies, staticAssets, nativeAssets)}";
+        // 🚨 The entries are read again when they are written (from an archive, or from files staged on a
+        // shared volume), so from here on each one carries the digest taken while the address was computed:
+        // a source that answers differently the second time fails the landing instead of putting other bytes
+        // under that address.
+        var digests = new Dictionary<ModuleBundleEntry, byte[]>(ReferenceEqualityComparer.Instance);
+        var generation = $"{name}@{GenerationIdOf(assemblies, staticAssets, nativeAssets, digests)}";
+        assemblies = Pinned(assemblies);
+        staticAssets = Pinned(staticAssets);
+        nativeAssets = Pinned(nativeAssets);
+        IReadOnlyList<ModuleBundleEntry> Pinned(IReadOnlyList<ModuleBundleEntry> files)
+            => [.. files.Select(f => f.ExpectingDigest(digests[f]))];
 
         // The head BEFORE this landing, exactly as THIS replica read it — for the report and the
         // restart signal only. 🚨 It DECIDES NOTHING any more (#4026): a decision taken against
@@ -1724,36 +1791,31 @@ public sealed class ModuleLandingService : IDisposable
             Directory.CreateDirectory(staging);
             try
             {
-                foreach (var (fileName, bytes) in assemblies)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    File.WriteAllBytes(Path.Combine(staging, fileName), bytes);
-                }
-                // Static web assets keep their RELATIVE path — a view pack's components request
-                // _content/<pack>/leaflet/leaflet.js, and the host's module asset provider serves
-                // <module folder>/wwwroot, so the shape has to survive the trip intact.
-                foreach (var (relativePath, bytes) in staticAssets ?? [])
+                void Write(ModuleBundleEntry file)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var destination = Path.Combine(
-                        staging, relativePath.Replace('/', Path.DirectorySeparatorChar));
+                        staging, file.Path.Replace('/', Path.DirectorySeparatorChar));
                     Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                    File.WriteAllBytes(destination, bytes);
+                    using var source = file.Open();
+                    using var target = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None);
+                    source.CopyTo(target);
                 }
+                foreach (var file in assemblies)
+                    Write(file);
+                // Static web assets keep their RELATIVE path — a view pack's components request
+                // _content/<pack>/leaflet/leaflet.js, and the host's module asset provider serves
+                // <module folder>/wwwroot, so the shape has to survive the trip intact.
+                foreach (var file in staticAssets)
+                    Write(file);
                 // 🚨 NATIVE payloads keep their relative path for a harder reason than the assets do
                 // (#4126): the path IS the contract. ModuleNativeAssets composes its probe from
                 // exactly runtimes/<rid>/native/<file> under the module folder and has no recursive
                 // walk, so a byte written anywhere else is a module that loads, reports nothing, and
                 // throws DllNotFoundException at its first P/Invoke. The shape was refused above, at
                 // the top of this method, before anything touched the disk.
-                foreach (var (relativePath, bytes) in nativeAssets ?? [])
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var destination = Path.Combine(
-                        staging, relativePath.Replace('/', Path.DirectorySeparatorChar));
-                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                    File.WriteAllBytes(destination, bytes);
-                }
+                foreach (var file in nativeAssets)
+                    Write(file);
                 // 🚨 An EXISTING target is the right answer, never a collision (#3656): the leaf is the
                 // content address, so a directory already carrying this name already carries these
                 // bytes. Another replica landing the same bundle concurrently, or an earlier landing
@@ -1802,14 +1864,14 @@ public sealed class ModuleLandingService : IDisposable
         // "this landing wrote N engines, for these RIDs" is the only place a reader can tell a
         // module that shipped none from a lane that dropped them. Stated when there are some;
         // the absence of the line is not a claim, it is the ordinary case.
-        if (nativeAssets is { Count: > 0 })
+        if (nativeAssets.Count > 0)
             logger?.LogInformation(
                 "Module '{Name}': {Count} native payload(s) landed under modules/{Generation}/ — "
                 + "{Paths}. The host resolves them at load time for ITS OWN rid "
                 + "(ModuleNativeAssets, #1728); a rid this bundle does not carry falls back to the "
                 + "runtime's own probing",
                 name, nativeAssets.Count, generation,
-                string.Join(", ", nativeAssets.Select(a => a.RelativePath)));
+                string.Join(", ", nativeAssets.Select(a => a.Path)));
 
         // 🚨 #4026 — RECORD THE LANDING; NEVER DECIDE BY REPLACING A SHARED FILE.
         //
@@ -2034,21 +2096,33 @@ public sealed class ModuleLandingService : IDisposable
         IReadOnlyList<(string FileName, byte[] Bytes)> assemblies,
         IReadOnlyList<(string RelativePath, byte[] Bytes)>? staticAssets,
         IReadOnlyList<(string RelativePath, byte[] Bytes)>? nativeAssets = null)
+        => GenerationIdOf(Entries(assemblies), Entries(staticAssets), Entries(nativeAssets));
+
+    private static string GenerationIdOf(
+        IReadOnlyList<ModuleBundleEntry> assemblies,
+        IReadOnlyList<ModuleBundleEntry> staticAssets,
+        IReadOnlyList<ModuleBundleEntry> nativeAssets,
+        Dictionary<ModuleBundleEntry, byte[]>? digests = null)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (var (path, bytes) in (assemblies ?? [])
-                     .Select(a => (Path: a.FileName.Replace('\\', '/'), a.Bytes))
-                     .Concat((staticAssets ?? [])
-                         .Select(a => (Path: a.RelativePath.Replace('\\', '/'), a.Bytes)))
-                     .Concat((nativeAssets ?? [])
-                         .Select(a => (Path: a.RelativePath.Replace('\\', '/'), a.Bytes)))
+        using var fileHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[64 * 1024];
+        foreach (var (path, file) in assemblies.Concat(staticAssets).Concat(nativeAssets)
+                     .Select(f => (Path: f.Path.Replace('\\', '/'), File: f))
                      .OrderBy(x => x.Path, StringComparer.Ordinal))
         {
             // The length goes in as well as the bytes, so no concatenation of two files can hash
             // like a different split of the same stream.
-            hash.AppendData(Encoding.UTF8.GetBytes($"{path}\n{bytes?.Length ?? 0}\n"));
-            if (bytes is { Length: > 0 })
-                hash.AppendData(bytes);
+            hash.AppendData(Encoding.UTF8.GetBytes($"{path}\n{file.Length}\n"));
+            using var source = file.Open();
+            for (int read; (read = source.Read(buffer, 0, buffer.Length)) > 0;)
+            {
+                hash.AppendData(buffer, 0, read);
+                fileHash.AppendData(buffer, 0, read);
+            }
+            var digest = fileHash.GetHashAndReset();
+            if (digests is not null)
+                digests[file] = digest;
         }
         return Convert.ToHexStringLower(hash.GetHashAndReset())[..16];
     }
@@ -2063,9 +2137,9 @@ public sealed class ModuleLandingService : IDisposable
     /// </summary>
     private bool LandInSharedTier(
         string name, string generation,
-        IReadOnlyList<(string FileName, byte[] Bytes)> assemblies,
-        IReadOnlyList<(string RelativePath, byte[] Bytes)>? staticAssets,
-        IReadOnlyList<(string RelativePath, byte[] Bytes)>? nativeAssets,
+        IReadOnlyList<ModuleBundleEntry> assemblies,
+        IReadOnlyList<ModuleBundleEntry> staticAssets,
+        IReadOnlyList<ModuleBundleEntry> nativeAssets,
         CancellationToken cancellationToken)
     {
         var sharedRoot = SharedRoot;
@@ -2083,10 +2157,7 @@ public sealed class ModuleLandingService : IDisposable
             return false;
         try
         {
-            var files = assemblies.Select(a => (a.FileName, a.Bytes))
-                .Concat(staticAssets ?? [])
-                .Concat(nativeAssets ?? [])
-                .ToList();
+            var files = assemblies.Concat(staticAssets).Concat(nativeAssets).ToList();
             var published = SharedModuleTier.PublishObservingToken(sharedRoot, generation, files, cancellationToken);
             logger?.LogInformation(
                 "Module '{Name}': generation {Generation} PUBLISHED to the shared artifact store at "
