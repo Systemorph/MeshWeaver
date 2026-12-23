@@ -32,9 +32,10 @@ public interface IReportsInitialStage
 /// runs; read once, from another thread, if it stalls.
 /// </summary>
 /// <param name="secured">Whether this query checks each row before it is shown.</param>
-/// <param name="unansweredInputs">Names the KINDS of permission input that readers of a row at the given
-/// path wait for. Called only for a stall.</param>
-internal sealed class InitialProgress(bool secured, Func<string, IReadOnlyCollection<string>> unansweredInputs)
+/// <param name="unansweredInputs">Names the KINDS of permission input that readers of rows in the given
+/// partitions wait for, or <c>null</c> when that cannot be looked up here. Called only for a stall.</param>
+internal sealed class InitialProgress(
+    bool secured, Func<IReadOnlySet<string>, IReadOnlyCollection<string>?> unansweredInputs)
     : IReportsInitialStage
 {
     private const int OpeningFeeds = 0;
@@ -112,18 +113,19 @@ internal sealed class InitialProgress(bool secured, Func<string, IReadOnlyCollec
         if (rows.Count > MaxNamed)
             named += $", and {rows.Count - MaxNamed} more kind(s)";
 
-        var inputs = open
+        // Every partition is asked about, never the first few: "none is waiting" is a statement about all of
+        // them. The kinds are a small closed set, so the line stays short without a cap.
+        var inputs = unansweredInputs(open
             .Select(check => PartitionOf(check.Path))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(MaxNamed)
-            .SelectMany(unansweredInputs)
-            .Distinct(StringComparer.Ordinal)
-            .Order(StringComparer.Ordinal)
-            .ToList();
+            .ToHashSet(StringComparer.OrdinalIgnoreCase));
         return $"checking access to rows; {open.Count} of {started} check(s) have not answered: {named}. "
-            + (inputs.Count > 0
-                ? $"Permission inputs still without an answer: {string.Join(", ", inputs)}"
-                : "No shared permission input is waiting for its first answer, so the check itself did not hand over a verdict");
+            + inputs switch
+            {
+                null => "Which permission inputs are still without an answer could not be looked up",
+                { Count: > 0 } => $"Permission inputs still without an answer: {string.Join(", ", inputs.Order(StringComparer.Ordinal))}",
+                _ => "No permission input shared by the whole mesh, by platform administration or by these rows' "
+                    + "partitions is waiting for its first answer; look at the validator itself",
+            };
     }
 
     /// <summary>A NodeType's own path can lie in a person's home, so only its last segment is named.</summary>

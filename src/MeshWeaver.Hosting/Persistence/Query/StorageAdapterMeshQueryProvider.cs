@@ -1277,11 +1277,12 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
             .All(v => v is ISystemReadTransparentNodeValidator);
     }
 
-    /// <summary>The kinds of permission input that readers of a row in <paramref name="partition"/> wait
-    /// for and that have not answered yet, for the stall terminal's log line.</summary>
-    private IReadOnlyCollection<string> UnansweredPermissionInputs(string partition)
+    /// <summary>The kinds of permission input that readers of rows in <paramref name="partitions"/> wait
+    /// for and that have not answered yet, for the stall terminal's log line. <c>null</c> without the mesh's
+    /// stream cache: nothing was looked at, which is not the same as nothing waiting.</summary>
+    private IReadOnlyCollection<string>? UnansweredPermissionInputs(IReadOnlySet<string> partitions)
         => (services?.GetService(typeof(IMeshNodeStreamCache)) as MeshNodeStreamCache)
-            ?.UnansweredFoldInputs(partition) ?? [];
+            ?.UnansweredFoldInputs(partitions);
 
     private IObservable<bool> ValidateRead(
         MeshNode node, string userId, InitialProgress.RowCheck? check = null)
