@@ -898,6 +898,8 @@ public partial class MeshQuery : IMeshQueryCore
         // leaves Query null, so logging Query would print an empty string in the one line an
         // operator reads to find out WHICH query is failing to reach the database.
         var requestQuery = QueryTextRedaction.Redact(string.Join(" | ", request.EffectiveQueries));
+        // Taken before the retry wraps the streams: the stall terminal asks these how far they got.
+        var stages = observables.Select(t => t.Stream as IReportsInitialStage).ToArray();
         observables = observables
             .Select(t => (t.Stream.RetryTransientConnect(
                     onRetry: (ex, attempt, delay) => Logger?.LogWarning(ex,
@@ -960,7 +962,7 @@ public partial class MeshQuery : IMeshQueryCore
             var singleBudget = OperationOptions.QueryInitialBudget;
             return Observable.Create<QueryResultChange<T>>(observer =>
             {
-                var singleProbe = new InitialStallProbe([singleProviderName]);
+                var singleProbe = new InitialStallProbe([singleProviderName], stages);
                 // One gate for the whole subscription, exactly as the multi-provider merge has:
                 // the stall terminal is delivered from a timer thread while the provider may be
                 // emitting on its own, and an observer may not be touched by two threads at once.
@@ -1130,7 +1132,7 @@ public partial class MeshQuery : IMeshQueryCore
             // Standalone, hub-independent stall probe (see the Arm(...) call after the subscribe
             // loop). Driven by MarkSeen(idx) in each provider's Initial handler below; keeps the
             // TimerQueue timer off the merge's closure so it can't root the hub.
-            var stallProbe = new InitialStallProbe(observables.Select(o => o.Provider).ToArray());
+            var stallProbe = new InitialStallProbe(observables.Select(o => o.Provider).ToArray(), stages);
 
             // Live-stream dedup: track Path so a Removed for a path
             // we never Added is dropped, and an Added for a path that's already
@@ -1412,7 +1414,7 @@ public partial class MeshQuery : IMeshQueryCore
     /// <para>It is fed by <see cref="MarkSeen"/> from each provider's Initial (or silent-completion)
     /// handler; <see cref="Arm"/> starts the timer.</para>
     /// </summary>
-    private sealed class InitialStallProbe(string[] providerNames)
+    private sealed class InitialStallProbe(string[] providerNames, IReportsInitialStage?[]? stages = null)
     {
         private readonly bool[] _seen = new bool[providerNames.Length];
         private readonly object _gate = new();
@@ -1460,6 +1462,29 @@ public partial class MeshQuery : IMeshQueryCore
         }
 
         /// <summary>
+        /// What the providers that have not answered report about themselves, or <c>null</c> when none of
+        /// them reports a stage. Called only once the bound has elapsed. The report is a diagnosis of the
+        /// fault, so it must never replace it: a report that throws is named and left out.
+        /// </summary>
+        private string? StagesOfMissing(Func<IReportsInitialStage, string> read)
+        {
+            if (stages is null)
+                return null;
+            var missing = new List<(string Provider, IReportsInitialStage Stage)>();
+            lock (_gate)
+                for (var k = 0; k < _seen.Length; k++)
+                    if (!_seen[k] && stages[k] is { } stage)
+                        missing.Add((providerNames[k], stage));
+            return missing.Count == 0
+                ? null
+                : string.Join("; ", missing.Select(m =>
+                {
+                    try { return $"{m.Provider} was {read(m.Stage)}"; }
+                    catch (Exception ex) { return $"{m.Provider} could not be described ({ex.GetType().Name})"; }
+                }));
+        }
+
+        /// <summary>
         /// Arms the stall timer. The returned subscription is added to the merge's disposables, so
         /// an unsubscribed query cancels it; <see cref="MarkSeen"/> cancels it earlier, on the
         /// answer. When it fires with providers still missing it hands <paramref name="onStalled"/>
@@ -1503,7 +1528,8 @@ public partial class MeshQuery : IMeshQueryCore
                 // On such a replica the provider is only where the stall was SEEN (MeshWeaver#8100),
                 // and the fault says so.
                 var stalled = new QueryProviderStalledException(missing, delay, query, userId,
-                    ThreadPool.PendingWorkItemCount, ThreadPool.ThreadCount);
+                    ThreadPool.PendingWorkItemCount, ThreadPool.ThreadCount,
+                    StagesOfMissing(stage => stage.StageForCaller));
                 onStalled(stalled, () =>
                 {
                     reportTimeout(new TimeoutTerminal(
@@ -1515,13 +1541,16 @@ public partial class MeshQuery : IMeshQueryCore
                     + "(retryable) rather than left hanging with no error. ThreadPool when this terminal "
                     + "ran: {ThreadPoolPending} queued over {ThreadPoolThreads} thread(s) — {Threshold} "
                     + "or more queued means the replica was backlogged, not the provider slow. I/O pools: "
-                    + "{IoPools}. Fix the cause; never bump the consumer's timeout.",
+                    + "{IoPools}. Stage reached: {Stages}. Fix the cause; never bump the consumer's timeout.",
                     missing, delay.TotalSeconds, query, userId,
                     stalled.ThreadPoolPending, stalled.ThreadPoolThreads,
                     QueryProviderStalledException.BackloggedPendingThreshold,
                     // An instant, with no baseline: a baseline would cost every query a snapshot. A
                     // leaf still queued when the bound elapses is what this can name (Plugins#8116).
-                    MeshWeaver.Mesh.Threading.IoPoolQueueReport.Describe(pools));
+                    MeshWeaver.Mesh.Threading.IoPoolQueueReport.Describe(pools),
+                    // The inner state, reported HERE because this bound always elapses before the read
+                    // check's own (Plugins#8335). For the log only: it says which kinds of row were there.
+                    StagesOfMissing(stage => stage.DescribeForLog()) ?? "not reported by the provider");
                 });
             });
             // Publish the arm so MarkSeen can release it — and re-check, because a provider may have

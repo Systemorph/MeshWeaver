@@ -53,7 +53,7 @@ public sealed record RoleHoldersView
 
 internal static partial class PermissionEvaluator
 {
-    private const string AllAssignmentsQueryId = SecurityQueries.QueryIdPrefix + "assignments-all";
+    private const string AllAssignmentsQueryId = SecurityQueries.AllAssignmentsQueryId;
 
     /// <summary>
     /// Every AccessAssignment in the mesh, explicitly across partitions. 🚨 NOT a fold read and deliberately not in
