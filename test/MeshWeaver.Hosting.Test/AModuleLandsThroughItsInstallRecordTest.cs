@@ -56,10 +56,16 @@ public class AModuleLandsThroughItsInstallRecordTest(ITestOutputHelper output) :
     private int hideStagedOnce;
     private int hidden;
     private int promoteFailures;
-    // Holds the owner watcher's turn after its first promotion was issued, until that write's failure
-    // has been REPORTED — the order in which the retry used to be lost (#8832).
-    private int holdPromotionTurnOnce;
-    private volatile int promotionFailureReported;
+    // Holds the owner watcher's turn after a promotion was issued, until that write's failure has been
+    // REPORTED — the order in which the retry used to be lost (#8832). 🚨 One hold cannot force it: a head
+    // that reaches the watcher AFTER its subscribe arrives on the record hub's own turn, and the write
+    // needs that turn, so the hold waits for what it prevents (5 of 48 runs under load). The watcher is
+    // listening by then, so that is not the order under test. Hence every promotion fails and is held, each
+    // for a bounded time, until one was reported within its turn.
+    private static readonly TimeSpan PromotionHold = TimeSpan.FromSeconds(2);
+    private int holdPromotionTurns;
+    private int promotionsIssued;
+    private int promotionFailuresReported;
     private volatile int reportedBeforeTurnEnded;
     private ModuleLandingService? landing;
     private readonly FakeRegistry registry = new();
@@ -101,17 +107,20 @@ public class AModuleLandsThroughItsInstallRecordTest(ITestOutputHelper output) :
                     },
                     OwnerPromoteSeam = node =>
                     {
-                        if (Interlocked.Exchange(ref failPromoteOnce, 0) != 1)
+                        if (Volatile.Read(ref holdPromotionTurns) == 1
+                                ? reportedBeforeTurnEnded == 1
+                                : Interlocked.Exchange(ref failPromoteOnce, 0) != 1)
                             return node;
                         Interlocked.Increment(ref promoteFailures);
                         throw new InvalidOperationException("the owner's promotion write failed (test fault)");
                     },
-                    OwnerPromotionFailureReportedSeam = () => promotionFailureReported = 1,
+                    OwnerPromotionFailureReportedSeam = () => Interlocked.Increment(ref promotionFailuresReported),
                     OwnerPromotionIssuedSeam = () =>
                     {
-                        if (Interlocked.Exchange(ref holdPromotionTurnOnce, 0) != 1)
+                        if (Volatile.Read(ref holdPromotionTurns) == 0 || reportedBeforeTurnEnded == 1)
                             return;
-                        if (SpinWait.SpinUntil(() => promotionFailureReported == 1, TestTimeouts.Quick))
+                        var issued = Interlocked.Increment(ref promotionsIssued);
+                        if (SpinWait.SpinUntil(() => Volatile.Read(ref promotionFailuresReported) >= issued, PromotionHold))
                             reportedBeforeTurnEnded = 1;
                     },
                     OwnerAnswerSeam = node =>
@@ -898,8 +907,8 @@ public class AModuleLandsThroughItsInstallRecordTest(ITestOutputHelper output) :
         const string key = "module-land-unpromoted";
         await Landing.StageLanding(key, Bytes(module, "1.0.0", RecordPath(id)))
             .Timeout(TestTimeouts.Convergence).Await(ct);
-        Interlocked.Exchange(ref failPromoteOnce, 1);
-        Interlocked.Exchange(ref holdPromotionTurnOnce, forceOrder ? 1 : 0);
+        Interlocked.Exchange(ref failPromoteOnce, forceOrder ? 0 : 1);
+        Interlocked.Exchange(ref holdPromotionTurns, forceOrder ? 1 : 0);
         var record = Record(id, module);
         await Create(record with
         {
@@ -917,12 +926,12 @@ public class AModuleLandsThroughItsInstallRecordTest(ITestOutputHelper output) :
             },
         }, ct);
 
-        if (forceOrder)
-            SpinWait.SpinUntil(() => reportedBeforeTurnEnded == 1, TestTimeouts.Convergence)
-                .Should().BeTrue("the failure was reported while the watcher's turn was held");
-
+        // The read also WAKES the record's hub: until somebody addresses it there is no owner watcher, so
+        // waiting for the promotion before reading waited for nothing (13 of 144 cold starts under load).
         var answered = await Live(id, r => r.FactOutcomes?.ContainsKey(key) == true, ct);
-        Volatile.Read(ref promoteFailures).Should().Be(1, "the owner's first promotion write failed");
+        reportedBeforeTurnEnded.Should().Be(forceOrder ? 1 : 0, "the failure was reported while the watcher's turn was held exactly when that order was asked for");
+        Volatile.Read(ref promoteFailures).Should().Be(forceOrder ? Volatile.Read(ref promotionsIssued) : 1,
+            "every promotion that was armed to fail did, and the next one landed the module");
         answered.FactOutcomes![key].Applied.Should().BeTrue(answered.FactOutcomes[key].Detail);
         answered.ModuleOperations.Should().BeNull("nothing is left queued");
     }

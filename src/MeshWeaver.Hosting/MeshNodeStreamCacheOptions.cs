@@ -26,4 +26,27 @@ public sealed record MeshNodeStreamCacheOptions
     /// always driven by the next natural read.
     /// </summary>
     public TimeSpan ReadStreamSweepInterval { get; init; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// How many UNWATCHED read streams stay open for reuse inside
+    /// <see cref="ReadStreamIdleExpiration"/>. Past it the least recently used are released early.
+    ///
+    /// <para>🚨 The window alone bounds the TIME a mirror is kept, never the NUMBER. Each mirror keeps
+    /// its owner's per-node hub alive with four to six stream hubs, so a caller that reads many distinct
+    /// nodes once (an agent, a sweep) held all of them for ten minutes: 200 reads take a few seconds, and
+    /// a few thousand fill a replica. Reuse is worth keeping for the nodes that are read again, and
+    /// those are the most recently used ones.</para>
+    ///
+    /// <para><b>What a lower number costs.</b> A node read again after its mirror was released is
+    /// activated again, which reads the store. Only a process that uses more distinct unwatched nodes
+    /// than this inside the window pays that. Measured in Doc/Architecture/SyncHubPopulation §11.</para>
+    /// </summary>
+    public int MaxUnwatchedReadStreams { get; init; } = 256;
+
+    /// <summary>
+    /// How often <see cref="MaxUnwatchedReadStreams"/> is enforced, and how long an entry stays untouched
+    /// before it may be released for the bound. Far shorter than <see cref="ReadStreamSweepInterval"/>
+    /// because a burst opens thousands of streams between two idle sweeps.
+    /// </summary>
+    public TimeSpan ReadStreamTrimInterval { get; init; } = TimeSpan.FromSeconds(5);
 }

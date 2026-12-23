@@ -34,6 +34,12 @@ namespace MeshWeaver.Messaging;
 /// state — no verdict, no lock, no scheduling runs on the thread that reported progress (which holds the
 /// emitting hub's own <c>locker</c>), so the lock-order inversion the previous <c>ObserveOn</c> guarded
 /// against cannot arise.</para>
+///
+/// <para><b>The budget is RUNNING time (#9996).</b> While the garbage collector pauses the process, no hub can
+/// make progress, so a pause does not count: a watch's deadline moves out by the pause time that passed since its
+/// last progress. Without that, a process that spent 83 % of its time in collections had about 1.4 s of every
+/// 8 s budget to run in, and healthy teardowns were reported as deadlocks seconds before it ran out of memory.
+/// A real stall is still judged, after a full budget of time in which the process could run.</para>
 /// </summary>
 public sealed class DisposalWatchdogRegistry
 {
@@ -45,6 +51,7 @@ public sealed class DisposalWatchdogRegistry
         new(DefaultResolution, MessageHub.DisposalWatchdogTimeout);
 
     private readonly IScheduler scheduler;
+    private readonly Func<TimeSpan> totalPause;
     private readonly ConcurrentDictionary<long, Watch> watches = new();
     private readonly object timerGate = new();
     private IDisposable? timer;
@@ -57,7 +64,18 @@ public sealed class DisposalWatchdogRegistry
     /// <param name="budget">How long a watch may see no progress before its verdict runs.</param>
     /// <param name="scheduler">The clock and timer; <see cref="DefaultScheduler"/> when null.</param>
     public DisposalWatchdogRegistry(TimeSpan resolution, TimeSpan budget, IScheduler? scheduler = null)
+        : this(resolution, budget, scheduler, GC.GetTotalPauseDuration)
     {
+    }
+
+    /// <summary>The same, with the process's accumulated pause time given (tests).</summary>
+    /// <param name="resolution">How often the ticker walks the watches.</param>
+    /// <param name="budget">How long a watch may see no progress before its verdict runs.</param>
+    /// <param name="scheduler">The clock and timer; <see cref="DefaultScheduler"/> when null.</param>
+    /// <param name="totalPause">How long the process has been paused in total, never decreasing.</param>
+    public DisposalWatchdogRegistry(TimeSpan resolution, TimeSpan budget, IScheduler? scheduler, Func<TimeSpan> totalPause)
+    {
+        this.totalPause = totalPause;
         Resolution = resolution;
         Budget = budget;
         this.scheduler = scheduler ?? DefaultScheduler.Instance;
@@ -89,7 +107,7 @@ public sealed class DisposalWatchdogRegistry
     public Watch Arm(Action<string> onStall, string initialProgress)
     {
         var id = Interlocked.Increment(ref nextId);
-        var watch = new Watch(this, id, onStall, new WatchState(initialProgress, scheduler.Now + Budget));
+        var watch = new Watch(this, id, onStall, new WatchState(initialProgress, scheduler.Now + Budget, totalPause()));
         watches[id] = watch;
         EnsureTimer();
         return watch;
@@ -139,8 +157,9 @@ public sealed class DisposalWatchdogRegistry
         try
         {
             var now = scheduler.Now;
+            var paused = totalPause();
             foreach (var watch in watches.Values)
-                watch.CheckAt(now);
+                watch.CheckAt(now, paused);
         }
         finally
         {
@@ -149,7 +168,10 @@ public sealed class DisposalWatchdogRegistry
         StopIfIdle();
     }
 
-    internal sealed record WatchState(string LastProgress, DateTimeOffset Deadline);
+    /// <param name="LastProgress">What moved last.</param>
+    /// <param name="Deadline">When the budget ends if the process is never paused.</param>
+    /// <param name="PausedAtStart">The process's total pause time when this budget started.</param>
+    internal sealed record WatchState(string LastProgress, DateTimeOffset Deadline, TimeSpan PausedAtStart);
 
     /// <summary>One hub's armed stall detector.</summary>
     public sealed class Watch : IDisposable
@@ -173,20 +195,21 @@ public sealed class DisposalWatchdogRegistry
         public void Progress(string description)
         {
             if (Volatile.Read(ref disposed) != 0) return;
-            Volatile.Write(ref state, new WatchState(description, owner.scheduler.Now + owner.Budget));
+            Volatile.Write(ref state, new WatchState(description, owner.scheduler.Now + owner.Budget, owner.totalPause()));
         }
 
-        internal void CheckAt(DateTimeOffset now)
+        internal void CheckAt(DateTimeOffset now, TimeSpan paused)
         {
             if (Volatile.Read(ref disposed) != 0) return;
             var seen = Volatile.Read(ref state);
-            if (now < seen.Deadline) return;
+            // Time in which the process was paused is no time without progress (#9996).
+            if (now < seen.Deadline + (paused - seen.PausedAtStart)) return;
             // The next verdict is one budget later. A Progress that lands before the compare-exchange
             // wins (the exchange fails, no verdict). One that lands after it replaced the state the
             // exchange wrote, so it is read again right before the verdict and still wins. Only a
             // Progress inside the few instructions between that re-read and the call can no longer stop
             // the verdict — which then reports the stall that was true when it was decided.
-            var next = seen with { Deadline = now + owner.Budget };
+            var next = seen with { Deadline = now + owner.Budget, PausedAtStart = paused };
             if (!ReferenceEquals(Interlocked.CompareExchange(ref state, next, seen), seen))
                 return;
             if (!ReferenceEquals(Volatile.Read(ref state), next) || Volatile.Read(ref disposed) != 0)
