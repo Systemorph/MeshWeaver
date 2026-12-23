@@ -207,7 +207,7 @@ public static class EditorExtensions
         // The form's data id is allocated HERE, before the form is built: Bind would otherwise allocate it
         // afterwards, and a [MeshNodeCollection] field (it reads and writes the whole edited object at this id)
         // could not be dispatched to it (#9327).
-        var dataId = id ?? Guid.NewGuid().AsString()!;
+        var dataId = id ?? Guid.NewGuid().AsString();
         Func<EditorControl, PropertyInfo, EditorControl> map =
             (editor, property) => serviceProvider.MapToSkinnedControl<EditorControl, EditorSkin>(editor, property, viewerLocale, dataId);
         return observable.Bind(_ =>
@@ -1916,13 +1916,11 @@ public static class EditorExtensions
         bool showCaption = true)
     {
         var propName = property.Name.ToCamelCase()!;
-        var displayName = GetToggleableDisplayName(property, host);
-
         var stack = Controls.Stack
             .WithWidth("100%")
             .WithStyle("margin-top: 16px;");
         if (showCaption)
-            stack = stack.WithView(Controls.Label(displayName)
+            stack = stack.WithView(Controls.Label(GetToggleableDisplayName(property, host))
                 .WithStyle("font-weight: 600; color: var(--neutral-foreground-hint); font-size: 0.875rem; margin-bottom: 8px;"));
         stack = stack.WithView((h, _) =>
             h.Stream.GetDataStream<JsonElement>(dataId)
