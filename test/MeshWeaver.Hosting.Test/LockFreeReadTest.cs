@@ -72,6 +72,71 @@ public class LockFreeReadTest : IDisposable
         new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose();
     }
 
+    /// <summary>
+    /// MeshWeaver#10005: one open of an activation entry was refused with EAGAIN, a transport refusal that
+    /// says nothing about the file, and the module was dropped from that read. The same read now succeeds.
+    /// </summary>
+    [Fact]
+    public void ARefusalThatSaysTryAgain_IsTriedAgain_AndTheFileReadsWhole()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "EAGAIN is a Unix error");
+        var path = Path.Combine(root, "record.json");
+        File.WriteAllText(path, "{\"name\":\"Acme.Widgets\"}");
+        var share = new RefusingShare(refusals: 1, TryAgain);
+
+        var read = LockFreeRead.ReadTextWithWriteTime(path, share.Open, share.Pause);
+
+        Assert.Equal("{\"name\":\"Acme.Widgets\"}", read?.Text);
+        Assert.Equal(File.GetLastWriteTimeUtc(path), read?.WrittenAtUtc);
+        Assert.Equal(2, share.Opens);
+        Assert.Equal([LockFreeRead.RetryDelays[0]], share.Pauses);
+    }
+
+    /// <summary>The re-try is bounded: a share that keeps refusing is still reported, with the step and number.</summary>
+    [Fact]
+    public void ARefusalThatOutlastsTheRetries_IsStillThrown()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "EAGAIN is a Unix error");
+        var share = new RefusingShare(refusals: int.MaxValue, TryAgain);
+
+        var fault = Assert.Throws<LockFreeReadException>(() =>
+            LockFreeRead.ReadTextWithWriteTime(Path.Combine(root, "record.json"), share.Open, share.Pause));
+
+        Assert.Equal(LockFreeReadStep.Open, fault.Step);
+        Assert.Equal(TryAgain, fault.ErrorNumber);
+        Assert.Equal(LockFreeRead.RetryDelays.Length + 1, share.Opens);
+        Assert.Equal(LockFreeRead.RetryDelays, share.Pauses);
+    }
+
+    /// <summary>Only "try again" is tried again: any other fault (here EIO) is answered at the first open.</summary>
+    [Fact]
+    public void AnotherFault_IsNotRetried()
+    {
+        const int inputOutputError = 5;
+        var share = new RefusingShare(refusals: int.MaxValue, inputOutputError);
+
+        Assert.Throws<LockFreeReadException>(() =>
+            LockFreeRead.ReadTextWithWriteTime(Path.Combine(root, "record.json"), share.Open, share.Pause));
+
+        Assert.Equal(1, share.Opens);
+        Assert.Empty(share.Pauses);
+    }
+
+    /// <summary>EAGAIN on the platform this test runs on.</summary>
+    private static int TryAgain => OperatingSystem.IsLinux() ? 11 : 35;
+
+    /// <summary>A share that refuses the first opens with one error number, then opens for real.</summary>
+    private sealed class RefusingShare(int refusals, int errorNumber)
+    {
+        public int Opens { get; private set; }
+        public System.Collections.Generic.List<TimeSpan> Pauses { get; } = [];
+
+        public Microsoft.Win32.SafeHandles.SafeFileHandle Open(string path) =>
+            ++Opens <= refusals ? throw new IOException("refused by the share", errorNumber) : LockFreeRead.Open(path);
+
+        public void Pause(TimeSpan delay) => Pauses.Add(delay);
+    }
+
     [Fact]
     public void AnAbsentFile_IsAbsence_NeverAFault()
     {
