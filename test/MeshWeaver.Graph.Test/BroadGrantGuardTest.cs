@@ -68,6 +68,88 @@ public class BroadGrantGuardTest
             BroadGrantKind.SystemForOther, node.Path, "jdoe", WellKnownUsers.System));
     }
 
+    /// <summary>
+    /// Systemorph/MeshWeaver#9421: the Store's plan-tier grant - <c>{scope}/_Access/plantier-{tier}</c>, Viewer to
+    /// the tier GROUP <c>Admin/Tiers/{tier}</c>, written as System with no OnBehalfOf and no governedBy - is not a
+    /// broad grant. A group can never be the one user a write is for, so every such grant used to read as
+    /// <see cref="BroadGrantKind.SystemForOther"/>.
+    /// </summary>
+    [Theory]
+    [InlineData("pro")]
+    [InlineData("dedicated")]
+    [InlineData("enterprise")]
+    public void ThePlanTierGrantOfTheStore_IsNotBroad(string tier)
+    {
+        var (node, assignment) = PlanTierGrant(tier);
+        BroadGrantGuard.Evaluate(node, assignment, System).Should().BeNull();
+    }
+
+    /// <summary>Negative control: the exemption is Viewer only. A higher role on the same node is still broad.</summary>
+    [Theory]
+    [InlineData("Editor")]
+    [InlineData("Commenter")]
+    [InlineData("Admin")]
+    public void ATierGroupGrantAboveViewer_IsStillBroad(string role)
+    {
+        var (node, assignment) = PlanTierGrant("pro", roles: [role]);
+        (BroadGrantGuard.Evaluate(node, assignment, System)?.Kind).Should().Be(BroadGrantKind.SystemForOther);
+    }
+
+    [Fact]
+    public void AViewerPlusAnotherRoleOnATierGroupGrant_IsStillBroad()
+    {
+        var (node, assignment) = PlanTierGrant("pro", roles: ["Viewer", "Commenter"]);
+        (BroadGrantGuard.Evaluate(node, assignment, System)?.Kind).Should().Be(BroadGrantKind.SystemForOther);
+    }
+
+    /// <summary>Negative control: exactly ONE group under Admin/Tiers - never a person, a deeper path or another group.</summary>
+    [Theory]
+    [InlineData("jdoe")]
+    [InlineData("Admin/Tiers/pro/extra")]
+    [InlineData("Admin/Tiers/")]
+    [InlineData("Admin/Tiers")]
+    [InlineData("Admin/Groups/pro")]
+    [InlineData("admin/tiers/pro")]
+    public void APlanTierIdGrantToAnotherSubjectThanATierGroup_IsStillBroad(string subject)
+    {
+        var (node, assignment) = PlanTierGrant("pro", subject: subject);
+        (BroadGrantGuard.Evaluate(node, assignment, System)?.Kind).Should().Be(BroadGrantKind.SystemForOther);
+    }
+
+    /// <summary>Negative control: a Viewer grant to a tier group at an id that is not a plan-tier grant's is still broad.</summary>
+    [Theory]
+    [InlineData("tiergrant")]
+    [InlineData("plantier-")]
+    public void AViewerGrantToATierGroupAtAnotherIdThanAPlanTierId_IsStillBroad(string id)
+    {
+        var (node, assignment) = PlanTierGrant("pro", id: id);
+        (BroadGrantGuard.Evaluate(node, assignment, System)?.Kind).Should().Be(BroadGrantKind.SystemForOther);
+    }
+
+    [Fact]
+    public void APlanTierIdGrantToEveryone_IsStillBroad()
+    {
+        var (node, assignment) = PlanTierGrant("pro", subject: "Public");
+        (BroadGrantGuard.Evaluate(node, assignment, System)?.Kind).Should().Be(BroadGrantKind.PublicSubject);
+    }
+
+    private static (MeshNode Node, AccessAssignment Assignment) PlanTierGrant(
+        string tier, string[]? roles = null, string? subject = null, string? id = null)
+    {
+        var assignment = new AccessAssignment
+        {
+            AccessObject = subject ?? $"Admin/Tiers/{tier}",
+            Roles = [.. (roles ?? new[] { "Viewer" }).Select(r => new RoleAssignment { Role = r })],
+        };
+        var node = new MeshNode(id ?? $"plantier-{tier}", "SocialMedia/_Access")
+        {
+            NodeType = AccessAssignmentGuard.AccessAssignmentNodeType,
+            MainNode = "SocialMedia",
+            Content = assignment,
+        };
+        return (node, assignment);
+    }
+
     /// <summary>A user's own acquisition (subscription, coupon, purchase) stamps OnBehalfOf and passes.</summary>
     [Fact]
     public void ASystemGrantOnBehalfOfItsOwnSubject_Passes()
