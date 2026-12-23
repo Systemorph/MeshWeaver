@@ -28,7 +28,9 @@ namespace MeshWeaver.Mesh.Services;
 ///   <item><see cref="BroadGrantKind.SystemForOther"/> — a grant written under the System identity
 ///     whose subject is not the one user the write is for (<see cref="AccessContext.OnBehalfOf"/>).
 ///     A user's own acquisition (subscription, coupon, purchase) stamps <c>OnBehalfOf</c> and
-///     passes; a sweep, a backfill or an admin enrolling somebody else does not.</item>
+///     passes; a sweep, a backfill or an admin enrolling somebody else does not. The write boundary
+///     lets ONE shape of it through without a governed activity: the plan-tier grant on a package root
+///     (<see cref="PlanTierGrantScope"/>, Systemorph/MeshWeaver#9421).</item>
 ///   <item><see cref="BroadGrantKind.AccessPolicy"/> — a <c>PartitionAccessPolicy</c>
 ///     (<c>{scope}/_Policy</c>) written by anyone: it caps or opens a whole partition at once.</item>
 ///   <item><see cref="BroadGrantKind.GrantRule"/> — a <see cref="GrantRule"/>
@@ -183,6 +185,49 @@ public static class BroadGrantGuard
     public static bool IsBroadSubject(string? subject) =>
         string.Equals(subject, WellKnownUsers.Public, StringComparison.OrdinalIgnoreCase)
         || string.Equals(subject, WellKnownUsers.Anonymous, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The node type a partition root must carry for a plan-tier grant on it to be exempt.</summary>
+    public const string PackageRootNodeType = "Store/Plugin";
+
+    /// <summary>
+    /// The plan tiers whose group may be granted by the exempt shape: the PAID plans. The free plan is
+    /// deliberately absent (every signed-in viewer holds it, so a grant to its group is a grant to
+    /// everybody by another name), and so is any id not listed here: a new plan is a reviewed change.
+    /// </summary>
+    private static readonly ImmutableHashSet<string> PlanTiers = ImmutableHashSet.Create(
+        StringComparer.Ordinal, "personal", "pro", "dedicated", "enterprise");
+
+    /// <summary>
+    /// The partition root a plan-tier grant (Systemorph/MeshWeaver#9421) sits on, or null when this
+    /// assignment is not of that shape. The shape is exactly what the Store's gating pass writes:
+    /// <c>{root}/_Access/plantier-{tier}</c>, where <c>{root}</c> is ONE segment and never <c>Admin</c>,
+    /// the subject is <c>Admin/Tiers/{tier}</c> for the SAME tier, the tier is a paid plan, and
+    /// the assignment holds one role entry, a granted <c>Viewer</c>. Every comparison is ordinal.
+    ///
+    /// <para>🚨 <b>The shape alone authorises nothing.</b> <see cref="Evaluate"/> still reports it as
+    /// <see cref="BroadGrantKind.SystemForOther"/>; the write boundary lets it through only when the root
+    /// it names really is a <see cref="PackageRootNodeType"/>, which takes a read this pure predicate
+    /// cannot do.</para>
+    ///
+    /// <para>🚨 <b>What it does NOT prove: who wrote it, or that the package is sold by plan.</b> Any
+    /// code running as System can write this shape on any package root. Core cannot read the package's
+    /// plan or audience declaration, so a package that is priced on its own, or limited to an audience,
+    /// is not protected by this check. Pure.</para>
+    /// </summary>
+    /// <param name="node">The grant being written.</param>
+    /// <param name="assignment">Its content.</param>
+    public static string? PlanTierGrantScope(MeshNode? node, AccessAssignment? assignment)
+    {
+        if (node?.Path is not { } path || assignment is not { Roles: [{ Denied: false, Role: "Viewer" }] })
+            return null;
+        if (path.Split('/') is not [{ Length: > 0 } root, AccessAssignmentGuard.AccessFolder, var id]
+            || string.Equals(root, "Admin", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return PlanTiers.Any(tier => string.Equals(id, $"plantier-{tier}", StringComparison.Ordinal)
+                                     && string.Equals(assignment.AccessObject, $"Admin/Tiers/{tier}", StringComparison.Ordinal))
+            ? root
+            : null;
+    }
 
     /// <summary>The write runs as the platform's own identity. Pure.</summary>
     public static bool IsSystem([NotNullWhen(true)] AccessContext? writer) =>
