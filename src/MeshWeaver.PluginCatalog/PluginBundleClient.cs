@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Reactive.Linq;
 using System.Text.Json;
 using MeshWeaver.Graph.Configuration;
+using MeshWeaver.Hosting;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
@@ -567,7 +568,7 @@ public sealed class PluginBundleClient
                     return Observable.Return<IReadOnlyList<ShippedBuild>>([]);
                 }
                 var origin = $"{_registryUrl} {pluginId}@{bundle.Version}";
-                var exact = MeshWeaver.Hosting.PrebuiltAdoptionPolicy.Resolve(_hub.ServiceProvider) == MeshWeaver.Hosting.VersionStrictness.Exact;
+                var exact = PrebuiltAdoptionPolicy.Resolve(_hub.ServiceProvider) == VersionStrictness.Exact;
                 return Download(pluginId, bundle, index)
                     .SelectMany(result => result.Bytes is null
                         ? Observable.Return<IReadOnlyList<ShippedBuild>>([])
@@ -603,48 +604,59 @@ public sealed class PluginBundleClient
         ILogger? logger, string liveKey, string? livePlatformVersion, bool exact = false)
     {
         var (manifest, assemblies) = read;
-        // A producer NEWER than the running build under THIS compatibility key is not declined on the
-        // comparison: each payload is measured (types and members, against the running process) and
-        // only those that link are returned. Everything else declines exactly as before.
-        // Exact (Modules:VersionStrictness) keeps the plain producer-floor decline here too, as in the sweep.
-        if (!exact
-            && manifest is not null
-            && MeshWeaver.Compiler.PlatformCompatibility.IsFloorOnlyDecline(
-                manifest.FrameworkMvid, manifest.ProducerPlatformVersion, manifest.PlatformCeiling,
-                liveKey, livePlatformVersion))
-        {
-            var closure = assemblies.Select(a => Path.GetFileNameWithoutExtension(a.NodePath))
-                .Concat((manifest!.Assemblies ?? []).Select(e => Path.GetFileNameWithoutExtension(e.Assembly ?? "")))
-                .Concat((manifest.Module?.Assemblies ?? []).Select(f => Path.GetFileNameWithoutExtension(f)))
-                .Where(n => !string.IsNullOrEmpty(n))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var surface = ModulePlatformSurface.OfRunningProcess(AppContext.BaseDirectory);
-            var linked = new List<ShippedBuild>();
-            foreach (var a in assemblies)
-            {
-                var link = ModulePlatformLink.Check(a.Assembly, a.NodePath, closure, surface, ModuleLinkOptions.WithMembers);
-                if (link.MayLoad)
-                    linked.Add(new ShippedBuild(a.NodePath, a.Assembly, a.Pdb, origin));
-                else
-                    logger?.LogInformation(
-                        "Shipped build {NodePath} from {Origin} (platform {Producer}, running {Running}) needs "
-                        + "surface this platform lacks: {Report} - compiling instead",
-                        a.NodePath, origin, manifest.ProducerPlatformVersion,
-                        livePlatformVersion, link.Report());
-            }
-            return linked;
-        }
+        if (manifest is null)
+            return DeclinedWhole("the bundle has no readable manifest");
         if (PrebuiltAssemblySeeder.DeclineReason(
-                manifest?.FrameworkMvid, manifest?.ProducerPlatformVersion, manifest?.PlatformCeiling,
-                liveKey, livePlatformVersion) is { } reason)
+                manifest.FrameworkMvid, null, manifest.PlatformCeiling, liveKey, livePlatformVersion) is { } reason)
+            return DeclinedWhole(reason);
+
+        // Same compatibility key, inside the ceiling. A producer NEWER than the running build, or one
+        // the manifest does not name (MeshWeaver#10011), is not judged on a version: each payload is
+        // measured (types and members, against the running process) and only those that link are
+        // returned. Exact (Modules:VersionStrictness) keeps the plain decline of a newer producer.
+        var live = new PrebuiltAdoptionPolicy.Live(liveKey, livePlatformVersion, RequirePrebuilt: false);
+        var decision = PrebuiltAdoptionPolicy.Decide(
+            exact ? VersionStrictness.Exact : VersionStrictness.Family, CandidateOf(manifest), live);
+        if (!decision.Adopts)
+            return DeclinedWhole(decision.Reason);
+
+        var closure = PrebuiltAdoptionPolicy.ClosureOf(manifest);
+        var surface = RunningSurface();
+        var linked = new List<ShippedBuild>();
+        foreach (var a in assemblies)
         {
-            logger?.LogInformation("Shipped builds from {Origin} declined whole: {Reason}", origin, reason);
+            var verdict = PrebuiltAdoptionPolicy.Measure(decision, a.Assembly, a.NodePath, closure, surface, live);
+            if (verdict.Adopts)
+                linked.Add(new ShippedBuild(a.NodePath, a.Assembly, a.Pdb, origin));
+            else
+                logger?.LogWarning(
+                    "Shipped build {NodePath} from {Origin} (platform {Producer}, running {Running}) not used: "
+                    + "{Reason}",
+                    a.NodePath, origin, manifest.ProducerPlatformVersion ?? "(not stated)",
+                    livePlatformVersion, verdict.Reason);
+        }
+        return linked;
+
+        IReadOnlyList<ShippedBuild> DeclinedWhole(string why)
+        {
+            logger?.LogInformation("Shipped builds from {Origin} declined whole: {Reason}", origin, why);
             return [];
         }
-        return assemblies
-            .Select(a => new ShippedBuild(a.NodePath, a.Assembly, a.Pdb, origin))
-            .ToList();
     }
+
+    /// <summary>The bundle as <see cref="PrebuiltAdoptionPolicy"/> sees it. No release marker is
+    /// consulted: every caller has already established the compatibility key.</summary>
+    private static PrebuiltAdoptionPolicy.Candidate CandidateOf(BundleReader.Manifest manifest) =>
+        new(manifest.FrameworkMvid, null, manifest.Module?.MinMeshVersion)
+        {
+            ProducerPlatformVersion = manifest.ProducerPlatformVersion,
+            PlatformCeiling = manifest.PlatformCeiling,
+        };
+
+    /// <summary>The running process's surface, read on the first assembly that owes a measurement.</summary>
+    private static Lazy<ModulePlatformSurface> RunningSurface() =>
+        new(() => ModulePlatformSurface.OfRunningProcess(AppContext.BaseDirectory),
+            LazyThreadSafetyMode.ExecutionAndPublication);
 
     /// <summary>
     /// Records a miss and reports it as the zero every caller already handles — or, on a mesh that
@@ -1819,8 +1831,28 @@ public sealed class PluginBundleClient
                         "the bundle carried no assemblies" + why);
                 }
 
+                // 🚨 MeshWeaver#10011 — the same decision and the same measurement the published share
+                // applies (PrebuiltAdoptionPolicy). This lane used to compare versions only: a NEWER
+                // producer was declined whole, and a manifest that named NO producer (which is what the
+                // registry served) was adopted unmeasured, as if unknown meant older. 25 NodeTypes
+                // compiled on a newer platform landed that way and called a member this one lacks.
+                var live = PrebuiltAdoptionPolicy.LiveOf(_hub.ServiceProvider);
+                var decision = PrebuiltAdoptionPolicy.Decide(
+                    PrebuiltAdoptionPolicy.Resolve(_hub.ServiceProvider), CandidateOf(manifest!), live);
+                if (!decision.Adopts)
+                {
+                    _logger?.LogWarning(
+                        "Bundle for {Plugin} DECLINED whole: {Reason} — {Consequence}",
+                        pluginId, decision.Reason, MissConsequence("compiling instead"));
+                    return Miss(pluginId, BundleAdoptionKind.BundleDeclined, decision.Reason);
+                }
+                var closure = PrebuiltAdoptionPolicy.ClosureOf(manifest!);
+                var surface = RunningSurface();
+
                 return assemblies
-                    .Select(a => PrebuiltAssemblySeeder.SeedDetailed(
+                    .Select(a => Measured(a, pluginId, decision, closure, surface, live) is { } refused
+                        ? Observable.Return((a.NodePath, Outcome: refused))
+                        : PrebuiltAssemblySeeder.SeedDetailed(
                         _hub, a.NodePath, a.Assembly, a.Pdb, manifest!.FrameworkMvid, _logger,
                         a.Dependencies,
                         // 🚨 #2813 — the producer's source fingerprint, or null from a legacy
@@ -1840,8 +1872,11 @@ public sealed class PluginBundleClient
                         a.SourcePaths,
                         a.SourceIncludes,
                         // The bytes' platform RANGE (policy platform-backwards-compatibility):
-                        // declined loudly outside floor..ceiling, never adopted.
-                        manifest.ProducerPlatformVersion,
+                        // declined loudly outside floor..ceiling, never adopted. Bytes that crossed
+                        // the floor on the measurement are stamped with the RUNNING build, the one
+                        // they were verified to bind on.
+                        PrebuiltAdoptionPolicy.StampedPlatformVersion(
+                            decision, live.PlatformVersion, manifest.ProducerPlatformVersion),
                         manifest.PlatformCeiling)
                         // The producer's dependency edges for the build the record now serves
                         // (Doc/Architecture/DependencyGraph → adopted prebuilts). Never changes the verdict.
@@ -1887,6 +1922,25 @@ public sealed class PluginBundleClient
                     })
                     .Select(seeded => seeded.Count(s => PrebuiltAssemblySeeder.IsCovered(s.Outcome)));
             });
+
+    /// <summary>
+    /// Runs the link check <paramref name="decision"/> calls for over one payload; null when it may be
+    /// seeded, else the outcome to record. Named loudly, with the missing member: the type keeps the
+    /// build it serves (or compiles), and this line is the only place that says why.
+    /// </summary>
+    private PrebuiltAssemblySeeder.SeedOutcome? Measured(
+        BundleReader.Payload payload, string pluginId, AdoptionDecision decision,
+        IReadOnlySet<string> closure, Lazy<ModulePlatformSurface> surface, PrebuiltAdoptionPolicy.Live live)
+    {
+        var verdict = PrebuiltAdoptionPolicy.Measure(
+            decision, payload.Assembly, payload.NodePath, closure, surface, live);
+        if (verdict.Adopts)
+            return null;
+        _logger?.LogWarning(
+            "Bundle for {Plugin}: {NodePath} NOT adopted ({Verdict}): {Reason}",
+            pluginId, payload.NodePath, verdict.Verdict, verdict.Reason);
+        return PrebuiltAssemblySeeder.SeedOutcome.DeclinedUnlinkable;
+    }
 
     // Per-REQUEST auth header — never on the client: _http can be the process-wide SharedHttp, and
     // mutating its DefaultRequestHeaders would leak this registry's token to every other registry.

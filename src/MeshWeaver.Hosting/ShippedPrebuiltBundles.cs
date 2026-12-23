@@ -1733,7 +1733,7 @@ public static class ShippedPrebuiltBundles
                             .SelectMany(payload => SeedPayloads(
                                 mesh, bundlePath, manifest.FrameworkMvid,
                                 payload.Assemblies, alreadyCurrent, logger, onCovered,
-                                decision, context, ClosureOf(manifest), FileNamesOf(manifest),
+                                decision, context, PrebuiltAdoptionPolicy.ClosureOf(manifest), FileNamesOf(manifest),
                                 // The bytes' platform RANGE (policy
                                 // platform-backwards-compatibility) — floor and ceiling as the
                                 // producer stated them; the seeder declines outside it, loudly.
@@ -1815,20 +1815,6 @@ public static class ShippedPrebuiltBundles
             });
     }
 
-    /// <summary>The simple names of every assembly travelling in the bundle — the module's own
-    /// closure, out of the link check's denominator.</summary>
-    private static ImmutableHashSet<string> ClosureOf(Plugin.Packaging.BundleReader.Manifest manifest)
-    {
-        var names = ImmutableHashSet.CreateBuilder<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var entry in manifest.Assemblies ?? [])
-            if (!string.IsNullOrEmpty(entry.Assembly))
-                names.Add(Path.GetFileNameWithoutExtension(entry.Assembly));
-        foreach (var file in manifest.Module?.Assemblies ?? [])
-            if (!string.IsNullOrEmpty(file))
-                names.Add(Path.GetFileNameWithoutExtension(file));
-        return names.ToImmutable();
-    }
-
     /// <summary>Node path → the entry's assembly simple name (for the link report).</summary>
     private static ImmutableDictionary<string, string> FileNamesOf(Plugin.Packaging.BundleReader.Manifest manifest)
         => (manifest.Assemblies ?? [])
@@ -1866,11 +1852,9 @@ public static class ShippedPrebuiltBundles
                     {
                         var moduleName = fileNames is not null && fileNames.TryGetValue(a.NodePath, out var n)
                             ? n : a.NodePath;
-                        var link = ModulePlatformLink.Check(
-                            a.Assembly, moduleName, closure ?? ImmutableHashSet<string>.Empty,
-                            context!.Surface.Value,
-                            PrebuiltAdoptionPolicy.LinkOptionsFor(decision));
-                        var verdict = PrebuiltAdoptionPolicy.AfterLink(decision!, link, context.Live);
+                        var verdict = PrebuiltAdoptionPolicy.Measure(
+                            decision!, a.Assembly, moduleName, closure ?? ImmutableHashSet<string>.Empty,
+                            context!.Surface, context.Live);
                         if (verdict.Verdict == AdoptionVerdict.Refuse)
                         {
                             logger?.LogCritical(

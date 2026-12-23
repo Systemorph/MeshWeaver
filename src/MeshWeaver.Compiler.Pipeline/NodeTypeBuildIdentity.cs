@@ -102,8 +102,9 @@ public static class NodeTypeBuildIdentity
     /// explicit — the platform-range half (policy <c>platform-backwards-compatibility</c>): within
     /// one compatibility key a record whose FLOOR (<see cref="NodeTypeDefinition.CompiledPlatformVersion"/>,
     /// the build that produced it) is NEWER than <paramref name="livePlatformVersion"/>, or whose
-    /// CEILING is below it, is refused — both versions named. An absent floor is "unknown producer =
-    /// older" and admitted.
+    /// CEILING is below it, is refused — both versions named. An absent floor is admitted: this
+    /// judges a build already on record, and the member-level measurement an unknown producer owes
+    /// happens before its bytes are recorded (<c>PrebuiltAdoptionPolicy</c>, MeshWeaver#10011).
     /// </summary>
     /// <param name="definition">The NodeType record.</param>
     /// <param name="liveFrameworkVersion">This process's compatibility key.</param>
