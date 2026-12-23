@@ -5276,7 +5276,10 @@ internal static class NodeTypeCompilationHelpers
 
     internal static string BuildInputsToken(
         string? modulesHash, IReadOnlyDictionary<string, long>? sources) =>
-        $"fw={FrameworkVersion};mod={modulesHash ?? "(none)"};src={SourceToken(sources)}";
+        $"fw={FrameworkVersion};mod={modulesHash ?? "(none)"}{SourceTokenPart}{SourceToken(sources)}";
+
+    // The source half of the token is its last part; SourcesMovedPastFailure compares only that.
+    private const string SourceTokenPart = ";src=";
 
     /// <summary>
     /// 🚨 <b>THE Pending door (#3390)</b> — the ONE place a <see cref="NodeTypeDefinition"/> may be
@@ -5370,7 +5373,8 @@ internal static class NodeTypeCompilationHelpers
     /// stale rebuilds automatically, a type that failed the first time never did.</para>
     ///
     /// <para>So this predicate is deliberately the COMPLEMENT: it applies exactly where the
-    /// framework-stale twin cannot — a settled failure with NO recorded assembly — and compares the
+    /// framework-stale twin cannot — a settled failure with NO recorded assembly, or one over a build that
+    /// is not stale and whose verdict no longer covers the live sources (#9126) — and compares the
     /// stamped verdict inputs against the live ones instead of comparing assembly coordinates.</para>
     ///
     /// <para><b>Bounded by construction.</b> The kickoff writes the live token into
@@ -5432,8 +5436,14 @@ internal static class NodeTypeCompilationHelpers
         // out of its CPU-lane bound kept their last good build and sat red for about 7 h. A STALE
         // build stays the twin's until its one-shot kickoff has acted (it consumed its Take(1));
         // after that this re-drive is the only thing left that can retry it.
+        //
+        // 🚨 #9126: the same holds for an ERROR on a type that HAS a build once its SOURCES moved past
+        // the failure. The park that retries it on a source change is in memory, so after a restart or
+        // on another replica nothing retried a type whose missing shared source arrived later. Only
+        // the source half counts: a framework or module move over a recorded build is the stale
+        // kickoff's question, and one attempt per source set follows from the stamp in the flip.
         && (NoRecordedBuild(def)
-            || (def.CompilationStatus is CompilationStatus.Unavailable
+            || ((def.CompilationStatus is CompilationStatus.Unavailable || SourcesMovedPastFailure(def))
                 && (staleBuildKickoffSpent || !HasStaleFrameworkBuild(def, GuardsOrHash(guards, modulesHash)))))
         // The source set must be ESTABLISHED before it can be compared — see above.
         && def.CurrentSourceVersions is not null
@@ -5496,6 +5506,18 @@ internal static class NodeTypeCompilationHelpers
     // The guards ownership is judged with: the caller's full set, else the modules hash alone.
     private static BuildGuards? GuardsOrHash(BuildGuards? guards, string? modulesHash) =>
         guards ?? (modulesHash is null ? null : new BuildGuards(modulesHash, null, ""));
+
+    /// <summary>
+    /// Whether the live source set differs from the one the standing failure was formed under — the
+    /// source half of <see cref="NodeTypeDefinition.FailedBuildInputs"/> alone (#9126). An absent
+    /// stamp or an unseeded live set answers NO: neither says the sources moved. Pure.
+    /// </summary>
+    /// <param name="def">The settled definition.</param>
+    /// <returns>True when the sources are known to have moved past the failure.</returns>
+    internal static bool SourcesMovedPastFailure(NodeTypeDefinition def) =>
+        def.CurrentSourceVersions is { } live
+        && !string.IsNullOrEmpty(def.FailedBuildInputs)
+        && !def.FailedBuildInputs.EndsWith($"{SourceTokenPart}{SourceToken(live)}", StringComparison.Ordinal);
 
     // No assembly coordinates were ever recorded — what only a successful compile writes.
     private static bool NoRecordedBuild(NodeTypeDefinition def) =>
