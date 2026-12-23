@@ -261,7 +261,7 @@ unchanged is a no-op, changed syncs to the incoming commit, and a module whose d
 floor is above the running platform is declined by name without holding its siblings. The seal
 decides only whether a NodeType ADOPTS prebuilt bytes or COMPILES from the synced source. A
 content-repo merge that "did not arrive" is therefore not waiting for a seal: read the module's
-outcome on `/health` (`publication-seal`) instead. Manual:
+outcome instead: `/health` (`publication-seal`) counts them, the portal's log names each one. Manual:
 [ModuleSyncPerManifestHash.md](../../../src/MeshWeaver.Documentation/Data/Architecture/ModuleSyncPerManifestHash.md).
 
 ### The `main-cd.yml` trigger gate and its three SILENT consequences

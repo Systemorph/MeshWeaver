@@ -262,7 +262,8 @@ way (see the per-NodeType page).
   `activity.gitsync.modulesDeclined` for a platform floor, `activity.gitsync.modulesRequirementUnmet`
   for an unmet requirement.
 - **The settings tab**: `ui.gitSync.modulesDeclined` and `ui.gitSync.modulesUnchanged`.
-- **`/health`** (`publication-seal`): every module's last outcome, by Space. A decline that outlives
+- **`/health`** (`publication-seal`): how many modules had each last outcome; the portal's log names
+  them, by Space, with the reason of every decline. A decline that outlives
   the 45-minute CI job cap reads Degraded, never Unhealthy.
 
 ## What this does NOT do

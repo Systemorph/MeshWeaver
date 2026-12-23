@@ -456,13 +456,14 @@ waiting or re-running is the remedy.
 > question above has one answer: every lane learns whether the publication exists at its upstream
 > fetch, by identity.
 
-**2. Is the lag over?** The portal's public `/health` carries a `publication-seal` entry that states,
-for the identity it is serving, every source sealed under it. Read it before re-running — if the
-identity it names does not hold a `plugins` seal, a re-run reproduces the 404:
+**2. Is the lag over?** The portal's `/health` carries a `publication-seal` entry that states,
+for the identity it is serving, how many sources are sealed under it; the portal's log names each one.
+Read them before re-running — if that identity does not hold a `plugins` seal, a re-run reproduces the
+404:
 
 ```
-publication-seal: Healthy — framework identity <I> holds 8 publication(s): 'crm' ← … (sealed);
-'plugins' ← Systemorph/MeshWeaver.Plugins @ … (sealed); … no repository is currently held by the seal.
+publication-seal: Healthy — framework identity <I> holds 8 publication(s), 8 sealed; last read ….
+no repository is currently held by the seal. …
 ```
 
 🚨 **That entry reports the identity the portal is RUNNING, not every identity the registry holds** —
