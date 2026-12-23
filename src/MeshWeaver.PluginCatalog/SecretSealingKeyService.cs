@@ -14,7 +14,16 @@ namespace MeshWeaver.PluginCatalog;
 /// <summary>The public half of the sealing key, as published to installations.</summary>
 /// <param name="KeyId">The key's id, named by every envelope sealed to it.</param>
 /// <param name="PublicKey">The P-256 public key, base64 SPKI.</param>
-public sealed record SealingPublicKey(string KeyId, string PublicKey);
+public sealed record SealingPublicKey(string KeyId, string PublicKey)
+{
+    /// <summary>The ML-KEM-768 encapsulation key, base64; null when the stored key has none. Offers hybrid envelopes.</summary>
+    public string? MlKemPublicKey { get; init; }
+
+    internal static SealingPublicKey Of(SecretSealingKey stored) => new(stored.CurrentId, stored.CurrentPublicKey)
+    {
+        MlKemPublicKey = stored.CurrentMlKemPublicKey is { Length: > 0 } key ? key : null,
+    };
+}
 
 /// <summary>
 /// The control instance's secret-sealing key: an installation seals a secret to its PUBLIC half
@@ -29,6 +38,10 @@ public sealed record SealingPublicKey(string KeyId, string PublicKey);
 /// <para><b>Rotation.</b> The key rotates every <see cref="SecretSealingKeys.RotationInterval"/>; the outgoing key
 /// stays accepted for <see cref="SecretSealingKeys.RotationGrace"/>, so a value sealed just before a rotation
 /// still opens. An envelope naming any other key id does not open.</para>
+///
+/// <para><b>Post-quantum.</b> Where the operating system has ML-KEM, a key pair carries an ML-KEM-768 half too and
+/// installations seal hybrid envelopes to it. A key minted before that is rotated once, on the next resolve, to one
+/// that has it; the outgoing key keeps its ordinary grace window.</para>
 /// </summary>
 public sealed class SecretSealingKeyService(IMessageHub hub, ILogger<SecretSealingKeyService> logger)
 {
@@ -36,7 +49,7 @@ public sealed class SecretSealingKeyService(IMessageHub hub, ILogger<SecretSeali
 
     /// <summary>The public key to seal to, minting the pair on first use and rotating it when it is due. Cold; emits once.</summary>
     public IObservable<SealingPublicKey> PublicKey()
-        => Resolve().Select(stored => new SealingPublicKey(stored.CurrentId, stored.CurrentPublicKey));
+        => Resolve().Select(SealingPublicKey.Of);
 
     /// <summary>
     /// The current public key if one exists; null otherwise. <b>Never mints and never rotates</b>: this is what the
@@ -47,7 +60,7 @@ public sealed class SecretSealingKeyService(IMessageHub hub, ILogger<SecretSeali
     {
         var access = hub.ServiceProvider.GetService<AccessService>();
         return access.RunAsSystem(Read).Select(stored =>
-            stored is null ? null : new SealingPublicKey(stored.CurrentId, stored.CurrentPublicKey));
+            stored is null ? null : SealingPublicKey.Of(stored));
     }
 
     /// <summary>
@@ -73,8 +86,15 @@ public sealed class SecretSealingKeyService(IMessageHub hub, ILogger<SecretSeali
                 var protectedPrivate = stored.ProtectedPrivateKeyFor(envelope.KeyId, DateTimeOffset.UtcNow);
                 if (protectedPrivate is null || Unprotect(protector, protectedPrivate) is not { } privateKey)
                     return null;
-                try { return envelope.Unseal(privateKey, context); }
-                finally { CryptographicOperations.ZeroMemory(privateKey); }
+                var mlKemSeed = envelope.Version == SecretEnvelope.HybridVersion
+                    ? Unprotect(protector, stored.ProtectedMlKemPrivateKeyFor(envelope.KeyId, DateTimeOffset.UtcNow))
+                    : null;
+                try { return envelope.Unseal(privateKey, mlKemSeed, context); }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(privateKey);
+                    CryptographicOperations.ZeroMemory(mlKemSeed);
+                }
             });
         });
 
@@ -90,7 +110,7 @@ public sealed class SecretSealingKeyService(IMessageHub hub, ILogger<SecretSeali
                     ? Create()
                     : Rotated(_ => true)))
             .Do(_ => logger.LogInformation("Secret sealing key rotated by {By}; the outgoing key stays accepted for {Grace}", rotatedBy, SecretSealingKeys.RotationGrace))
-            .Select(stored => new SealingPublicKey(stored.CurrentId, stored.CurrentPublicKey));
+            .Select(SealingPublicKey.Of);
 
     /// <summary>
     /// The control-plane shape (Doc/Architecture/AuthorizeAsCallerExecuteAsSystem): check the CALLER's
@@ -129,12 +149,22 @@ public sealed class SecretSealingKeyService(IMessageHub hub, ILogger<SecretSeali
         // caller is an HTTP request that must not be left holding System.
         return access.RunAsSystem(() => Read().SelectMany(stored =>
             stored is null ? Create()
-            : IsDue(stored, DateTimeOffset.UtcNow) ? Rotated(there => IsDue(there, DateTimeOffset.UtcNow))
+            : NeedsRotation(stored) ? Rotated(NeedsRotation)
             : Observable.Return(stored)));
     }
 
     /// <summary>Whether a new key is due at <paramref name="now"/>. Pure.</summary>
     internal static bool IsDue(SecretSealingKey key, DateTimeOffset now) => key.RotateAfter is { } due && now >= due;
+
+    /// <summary>
+    /// Whether the key has no ML-KEM half although this process could mint one. False where ML-KEM is unavailable, so
+    /// such a host never rotates in a loop towards a key it cannot make. Pure.
+    /// </summary>
+    internal static bool LacksHybrid(SecretSealingKey key, bool hybridSupported)
+        => hybridSupported && string.IsNullOrEmpty(key.CurrentMlKemPublicKey);
+
+    private static bool NeedsRotation(SecretSealingKey key)
+        => IsDue(key, DateTimeOffset.UtcNow) || LacksHybrid(key, SecretEnvelope.HybridSupported);
 
     /// <summary>
     /// What a rotation makes of the key as the WRITER's mirror holds it (the update lambda runs there, not on the
@@ -169,6 +199,7 @@ public sealed class SecretSealingKeyService(IMessageHub hub, ILogger<SecretSeali
     {
         var protector = hub.ServiceProvider.GetRequiredService<IProviderKeyProtector>();
         var (publicKey, privateKey) = SecretEnvelope.GenerateKeyPair();
+        var (mlKemPublicKey, mlKemSeed) = SecretEnvelope.HybridSupported ? SecretEnvelope.GenerateMlKemKeyPair() : ([], []);
         var now = DateTimeOffset.UtcNow;
         try
         {
@@ -179,6 +210,8 @@ public sealed class SecretSealingKeyService(IMessageHub hub, ILogger<SecretSeali
                 // Required: a private key that cannot be encrypted is not stored at all.
                 ProtectedCurrentPrivateKey = protector.Protect(Convert.ToBase64String(privateKey))
                     ?? throw new InvalidOperationException("The sealing key cannot be stored: no master key is configured."),
+                CurrentMlKemPublicKey = Convert.ToBase64String(mlKemPublicKey),
+                ProtectedCurrentMlKemPrivateKey = protector.Protect(Convert.ToBase64String(mlKemSeed)) ?? "",
                 CurrentIssuedAt = now,
                 RotateAfter = now.Add(SecretSealingKeys.RotationInterval),
             };
@@ -186,6 +219,7 @@ public sealed class SecretSealingKeyService(IMessageHub hub, ILogger<SecretSeali
         finally
         {
             CryptographicOperations.ZeroMemory(privateKey);
+            CryptographicOperations.ZeroMemory(mlKemSeed);
         }
     }
 
