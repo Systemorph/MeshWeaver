@@ -532,9 +532,9 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
         var lookup = live.Failure is { } failure
             ? $"{Environment.NewLine}   (the running process could not be asked for the names the dump lacks: {failure})"
             : "";
-        return recovered.Count > 0
+        return recovered is { Count: > 0 }
             ? (recovered, RecoveredNote + lookup)
-            : (walked.Select(RenderFrame).ToArray(), UnwalkableNote + lookup);
+            : (walked.Select(RenderFrame).ToArray(), NoMethodNote(registersRead: recovered is not null) + lookup);
     }
 
     /// <summary>Printed under frames read from the frame pointers.</summary>
@@ -547,29 +547,30 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
         "(no managed method could be read: the thread is in native code the runtime's walk cannot leave, "
         + "and its frame pointers lead to none)";
 
-    /// <summary>The managed frames <paramref name="thread"/>'s registers and stack memory lead to.</summary>
-    private static IReadOnlyList<string> FramesFromFramePointers(ClrThread thread, int max, LiveMethodNames live)
+    /// <summary>
+    /// Printed when the walk named no managed method and the registers could not be read, so no frame pointer
+    /// was followed. It is not <see cref="UnwalkableNote"/>: that one sends the reader after a broken chain.
+    /// </summary>
+    internal const string UnreadRegistersNote =
+        "(no managed method could be read: the thread is in native code the runtime's walk cannot leave, "
+        + "and its registers could not be read (they are not in the dump, or this architecture is not covered), "
+        + "so its frame pointers were not followed)";
+
+    /// <summary>
+    /// The managed frames <paramref name="thread"/>'s registers and stack memory lead to, or <c>null</c> when
+    /// the registers could not be read and nothing was followed.
+    /// </summary>
+    private static IReadOnlyList<string>? FramesFromFramePointers(ClrThread thread, int max, LiveMethodNames live)
     {
         var runtime = thread.Runtime;
         var reader = runtime.DataTarget.DataReader;
-        // Where the thread context keeps the registers, and the CONTEXT_FULL flags that ask for them
-        // (winnt.h's CONTEXT, which the runtime uses on every OS).
-        var layout = reader.Architecture switch
-        {
-            Architecture.X64 => (Size: 1232, Flags: 0x10000Bu, StackPointer: 0x98, FramePointer: 0xA0, Link: -1),
-            Architecture.Arm64 => (Size: 912, Flags: 0x400007u, StackPointer: 0x100, FramePointer: 0xF0, Link: 0xF8),
-            _ => default,
-        };
-        if (layout.Size == 0)
-            return [];
-        var context = new byte[layout.Size];
-        if (!reader.GetThreadContext(thread.OSThreadId, layout.Flags, context))
-            return [];
-        ulong Register(int offset) => BitConverter.ToUInt64(context, offset);
+        if (ReadRegisters(reader.Architecture, (flags, context) => reader.GetThreadContext(thread.OSThreadId, flags, context))
+            is not { } registers)
+            return null;
         return FramesFromFramePointers(
-            Register(layout.StackPointer),
-            Register(layout.FramePointer),
-            layout.Link < 0 ? 0 : Register(layout.Link),
+            registers.StackPointer,
+            registers.FramePointer,
+            registers.Link,
             address => reader.ReadPointer(address, out var value) ? value : null,
             // A return address is the instruction AFTER the call, which can be past the method's end.
             returnAddress => returnAddress == 0
@@ -577,6 +578,36 @@ internal sealed class BlockedThreadStacks(string? dacPath = null, Action<string>
                 : runtime.GetMethodByInstructionPointer(returnAddress - 1)?.Signature ?? live.At(returnAddress - 1),
             max);
     }
+
+    /// <summary>
+    /// The registers a thread's frames start from, or <c>null</c> when the dump does not give them: an
+    /// architecture whose context layout is not known here, or a thread whose context the dump lacks.
+    /// </summary>
+    /// <param name="architecture">The architecture of the dump.</param>
+    /// <param name="readContext">Fills the buffer with the thread's context for these flags, or answers <c>false</c>.</param>
+    internal static (ulong StackPointer, ulong FramePointer, ulong Link)? ReadRegisters(
+        Architecture architecture, Func<uint, byte[], bool> readContext)
+    {
+        // Where the thread context keeps the registers, and the CONTEXT_FULL flags that ask for them
+        // (winnt.h's CONTEXT, which the runtime uses on every OS).
+        var layout = architecture switch
+        {
+            Architecture.X64 => (Size: 1232, Flags: 0x10000Bu, StackPointer: 0x98, FramePointer: 0xA0, Link: -1),
+            Architecture.Arm64 => (Size: 912, Flags: 0x400007u, StackPointer: 0x100, FramePointer: 0xF0, Link: 0xF8),
+            _ => default,
+        };
+        if (layout.Size == 0)
+            return null;
+        var context = new byte[layout.Size];
+        if (!readContext(layout.Flags, context))
+            return null;
+        ulong Register(int offset) => BitConverter.ToUInt64(context, offset);
+        return (Register(layout.StackPointer), Register(layout.FramePointer), layout.Link < 0 ? 0 : Register(layout.Link));
+    }
+
+    /// <summary>What is printed under a thread whose walk named no managed method and whose recovery found none.</summary>
+    /// <param name="registersRead">Whether the thread's registers were read, so its frame pointers were followed.</param>
+    internal static string NoMethodNote(bool registersRead) => registersRead ? UnwalkableNote : UnreadRegistersNote;
 
     /// <summary>How many words above the stack pointer are searched for a frame record when the chain is broken.</summary>
     internal const int MaxScannedWords = 8192;
