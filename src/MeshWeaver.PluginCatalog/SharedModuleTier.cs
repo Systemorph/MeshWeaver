@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Microsoft.Extensions.Configuration;
+using MeshWeaver.Plugin.Packaging;
 
 namespace MeshWeaver.PluginCatalog;
 
@@ -216,7 +217,8 @@ public static class SharedModuleTier
     public static string PublishWith(
         string sharedRoot, string leaf, IReadOnlyList<(string RelativePath, byte[] Bytes)> files,
         Func<string, Stream> openForWrite)
-        => PublishCore(sharedRoot, leaf, files, openForWrite, CancellationToken.None);
+        => PublishCore(sharedRoot, leaf, [.. files.Select(f => ModuleBundleEntry.Of(f.RelativePath, f.Bytes))],
+            openForWrite, CancellationToken.None);
 
     /// <summary>
     /// <see cref="Publish"/> from a pooled leaf. <paramref name="cancellationToken"/> is checked before
@@ -227,13 +229,13 @@ public static class SharedModuleTier
     /// the next publication completes. A cancel never seals.
     /// </summary>
     internal static string PublishObservingToken(
-        string sharedRoot, string leaf, IReadOnlyList<(string RelativePath, byte[] Bytes)> files,
+        string sharedRoot, string leaf, IReadOnlyList<ModuleBundleEntry> files,
         CancellationToken cancellationToken)
         => PublishCore(sharedRoot, leaf, files, MeshWeaver.Mesh.Persistence.AtomicFileWrite.OpenTempForWrite,
             cancellationToken);
 
     private static string PublishCore(
-        string sharedRoot, string leaf, IReadOnlyList<(string RelativePath, byte[] Bytes)> files,
+        string sharedRoot, string leaf, IReadOnlyList<ModuleBundleEntry> files,
         Func<string, Stream> openForWrite, CancellationToken cancellationToken)
     {
         var root = Normalize(sharedRoot)
@@ -254,17 +256,18 @@ public static class SharedModuleTier
         Directory.CreateDirectory(staging);
         try
         {
-            foreach (var (relativePath, bytes) in files)
+            foreach (var file in files)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var destination = Path.Combine(staging, relativePath.Replace('/', Path.DirectorySeparatorChar));
+                var destination = Path.Combine(staging, file.Path.Replace('/', Path.DirectorySeparatorChar));
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                 // 🚨 Flushed and length-checked, never File.WriteAllBytes (review of
                 // MeshWeaver#7009): a full Azure Files share can accept a write and lose its bytes on
                 // writeback without an exception here, and the seal below would then vouch for a
                 // truncated module. ShortWriteException propagates, and the owner falls back to its
                 // own volume.
-                MeshWeaver.Mesh.Persistence.AtomicFileWrite.PublishBytesWith(destination, bytes, openForWrite);
+                MeshWeaver.Mesh.Persistence.AtomicFileWrite.PublishBytesWith(
+                    destination, file.ReadAllBytes(), openForWrite);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -303,7 +306,7 @@ public static class SharedModuleTier
             // so a reader checks it rather than trusting it. An existing seal is left as it is.
             cancellationToken.ThrowIfCancellationRequested();
             var listed = files
-                .Select(f => f.RelativePath.Replace('\\', '/'))
+                .Select(f => f.Path.Replace('\\', '/'))
                 .Where(f => !string.Equals(f, SealFileName, StringComparison.Ordinal))
                 .Distinct(StringComparer.Ordinal)
                 .OrderBy(f => f, StringComparer.Ordinal)

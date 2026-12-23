@@ -482,6 +482,14 @@ consumer's update pass lands it.
   `MaxRequestBodySize`; neither core nor the Plugins host raises that limit.
   `BundleReaderTest.AModuleReadFromDiskAllocatesEachEntryOnce` pins that per-entry bound; the old
   reader allocated about 5x the entry.
+  The `BundleReader.Read…From` readers still return the **whole decompressed closure** at once.
+  `ModuleBundle.Open` reads the same archive one entry at a time (Plugins#8031): it decompresses every
+  declared entry once to prove it readable, keeps only names and lengths, and
+  `ModuleLandingService.ShelveBundle` copies each file from the archive to the shelf. The landing holds
+  the entry assembly for the link probe, and one file at a time when it publishes into the shared store.
+  A publish endpoint keeps the spooled file open until the landing terminates, not only until the
+  request does. `AModuleBundleIsShelvedOneEntryAtATimeTest` pins the bound and that both paths place the
+  same generation.
   An upload over that bound gets a **named 413**, and the module is not shelved. Kestrel enforces
   the bound by throwing `BadHttpRequestException` out of the spool's first read. The route answers
   that with the server's status and a JSON `error` that names the bound and the declared
