@@ -63,8 +63,14 @@ public record ListChildPathsRequest(string? ParentPath)
 /// <summary>Result of a <see cref="ListChildPathsRequest"/>.</summary>
 public record ListChildPathsResponse(
     ImmutableList<string> NodePaths,
-    ImmutableList<string> DirectoryPaths,
-    string? Error = null);
+    ImmutableList<string> DirectoryPaths)
+{
+    /// <summary>
+    /// Why the parent could not be listed, or <c>null</c> when the lists are the answer. A property, not a
+    /// constructor parameter: that would replace the constructor published modules bind.
+    /// </summary>
+    public string? Error { get; init; }
+}
 
 /// <summary>
 /// Enumerates every strict descendant node path under a root inside this

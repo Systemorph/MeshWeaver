@@ -158,7 +158,7 @@ public static class PartitionStorageHubExtensions
                         result.DirectoryPaths.ToImmutableList()),
                     o => o.ResponseFor(request)),
                 ex => hub.Post(
-                    new ListChildPathsResponse(ImmutableList<string>.Empty, ImmutableList<string>.Empty, Error: ex.Message),
+                    new ListChildPathsResponse(ImmutableList<string>.Empty, ImmutableList<string>.Empty) { Error = ex.Message },
                     o => o.ResponseFor(request)));
 
         return request.Processed();
