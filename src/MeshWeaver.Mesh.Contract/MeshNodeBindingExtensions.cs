@@ -3,6 +3,7 @@ using System.Reactive.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using MeshWeaver.Data;
+using MeshWeaver.Layout;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
@@ -382,28 +383,38 @@ public static class MeshNodeBindingExtensions
     public static void Write(
         IMessageHub hub, ILogger logger, string nodePath, bool bindContent, string? subPath,
         JsonPointerReference reference, object? value, Action<Exception>? onError = null)
+        => WriteInRow(hub, logger, nodePath, bindContent, subPath, reference, value, row: null, onError);
+
+    /// <summary>
+    /// <see cref="Write"/> for a control inside a row of a list bound to a node array. The control's
+    /// context names its row by POSITION, and another writer may have removed or inserted a row since
+    /// this one was rendered; <paramref name="row"/> says which row the person was editing. The write
+    /// lands on that row wherever it stands now, and is refused when it cannot be told from the
+    /// others — never on the row that moved into its place (MeshWeaver#9585).
+    /// </summary>
+    /// <param name="hub">The hub the write is issued from.</param>
+    /// <param name="logger">Receives the warning for a failed write.</param>
+    /// <param name="nodePath">The node to write.</param>
+    /// <param name="bindContent">Write into the node's Content (true) or the whole node (false).</param>
+    /// <param name="subPath">Optional sub path the field pointer is nested under; for a row field it ends in the row's index.</param>
+    /// <param name="reference">The field pointer.</param>
+    /// <param name="value">The value to write.</param>
+    /// <param name="row">The row as rendered, or null for a control outside any row. A write to a list position without its row is refused.</param>
+    /// <param name="onError">Receives the fault of a failed or refused write.</param>
+    public static void WriteInRow(
+        IMessageHub hub, ILogger logger, string nodePath, bool bindContent, string? subPath,
+        JsonPointerReference reference, object? value, RowContext? row, Action<Exception>? onError = null)
     {
         var options = hub.JsonSerializerOptions;
-        var valueNode = value is null ? null : JsonSerializer.SerializeToNode(value, options);
         var pointer = Combine(subPath, reference.Pointer);
 
-        hub.GetMeshNodeStream(nodePath)
-            .Update(node =>
+        UpdateBound(hub, nodePath, bindContent, (root, rootType) =>
             {
-                if (bindContent)
-                {
-                    var content = ToJsonObject(node.Content, options) ?? new JsonObject();
-                    SetField(content, pointer, valueNode, options.PropertyNamingPolicy, ContentRootType(hub, node));
-                    return node with { Content = JsonSerializer.Deserialize<object>(content.ToJsonString(), options) };
-                }
-
-                // Whole-node mode: top-level node fields (Name/Description/Icon/Category/Order) plus
-                // an optional nested content/… path. Round-trip the node through JSON, patch the
-                // field, deserialize back — so an arbitrary form pointer maps onto the node's own
-                // JSON shape without the editor hand-mapping every property.
-                var nodeObj = JsonSerializer.SerializeToNode(node, options) as JsonObject ?? new JsonObject();
-                SetField(nodeObj, pointer, valueNode, options.PropertyNamingPolicy, typeof(MeshNode));
-                return JsonSerializer.Deserialize<MeshNode>(nodeObj.ToJsonString(), options) ?? node;
+                var valueNode = value is null ? null : JsonSerializer.SerializeToNode(value, options);
+                var target = NodeBoundRow.Resolve(root, subPath, reference.Pointer, row, options) is { } current
+                    ? Combine(current, reference.Pointer)
+                    : pointer;
+                SetField(root, target, valueNode, options.PropertyNamingPolicy, rootType);
             })
             .Subscribe(
                 _ => { },
@@ -415,6 +426,44 @@ public static class MeshNodeBindingExtensions
                     // a swallowed combobox/selection write is the silent "screen disappears on select".
                     onError?.Invoke(ex);
                 });
+    }
+
+    /// <summary>
+    /// One read-modify-write of the bound root (the node's Content, or the whole node) through the
+    /// node stream. <paramref name="change"/> edits the root's JSON in place; when it throws, nothing
+    /// is written. Cold.
+    /// </summary>
+    internal static IObservable<MeshNode> UpdateBound(
+        IMessageHub hub, string nodePath, bool bindContent, Action<JsonObject, Type?> change)
+    {
+        var options = hub.JsonSerializerOptions;
+        return hub.GetMeshNodeStream(nodePath)
+            .Update(node =>
+            {
+                if (bindContent)
+                {
+                    var content = ToJsonObject(node.Content, options) ?? new JsonObject();
+                    change(content, ContentRootType(hub, node));
+                    return node with { Content = JsonSerializer.Deserialize<object>(content.ToJsonString(), options) };
+                }
+
+                // Whole-node mode: top-level node fields (Name/Description/Icon/Category/Order) plus
+                // an optional nested content/… path. Round-trip the node through JSON, patch the
+                // field, deserialize back — so an arbitrary form pointer maps onto the node's own
+                // JSON shape without the editor hand-mapping every property.
+                var nodeObj = JsonSerializer.SerializeToNode(node, options) as JsonObject ?? new JsonObject();
+                change(nodeObj, typeof(MeshNode));
+                return JsonSerializer.Deserialize<MeshNode>(nodeObj.ToJsonString(), options) ?? node;
+            });
+    }
+
+    /// <summary>The value at <paramref name="pointer"/> under <paramref name="root"/> as a live JSON node, or null.</summary>
+    internal static JsonNode? Navigate(JsonObject root, string pointer)
+    {
+        JsonNode? node = root;
+        foreach (var segment in SplitPointer(pointer))
+            node = Descend(node, segment);
+        return node;
     }
 
     /// <summary>
