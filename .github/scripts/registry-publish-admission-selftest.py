@@ -253,10 +253,12 @@ def _(root: Path) -> None:
           f"mirror: every attempt copies the digest that was read, not a tag — got {tries}")
     code, out, ops, tries = copy(FAKE_DOCKER_CREATE_FAILURES="99")
     check(code == 1 and len(tries) == 3 and ops == ["admit", "complete"] and "GAVE UP" in out and "PROTOCOL_ERROR" in out
-          and "_state=…" in out.split("GAVE UP")[1],
+          and "_state=…" in out and "_state=abc" not in out,
           f"mirror: a registry that stays down is RED after three attempts, with the reason — got {code}, {len(tries)} tries, ops={ops}")
     code, out, _, tries = copy(FAKE_DOCKER_CREATE_FAILURES="99", FAKE_DOCKER_CREATE_ERROR="push access denied")
     check(code == 1 and len(tries) == 1 and "REFUSED" in out, f"mirror: a refusal is not repeated — got {code}, {len(tries)} tries")
+    code, out, _, tries = copy(FAKE_DOCKER_CREATE_FAILURES="1", FAKE_DOCKER_CREATE_ERROR="blob upload unknown: 404 Not Found")
+    check(code == 0 and len(tries) == 2, f"mirror: an expired upload session (404) is tried again — got {code}, {len(tries)} tries")
     code, out, _, tries = copy(FAKE_DOCKER_CREATE_FAILURES="99", MW_MIRROR_RETRY_WINDOW_SECONDS="0")
     check(code == 1 and len(tries) == 1 and "maintenance admission" in out,
           f"mirror: no attempt starts after the retry window — got {code}, {len(tries)} tries")

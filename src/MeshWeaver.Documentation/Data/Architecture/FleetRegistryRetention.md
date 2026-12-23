@@ -208,7 +208,7 @@ every mirror push, pointer move and release retag.
   the whole platform build (MeshWeaver#10023). The copy now gets up to three attempts, 20 s and then
   40 s apart, and none starts later than 30 minutes after the first: control keeps the admission for
   60. Each attempt copies the digest read at the start, so a repeat cannot change what is published,
-  and the readback still decides. A refusal (login, permission, unknown image) is not repeated. When
+  and the readback still decides. A refusal (login or permission) is not repeated. When
   it gives up, the error says so and names the number of attempts and the registry's last error.
 - **Both exclusions.** A cleanup cannot take the lease while a publish holds an admission that has not
   completed. A publish cannot write while a cleanup holds the lease, whether the cleanup is in its

@@ -25,9 +25,9 @@
 # 🚨 ONE LOST CONNECTION IS NOT A VERDICT (MeshWeaver#10023). The copy and each digest read get up to
 # MW_MIRROR_ATTEMPTS (3) attempts. A repeat is idempotent: the source is addressed by the digest read
 # first, blobs already there are not sent again, and the readback still decides. A refusal (login,
-# permission, unknown image) and a digest that DIFFERS are never repeated. The admission is held
-# throughout, and no attempt starts later than MW_MIRROR_RETRY_WINDOW_SECONDS (1800) after it, half of
-# the hour control keeps it.
+# permission) and a digest that DIFFERS are never repeated. The admission is held
+# throughout, and no copy attempt starts later than MW_MIRROR_RETRY_WINDOW_SECONDS (1800) after the
+# first, half of the hour control keeps it (the digest reads after it add about a minute at most).
 set -euo pipefail
 
 SRC="${1:-}"
@@ -137,14 +137,17 @@ copy_log=$(mktemp)
 attempt=1
 wait="$RETRY_WAIT"
 while :; do
-  if docker buildx imagetools create "${args[@]}" "${SRC_REPO}@${src_digest}" 2>&1 | tee "$copy_log"; then
+  if docker buildx imagetools create "${args[@]}" "${SRC_REPO}@${src_digest}" 2>&1 \
+      | sed -uE 's/(_state=)[^&" ]*/\1…/g' | tee "$copy_log"; then
     [ "$attempt" -eq 1 ] || echo "::warning::mirror-image-to-registry: $SRC was copied on attempt $attempt of $ATTEMPTS — the connection to the registry failed before that"
     break
   fi
-  why=$(grep -E '^ERROR:' "$copy_log" | tail -n 1 | sed -E 's/(_state=)[^&" ]*/\1…/g') || why=""
+  why=$(grep -E '^ERROR:' "$copy_log" | tail -n 1) || why=""
   [ -n "$why" ] || why="docker gave no ERROR line"
   spent=$(( $(date +%s) - started ))
-  if grep -E '^ERROR:' "$copy_log" | grep -qwE 'unauthorized|denied|forbidden|Unauthorized|Forbidden|manifest unknown|name unknown|not found'; then
+  # Only a login or permission answer is final. "not found" is not: a slow registry gives it for an
+  # upload session that expired, and the source was already read by its digest.
+  if grep -E '^ERROR:' "$copy_log" | grep -qwiE 'unauthorized|denied|forbidden'; then
     echo "::error::mirror-image-to-registry: copying $SRC to $* was REFUSED, so it is not repeated: $why"; rm -f "$copy_log"; exit 1
   fi
   if [ "$attempt" -ge "$ATTEMPTS" ]; then
@@ -153,7 +156,7 @@ while :; do
   if [ $((spent + wait)) -ge "$RETRY_WINDOW" ]; then
     echo "::error::mirror-image-to-registry: GAVE UP copying $SRC to $* after $attempt attempt(s) in ${spent}s: another one could outlast the maintenance admission (window ${RETRY_WINDOW}s). Last error: $why"; rm -f "$copy_log"; exit 1
   fi
-  echo "::notice::mirror-image-to-registry: attempt $attempt of $ATTEMPTS failed after ${spent}s, trying again in ${wait}s: $why"
+  echo "::notice::mirror-image-to-registry: attempt $attempt of $ATTEMPTS failed, ${spent}s after the first one started; trying again in ${wait}s: $why"
   sleep "$wait"; attempt=$((attempt + 1)); wait=$((wait * 2))
 done
 rm -f "$copy_log"
