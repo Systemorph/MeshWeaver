@@ -222,7 +222,9 @@ public interface IMeshNodeStreamCache
     /// Drops every process-wide synced query this cache holds that is ANCHORED to
     /// <paramref name="partition"/>, releasing each one's upstream connection. Called by the
     /// partition teardown (<c>PartitionDropPostDeletionHandler</c>) once the partition's backing
-    /// store is gone.
+    /// store is gone. The partition's node streams end with it, as <see cref="Invalidate"/> ends one: a
+    /// dropped store deletes nothing node by node, so no per-path invalidation ever comes, and the replay
+    /// would go on answering with the deleted node (Systemorph/MeshWeaver#9954).
     ///
     /// <para>🚨 <b>Why a teardown must reach in here</b> (issue Systemorph/MeshWeaver.Plugins#1870).
     /// An anchored query is a <em>fold</em>: it seeds from ONE store listing taken when the chain

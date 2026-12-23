@@ -72,7 +72,9 @@ public static class PartitionEviction
         this IMessageHub hub, string partition, bool removed, string reason)
         => Observable.Defer(() =>
         {
-            var meshHub = hub.ServiceProvider.GetService<IMessageHub>() ?? hub;
+            // 🚨 Not `GetService<IMessageHub>()`: every hub registers ITSELF under that service, and the caller
+            // is usually a request node's own hub (the uninstall executor), whose collection hosts no page.
+            var meshHub = hub.GetMeshHub();
             var membership = hub.ServiceProvider.GetService<IClusterMembership>();
             var self = ActivationRecycle.ProcessIdentity(meshHub);
             var roster = membership?.AliveMembers;
@@ -208,6 +210,10 @@ public static class PartitionEviction
                 .LastOrDefaultAsync()
                 .Do(_ =>
                 {
+                    // Again, now that the hubs are down: a read that arrived in between may have cached the
+                    // node from a hub that was still closing.
+                    if (removed)
+                        services.GetService<IMeshNodeStreamCache>()?.InvalidatePartition(partition);
                     if (targets.All(t => t.Hub.RunLevel == MessageHubRunLevel.Dead))
                         foreach (var path in marked)
                             tombstones!.Clear(path);

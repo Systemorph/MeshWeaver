@@ -47,8 +47,17 @@ public class ARemovedPartitionIsGoneOnEveryReplicaTest(ARemovedPartitionIsGoneOn
     private IObservable<T> AsSystem<T>(int silo, Func<IObservable<T>> read) =>
         Silo(silo).GetRequiredService<AccessService>().RunAsSystem(read);
 
-    [Fact(Timeout = 240_000)]
-    public async Task ATeardownOnOneReplica_LeavesNothingToReadOnTheOther()
+    /// <summary>
+    /// How long a read of a REMOVED page may take. The expected answer is "nothing", which a read may also
+    /// give by not answering, so each such read can cost the whole budget. Shorter than the convergence
+    /// budget on purpose.
+    /// </summary>
+    private static readonly TimeSpan AbsentReadBudget = TimeSpan.FromSeconds(10);
+
+    [Theory(Timeout = 240_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ATeardownOnOneReplica_LeavesNothingToReadOnEither(bool callerServesTheRoot)
     {
         var ct = TestContext.Current.CancellationToken;
         var partition = "gone" + Guid.NewGuid().ToString("N")[..8];
@@ -81,10 +90,12 @@ public class ARemovedPartitionIsGoneOnEveryReplicaTest(ARemovedPartitionIsGoneOn
         var owner = LiveUnder(0, partition).Contains(partition) ? 0 : 1;
         LiveUnder(owner, partition).Should().Contain(partition,
             "the precondition: the root has a live hub, or there is nothing left to serve");
-        // The teardown runs on the OTHER replica — the shape that kept serving.
-        var caller = 1 - owner;
+        // The teardown runs on the other replica or on the one that serves the root, and never from the mesh
+        // hub: the uninstall runs on its request node's own hub.
+        var caller = callerServesTheRoot ? owner : 1 - owner;
+        var request = await HubOfAStoredNodeOn(caller, ct);
 
-        var outcome = await AsSystem(caller, () => Mesh(caller).TearDownPartition(partition, "test: the package is uninstalled"))
+        var outcome = await AsSystem(caller, () => request.TearDownPartition(partition, "test: the package is uninstalled"))
             .FirstAsync().Timeout(TestTimeouts.CrossSilo).Await(ct);
 
         // Asserted at the moment the teardown says it is done — no wait, no retry.
@@ -98,7 +109,7 @@ public class ARemovedPartitionIsGoneOnEveryReplicaTest(ARemovedPartitionIsGoneOn
             LiveUnder(silo, partition).Should().BeEmpty($"no hub of the partition lives on silo {silo}");
             foreach (var path in new[] { partition, child })
                 (await Resolve(silo, path, ct)).Should().BeNull($"silo {silo} finds no page at {path}");
-            (await AsSystem(silo, () => Mesh(silo).GetMeshNode(partition, TimeSpan.FromSeconds(10)))
+            (await AsSystem(silo, () => Mesh(silo).GetMeshNode(partition, AbsentReadBudget))
                     .Catch((Exception _) => Observable.Return<MeshNode?>(null)).FirstOrDefaultAsync().Await(ct))
                 .Should().BeNull($"silo {silo} no longer serves the deleted root");
         }
@@ -132,6 +143,7 @@ public class ARemovedPartitionIsGoneOnEveryReplicaTest(ARemovedPartitionIsGoneOn
         // The root's hub closes, as an idle one does. What stays is the cached route: the state in which a
         // visit opens the hub AGAIN, and the opening is what seeds.
         var owner = LiveUnder(0, partition).Contains(partition) ? 0 : 1;
+        LiveUnder(owner, partition).Should().Contain(partition, "the precondition: the root has a live hub to close");
         var root = Mesh(owner).ServiceProvider.GetRequiredService<HostedHubsCollection>().Hubs
             .Single(h => ActivationRecycle.PathOf(h) == partition && h.RunLevel != MessageHubRunLevel.Dead);
         using (Silo(owner).GetRequiredService<AccessService>().ImpersonateAsSystem())
@@ -143,7 +155,7 @@ public class ARemovedPartitionIsGoneOnEveryReplicaTest(ARemovedPartitionIsGoneOn
             .FirstAsync().Timeout(TestTimeouts.CrossSilo).Await(ct);
         var before = Seeded.GetValueOrDefault(partition);
         foreach (var silo in new[] { owner, caller })
-            await AsSystem(silo, () => Mesh(silo).GetMeshNode(partition, TimeSpan.FromSeconds(10)))
+            await AsSystem(silo, () => Mesh(silo).GetMeshNode(partition, AbsentReadBudget))
                 .Catch((Exception _) => Observable.Return<MeshNode?>(null)).FirstOrDefaultAsync().Await(ct);
         await Observable.Timer(SeedingDelay * 3).Await(ct);
 
@@ -209,6 +221,25 @@ public class ARemovedPartitionIsGoneOnEveryReplicaTest(ARemovedPartitionIsGoneOn
         var outcome = new PartitionEvictionOutcome("Gone", 2, ["replica-a"], ["replica-b (no answer)"]);
 
         outcome.Describe().Should().Be("closed 2 hub(s) under 'Gone' on 2 process(es); NOT confirmed by replica-b (no answer)");
+    }
+
+    /// <summary>The live hub of some stored node that sits on <paramref name="silo"/>, as an uninstall request's hub does.</summary>
+    private async Task<IMessageHub> HubOfAStoredNodeOn(int silo, CancellationToken ct)
+    {
+        // The cluster chooses the silo of each hub, so nodes are added until one lands where it is wanted.
+        for (var attempt = 0; attempt < 40; attempt++)
+        {
+            var path = "request" + Guid.NewGuid().ToString("N")[..8];
+            await AsSystem(silo, () => Silo(silo).GetRequiredService<IStorageAdapter>().Write(
+                    new MeshNode(path) { Name = "Request", NodeType = "Markdown", State = MeshNodeState.Active },
+                    Mesh(silo).JsonSerializerOptions))
+                .Should().Within(TestTimeouts.Convergence).Emit("the request is stored", ct);
+            await AsSystem(silo, () => Mesh(silo).GetMeshNode(path, TestTimeouts.Convergence)).FirstAsync().Await(ct);
+            if (Mesh(silo).ServiceProvider.GetRequiredService<HostedHubsCollection>().Hubs
+                    .FirstOrDefault(h => ActivationRecycle.PathOf(h) == path) is { } hub)
+                return hub;
+        }
+        throw new InvalidOperationException($"no stored node's hub was placed on silo {silo}");
     }
 
     private async Task<AddressResolution?> Resolve(int silo, string path, CancellationToken ct) =>
