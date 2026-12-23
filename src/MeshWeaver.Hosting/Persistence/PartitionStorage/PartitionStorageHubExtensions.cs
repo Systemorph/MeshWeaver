@@ -123,7 +123,7 @@ public static class PartitionStorageHubExtensions
     {
         var adapter = hub.ServiceProvider.GetRequiredService<IStorageAdapter>();
 
-        // Errors are FORWARDED (unlike ListChildPaths' empty fallback): the caller is
+        // Errors are FORWARDED: the caller is
         // the recursive-delete verifier, and an enumeration that failed must fail the
         // delete loudly — an empty answer here would falsely verify a drained subtree.
         // An empty completion is an error too (MeshWeaver#7461): without it no response is ever
@@ -147,15 +147,18 @@ public static class PartitionStorageHubExtensions
     {
         var adapter = hub.ServiceProvider.GetRequiredService<IStorageAdapter>();
 
+        // Errors are FORWARDED: a parent that could not be listed is unknown, not empty (MeshWeaver#9995).
         adapter.ListChildPaths(request.Message.ParentPath)
+            .Take(1)
+            .RequireAnswer(adapter.GetType().Name, request.Message.ParentPath)
             .Subscribe(
                 result => hub.Post(
                     new ListChildPathsResponse(
                         result.NodePaths.ToImmutableList(),
                         result.DirectoryPaths.ToImmutableList()),
                     o => o.ResponseFor(request)),
-                _ => hub.Post(
-                    new ListChildPathsResponse(ImmutableList<string>.Empty, ImmutableList<string>.Empty),
+                ex => hub.Post(
+                    new ListChildPathsResponse(ImmutableList<string>.Empty, ImmutableList<string>.Empty) { Error = ex.Message },
                     o => o.ResponseFor(request)));
 
         return request.Processed();
