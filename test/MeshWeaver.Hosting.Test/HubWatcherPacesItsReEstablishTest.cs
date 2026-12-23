@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Immutable;
 using System.Linq;
+using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using MeshWeaver.Mesh;
@@ -129,5 +130,69 @@ public class HubWatcherPacesItsReEstablishTest
         log.Warnings.Should().Be(source.OpenedAtTicks.Count - 1,
             "every open faults once: one of those faults is the Error, every other one a Warning");
         source.GapsSeconds().Max().Should().Be(60, "the cadence is capped");
+    }
+
+    /// <summary>
+    /// 🚨 A re-open that runs BEFORE the faulted opening's own <c>Subscribe</c> has returned stays open.
+    /// A source that faults inside its subscribe schedules the re-open from there, and a thread held up
+    /// for longer than the delay lets the re-open win. The subscription was handed over only after
+    /// <c>Subscribe</c> returned, so the finished opening replaced the live one and disposed it: the
+    /// watcher was gone with nothing logged. Forced here by a schedule that re-opens on the spot.
+    /// </summary>
+    [Fact]
+    public void AReOpenThatOvertakesTheFaultedSubscribe_IsNotDisposedByIt()
+    {
+        using var source = new Subject<int>();
+        var openings = 0;
+        var seen = ImmutableList<int>.Empty;
+
+        using var watcher = ActivityControlPlaneExtensions.SubscribeWithReEstablish(
+            () => ++openings <= 2 ? Observable.Throw<int>(new TimeoutException("transient")) : source,
+            x => seen = seen.Add(x),
+            new Address("test", "watcher"),
+            logger: null,
+            faultLogContext: "test watcher",
+            scheduleReEstablish: reEstablish =>
+            {
+                reEstablish();
+                return Disposable.Empty;
+            });
+
+        openings.Should().Be(3, "both faulted openings were re-opened");
+        source.OnNext(7);
+        seen.Should().Equal([7]);
+        watcher.Dispose();
+        source.HasObservers.Should().BeFalse("disposing the watcher ends the opening that is live");
+    }
+
+    /// <summary>
+    /// The pending re-open of a LATER fault survives the schedule call of an earlier one that has not
+    /// returned yet: the same overtaking, one step further out.
+    /// </summary>
+    [Fact]
+    public void AScheduleThatReturnsLate_DoesNotCancelTheNextPendingReOpen()
+    {
+        var openings = 0;
+        var cancelled = false;
+        using var watcher = ActivityControlPlaneExtensions.SubscribeWithReEstablish(
+            () => { openings++; return Observable.Throw<int>(new TimeoutException("transient")); },
+            _ => { },
+            new Address("test", "watcher"),
+            logger: null,
+            faultLogContext: "test watcher",
+            scheduleReEstablish: reEstablish =>
+            {
+                if (openings == 1)
+                {
+                    reEstablish(); // the tick runs before this call returns
+                    return Disposable.Empty;
+                }
+                return Disposable.Create(() => cancelled = true); // the second fault's timer, still pending
+            });
+
+        openings.Should().Be(2);
+        cancelled.Should().BeFalse("the second fault's re-open is still due");
+        watcher.Dispose();
+        cancelled.Should().BeTrue("disposing the watcher cancels the pending re-open");
     }
 }

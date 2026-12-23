@@ -994,6 +994,14 @@ this signal:
    hub whose scope is gone) used to be an unhandled exception on a timer thread. Under
    `Defer` it is a stream fault the classifier owns.
 
+Both forms hand a new opening its slot **before** they subscribe the source. A source that faults inside
+its own subscribe schedules the re-open from there, and on a thread that is held up for longer than the
+delay the re-open runs before that subscribe returns. Assigned afterwards, the finished opening replaced
+the live one and disposed it: the watcher was gone, with nothing logged and nothing to bring it back.
+The pending re-open is handed over the same way. Pinned by `HubWatcherPacesItsReEstablishTest`
+(`AReOpenThatOvertakesTheFaultedSubscribe_IsNotDisposedByIt`,
+`AScheduleThatReturnsLate_DoesNotCancelTheNextPendingReOpen`).
+
 The address-only `SubscribeWithReEstablish(source, onNext, address, …)` remains for
 watchers with no owning hub. It knows nothing of teardown, so for a hub-owned watcher
 it *is* the #3026 defect.
