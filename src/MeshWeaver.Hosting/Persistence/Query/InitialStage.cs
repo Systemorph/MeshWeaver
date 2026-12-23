@@ -12,8 +12,13 @@ namespace MeshWeaver.Hosting.Persistence.Query;
 /// the exception, which reaches whoever asked: it must be the same whether or not a row they may not
 /// read exists. <see cref="DescribeForLog"/> goes into the operator's log, and there it names node
 /// types and permission inputs, but never a path or an identity.</para>
+///
+/// <para><b>For a provider in another assembly.</b> Implement it on the very object
+/// <c>IMeshQueryProvider.Query</c> returns: the fan-in looks at that object, so an operator chained
+/// around it hides the report. Both members are read from the fan-in's timer thread while the query
+/// still runs, so they must neither block nor wait.</para>
 /// </summary>
-internal interface IReportsInitialStage
+public interface IReportsInitialStage
 {
     /// <summary>The stage in words that say nothing about which rows exist.</summary>
     string StageForCaller { get; }

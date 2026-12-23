@@ -124,7 +124,9 @@ few field writes, plus one small object for each row checked, let go when the fi
   verdict: look at the validator, or at the hand-over of its answer, not at the store.
 - An input is reported when anybody in this process waits for its first answer, so it is a lead, not proof
   that this row's check waited for that one.
-- The PostgreSQL provider does not report a stage yet; its stalls read `not reported by the provider`.
+- A provider in another assembly reports its stage by implementing the public `IReportsInitialStage` on
+  the very object its `Query` returns; an operator chained around that object hides the report. A provider
+  that does not implement it reads `not reported by the provider`.
 
 ## The exception is deliberately not a `TimeoutException`
 
