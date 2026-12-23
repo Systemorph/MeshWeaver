@@ -1495,7 +1495,7 @@ internal class RoutingGrain(
                                 ? "(it resolves to nothing)"
                                 : $"(closest node '{resolution.Prefix}', remainder '{resolution.Remainder}')")
                             + ", so no directed transport reaches it — forward traffic to it is answered NotFound too."),
-                            "the sender's path resolution (no node, so no grain call was made)";
+                            "the sender's path resolution (no node, so no grain call was made)");
                     return DeliverToGrainObservable(
                             () => grainFactory.GetGrain<IMessageHubGrain>(resolution.Prefix)
                                 .DeliverMessage(failureDelivery),
