@@ -64,6 +64,8 @@ name: node-repo module publish
 #       github.event_name == 'repository_dispatch' || github.event_name == 'schedule'
 #     needs: [preflight, validate, repo-gates, compile-check, test-repos, tests-ratchet,
 #             portal-hosts-gate, modules-floor, modules-rest]
+#     # This lane runs with exactly this grant; check-callers refuses a wider one, or none.
+#     permissions: { contents: read, actions: read }
 #     uses: Systemorph/MeshWeaver/.github/workflows/node-repo-module-publish.yml@<pin>
 #     with:
 #       verdicts: ${{ toJSON(needs) }}
@@ -259,6 +261,8 @@ jobs:
     # reads the trunk tip's run, which needs `actions: read`. Written here, that would be a DEMAND, and a
     # caller that does not grant it ends as `startup_failure` with zero jobs (#3933). `contents: read` is
     # enough to publish; a caller that also grants `actions: read` gets a stand-down that can decide.
+    # A caller cannot hand over more than those two, or its repository's default: `module-publication.py
+    # check-callers` refuses that before merge.
     steps:
       - name: Resolve and bind the artifact store
         id: store
