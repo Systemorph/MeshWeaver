@@ -2112,10 +2112,16 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// the idle sweep, so a reader that arrives meanwhile keeps its entry and the next read of a
     /// released path opens a fresh one.
     ///
-    /// <para>Never released here: a watched entry; one used within the last
-    /// <see cref="MeshNodeStreamCacheOptions.ReadStreamTrimInterval"/>; and one whose path still has an
-    /// update queue, because an in-flight write uses the entry's upstream without subscribing to it.
-    /// Those keep the ordinary window, and still count towards the bound.</para>
+    /// <para>Never released here: a watched entry, which the bound does not count either, because its
+    /// readers bound it; one used within the last
+    /// <see cref="MeshNodeStreamCacheOptions.ReadStreamTrimInterval"/>; and one whose path has an update
+    /// queue, because an in-flight write uses the entry's upstream without subscribing to it. The last
+    /// two do count: they take up room for reuse and keep the ordinary window.</para>
+    ///
+    /// <para>The queue check below needs no lock of its own. A write registers its queue BEFORE it pins
+    /// the entry (<see cref="GetEntry"/>), so a queue this pass did not see yet belongs to a write whose
+    /// pin comes later. That pin either refreshes the last use, which the evict decision re-reads under
+    /// the entry's gate, or finds the entry evicted and opens a fresh one.</para>
     /// </summary>
     /// <returns>How many entries were released.</returns>
     internal int TrimUnwatchedReadStreams()
