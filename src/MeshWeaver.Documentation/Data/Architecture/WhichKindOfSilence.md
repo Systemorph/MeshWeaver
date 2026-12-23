@@ -31,7 +31,16 @@ the same bytes — none.
 [LIVENESS] tick=7 gap=10.01s/10.00s gen0=453(+3) gen1=422(+1) gen2=21(+0)
            gcPause=20.00s(+0.00s) heap=5.81GiB serverGC=False
            poolThreads=55 poolPending=0 poolCompleted=1004321(+4321)
+           nodeHubs=348 otherHubs=1424 activations=371
 ```
+
+The last three say what the heap is made of ([The Portal Heap Is Hubs](../PortalHeapIsHubs)):
+`nodeHubs` are the live per-node hubs, `otherHubs` every other hub (mostly the `sync/` hubs of their
+streams), `activations` Orleans' own count for the silo in this process. A `heap=` that climbs with
+`nodeHubs` is a population; one that climbs while `nodeHubs` stays flat is something a hub, a cache or
+a request holds. `nodeHubs` far above `activations` means hubs that outlived their activation. The
+fields are left out where the process hosts no mesh or no silo. They carry counts, never addresses;
+the `meshweaver.hubs.live` gauge splits the same walk by address kind.
 
 Read a quiet window against it:
 

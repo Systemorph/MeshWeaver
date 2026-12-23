@@ -25,7 +25,17 @@ public sealed record ProcessLivenessSample(
     bool ServerGc,
     int ThreadPoolThreads,
     long ThreadPoolPending,
-    long ThreadPoolCompleted);
+    long ThreadPoolCompleted)
+{
+    /// <summary>Per-node hubs alive in this process' mesh, or null when it hosts none or could not be read.</summary>
+    public int? NodeHubs { get; init; }
+
+    /// <summary>Every other live hub (streams, sessions, caches), or null as for <see cref="NodeHubs"/>.</summary>
+    public int? OtherHubs { get; init; }
+
+    /// <summary>Orleans activations in this process, or null when it hosts no silo.</summary>
+    public long? Activations { get; init; }
+}
 
 /// <summary>
 /// One tick, read against the tick before it. Every field a reader needs to say WHICH KIND of
@@ -82,6 +92,13 @@ public sealed record ProcessLivenessReading(
             .Append(CultureInfo.InvariantCulture, $" poolThreads={c.ThreadPoolThreads}")
             .Append(CultureInfo.InvariantCulture, $" poolPending={c.ThreadPoolPending}")
             .Append(CultureInfo.InvariantCulture, $" poolCompleted={c.ThreadPoolCompleted}{Delta(ThreadPoolCompletedDelta)}");
+
+        // Printed only where they were read: a host without a mesh or a silo has no such population,
+        // and "0" would claim it had counted one.
+        if (c is { NodeHubs: { } nodeHubs, OtherHubs: { } otherHubs })
+            line.Append(CultureInfo.InvariantCulture, $" nodeHubs={nodeHubs} otherHubs={otherHubs}");
+        if (c.Activations is { } activations)
+            line.Append(CultureInfo.InvariantCulture, $" activations={activations}");
 
         if (Overran && Gap is { } late)
         {

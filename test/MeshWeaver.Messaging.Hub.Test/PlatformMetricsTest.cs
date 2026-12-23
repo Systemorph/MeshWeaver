@@ -292,4 +292,20 @@ public class PlatformMetricsTest(ITestOutputHelper output) : HubTestBase(output)
             + "process, silently, and a silent meter is indistinguishable from a mesh with no "
             + "hubs — nor report a phantom population for a mesh that is gone");
     }
+
+    /// <summary>The heartbeat's two numbers cover the whole tree: grandchildren too, each hub once.</summary>
+    [HubFact]
+    public void TheLiveHubCounts_SplitTheWholeTree()
+    {
+        var host = GetHost();
+        var before = LiveHubCounts.Of(host, h => h.Address.Type == "victim");
+        var child = host.GetHostedHub(new Address("victim", "counts-1"), c => c);
+        child.Should().NotBeNull();
+        child.GetHostedHub(new Address("sync", "counts-1"), c => c).Should().NotBeNull();
+
+        var after = LiveHubCounts.Of(host, h => h.Address.Type == "victim");
+
+        after.NodeHubs.Should().Be(before.NodeHubs + 1);
+        after.OtherHubs.Should().Be(before.OtherHubs + 1);
+    }
 }
