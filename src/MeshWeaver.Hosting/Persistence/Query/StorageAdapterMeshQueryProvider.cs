@@ -242,8 +242,9 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
         JsonSerializerOptions options,
         bool useSecurityFilter,
         bool projectSelect,
-        ReadCompleteness? completeness)
-        => CollectMatched(request, options, useSecurityFilter, completeness)
+        ReadCompleteness? completeness,
+        InitialProgress? progress = null)
+        => CollectMatched(request, options, useSecurityFilter, completeness, progress)
             .Select(collected =>
             {
                 var (matched, parsedQuery, _) = collected;
@@ -565,7 +566,8 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
             MeshQueryRequest request,
             JsonSerializerOptions options,
             bool useSecurityFilter,
-            ReadCompleteness? completeness = null)
+            ReadCompleteness? completeness = null,
+            InitialProgress? progress = null)
     {
         var effectiveQueries = request.EffectiveQueries;
         var userId = GetEffectiveUserId(request);
@@ -634,9 +636,11 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
                                 // 🚨 MeshWeaver#7365: the run records what the check DECIDED, apart from
                                 // what it could not read, so an incomplete live run still removes a
                                 // held row it read and refused.
-                                return ValidateRead(meshNode, userId)
+                                var check = progress?.CheckStarts(meshNode);
+                                return ValidateRead(meshNode, userId, check)
                                     .Do(valid =>
                                     {
+                                        check?.Done();
                                         if (!valid && !string.IsNullOrEmpty(meshNode.Path))
                                             completeness?.RecordRefusedRead(meshNode.Path);
                                     })
@@ -1273,7 +1277,14 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
             .All(v => v is ISystemReadTransparentNodeValidator);
     }
 
-    private IObservable<bool> ValidateRead(MeshNode node, string userId)
+    /// <summary>The kinds of permission input that readers of a row in <paramref name="partition"/> wait
+    /// for and that have not answered yet, for the stall terminal's log line.</summary>
+    private IReadOnlyCollection<string> UnansweredPermissionInputs(string partition)
+        => (services?.GetService(typeof(IMeshNodeStreamCache)) as MeshNodeStreamCache)
+            ?.UnansweredFoldInputs(partition) ?? [];
+
+    private IObservable<bool> ValidateRead(
+        MeshNode node, string userId, InitialProgress.RowCheck? check = null)
     {
         if (nodeValidators == null)
             return Observable.Return(true);
@@ -1312,6 +1323,7 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
 
         if (relevant.Count == 0)
             return Observable.Return(true);
+        check?.Runs(relevant);
 
         // 🚨 Bounded and FAIL-CLOSED (MeshWeaver#7365). Since an open query re-runs this check on every
         // grant change, a row is shown only on an ESTABLISHED grant, and a verdict that cannot be
@@ -1325,11 +1337,16 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
         //  • the whole check is bounded by the permission-establishment budget, and past it the row
         //    is refused.
         // A refused row is simply not in this run's result, so an open query that held it removes it.
+        //
+        // The warning below is reached by a live RE-run, not by a first answer: that one is bounded by the
+        // fan-in's QueryInitialBudget, which nests INSIDE this budget and so always elapses first; there
+        // the fan-in's stall terminal reports what `check` records (InitialProgress).
         var budget = (services?.GetService(typeof(MeshOperationOptions)) as MeshOperationOptions ?? new MeshOperationOptions())
             .PermissionEstablishmentBudget;
         return relevant
             .Select(v => v.Validate(context).Take(1).Select(r =>
             {
+                check?.VerdictGiven();
                 if (!r.IsValid)
                     logger?.LogDebug("Validator {Validator} rejected read on node {Path}: {Error}",
                         v.GetType().Name, node.Path, r.ErrorMessage);
@@ -1683,7 +1700,10 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
         // captured at subscribe-time. Observable.Create(async ...) captures the
         // caller's scheduler; when that caller is an Orleans grain handler the
         // continuation deadlocks against the grain's single-threaded scheduler.
-        return Observable.Create<QueryResultChange<T>>(observer =>
+        // Staged, so the fan-in's stall terminal can say how far the first answer got (InitialProgress).
+        return new StagedQuery<QueryResultChange<T>>(
+            () => new InitialProgress(useSecurityFilter, UnansweredPermissionInputs),
+            (observer, progress) =>
         {
             // For change-feed scoping, accept a notification if it matches ANY
             // of the request's queries' resolved (basePath, scope) pairs. The
@@ -1744,10 +1764,11 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
             var completeness = new ReadCompleteness();
             IObservable<(List<(string? Path, T Item)> Rows, List<double>? Scores, bool Complete,
                 ImmutableHashSet<string> Refused)> RunQuery(
-                ReadCompleteness runCompleteness) =>
+                ReadCompleteness runCompleteness, InitialProgress? runProgress = null) =>
                 RunRankedQueryNodes(request, options, useSecurityFilter,
                         projectSelect: typeof(T) != typeof(MeshNode),
-                        completeness: runCompleteness)
+                        completeness: runCompleteness,
+                        progress: runProgress)
                     .Select(ranked =>
                     {
                         var results = new List<(string?, T)>();
@@ -1877,10 +1898,12 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
                         observer.OnError(ex);
                     }));
 
+            progress.ReadStarts();
             disposables.Add(
-                RunQuery(completeness).Subscribe(
+                RunQuery(completeness, progress).Subscribe(
                     initial =>
                     {
+                        progress.InitialReached();
                         var initialItems = new List<T>();
                         foreach (var (path, item) in initial.Rows)
                         {
