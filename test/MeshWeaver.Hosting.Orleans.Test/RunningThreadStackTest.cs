@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using MeshWeaver.Connection.Orleans;
 using Xunit;
@@ -123,5 +124,20 @@ public class RunningThreadStackTest
     {
         var memory = new Dictionary<ulong, ulong> { [0x1010] = 0x1010, [0x1018] = 106 };
         Recover(memory, 0x1010).Should().Be("M6", "a record that points to itself is followed once");
+    }
+
+    [Fact]
+    public void RegistersTheDumpDoesNotGive_AreNotReportedAsABrokenChain()
+    {
+        BlockedThreadStacks.ReadRegisters(Architecture.X86, (_, _) => true)
+            .Should().BeNull("the context layout of this architecture is not known");
+        BlockedThreadStacks.ReadRegisters(Architecture.X64, (_, _) => false)
+            .Should().BeNull("the dump lacks the thread's context");
+        BlockedThreadStacks.ReadRegisters(Architecture.Arm64, (_, _) => true)
+            .Should().NotBeNull("the context was read");
+
+        BlockedThreadStacks.NoMethodNote(registersRead: false)
+            .Should().Contain("registers could not be read").And.NotContain("lead to none");
+        BlockedThreadStacks.NoMethodNote(registersRead: true).Should().Contain("lead to none");
     }
 }
