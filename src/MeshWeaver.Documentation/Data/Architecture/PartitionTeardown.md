@@ -255,6 +255,9 @@ teardown reported success (MeshWeaver#9954).
    Without other cluster members nothing is written.
 3. **The outcome names who confirmed.** `PartitionTeardownOutcome.Eviction.Unconfirmed` lists each running
    process that did not report within the budget, or still had a hub open. It is never read as success.
+4. **A late opening is closed.** A hub whose opening was already under way when the routes were dropped
+   appears after the process has confirmed. Each process keeps closing hubs of the removed partition for two
+   minutes, unless the node is stored again (a partition created anew opens its hubs normally).
 
 🚨 **A closing hub saves its node one last time.** Only the process that ran the teardown holds the deletion
 mark that drops such a save, so on any other process the closing hub wrote the deleted rows back. Each
