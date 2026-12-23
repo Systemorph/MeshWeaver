@@ -255,8 +255,10 @@ jobs:
     # 🚨 NO `if:` HERE, deliberately. The caller's job carries the trunk-only condition; this job
     # must run whenever that one does, so that a caller who weakened its own gate is CAUGHT by the
     # verdict step rather than quietly skipped past it.
-    permissions:
-      contents: read
+    # 🚨 NO `permissions:` HERE EITHER: the job runs with what its caller grants. The newest-only check
+    # reads the trunk tip's run, which needs `actions: read`. Written here, that would be a DEMAND, and a
+    # caller that does not grant it ends as `startup_failure` with zero jobs (#3933). `contents: read` is
+    # enough to publish; a caller that also grants `actions: read` gets a stand-down that can decide.
     steps:
       - name: Resolve and bind the artifact store
         id: store
