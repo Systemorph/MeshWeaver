@@ -74,8 +74,9 @@ public sealed record AdoptionDecision(AdoptionVerdict Verdict, string Reason, bo
     /// <summary>
     /// True when the link check must ALSO resolve every member the bytes call (name and signature),
     /// not only the types. Set when the bytes were produced by a platform build NEWER than the
-    /// running one within the same compatibility key: the version comparison is replaced by a
-    /// measurement, and only a member-level measurement can see a method the running platform lacks.
+    /// running one within the same compatibility key, or by a build nobody named (MeshWeaver#10011):
+    /// the version comparison is replaced by a measurement, and only a member-level measurement can
+    /// see a method the running platform lacks.
     /// </summary>
     public bool MemberLinkRequired { get; init; }
 
@@ -104,10 +105,15 @@ public sealed record AdoptionDecision(AdoptionVerdict Verdict, string Reason, bo
 /// and <see cref="VersionStrictness.Minimum"/> the policy says <i>"adopt, if the links resolve"</i>
 /// and <see cref="AfterLink"/> turns the measurement into the final verdict.</para>
 ///
-/// <para><b>What the link check does NOT see, stated so nobody assumes it does:</b> a member that
-/// moved on a type that still exists. That shape surfaces at activation as a
-/// <c>MissingMethodException</c>, and the activation path's stale-build self-heal recompiles the
-/// type from source — the same fallback a bundle declined here takes, one step later.</para>
+/// <para><b>What the link check does NOT see, stated so nobody assumes it does.</b> Without
+/// <see cref="AdoptionDecision.MemberLinkRequired"/> it resolves types only: a member that is absent
+/// from a type that still exists surfaces when the calling method first runs, as a
+/// <see cref="MissingMethodException"/>, long after the adoption was logged as a success
+/// (MeshWeaver#10011: a provider faulted every minute and the type was not recompiled). That is why bytes from a newer or an
+/// unnamed producer are measured member by member. Bytes from a KNOWN OLDER producer are not measured:
+/// their safety is this repository's own compatibility gate. And no link check sees a member that
+/// became <c>required</c> after the bytes were compiled: the compiler enforces that, the runtime does
+/// not, so older bytes construct the object and leave the member at its default.</para>
 ///
 /// <para><b>Defaults.</b> <see cref="VersionStrictness.Family"/> everywhere; <see cref="VersionStrictness.Minimum"/>
 /// when the host says it is a Development environment (the Monolith and the Aspire dev profiles
@@ -133,7 +139,7 @@ public static class PrebuiltAdoptionPolicy
         /// <summary>
         /// 🚨 The platform FLOOR the bundle itself states — its manifest's
         /// <c>producerPlatformVersion</c>, the build that produced these bytes — or null when the
-        /// producer recorded none (unknown = older = accepted). Deliberately NOT
+        /// producer recorded none (unknown: adopted only after the member-level link check). Deliberately NOT
         /// <see cref="PlatformVersion"/>: that is the NEWEST <c>_releases</c> marker naming the
         /// identity, and since the identity is the compatibility key shared by every build of an
         /// epoch, it names the newest build of the epoch, not the one that made these bytes.
@@ -229,8 +235,9 @@ public static class PrebuiltAdoptionPolicy
 
     /// <summary>
     /// The identity/version/floor half of the decision — no bytes read. A bundle sealed for
-    /// THIS identity adopts under every strictness with no link check (the exact path, byte for
-    /// byte what shipped before this policy existed).
+    /// THIS identity by a platform build known not to be newer adopts under every strictness with no
+    /// link check; one produced by a newer build, or by a build nobody named, adopts only if its
+    /// members resolve here.
     /// </summary>
     public static AdoptionDecision Decide(VersionStrictness strictness, Candidate candidate, Live live)
     {
@@ -275,6 +282,25 @@ public static class PrebuiltAdoptionPolicy
                     };
                 return new AdoptionDecision(AdoptionVerdict.Decline, range, LinkCheckRequired: false);
             }
+            // 🚨 An UNKNOWN producer is not an older one (MeshWeaver#10011). A registry served
+            // bundles without naming the build that produced them; read as "older, accepted" they were
+            // adopted unmeasured, and a NodeType compiled on a newer platform called a member this one
+            // lacks. The same measurement a KNOWN newer producer gets decides here, under every
+            // strictness: it asks nothing of the version and so nothing of the setting that compares it.
+            if (Compiler.PlatformCompatibility.ProducerIsUnknown(
+                    candidate.ProducerPlatformVersion, live.PlatformVersion))
+                return new AdoptionDecision(AdoptionVerdict.Adopt,
+                    $"same platform compatibility key {live.FrameworkIdentity}; the platform build that "
+                    + (string.IsNullOrWhiteSpace(candidate.ProducerPlatformVersion)
+                        ? "produced the bytes is not stated"
+                        : $"produced the bytes ({candidate.ProducerPlatformVersion}) cannot be ordered")
+                    + $", running {live.PlatformVersion ?? "(unknown)"} - the measured member-level link "
+                    + "check decides",
+                    LinkCheckRequired: true)
+                {
+                    MemberLinkRequired = true,
+                    CrossesFloor = true,
+                };
             return new AdoptionDecision(AdoptionVerdict.Adopt,
                 $"sealed for this platform compatibility key {live.FrameworkIdentity}"
                 + (candidate.ProducerPlatformVersion is null ? "" : $" by platform {candidate.ProducerPlatformVersion}")
@@ -399,6 +425,47 @@ public static class PrebuiltAdoptionPolicy
                         + $"({link.Detail ?? "indeterminate"}) — the live source compiles instead",
                         LinkCheckRequired: false);
         }
+    }
+
+    /// <summary>
+    /// One assembly's final verdict: the link check <paramref name="decision"/> calls for, run over
+    /// <paramref name="assembly"/> and folded by <see cref="AfterLink"/>. A decision that requires no
+    /// check passes through and reads no bytes. THE measurement every adoption lane applies
+    /// (the published share, the registry download, the install's shipped builds), so no lane can
+    /// adopt what another would decline.
+    /// </summary>
+    /// <param name="decision">The bundle's decision (<see cref="Decide"/>).</param>
+    /// <param name="assembly">The assembly's bytes.</param>
+    /// <param name="module">The name the report carries.</param>
+    /// <param name="closure">Simple names travelling in the same bundle (<see cref="ClosureOf"/>).</param>
+    /// <param name="surface">The running platform's surface; read only when a check is owed.</param>
+    /// <param name="live">The running process.</param>
+    public static AdoptionDecision Measure(
+        AdoptionDecision decision, byte[] assembly, string module, IReadOnlySet<string> closure,
+        Lazy<ModulePlatformSurface> surface, Live live)
+    {
+        ArgumentNullException.ThrowIfNull(decision);
+        ArgumentNullException.ThrowIfNull(surface);
+        return !decision.LinkCheckRequired || decision.Verdict != AdoptionVerdict.Adopt
+            ? decision
+            : AfterLink(decision,
+                ModulePlatformLink.Check(assembly, module, closure, surface.Value, LinkOptionsFor(decision)), live);
+    }
+
+    /// <summary>The simple names of every assembly travelling in the bundle — the module's own
+    /// closure, out of the link check's denominator.</summary>
+    /// <param name="manifest">The bundle's manifest.</param>
+    public static ImmutableHashSet<string> ClosureOf(BundleReader.Manifest manifest)
+    {
+        ArgumentNullException.ThrowIfNull(manifest);
+        var names = ImmutableHashSet.CreateBuilder<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in manifest.Assemblies ?? [])
+            if (!string.IsNullOrEmpty(entry.Assembly))
+                names.Add(Path.GetFileNameWithoutExtension(entry.Assembly));
+        foreach (var file in manifest.Module?.Assemblies ?? [])
+            if (!string.IsNullOrEmpty(file))
+                names.Add(Path.GetFileNameWithoutExtension(file));
+        return names.ToImmutable();
     }
 
     /// <summary>

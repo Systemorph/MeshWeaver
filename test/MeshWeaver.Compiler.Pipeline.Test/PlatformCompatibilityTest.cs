@@ -119,7 +119,7 @@ public class PlatformCompatibilityTest
     }
 
     [Fact]
-    public void AnUnknownProducer_IsOlder_AndAccepted()
+    public void AnUnknownProducer_HoldsNothingByVersion_ItsBytesAreMeasuredAtAdoption()
     {
         Assert.Null(PlatformCompatibility.DeclineReason(Key, null, Key, Running));
         Assert.Null(NodeTypeBuildIdentity.RefusalReason(Built(Key, producer: null), Key, Running));
