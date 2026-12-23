@@ -21,6 +21,13 @@
 # by an earlier run, a push that half-landed) — and "verify the IMAGE, never the green tick" is the
 # deployment doctrine. Fail-closed on anything that cannot be read: a digest that is not a
 # `sha256:` is a failure, never an empty comparison that happens to pass.
+#
+# 🚨 ONE LOST CONNECTION IS NOT A VERDICT (MeshWeaver#10023). The copy and each digest read get up to
+# MW_MIRROR_ATTEMPTS (3) attempts. A repeat is idempotent: the source is addressed by the digest read
+# first, blobs already there are not sent again, and the readback still decides. A refusal (login,
+# permission, unknown image) and a digest that DIFFERS are never repeated. The admission is held
+# throughout, and no attempt starts later than MW_MIRROR_RETRY_WINDOW_SECONDS (1800) after it, half of
+# the hour control keeps it.
 set -euo pipefail
 
 SRC="${1:-}"
@@ -29,8 +36,23 @@ shift
 [ $# -ge 1 ] || { echo "::error::mirror-image-to-registry: at least one target image ref is required"; exit 2; }
 command -v docker > /dev/null 2>&1 || { echo "::error::mirror-image-to-registry: docker is not on PATH"; exit 1; }
 
+ATTEMPTS="${MW_MIRROR_ATTEMPTS:-3}"
+RETRY_WAIT="${MW_MIRROR_RETRY_SECONDS:-20}"      # doubles after every failed attempt
+RETRY_WINDOW="${MW_MIRROR_RETRY_WINDOW_SECONDS:-1800}"
+for n in "$ATTEMPTS" "$RETRY_WAIT" "$RETRY_WINDOW"; do
+  case "$n" in '' | *[!0-9]*) echo "::error::mirror-image-to-registry: MW_MIRROR_ATTEMPTS, MW_MIRROR_RETRY_SECONDS and MW_MIRROR_RETRY_WINDOW_SECONDS must be whole numbers (got '$n')"; exit 2 ;; esac
+done
+[ "$ATTEMPTS" -ge 1 ] || { echo "::error::mirror-image-to-registry: MW_MIRROR_ATTEMPTS must be at least 1"; exit 2; }
+
 digest_of() { # <image ref> — the digest of the manifest (or index) the ref resolves to
-  docker buildx imagetools inspect "$1" --format '{{json .Manifest.Digest}}' | tr -d '"'
+  local n=1 wait="$RETRY_WAIT" got
+  while :; do
+    got=$(docker buildx imagetools inspect "$1" --format '{{json .Manifest.Digest}}' | tr -d '"') || got=""
+    case "$got" in sha256:*) printf '%s' "$got"; return 0 ;; esac
+    [ "$n" -lt "$ATTEMPTS" ] || { printf '%s' "$got"; return 1; }
+    echo "digest of $1 could not be read (attempt $n of $ATTEMPTS) — reading it again in ${wait}s" >&2
+    sleep "$wait"; n=$((n + 1)); wait=$((wait * 2))
+  done
 }
 
 # ── Instrumentation: SIZE and RATE, one line per run ─────────────────────────────────────────
@@ -108,7 +130,33 @@ args=()
 for target in "$@"; do args+=(--tag "$target"); done
 echo "→ mirroring $SRC ($src_digest) to: $*"
 started=$(date +%s)
-docker buildx imagetools create "${args[@]}" "$SRC"
+# By digest, so that a source tag moved between two attempts cannot change what is copied.
+SRC_REPO="${SRC%@*}"
+case "${SRC_REPO##*/}" in *:*) SRC_REPO="${SRC_REPO%:*}" ;; esac
+copy_log=$(mktemp)
+attempt=1
+wait="$RETRY_WAIT"
+while :; do
+  if docker buildx imagetools create "${args[@]}" "${SRC_REPO}@${src_digest}" 2>&1 | tee "$copy_log"; then
+    [ "$attempt" -eq 1 ] || echo "::warning::mirror-image-to-registry: $SRC was copied on attempt $attempt of $ATTEMPTS — the connection to the registry failed before that"
+    break
+  fi
+  why=$(grep -E '^ERROR:' "$copy_log" | tail -n 1 | sed -E 's/(_state=)[^&" ]*/\1…/g') || why=""
+  [ -n "$why" ] || why="docker gave no ERROR line"
+  spent=$(( $(date +%s) - started ))
+  if grep -E '^ERROR:' "$copy_log" | grep -qwE 'unauthorized|denied|forbidden|Unauthorized|Forbidden|manifest unknown|name unknown|not found'; then
+    echo "::error::mirror-image-to-registry: copying $SRC to $* was REFUSED, so it is not repeated: $why"; rm -f "$copy_log"; exit 1
+  fi
+  if [ "$attempt" -ge "$ATTEMPTS" ]; then
+    echo "::error::mirror-image-to-registry: GAVE UP copying $SRC to $* after $attempt attempt(s) in ${spent}s. The source image exists; the registry did not take it. Last error: $why"; rm -f "$copy_log"; exit 1
+  fi
+  if [ $((spent + wait)) -ge "$RETRY_WINDOW" ]; then
+    echo "::error::mirror-image-to-registry: GAVE UP copying $SRC to $* after $attempt attempt(s) in ${spent}s: another one could outlast the maintenance admission (window ${RETRY_WINDOW}s). Last error: $why"; rm -f "$copy_log"; exit 1
+  fi
+  echo "::notice::mirror-image-to-registry: attempt $attempt of $ATTEMPTS failed after ${spent}s, trying again in ${wait}s: $why"
+  sleep "$wait"; attempt=$((attempt + 1)); wait=$((wait * 2))
+done
+rm -f "$copy_log"
 elapsed=$(( $(date +%s) - started ))
 # Clamp so a sub-second copy cannot divide by zero. It costs at most one second of accuracy on a
 # measurement whose whole point is the difference between seven minutes and eighteen.

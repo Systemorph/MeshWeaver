@@ -115,7 +115,8 @@ Icon: <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 
 >   to ACR's; a mismatch, or a digest that cannot be read, fails that job RED. A tag existing on cr
 >   is not evidence about the bytes under it, and "verify the IMAGE, never the green tick" is the
 >   deployment doctrine. Only the readback proves an installation on cr and one on ACR roll the same
->   build.
+>   build. A lost connection is tried again, up to three attempts in all
+>   ([Fleet Registry Retention](../FleetRegistryRetention)); a differing digest never is.
 > * **Bundles.** Every sealed publication — core's `meshweaver-content` and `plugins` bakes and
 >   every satellite's `node-repo-publish-bake.yml` — is pushed as the OCI index
 >   `plugins/<source>:<identity>` after the share seal, by `push-bundle-publication.sh`. The design
