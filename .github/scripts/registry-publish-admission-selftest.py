@@ -247,7 +247,7 @@ def _(root: Path) -> None:
         return code, out, [c["body"]["op"] for c in calls], [d for d in docker if "imagetools create" in d]
 
     code, out, ops, tries = copy(FAKE_DOCKER_CREATE_FAILURES="1")
-    check(code == 0 and len(tries) == 2 and ops == ["admit", "complete"] and "attempt 2 of 3" in out,
+    check(code == 0 and len(tries) == 2 and ops == ["admit", "complete"] and "attempt 2 of 3. The attempt before it ended with: ERROR: failed to copy" in out,
           f"mirror: one reset costs a second attempt, not the build — got {code}, {len(tries)} tries, ops={ops}")
     check(len(set(tries)) == 1 and tries[0].endswith("@sha256:" + "a" * 64),
           f"mirror: every attempt copies the digest that was read, not a tag — got {tries}")

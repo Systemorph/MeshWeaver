@@ -208,18 +208,51 @@ public sealed class IoPoolSiloTeardown(
                     logger.LogError(
                         "IoPoolSiloTeardown: {Count} hub disposal(s) did not finish within {Waited} — their "
                         + "dispose flush is refused by the lane disposal that follows and its pending state is "
-                        + "NOT saved: {Owners}",
+                        + "NOT saved: {Owners}. Lanes holding writes: {LaneCount}. Pools: {Pools}",
                         left.StillRunning.Count, left.Waited,
-                        string.Join(", ", left.StillRunning.Take(20)) + (left.StillRunning.Count > 20 ? ", …" : ""));
+                        string.Join(", ", left.StillRunning.Take(20)) + (left.StillRunning.Count > 20 ? ", …" : ""),
+                        left.HeldLanes.Count, Pools());
                 if (left.HeldLanes.Count > 0)
                     logger.LogError(
                         "IoPoolSiloTeardown: {Writes} accepted write(s) had not run after {Waited} — the lane "
-                        + "disposal that follows refuses the queued ones and they are NOT saved: {Lanes}",
+                        + "disposal that follows refuses the queued ones and they are NOT saved: {Lanes}. Pools: {Pools}",
                         left.HeldLanes.Sum(lane => Running(lane) + lane.Waiting), left.Waited,
-                        string.Join(", ", left.HeldLanes.Take(20).Select(lane => $"{lane.Name} ({Running(lane)} at its turn, {lane.Waiting} queued)"))
-                        + (left.HeldLanes.Count > 20 ? ", …" : ""));
+                        string.Join(", ", left.HeldLanes.Take(20).Select(Describe))
+                        + (left.HeldLanes.Count > 20 ? ", …" : ""),
+                        Pools());
 
                 static int Running(SerialWriteLaneReading lane) => lane.InFlight + (lane.AwaitingBudget ? 1 : 0);
+
+                // WHY a lane still holds writes (MeshWeaver#9543): its write is executing on the store, or
+                // it has its turn but no pool slot — the pools' readings then say which one is full. Lanes
+                // that hold nothing while hubs are still running mean the hubs wait for something else.
+                static string Describe(SerialWriteLaneReading lane) =>
+                    $"{lane.Name} ({lane.InFlight} executing{(lane.HeadIsDelete ? " (a delete)" : "")}, "
+                    + $"{(lane.AwaitingBudget ? 1 : 0)} waiting for a pool slot, {lane.Waiting} queued)";
+
+                string Pools() => string.Join(", ", registry.Snapshot()
+                    .Where(pool => pool.InFlight > 0 || pool.Waiting > 0)
+                    .Select(pool => $"{pool.Name} ({pool.InFlight} of {pool.MaxConcurrency} in use, {pool.Waiting} waiting)")
+                    .DefaultIfEmpty("all idle"));
+            })
+            // 🚨 Whatever went wrong above, the disposal below still runs (MeshWeaver#10030): a fault here
+            // used to skip it, leaving every lane and pool live under a released silo. The wait itself only
+            // reads counters; what can throw is the REPORT — an ILogger rethrows its providers' failures.
+            .Catch<IoPoolRegistry.StopSettlement, Exception>(ex =>
+            {
+                try
+                {
+                    logger.LogError(ex,
+                        "IoPoolSiloTeardown: waiting for the accepted writes, or reporting what was left of them, "
+                        + "failed — writes may have been given up without being named; the stop goes on");
+                }
+                catch (Exception logFailure)
+                {
+                    // The logger is what failed. The container's own output is the last channel left.
+                    Console.Error.WriteLine(
+                        $"IoPoolSiloTeardown: the stop goes on after {ex}; logging that failed too: {logFailure}");
+                }
+                return Observable.Return(new IoPoolRegistry.StopSettlement([], [], stopping.Elapsed));
             })
             .SelectMany(_ =>
             {

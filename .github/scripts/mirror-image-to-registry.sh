@@ -139,7 +139,7 @@ wait="$RETRY_WAIT"
 while :; do
   if docker buildx imagetools create "${args[@]}" "${SRC_REPO}@${src_digest}" 2>&1 \
       | sed -uE 's/(_state=)[^&" ]*/\1…/g' | tee "$copy_log"; then
-    [ "$attempt" -eq 1 ] || echo "::warning::mirror-image-to-registry: $SRC was copied on attempt $attempt of $ATTEMPTS — the connection to the registry failed before that"
+    [ "$attempt" -eq 1 ] || echo "::warning::mirror-image-to-registry: $SRC was copied on attempt $attempt of $ATTEMPTS. The attempt before it ended with: $why"
     break
   fi
   why=$(grep -E '^ERROR:' "$copy_log" | tail -n 1) || why=""
