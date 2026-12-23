@@ -1732,12 +1732,16 @@ public static class MeshDataSourceExtensions
                             // Hub is tearing down (Quiescing or later). Do NOT post — the inbox
                             // may already reject it — and do NOT self-dispose: the chain must
                             // keep tracking quiesce-window writes (a PatchDataRequest is still
-                            // processed and ACKED during Quiescing) so the dispose-time
-                            // FlushPendingOwnSave persists the true latest state. Teardown
+                            // processed and ACKED during Quiescing), and `sub.Dispose()` here once
+                            // silently DISCARDED the pending save — half of the
+                            // acked-write-lost-on-recycle defect (CI run 30068597014). Teardown
                             // bounds the chain's lifetime: DisposeImpl disposes it via the
-                            // RegisterForDisposal(saveSub) registration. The old `sub.Dispose()`
-                            // here silently DISCARDED the pending save — half of the
-                            // acked-write-lost-on-recycle defect (CI run 30068597014).
+                            // RegisterForDisposal(saveSub) registration.
+                            // 🚨 WRITE it, now (MeshWeaver#9684) — do not leave it to the dispose flush
+                            // alone. That one runs only when the hub has finished quiescing, which can
+                            // take longer (up to ~42 s) than a silo stop waits before it disposes the
+                            // write lanes: the flush was then refused and the acknowledged state lost.
+                            FlushWhileDisposing(saveHub, nodeCache, pending);
                             return;
                         }
                         // Per-node hub auto-persists its OWN MeshNode on every change. SaveMeshNodeRequest
@@ -2174,6 +2178,21 @@ public static class MeshDataSourceExtensions
     }
 
     /// <summary>
+    /// The persistence sampler's save on a hub that is already tearing down (MeshWeaver#9684): the same
+    /// write as <see cref="FlushPendingOwnSave"/>, queued on the same chain, made when the state arrives
+    /// instead of when the hub has finished quiescing. The dispose flush still runs behind it and writes
+    /// whatever is newer — or this state again when this write failed, which is why a failure here is a
+    /// Warning and not yet a loss.
+    /// </summary>
+    private static void FlushWhileDisposing(IMessageHub hub, OwnNodeCache cache, PendingOwnSave pending)
+        => Observable.Defer(() => FlushPendingOwnSave(hub, cache, pending))
+            .Subscribe(
+                _ => { },
+                ex => TryLogWarning(hub, ex,
+                    "[SaveMeshNode] saving {Hub} while it is being disposed failed — its dispose flush attempts "
+                    + "the same state once more", hub.Address));
+
+    /// <summary>
     /// The MeshNode data source's store stream — the one every own write commits to (see
     /// <c>MeshNodeStreamHandle.UpdateOwn</c>). Null, logged, when it cannot be resolved; the flush then
     /// writes only what the sampler tracked.
@@ -2213,8 +2232,10 @@ public static class MeshDataSourceExtensions
         IStorageAdapter? persistence, RecentlyDeletedRegistry? recentlyDeleted,
         JsonSerializerOptions options, ILogger? logger)
     {
-        var node = pending.TakeUnpersisted();
-        if (node is null || cache.IsDeleted || ReferenceEquals(node, cache.PersistedSnapshot))
+        if (pending.TakeUnpersisted() is not { } tracked)
+            return Observable.Return(System.Reactive.Unit.Default);
+        var node = tracked;
+        if (cache.IsDeleted || ReferenceEquals(node, cache.PersistedSnapshot))
             return Observable.Return(System.Reactive.Unit.Default);
 
         // 🚨 Normalise BEFORE the high-water gate below, exactly as HandleSaveMeshNode does: this is
@@ -2242,9 +2263,14 @@ public static class MeshDataSourceExtensions
         logger?.LogDebug("[SaveMeshNode] dispose-flush start path={Path} version={Version}",
             node.Path, node.Version);
         return persistence.Write(node, options)
-            .Do(saved => logger?.LogDebug(
-                "[SaveMeshNode] dispose-flush persisted path={Path} version={Version}",
-                saved?.Path, saved?.Version))
+            .Do(saved =>
+            {
+                // Known durable from here: a later flush of this teardown writes only what is newer.
+                pending.MarkPersisted(tracked);
+                logger?.LogDebug(
+                    "[SaveMeshNode] dispose-flush persisted path={Path} version={Version}",
+                    saved?.Path, saved?.Version);
+            })
             .Select(_ => System.Reactive.Unit.Default);
     }
 

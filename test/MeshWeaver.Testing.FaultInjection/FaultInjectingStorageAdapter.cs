@@ -8,8 +8,11 @@ using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
+using MeshWeaver.Mesh.Threading;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Testing.FaultInjection;
 
@@ -394,9 +397,42 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
                 : DelayedBatchRead(visible, WithFallbacks(visible, _inner.ReadMany(visible, options)));
         });
 
+    private Func<string, SerialWriteLane?>? _laneFor;
+    private TimeSpan _roundTrip;
+
+    /// <summary>
+    /// From now on this store's writes go through a <see cref="SerialWriteLane"/>, as the PostgreSQL
+    /// backend's do and the in-memory store's do not: one write at a time per lane, each taking
+    /// <paramref name="roundTrip"/> before it commits, and a write whose lane was disposed before its
+    /// turn is refused instead of run. Every other fault of this adapter applies INSIDE the lane, so a
+    /// held write keeps the lane exactly as a statement parked on a database lock does.
+    /// </summary>
+    /// <param name="laneFor">The lane of a written path, or null to write without one.</param>
+    /// <param name="roundTrip">How long each write occupies its lane — the database's latency.</param>
+    public void WriteThroughLanes(Func<string, SerialWriteLane?> laneFor, TimeSpan roundTrip)
+    {
+        _roundTrip = roundTrip;
+        Volatile.Write(ref _laneFor, laneFor);
+    }
+
+    private IObservable<T> OnWriteLane<T>(string? path, Func<IObservable<T>> write)
+        => Observable.Defer(() =>
+            path is null || Volatile.Read(ref _laneFor)?.Invoke(Norm(path)) is not { } lane
+                ? write()
+                // The leaf is the store's round trip: latency, then the commit. It runs on the lane's
+                // budget pool, and the lane is held until it has terminated.
+                : lane.Run(async ct =>
+                {
+                    await Task.Delay(_roundTrip, ct).ConfigureAwait(false);
+                    // Boxed in a tuple, so a T that is itself nullable keeps its own annotation.
+                    var outcome = await write().Select(value => (Value: value, Done: true)).ObserveCompletion(
+                        late => System.Diagnostics.Trace.TraceError($"{Name}: a lane write faulted after it settled: {late}"), ct).ConfigureAwait(false);
+                    return outcome.Value;
+                }));
+
     /// <inheritdoc />
     public IObservable<MeshNode?> Write(MeshNode node, JsonSerializerOptions options)
-        => Observable.Defer(() => Unreachable<MeshNode?>(node.Path, $"Write {node.Path}")
+        => OnWriteLane(node.Path, () => Unreachable<MeshNode?>(node.Path, $"Write {node.Path}")
             ?? Injected<MeshNode?>(StorageLegs.Write, node.Path, $"Write {node.Path}")
             ?? HeldWrite(node, () => _inner.Write(node, options)));
 
@@ -426,7 +462,7 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
 
     /// <inheritdoc />
     public IObservable<IReadOnlyList<MeshNode>> WriteMany(IReadOnlyCollection<MeshNode> nodes, JsonSerializerOptions options)
-        => Observable.Defer(() =>
+        => OnWriteLane(nodes.FirstOrDefault()?.Path, () =>
         {
             // One held node holds the batch: the batch is one flush, and it lands or waits as one.
             // Capture each switch ONCE: a release between two lookups would otherwise hand the
@@ -449,7 +485,7 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
 
     /// <inheritdoc />
     public IObservable<bool?> WriteIfVersion(MeshNode node, long expectedVersion, JsonSerializerOptions options)
-        => Observable.Defer(() =>
+        => OnWriteLane(node.Path, () =>
         {
             if ((Unreachable<bool?>(node.Path, $"WriteIfVersion {node.Path}")
                  ?? Injected<bool?>(StorageLegs.Write, node.Path, $"WriteIfVersion {node.Path}")) is { } refused)

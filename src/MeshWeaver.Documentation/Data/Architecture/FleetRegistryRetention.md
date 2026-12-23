@@ -204,6 +204,12 @@ every mirror push, pointer move and release retag.
   `.github/control-instance.json`'s `url`. Control records a `Publish` admission on the same lease row,
   by the same compare-and-set, as the image-applying instance actions (MeshWeaver.Plugins
   `RegistryPublishAdmission`).
+- **A lost connection is tried again inside the same admission.** One reset connection used to cost
+  the whole platform build (MeshWeaver#10023). The copy now gets up to three attempts, 20 s and then
+  40 s apart, and none starts later than 30 minutes after the first: control keeps the admission for
+  60. Each attempt copies the digest read at the start, so a repeat cannot change what is published,
+  and the readback still decides. A refusal (login or permission) is not repeated. When
+  it gives up, the error says so and names the number of attempts and the registry's last error.
 - **Both exclusions.** A cleanup cannot take the lease while a publish holds an admission that has not
   completed. A publish cannot write while a cleanup holds the lease, whether the cleanup is in its
   DELETEs or in its read-only collect window. While the lease is held, control answers 409. The step
