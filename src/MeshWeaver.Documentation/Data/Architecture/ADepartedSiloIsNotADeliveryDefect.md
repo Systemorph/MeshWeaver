@@ -365,23 +365,36 @@ It is left unchanged on purpose, and the reason is worth keeping:
   **down** into the shared assembly beside `IsTransientFailure` and `IsDirectoryUnstable` — removing a
   mirror rather than adding one.
 
-## The leaving silo's OWN cancelled placements log at Warning (#9152)
+## The leaving silo's OWN refused placements log at Warning (#9152)
 
 The rows above are about a peer that left. The leaving silo has a log line of its own. While it stops,
-Orleans cancels the placements still in flight and logs `Orleans.Messaging[100071] Failed to address
-message` at **Error**, with an `OperationCanceledException` from
-`PlacementWorker.GetOrPlaceActivationAsync`. A 24 h reading on #9152 put all 109 occurrences in the
-last two minutes of a pod that was shutting down, and none in steady state. `OrleansRoutingService`
-already stops *asking* for placements once the host is stopping. What remains is Orleans' own
-traffic, and only the logger can change its level.
+Orleans places nothing any more and logs, for each message it could therefore not address,
+`Orleans.Messaging[100071] Failed to address message` at **Error**. A 24 h reading on #9152 put all 109
+occurrences in the last two minutes of a pod that was shutting down, and none in steady state.
+`OrleansRoutingService` already stops *asking* for placements once the host is stopping. What remains
+was under way at that moment, or was forwarded by a peer.
+
+**What happens to the message.** A request is not lost silently: Orleans answers it with the exception the
+record carries. That answer passes `OrleansRoutingService.IsResendableDeliveryFailure`, so the router
+resolves the target again and sends again, and from a surviving silo that reaches the replacement. (Orleans only drops a one-way call here, and no grain
+interface of ours has one.) A sender on the leaving silo itself runs out of retries and is told `ShuttingDown`, never a permanent
+failure.
+
+🚨 **The exception is a `SiloUnavailableException`, not a cancellation.** `PlacementService` turns every
+cancellation its own stop causes into `Silo '{address}' is shutting down.` An
+`OperationCanceledException` on this record means something else: *Message expired before placement could
+complete*, a message that outlived its time to live, which is a stall. The first version of the filter
+(#9866) asked for a cancellation. It never matched a stop, and would have lowered the stall. Its tests were
+green because they built the exception themselves.
 
 `ShutdownPlacementLogLevel` (silo only, registered by `ConfigureMeshWeaverServer`) decorates the
 `ILoggerFactory` and writes that record at **Warning** when all four hold: the category is
-`Orleans.Messaging`, the event id is 100071, the exception chain carries a cancellation, and
-`ApplicationStopping` has fired.
-The same error in steady state, any other Orleans error and every other category keep their level.
-It is the same rule as a render failed by a host shutdown (#9861): shutdown is lifecycle, not a
-fault. Pinned by `ShutdownPlacementLogLevelTest`.
+`Orleans.Messaging`, the event id is 100071, the exception is exactly that refusal naming the LOCAL silo,
+and `ApplicationStopping` has fired. The same error in steady state, another silo's refusal, an expired
+message, any other Orleans error and every other category keep their level. It is the same rule as a
+render failed by a host shutdown (#9861): shutdown is lifecycle, not a fault. The edges are pinned by
+`ShutdownPlacementLogLevelTest`; `APlacementRefusedByTheStoppingSiloTest` takes the record from a real
+silo stop, so an Orleans upgrade that rewords it is a red test and not an inert filter.
 
 ## The reading traps these two incidents taught
 
