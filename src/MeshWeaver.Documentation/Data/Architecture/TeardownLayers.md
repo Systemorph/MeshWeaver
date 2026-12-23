@@ -137,6 +137,36 @@ has terminated (completed, or faulted and logged), and the grain tracks
 `MessageHubGrainDisposal.UntilFlushed` — `DisposalCompleted` AND that. A flush that hangs is held to
 the same 15 s budget and named. Pinned by `DisposeActionFlushBeforeLaneDisposalTest`.
 
+🚨 **The wait follows the QUEUE, not a clock (#9684, second cause).** The hubs of one partition
+subtree flush through ONE lane, one write at a time, so a stop needs the length of that queue times the
+store's latency. The wait was a flat 15 s, after which every write still queued was refused while the
+lane was working through them. On a test cluster with a store that takes 1.8 s per write, twelve
+acknowledged writes became eight stored ones after a stop of 15.1 s, the same length the control
+instance showed in the stop that logged 18 refusals (2026-12-23 02:11Z). Three things changed:
+
+- **`IoPoolRegistry.WhenAcceptedWritesSettled(standstill, cap)`** replaces the flat wait. It goes on
+  while a disposal settles or a lane starts or ends a write, and gives up after 15 s in which neither
+  happened.
+- **It waits for the lanes too.** A patch from another process is saved by the owner's post-commit flush,
+  which queues on the lane by itself; the hub's dispose finds that claim, has nothing left to write and
+  settles while the patch still waits. After the disposals the lanes are closed to new writes and the
+  ones they accepted run.
+- **A hub that is being disposed saves at once.** The persistence sampler used to leave a write made
+  during the quiesce phase to the dispose flush, which runs only when the hub has finished waiting for
+  its answers (2 s, up to about 42 s when hubs that are themselves stopping owe them). It now writes on
+  its next 200 ms tick, on the same per-node chain.
+
+**The bound did not move: 45 s for `IoPoolSiloTeardown`.** The wait may use its own 15 s and at most half
+of the 30 s join budget, so 30 s in all, and the join gets what is left, never less than 15 s. Whatever is
+still queued then is refused and is LOST: nothing else holds it, and the next activation reads the older
+row. The stop says so at Error, naming the hubs and the lanes with their counts.
+
+**What a caller is told.** A local write is acknowledged when it is committed in memory, so its caller has
+already been told yes: that is why losing it matters. A caller on another silo is acknowledged after the
+store has the write; when the owner's silo goes first it hears `OwnerUnreachable … NOT confirmed` after
+31 s, whether or not the write landed. Pinned by `QueuedWritesAtASiloStopTest` and its two neighbours,
+which stop a silo of a real cluster with writes on a lane.
+
 ### Handler turns: accepted work drains ahead of the shutdown
 
 `MessageHub.Dispose()` no longer calls `CancelExecution()` on entry. The `ShutdownRequest` that

@@ -700,7 +700,7 @@ public sealed record RequiredPackage(
 /// build) and the ceiling (open when null) — policy <c>platform-backwards-compatibility</c>.
 /// </summary>
 /// <param name="Floor">The producing platform build (<c>BundleReader.Manifest.ProducerPlatformVersion</c>),
-/// or null — unknown producer = older = accepted.</param>
+/// or null when it states none: no floor to hold on here; its bytes are measured when they are adopted.</param>
 /// <param name="Ceiling">The highest platform build the bytes claim (<c>BundleReader.Manifest.PlatformCeiling</c>),
 /// or null — open.</param>
 public sealed record BundlePlatformRange(string? Floor, string? Ceiling)

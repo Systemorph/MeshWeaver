@@ -69,11 +69,30 @@ one of those members.
 
 The one rule, `PlatformCompatibility.DeclineReason(producedKey, floor, ceiling, liveKey, running)`:
 **same key AND floor ≤ running ≤ ceiling ⇒ adopt and bind to the running platform; anything else ⇒
-declined LOUDLY, both versions named.** There is no other version gate. An absent floor is "unknown
-producer = older" — accepted, so every record written before the field existed stays adoptable.
+declined LOUDLY, both versions named.** There is no other version gate. This rule alone has no
+floor to compare when none is stated; what then decides is the measurement below.
 Ordering is `PlatformReleaseOrder` (the run ordinal: the patch of `<major>.<minor>.<run>`, or the
 `ci.<n>` of a retired tag); a clean release against a run-numbered build is unordered and therefore
 never a "newer" reading.
+
+**An unknown producer is measured, never assumed older** (MeshWeaver#10011). A bundle under the same key
+that states no producer — or one that cannot be ordered against the running build — is adopted only after
+the member-level link check (`ModulePlatformLink` with `ModuleLinkOptions.WithMembers`) resolves every type
+and member its bytes use on the running platform, in every lane: the mounted shares, the shared CI
+publication and the registry download (`PluginBundleClient.SeedAll`). A build that fails is declined whole,
+naming the missing member; the previous build keeps serving or the live source is compiled. A build that
+passes is stamped with the running platform, because that is what it was proven on.
+
+The registry that re-serves a bundle states its `producerPlatformVersion` and `platformCeiling` too. Both
+halves are needed. Until 2026-12-23 the registry dropped the two fields and the download lane read "none
+stated" as "older, accepted" with no check at all, so an instance on 4.0.16493 adopted a Store build that
+calls `PackageManifest.Hosts`, a member its platform does not have. Nothing failed at adoption; the
+package feed failed with `MissingMethodException` on every later pass.
+
+**What this does not cover.** Bytes from a KNOWN OLDER producer are not measured; the platform repository's
+own compatibility gate is what protects them. No link check sees a member that became `required` after the
+bytes were compiled: the compiler enforces `required`, the runtime does not, so older bytes construct the
+object and leave the member at its default. Give such a member a meaningful default instead.
 
 **Binding.** A plugin/NodeType assembly compiled against platform `3.0.0.0` binds on a platform
 stamped `3.1.0.0`: `PlatformBinding.MayBind(compiledAgainst, running)` is `running >= compiledAgainst`,

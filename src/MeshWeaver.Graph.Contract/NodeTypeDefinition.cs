@@ -1078,8 +1078,8 @@ public record NodeTypeDefinition : IDeclaresSourceGenerators
     /// <c>3.0.0-ci.9215</c>), policy <c>platform-backwards-compatibility</c>. Within one
     /// <see cref="CompiledFrameworkVersion"/> key a process running an OLDER build refuses these
     /// bytes loudly and YIELDS (it never re-keys the record backwards); a process at or above it
-    /// adopts them. <c>null</c> on a record written before the field existed — "unknown producer =
-    /// older", accepted.
+    /// adopts them. <c>null</c> when nobody stated the producer — a record written before the field
+    /// existed: admitted as recorded, never read as proof that the producer was older.
     /// </summary>
     public string? CompiledPlatformVersion { get; init; }
 

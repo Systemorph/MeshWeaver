@@ -111,6 +111,41 @@ once into a live re-query emits no `Removed` and leaves nothing for the next com
 re-add; and its control — a row genuinely deleted after such a run — is still removed by the next
 complete one.
 
+## The store composite: a failed listing is not an empty one
+
+Everything above depends on the fault REACHING the query walk. On an installation with several storage
+providers it did not. `PersistenceService.ListChildPaths` folds every provider's child listing into one
+union, and it counted a provider that faulted as one that holds nothing, without a log line (#9995). The
+walk then recorded no dropped read, the frame claimed to be complete, and an incomplete live re-query
+removed the rows it had not read.
+
+The query was not the only reader. These callers decide on the ABSENCE of children, and each of them
+already treated a fault as "unknown, so do nothing". The composite never showed them one:
+
+| caller | what an empty listing means to it |
+|---|---|
+| `InstalledPackageRepairService` | the partition is gone |
+| `StrandedPartitionTeardownValidator` | nobody owns the partition, so tearing it down is allowed |
+| `PartitionWriteGuardValidator`, the ownerless-partition repair | the partition carries no grant |
+| `InstallCompleteness` | the package was never installed |
+| `RestoreSelfGrantLogonAction` | no assignment, so no deny either |
+
+The composite now faults with `ChildListingIncompleteException`. The exception names the provider and
+carries the rows the other providers returned:
+
+- The query walk serves those rows and marks its frame incomplete. A maintenance sweep over the whole
+  store covers what was listed and logs what was not. The retraction of shipped grants retracts what was
+  listed and says so.
+- Every other caller treats the listing as failed.
+
+**Three answers are not faults.** A missing table, schema or directory is answered as an empty listing by
+the adapter itself. A provider that does not list the ROOT level says so with `NotSupportedException`: its
+roots are a query concern. And a provider whose declared partition cannot contain the parent has no share
+in the answer, so a remote mount that is down does not fail the listings of other partitions. A teardown
+cancellation propagates unchanged.
+
+Pinned by `AFailedChildListingIsNotAnEmptyOneTest`.
+
 ## What the grain may now say
 
 The determinate arm used to offer a union — *"either the node does not exist or no query provider

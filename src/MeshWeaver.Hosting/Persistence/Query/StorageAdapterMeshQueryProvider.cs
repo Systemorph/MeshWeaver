@@ -1175,7 +1175,8 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
 
     /// <summary>
     /// One <see cref="IStorageAdapter.ListChildPaths"/> call of the walk, with its own catch: a
-    /// failed listing drops that parent's subtree (recorded on <paramref name="completeness"/>), a
+    /// failed listing drops that parent's subtree, or only the failing provider's share of it
+    /// (<see cref="ChildListingIncompleteException"/>; both recorded on <paramref name="completeness"/>), a
     /// teardown cancellation propagates so the walk stops (see <see cref="IsTeardownCancellation"/>).
     /// </summary>
     private IObservable<(IReadOnlyList<string> NodePaths, IReadOnlyList<string> DirectoryPaths)> ListLevel(
@@ -1211,7 +1212,13 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
                     return Observable.Throw<(IReadOnlyList<string>, IReadOnlyList<string>)>(ex);
                 completeness?.RecordDroppedRead();
                 logger?.LogWarning(ex, "[StorageAdapterMeshQueryProvider.WalkLevel] parent={Parent} failed", parent);
-                return Observable.Empty<(IReadOnlyList<string>, IReadOnlyList<string>)>();
+                // One provider of several could not answer: keep what the others returned. The run is
+                // recorded as incomplete above, so nothing reads the missing rows as removed.
+                return ex is ChildListingIncompleteException partial
+                    ? Observable.Return((
+                        (IReadOnlyList<string>)partial.NodePaths.ToList(),
+                        (IReadOnlyList<string>)partial.DirectoryPaths.ToList()))
+                    : Observable.Empty<(IReadOnlyList<string>, IReadOnlyList<string>)>();
             });
 
     /// <summary>

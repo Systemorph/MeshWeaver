@@ -2,6 +2,7 @@ using System;
 using System.Reactive;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
 using MeshWeaver.Hosting.Monolith.TestBase;
@@ -96,5 +97,51 @@ public class ACreateWhoseHandlingHubIsDisposedMidWriteIsAnsweredTest(ITestOutput
         var stored = await Storage.Inner.Read(path, Mesh.JsonSerializerOptions)
             .Should().Within(TestTimeouts.Convergence).Emit("the released write lands", ct);
         stored.Should().NotBeNull("the write the dead hub issued still reached the store");
+    }
+
+    /// <summary>
+    /// 🚨 A create that ARRIVES while its handling hub is in <c>DisposeHostedHubs</c> is refused, not
+    /// left silent, and nothing is written (MeshWeaver#9563). It is sent from the teardown of a hub the
+    /// handling hub hosts, and that teardown does not end before the answer is in: so the handling hub
+    /// is in that phase both when the create arrives and when it is answered.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ACreateArrivingInDisposeHostedHubs_IsRefused_AndNothingIsWritten()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var path = $"{TestPartition}/cdd{Guid.NewGuid().ToString("N")[..10]}";
+        var handler = Mesh.GetHostedHub(
+            new Address("create-handler", Guid.NewGuid().ToString("N")[..8]),
+            c => c.WithNodeOperationHandlers());
+        var hosted = handler.GetHostedHub(new Address("hosted", Guid.NewGuid().ToString("N")[..8]), c => c);
+
+        var readings = new ReplaySubject<(MessageHubRunLevel AtSend, MessageHubRunLevel AtAnswer, Notification<CreateNodeResponse>? Answer)>();
+        hosted.RegisterForDisposal((IMessageHub _) =>
+        {
+            var atSend = handler.RunLevel;
+            Notification<CreateNodeResponse>? answer = null;
+            using var create = Access.RunAsSystem(() => Mesh.NodeOperationIssuingHub().Observe<CreateNodeResponse>(
+                    new CreateNodeRequest(MeshNode.FromPath(path) with
+                    {
+                        NodeType = "Markdown", Name = "late", State = MeshNodeState.Active,
+                    }),
+                    o => o.WithTarget(handler.Address)).Select(d => d.Message))
+                .Materialize()
+                .Subscribe(n => Interlocked.CompareExchange(ref answer, n, null));
+            SpinWait.SpinUntil(() => Volatile.Read(ref answer) is not null, TestTimeouts.Convergence);
+            readings.OnNext((atSend, handler.RunLevel, Volatile.Read(ref answer)));
+        });
+        handler.Dispose();
+
+        var reading = await readings.Should().Within(2 * TestTimeouts.Convergence).Emit("the hosted hub's teardown ran", ct);
+        Output.WriteLine($"sent at {reading.AtSend}, answered at {reading.AtAnswer}: {reading.Answer}");
+        reading.AtSend.Should().Be(MessageHubRunLevel.DisposeHostedHubs, "the premise: the handling hub waits for its hosted hub");
+        reading.Answer.Should().NotBeNull("the requester is answered while the hub is still leaving");
+        reading.AtAnswer.Should().Be(MessageHubRunLevel.DisposeHostedHubs, "the answer did not wait for the hub to be gone");
+        (reading.Answer!.Kind == NotificationKind.OnError || !reading.Answer.Value.Success)
+            .Should().BeTrue("a hub that is leaving refuses the create");
+        var stored = await Storage.Inner.Read(path, Mesh.JsonSerializerOptions)
+            .Should().Within(TestTimeouts.Convergence).Emit("the store answers", ct);
+        stored.Should().BeNull("a refused create wrote nothing");
     }
 }

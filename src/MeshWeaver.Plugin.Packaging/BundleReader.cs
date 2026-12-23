@@ -82,7 +82,9 @@ public static class BundleReader
         /// (<see cref="FrameworkMvid"/>) bytes adopt on the producing build and every LATER one; a
         /// consumer running an OLDER build declines them loudly
         /// (<c>PlatformCompatibility.DeclineReason</c>). Null from a producer that predates the
-        /// field: "unknown producer = older", accepted. An INIT property for the binary-break reason
+        /// field: unknown, which is not "older" — the consumer measures every member the bytes call
+        /// before it adopts them (MeshWeaver#10011). A registry that re-serves a bundle must carry the
+        /// value on. An INIT property for the binary-break reason
         /// <see cref="AssemblyRef.SourceFingerprint"/> states.
         /// </summary>
         public string? ProducerPlatformVersion { get; init; }

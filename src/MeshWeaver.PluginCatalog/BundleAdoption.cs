@@ -237,6 +237,7 @@ public static class BundleOffering
         PrebuiltAssemblySeeder.SeedOutcome.DeclinedStaleSources => "fingerprint",
         PrebuiltAssemblySeeder.SeedOutcome.DeclinedStaleSourcesCompileDispatched => "fingerprint (compiling)",
         PrebuiltAssemblySeeder.SeedOutcome.DeclinedStaleSourcesUnservable => "fingerprint (unservable)",
+        PrebuiltAssemblySeeder.SeedOutcome.DeclinedUnlinkable => "platform surface",
         PrebuiltAssemblySeeder.SeedOutcome.NotSeeded => "not seeded",
         _ => outcome.ToString(),
     };

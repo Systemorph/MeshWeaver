@@ -106,9 +106,14 @@ public sealed class SystemOwnedAccessRetractionHandler(
             .Take(1)
             .Catch<(IEnumerable<string> NodePaths, IEnumerable<string> DirectoryPaths), Exception>(ex =>
             {
-                logger?.LogDebug(ex,
-                    "[SystemOwned] could not list '{Folder}'; nothing to retract", accessFolder);
-                return Observable.Return<(IEnumerable<string>, IEnumerable<string>)>(([], []));
+                // Retract what could be read; say that the rest was not looked at.
+                logger?.LogWarning(ex,
+                    "[SystemOwned] could not list '{Folder}' completely; a grant that was not listed is not retracted",
+                    accessFolder);
+                return Observable.Return<(IEnumerable<string>, IEnumerable<string>)>(
+                    ex is ChildListingIncompleteException partial
+                        ? (partial.NodePaths, partial.DirectoryPaths)
+                        : ([], []));
             })
             .SelectMany(children =>
             {

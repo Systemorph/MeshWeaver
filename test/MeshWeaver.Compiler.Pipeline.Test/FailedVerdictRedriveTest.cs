@@ -219,6 +219,84 @@ public class FailedVerdictRedriveTest
             .Should().BeTrue("…and that kickoff does cover it");
     }
 
+    /// <summary>A failure over a build that is current on this framework — the last good build
+    /// keeps serving, and the framework-stale kickoff has nothing to rebuild.</summary>
+    private static NodeTypeDefinition FailureOverACurrentBuild(
+        ImmutableDictionary<string, long> failedOver, ImmutableDictionary<string, long>? live) =>
+        NeverCompiledFailure(
+            failedInputs: NodeTypeCompilationHelpers.BuildInputsToken("mod-1", failedOver),
+            currentSources: live) with
+        {
+            LatestAssemblyCollection = "assemblies",
+            LatestAssemblyPath = "P_T/v7.dll",
+            CompiledFrameworkVersion = NodeTypeCompilationHelpers.FrameworkVersion,
+        };
+
+    /// <summary>
+    /// 🚨 #9126 — a definition naming a new shared source landed first, the compile failed with
+    /// CS0246 over the last good build, the process holding the park went, and the source landed.
+    /// No kickoff owned that state, so the type stayed red until a person asked for a build.
+    /// </summary>
+    [Fact]
+    public void AFailureOverACurrentBuild_IsReDriven_OnceItsSourcesMove()
+    {
+        var before = Sources(("P/T/Source/a", 1));
+        var after = before.SetItem("P/Shared/Source/b", 2);
+
+        NodeTypeCompilationHelpers.HasStaleFailureVerdict(
+                FailureOverACurrentBuild(before, before), "mod-1", TypePath)
+            .Should().BeFalse("the same sources reproduce the same error");
+
+        var arrived = FailureOverACurrentBuild(before, after);
+        NodeTypeCompilationHelpers.HasStaleFrameworkBuild(arrived, modulesHash: null)
+            .Should().BeFalse("the build is current, so the framework-stale kickoff does not claim it");
+        NodeTypeCompilationHelpers.HasStaleFailureVerdict(arrived, "mod-1", TypePath)
+            .Should().BeTrue("the source the compile was missing has arrived");
+
+        var redriven = (NodeTypeDefinition)NodeTypeCompilationHelpers.ApplyFailedVerdictRedrive(
+            new MeshNode("T", "P") { Content = arrived }, TypePath, "mod-1", parkRegistry: null).Content!;
+        redriven.CompilationStatus.Should().Be(CompilationStatus.Pending);
+        NodeTypeCompilationHelpers.HasStaleFailureVerdict(
+                redriven with { CompilationStatus = CompilationStatus.Error }, "mod-1", TypePath)
+            .Should().BeFalse("one attempt per source set: the flip stamps the set it is made for");
+    }
+
+    /// <summary>Only the SOURCE half opens a failure over a current build. A module or framework
+    /// move is the framework-stale kickoff's question, and an unseeded set or an absent stamp says
+    /// nothing about the sources.</summary>
+    [Fact]
+    public void AFailureOverACurrentBuild_IsNotReDriven_ByAnythingButItsSources()
+    {
+        var sources = Sources(("P/T/Source/a", 1));
+
+        NodeTypeCompilationHelpers.HasStaleFailureVerdict(
+                FailureOverACurrentBuild(sources, sources), "mod-2", TypePath)
+            .Should().BeFalse("the module set moved, the sources did not");
+        NodeTypeCompilationHelpers.HasStaleFailureVerdict(
+                FailureOverACurrentBuild(sources, live: null), "mod-1", TypePath)
+            .Should().BeFalse("the live source set is not established yet");
+        NodeTypeCompilationHelpers.HasStaleFailureVerdict(
+                FailureOverACurrentBuild(sources, sources) with { FailedBuildInputs = null }, "mod-1", TypePath)
+            .Should().BeFalse("without a stamp nothing says the sources moved");
+    }
+
+    /// <summary>A STALE build stays with the framework-stale kickoff until that has acted, exactly
+    /// as an Unavailable settle does.</summary>
+    [Fact]
+    public void ASourceMoveOverAStaleBuild_PassesToTheReDrive_OnceTheStaleKickoffHasActed()
+    {
+        var before = Sources(("P/T/Source/a", 1));
+        var def = FailureOverACurrentBuild(before, before.SetItem("P/Shared/Source/b", 2)) with
+        {
+            CompiledFrameworkVersion = "0ldfr4me",
+        };
+
+        NodeTypeCompilationHelpers.HasStaleFailureVerdict(def, "mod-1", TypePath)
+            .Should().BeFalse("two kickoffs must never claim one state");
+        NodeTypeCompilationHelpers.HasStaleFailureVerdict(def, "mod-1", TypePath, staleBuildKickoffSpent: true)
+            .Should().BeTrue("the kickoff has spent its one shot");
+    }
+
     // ── The token ───────────────────────────────────────────────────────────────────────────
 
     [Fact]

@@ -35,8 +35,9 @@ namespace MeshWeaver.Compiler;
 /// against surface this process does not have, so they are declined LOUDLY — named in the log and
 /// on <c>/health</c> — never adopted. The producer therefore records its own platform build
 /// (<c>producerPlatformVersion</c> on a bundle, <c>CompiledPlatformVersion</c> on a NodeType
-/// record); an ABSENT producer version is "unknown producer = older" and is accepted, so every
-/// record written before this field existed stays adoptable.</para>
+/// record). An ABSENT producer version is no reason to decline, so bytes from before the field stay
+/// adoptable; it is not evidence that they are older either, so they adopt only after the measured
+/// member-level link check (<see cref="ProducerIsUnknown"/>, MeshWeaver#10011).</para>
 ///
 /// <para>🚨 <b>When to bump the epoch.</b> A change that must invalidate compiled bytes — a public
 /// API removal or signature change a compiled NodeType/module can bind, a change to the skeleton
@@ -221,8 +222,10 @@ public static class PlatformCompatibility
     /// different key is a declared break; an absent or legacy (<c>s…</c>/<c>g…</c>/MVID) key states
     /// no epoch and cannot be shown compatible, so it declines (and the caller compiles).</item>
     /// <item><b>Floor.</b> Within one key, the producer must not be NEWER than the running platform
-    /// (<see cref="ProducerIsNewer"/>). An absent or unreadable producer version is accepted:
-    /// unknown producer = older.</item>
+    /// (<see cref="ProducerIsNewer"/>). An absent or unreadable producer version is not a REASON to
+    /// decline — and not evidence that the bytes are older either: <see cref="ProducerIsUnknown"/>
+    /// says so, and every caller that is about to adopt such bytes MEASURES them first
+    /// (MeshWeaver#10011).</item>
     /// </list>
     /// </summary>
     /// <param name="producedKey">The key the producer stamped beside the bytes.</param>
@@ -243,7 +246,7 @@ public static class PlatformCompatibility
     /// </summary>
     /// <param name="producedKey">The key the producer stamped beside the bytes.</param>
     /// <param name="floorPlatformVersion">The FLOOR — the producing platform build, or null
-    /// (unknown producer = older = accepted).</param>
+    /// (unknown: no reason to decline here, and measured before adoption, <see cref="ProducerIsUnknown"/>).</param>
     /// <param name="ceilingPlatformVersion">The CEILING — the highest platform build the bytes claim
     /// to work on, or null (open). A declared break applies one to everything built against the
     /// previous epoch (<see cref="Declaration"/>).</param>
@@ -307,7 +310,8 @@ public static class PlatformCompatibility
     /// The FLOOR half of <see cref="DeclineReason(string?, string?, string?, string, string?)"/>: true only when BOTH versions are readable and
     /// the producer is strictly newer. Comparable means both carry a run ordinal (two continuous
     /// builds) or neither does (two releases); a release against a continuous build is not ordered
-    /// by run number and answers false — unknown is accepted, never declined.
+    /// by run number and answers false. <c>false</c> therefore means "not SHOWN newer", never "older":
+    /// ask <see cref="ProducerIsUnknown"/> before treating it as the latter.
     /// </summary>
     public static bool ProducerIsNewer(string? producerPlatformVersion, string? livePlatformVersion)
     {
@@ -322,6 +326,33 @@ public static class PlatformCompatibility
         if (producerOrdinal == 0 || liveOrdinal == 0)
             return false;
         return PlatformReleaseOrder.Compare(producerPlatformVersion, livePlatformVersion) > 0;
+    }
+
+    /// <summary>
+    /// 🚨 True when nothing says which platform build produced the bytes relative to the running one:
+    /// the producer stated none, or stated one that cannot be ordered against
+    /// <paramref name="livePlatformVersion"/> (a release against a continuous build).
+    ///
+    /// <para><b>Unknown is not older.</b> Reading it as older adopted, unmeasured, bytes a registry
+    /// served without naming the build that produced them: a NodeType compiled on a newer platform
+    /// landed on an instance whose platform lacks a member it calls, and failed with
+    /// <c>MissingMethodException</c> on every pass (MeshWeaver#10011). Within one compatibility key
+    /// such bytes still adopt, but only after the member-level link check.</para>
+    ///
+    /// <para>A source build on either side (<c>-dev</c>, ordinal 0) states its version and is
+    /// unordered on purpose, so it is not "unknown". An unknown RUNNING version is not a statement
+    /// about the producer; a producer that stated a version is not unknown then.</para>
+    /// </summary>
+    /// <param name="producerPlatformVersion">The producing platform build, or null when none was recorded.</param>
+    /// <param name="livePlatformVersion">This process's platform build, or null when unknown.</param>
+    public static bool ProducerIsUnknown(string? producerPlatformVersion, string? livePlatformVersion)
+    {
+        if (string.IsNullOrWhiteSpace(producerPlatformVersion))
+            return true;
+        if (string.IsNullOrWhiteSpace(livePlatformVersion))
+            return false;
+        return (PlatformReleaseOrder.BuildOrdinal(producerPlatformVersion) is null)
+            != (PlatformReleaseOrder.BuildOrdinal(livePlatformVersion) is null);
     }
 
     /// <summary>

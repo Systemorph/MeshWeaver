@@ -57,6 +57,8 @@
 # step). Set, a content-unchanged `none` also requires each of them in the publication's
 # modules/_index, or the answer is `full` (MeshWeaver.Plugins#7502). The lane's FIRST reading runs
 # before composition; its `--seal-set-check` step completes the decision (see that mode below).
+# OPTIONAL: PLATFORM_VERSION — the platform set this bake runs on. Set, a publication sealed on a NEWER set
+# of the same major is never narrowed onto: its bundles state that set as their floor (Plugins#8394).
 # OPTIONAL: WITHHOLD_PACKAGES — the packages this run must not seal fresh (node-repo-publish-bake.yml
 # `withhold-packages`); when set, the sealed publication is read up front whatever the scope.
 #
@@ -293,6 +295,32 @@ AZ
   fi
   expect_line "with no per-package listing the range starts at the publication commit" \
     range-base "$BASE_SHA" "$OUT"
+
+  echo "a publication sealed on a NEWER platform set (its floors cannot be carried):"
+  sealed_on() { printf '%s\n' "$1" > "$ST_TMP/remote/acct/share/prebuilt-bundles/ID1/plugins/platform-set.json"; rm -rf "$ST_TMP/state"; }
+  sealed_on '{"set":"4.0.16636"}'
+  OUT=$(PLATFORM_VERSION=4.0.16609 run_case push acct/share)
+  expect "sealed on 4.0.16636, baking on 4.0.16609 is a full bake" full "$OUT"
+  printf '%s\n' "$OUT" | grep -q '^reason=the publication was sealed on 4.0.16636' \
+    || { printf '  FAIL %s\n' "the reason does not name the newer set"; FAILED=$((FAILED + 1)); }
+  sealed_on '{"set":"4.0.16609"}'
+  expect "NEGATIVE CONTROL: the same set narrows" narrowed "$(PLATFORM_VERSION=4.0.16609 run_case push acct/share)"
+  sealed_on '{"set":"4.0.16601"}'
+  expect "NEGATIVE CONTROL: an OLDER set narrows" narrowed "$(PLATFORM_VERSION=4.0.16609 run_case push acct/share)"
+  sealed_on '{"set":"4.0.16636"}'
+  expect "NEGATIVE CONTROL: a caller that names no platform is unchanged" narrowed "$(run_case push acct/share)"
+  sealed_on '{"set":"4.0.16636"}'
+  expect "NEGATIVE CONTROL: a bake on an edge build, which has no order, is unchanged" narrowed "$(PLATFORM_VERSION=4.0.0-edge.7 run_case push acct/share)"
+  sealed_on 'not json'
+  expect "an unparseable platform record is a full bake" full "$(PLATFORM_VERSION=4.0.16609 run_case push acct/share)"
+  sealed_on '{"set":"4.0.16636"}'
+  expect "an undownloadable platform record is a full bake" full \
+    "$(MOCK_AZ_FAIL_DOWNLOAD=platform-set.json PLATFORM_VERSION=4.0.16609 run_case push acct/share)"
+  write_selector 0 '{"runAll": false, "mount": [], "affected": [], "skipped": ["Store","Edu"], "support": []}'; rm -rf "$ST_TMP/state"
+  expect "nothing to build stays none on a newer-set publication" none "$(PLATFORM_VERSION=4.0.16609 run_case push acct/share)"
+  write_selector 0 "$OK_JSON"
+  rm -f "$ST_TMP/remote/acct/share/prebuilt-bundles/ID1/plugins/platform-set.json"; rm -rf "$ST_TMP/state"
+  expect "NEGATIVE CONTROL: a publication without the record narrows" narrowed "$(PLATFORM_VERSION=4.0.16609 run_case push acct/share)"
 
   # ── PER-PACKAGE SEALS (MeshWeaver.Plugins#3507). The publication is sealed at HEAD but still
   # ── carries Store's build from BASE; the next run (NEXT) must diff from BASE, or Store's change
@@ -665,6 +693,24 @@ read_seal_stamp() { # <account> <share> <dest>
   [ "$SEAL_PUBLICATION" = "-" ] && SEAL_PUBLICATION=""
   return 0
 }
+# Was the publication sealed on a set NEWER than this bake's, within one major? (true/false; an unparseable
+# name is no answer.) The order is publication-platform.py's, the reader consumers use.
+sealed_on_newer_set() { # <sealed set> <this bake's set>
+  python3 - "$(dirname "${BASH_SOURCE[0]}")/publication-platform.py" "$1" "$2" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("publication_platform", sys.argv[1])
+pp = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = pp
+spec.loader.exec_module(pp)
+sealed, mine = pp.parse_set(sys.argv[2]), pp.parse_set(sys.argv[3])
+if mine is None:  # an edge build carries no run number: nothing to order, the floor gate still judges
+    print("false"); sys.exit(0)
+if sealed is None:
+    sys.exit(1)
+order = pp.compare_sets(sys.argv[2], sys.argv[3]) if sealed[0] == mine[0] else None
+print("true" if order is not None and order > 0 else "false")
+PY
+}
 read_sealed_files() { # <account> <share> <dest> <workdir> — the OPTIONAL files beside the sentinel
   SEALED_FILES_FAULT=""
   read_optional_file "$1" "$2" "$3/sealed-packages.json" "$4/sealed-packages.json" || return 1
@@ -759,6 +805,7 @@ esac
 prev_sha=""
 prev_listing=""
 prev_packages=""
+NEWER_SET=""
 targets=0
 for target in $BAKE_PUBLISH_TARGETS; do
   account="${target%%/*}"
@@ -802,6 +849,17 @@ for target in $BAKE_PUBLISH_TARGETS; do
   # the commit EACH package's bytes were baked from, and step 5b narrows from the oldest of them.
   read_sealed_files "$account" "$share" "$dest" "$work" \
     || full "$account/$share: the sealed publication under $dest could not be read completely ($SEALED_FILES_FAULT) — which build each package carries is unknown, so the bake cannot be narrowed."
+  if [ -n "${PLATFORM_VERSION:-}" ]; then
+    # Absent (a publication that predates the record): nothing is known, and the floor gate still judges.
+    read_optional_file "$account" "$share" "$dest/platform-set.json" "$work/platform-set.json" \
+      || full "$account/$share: which platform set the publication under $dest was sealed on could not be read ($SEALED_FILES_FAULT) — baking every module."
+    if [ -f "$work/platform-set.json" ]; then
+      sealed_set=$(jq -er '.set | strings' "$work/platform-set.json" 2>/dev/null) \
+        && newer=$(sealed_on_newer_set "$sealed_set" "$PLATFORM_VERSION") \
+        || full "$account/$share: the platform record under $dest could not be compared with $PLATFORM_VERSION — baking every module."
+      [ "$newer" = "false" ] || NEWER_SET="$sealed_set"
+    fi
+  fi
   packages=""
   if [ -f "$work/sealed-packages.json" ]; then packages=$(cat "$work/sealed-packages.json"); fi
 
@@ -939,6 +997,13 @@ if [ -z "$MOUNT" ]; then
   emit
   exit 0
 fi
+
+# ── 7. nothing may be carried from a publication sealed on a NEWER set ───────────────────────
+# Its bundles state that set as their floor, so carrying one here seals a publication that names a portal
+# its own bundles refuse, and the floor gate reds it. Nothing about an unchanged package would ever
+# rebuild it, so every later run would carry it and red the same way (MeshWeaver.Plugins, 2026-12-23:
+# eight bundles from 4.0.16636 on a 4.0.16609 bake). Asked last, so a run with nothing to build stays `none`.
+[ -z "$NEWER_SET" ] || full "the publication was sealed on $NEWER_SET, newer than the $PLATFORM_VERSION this bake runs on — its bundles state that set as their floor and cannot be carried onto this one. Baking every module."
 
 SCOPE="narrowed"
 BASELINE="$prev_sha"
