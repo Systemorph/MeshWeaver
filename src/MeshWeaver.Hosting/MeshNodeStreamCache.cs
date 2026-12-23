@@ -4760,6 +4760,12 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         // mints its own with, so what is created and what is dropped cannot drift.
         foreach (var id in MeshWeaver.Mesh.Security.SecurityQueries.PartitionAnchoredQueryIds(partition))
             EvictQueryId(id, partition);
+        // The node streams too (MeshWeaver#9954): dropping a store deletes no node by node, so nobody calls
+        // Invalidate per path, and the replay goes on answering with the node as it was.
+        foreach (var path in _streams.Keys.Where(path =>
+                     path.Equals(partition, StringComparison.OrdinalIgnoreCase)
+                     || path.StartsWith(partition + "/", StringComparison.OrdinalIgnoreCase)))
+            Invalidate(path);
     }
 
     /// <summary>

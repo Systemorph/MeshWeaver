@@ -247,9 +247,12 @@ teardown reported success (MeshWeaver#9954).
 
 1. **This process does its share.** Every storage provider drops its memos of the partition
    (`IPartitionStorageProvider.ForgetPartition`), the process's caches hear one local `Deleted` for the
-   root (`IMeshInvalidationFeed.InvalidateLocal`), its anchored queries go, and every hub at or under the
+   root (`IMeshInvalidationFeed.InvalidateLocal`), its anchored queries and node streams go (again once the
+   hubs are down), and every hub at or under the
    partition is closed. The close is posted on the hub itself: the store is gone, so the router would
-   refuse the delivery.
+   refuse the delivery. The hubs are looked up on the mesh hub (`hub.GetMeshHub()`): the uninstall runs on
+   its request node's own hub, and `GetService<IMessageHub>()` answers with that very hub, whose collection
+   hosts no page. With that lookup the uninstall closed no hub at all and reported success.
 2. **The others are asked** with an `ActivationRecycleRequest` that names the `partition`
    ([Stale State Until a Recycle](../StaleStateUntilRecycle)). Each does the same and writes its report.
    Without other cluster members nothing is written.
@@ -263,7 +266,8 @@ teardown reported success (MeshWeaver#9954).
 mark that drops such a save, so on any other process the closing hub wrote the deleted rows back. Each
 process marks the paths it closes for as long as the close takes.
 
-Pinned by `ARemovedPartitionIsGoneOnEveryReplicaTest` (two silos, a store dropped without any change event).
+Pinned by `ARemovedPartitionIsGoneOnEveryReplicaTest` (two silos, a store dropped without any change event)
+and `APackageRootIsNotServedAfterPhaseTwoTest` (the uninstall itself, on the process that runs it).
 A root deleted node by node announces its rows and does not need this.
 
 ## The guards, and what each can actually catch
