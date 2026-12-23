@@ -419,7 +419,36 @@ public sealed class IoPoolRegistry : IDisposable
                 Observable.Return<IReadOnlyList<string>>(StillRunningOwners()));
     }
 
-    private string[] StillRunningOwners() => _pendingDisposals.Values.Select(p => p.Owner).ToArray();
+    private string[] StillRunningOwners()
+    {
+        var owners = _pendingDisposals.Values.Select(p => p.Owner).ToArray();
+        // Diagnostics only (MeshWeaver#9543) - changes no behaviour. The silo stop names WHICH hub disposals
+        // outlived its wait; it cannot say WHY. The two stops measured on control both ended with the lane's
+        // queued flushes refused within milliseconds of the lane's disposal. What separates "the lane's head
+        // write is executing" (inFlight) from "its turn waits for a budget slot" (awaitingBudget) from "the
+        // lane is idle and the disposals wait on something else" is the lanes' and pools' own readings AT
+        // THE MOMENT THE WAIT ENDS - taken here, before anything is disposed.
+        if (owners.Length > 0)
+            _logger?.LogWarning(
+                "IoPoolRegistry: {Count} tracked hub disposal(s) still running when the stop's wait ended - "
+                + "write lanes: {Lanes}; pools: {Pools}",
+                owners.Length, DescribeWriteLanes(), DescribePools());
+        return owners;
+    }
+
+    private string DescribeWriteLanes() =>
+        _lanes.IsEmpty
+            ? "(none)"
+            : string.Join(" | ", _lanes.Values.Select(lane => lane.Read()).Select(r =>
+                $"{r.Name}[admitted={r.Admitted} inFlight={r.InFlight} waiting={r.Waiting} "
+                + $"awaitingBudget={r.AwaitingBudget} headIsDelete={r.HeadIsDelete}]"));
+
+    private string DescribePools() =>
+        _pools.IsEmpty
+            ? "(none)"
+            : string.Join(" | ", _pools.Select(kv =>
+                $"{kv.Key}[max={kv.Value.MaxConcurrency} inFlight={kv.Value.CurrentInFlight} "
+                + $"waiting={kv.Value.CurrentlyWaiting}]"));
 
     /// <summary>One hub disposal the silo's stop waits for.</summary>
     private sealed record PendingDisposal(string Owner, IObservable<Unit> Settled);
