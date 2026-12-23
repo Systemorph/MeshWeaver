@@ -159,7 +159,7 @@ public class DisposeFlushBeforeLaneDisposalTest
         logger.Entries.Should().Contain(
             e => e.Level == LogLevel.Error
                  && e.Message.Contains("2 accepted write(s) had not run", StringComparison.Ordinal)
-                 && e.Message.Contains("pg:test:stuck (1 at its turn, 1 queued)", StringComparison.Ordinal),
+                 && e.Message.Contains("pg:test:stuck (1 executing, 0 waiting for a pool slot, 1 queued)", StringComparison.Ordinal),
             "writes the stop gives up on are lost state and must be reported");
         await Observable.Interval(TimeSpan.FromMilliseconds(20)).Where(_ => refused is not null)
             .Should().Within(Budget).Emit("the queued write is answered, not dropped", TestContext.Current.CancellationToken);
