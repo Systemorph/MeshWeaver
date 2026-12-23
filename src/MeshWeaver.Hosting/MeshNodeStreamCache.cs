@@ -72,6 +72,11 @@ namespace MeshWeaver.Hosting;
 /// live streams / 37 heartbeats-per-second measured on a long-lived portal).
 /// An entry with a live subscriber is NEVER released; the sweep only ever
 /// CLOSES idle things — it never re-subscribes (the 2026-06-08 rule).</para>
+///
+/// <para><b>And a bound on how many.</b> The window limits how long an unwatched entry
+/// stays, not how many there are, so the least recently used beyond
+/// <see cref="MeshNodeStreamCacheOptions.MaxUnwatchedReadStreams"/> are released early
+/// (<see cref="TrimUnwatchedReadStreams"/>).</para>
 /// </summary>
 internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
 {
@@ -211,6 +216,13 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 subscribers--;
                 lastActiveAt = Environment.TickCount64;
             }
+        }
+
+        /// <summary>When the entry was last used, or null while a reader is attached (or it is
+        /// evicted). Advisory, for ordering; the decision is <see cref="TryMarkIdleEvicted"/>.</summary>
+        public long? UnwatchedSince
+        {
+            get { lock (gate) return evicted || subscribers > 0 ? null : lastActiveAt; }
         }
 
         /// <summary>Cheap advisory pre-check the sweep runs before detaching the path's
@@ -456,7 +468,10 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     // is always driven by the next natural read (never a timer — 2026-06-08 rule).
     private readonly TimeSpan readStreamIdleExpiration;
     private readonly TimeSpan readStreamSweepInterval;
+    private readonly int maxUnwatchedReadStreams;
+    private readonly TimeSpan readStreamTrimInterval;
     private readonly IDisposable idleSweep;
+    private readonly IDisposable boundSweep;
 
     // 🚨 Invalidation signal: the SAME IMeshInvalidationFeed broadcast every write path
     // already publishes — post-commit storage writes (Created/Updated/Deleted) AND
@@ -984,6 +999,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         var opts = options ?? new MeshNodeStreamCacheOptions();
         readStreamIdleExpiration = opts.ReadStreamIdleExpiration;
         readStreamSweepInterval = opts.ReadStreamSweepInterval;
+        maxUnwatchedReadStreams = opts.MaxUnwatchedReadStreams;
+        readStreamTrimInterval = opts.ReadStreamTrimInterval;
 
         // 🚨 Dedicated cache hub at a PROCESS-UNIQUE address keyed by the
         // parent mesh hub's Address Id. The `cache` address-type is declared
@@ -1123,6 +1140,27 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                     ex => logger.LogWarning(ex,
                         "Idle read-stream sweep sequence faulted and is no longer running. Read "
                         + "streams will no longer be evicted on idle in this process."));
+
+            // The number bound, on its own cadence: a burst opens thousands of mirrors between two
+            // idle sweeps. Same rules as the idle sweep above: flow-free, evict-only, and a pass that
+            // throws costs that pass only.
+            boundSweep = Observable.Interval(readStreamTrimInterval, FlowFree.Default)
+                .Subscribe(
+                    _ =>
+                    {
+                        try
+                        {
+                            TrimUnwatchedReadStreams();
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogWarning(ex,
+                                "Releasing unwatched read streams over the bound threw; skipping this pass.");
+                        }
+                    },
+                    ex => logger.LogWarning(ex,
+                        "The bound on unwatched read streams faulted and is no longer enforced in this "
+                        + "process; they are still released on idle."));
 
             // Failure-state reset on the EXISTING invalidation broadcast (see the
             // changeFeedReset field doc). Optional service: minimal test fixtures
@@ -1392,6 +1430,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         // 0. Idle sweep FIRST — no new sweep pass may start once teardown begins
         //    (an in-flight pass is harmless: entry teardown is idempotent and the
         //    sync hubs are hosted by cacheHub, whose disposal reaps any stragglers).
+        try { boundSweep?.Dispose(); }
+        catch (Exception ex) { logger.LogDebug(ex, "MeshNodeStreamCache: error disposing the bound sweep"); }
         try { idleSweep.Dispose(); }
         catch (Exception ex)
         {
@@ -2064,6 +2104,45 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             // leak would quietly return. Log loudly; the next tick runs a fresh pass.
             logger.LogError(ex, "MeshNodeStreamCache: idle read-stream sweep failed");
         }
+    }
+
+    /// <summary>
+    /// Releases the least recently used UNWATCHED read entries beyond
+    /// <see cref="MeshNodeStreamCacheOptions.MaxUnwatchedReadStreams"/>, through the same protocol as
+    /// the idle sweep, so a reader that arrives meanwhile keeps its entry and the next read of a
+    /// released path opens a fresh one.
+    ///
+    /// <para>Never released here: a watched entry; one used within the last
+    /// <see cref="MeshNodeStreamCacheOptions.ReadStreamTrimInterval"/>; and one whose path still has an
+    /// update queue, because an in-flight write uses the entry's upstream without subscribing to it.
+    /// Those keep the ordinary window, and still count towards the bound.</para>
+    /// </summary>
+    /// <returns>How many entries were released.</returns>
+    internal int TrimUnwatchedReadStreams()
+    {
+        if (System.Threading.Volatile.Read(ref _disposed) != 0 || _streams.Count <= maxUnwatchedReadStreams)
+            return 0;
+        var unwatched = _streams
+            .Where(kv => kv.Value.IsValueCreated)
+            .Select(kv => (Path: kv.Key, Lazy: kv.Value, Since: kv.Value.Value.UnwatchedSince))
+            .Where(e => e.Since is not null)
+            .OrderBy(e => e.Since)
+            .ToList();
+        var excess = unwatched.Count - maxUnwatchedReadStreams;
+        var released = 0;
+        foreach (var (path, lazy, _) in unwatched)
+        {
+            if (released >= excess)
+                break;
+            if (!_updateQueues.ContainsKey(path)
+                && TryReleaseUnwatched(path, lazy, readStreamTrimInterval, "over the bound"))
+                released++;
+        }
+        if (released > 0)
+            logger.LogDebug(
+                "MeshNodeStreamCache: released {Released} unwatched read stream(s) over the bound of {Bound}",
+                released, maxUnwatchedReadStreams);
+        return released;
     }
 
     /// <summary>
