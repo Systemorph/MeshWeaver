@@ -119,6 +119,14 @@ Only when no sealed set of that major is servable does the shard stay red. Every
 whose shards name different sets (or where only some name one), so a re-resolution can never let the
 parts of one run gate against two platforms and still report green; the remedy then is one full re-run.
 
+**2-ter. A HANDED-OVER set the refresh moved past is gated by its exact digests.** A caller that names its
+own set and both digests — MeshWeaver.Plugins follows the set its line's build server runs — must be gated
+on exactly that set, so 2-bis does not apply. When a newer set sealed before the refresh installed it,
+no tick brings it back (measured 2026-12-23: `4.0.16609` handed over, volume newest `#16628`, every
+Plugins gate shard red). `resolve-gate-platform` then answers `mode=container` with a `::warning`, and the
+shard pulls the run's own tester and portal by digest; without a Docker daemon it is red and says so. A
+stopped refresh is still a red: this path needs a newer complete set on the volume.
+
 **2a. When the NEWEST set does not arrive, the shard log says whether the refresh is running.** A
 run triggered by a seal is ahead of the volume by design, so `resolve-gate-platform` waits (900 s)
 for the set's `.complete`. When that wait runs out, the refusal now carries the refresh's OWN last
