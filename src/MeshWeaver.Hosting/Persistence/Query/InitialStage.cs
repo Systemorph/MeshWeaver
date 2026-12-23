@@ -174,8 +174,8 @@ internal sealed class InitialProgress(bool secured, Func<string, IReadOnlyCollec
 
 /// <summary>
 /// A cold query that reports the stage of its latest subscription. The fan-in subscribes each provider
-/// query once; its bounded connect retry subscribes again, and then the newest attempt is the one that
-/// matters.
+/// query once, and its bounded connect retry subscribes again only after the attempt before has ended, so
+/// the attempts never overlap. Overlapping subscriptions would report whichever was noted last.
 /// </summary>
 internal sealed class StagedQuery<T>(
     Func<InitialProgress> newProgress, Func<IObserver<T>, InitialProgress, IDisposable> subscribe)

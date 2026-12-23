@@ -1470,15 +1470,17 @@ public partial class MeshQuery : IMeshQueryCore
         {
             if (stages is null)
                 return null;
-            int[] missing;
+            var missing = new List<(string Provider, IReportsInitialStage Stage)>();
             lock (_gate)
-                missing = Enumerable.Range(0, _seen.Length).Where(k => !_seen[k] && stages[k] is not null).ToArray();
-            return missing.Length == 0
+                for (var k = 0; k < _seen.Length; k++)
+                    if (!_seen[k] && stages[k] is { } stage)
+                        missing.Add((providerNames[k], stage));
+            return missing.Count == 0
                 ? null
-                : string.Join("; ", missing.Select(k =>
+                : string.Join("; ", missing.Select(m =>
                 {
-                    try { return $"{providerNames[k]} was {read(stages[k]!)}"; }
-                    catch (Exception ex) { return $"{providerNames[k]} could not be described ({ex.GetType().Name})"; }
+                    try { return $"{m.Provider} was {read(m.Stage)}"; }
+                    catch (Exception ex) { return $"{m.Provider} could not be described ({ex.GetType().Name})"; }
                 }));
         }
 
