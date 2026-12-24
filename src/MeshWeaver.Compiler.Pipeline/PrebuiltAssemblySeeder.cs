@@ -465,6 +465,11 @@ public static class PrebuiltAssemblySeeder
         /// carry — MEASURED over the assembly before anything was written (MeshWeaver#10011). Never
         /// returned by the seeder itself: the adoption lane that ran the link check reports it.</summary>
         DeclinedUnlinkable = 10,
+
+        /// <summary>Declined because the record already carries the owner's refusal of exactly this
+        /// offer, by module version (<see cref="OwnerAlreadyRefused"/>, MeshWeaver#10087). Nothing was
+        /// uploaded or written.</summary>
+        DeclinedAlreadyRefused = 11,
     }
 
     /// <summary>
@@ -1002,6 +1007,31 @@ public static class PrebuiltAssemblySeeder
             || !string.Equals(observed.AdoptedSourceFingerprint, liveFingerprint, StringComparison.Ordinal))
             return false;
         return CompareVersionCore(offeredModuleVersion, observed.AdoptedModuleVersion) is < 0;
+    }
+
+    /// <summary>
+    /// Whether the record already carries the owner's refusal of exactly this offer: a bundle with
+    /// NO source fingerprint, at the module version the refusal names, that the version rule (a
+    /// MAJOR bump, or the stale-adoption bound, Systemorph/Memex#668) still refuses. A bundle that
+    /// states a fingerprint is judged on it instead. A moved source version, another offer or a
+    /// raised bound answers <c>false</c>, and the owner judges afresh. Pure.
+    /// </summary>
+    /// <param name="observed">The owner's current definition.</param>
+    /// <param name="sourceFingerprint">The bundle's source fingerprint, or null (legacy).</param>
+    /// <param name="moduleVersion">The bundle's module version, or null.</param>
+    /// <param name="maxMinorVersionsBehind">The mesh's stale-adoption bound.</param>
+    internal static bool OwnerAlreadyRefused(
+        NodeTypeDefinition observed, string? sourceFingerprint, string? moduleVersion, int maxMinorVersionsBehind)
+    {
+        ArgumentNullException.ThrowIfNull(observed);
+        return sourceFingerprint is not { Length: > 0 }
+            && observed.BuildProvenance is BuildProvenance.AdoptionRefused
+            && observed.RequestedSourceStampAt is null
+            && observed.AdoptedSourceFingerprint is not { Length: > 0 }
+            && string.Equals(observed.AdoptedModuleVersion, moduleVersion, StringComparison.Ordinal)
+            && NodeTypeCompilationHelpers.BundleIsAnOlderRelease(moduleVersion, observed.CurrentModuleVersion)
+            && (StaleAdoptionBound.Exceeds(moduleVersion, observed.CurrentModuleVersion, maxMinorVersionsBehind)
+                || ModuleVersionCompatibility.Refuses(moduleVersion, observed.CurrentModuleVersion));
     }
 
     /// <summary>
@@ -1689,6 +1719,24 @@ public static class PrebuiltAssemblySeeder
                             NodeTypeCompilationHelpers.FrameworkVersion);
                         return Write(SeedOutcome.AdoptedStale);
                     });
+        }
+
+        // 🚨 MeshWeaver#10087/#10092 — the owner has ALREADY refused this offer, by module version,
+        // and nothing that decided it has moved. A bundle with no fingerprint never reaches the
+        // decline above, so it was uploaded, stamped and refused again on every re-check of a held
+        // type: two node writes and a repeated Error each time, for the same answer. Declined
+        // without a write; the record keeps the refusal it carries.
+        var refusalBound = StaleAdoptionBound.MaxMinorVersionsBehind(
+            hub.ServiceProvider.GetService<Microsoft.Extensions.Configuration.IConfiguration>());
+        if (OwnerAlreadyRefused(observed, sourceFingerprint, moduleVersion, refusalBound))
+        {
+            logger?.LogDebug(
+                "Prebuilt assembly for {NodeTypePath} DECLINED before writing: the owner already refused "
+                + "a bundle of module version {Offered} without a source fingerprint over current source "
+                + "{Current}, and neither version has moved. Nothing uploaded, nothing written.",
+                nodeTypePath, ModuleVersionCompatibility.Display(moduleVersion),
+                ModuleVersionCompatibility.Display(observed.CurrentModuleVersion));
+            return Observable.Return(SeedOutcome.DeclinedAlreadyRefused);
         }
 
         // 🚨 #4208 — and say when the decline was DEFERRED rather than not reached. Without this

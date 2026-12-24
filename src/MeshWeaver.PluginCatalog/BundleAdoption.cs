@@ -225,7 +225,8 @@ public static class BundleOffering
     /// another framework), <c>dependencies</c> (the per-type dependency record does not resolve here),
     /// <c>fingerprint</c> (built from sources other than the live ones, #2813 — with
     /// <c>(compiling)</c> when a fresh compile was dispatched, <c>(unservable)</c> when nothing on this
-    /// process will serve the type), and <c>not seeded</c> (nothing was written for another reason).
+    /// process will serve the type), <c>refused version</c> (the owner already refused this module
+    /// version), and <c>not seeded</c> (nothing was written for another reason).
     /// A value this switch does not know renders by its own name — unknown stays named, never folded
     /// into a known reason.
     /// </summary>
@@ -238,6 +239,7 @@ public static class BundleOffering
         PrebuiltAssemblySeeder.SeedOutcome.DeclinedStaleSourcesCompileDispatched => "fingerprint (compiling)",
         PrebuiltAssemblySeeder.SeedOutcome.DeclinedStaleSourcesUnservable => "fingerprint (unservable)",
         PrebuiltAssemblySeeder.SeedOutcome.DeclinedUnlinkable => "platform surface",
+        PrebuiltAssemblySeeder.SeedOutcome.DeclinedAlreadyRefused => "refused version",
         PrebuiltAssemblySeeder.SeedOutcome.NotSeeded => "not seeded",
         _ => outcome.ToString(),
     };
