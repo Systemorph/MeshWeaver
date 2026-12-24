@@ -6004,7 +6004,6 @@ jobs:
         if: ${{ !cancelled() && needs.gate.outputs.publish != 'true' }}
         env:
           LINE: ${{ needs.gate.outputs.line }}
-          SHORT: ${{ needs.gate.outputs.short_sha }}
           HELD_MINUTES: ${{ needs.gate.outputs.held_minutes }}
         run: |
           set -euo pipefail

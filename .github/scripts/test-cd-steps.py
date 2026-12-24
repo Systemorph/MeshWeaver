@@ -1093,7 +1093,7 @@ def run_own_line_cases(root, case) -> None:
         case(f"verdict: a declined reconcile {'with' if why else 'without'} a reason to stand down is {'green' if why else 'RED'}",
              (rc == 0) == bool(why) and (not why or why in log), f"rc={rc} log={log}")
     for minutes, red in (("", False), ("0", False), ("119", False), ("120", True)):
-        rc, log, _ = run_step(extract_step(root, "held"), {"HELD_MINUTES": minutes, "SHORT": "e4e19a3"}, None)
+        rc, log, _ = run_step(extract_step(root, "held"), {"HELD_MINUTES": minutes}, None)
         case(f"held: {minutes or 'no'} minutes without a vouched state is {'RED' if red else 'green'}",
              (rc != 0) == red and ("::error::" in log) == red, f"rc={rc} log={log}")
 

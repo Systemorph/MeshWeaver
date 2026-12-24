@@ -78,7 +78,7 @@ def sets_of_line(manifests: list[dict], major: str) -> list[tuple[int, str, str]
     """(number, version, short commit) of every set of the line, newest number first. Pure.
 
     The commit is empty when the tags do not name exactly ONE (a rebuild takes the bare commit tag
-    along, and staging tags are cleaned up). `commit_of` refuses to go on without it."""
+    along, and staging tags are cleaned up)."""
     found = []
     for row in manifests:
         tags = row.get("tags") or []                   # an orphaned per-platform child has `tags: null`
@@ -91,7 +91,7 @@ def sets_of_line(manifests: list[dict], major: str) -> list[tuple[int, str, str]
 
 
 def commit_of(published_set: tuple[int, str, str]) -> str:
-    """The commit of the NEWEST set; without it there is no answer, and guessing is the defect."""
+    """The commit of the newest set, for the gate; without it the gate says so and `--admit` decides."""
     if not published_set[2]:
         raise ValueError(f"the tags of set {published_set[1]} do not name exactly one commit")
     return published_set[2]
@@ -105,17 +105,21 @@ def published(major: str, list_manifests: Callable[[int | None], list[dict]]) ->
 
 def admit(target: str, number: int, sets: list[tuple[int, str, str]],
           compare_of: Callable[[str, str], dict]) -> tuple[bool, list[str]]:
-    """Whether `target` may be tagged as set `number`: it contains the newest sets below it. Pure."""
+    """Whether `target` may be tagged as set `number`: it contains the newest sets below it. Pure.
+
+    A set loses its commit tag when a rebuild of the SAME commit takes the tag along, so that commit is
+    still named by the set that took it, and is compared there. Refusing instead would stop a line for a
+    state no later run repairs. When NO set below can be compared, there is no answer: refused."""
     lines, allowed, seen = [], True, set()
     below = [s for s in sets if s[0] < number]
-    if below:
-        commit_of(below[0])
+    if below and not any(short for _, _, short in below):
+        raise ValueError(f"none of the {len(below)} published sets below {number} names its commit")
     for _, version, short in below:
         if len(seen) == ADMIT_AGAINST:
             break
         if short in seen:
             continue
-        if not short:                                 # said, never silent; only the newest one is required
+        if not short:                                 # said, never silent
             lines.append(f"::warning::{version} was NOT compared: its tags do not name exactly one commit")
             continue
         seen.add(short)
@@ -235,12 +239,15 @@ def self_test() -> int:
     for bad in (row("4.0.9000"), row("4.0.9000", "aaaaaaa", "bbbbbbb")):
         try:
             admit("e4e19a3", 9001, sets_of_line([bad], "4"), lambda base, head: {"status": "ahead"})
-            check("a newest set that does not name exactly one commit is an error", "answered", "raised")
+            check("when no published set names exactly one commit, there is no answer", "answered", "raised")
         except ValueError:
-            check("a newest set that does not name exactly one commit is an error", "raised", "raised")
-    allowed, lines = admit("cd6303a", 16670, sets_of_line(rows[3:4] + [row("4.0.9000")], "4"), lambda base, head: {"status": "ahead"})
-    check("...an older one that lost its commit tag does not stop delivery", allowed, True)
-    check("...but the run says that it was not compared", [text for text in lines if "4.0.9000 was NOT compared" in text] != [], True)
+            check("when no published set names exactly one commit, there is no answer", "raised", "raised")
+    moved = sets_of_line([row("4.0.16664", "main"), row("4.0.16663", "e4e19a3")], "4")      # 16663 rebuilt it and took the tag
+    allowed, lines = admit("cd6303a", 16670, moved, lambda base, head: {"status": "ahead"})
+    check("a newest set whose commit tag a rebuild took does not stop the line", allowed, True)
+    check("...the run says that it was not compared", any("4.0.16664 was NOT compared" in text for text in lines), True)
+    check("...and its commit is still compared, at the set that took the tag",
+          admit("bef7788", 16670, moved, lambda base, head: {"status": "diverged"})[0], False)
 
     relation = {("bef7788", "e4e19a3"): "diverged", ("e4e19a3", "cd6303a"): "ahead", ("bef7788", "cd6303a"): "ahead",
                 ("e4e19a3", "d00d000"): "behind", ("bef7788", "d00d000"): "behind"}
