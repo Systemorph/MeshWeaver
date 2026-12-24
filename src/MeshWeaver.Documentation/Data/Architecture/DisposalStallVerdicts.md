@@ -383,6 +383,11 @@ and reaches exactly one verdict:
 | **stalled below** | none of the above, **and there is something below** | **Error** (7313) |
 | **unclassified** | none of the above | **Error** (7317) |
 
+The budget counts time in which the process could **run**. Time it was paused for garbage collection is left
+out (#9996): a process that spends most of its time in collections turns no pump either, and that is memory
+pressure, not a deadlock. A real stall is still judged, after a full budget of running time. Other reasons for a
+process to stand still, such as CPU throttling, are not left out.
+
 The last three are the repair.
 
 **7316 is the verdict the hole needed.** "Queue non-empty, drain latched, nothing dequeued" had no

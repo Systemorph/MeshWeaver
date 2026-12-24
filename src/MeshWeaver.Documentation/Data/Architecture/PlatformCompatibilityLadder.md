@@ -39,7 +39,9 @@ states what they mean for the ladder.
   bytes.
 - **Floor** — the platform build the plugin was produced on (`producerPlatformVersion` on a bundle,
   `CompiledPlatformVersion` on a NodeType). Running *below* the floor ⇒ declined, naming both versions.
-  Absent ⇒ unknown producer ⇒ accepted.
+  Absent ⇒ the producer is **unknown**, and unknown is not "older": the bytes are adopted only after the
+  member-level link check proves that every type and member they use exists on the running platform
+  ([Module Versioning](../ModuleVersioning) → *An unknown producer is measured*).
 - **Ceiling** — the last platform build a plugin is valid for (`platformCeiling` /
   `PlatformCeiling`). Open by default. A declared break sets the ceiling of everything built on the
   previous epoch to that epoch's last build; running *above* it ⇒ declined, naming both versions, and

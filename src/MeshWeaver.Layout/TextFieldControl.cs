@@ -31,4 +31,16 @@ public record
 
     /// <summary>Marks the field as a masked password input — see <see cref="Password"/>.</summary>
     public TextFieldControl WithPassword(bool password = true) => this with { Password = password };
+
+    /// <summary>
+    /// When true, the field is a colour choice: the renderer shows the colour and opens the browser's own colour
+    /// picker. The bound value stays the text it is, a CSS colour <c>#rrggbb</c>. A renderer that does not know the
+    /// flag shows the plain text field, so the value stays editable there.
+    /// </summary>
+    public bool ColorPicker { get; init; }
+
+    /// <summary>Makes the field a colour choice — see <see cref="ColorPicker"/>.</summary>
+    /// <param name="colorPicker">False turns the choice off again.</param>
+    /// <returns>A new <see cref="TextFieldControl"/> with the flag set.</returns>
+    public TextFieldControl WithColorPicker(bool colorPicker = true) => this with { ColorPicker = colorPicker };
 }

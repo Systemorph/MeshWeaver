@@ -1,5 +1,7 @@
 using System;
 using MeshWeaver.Hosting;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace MeshWeaver.Hosting.Test;
@@ -178,5 +180,44 @@ public class ProcessLivenessTest
     {
         ProcessLiveness.PeriodOf("3600").Should().Be(TimeSpan.FromHours(1));
         ProcessLiveness.PeriodOf("86400").Should().Be(ProcessLiveness.MaximumPeriod);
+    }
+
+    /// <summary>The counts that say what a growing heap is made of are on the line, as numbers only.</summary>
+    [Fact]
+    public void TheLiveHubsAndActivations_AreOnTheLine()
+    {
+        var line = ProcessLiveness.Read(null,
+            Sample(1, 10) with { NodeHubs = 348, OtherHubs = 1424, Activations = 371 }, Period).Describe();
+
+        line.Should().Contain(" nodeHubs=348 otherHubs=1424 activations=371");
+    }
+
+    /// <summary>A host with no mesh or no silo counted nothing, and a printed 0 would claim it had.</summary>
+    [Fact]
+    public void APopulationThatWasNotRead_IsLeftOut_NotPrintedAsZero()
+    {
+        var line = ProcessLiveness.Read(null, Sample(1, 10), Period).Describe();
+
+        line.Should().NotContain("Hubs=");
+        line.Should().NotContain("activations=");
+    }
+
+    /// <summary>
+    /// The probe reads Orleans' own gauge by meter and instrument name. The sum covers a process that
+    /// hosts several silos; another instrument of the same meter is not counted.
+    /// </summary>
+    [Fact]
+    public void TheProbe_ReadsTheActivationGauge_AndNothingElseOfThatMeter()
+    {
+        using var meter = new System.Diagnostics.Metrics.Meter(LivePopulationProbe.OrleansMeterName);
+        meter.CreateObservableGauge(LivePopulationProbe.ActivationsInstrumentName, () => 21);
+        meter.CreateObservableGauge("orleans-catalog-activation-working-set", () => 1000);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        using var probe = new LivePopulationProbe(services, NullLogger.Instance);
+
+        var sample = probe.Complete(Sample(1, 10));
+
+        sample.Activations.Should().Be(21L);
+        sample.NodeHubs.Should().BeNull("this host has no mesh");
     }
 }

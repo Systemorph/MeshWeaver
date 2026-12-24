@@ -3,6 +3,7 @@
 
     python3 name-failing-tests.py --suite LABEL=PATH.trx [--suite …] \
         [--summary "$GITHUB_STEP_SUMMARY"] [--annotation-budget FILE]
+    python3 name-failing-tests.py --suite LABEL=PATH.trx [--suite …] --build-events
     python3 name-failing-tests.py --self-test
 
 A lane that runs several `dotnet test` suites in one step (the `Module bundle` / `Module tests`
@@ -24,6 +25,13 @@ A suite that is red with nothing to name is SAID — never an empty list that re
 failed": no `.trx` at all (the host died before writing one, or never started), an unreadable one,
 or one that records no failing test (the host exited non-zero after every test passed).
 
+`--build-events` is the same reading for a BUILD-HOST stage (deploy/core-tests/core-tests.py), where there is
+no job summary and no annotation budget. The host keeps a stage's structured events, and of everything else
+only the last lines, so the names go out as `::mw-event::{"kind":"test-finished","outcome":"failed",…}`:
+each one becomes a line of the stage log and an annotation of the check run. The host cannot take them from
+the test host's own console: xUnit colours its `<test> [FAIL]` line, and the escape sequence hides it from
+the host's pattern. At most `EVENTS_PER_SUITE` per suite, then one line saying how many more the `.trx` holds.
+
 It is a REPORTER: it always exits 0, and the caller's own exit code stays the verdict. Stdlib only.
 The same reading of a `.trx` (outcomes, the `<suite>.HOST_CRASHED` row record-host-crash.py
 writes, the first `<ErrorInfo>` line) is MeshWeaver.Plugins' `classify-test-run.py --trx`.
@@ -31,6 +39,7 @@ writes, the first `<ErrorInfo>` line) is MeshWeaver.Plugins' `classify-test-run.
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import sys
 import tempfile
@@ -40,6 +49,8 @@ import xml.etree.ElementTree as ET
 STEP_ERROR_ANNOTATION_LIMIT = 10
 # Lines carried inside ONE multiline annotation before it says "+N more".
 LINES_PER_ANNOTATION = 10
+# Failing tests named per suite as build-host events before "and N more" (`--build-events`).
+EVENTS_PER_SUITE = 20
 FAILED_OUTCOMES = ("failed", "error", "timeout", "aborted")
 HOST_CRASH_SUFFIX = ".HOST_CRASHED"
 
@@ -172,6 +183,35 @@ def report(suites: list[tuple[str, pathlib.Path]], summary: str | None, budget_f
     return out + notes
 
 
+def build_events(suites: list[tuple[str, pathlib.Path]]) -> list[str]:
+    """The red suites as `::mw-event::` lines of a build-host stage; a suite with nothing to name says why."""
+    def event(**fields: object) -> str:
+        return "::mw-event::" + json.dumps(fields)     # ASCII, so one event is always one line
+
+    out: list[str] = []
+    for label, trx in suites:
+        try:
+            rows = failing_tests(trx) if trx.is_file() else []
+        except ET.ParseError:
+            rows = []
+        if not rows:
+            out += [event(kind="line", text=f"FAILED {label} › {ln}") for ln in read_suite(label, trx)[0]]
+            continue
+        suite = label.split(" (part ", 1)[0]
+        for test, message in rows[:EVENTS_PER_SUITE]:
+            # The host prints `FAILED <suite>.<test>`: without the shared prefix that is the test's own full name.
+            for prefix in (label + ".", suite + "."):
+                if test.startswith(prefix):
+                    test = test[len(prefix):]
+                    break
+            out.append(event(kind="test-finished", suite=suite, test=test, outcome="failed",
+                             message=message or "(no assertion message in the .trx)"))
+        if len(rows) > EVENTS_PER_SUITE:
+            out.append(event(kind="line", text=f"FAILED {label} › and {len(rows) - EVENTS_PER_SUITE} more failing "
+                                               f"test(s), all in {trx.name}"))
+    return out
+
+
 # ─────────────────────────────── self-test ───────────────────────────────
 
 _NS = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"
@@ -255,6 +295,32 @@ def self_test() -> int:
         check("a spent budget prints no `::error`, and still names the suites in the log",
               not any(l.startswith("::error") for l in out) and any("budget for this step spent" in l for l in out))
 
+        # A build-host stage: names go out as events, one line each.
+        unit = _trx(tmp / "unit.trx", [("My.Test.Watch.Fires", "Failed", "Expected 1 – found 0.\nsecond"),
+                                       ("My.Test.Watch.Passes", "Passed", ""),
+                                       ("Other.Ns.Silent", "Failed", "")])
+        lines = build_events([("My.Test (part 2/3)", unit)])
+        events = [json.loads(l.removeprefix("::mw-event::")) for l in lines]
+        check("events: every line is one event, no `::error` beside it",
+              all(l.startswith("::mw-event::{") and "\n" not in l for l in lines), str(lines))
+        check("events: a failing test is named with its first assertion line; suite + test is its full name",
+              events[0] == {"kind": "test-finished", "suite": "My.Test", "test": "Watch.Fires", "outcome": "failed",
+                            "message": "Expected 1 – found 0."}, str(events))
+        check("events: a test outside the suite's namespace keeps its whole name, and a missing message is said",
+              events[1]["test"] == "Other.Ns.Silent" and "no assertion message" in events[1]["message"], str(events))
+        check("events: a passing test is not named", len(events) == 2, str(events))
+        lots = _trx(tmp / "lots.trx", [(f"T.{i:03}", "Failed", "m") for i in range(EVENTS_PER_SUITE + 5)])
+        events = [json.loads(l.removeprefix("::mw-event::")) for l in build_events([("Lots", lots)])]
+        check("events: the cap holds and says how many more",
+              len(events) == EVENTS_PER_SUITE + 1 and "and 5 more" in events[-1]["text"], str(events[-1]))
+        for what, trx, needle in (("no .trx", tmp / "absent.trx", "no .trx at"), ("an unreadable .trx", tmp / "bad.trx", "unreadable"),
+                                  ("a .trx without a failure", empty, "exited non-zero")):
+            events = [json.loads(l.removeprefix("::mw-event::")) for l in build_events([("Red", trx)])]
+            check(f"events: {what} is said, never silent",
+                  len(events) == 1 and events[0]["kind"] == "line" and needle in events[0]["text"], str(events))
+        events = [json.loads(l.removeprefix("::mw-event::")) for l in build_events([("S", crash)])]
+        check("events: a dead host's row is a failed test too, first", events[0]["test"] == "HOST_CRASHED", str(events))
+
     print(f"\nname-failing-tests self-test: {'all cases pass' if not failures else f'{len(failures)} FAILED'}")
     return 1 if failures else 0
 
@@ -266,6 +332,8 @@ def main() -> int:
     ap.add_argument("--summary", metavar="FILE", help="Append the list as Markdown (the job's $GITHUB_STEP_SUMMARY).")
     ap.add_argument("--annotation-budget", metavar="FILE",
                     help="The step's shared `::error` counter; without it this call assumes the whole budget is free.")
+    ap.add_argument("--build-events", action="store_true",
+                    help="Print the failures as a build-host stage's `::mw-event::` lines instead of annotations.")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
@@ -276,7 +344,7 @@ def main() -> int:
         if not sep or not label or not path:
             ap.error(f"--suite wants LABEL=TRX, got '{spec}'")
         suites.append((label, pathlib.Path(path)))
-    for line in report(suites, args.summary, args.annotation_budget):
+    for line in build_events(suites) if args.build_events else report(suites, args.summary, args.annotation_budget):
         print(line)
     return 0
 

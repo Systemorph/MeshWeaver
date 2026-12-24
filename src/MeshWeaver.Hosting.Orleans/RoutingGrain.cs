@@ -1462,9 +1462,11 @@ internal class RoutingGrain(
                             .Catch<Unit, Exception>(streamEx => LogUndeliverableNack(
                                 new AggregateException(
                                     "Neither the directed pod-hub call nor the client-hosted stream publish could carry the NACK.",
-                                    ex, streamEx)));
+                                    ex, streamEx),
+                                "the directed pod-hub call, then the client-hosted stream publish"));
                     return AnswerNackToPodHubSenderRefused(
-                        ex, delivery, errorType, failureMessage, LogUndeliverableNack, logger);
+                        ex, delivery, errorType, failureMessage,
+                        nackFault => LogUndeliverableNack(nackFault, "the directed pod-hub call (IPodHubGrain.Deliver)"), logger);
                 }));
 
         // The NACK leg for a GRAIN-hosted sender (a per-node hub): resolve the sender's host path the
@@ -1492,7 +1494,8 @@ internal class RoutingGrain(
                             + (resolution is null
                                 ? "(it resolves to nothing)"
                                 : $"(closest node '{resolution.Prefix}', remainder '{resolution.Remainder}')")
-                            + ", so no directed transport reaches it — forward traffic to it is answered NotFound too."));
+                            + ", so no directed transport reaches it — forward traffic to it is answered NotFound too."),
+                            "the sender's path resolution (no node, so no grain call was made)");
                     return DeliverToGrainObservable(
                             () => grainFactory.GetGrain<IMessageHubGrain>(resolution.Prefix)
                                 .DeliverMessage(failureDelivery),
@@ -1512,7 +1515,7 @@ internal class RoutingGrain(
                                 $"RoutingGrain.RouteMessage FAILURE_DELIVER_GRAIN_FAULT id={delivery.Id} sender={delivery.Sender} ex={grainEx.Message}");
                             if (IsScopeTeardown(grainEx, IsServiceScopeDisposed))
                                 return LogUndeliverableNackAfterTeardown(grainEx);
-                            return LogUndeliverableNack(grainEx);
+                            return LogUndeliverableNack(grainEx, "the node grain call (IMessageHubGrain.DeliverMessage)");
                         }));
                 });
 
@@ -1586,7 +1589,7 @@ internal class RoutingGrain(
         // nothing further to try — you cannot NACK a NACK — so the only correct action is to say so
         // at a level that reaches production logs, naming the original failure the sender will now
         // never hear about.
-        IObservable<Unit> LogUndeliverableNack(Exception ex)
+        IObservable<Unit> LogUndeliverableNack(Exception ex, string leg)
         {
             RoutingGrainTrace.Write($"RoutingGrain.RouteMessage FAILURE_DELIVER_FAIL id={delivery.Id} ex={ex.Message}");
             // Same window, same key as the no-subscriber line above: one dead sender earns one
@@ -1598,8 +1601,8 @@ internal class RoutingGrain(
                     + "no available transport carried it (see the exception for which leg failed). The "
                     + "sender will wait out its own request budget — the original failure was: "
                     + "{FailureMessage}. {Suppressed} earlier undeliverable NACK(s) to this sender since the "
-                    + "last such line were logged at Debug.",
-                    errorType, delivery.Id, delivery.Sender, failureMessage, suppressedNacks);
+                    + "last such line were logged at Debug. The carrier leg that failed: {Leg}.",
+                    errorType, delivery.Id, delivery.Sender, failureMessage, suppressedNacks, leg);
             else
                 logger.LogDebug(ex,
                     "[ROUTE] Cannot deliver the {ErrorType} DeliveryFailure for {DeliveryId} to sender {Sender} "

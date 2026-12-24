@@ -357,9 +357,9 @@ public class ControlLaneTest(ITestOutputHelper output) : MonolithMeshTestBase(ou
     /// #7325 review: a STORAGE FAULT on the ledger's enumeration leaves the ledger unknown, even when
     /// the query listing is a complete answer that omits the record (an index trailing the store). The
     /// store is read through the production composite (<see cref="PersistenceService"/>) with the fault
-    /// injected under it — the layer whose child listing turns a provider fault into an EMPTY listing.
-    /// Controls: the same composite answers <c>ListChildPaths</c> with nothing while the fault is armed
-    /// (the swallow the ledger must not read through), the fault is proven injected by its arrivals,
+    /// injected under it. Its child listing used to turn a provider fault into an EMPTY listing, so the
+    /// ledger could not be read through it; it now reports the fault (MeshWeaver#9995).
+    /// Controls: the same composite faults <c>ListChildPaths</c> while the fault is armed, the fault is proven injected by its arrivals,
     /// and with the fault released the very same composite finds the committed record.
     /// </summary>
     [Fact(Timeout = 120000)]
@@ -377,10 +377,10 @@ public class ControlLaneTest(ITestOutputHelper output) : MonolithMeshTestBase(ou
             (await target.InstallRecordsOver("Faulted", composite, completeButEmpty))
                 .Should().BeNull("a store that could not be enumerated never reads as 'no install record'");
             fault.ArrivalCount.Should().BeGreaterThan(0, "the fault must actually have been injected");
-            var swallowed = await composite.ListChildPaths(SpaceDeletion.InstalledPackagesPartition).Take(1)
+            var listing = () => composite.ListChildPaths(SpaceDeletion.InstalledPackagesPartition).Take(1)
                 .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
-            swallowed.NodePaths.Should().BeEmpty(
-                "negative control: the composite's child listing swallows the same fault into an empty answer");
+            (await Assert.ThrowsAsync<ChildListingIncompleteException>(listing)).NodePaths.Should().BeEmpty(
+                "the composite's child listing reports the same fault, never an empty answer");
         }
 
         (await target.InstallRecordsOver("Faulted", composite, completeButEmpty))

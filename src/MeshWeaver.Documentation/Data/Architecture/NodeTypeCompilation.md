@@ -1163,6 +1163,13 @@ LIVE inputs differ from that stamp:
 | The stamp is `null` (a failure from before this field, or an `Error` baked into a node file) | one fresh attempt — the migration |
 | The source set has not been established yet (`CurrentSourceVersions` unwritten) | **no attempt — it WAITS**: "not known yet" is not "no sources", and a compile driven from a set nobody established forms a verdict from evidence the mesh does not have |
 
+**A type that already HAS a build is covered for its sources too** (#9126). A new definition can
+arrive before the shared source it names: the compile fails with `CS0246`, the last good build keeps
+serving, and the in-memory park that would retry it is lost with the process. When the source half of
+`FailedBuildInputs` differs from the live snapshot, the re-drive takes one attempt. A framework or
+module move over a recorded build stays with the framework-stale kickoff, and a stale build passes to
+the re-drive only after that kickoff has acted, so two kickoffs never claim one state.
+
 #### A type authored definition-first, sources second (#7226)
 
 A NodeType created before its `Source/*` nodes compiles once, at once: the first-build kickoff

@@ -37,6 +37,12 @@ public class PrebuiltAdoptionPolicyTest : IDisposable
     private static readonly PrebuiltAdoptionPolicy.Live Live = new(LiveIdentity, "3.1.0-ci.9000", RequirePrebuilt: false);
     private static readonly PrebuiltAdoptionPolicy.Live LiveRequirePrebuilt = Live with { RequirePrebuilt = true };
 
+    /// <summary>Bytes this very platform build produced, and says so. The identity alone does not say
+    /// it: a bundle that names no producer is measured (MeshWeaver#10011,
+    /// <c>NewerPatchBundleAdoptionTest</c>).</summary>
+    private static readonly PrebuiltAdoptionPolicy.Candidate ThisBuild =
+        new(LiveIdentity, null, null) { ProducerPlatformVersion = Live.PlatformVersion };
+
     private static PrebuiltAdoptionPolicy.Candidate Older(string? version = "3.0.0-ci.8059", string? floor = null)
         => new(OlderIdentity, version, floor);
 
@@ -49,8 +55,8 @@ public class PrebuiltAdoptionPolicyTest : IDisposable
     {
         foreach (var strictness in Enum.GetValues<VersionStrictness>())
         {
-            var d = PrebuiltAdoptionPolicy.Decide(strictness, new(LiveIdentity, null, null), Live);
-            d.Adopts.Should().BeTrue($"the live identity's own bundle always adopts ({strictness})");
+            var d = PrebuiltAdoptionPolicy.Decide(strictness, ThisBuild, Live);
+            d.Adopts.Should().BeTrue($"this build's own bundle always adopts ({strictness})");
             d.LinkCheckRequired.Should().BeFalse("its bytes were compiled against exactly this platform");
         }
     }
@@ -179,7 +185,7 @@ public class PrebuiltAdoptionPolicyTest : IDisposable
     [Fact]
     public void AfterLink_PassesThroughADecisionThatNeededNoCheck()
     {
-        var exact = PrebuiltAdoptionPolicy.Decide(VersionStrictness.Family, new(LiveIdentity, null, null), Live);
+        var exact = PrebuiltAdoptionPolicy.Decide(VersionStrictness.Family, ThisBuild, Live);
         var link = ModulePlatformLink.Check(
             File.ReadAllBytes(typeof(PrebuiltAdoptionPolicyTest).Assembly.Location),
             "MeshWeaver.Hosting.Test", ImmutableHashSet<string>.Empty, ModulePlatformSurface.Of([]));

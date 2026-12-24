@@ -20,11 +20,20 @@ public class DisposalWatchdogRegistryTest
     private static readonly TimeSpan Resolution = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(8);
 
+    /// <summary>
+    /// The clock is virtual, so the pause time has to be given too. By default the registry reads the REAL
+    /// pause time of this process: a collection of 1 ms between arming and the tick then moves the deadline
+    /// 1 ms past that tick, and the verdict comes one tick later than the test says.
+    /// Pauses have their own test: <see cref="TimeInWhichTheProcessWasPausedDoesNotCount_AndARealStallIsStillJudged"/>.
+    /// </summary>
+    private static DisposalWatchdogRegistry RegistryInAProcessThatIsNeverPaused(TestScheduler clock) =>
+        new(Resolution, Budget, clock, () => TimeSpan.Zero);
+
     [Fact]
     public void AWaveOfTeardownsSharesOneTimer_AndItsVerdictsRunOnOneTick()
     {
         var clock = new TestScheduler();
-        var registry = new DisposalWatchdogRegistry(Resolution, Budget, clock);
+        var registry = RegistryInAProcessThatIsNeverPaused(clock);
         var verdicts = new int[4000];
         var threads = new HashSet<int>();
         for (var i = 0; i < verdicts.Length; i++)
@@ -48,7 +57,7 @@ public class DisposalWatchdogRegistryTest
     public void ProgressDefersTheVerdict_AndAPersistingStallIsJudgedEveryBudget()
     {
         var clock = new TestScheduler();
-        var registry = new DisposalWatchdogRegistry(Resolution, Budget, clock);
+        var registry = RegistryInAProcessThatIsNeverPaused(clock);
         var seen = new List<string>();
         var watch = registry.Arm(seen.Add, "hub Dispose() called");
 
@@ -64,11 +73,39 @@ public class DisposalWatchdogRegistryTest
         seen.Should().HaveCount(2, "a stall that persists is looked at again every budget");
     }
 
+    /// <summary>
+    /// #9996: a process that spends 83 % of its time paused for garbage collection has little time to turn any pump.
+    /// The budget counts running time, so the pause alone is never a deadlock, and a real stall is still judged.
+    /// </summary>
+    [Fact]
+    public void TimeInWhichTheProcessWasPausedDoesNotCount_AndARealStallIsStillJudged()
+    {
+        var clock = new TestScheduler();
+        var start = clock.Now;
+        var paused = true;
+        var pausedFor = TimeSpan.Zero;
+        var registry = new DisposalWatchdogRegistry(Resolution, Budget, clock,
+            () => pausedFor + (paused ? (clock.Now - start) * 0.83 : TimeSpan.Zero));
+        var judged = 0;
+        registry.Arm(_ => judged++, "hub Dispose() called");
+
+        clock.AdvanceBy(TimeSpan.FromSeconds(40).Ticks);
+        judged.Should().Be(0, "in 40 s at 83 % pause the process ran for less than 7 s");
+
+        clock.AdvanceBy(TimeSpan.FromSeconds(10).Ticks);
+        judged.Should().Be(1, "after 8 s of running time without progress it is a stall");
+
+        pausedFor = (clock.Now - start) * 0.83;
+        paused = false;
+        clock.AdvanceBy(Budget.Ticks + Resolution.Ticks);
+        judged.Should().Be(2, "without pauses the budget is wall-clock time, as before");
+    }
+
     [Fact]
     public void ADisposedWatchIsNeverJudged()
     {
         var clock = new TestScheduler();
-        var registry = new DisposalWatchdogRegistry(Resolution, Budget, clock);
+        var registry = RegistryInAProcessThatIsNeverPaused(clock);
         var kept = 0;
         var dropped = 0;
         registry.Arm(_ => kept++, "kept");
@@ -88,7 +125,7 @@ public class DisposalWatchdogRegistryTest
     public void AnIdleRegistryStopsTicking_AndTheNextArmStartsItAgain()
     {
         var clock = new TestScheduler();
-        var registry = new DisposalWatchdogRegistry(Resolution, Budget, clock);
+        var registry = RegistryInAProcessThatIsNeverPaused(clock);
         var first = registry.Arm(_ => { }, "first");
         registry.TimerRunning.Should().BeTrue();
 
@@ -108,7 +145,7 @@ public class DisposalWatchdogRegistryTest
     public void AFailingVerdictDoesNotStopTheOthers()
     {
         var clock = new TestScheduler();
-        var registry = new DisposalWatchdogRegistry(Resolution, Budget, clock);
+        var registry = RegistryInAProcessThatIsNeverPaused(clock);
         var judged = 0;
         registry.Arm(_ => throw new InvalidOperationException("boom"), "throws");
         registry.Arm(_ => Interlocked.Increment(ref judged), "fine");
