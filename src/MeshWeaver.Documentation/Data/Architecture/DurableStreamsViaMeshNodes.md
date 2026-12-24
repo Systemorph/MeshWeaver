@@ -217,6 +217,14 @@ Orleans broadcast during the additive rollout:
    under the older notifier (#4139). A second coalescer with a second window is how this comes
    back with a different number: both callers reference `ReReadCoalescing.Window`.
 
+   **The per-node hub issues no read for the echo of its own write.** A LISTEN session receives the
+   NOTIFY its own process fired, so every write to a live node used to cost one extra one-row read
+   whose answer was discarded as the state already held (#9672). An `Updated` whose `Version` hint
+   equals the version the hub holds is that echo, and is skipped. Everything the hint cannot prove
+   still re-reads: no hint, another version, a `Created` (a re-create may restart at the held
+   version), a hub whose node is marked deleted, or an earlier re-read that has not succeeded yet
+   (`MeshDataSourceExtensions.IsNotifiedSelfWriteEcho`, pinned by `AnOwnWriteEchoCostsNoReadTest`).
+
    **The newest notification on a path always wins.** Every notification on a path joins that
    path's group; self-contained ones (node, hints, or a delete) are relayed on arrival, and the
    coalescer fires with the LAST notification of the burst once the path has been quiet for the
