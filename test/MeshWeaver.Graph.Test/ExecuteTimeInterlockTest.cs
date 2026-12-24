@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reactive.Linq;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
@@ -9,6 +10,7 @@ using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace MeshWeaver.Graph.Test;
@@ -112,6 +114,58 @@ public class ExecuteTimeInterlockTest(ITestOutputHelper output) : MonolithMeshTe
         (nack?.ErrorType).Should().NotBe(ErrorType.ExecutionRefused,
             $"{provenance} is not PROVEN stale, so the execute-time interlock must not fire — "
             + "this is the assertion that stops the gate being tightened into an outage");
+    }
+
+    /// <summary>
+    /// MeshWeaver#10097 — the refusal is the TYPE's. The first instance says it at Critical; the next
+    /// instance of the same type is refused just the same and says it at Information, still named. A
+    /// moved source is a new fact and is Critical again.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ARefusedType_IsCriticalOnce_AndEveryInstanceIsStillRefused()
+    {
+        const string typePath = "T/RefusedOnce";
+        var log = new RecordingLogger();
+        var refused = Adopted(BuildProvenance.AdoptionRefused);
+
+        async Task Activate(string instance, NodeTypeDefinition definition)
+        {
+            var verdict = await NodeTypeEnrichmentHelpers
+                .ApplyStreamResult(
+                    MeshNode.FromPath(typePath) with { NodeType = MeshNode.NodeTypePath, Content = definition },
+                    new MeshNode(instance, TestPartition) { NodeType = typePath },
+                    typePath, EmptyMeshConfiguration(), compilationService: null, Mesh, log)
+                .Take(1)
+                .Should().Within(EnrichBudget).Emit("a refusal is a verdict",
+                    cancellationToken: TestContext.Current.CancellationToken);
+            (verdict.HubConfiguration?.Invoke(new MessageHubConfiguration(null, new Address("probe", instance)))
+                .Get<UnhandledMessageNack>()?.ErrorType).Should().Be(ErrorType.ExecutionRefused);
+        }
+
+        await Activate("first", refused);
+        await Activate("second", refused);
+        log.Refusals.Should().HaveCount(2);
+        log.Refusals[0].Level.Should().Be(LogLevel.Critical);
+        log.Refusals[1].Level.Should().Be(LogLevel.Information, "the same refusal of the same type is not a new fact");
+        log.Refusals[1].Text.Should().Contain("second", "each refused instance is still named");
+
+        await Activate("third", refused with { CurrentSourceFingerprint = "movedfingerprint3" });
+        log.Refusals[2].Level.Should().Be(LogLevel.Critical, "the source moved: a new refusal");
+    }
+
+    private sealed class RecordingLogger : ILogger
+    {
+        private readonly List<(LogLevel Level, string Text)> refusals = [];
+        public IReadOnlyList<(LogLevel Level, string Text)> Refusals => refusals;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            var text = formatter(state, exception);
+            if (text.Contains("is NOT being armed", StringComparison.Ordinal))
+                refusals.Add((logLevel, text));
+        }
     }
 
     /// <summary>

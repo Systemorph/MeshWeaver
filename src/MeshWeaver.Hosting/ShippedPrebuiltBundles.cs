@@ -1910,7 +1910,8 @@ public static class ShippedPrebuiltBundles
                         {
                             if (outcome is PrebuiltAssemblySeeder.SeedOutcome.DeclinedStaleSources
                                 or PrebuiltAssemblySeeder.SeedOutcome.DeclinedStaleSourcesCompileDispatched
-                                or PrebuiltAssemblySeeder.SeedOutcome.DeclinedStaleSourcesUnservable)
+                                or PrebuiltAssemblySeeder.SeedOutcome.DeclinedStaleSourcesUnservable
+                                or PrebuiltAssemblySeeder.SeedOutcome.DeclinedAlreadyRefused)
                                 context?.OnDeclined?.Invoke(a.NodePath);
                         })
                         .Select(PrebuiltAssemblySeeder.IsCovered);
