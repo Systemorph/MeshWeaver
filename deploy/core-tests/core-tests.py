@@ -415,6 +415,7 @@ def run_shard(root: str, shard: int, total: int, work: str, dotnet: str = "dotne
     work = os.path.abspath(work)
     recorder = _script(repo, "record-host-crash.py")
     untyped_gate = _script(repo, "check-untyped-content.sh")
+    namer = _script(repo, "name-failing-tests.py")
     os.makedirs(work, exist_ok=True)
     results_log = os.path.join(work, "test", "test-results.log")
     os.makedirs(os.path.dirname(results_log), exist_ok=True)
@@ -430,7 +431,7 @@ def run_shard(root: str, shard: int, total: int, work: str, dotnet: str = "dotne
     host_tmp = shard_temp_dir(repo, shard)
     try:
         return _run_units(m, root, shard, total, units, work, repo, dotnet, unit_timeout, artifacts,
-                          recorder, untyped_gate, results_log, collected, host_tmp)
+                          recorder, untyped_gate, namer, results_log, collected, host_tmp)
     finally:
         shutil.rmtree(host_tmp, ignore_errors=True)
 
@@ -459,7 +460,7 @@ def shard_temp_dir(repo: str, shard: int) -> str:
 
 def _run_units(m: dict, root: str, shard: int, total: int, units: list, work: str, repo: str, dotnet: str,
                unit_timeout: int, artifacts: Optional[str], recorder: str, untyped_gate: str,
-               results_log: str, collected: str, host_tmp: str) -> int:
+               namer: str, results_log: str, collected: str, host_tmp: str) -> int:
 
     def record(line: str) -> None:
         print(line, flush=True)
@@ -472,6 +473,14 @@ def _run_units(m: dict, root: str, shard: int, total: int, units: list, work: st
             print(f"::error::{label}: could not record the host crash into {trx_path}", flush=True)
             record(f"[CI] {name} exit=95 CRASH_RECORD_FAILED (the crash could not be written into the trx — "
                    f"read the marker above, not the trx)")
+
+    def name_failures(trx_path: str, label: str) -> None:
+        """Name a red unit's failing tests as build-host events (name-failing-tests.py --build-events). A host
+        keeps only the last lines of a stage's console, so without them a red says HOW MANY failed, never WHICH.
+        Per unit, so a stage killed later still named what was red before. It reports; the verdict is not its."""
+        sys.stdout.flush()
+        if subprocess.run([sys.executable, namer, "--build-events", "--suite", f"{label}={trx_path}"]).returncode != 0:
+            print(f"::warning::{label}: its failing tests could not be named — read {os.path.basename(trx_path)}", flush=True)
 
     print(f"mw-core-tests {m['version']} ({m['coreSha'][:12]}): shard {shard}/{total}, {len(units)} unit(s)", flush=True)
     env = dict(os.environ, DOTNET_ENVIRONMENT="Development", Logging__LogLevel__Default="Warning",
@@ -505,6 +514,7 @@ def _run_units(m: dict, root: str, shard: int, total: int, units: list, work: st
                 record_crash(no_classes_trx, label, 96,
                              f"NO_CLASSES: class enumeration failed for a split project — part {part}/{parts} ran nothing.",
                              label)
+                name_failures(no_classes_trx, label)
                 trx_files.append(no_classes_trx)
                 failed.append(label)
                 continue
@@ -528,6 +538,7 @@ def _run_units(m: dict, root: str, shard: int, total: int, units: list, work: st
         record(f"{marker} elapsed={int(time.monotonic() - started)}s")
         trx_files.append(trx_path)
         if rc != 0:
+            name_failures(trx_path, label)
             failed.append(label)
     collect_logs(work, sorted(set(bins.values())), collected, host_tmp)
     if artifacts:
@@ -635,7 +646,9 @@ with open(os.path.join(os.getcwd(), "classes.log"), "a") as fh:
 if behaviour != "notrx":
     trx = rest[rest.index("-trx") + 1]
     os.makedirs(os.path.dirname(trx), exist_ok=True)
-    open(trx, "w").write("<TestRun/>")
+    open(trx, "w").write("<TestRun/>" if behaviour != "fail" else
+        '<TestRun><UnitTestResult testName="B.Watch.Fires" outcome="Failed"><Output><ErrorInfo>'
+        '<Message>Expected 1, found 0.</Message></ErrorInfo></Output></UnitTestResult></TestRun>')
 sys.exit(1 if behaviour == "fail" else 0)
 '''
 
@@ -655,6 +668,21 @@ def _self_test() -> int:
             expect(needle in str(e), f"{what} (refused: {str(e)[:90]}…)")
             return
         expect(False, f"{what} — NOT refused")
+
+    def printed(fn) -> tuple[int, str]:
+        """fn's result and everything it printed, its child processes included (hence the descriptor, not sys.stdout)."""
+        sys.stdout.flush()
+        keep = os.dup(1)
+        with tempfile.TemporaryFile("w+") as out:
+            os.dup2(out.fileno(), 1)
+            try:
+                result = fn()
+            finally:
+                sys.stdout.flush()
+                os.dup2(keep, 1)
+                os.close(keep)
+            out.seek(0)
+            return result, out.read()
 
     with tempfile.TemporaryDirectory() as t:
         # The shard collects the test hosts' temp-dir traces; the self-test's must be its OWN, never a
@@ -679,17 +707,23 @@ def _self_test() -> int:
         # The scripts a shard records and gates with: the REAL ones when this runs in a checkout (CI's
         # self-test step), small stand-ins with the same contract inside the packed image.
         here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".github", "scripts")
-        real_scripts = all(os.path.isfile(os.path.join(here, n)) for n in ("record-host-crash.py", "check-untyped-content.sh"))
+        real_scripts = all(os.path.isfile(os.path.join(here, n)) for n in ("record-host-crash.py", "check-untyped-content.sh", "name-failing-tests.py"))
         for n, stub_text in (("record-host-crash.py",
                               "import sys\nopen(sys.argv[1], 'w').write('<TestRun><UnitTestResult testName=\"%s\" "
                               "outcome=\"Failed\"/></TestRun>' % sys.argv[2])\n"),
                              ("check-untyped-content.sh",
                               'd="${1:?}"; [ -d "$d" ] || exit 1\n'
-                              '! grep -rlq -e MeshNodeContentUnresolvedException "$d"\n')):
+                              '! grep -rlq -e MeshNodeContentUnresolvedException "$d"\n'),
+                             ("name-failing-tests.py",
+                              "import json, re, sys\n"
+                              "text = open(sys.argv[-1].split('=', 1)[1]).read()\n"
+                              "for n in re.findall(r'testName=\"([^\"]*)\" outcome=\"Failed\"', text):\n"
+                              "    print('::mw-event::' + json.dumps({'kind': 'test-finished', 'suite': 'B', 'test': n.removeprefix('B.'), "
+                              "'outcome': 'failed', 'message': 'Expected 1, found 0.'}))\n")):
             src = os.path.join(here, n)
             with open(os.path.join(repo, ".github", "scripts", n), "w") as fh:
                 fh.write(open(src).read() if real_scripts else stub_text)
-        print(f"  (recording and gating with the {'REAL' if real_scripts else 'stand-in'} record-host-crash.py and check-untyped-content.sh)")
+        print(f"  (recording and gating with the {'REAL' if real_scripts else 'stand-in'} record-host-crash.py, check-untyped-content.sh and name-failing-tests.py)")
 
         def bin_of(proj: str, behaviour: Optional[str], extra: str = "shared") -> None:
             d = os.path.join(repo, os.path.dirname(TESTER_PROJECT) if proj == "tester" else os.path.join("test", proj), TFM_DIR)
@@ -766,7 +800,18 @@ def _self_test() -> int:
         refused(lambda: run_shard(img, 2, 2, os.path.join(t, "wx"), dotnet, repo=repo), "outside", "a shard index outside the total")
         open(os.path.join(repo, "test", "B", TFM_DIR, "B.dll"), "w").write("fail")
         pack(repo, img, sha, "3.1.1")
-        expect(run_shard(img, 1, 2, os.path.join(t, "wf"), dotnet, repo=repo) == 1, "a unit whose host exits non-zero reds the shard")
+        rc, console = printed(lambda: run_shard(img, 1, 2, os.path.join(t, "wf"), dotnet, repo=repo))
+        expect(rc == 1, "a unit whose host exits non-zero reds the shard")
+        named = [json.loads(ln.removeprefix("::mw-event::")) for ln in console.splitlines() if ln.startswith("::mw-event::")]
+        expect(named == [{"kind": "test-finished", "suite": "B", "test": "Watch.Fires", "outcome": "failed",
+                          "message": "Expected 1, found 0."}],
+               f"…and its failing test is NAMED with its first error line, as an event the host keeps ({named})")
+        namer = os.path.join(repo, ".github", "scripts", "name-failing-tests.py")
+        namer_text = open(namer).read()
+        open(namer, "w").write("import sys; sys.exit(3)\n")
+        rc, console = printed(lambda: run_shard(img, 1, 2, os.path.join(t, "wf2"), dotnet, repo=repo))
+        expect(rc == 1 and "could not be named" in console, "a namer that breaks is said, and the shard stays red")
+        open(namer, "w").write(namer_text)
         open(os.path.join(repo, "test", "B", TFM_DIR, "B.dll"), "w").write("notrx")
         pack(repo, img, sha, "3.1.1")
         expect(run_shard(img, 1, 2, os.path.join(t, "wn"), dotnet, repo=repo) == 1, "a unit that exits 0 with NO trx reds the shard")
