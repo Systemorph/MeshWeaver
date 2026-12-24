@@ -84,6 +84,25 @@ public class DisposalWaitExpiryReportsLanesTest
         errors.Should().Contain("pg:test:queues (1 executing, 0 waiting for a pool slot, 1 queued)");
     }
 
+    /// <summary>A delete that holds the lane is named as one (#10034); a delete that only waits is not.</summary>
+    [Fact]
+    public async Task ADeleteThatExecutes_IsNamedAsADelete()
+    {
+        var errors = await ErrorsOfAStop(registry =>
+        {
+            var pool = registry.Get(IoPoolNames.FileSystem);
+            var deleting = registry.GetSerialLane("pg:test:deleting", pool);
+            deleting.Run(UntilCancelled, isDelete: true).Subscribe(_ => { }, _ => { });
+            deleting.Run(_ => Task.FromResult(Unit.Default)).Subscribe(_ => { }, _ => { });
+            var writing = registry.GetSerialLane("pg:test:writing", pool);
+            writing.Run(UntilCancelled).Subscribe(_ => { }, _ => { });
+            writing.Run(_ => Task.FromResult(Unit.Default), isDelete: true).Subscribe(_ => { }, _ => { });
+        });
+
+        errors.Should().Contain("pg:test:deleting (1 executing (a delete), 0 waiting for a pool slot, 1 queued)");
+        errors.Should().Contain("pg:test:writing (1 executing, 0 waiting for a pool slot, 1 queued)");
+    }
+
     /// <summary>The lane's write has its turn, and every slot of the pool it needs is taken.</summary>
     [Fact]
     public async Task AWriteWithoutAPoolSlot_IsReportedAsWaiting_WithTheFullPool()
