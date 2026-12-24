@@ -4781,7 +4781,7 @@ jobs:
                 cp /tmp/coredumps/*.dmp "$out/" || true
                 dotnet --list-runtimes > "$out/_runtimes.txt" 2>/dev/null || true
               fi
-              echo "kept $(ls "$out" | wc -l | tr -d ' ') file(s) of evidence for $MODULE:"; ls -la "$out" | head -40
+              echo "kept $(ls "$out" | wc -l | tr -d ' ') file(s) of evidence for $MODULE:"; ls -la "$out" | sed -n 1,40p
               evidence=true
             fi
           done
@@ -6004,7 +6004,7 @@ jobs:
                 cp /tmp/coredumps/*.dmp "$out/" || true
                 dotnet --list-runtimes > "$out/_runtimes.txt" 2>/dev/null || true
               fi
-              echo "kept $(ls "$out" | wc -l | tr -d ' ') file(s) of evidence for $MODULE:"; ls -la "$out" | head -40
+              echo "kept $(ls "$out" | wc -l | tr -d ' ') file(s) of evidence for $MODULE:"; ls -la "$out" | sed -n 1,40p
               evidence=true
             fi
           done
