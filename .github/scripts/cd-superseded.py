@@ -111,10 +111,13 @@ def admit(target: str, number: int, sets: list[tuple[int, str, str]],
     if below:
         commit_of(below[0])
     for _, version, short in below:
-        if short in seen or not short:                # an older set without a commit tag is not judged
-            continue
         if len(seen) == ADMIT_AGAINST:
             break
+        if short in seen:
+            continue
+        if not short:                                 # said, never silent; only the newest one is required
+            lines.append(f"::warning::{version} was NOT compared: its tags do not name exactly one commit")
+            continue
         seen.add(short)
         if target.startswith(short):
             lines.append(f"{version} carries the same commit {short}")
@@ -235,8 +238,9 @@ def self_test() -> int:
             check("a newest set that does not name exactly one commit is an error", "answered", "raised")
         except ValueError:
             check("a newest set that does not name exactly one commit is an error", "raised", "raised")
-    check("...an older one that lost its commit tag does not stop delivery",
-          admit("cd6303a", 16670, sets_of_line(rows[3:4] + [row("4.0.9000")], "4"), lambda base, head: {"status": "ahead"})[0], True)
+    allowed, lines = admit("cd6303a", 16670, sets_of_line(rows[3:4] + [row("4.0.9000")], "4"), lambda base, head: {"status": "ahead"})
+    check("...an older one that lost its commit tag does not stop delivery", allowed, True)
+    check("...but the run says that it was not compared", [text for text in lines if "4.0.9000 was NOT compared" in text] != [], True)
 
     relation = {("bef7788", "e4e19a3"): "diverged", ("e4e19a3", "cd6303a"): "ahead", ("bef7788", "cd6303a"): "ahead",
                 ("e4e19a3", "d00d000"): "behind", ("bef7788", "d00d000"): "behind"}
