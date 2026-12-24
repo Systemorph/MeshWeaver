@@ -2089,7 +2089,7 @@ public sealed class InstanceAutoRegistrationService(
                      && listed?.Any(p => !p.IsRefused && entry.Matches(p.Source ?? "", p.Id)) == true
                      && catalog.FirstOrDefault(p => string.Equals(p.Id, entry.PackageId, StringComparison.Ordinal)) is { } winner)
             {
-                logger.LogError(NamedEntryShadowedTemplate, entry.ToString(), winner.Source);
+                logger.LogError(NamedEntryShadowedTemplate, entry.ToString(), winner.Source ?? "(unnamed)");
                 reported.Add(entry);
             }
             else if (rows.Count == 0

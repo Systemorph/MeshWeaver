@@ -222,8 +222,6 @@ public class ANamedDefaultPackageThatDoesNotInstallIsAnErrorTest
             .Should().Be(1, "the refusal is still said for the source that lists it");
     }
 
-    /// <summary>Captures each record's level, formatted text and structured TEMPLATE — the
-    /// template is what the error digest carries to triage, so it is asserted too.</summary>
     /// <summary>
     /// MeshWeaver#9182: the catalog keeps ONE listing per id, the first source's. An entry naming the same id
     /// from a later source is carried by its registry, so "the listing does not carry that package" was a false
@@ -268,6 +266,8 @@ public class ANamedDefaultPackageThatDoesNotInstallIsAnErrorTest
         errors[0].Message.Should().Contain("Second/Billing");
     }
 
+    /// <summary>Captures each record's level, formatted text and structured TEMPLATE — the
+    /// template is what the error digest carries to triage, so it is asserted too.</summary>
     private sealed class RecordingLogger : ILogger
     {
         private ImmutableList<(LogLevel Level, string Message, string? Template)> entries = [];
