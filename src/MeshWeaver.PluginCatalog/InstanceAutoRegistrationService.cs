@@ -1953,6 +1953,26 @@ public sealed class InstanceAutoRegistrationService(
         + "(2) no package of that id exists under source {Source}; (3) the listing failed.";
 
     /// <summary>
+    /// The stable template of the Error a named entry raises when its source DOES list the package but an
+    /// earlier source lists the same id, and the catalog keeps the first (MeshWeaver#9182).
+    /// </summary>
+    internal const string NamedEntryShadowedTemplate =
+        "[DefaultInstall] PluginCatalog:InstallByDefault names {Entry} exactly, and the default install "
+        + "selects NOTHING for it: source {Winner} lists the same id first, and the first source wins. "
+        + "Name the package from that source, or change the order of the sources.";
+
+    /// <summary>
+    /// The stable template of the Error a named entry raises when its source answered and listed no package
+    /// of its own (MeshWeaver#9182): the finding is about the source, not about one package.
+    /// </summary>
+    internal const string NamedEntrySourceListsNothingTemplate =
+        "[DefaultInstall] PluginCatalog:InstallByDefault names {Entry} exactly, and the default install "
+        + "selects NOTHING for it: its source {Source} answered, and listed no package at all to this "
+        + "instance (plan {Plan}). Likely causes, in order: (1) the instance's grant on the registry does not "
+        + "reach that source, or its plan covers nothing in it (Settings > Instance grants); (2) the "
+        + "registry serves that source under another name.";
+
+    /// <summary>
     /// The stable template of the Error a package NAMED EXACTLY in
     /// <see cref="PluginCatalogOptions.InstallByDefault"/> raises when the registry lists it as
     /// refused by the instance's plan tier (#4097). Error, not the Warning the default set's
@@ -1994,6 +2014,9 @@ public sealed class InstanceAutoRegistrationService(
     /// <c>enterprise</c>), the registry left Hosting out of its listing, and the only line was a
     /// Warning that fired only when NO pattern matched — so the fleet heartbeat never installed for
     /// 13 days and nobody was told.</item>
+    /// <item>The same entry, when an earlier source lists the same id
+    /// (<see cref="NamedEntryShadowedTemplate"/>) or its source listed nothing at all
+    /// (<see cref="NamedEntrySourceListsNothingTemplate"/>) → <see cref="LogLevel.Error"/> naming that.</item>
     /// <item>The same entry whose package the listing carries as REFUSED by plan tier →
     /// <see cref="LogLevel.Error"/> (<see cref="NamedEntryRefusedByPlanTemplate"/>).</item>
     /// <item>Every other entry of <paramref name="wanted"/> — the whole-source <c>Source/*</c>
@@ -2016,6 +2039,9 @@ public sealed class InstanceAutoRegistrationService(
     /// pass. An entry naming one of them is reported at Warning
     /// (<see cref="NamedEntrySourceNotListedTemplate"/>), never at Error: the pass has no answer to
     /// judge it by. Null when the caller does not know which source failed.</param>
+    /// <param name="listed">Every row every source listed, BEFORE the catalog keeps one per id. It tells an
+    /// entry another source shadows, and a source that listed nothing, from a missing package. Null when the
+    /// caller has only the catalog; every such entry then reads as missing.</param>
     /// <returns>The named entries reported at Error, in configuration order.</returns>
     internal static IReadOnlyList<PluginGrantEntry> ReportUnselectedOperatorEntries(
         ILogger logger,
@@ -2025,7 +2051,8 @@ public sealed class InstanceAutoRegistrationService(
         IReadOnlyCollection<string> sourceNames,
         int selectedCount,
         bool listingComplete,
-        IReadOnlyCollection<string>? failedSources = null)
+        IReadOnlyCollection<string>? failedSources = null,
+        IReadOnlyList<PackageManifest>? listed = null)
     {
         bool SourceFailed(PluginGrantEntry e) =>
             failedSources?.Any(n => string.Equals(n, e.Source, StringComparison.OrdinalIgnoreCase)) == true;
@@ -2052,19 +2079,32 @@ public sealed class InstanceAutoRegistrationService(
         var reported = new List<PluginGrantEntry>();
         foreach (var entry in named.Where(IsExact).Where(SourceConfigured).Distinct())
         {
-            var listed = catalog.Where(p => entry.Matches(p.Source ?? "", p.Id)).ToList();
-            if (listed.Count == 0 || listed.All(p => p.IsRefused))
+            var rows = catalog.Where(p => entry.Matches(p.Source ?? "", p.Id)).ToList();
+            if (rows.Count == 0 || rows.All(p => p.IsRefused))
                 if (listedElsewhere.Contains(entry.PackageId))
                     continue;
-            if (listed.Count == 0 && SourceFailed(entry))
+            if (rows.Count == 0 && SourceFailed(entry))
                 logger.LogWarning(NamedEntrySourceNotListedTemplate, entry.ToString(), entry.Source);
-            else if (listed.Count == 0)
+            else if (rows.Count == 0
+                     && listed?.Any(p => !p.IsRefused && entry.Matches(p.Source ?? "", p.Id)) == true
+                     && catalog.FirstOrDefault(p => string.Equals(p.Id, entry.PackageId, StringComparison.Ordinal)) is { } winner)
+            {
+                logger.LogError(NamedEntryShadowedTemplate, entry.ToString(), winner.Source ?? "(unnamed)");
+                reported.Add(entry);
+            }
+            else if (rows.Count == 0
+                     && listed?.Any(p => string.Equals(p.Source, entry.Source, StringComparison.OrdinalIgnoreCase)) == false)
+            {
+                logger.LogError(NamedEntrySourceListsNothingTemplate, entry.ToString(), entry.Source, plan);
+                reported.Add(entry);
+            }
+            else if (rows.Count == 0)
             {
                 logger.LogError(NamedEntryNotListedTemplate,
                     entry.ToString(), plan, listingComplete, entry.Source);
                 reported.Add(entry);
             }
-            else if (listed.All(p => p.IsRefused) && listed[0].Refusal is { } refusal)
+            else if (rows.All(p => p.IsRefused) && rows[0].Refusal is { } refusal)
             {
                 logger.LogError(NamedEntryRefusedByPlanTemplate,
                     entry.ToString(), refusal.PackageId, refusal.RequiredTier, refusal.InstancePlan);
@@ -2281,7 +2321,8 @@ public sealed class InstanceAutoRegistrationService(
                     logger, named, wanted, catalog.Select(c => c.Package).ToList(),
                     sources.Select(s => s.Name).ToList(), matched.Count, listingComplete: !listingIncomplete,
                     failedSources: sources.Zip(answers, (s, a) => (s.Name, a.Failed))
-                        .Where(x => x.Failed).Select(x => x.Name).ToList());
+                        .Where(x => x.Failed).Select(x => x.Name).ToList(),
+                    listed: perSource.SelectMany(list => list).Select(c => c.Package).ToList());
 
                 // 🚨 THE DEPLOYMENT CONFIGURATION AUTHORIZES WHAT IT NAMES — policy
                 // `deployment-config-authorizes-named-commercial`. A package named EXACTLY in
