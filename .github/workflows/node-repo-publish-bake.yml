@@ -2994,7 +2994,7 @@ jobs:
           SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.*= /sha256=/')
           code=$(curl -sS -o "$RESP" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
             -X POST "$URL" -H 'Content-Type: application/json' \
-            -H "X-Hub-Signature-256: $SIG" --data "$BODY") || code=000
+            -H "X-Hub-Signature-256: $SIG" --data "$BODY") || { grep -qs '"signature"[^}]*}' "$RESP" || code=000; }   # a complete answer counts although the connection hung (MeshWeaver#10052)
           echo "POST $URL -> $code"; cat "$RESP" || true
           case "$code" in
             2*)

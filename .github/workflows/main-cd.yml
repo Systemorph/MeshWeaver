@@ -2405,7 +2405,7 @@ jobs:
           python3 .github/scripts/gate-oidc.py header-file "$URL" "$RUNNER_TEMP/gate.h"
           code=$(curl -sS -o "$RUNNER_TEMP/closure-resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
             -X POST "$URL" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: $SIG" -H "@$RUNNER_TEMP/gate.h" \
-            --data-binary "@$BODY_FILE") || code=000
+            --data-binary "@$BODY_FILE") || { grep -qs '"signature"[^}]*}' "$RUNNER_TEMP/closure-resp" || code=000; }   # a complete answer counts although the connection hung (MeshWeaver#10052)
           echo "POST $URL -> $code"; cat "$RUNNER_TEMP/closure-resp" || true; echo
           verdict=$(tr -d '\n' < "$RUNNER_TEMP/closure-resp" 2>/dev/null | sed -n 's/.*"signature"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
           case "$code" in
@@ -2942,6 +2942,7 @@ jobs:
           REGISTRY_PASSWORD: ${{ secrets.MW_REGISTRY_PUBLISHER_PASSWORD }}
         run: bash .github/scripts/registry-login.sh "${{ env.REGISTRY }}" "${{ env.REGISTRY_PUBLISHER }}"
       - name: "Tag memex-control:<version> (+ the line pointers) — the fleet registry first, ACR's version tag LAST"
+        id: tag_control
         if: steps.control_tags.outputs.action == 'tag'
         env:
           CONTROL_WEBHOOK_SECRET: ${{ secrets.CONTROL_WEBHOOK_SECRET }}   # MeshWeaver#7530: the mirror is admitted on control (registry-maintenance lease) before it writes the fleet registry
@@ -3020,10 +3021,14 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
+          TAGGED: ${{ steps.tag_control.outcome == 'success' || steps.control_tags.outputs.action == 'done' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          body="control-first failed on main: [run ${GITHUB_RUN_ID}](${RUN_URL}) — memex-control was not tagged \`${V_CONTROL:-unknown}\`, so the control instance is NOT being given this platform build and the fleet will not be offered it (control first). Read the failed step; a re-run of this job re-decides idempotently."
+          # Say which half is missing: a build that IS tagged but was not handed over is a different fault.
+          missing="memex-control was not tagged"
+          if [ "$TAGGED" = true ]; then missing="memex-control is tagged, but this job did not confirm the hand-over of"; fi
+          body="control-first failed on main: [run ${GITHUB_RUN_ID}](${RUN_URL}) — ${missing} \`${V_CONTROL:-unknown}\`, so nothing proves the control instance is given this platform build, and the fleet is offered it only once control runs it (control first). Read the failed step; a re-run of this job re-decides idempotently."
           existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --label control-image --state open --limit 1 --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
@@ -5008,7 +5013,7 @@ jobs:
           # is wrong. The timeouts stop an unreachable instance from burning the job timeout.
           code=$(curl -sS -o /tmp/resp -w '%{http_code}' --connect-timeout 10 --max-time 60 \
             -X POST "$URL" -H 'Content-Type: application/json' \
-            -H "X-Hub-Signature-256: $SIG" --data "$BODY") || code=000
+            -H "X-Hub-Signature-256: $SIG" --data "$BODY") || { grep -qs '"signature"[^}]*}' /tmp/resp || code=000; }   # a complete answer counts although the connection hung (MeshWeaver#10052)
           echo "POST $URL -> $code"; cat /tmp/resp || true
           case "$code" in
             2*)
