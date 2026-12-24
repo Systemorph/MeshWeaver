@@ -102,7 +102,7 @@ public class ARefusedAdoptionDoesNotCoverTheTypeTest(ITestOutputHelper output) :
                  && d.RequestedSourceStampAt is null && d.CompiledSources is not null,
             "the refusal dispatches a compile of the live source, and that compile runs");
 
-        settled!.LatestAssemblyPath.Should().NotBeNullOrEmpty();
+        (settled?.LatestAssemblyPath).Should().NotBeNullOrEmpty();
         Refusals(path).Count(l => l.Level >= LogLevel.Error)
             .Should().Be(1, "the premise: the bundle was adopted and then refused by its owner, said once");
     }
@@ -127,10 +127,12 @@ public class ARefusedAdoptionDoesNotCoverTheTypeTest(ITestOutputHelper output) :
             d => Held(d) && d.LastReleaseRequestHandledAt >= requestedAt,
             "the request is handled and the type is held again");
 
-        held!.DeliveryHoldReason.Should().Contain(RefusedVersion).And.Contain(SourceVersion);
+        (held?.DeliveryHoldReason).Should().Contain(RefusedVersion).And.Contain(SourceVersion);
         bundle.Offers.Should().BeGreaterThan(offersBefore, "the premise: the same bundle was offered again");
         bundle.Outcomes.Count(o => o is PrebuiltAssemblySeeder.SeedOutcome.Adopted)
             .Should().Be(1, "only the first offer is written; a repeat of a refused one changes nothing");
+        bundle.Outcomes.Should().Contain(PrebuiltAssemblySeeder.SeedOutcome.DeclinedAlreadyRefused,
+            "and says why, apart from a source-fingerprint decline");
         Refusals(path).Count(l => l.Level >= LogLevel.Error)
             .Should().Be(1, "one hold is one Error, however often it is re-checked");
     }

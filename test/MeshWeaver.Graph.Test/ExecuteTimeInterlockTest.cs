@@ -138,8 +138,8 @@ public class ExecuteTimeInterlockTest(ITestOutputHelper output) : MonolithMeshTe
                 .Take(1)
                 .Should().Within(EnrichBudget).Emit("a refusal is a verdict",
                     cancellationToken: TestContext.Current.CancellationToken);
-            verdict.HubConfiguration!(new MessageHubConfiguration(null, new Address("probe", instance)))
-                .Get<UnhandledMessageNack>()!.ErrorType.Should().Be(ErrorType.ExecutionRefused);
+            (verdict.HubConfiguration?.Invoke(new MessageHubConfiguration(null, new Address("probe", instance)))
+                .Get<UnhandledMessageNack>()?.ErrorType).Should().Be(ErrorType.ExecutionRefused);
         }
 
         await Activate("first", refused);

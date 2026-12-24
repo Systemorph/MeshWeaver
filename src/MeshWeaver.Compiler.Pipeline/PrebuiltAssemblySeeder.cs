@@ -465,6 +465,11 @@ public static class PrebuiltAssemblySeeder
         /// carry — MEASURED over the assembly before anything was written (MeshWeaver#10011). Never
         /// returned by the seeder itself: the adoption lane that ran the link check reports it.</summary>
         DeclinedUnlinkable = 10,
+
+        /// <summary>Declined because the record already carries the owner's refusal of exactly this
+        /// offer, by module version (<see cref="OwnerAlreadyRefused"/>, MeshWeaver#10087). Nothing was
+        /// uploaded or written.</summary>
+        DeclinedAlreadyRefused = 11,
     }
 
     /// <summary>
@@ -1731,7 +1736,7 @@ public static class PrebuiltAssemblySeeder
                 + "{Current}, and neither version has moved. Nothing uploaded, nothing written.",
                 nodeTypePath, ModuleVersionCompatibility.Display(moduleVersion),
                 ModuleVersionCompatibility.Display(observed.CurrentModuleVersion));
-            return Observable.Return(SeedOutcome.DeclinedStaleSources);
+            return Observable.Return(SeedOutcome.DeclinedAlreadyRefused);
         }
 
         // 🚨 #4208 — and say when the decline was DEFERRED rather than not reached. Without this
