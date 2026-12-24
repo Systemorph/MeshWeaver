@@ -633,7 +633,11 @@ public sealed class BootProgress : IDisposable
         // memory is slow, and readings must not queue up behind it. Written only when the answer CHANGES.
         memoryWatch.Disposable = Observable
             .Timer(MemoryInterval, System.Reactive.Concurrency.TaskPoolScheduler.Default)
-            .Select(_ => pool.InvokeBlocking(_ => atMemoryLimit()))
+            .Select(_ => pool.InvokeBlocking(ct =>
+            {
+                ct.ThrowIfCancellationRequested();
+                return atMemoryLimit();
+            }))
             .Concat()
             .Repeat()
             // No limit to read here, now or later: a control group's limit does not appear under a running process.
