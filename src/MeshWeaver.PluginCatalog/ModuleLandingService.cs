@@ -1314,29 +1314,31 @@ public sealed class ModuleLandingService : IDisposable
         => ReadPool.InvokeBlocking(ct =>
         {
             ValidateFileName(landing.Name, "module name");
-            foreach (var (relativePath, _) in landing.StaticAssets ?? [])
-                ValidateAssetPath(relativePath, landing.Name);
-            foreach (var (relativePath, _) in landing.NativeAssets ?? [])
-                ValidateNativePath(relativePath, landing.Name);
-            foreach (var (fileName, _) in landing.Assemblies)
-                ValidateFileName(fileName, $"assembly file of module '{landing.Name}'");
+            foreach (var asset in landing.StaticAssets)
+                ValidateAssetPath(asset.Path, landing.Name);
+            foreach (var native in landing.NativeAssets)
+                ValidateNativePath(native.Path, landing.Name);
+            foreach (var assembly in landing.Assemblies)
+                ValidateFileName(assembly.Path, $"assembly file of module '{landing.Name}'");
             var target = StagedLandingDirectory(key);
             var temporary = target + ".tmp-" + Guid.NewGuid().ToString("N")[..8];
             try
             {
-                void Write(string folder, string relativePath, byte[] bytes)
+                void Write(string folder, ModuleBundleEntry file)
                 {
                     ct.ThrowIfCancellationRequested();
-                    var path = Path.Combine([temporary, folder, .. relativePath.Split('/')]);
+                    var path = Path.Combine([temporary, folder, .. file.Path.Split('/')]);
                     Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                    File.WriteAllBytes(path, bytes);
+                    using var source = file.Open();
+                    using var destination = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+                    source.CopyTo(destination);
                 }
-                foreach (var (fileName, bytes) in landing.Assemblies)
-                    Write("a", fileName, bytes);
-                foreach (var (relativePath, bytes) in landing.StaticAssets ?? [])
-                    Write("s", relativePath, bytes);
-                foreach (var (relativePath, bytes) in landing.NativeAssets ?? [])
-                    Write("n", relativePath, bytes);
+                foreach (var file in landing.Assemblies)
+                    Write("a", file);
+                foreach (var file in landing.StaticAssets)
+                    Write("s", file);
+                foreach (var file in landing.NativeAssets)
+                    Write("n", file);
                 Directory.CreateDirectory(temporary);
                 Directory.Move(temporary, target);
                 AfterStagingSeam?.Invoke(key);
@@ -1364,8 +1366,8 @@ public sealed class ModuleLandingService : IDisposable
         });
 
     /// <summary>
-    /// The OWNER's landing of a staged module (<see cref="ModuleLandingOwner"/>): reads the staged
-    /// bytes back and lands them exactly as <see cref="LandModule"/> does — unless the module's
+    /// The OWNER's landing of a staged module (<see cref="ModuleLandingOwner"/>): opens the staged
+    /// files one at a time and lands them exactly as <see cref="LandModule"/> does — unless the module's
     /// newest event is an UNINSTALL, which refuses it (<see cref="LandUnlessUninstalled"/>). Cold;
     /// a refusal is an answer, a landing-service refusal (the link probe) faults as before.
     /// </summary>
@@ -1378,23 +1380,22 @@ public sealed class ModuleLandingService : IDisposable
                     ct.ThrowIfCancellationRequested();
                     if (!Directory.Exists(directory))
                         return null;
-                    (string, byte[])[] Files(string folder)
+                    ModuleBundleEntry[] Files(string folder)
                     {
                         var root = Path.Combine(directory, folder);
                         return Directory.Exists(root)
                             ? [.. Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
                                 .Order(StringComparer.Ordinal)
-                                // Between files: a drain stops the read at the next file, never
-                                // midway through one.
+                                // Between files: a drain stops the listing at the next one.
                                 .Select(f =>
                                 {
                                     ct.ThrowIfCancellationRequested();
-                                    return (Path.GetRelativePath(root, f).Replace('\\', '/'), File.ReadAllBytes(f));
+                                    return ModuleBundleEntry.From(
+                                        Path.GetRelativePath(root, f).Replace('\\', '/'),
+                                        new FileInfo(f).Length, () => File.OpenRead(f));
                                 })]
                             : [];
                     }
-                    var natives = Files("n");
-                    var assets = Files("s");
                     return new ModuleLandingArguments(operation.Module, Files("a"))
                     {
                         FrameworkMvid = operation.FrameworkMvid,
@@ -1402,8 +1403,8 @@ public sealed class ModuleLandingService : IDisposable
                         Version = operation.Version,
                         MinMeshVersion = operation.MinMeshVersion,
                         SourceCommit = operation.SourceCommit,
-                        StaticAssets = assets.Length > 0 ? assets : null,
-                        NativeAssets = natives.Length > 0 ? natives : null,
+                        StaticAssets = Files("s"),
+                        NativeAssets = Files("n"),
                     };
                 })
                 .SelectMany(landing => landing is null
@@ -1555,10 +1556,15 @@ public sealed class ModuleLandingService : IDisposable
                     $"Module '{name}': assembly '{assembly.Path}' has no bytes.", nameof(assemblies));
         }
         var entryDll = name + ".dll";
-        if (!assemblies.Any(a => string.Equals(a.Path, entryDll, StringComparison.OrdinalIgnoreCase)))
+        var entryFile = assemblies.FirstOrDefault(a => string.Equals(a.Path, entryDll, StringComparison.OrdinalIgnoreCase));
+        if (entryFile is null)
             throw new ArgumentException(
                 $"Module '{name}': the assembly list does not contain its entry '{entryDll}' — "
                 + "such a folder could never load.", nameof(assemblies));
+        // Read ONCE and held: the bytes the link probe below measures are the bytes that are hashed and
+        // written, wherever the entries come from.
+        var entryBytes = entryFile.ReadAllBytes();
+        assemblies = [.. assemblies.Select(a => ReferenceEquals(a, entryFile) ? ModuleBundleEntry.Of(a.Path, entryBytes) : a)];
         // 🚨 A module never bundles a platform contract (policy module-live-update-default): it
         // resolves every one from the RUNNING platform, which is what lets it update independently of
         // the platform. A bundle carrying a MeshWeaver.* assembly this platform ships is refused, by
@@ -1636,8 +1642,6 @@ public sealed class ModuleLandingService : IDisposable
 
         ModuleLinkVerdict LinkVerdict()
         {
-            var entryBytes = assemblies.First(a =>
-                string.Equals(a.Path, entryDll, StringComparison.OrdinalIgnoreCase)).ReadAllBytes();
             // The module's own closure travels WITH it, so a reference into it is not this gate's
             // question — the two were built together — UNLESS the platform carries the same
             // simple name and its copy is what binds (#4083); the probe decides which.
@@ -1666,7 +1670,17 @@ public sealed class ModuleLandingService : IDisposable
         // it should always have been, so no conflicting record is ever written. A GENUINE conflict
         // (two replicas landing different content) still derives two sets and is still reported;
         // that report is now about something that actually differs.
-        var generation = $"{name}@{GenerationIdOf(assemblies, staticAssets, nativeAssets)}";
+        // 🚨 The entries are read again when they are written (from an archive, or from files staged on a
+        // shared volume), so from here on each one carries the digest taken while the address was computed:
+        // a source that answers differently the second time fails the landing instead of putting other bytes
+        // under that address.
+        var digests = new Dictionary<ModuleBundleEntry, byte[]>(ReferenceEqualityComparer.Instance);
+        var generation = $"{name}@{GenerationIdOf(assemblies, staticAssets, nativeAssets, digests)}";
+        assemblies = Pinned(assemblies);
+        staticAssets = Pinned(staticAssets);
+        nativeAssets = Pinned(nativeAssets);
+        IReadOnlyList<ModuleBundleEntry> Pinned(IReadOnlyList<ModuleBundleEntry> files)
+            => [.. files.Select(f => f.ExpectingDigest(digests[f]))];
 
         // The head BEFORE this landing, exactly as THIS replica read it — for the report and the
         // restart signal only. 🚨 It DECIDES NOTHING any more (#4026): a decision taken against
@@ -2087,9 +2101,11 @@ public sealed class ModuleLandingService : IDisposable
     private static string GenerationIdOf(
         IReadOnlyList<ModuleBundleEntry> assemblies,
         IReadOnlyList<ModuleBundleEntry> staticAssets,
-        IReadOnlyList<ModuleBundleEntry> nativeAssets)
+        IReadOnlyList<ModuleBundleEntry> nativeAssets,
+        Dictionary<ModuleBundleEntry, byte[]>? digests = null)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var fileHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = new byte[64 * 1024];
         foreach (var (path, file) in assemblies.Concat(staticAssets).Concat(nativeAssets)
                      .Select(f => (Path: f.Path.Replace('\\', '/'), File: f))
@@ -2100,7 +2116,13 @@ public sealed class ModuleLandingService : IDisposable
             hash.AppendData(Encoding.UTF8.GetBytes($"{path}\n{file.Length}\n"));
             using var source = file.Open();
             for (int read; (read = source.Read(buffer, 0, buffer.Length)) > 0;)
+            {
                 hash.AppendData(buffer, 0, read);
+                fileHash.AppendData(buffer, 0, read);
+            }
+            var digest = fileHash.GetHashAndReset();
+            if (digests is not null)
+                digests[file] = digest;
         }
         return Convert.ToHexStringLower(hash.GetHashAndReset())[..16];
     }
