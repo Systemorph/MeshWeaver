@@ -630,9 +630,7 @@ public static class EditorExtensions
         // caption on this path, so the section paints its own.
         if (propertyInfo.GetCustomAttribute<MeshNodeCollectionAttribute>() != null && dataId is { } formDataId)
         {
-            var isEditable = propertyInfo.GetCustomAttribute<EditableAttribute>()?.AllowEdit != false
-                             && !propertyInfo.HasAttribute<KeyAttribute>();
-            return editor.WithView((host, _) => BuildCollectionSection(host, propertyInfo, formDataId, isEditable));
+            return editor.WithView((host, _) => BuildCollectionSection(host, propertyInfo, formDataId, AllowsEditing(propertyInfo)));
         }
 
         // TODO V10: Need so see if we can at least return some readonly display (20.09.2024, Roland Bürgi)
@@ -780,9 +778,7 @@ public static class EditorExtensions
         // The property skin paints the caption, so the section does not paint it a second time.
         if (propertyInfo.GetCustomAttribute<MeshNodeCollectionAttribute>() != null && dataId is { } formDataId)
         {
-            var isEditable = propertyInfo.GetCustomAttribute<EditableAttribute>()?.AllowEdit != false
-                             && !propertyInfo.HasAttribute<KeyAttribute>();
-            return editor.WithView(Described((host, _) => BuildCollectionSection(host, propertyInfo, formDataId, isEditable, showCaption: false)), skinConfiguration);
+            return editor.WithView(Described((host, _) => BuildCollectionSection(host, propertyInfo, formDataId, AllowsEditing(propertyInfo), showCaption: false)), skinConfiguration);
         }
 
         // TODO V10: Need so see if we can at least return some readonly display (20.09.2024, Roland Bürgi)
@@ -1190,9 +1186,7 @@ public static class EditorExtensions
             .StartWithInline(!isToggleable) // matches the seed at line above; read-only when toggleable
             .DistinctUntilChanged();
 
-        var isEditable = canEdit &&
-                         property.GetCustomAttribute<EditableAttribute>()?.AllowEdit != false &&
-                         !property.HasAttribute<KeyAttribute>();
+        var isEditable = canEdit && AllowsEditing(property);
 
         // Handle MeshNodeCollectionAttribute - full width inline collection view
         if (property.GetCustomAttribute<MeshNodeCollectionAttribute>() != null)
@@ -1266,6 +1260,14 @@ public static class EditorExtensions
     /// </summary>
     private static string AmbientViewerLocale(IServiceProvider serviceProvider)
         => serviceProvider.GetService<AccessService>().ViewerLocale();
+
+    /// <summary>
+    /// Whether the property's own declaration lets it be edited: no <c>[Editable(false)]</c>, no
+    /// <c>[Key]</c>. One rule for the node content editor, the Edit macro and the toolbar (#9327).
+    /// </summary>
+    private static bool AllowsEditing(PropertyInfo property)
+        => property.GetCustomAttribute<EditableAttribute>()?.AllowEdit != false
+           && !property.HasAttribute<KeyAttribute>();
 
     private static string GetToggleableDisplayName(PropertyInfo property, LayoutAreaHost host)
     {
@@ -2002,8 +2004,9 @@ public static class EditorExtensions
         var index = 0;
         foreach (var item in arr.EnumerateArray())
         {
-            var label = GetCollectionItemLabel(item);
-            var isDenied = item.TryGetProperty("denied", out var d) && d.GetBoolean();
+            var label = GetCollectionItemLabel(item) ?? host.Localize("ui.empty");
+            var isDenied = item.ValueKind == JsonValueKind.Object
+                           && item.TryGetProperty("denied", out var d) && d.ValueKind == JsonValueKind.True;
             var capturedIndex = index;
 
             // A collection item is a neutral badge; a denied one is struck through.
@@ -2019,6 +2022,8 @@ public static class EditorExtensions
                     .WithStyle("display: inline-flex; align-items: center; gap: 0;")
                     .WithView(chip)
                     .WithView(Controls.Button("×")
+                        // The glyph is all a reader sees; the label is the button's tooltip and accessible name.
+                        .WithLabel(host.Localize("common.remove"))
                         .WithAppearance(Appearance.Stealth)
                         .WithStyle("min-width: 18px; padding: 0 2px; height: 20px; font-size: 14px; line-height: 1;")
                         .WithReactiveClickAction(ctx =>
@@ -2039,8 +2044,14 @@ public static class EditorExtensions
         return chipStack;
     }
 
-    private static string GetCollectionItemLabel(JsonElement item)
+    /// <summary>The text of a collection item: a bare node path is its own label; null when there is none.</summary>
+    private static string? GetCollectionItemLabel(JsonElement item)
     {
+        if (item.ValueKind == JsonValueKind.String)
+            return item.GetString() is { Length: > 0 } path ? path : null;
+        if (item.ValueKind != JsonValueKind.Object)
+            return null;
+
         // Try common property names for the display label
         foreach (var name in new[] { "role", "group", "name", "id", "value" })
         {
@@ -2051,8 +2062,8 @@ public static class EditorExtensions
                     return str;
             }
         }
-        // Don't show raw JSON — show a placeholder
-        return "(empty)";
+        // Don't show raw JSON — the caller shows a placeholder
+        return null;
     }
 
     /// <summary>
@@ -2098,6 +2109,9 @@ public static class EditorExtensions
         var nodeNamespace = ctx.Hub.Address.ToString();
         var queries = MeshNodeCollectionAttribute.ResolveQueries(collectionAttr.Queries, nodeNamespace, nodeNamespace);
 
+        // The field's own caption, in the viewer's language, names the picker and the dialog.
+        var caption = GetToggleableDisplayName(property, ctx.Host);
+
         // Determine the element type and its key property name (first string property)
         var elementType = GetCollectionElementType(property);
         var keyPropName = GetCollectionKeyPropertyName(elementType);
@@ -2106,7 +2120,7 @@ public static class EditorExtensions
             .WithView(new MeshNodePickerControl(new JsonPointerReference("selectedItem"))
             {
                 Queries = queries,
-                Label = property.Name.Wordify(),
+                Label = caption,
                 Required = true,
                 DataContext = LayoutAreaReference.GetDataPointer(formId)
             });
@@ -2142,7 +2156,7 @@ public static class EditorExtensions
                     return Task.CompletedTask;
                 }));
 
-        var dialog = Controls.Dialog(formContent, $"Add {property.Name.Wordify()}")
+        var dialog = Controls.Dialog(formContent, $"{ctx.Host.Localize("ui.add")}: {caption}")
             .WithSize("M")
             .WithActions(actions);
 
@@ -2174,8 +2188,13 @@ public static class EditorExtensions
             }
 
             // Build the new item JSON
-            System.Text.Json.Nodes.JsonObject newItem;
-            if (elementType != null)
+            System.Text.Json.Nodes.JsonNode? newItem;
+            if (elementType == typeof(string))
+            {
+                // A list of bare node paths: the item IS the path.
+                newItem = System.Text.Json.Nodes.JsonValue.Create(selectedValue);
+            }
+            else if (elementType != null)
             {
                 // Create a default instance and set the key property
                 var instance = Activator.CreateInstance(elementType)!;
@@ -2184,8 +2203,9 @@ public static class EditorExtensions
                     var prop = elementType.GetProperty(keyPropName);
                     prop?.SetValue(instance, selectedValue);
                 }
-                var serialized = JsonSerializer.Serialize(instance);
-                newItem = System.Text.Json.Nodes.JsonNode.Parse(serialized)!.AsObject();
+                // The hub's own options: the item must carry the same member names (camelCase) as the
+                // items already in the list, or the chip finds no label to show.
+                newItem = JsonSerializer.SerializeToNode(instance, elementType, host.Hub.JsonSerializerOptions);
             }
             else
             {

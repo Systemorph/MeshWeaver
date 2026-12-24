@@ -101,6 +101,43 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
     private UiControl? CollectionToolbar(LayoutAreaHost host, RenderingContext ctx) =>
         host.Toolbar(new TeamRequest { Members = [new TeamMember { Name = "first" }] }, t => Controls.Markdown($"{t.Members.Count}"));
 
+    /// <summary>The members as bare node PATHS - the shape Doc/GUI/Attributes shows - under a declared caption.</summary>
+    public record PathTeamRequest
+    {
+        [Display(Name = "Crew")]
+        [MeshNodeCollection("nodeType:User")]
+        public IReadOnlyList<string> MemberPaths { get; init; } = ["User/first"];
+    }
+
+    private UiControl? PathCollectionEditor(LayoutAreaHost host, RenderingContext ctx) =>
+        Opened(host).Edit(new PathTeamRequest(), t => Controls.Markdown(string.Join(",", t.MemberPaths)));
+
+    private UiControl? CollectionRoundTripEditor(LayoutAreaHost host, RenderingContext ctx) =>
+        Opened(host).Edit(new TeamRequest(), t => Controls.Markdown(string.Join(",", t.Members.Select(m => m.Name))));
+
+    /// <summary>The owner's side of the area under test: a click must find the picked value there.</summary>
+    private readonly System.Reactive.Subjects.ReplaySubject<LayoutAreaHost> opened = new(1);
+
+    private LayoutAreaHost Opened(LayoutAreaHost host)
+    {
+        opened.OnNext(host);
+        return host;
+    }
+
+    /// <summary>A collection the reader may not change.</summary>
+    public record ReadOnlyTeamRequest
+    {
+        [Editable(false)]
+        [MeshNodeCollection("nodeType:User")]
+        public IReadOnlyList<TeamMember> Members { get; init; } = [new TeamMember { Name = "first" }];
+    }
+
+    private UiControl? ReadOnlyCollectionEditor(LayoutAreaHost host, RenderingContext ctx) =>
+        host.Edit(new ReadOnlyTeamRequest(), t => Controls.Markdown($"{t.Members.Count}"));
+
+    private UiControl? ReadOnlyCollectionToolbar(LayoutAreaHost host, RenderingContext ctx) =>
+        host.Toolbar(new ReadOnlyTeamRequest(), t => Controls.Markdown($"{t.Members.Count}"));
+
     private record MyDimension([property: Key] int Code, string DisplayName) : INamed;
     private UiControl? EditorWithoutResult(LayoutAreaHost host, RenderingContext ctx) =>
         host.Hub.Edit(new Calculator(), "calc");
@@ -358,6 +395,113 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
         // Bound to any other id the items would never render.
         parts.OfType<StackControl>().Should().ContainSingle("the items of the edited record are listed")
             .Which.Areas.Should().ContainSingle("the edited record has one member");
+    }
+
+    /// <summary>
+    /// MeshWeaver#9327: "+ Add" and "x" work in the Edit macro's form. The picked node is listed under its
+    /// path (never as "(empty)"), reaches the edited record, and removing it takes it out again.
+    /// </summary>
+    [Fact]
+    public Task MeshNodeCollectionProperty_InTheEditMacro_AddsAndRemovesRecords()
+        => AddThenRemove(nameof(CollectionRoundTripEditor), "members", "Members", before: []);
+
+    /// <summary>The same round trip for a list of bare node paths, which has no property to read a label from.</summary>
+    [Fact]
+    public Task MeshNodeCollectionProperty_InTheEditMacro_AddsAndRemovesPaths()
+        => AddThenRemove(nameof(PathCollectionEditor), "memberPaths", "Crew", before: ["User/first"]);
+
+    private async Task AddThenRemove(string view, string property, string caption, string[] before)
+    {
+        const string picked = "User/second";
+        var client = GetClient();
+        var area = client.GetWorkspace().GetRemoteStream<JsonElement, LayoutAreaReference>(
+            CreateHostAddress(), new LayoutAreaReference(view));
+        var stack = (StackControl)await Rendered(area, view, c => c is StackControl);
+        var editor = (EditorControl)await Rendered(area, stack.Areas.First().Area.ToString()!, c => c is EditorControl);
+        var result = stack.Areas.Last().Area.ToString()!;
+        var field = editor.Areas.Single(a => Equals(a.Skins.OfType<PropertySkin>().Single().Name, property));
+        var section = (StackControl)await Rendered(area, field.Area.ToString()!, c => c is StackControl);
+        var items = section.Areas.First().Area.ToString()!;
+        (await ChipLabels(area, items, before.Length)).Should().Equal(before);
+
+        // "+ Add" opens the picker dialog, captioned with the field's own caption.
+        await Click(client, area, section.Areas.Last().Area.ToString()!);
+        var dialog = (DialogControl)await Rendered(area, DialogControl.DialogArea, c => c is DialogControl);
+        dialog.Title.Should().Be($"Add: {caption}");
+        var pickerArea = await FindArea(area, DialogControl.DialogArea, c => c is MeshNodePickerControl);
+        var picker = (MeshNodePickerControl)await Rendered(area, pickerArea, c => c is MeshNodePickerControl);
+        picker.Label.Should().Be(caption);
+        area.UpdatePointer(picked, picker.DataContext!, (JsonPointerReference)picker.Data!);
+        // The pick travels to the owner as its own message; the click below reads it there.
+        var owner = await opened.Should().Within(10.Seconds()).Emit("the host rendered the area");
+        var formId = JsonSerializer.Deserialize<string>(picker.DataContext![LayoutAreaReference.GetDataPointer("").IndexOf('"')..])!;
+        await owner.Stream.GetDataStream<JsonElement>(formId).Should().Within(10.Seconds())
+            .Match(form => form.GetProperty("selectedItem").GetString() == picked, "the pick reached the owner");
+        await Click(client, area, await FindArea(area, DialogControl.DialogArea, c => c is ButtonControl { Data: "Add" }));
+
+        string[] after = [.. before, picked];
+        await Rendered(area, result, c => c is MarkdownControl { Markdown: string text } && text == string.Join(",", after));
+        (await ChipLabels(area, items, after.Length)).Should().Equal(after);
+
+        // The last chip's "x" takes the item out of the edited record again.
+        var chips = (StackControl)await Rendered(area, items, c => c is StackControl s && s.Areas.Count == after.Length);
+        var chip = (StackControl)await Rendered(area, chips.Areas.Last().Area.ToString()!, c => c is StackControl);
+        var removeArea = chip.Areas.Last().Area.ToString()!;
+        ((ButtonControl)await Rendered(area, removeArea, c => c is ButtonControl)).Label
+            .Should().Be("Remove", "a glyph-only button needs a name");
+        await Click(client, area, removeArea);
+        await Rendered(area, result, c => c is MarkdownControl { Markdown: string text } && text == string.Join(",", before));
+    }
+
+    /// <summary>MeshWeaver#9327: a collection that may not be edited lists its items with neither "x" nor "+ Add".</summary>
+    [Theory]
+    [InlineData(nameof(ReadOnlyCollectionEditor))]
+    [InlineData(nameof(ReadOnlyCollectionToolbar))]
+    public async Task MeshNodeCollectionProperty_NotEditable_OffersNoAddAndNoRemove(string view)
+    {
+        var area = GetClient().GetWorkspace().GetRemoteStream<JsonElement, LayoutAreaReference>(
+            CreateHostAddress(), new LayoutAreaReference(view));
+        var stack = (StackControl)await Rendered(area, view, c => c is StackControl);
+        var form = (IContainerControl)await Rendered(area, stack.Areas.First().Area.ToString()!, c => c is IContainerControl);
+        var section = (StackControl)await Rendered(area, form.Areas.Single().Area.ToString()!, c => c is StackControl);
+        // The items are the last part: no "+ Add" follows them, and each item is the bare badge.
+        var chips = (StackControl)await Rendered(area, section.Areas.Last().Area.ToString()!, c => c is StackControl);
+        await Rendered(area, chips.Areas.Single().Area.ToString()!, c => c is BadgeControl { Data: "first" });
+    }
+
+    private static async Task<UiControl> Rendered(
+        ISynchronizationStream<JsonElement> area, string name, Func<UiControl?, bool> match)
+        => (await area.GetControlStream(name).Should().Within(10.Seconds()).Match(c => match(c)))!;
+
+    private static async Task Click(IMessageHub client, ISynchronizationStream<JsonElement> area, string button)
+        => await client.Observe<UserActionAccepted>(
+                new ClickedEvent(button, area.StreamId), o => o.WithTarget(CreateHostAddress()))
+            .Should().Within(10.Seconds()).Emit("the click is accepted");
+
+    private static async Task<string[]> ChipLabels(ISynchronizationStream<JsonElement> area, string items, int count)
+    {
+        if (count == 0)
+            return [];
+        var chips = (StackControl)await Rendered(area, items, c => c is StackControl s && s.Areas.Count == count);
+        return await Task.WhenAll(chips.Areas.Select(async chip =>
+        {
+            var row = (StackControl)await Rendered(area, chip.Area.ToString()!, c => c is StackControl);
+            return ((BadgeControl)await Rendered(area, row.Areas.First().Area.ToString()!, c => c is BadgeControl)).Data.ToString()!;
+        }));
+    }
+
+    /// <summary>The first area below <paramref name="root"/> whose control matches; a dialog's parts are found by what they are.</summary>
+    private static async Task<string> FindArea(
+        ISynchronizationStream<JsonElement> area, string root, Func<UiControl, bool> match)
+    {
+        var found = await area.Select(change => change.Value.TryGetProperty(LayoutAreaReference.Areas, out var areas)
+                ? areas.EnumerateObject().Select(a => JsonSerializer.Deserialize<string>(a.Name)!)
+                    .Where(a => a.StartsWith(root + "/", StringComparison.Ordinal)).ToArray()
+                : [])
+            .SelectMany(names => names.ToObservable()
+                .SelectMany(name => area.GetControlStream(name).Take(1).Where(c => c is not null && match(c)).Select(_ => name)))
+            .Should().Within(10.Seconds()).Emit($"a matching control is rendered under {root}");
+        return found;
     }
 
     /// <summary>The UNSKINNED dispatch (the toolbar) renders the same row, with the field painting its own caption.</summary>
@@ -708,6 +852,10 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
             .WithView(nameof(ContentItemToolbar), ContentItemToolbar)
             .WithView(nameof(CollectionEditor), CollectionEditor)
             .WithView(nameof(CollectionToolbar), CollectionToolbar)
+            .WithView(nameof(CollectionRoundTripEditor), CollectionRoundTripEditor)
+            .WithView(nameof(PathCollectionEditor), PathCollectionEditor)
+            .WithView(nameof(ReadOnlyCollectionEditor), ReadOnlyCollectionEditor)
+            .WithView(nameof(ReadOnlyCollectionToolbar), ReadOnlyCollectionToolbar)
         ).AddData(data => data
             .AddSource(source =>
                 source.WithType<MyDimension>(type => type.WithInitialData(Dimensions))));
