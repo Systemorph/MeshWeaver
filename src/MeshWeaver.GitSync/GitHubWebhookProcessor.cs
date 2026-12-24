@@ -54,6 +54,10 @@ namespace MeshWeaver.GitSync;
 /// <c>after</c>, and the fallback reconcile (<see cref="ReconcileBranches"/>) names the head it
 /// resolved. Only a person's button resolves the branch at fetch time.</para>
 ///
+/// <para>🚨 <b>…and never an OLDER one than the Space holds.</b> A delivery can arrive long after its
+/// push; one whose commit the Space already contains is skipped, and one that cannot be ordered is
+/// replaced by the branch's current head (<see cref="TriggerSyncOnPush"/>).</para>
+///
 /// <para><b>A lost delivery self-repairs.</b> GitHub does not redeliver a webhook on its own, so a
 /// periodic reconcile (<see cref="GitSyncBranchReconcileService"/>) resolves each configured
 /// branch's head with one cheap ref lookup and imports where a source is not on it.</para>
@@ -209,7 +213,10 @@ public sealed class GitHubWebhookProcessor
     /// <param name="ChangedPaths">The union of paths the push touched, or null when unknown.</param>
     /// <param name="HeadSha">The commit the branch points at AFTER the push (<c>after</c>) — the one
     /// commit a push-triggered import may land on. Empty when the payload carried none.</param>
-    internal sealed record PushEvent(string Branch, IReadOnlyList<string>? ChangedPaths, string HeadSha = "");
+    /// <param name="Forced">True for a force push: the branch was rewritten, so an older commit can be
+    /// the branch's new head.</param>
+    internal sealed record PushEvent(
+        string Branch, IReadOnlyList<string>? ChangedPaths, string HeadSha = "", bool Forced = false);
 
     /// <summary>A Space sync source to update: the Space path, the source id (null = primary),
     /// and the user whose GitHub credential authenticates the pull — the sync config's CREATOR
@@ -235,7 +242,11 @@ public sealed class GitHubWebhookProcessor
     /// reads — called that commit "the built commit".</param>
     internal sealed record BuildImport(
         PushTarget Target, string Commit, bool LandsOnSeal, string Reason,
-        ImmutableList<LogMessage> Notice);
+        ImmutableList<LogMessage> Notice)
+    {
+        /// <summary>The source's sync config as the selection read it — what the push order is judged on.</summary>
+        internal GitHubSyncConfig? Config { get; init; }
+    }
 
     /// <summary>
     /// Parses a <c>push</c> payload. False for non-branch refs (tag pushes) and branch
@@ -267,7 +278,8 @@ public sealed class GitHubWebhookProcessor
             var size = GetInt(payload, "size");
             changed = size > commitCount ? null : set.ToList();
         }
-        push = new PushEvent(@ref[headsPrefix.Length..], changed, GetString(payload, "after") ?? "");
+        push = new PushEvent(@ref[headsPrefix.Length..], changed, GetString(payload, "after") ?? "",
+            Forced: payload.TryGetProperty("forced", out var forced) && forced.ValueKind == JsonValueKind.True);
         return true;
 
         static string? Self(JsonElement el)
@@ -311,7 +323,7 @@ public sealed class GitHubWebhookProcessor
                 repoUrl);
             return Observable.Return(0);
         }
-        return TriggerSyncAtCommit(target, push.Branch, push.HeadSha, SyncTrigger.Push)
+        return TriggerSyncOnPush(target, push)
             .Catch((Exception ex) =>
             {
                 // A failed trigger must not fail the delivery: a non-2xx makes GitHub redeliver, and
@@ -323,6 +335,118 @@ public sealed class GitHubWebhookProcessor
                 return Observable.Return(0);
             });
     }
+
+    /// <summary>
+    /// 🚨 <b>A push never takes a Space back</b> (<c>Doc/Architecture/SourcesSyncOnPush</c>, "A late
+    /// delivery"). A delivery says when a push HAPPENED, not when it arrives: a stored or redelivered
+    /// one can arrive days late, and importing it at its own commit replaces everything that landed
+    /// since. So each selected source is judged against the commit it already holds:
+    /// <list type="bullet">
+    ///   <item>the pushed commit CONTAINS it — or the source holds nothing yet — import as pushed;</item>
+    ///   <item>it contains the pushed commit — nothing to import, and the log says so;</item>
+    ///   <item>neither can be shown (a force push, a diverged history, a source whose configuration
+    ///     changed since its last attempt, a failed comparison) — the delivery is replaced by the branch's
+    ///     CURRENT head for every source of the repository, which is right whatever the order was.</item>
+    /// </list>
+    /// A revert is a new commit on top, so it passes as any other push.
+    /// </summary>
+    /// <param name="repo">The repository.</param>
+    /// <param name="push">The parsed push; its <c>HeadSha</c> is a full commit id.</param>
+    /// <returns>The number of imports triggered.</returns>
+    private IObservable<int> TriggerSyncOnPush(RepoIdentity repo, PushEvent push)
+        => MatchingSyncTargets(repo, push.Branch, push.HeadSha, SyncTrigger.Push).SelectMany(targets =>
+        {
+            if (targets.Count == 0)
+                return Observable.Return(Import(repo, push.Branch, push.HeadSha, SyncTrigger.Push, targets));
+            var sync = hub.ServiceProvider.GetRequiredService<GitHubSyncService>();
+            // Sources that hold the same commit get the same answer, so each is asked for once.
+            return targets
+                .GroupBy(t => (Held: HeldCommit(t), t.Target.UserId))
+                .Select(group => OrderOf(sync, push, group.Key.Held, group.First())
+                    .Select(order => (Order: order, Targets: group.ToImmutableList())))
+                .MergeBounded(4)
+                .ToList()
+                .SelectMany(judged =>
+                {
+                    if (judged.FirstOrDefault(j => j.Order == PushOrder.Unknown) is { Targets: { } unordered })
+                        return ImportBranchHead(sync, repo, push, unordered[0]);
+                    foreach (var older in judged.Where(j => j.Order == PushOrder.Older).SelectMany(j => j.Targets))
+                        logger?.LogInformation(
+                            "GitSync push of {Repo}@{Branch} ({Sha}) is OLDER than {Held}, which {Space} already "
+                            + "holds — a late delivery; not importing it, the source stays where it is.",
+                            repo, push.Branch, push.HeadSha, HeldCommit(older), older.Target.SpacePath);
+                    return Observable.Return(Import(repo, push.Branch, push.HeadSha, SyncTrigger.Push,
+                        [.. judged.Where(j => j.Order == PushOrder.Newer).SelectMany(j => j.Targets)]));
+                });
+        });
+
+    /// <summary>How a pushed commit relates to the one a source holds.</summary>
+    private enum PushOrder
+    {
+        /// <summary>The pushed commit contains the held one, or the source holds none.</summary>
+        Newer,
+
+        /// <summary>The held commit contains the pushed one.</summary>
+        Older,
+
+        /// <summary>Neither could be shown.</summary>
+        Unknown,
+    }
+
+    /// <summary>The newest commit a source has taken: the last one it ATTEMPTED — a declined or failed
+    /// attempt at a newer commit still means the older one is out of date — else the one it holds.</summary>
+    private static string? HeldCommit(BuildImport import)
+        => IsCommitSha(import.Config?.LastAttemptedCommitSha) ? import.Config!.LastAttemptedCommitSha
+            : IsCommitSha(import.Config?.ContentCommitSha) ? import.Config!.ContentCommitSha
+            : null;
+
+    private IObservable<PushOrder> OrderOf(GitHubSyncService sync, PushEvent push, string? held, BuildImport import)
+    {
+        if (held is null)
+            return Observable.Return(PushOrder.Newer);
+        if (push.Forced || GitHubSyncService.AttemptedUnderAnotherConfig(import.Config!))
+            return Observable.Return(PushOrder.Unknown);
+        var url = import.Config!.RepositoryUrl!;
+        var userId = import.Target.UserId;
+        var accessService = hub.ServiceProvider.GetRequiredService<AccessService>();
+        IObservable<bool> Contains(string ancestor, string descendant) => accessService
+            .RunAsSystem(() => sync.IsAncestor(url, ancestor, descendant, userId))
+            .Take(1)
+            .DefaultIfEmpty(false)
+            .Catch((Exception ex) =>
+            {
+                logger?.LogWarning(ex, "GitSync push: comparing {Ancestor} with {Descendant} in {Repo} failed.",
+                    ancestor, descendant, url);
+                return Observable.Return(false);
+            });
+        return Contains(held, push.HeadSha).SelectMany(newer => newer
+            ? Observable.Return(PushOrder.Newer)
+            : Contains(push.HeadSha, held).Select(older => older ? PushOrder.Older : PushOrder.Unknown));
+    }
+
+    /// <summary>The push whose order could not be shown, replaced by the branch's current head. A head
+    /// that cannot be resolved imports NOTHING: the branch reconcile asks again.</summary>
+    private IObservable<int> ImportBranchHead(
+        GitHubSyncService sync, RepoIdentity repo, PushEvent push, BuildImport unordered)
+        => hub.ServiceProvider.GetRequiredService<AccessService>()
+            .RunAsSystem(() => sync.GetBranchHead(
+                unordered.Config!.RepositoryUrl!, push.Branch, unordered.Target.UserId))
+            .Take(1)
+            .SelectMany(head =>
+            {
+                if (!IsCommitSha(head))
+                {
+                    logger?.LogWarning(
+                        "GitSync push of {Repo}@{Branch} ({Sha}): the branch resolved to '{Head}', which is not "
+                        + "a commit sha — not importing.", repo, push.Branch, push.HeadSha, head);
+                    return Observable.Return(0);
+                }
+                logger?.LogInformation(
+                    "GitSync push of {Repo}@{Branch} ({Sha}) could not be ordered against {Held}, which {Space} "
+                    + "holds — importing the branch's current head {Head} instead.",
+                    repo, push.Branch, push.HeadSha, HeldCommit(unordered), unordered.Target.SpacePath, head);
+                return TriggerSyncAtCommit(repo, push.Branch, head, SyncTrigger.Push);
+            });
 
     /// <summary>
     /// What started an unattended import — log copy and the activity title. OPEN string constants
@@ -364,56 +488,62 @@ public sealed class GitHubWebhookProcessor
     /// </summary>
     /// <param name="repo">The repository the trigger is for.</param>
     /// <param name="branch">The branch it names — a source configured for another branch is skipped.</param>
-    /// <param name="commit">The commit to import at.</param>
+    /// <param name="commit">The commit to import at — a branch HEAD the caller resolved. A pushed commit
+    /// goes through <see cref="TriggerSyncOnPush"/>, which first checks that it is not an old one.</param>
     /// <param name="trigger">A <see cref="SyncTrigger"/> value — log copy.</param>
     /// <returns>The number of imports triggered.</returns>
     internal IObservable<int> TriggerSyncAtCommit(RepoIdentity repo, string branch, string commit, string trigger)
-        => MatchingSyncTargets(repo, branch, commit, trigger).Select(targets =>
+        => MatchingSyncTargets(repo, branch, commit, trigger)
+            .Select(targets => Import(repo, branch, commit, trigger, targets));
+
+    /// <summary>Starts the import of every selected source, each its own activity, and returns how many.</summary>
+    private int Import(
+        RepoIdentity repo, string branch, string commit, string trigger, IReadOnlyList<BuildImport> targets)
+    {
+        if (targets.Count == 0)
         {
-            if (targets.Count == 0)
-            {
-                // "No source NEEDS updating" (already at this commit, wrong branch, export-only) is a
-                // NORMAL outcome and stays at Information. "No source TARGETS this repository at all"
-                // is a different animal and is reported at Warning by ConfigsTargeting — the two must
-                // not read alike, which is exactly how #1856 hid for four days.
-                logger?.LogInformation(
-                    "GitSync {Trigger} of {Repo}@{Branch} ({Sha}) matched no sync source that needs updating.",
-                    trigger, repo, branch, commit);
-                return 0;
-            }
+            // "No source NEEDS updating" (already at this commit, wrong branch, export-only) is a
+            // NORMAL outcome and stays at Information. "No source TARGETS this repository at all"
+            // is a different animal and is reported at Warning by ConfigsTargeting — the two must
+            // not read alike, which is exactly how #1856 hid for four days.
             logger?.LogInformation(
-                "GitSync {Trigger} of {Repo}@{Branch} ({Sha}) → importing {Count} sync source(s) AT THAT COMMIT.",
-                trigger, repo, branch, commit, targets.Count);
-            var accessService = hub.ServiceProvider.GetRequiredService<AccessService>();
-            foreach (var target in targets)
-            {
-                var t = target.Target;
-                var landing = target.Commit;
-                // 🚨 RunAsSystem, never `Observable.Using(() => ImpersonateAsSystem(), …)` — #1790.
-                // Rx disposes a Using's resource on whichever thread the INNER observable
-                // terminates on, so the subscribing thread stays latched as system-security while
-                // the restore lands somewhere else entirely. RunAsSystem opens the scope, composes
-                // AND subscribes the work inside it, and leaves it on the same thread.
-                // 🚨 OWNED UNTIL THE IoPool DRAIN (MeshWeaver#8510). This import is fire-and-forget: its
-                // only owner used to be nobody, so a silo stop that cancelled the pools mid-import (or
-                // after its activity finished but before the no-op cleanup returned) found it still
-                // attached and logged "pool 'Layout' was cancelled with N subscription(s) still attached"
-                // at Error on every such stop. The handle is released when the import concludes.
-                hub.SubscribeOwnedUntilIoDrain(
-                    accessService.RunAsSystem(
-                        // 🚨 A COMMIT, NOT "latest" — see the remarks.
-                        () => hub.UpdateToPushedCommitFromGitHub(
-                            t.SpacePath, t.UserId, landing, trigger, sourceId: t.SourceId)),
-                    "GitHubWebhookProcessor.TriggerSyncAtCommit",
-                        activity => logger?.LogInformation(
-                            "GitSync {Trigger} import of {Space} at {Sha} completed ({Activity}).",
-                            trigger, t.SpacePath, landing, activity),
-                        exception => logger?.LogWarning(exception,
-                            "GitSync {Trigger} import of {Space} at {Sha} (source {Source}) failed.",
-                            trigger, t.SpacePath, landing, t.SourceId ?? "(primary)"));
-            }
-            return targets.Count;
-        });
+                "GitSync {Trigger} of {Repo}@{Branch} ({Sha}) matched no sync source that needs updating.",
+                trigger, repo, branch, commit);
+            return 0;
+        }
+        logger?.LogInformation(
+            "GitSync {Trigger} of {Repo}@{Branch} ({Sha}) → importing {Count} sync source(s) AT THAT COMMIT.",
+            trigger, repo, branch, commit, targets.Count);
+        var accessService = hub.ServiceProvider.GetRequiredService<AccessService>();
+        foreach (var target in targets)
+        {
+            var t = target.Target;
+            var landing = target.Commit;
+            // 🚨 RunAsSystem, never `Observable.Using(() => ImpersonateAsSystem(), …)` — #1790.
+            // Rx disposes a Using's resource on whichever thread the INNER observable
+            // terminates on, so the subscribing thread stays latched as system-security while
+            // the restore lands somewhere else entirely. RunAsSystem opens the scope, composes
+            // AND subscribes the work inside it, and leaves it on the same thread.
+            // 🚨 OWNED UNTIL THE IoPool DRAIN (MeshWeaver#8510). This import is fire-and-forget: its
+            // only owner used to be nobody, so a silo stop that cancelled the pools mid-import (or
+            // after its activity finished but before the no-op cleanup returned) found it still
+            // attached and logged "pool 'Layout' was cancelled with N subscription(s) still attached"
+            // at Error on every such stop. The handle is released when the import concludes.
+            hub.SubscribeOwnedUntilIoDrain(
+                accessService.RunAsSystem(
+                    // 🚨 A COMMIT, NOT "latest" — see the remarks.
+                    () => hub.UpdateToPushedCommitFromGitHub(
+                        t.SpacePath, t.UserId, landing, trigger, sourceId: t.SourceId)),
+                "GitHubWebhookProcessor.TriggerSyncAtCommit",
+                    activity => logger?.LogInformation(
+                        "GitSync {Trigger} import of {Space} at {Sha} completed ({Activity}).",
+                        trigger, t.SpacePath, landing, activity),
+                    exception => logger?.LogWarning(exception,
+                        "GitSync {Trigger} import of {Space} at {Sha} (source {Source}) failed.",
+                        trigger, t.SpacePath, landing, t.SourceId ?? "(primary)"));
+        }
+        return targets.Count;
+    }
 
     /// <summary>
     /// 🚨 <b>The self-repair for a lost push delivery</b> (policy <c>sources-sync-on-push</c>).
@@ -650,7 +780,7 @@ public sealed class GitHubWebhookProcessor
                         continue;
                     }
                     picked.Add(new BuildImport(
-                        pushTarget, plan.Commit!, plan.Redirected, plan.Reason, plan.Notice));
+                        pushTarget, plan.Commit!, plan.Redirected, plan.Reason, plan.Notice) { Config = cfg });
                 }
 
                 var targets = (IReadOnlyList<BuildImport>)picked
