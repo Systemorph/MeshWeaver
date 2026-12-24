@@ -2956,6 +2956,22 @@ printf %s "$http"; exit "$rc"
     case("...but never read as a hand-over: red after four attempts", got[0] == 1 and got[2] == 4, str(got))
     got = announce_run((0, "401", ""))
     case("announcement: a refused signature is red at once, never retried", got[0] == 1 and got[2] == 1, str(got))
+    # The lanes that POST to an inbox INLINE keep a complete answer too: it turned a green main run red (MeshWeaver#10052).
+    for lane, expected in (("main-cd.yml", 2), ("node-repo-ci-failure.yml", 1), ("node-repo-publish-bake.yml", 1)):
+        lane_text = (root / ".github/workflows" / lane).read_text()
+        posts = re.findall(r'curl -sS -o (\S+) -w [^\n]*\\\n(?:[^\n]*\\\n)*[^\n]*X-Hub-Signature-256(?:[^\n]*\\\n)*[^\n]*\) (\|\| [^#\n]*)', lane_text)
+        case(f"{lane}: every inline signed POST is found", len(posts) == expected, str(posts))
+        for target, fallback in posts:
+            seen = []
+            for text in (accepted, accepted[:-1], "", None):
+                with tempfile.TemporaryDirectory() as tmp:
+                    if text is not None:
+                        (Path(tmp) / "answer").write_text(text)
+                    ran = subprocess.run(["bash", "-euo", "pipefail", "-c", f"code=200; false {fallback.replace(target, 'answer')}; echo $code"],
+                                         capture_output=True, text=True, cwd=tmp)
+                    seen.append(ran.stdout.strip())
+            case(f"{lane}: a complete answer on a hung connection keeps its code; a cut, empty or missing one is 000",
+                 seen == ["200", "000", "000", "000"], str(seen))
     case("...and the shipped control-first hands the build over (no handover problem on main-cd.yml)",
          not any("hands the build" in p or "handover" in p for p in separation_problems(workflow_text)),
          str(separation_problems(workflow_text)))
