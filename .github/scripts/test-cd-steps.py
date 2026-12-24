@@ -2916,6 +2916,46 @@ def main() -> int:
         want = "sha256=" + hmac.new(sig_secret.encode(), sig_body.encode(), hashlib.sha256).hexdigest()
         case("...and that line signs exactly the X-Hub-Signature-256 the inbox verifies",
              proc.returncode == 0 and proc.stdout == want, f"rc={proc.returncode} got={proc.stdout!r} want={want!r} {proc.stderr}")
+    # EXECUTED against a stub curl: what the script reads out of an answer (MeshWeaver#10052).
+    accepted = '{"status":"accepted","signature":"verified","sender":null}'
+
+    def announce_run(*answers: tuple[int, str, str]) -> tuple[int, str, int]:
+        """Each answer is (curl exit code, HTTP code, body); the last repeats. -> (rc, output, POSTs sent)"""
+        with tempfile.TemporaryDirectory() as tmp:
+            for no, (rc, http, text) in enumerate(answers, 1):
+                (Path(tmp) / f"a{no}").write_text(text)
+                (Path(tmp) / f"c{no}").write_text(f"{rc} {http}")
+            stub = Path(tmp) / "curl"
+            stub.write_text(f"""#!/usr/bin/env bash
+n=$(( $(cat {tmp}/n 2>/dev/null || echo 0) + 1 )); echo $n > {tmp}/n
+[ $n -le {len(answers)} ] || n={len(answers)}
+while [ $# -gt 0 ]; do [ "$1" != -o ] || cp {tmp}/a$n "$2"; shift; done
+read -r rc http < <(cat {tmp}/c$n; echo)
+printf %s "$http"; exit "$rc"
+""")
+            stub.chmod(0o755)
+            done = subprocess.run(["bash", str(root / ".github/scripts/post-self-update-announcement.sh")],
+                                  capture_output=True, text=True, cwd=tmp,
+                                  env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "RUNNER_TEMP": tmp,
+                                       "GITHUB_STEP_SUMMARY": str(Path(tmp) / "summary"), "ANNOUNCE_RETRY_SECONDS": "0",
+                                       "URL": "https://control.example/api/hooks/Hosting/PlatformBuilds",
+                                       "BODY": "{}", "SECRET": "x", "WHO": "control", "VERSION": "1.2.3"})
+            return done.returncode, done.stdout + done.stderr, int((Path(tmp) / "n").read_text())
+
+    got = announce_run((0, "200", accepted))
+    case("announcement: a plain verified answer passes with ONE POST", got[0] == 0 and got[2] == 1, str(got))
+    got = announce_run((28, "200", accepted))
+    case("announcement: a complete verified answer whose connection hangs IS a hand-over, not 'could not reach'",
+         got[0] == 0 and got[2] == 1 and "::warning::" in got[1], str(got))
+    got = announce_run((28, "200", accepted.replace("verified", "unverified")))
+    case("...while a hung answer that did NOT verify the signature stays red", got[0] == 1 and got[2] == 1, str(got))
+    for label, first in (("cut", (28, "200", accepted[:30])), ("missing", (7, "000", "")), ("503", (0, "503", ""))):
+        got = announce_run(first, (0, "200", accepted))
+        case(f"announcement: a {label} answer is asked again, and the next one decides", got[0] == 0 and got[2] == 2, str(got))
+    got = announce_run((28, "200", accepted[:30]))
+    case("...but never read as a hand-over: red after four attempts", got[0] == 1 and got[2] == 4, str(got))
+    got = announce_run((0, "401", ""))
+    case("announcement: a refused signature is red at once, never retried", got[0] == 1 and got[2] == 1, str(got))
     case("...and the shipped control-first hands the build over (no handover problem on main-cd.yml)",
          not any("hands the build" in p or "handover" in p for p in separation_problems(workflow_text)),
          str(separation_problems(workflow_text)))
