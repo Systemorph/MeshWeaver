@@ -499,6 +499,21 @@ consumer's update pass lands it.
   size (MeshWeaver#8026, `ModulePublishBodyBoundTest` in MeshWeaver.Plugins). The 413 does not
   change the bound. A bundle that outgrows it has to get smaller, or the bound has to be declared
   differently on purpose.
+* **The consumer side is held to the same rule** (`SpooledBundle` in `PluginBundleClient`). A download is
+  spooled to a delete-on-close file under the temp path and handed on only when the transfer is complete
+  and, for an OCI artifact, its digest has matched. The landing opens entries one at a time: they are
+  staged for the install record's owner by copying, and the owner opens the staged files one at a time
+  instead of reading the closure back. Because an entry is now read once to compute the generation's
+  address and again to be written, each one carries the digest of the first reading; a source that answers
+  differently the second time fails the landing (`ModuleBundleEntry.ExpectingDigest`). A host that cannot
+  create a temp file holds the archive in memory, with a warning.
+  Measured 2026-12-23 with the archive and file sizes of that day's 46 published module bundles (263 MB
+  packed, about 900 MiB unpacked), landed as a fresh install does, four at once
+  (`PluginCatalog:ModuleLandingConcurrency`): managed peak 1.3-1.6 GiB before, 0.34 GiB after. Under a
+  hard heap limit the old path failed at 384 MiB and the new one completed at 256 MiB; most of what
+  remains is the link probe's reading of the platform's metadata. **A restart does not pay this**: a
+  module that is already landed is `SkipUpToDate` and downloads nothing, and the reconcile lane lands
+  changed modules one at a time. `AModuleBundleIsFetchedToDiskTest` pins it.
 * **`POST /api/instances/register`** and **`POST /api/instances/token`** — registration and the
   key exchange; the edge depends on the second.
 
