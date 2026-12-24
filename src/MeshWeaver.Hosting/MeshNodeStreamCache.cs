@@ -4948,12 +4948,59 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         // been evicted (its own GetQueryRaw would have returned the replacement).
         return _optionsWrappedQueries.GetValue(options, static _ => new OptionsWrappers()).AddOrUpdate(
             (id, signature),
-            static (_, state) => (state.raw, WrapWithOptions(state.raw, state.options, state.logger, state.registry, state.degradations, state.ensureRegistered)),
+            static (_, state) => (state.raw, WrapWithOptions(state.raw, state.options, state.logger, state.registry, state.degradations, state.ensureRegistered, state.share)),
             static (_, existing, state) => ReferenceEquals(existing.Raw, state.raw)
                 ? existing
-                : (state.raw, WrapWithOptions(state.raw, state.options, state.logger, state.registry, state.degradations, state.ensureRegistered)),
-            (raw, options, logger, registry: contentTypeRegistry, degradations, ensureRegistered)).Wrapper;
+                : (state.raw, WrapWithOptions(state.raw, state.options, state.logger, state.registry, state.degradations, state.ensureRegistered, state.share)),
+            (raw, options, logger, registry: contentTypeRegistry, degradations, ensureRegistered,
+                share: SecurityQueries.IsFoldInput(id) ? SharePermissionInput : (Func<IEnumerable<MeshNode>, PermissionInputSnapshot?>?)null)).Wrapper;
     }
+
+    // 🚨 A permission input is converted ONCE per snapshot, not once per reader (MeshWeaver#9614). The
+    // wrapper below is a memoised OBSERVABLE: its Select still runs for every subscriber, so every
+    // permission check parsed every membership, role and grant row of the snapshot again, and a change
+    // that makes every open read re-check at once parsed them (open reads) times. Keyed weakly by the
+    // snapshot the query's replay holds, so the converted rows go with it and a new snapshot is a new
+    // entry: nothing here can serve an old one.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<IEnumerable<MeshNode>, SharedInput>
+        _sharedPermissionInputs = new();
+
+    /// <summary>The shared conversion of one snapshot, or <c>null</c> inside when it cannot be shared.</summary>
+    private sealed record SharedInput(PermissionInputSnapshot? Snapshot);
+
+    /// <summary>
+    /// The snapshot with every row converted by the MESH hub's options, or <c>null</c> when some row does not
+    /// convert to one of the platform's permission types. The caller then converts for itself, exactly as
+    /// before, with its own on-demand registrations and its own report of what did not convert.
+    /// </summary>
+    private PermissionInputSnapshot? SharePermissionInput(IEnumerable<MeshNode> snapshot)
+        => _sharedPermissionInputs.GetValue(snapshot, items =>
+        {
+            var rows = System.Collections.Immutable.ImmutableArray.CreateBuilder<MeshNode>();
+            foreach (var node in items)
+            {
+                object? content;
+                try
+                {
+                    content = node.Content switch
+                    {
+                        JsonElement { ValueKind: JsonValueKind.Object } el => el.Deserialize<object>(meshHub.JsonSerializerOptions),
+                        System.Text.Json.Nodes.JsonObject jo => jo.Deserialize<object>(meshHub.JsonSerializerOptions),
+                        var other => other,
+                    };
+                }
+                catch (Exception ex)
+                {
+                    // Not swallowed: the per-reader conversion parses this row again and reports it.
+                    logger.LogDebug(ex, "MeshNodeStreamCache: a permission input row does not convert; its snapshot is not shared.");
+                    return new SharedInput(null);
+                }
+                if (!PermissionInputSnapshot.IsPlatformContent(content))
+                    return new SharedInput(null);
+                rows.Add(ReferenceEquals(content, node.Content) ? node : node with { Content = content });
+            }
+            return new SharedInput(new PermissionInputSnapshot(rows.ToImmutable()));
+        }).Snapshot;
 
     /// <summary>
     /// Round-trips each emitted node's Content through the caller's options — the body of the
@@ -4972,14 +5019,17 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         ILogger logger,
         MeshWeaver.Mesh.Services.IMeshContentTypeRegistry? registry,
         ContentDegradationRegistry? degradations = null,
-        Func<string, IObservable<ContentTypeRegistrationOutcome>>? ensureRegistered = null)
+        Func<string, IObservable<ContentTypeRegistrationOutcome>>? ensureRegistered = null,
+        Func<IEnumerable<MeshNode>, PermissionInputSnapshot?>? share = null)
     {
         if (ensureRegistered is null)
-            return raw.Select(items =>
+            return raw.Select(items => share?.Invoke(items) ??
                 (IEnumerable<MeshNode>)items.Select(node => DeserializeContent(node, options, logger, registry, degradations)).ToArray());
         return raw
             .Select(items =>
             {
+                if (share?.Invoke(items) is { } shared)
+                    return Observable.Return<IEnumerable<MeshNode>>(shared);
                 var nodes = items.ToImmutableArray();
                 // Typed where it types; null where the content waits on a registration.
                 var typed = nodes
