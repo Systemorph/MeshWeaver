@@ -2239,7 +2239,7 @@ against a 50-minute bake, no starvation, and a retraction. `jobs.total_count`, e
 
 **What to do with one: nothing.** The commit it would have built is an ancestor of the commit the
 slot now holds, and the push lane builds that one next; if the push lane ever falls behind, the
-hourly reconcile targets the newest commit CI has vouched for (#3077). A cancelled run with zero
+hourly reconcile targets the newest state of main CI has vouched for (#3077, #10114). A cancelled run with zero
 jobs cannot have torn an image set or a publication — it never ran a step. **The conclusion that
 matters is the OTHER one in the same list**: a `failure` on a run that DID execute (34206854855
 above, red at its seal), which no amount of "the runs keep getting cancelled" explains.

@@ -51,7 +51,7 @@ lines' trees diverge, that copy must never decide anything about another line's 
 - `workflow_run` stays `branches: [main]`, the default line only.
 - Every non-default line has a `push` trigger. A push lands before Build-and-Test has a verdict,
   so that run is a **reconcile** of the line: it resolves the line's tip through the API and ships
-  the newest commit CI vouched for, or nothing.
+  the newest state of the line CI vouched for, or nothing.
 - The default branch's hourly tick runs `reconcile-lines`, which dispatches `main-cd.yml` **at**
   each other line's branch. A dispatch runs the copy at its ref, so main3's own file reconciles
   main3. The job is RED, and dispatches nothing, when a declared line has no branch, or when its
@@ -65,7 +65,7 @@ lines' trees diverge, that copy must never decide anything about another line's 
 
 | where | what changed |
 |---|---|
-| `gate` | resolves `commits/<line>` and `commits?sha=<line>`, the line's Plugins branch, and its satellite branch. The `line` outputs pass through as `needs.gate.outputs.*` |
+| `gate` | resolves `commits/<line>` and walks its first parents (`cd-target.py`), finds the newest published set of the line's major, the line's Plugins branch, and its satellite branch. The `line` outputs pass through as `needs.gate.outputs.*` |
 | `promote` phase B | moves `<label>` on the set's repositories. `latest` moves only for the `movesLatest` line. The never-backwards check ignores the run numbers of the OTHER lines' CD runs, because every line's sets share one run counter |
 | `control-promote` | `memex-control:<label>` |
 | `verify-images` | `check-image-set.sh --line-label <label> --moves-latest <bool>`. Both are required with `--pointers` |
