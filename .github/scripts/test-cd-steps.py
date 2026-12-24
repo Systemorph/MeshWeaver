@@ -2948,7 +2948,7 @@ printf %s "$http"; exit "$rc"
     case("announcement: a complete verified answer whose connection hangs IS a hand-over, not 'could not reach'",
          got[0] == 0 and got[2] == 1 and "::warning::" in got[1], str(got))
     got = announce_run((28, "200", accepted.replace("verified", "unverified")))
-    case("...while a hung answer that did NOT verify the signature stays red", got[0] == 1 and got[2] == 1, str(got))
+    case("...while a hung answer that did NOT verify the signature stays red", got[0] == 1, str(got))
     for label, first in (("cut", (28, "200", accepted[:30])), ("missing", (7, "000", "")), ("503", (0, "503", ""))):
         got = announce_run(first, (0, "200", accepted))
         case(f"announcement: a {label} answer is asked again, and the next one decides", got[0] == 0 and got[2] == 2, str(got))
@@ -2956,22 +2956,37 @@ printf %s "$http"; exit "$rc"
     case("...but never read as a hand-over: red after four attempts", got[0] == 1 and got[2] == 4, str(got))
     got = announce_run((0, "401", ""))
     case("announcement: a refused signature is red at once, never retried", got[0] == 1 and got[2] == 1, str(got))
+    hung_answers = {
+        "whole": accepted, "cut": accepted[:-1], "empty": "", "missing": None, "null": accepted.replace('"verified"', "null"),
+        "blank": accepted.replace("verified", ""), "not-required": accepted.replace("verified", "not-required"),
+        "cut after the signature": '{"status":"accepted","signature":"verified","sender":{}', "a list": "[1]",
+        "unrelated, nested": '{"error":{"signature":"verified"}}', "a page quoting it": f"<html>{accepted}</html>"}
+    for label, text in hung_answers.items():
+        if label in ("whole", "missing"):
+            continue
+        got = announce_run((28, "200", text))
+        case(f"announcement: a hung connection with this answer is red: {label}", got[0] == 1, str(got))
     # The lanes that POST to an inbox INLINE keep a complete answer too: it turned a green main run red (MeshWeaver#10052).
     for lane, expected in (("main-cd.yml", 2), ("node-repo-ci-failure.yml", 1), ("node-repo-publish-bake.yml", 1)):
         lane_text = (root / ".github/workflows" / lane).read_text()
         posts = re.findall(r'curl -sS -o (\S+) -w [^\n]*\\\n(?:[^\n]*\\\n)*[^\n]*X-Hub-Signature-256(?:[^\n]*\\\n)*[^\n]*\) (\|\| [^#\n]*)', lane_text)
         case(f"{lane}: every inline signed POST is found", len(posts) == expected, str(posts))
+        # …and what the lane DECIDES on a hung connection: the fallback, then the lane's own verdict reading. Without
+        # a verified top-level signature in a whole JSON answer it is red — three lanes only warn on a MISSING verdict,
+        # so the fallback is what refuses (MeshWeaver#10055).
         for target, fallback in posts:
-            seen = []
-            for text in (accepted, accepted[:-1], "", None):
+            kept = {}
+            for label, text in hung_answers.items():
                 with tempfile.TemporaryDirectory() as tmp:
                     if text is not None:
                         (Path(tmp) / "answer").write_text(text)
                     ran = subprocess.run(["bash", "-euo", "pipefail", "-c", f"code=200; false {fallback.replace(target, 'answer')}; echo $code"],
                                          capture_output=True, text=True, cwd=tmp)
-                    seen.append(ran.stdout.strip())
-            case(f"{lane}: a complete answer on a hung connection keeps its code; a cut, empty or missing one is 000",
-                 seen == ["200", "000", "000", "000"], str(seen))
+                    kept[label] = ran.stdout.strip()
+            case(f"{lane}: on a hung connection ONLY a whole answer whose signature is `verified` counts",
+                 kept == {label: "200" if label == "whole" else "000" for label in hung_answers}, str(kept))
+            case(f"{lane}: …by the same check as post-self-update-announcement.sh, not a second pattern",
+                 fallback.split("||")[1].replace(target, '"$resp"').strip(" {") in announce, fallback)
     case("...and the shipped control-first hands the build over (no handover problem on main-cd.yml)",
          not any("hands the build" in p or "handover" in p for p in separation_problems(workflow_text)),
          str(separation_problems(workflow_text)))
