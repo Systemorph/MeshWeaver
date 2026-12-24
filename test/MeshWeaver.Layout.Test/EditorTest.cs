@@ -79,6 +79,28 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
     private UiControl? ContentItemToolbar(LayoutAreaHost host, RenderingContext ctx) =>
         host.Toolbar(new FileRequest(), f => Controls.Markdown(f.Attachment ?? "none"));
 
+    /// <summary>An element of the collection form below (MeshWeaver#9327).</summary>
+    public record TeamMember
+    {
+        public string Name { get; init; } = "";
+    }
+
+    /// <summary>A form with a COLLECTION of node references (MeshWeaver#9327): the members are nodes picked from the mesh.</summary>
+    public record TeamRequest
+    {
+        public int Seats { get; init; } = 2;
+
+        [MeshNodeCollection("nodeType:User")]
+        public IReadOnlyList<TeamMember> Members { get; init; } = [];
+    }
+
+    private UiControl? CollectionEditor(LayoutAreaHost host, RenderingContext ctx) =>
+        host.Hub.Edit(new TeamRequest(), t => Controls.Markdown($"{t.Seats}"));
+
+    /// <summary>The same form in the TOOLBAR - the unskinned dispatch (MeshWeaver#9327) - with one member already picked.</summary>
+    private UiControl? CollectionToolbar(LayoutAreaHost host, RenderingContext ctx) =>
+        host.Toolbar(new TeamRequest { Members = [new TeamMember { Name = "first" }] }, t => Controls.Markdown($"{t.Members.Count}"));
+
     private record MyDimension([property: Key] int Code, string DisplayName) : INamed;
     private UiControl? EditorWithoutResult(LayoutAreaHost host, RenderingContext ctx) =>
         host.Hub.Edit(new Calculator(), "calc");
@@ -275,6 +297,67 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
         (await area.GetControlStream(stack.Areas.Last().Area.ToString()!)
             .Should().Within(10.Seconds()).Match(x => x is MarkdownControl { Markdown: "reports/q3.pdf" }))
             .Should().BeOfType<MarkdownControl>();
+    }
+
+    /// <summary>
+    /// MeshWeaver#9327: a collection declared <see cref="MeshNodeCollectionAttribute"/> is a FIELD of the
+    /// Edit macro's form - the collection section (caption, the items, the add button) - never silently
+    /// left out of it, as the macro's per-property dispatch had no branch for it.
+    /// </summary>
+    [Fact]
+    public async Task MeshNodeCollectionProperty_RendersTheCollectionSection_NotDropped()
+    {
+        var client = GetClient();
+        var area = client.GetWorkspace().GetRemoteStream<JsonElement, LayoutAreaReference>(
+            CreateHostAddress(), new LayoutAreaReference(nameof(CollectionEditor)));
+
+        var stack = (await area.GetControlStream(nameof(CollectionEditor))
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<StackControl>().Subject;
+        var editor = (await area.GetControlStream(stack.Areas.First().Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<EditorControl>().Subject;
+        editor.Areas.Should().HaveCount(2, "both properties are fields - the collection is not dropped");
+
+        var collectionArea = editor.Areas.Single(a => Equals(a.Skins.OfType<PropertySkin>().Single().Name, "members"));
+        var section = (await area.GetControlStream(collectionArea.Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<StackControl>(
+                "a [MeshNodeCollection] list is the collection section, not a text box").Subject;
+        var parts = await Task.WhenAll(section.Areas
+            .Select(a => area.GetControlStream(a.Area.ToString()!).Should().Within(10.Seconds()).Match(x => x is not null)));
+        parts.OfType<ButtonControl>().Should().ContainSingle("the section offers the add button");
+    }
+
+    /// <summary>
+    /// MeshWeaver#9327: the UNSKINNED dispatch (the toolbar) renders a <see cref="MeshNodeCollectionAttribute"/>
+    /// list as the collection section too - never silently left out of it - bound to the toolbar's own data id:
+    /// the section paints its own caption (no property skin paints it here), lists the edited record's items and
+    /// offers the add button.
+    /// </summary>
+    [Fact]
+    public async Task MeshNodeCollectionProperty_InTheToolbar_IsTheBoundCollectionSection_NotDropped()
+    {
+        var client = GetClient();
+        var area = client.GetWorkspace().GetRemoteStream<JsonElement, LayoutAreaReference>(
+            CreateHostAddress(), new LayoutAreaReference(nameof(CollectionToolbar)));
+
+        var stack = (await area.GetControlStream(nameof(CollectionToolbar))
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<StackControl>().Subject;
+        var toolbar = (await area.GetControlStream(stack.Areas.First().Area.ToString()!)
+            .Should().Within(10.Seconds()).Match(x => x is not null)).Should().BeOfType<ToolbarControl>().Subject;
+        toolbar.Areas.Should().HaveCount(2, "both properties are fields - the collection is not dropped from the toolbar");
+
+        var fields = await Task.WhenAll(toolbar.Areas
+            .Select(a => area.GetControlStream(a.Area.ToString()!).Should().Within(10.Seconds()).Match(x => x is not null)));
+        var section = fields.OfType<StackControl>().Should().ContainSingle(
+            "a [MeshNodeCollection] list is the collection section on the unskinned path too").Subject;
+        section.Areas.Should().HaveCount(3, "the caption, the items and the add button");
+        var parts = await Task.WhenAll(section.Areas
+            .Select(a => area.GetControlStream(a.Area.ToString()!).Should().Within(10.Seconds()).Match(x => x is not null)));
+        parts.OfType<ButtonControl>().Should().ContainSingle("the section offers the add button");
+
+        // The section reads the WHOLE edited object at the toolbar's data id: the record's one member is listed.
+        // Bound to any other id the items would never render.
+        parts.OfType<StackControl>().Should().ContainSingle("the items of the edited record are listed")
+            .Which.Areas.Should().ContainSingle("the edited record has one member");
     }
 
     /// <summary>The UNSKINNED dispatch (the toolbar) renders the same row, with the field painting its own caption.</summary>
@@ -623,6 +706,8 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
             .WithView(nameof(NodeReferenceToolbar), NodeReferenceToolbar)
             .WithView(nameof(ContentItemEditor), ContentItemEditor)
             .WithView(nameof(ContentItemToolbar), ContentItemToolbar)
+            .WithView(nameof(CollectionEditor), CollectionEditor)
+            .WithView(nameof(CollectionToolbar), CollectionToolbar)
         ).AddData(data => data
             .AddSource(source =>
                 source.WithType<MyDimension>(type => type.WithInitialData(Dimensions))));
