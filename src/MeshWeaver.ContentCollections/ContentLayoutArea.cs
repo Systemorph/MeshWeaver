@@ -121,24 +121,33 @@ public static class ContentLayoutArea
 
     private static bool IsDocumentFile(string extension) => extension is ".docx";
 
+    /// <summary>
+    /// A Word document as readable text, under a link to the ORIGINAL file: the text is a conversion,
+    /// so the page always offers the document itself too.
+    /// </summary>
     private static IObservable<UiControl?> RenderDocumentContent(
-        IIoPool ioPool,
+        LayoutAreaHost host,
         ContentCollection collection,
-        IMessageHub hub,
+        string collectionName,
         string filePath)
     {
+        var hub = host.Hub;
         var ext = Path.GetExtension(filePath).ToLowerInvariant();
         var transformer = hub.ServiceProvider.GetServices<IContentTransformer>()
             .FirstOrDefault(t => t.SupportedExtensions.Contains(ext));
 
         if (transformer == null)
-            return Observable.Return<UiControl?>(new MarkdownControl($"No converter available for {ext} files"));
+            return Observable.Return<UiControl?>(RenderDownloadCard(host, collectionName, filePath));
 
         // The file read + document→markdown transform run inside the collection's pooled leaf.
         return collection.GetContentAsText(filePath, [transformer])
             .Select(markdown => (UiControl?)(markdown is null
                 ? new MarkdownControl($"Document not found: {filePath}")
-                : new MarkdownControl(markdown)))
+                : Controls.Stack
+                    .WithWidth("100%")
+                    .WithVerticalGap(8)
+                    .WithView(DownloadOriginal(host, collectionName, filePath))
+                    .WithView(new MarkdownControl(markdown))))
             .Catch((Exception ex) => Observable.Return<UiControl?>(
                 new MarkdownControl($"Error converting document {filePath}: {ex.Message}")));
     }
@@ -361,11 +370,16 @@ public static class ContentLayoutArea
 
         // For binary document formats, convert to markdown via IContentTransformer
         if (IsDocumentFile(extension))
-            return RenderDocumentContent(ioPool, collection, host.Hub, filePath);
+            return RenderDocumentContent(host, collection, collectionName, filePath);
 
         // PDFs render embedded from the static endpoint (the markdown pipeline would read binary).
         if (extension == ".pdf")
             return Observable.Return<UiControl?>(RenderPdf(host, collectionName, filePath));
+
+        // Excel, PowerPoint, archives, media: no viewer here and no text form, so the page says so and
+        // offers the original (the markdown pipeline would read the bytes as text).
+        if (BinaryContentSniffer.KnownBinaryTypes.ContainsKey(extension))
+            return Observable.Return<UiControl?>(RenderDownloadCard(host, collectionName, filePath));
 
         // For other content types, use the existing GetMarkdown pipeline
         var contentStream = collection.GetMarkdown(filePath);
@@ -398,17 +412,33 @@ public static class ContentLayoutArea
     /// <summary>The PDF reader's frame height: viewport-relative, so it fits any screen.</summary>
     internal const string PdfFrameHeight = "85vh";
 
+    /// <summary>The access-controlled address of the original file; each path segment is URL-encoded.</summary>
+    private static string OriginalUrl(LayoutAreaHost host, string collectionName, string filePath)
+        => ContentCollectionsExtensions.GetContentFileUrl(
+            host.Hub.Address.ToString()!, collectionName,
+            string.Join('/', filePath.Split('/').Select(Uri.EscapeDataString)));
+
+    private static LinkControl DownloadOriginal(LayoutAreaHost host, string collectionName, string filePath)
+        => Controls.Link(host.Localize("files.downloadOriginal"), OriginalUrl(host, collectionName, filePath) + "?download")
+            .WithDownload(Path.GetFileName(filePath));
+
+    /// <summary>A file the page cannot show: its name, a sentence that says so, and the original as a download.</summary>
+    private static UiControl RenderDownloadCard(LayoutAreaHost host, string collectionName, string filePath)
+        => Controls.Stack
+            .WithVerticalGap(8)
+            .WithView(Controls.Label(Path.GetFileName(filePath)).WithWeight(FontWeight.Bold))
+            .WithView(Controls.Label(host.Localize("files.noPreview")))
+            .WithView(DownloadOriginal(host, collectionName, filePath))
+            .AddSkin(Skins.Card);
+
     private static UiControl RenderPdf(LayoutAreaHost host, string collectionName, string filePath)
     {
         // The file name/path is USER content (uploads): URL-encode each path segment so a crafted
         // name cannot alter the address. The frame and the link are platform controls, which encode
         // every value they draw.
-        var encodedPath = string.Join('/',
-            filePath.Split('/').Select(Uri.EscapeDataString));
         // Access-controlled content route — NEVER /static (issue #587): a PDF in a private Space
         // must not be readable by URL alone.
-        var contentUrl = ContentCollectionsExtensions.GetContentFileUrl(
-            host.Hub.Address.ToString()!, collectionName, encodedPath);
+        var contentUrl = OriginalUrl(host, collectionName, filePath);
         var fileName = Path.GetFileName(filePath);
         return Controls.Stack
             .WithWidth("100%")

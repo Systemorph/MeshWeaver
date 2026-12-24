@@ -146,6 +146,11 @@ public static class MeshNodeLayoutAreas
     public const string CatalogListArea = "CatalogList";
     /// <summary>Area name for the node Files layout area.</summary>
     public const string FilesArea = "Files";
+    /// <summary>
+    /// Area name for the node's documents as a list to read and open, without the tools that change
+    /// them (<see cref="Documents"/>). Made to be embedded in a page: <c>@@("area/Documents")</c>.
+    /// </summary>
+    public const string DocumentsArea = "Documents";
     /// <summary>Area name for the NodeTypes layout area.</summary>
     public const string NodeTypesArea = "NodeTypes";
     /// <summary>Area name for the Access Control layout area.</summary>
@@ -265,6 +270,7 @@ public static class MeshNodeLayoutAreas
             .WithView(NodeTypeInstancesArea, NodeTypeInstances)
             .WithView(CatalogListArea, CatalogList)
             .WithView(FilesArea, Files)
+            .WithView(DocumentsArea, Documents)
             .WithView(ThreadsArea, Threads)
             .WithView(ChatArea, Chat)
             .WithView(PromptArea, PromptComposerArea)
@@ -2443,6 +2449,37 @@ public static class MeshNodeLayoutAreas
 
         return stack;
     }
+
+    /// <summary>
+    /// The files stored with the node, for reading: the same browser as <see cref="Files"/>, over the
+    /// same collections and the same bytes, without upload, move, rename and delete. A folder opens in
+    /// place, so an embedding page is never left; a file opens in its original form or downloads.
+    /// </summary>
+    [Browsable(false)]
+    public static UiControl Documents(LayoutAreaHost host, RenderingContext _)
+    {
+        var contentService = host.Hub.ServiceProvider.GetService<IContentService>();
+        var collections = FilesCollections(contentService?.GetAllCollectionConfigs(), host.Hub.Address);
+        if (collections.Count == 0)
+            return Controls.Label(host.Localize("files.empty")).WithColor(HintColor);
+
+        var stack = Controls.Stack.WithWidth("100%");
+        foreach (var collection in collections)
+        {
+            if (collections.Count > 1)
+                stack = stack.WithView(Controls.Title(collection.DisplayName ?? collection.Name, 3));
+            stack = stack.WithView(DocumentsBrowser(collection, host.Hub.Address));
+        }
+        return stack;
+    }
+
+    /// <summary>One collection of the <see cref="Documents"/> area: read-only, navigating in place. Pure.</summary>
+    internal static FileBrowserControl DocumentsBrowser(ContentCollectionConfig collection, Address owner)
+        => new FileBrowserControl(collection.Name)
+            .WithNodePath(owner.ToString())
+            .WithCollectionConfiguration(collection)
+            .WithCollectionInfo(collection.SourceType, collection.BasePath, collection.Settings)
+            .WithReadOnly();
 
     /// <summary>
     /// The collections the Files page lists for the node at <paramref name="owner"/>: the editable

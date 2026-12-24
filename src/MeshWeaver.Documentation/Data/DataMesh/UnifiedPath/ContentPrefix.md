@@ -103,6 +103,23 @@ The platform automatically selects a renderer based on file extension:
 | PDF | `.pdf` | Embedded PDF viewer |
 | Code | `.cs` `.js` `.ts` `.json` | Syntax-highlighted code block |
 | Text | `.txt` `.xml` `.yaml` | Preformatted code block |
+| Word | `.docx` | The document's text, under a **Download original** link |
+| Other files | `.xlsx` `.pptx` `.zip` and other binary formats | The file name, a note that it cannot be shown here, and a **Download original** link |
+
+# Show a node's documents on its page
+
+The **Files** page (`{node}/Files`) is where people add and arrange files. To show the same files
+inside a page, for reading only, embed the node's `Documents` area:
+
+```
+@@("area/Documents")
+```
+
+It lists every document with its type icon, name, size and date. A folder opens in place. A PDF, a
+picture or a text opens in the portal; a file without a viewer (Excel, PowerPoint, an archive) is a
+download and its link says so. The list reads the node's own content collections: nothing is copied,
+and a person sees and opens only what they may read. The address of a file answers "not found" to
+anybody without read access, signed in or not.
 
 # Examples
 
