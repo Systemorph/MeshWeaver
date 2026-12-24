@@ -63,7 +63,7 @@ asks for the same declaration. A rename is a removal: the old path is what a con
 
 The repositories a counterpart may be DECLARED in are the register's `repos` plus its
 `pair-only-repos` — repositories that consume this one by checkout but carry no shared rule
-blocks (MeshWeaver.Deploy). Before #7415 a `Pairs-with:` naming Deploy was refused as "not a
+blocks (none today; MeshWeaver.Deploy was one until it joined `repos`). Before #7415 a `Pairs-with:` naming Deploy was refused as "not a
 sibling", so the author of #7297 could not have declared the half that broke even had they known.
 
 DECLARATION SYNTAX (in the pull-request body, one per line)
@@ -294,7 +294,7 @@ def read_fleet(root: Path) -> set[str]:
             "so no declaration could be validated against it"
         )
     # Repositories that consume this one by CHECKOUT (and so can be the counterpart of a removal)
-    # but carry no shared rule blocks, so they are not in `repos` (#7415: MeshWeaver.Deploy).
+    # but carry no shared rule blocks, so they are not in `repos` (#7415; none today).
     # Optional; a present key of the wrong shape is unreadable, never ignored.
     extra = register.get("pair-only-repos", [])
     if not isinstance(extra, list) or not all(isinstance(r, str) and "/" in r for r in extra):
