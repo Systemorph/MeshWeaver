@@ -80,6 +80,8 @@ assert INFRASTRUCTURE identity (the registry hostname, the exact refusal), never
 from __future__ import annotations
 
 import argparse
+import codecs
+import http.client
 import json
 import re
 import sys
@@ -92,10 +94,14 @@ import ghrest  # noqa: E402 — the shared GitHub REST client; lanes fetch it be
 
 GITHUB_API = "https://api.github.com"
 
-# Bounds the text read. A job log is a stream with no declared length, so a cap is the difference
-# between a bounded read and an OOM on a runner. Over the cap is a REFUSAL, never a truncated parse
-# — a signature search over half a log can only produce a false "no match", i.e. a false decline.
+# Bounds the text KEPT, never the text read. A log up to this size is judged whole. A longer one is read
+# to its end as a stream and only its evidence lines are kept (`is_evidence_line`): a gate shard's log was
+# 103 MB (Plugins run 51396930151), and refusing it left every red run carrying one unjudged. A signature
+# search over half a log could only produce a false "no match", so a log not read to its END is a REFUSAL,
+# and so is one whose evidence alone, or a single line, exceeds the cap.
 MAX_LOG_BYTES = 16 * 1024 * 1024
+LOG_CHUNK_BYTES = 1024 * 1024
+MAX_STREAM_BYTES = 1024 * 1024 * 1024
 
 # 🚨 THE POSITIVE CONTROL, built into the automation itself. Every line the Actions API serves in a
 # job log is prefixed with its ISO-8601 timestamp (`2026-09-17T04:35:31.5696641Z Current runner
@@ -199,10 +205,60 @@ CONSEQUENTIAL_SIGNATURES = re.compile(
 BLOCK_SIGNATURES = re.compile(
     r"url: 'https://api\.github\.com/app/installations/[0-9]+/access_tokens', [0-9TZ:.-]*\s*status: 5[0-9][0-9],"
 )
+# The line a BLOCK signature starts on; the line after it carries the status.
+BLOCK_SIGNATURE_FIRST_LINE = re.compile(r"url: 'https://api\.github\.com/app/installations/[0-9]+/access_tokens',")
 
 
 class LogUnreadable(Exception):
     """The steward cannot SEE its input. Never a decline — always a red."""
+
+
+def is_evidence_line(line: str) -> bool:
+    """True for every line `classify` or `verdict_excused` can match. All their patterns match within one
+    line except BLOCK_SIGNATURES, whose second line `read_log_stream` keeps by its position."""
+    return bool(SIGNATURES.search(line) or CONSEQUENTIAL_SIGNATURES.search(line)
+                or BLOCK_SIGNATURE_FIRST_LINE.search(line)
+                or any(re.search(upstream, line) or any(sentence in line for sentence in independent)
+                       for _, upstream, independent in VERDICT_STEPS.values()))
+
+
+def read_log_stream(response) -> str:
+    """The job log, read to its END in bounded memory: whole up to MAX_LOG_BYTES, beyond that only its
+    evidence lines (and one timestamped line, which `read_job_log` asks for). Else LogUnreadable."""
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    total, text, kept, kept_size, reduced, follow, dated = 0, "", [], 0, False, False, False
+    try:
+        while True:
+            chunk = response.read(LOG_CHUNK_BYTES)
+            total += len(chunk)
+            text += decoder.decode(chunk, final=not chunk)
+            if total > MAX_STREAM_BYTES:
+                raise LogUnreadable(f"job log did not end within {MAX_STREAM_BYTES} bytes")
+            reduced = reduced or total > MAX_LOG_BYTES
+            if reduced:
+                # Only whole lines are judged; the last, still growing one waits for its rest.
+                lines = text.split("\n")
+                text = lines.pop() if chunk else ""
+                for line in lines:
+                    if follow or is_evidence_line(line) or (not dated and JOB_LOG_LINE.search(line)):
+                        dated = dated or JOB_LOG_LINE.search(line) is not None
+                        kept.append(line)
+                        kept_size += len(line) + 1
+                    follow = BLOCK_SIGNATURE_FIRST_LINE.search(line) is not None
+                if kept_size > MAX_LOG_BYTES or len(text) > MAX_LOG_BYTES:
+                    raise LogUnreadable(f"the evidence lines of a {total}-byte job log exceed {MAX_LOG_BYTES} "
+                                        "characters — refusing a truncated parse")
+            if not chunk:
+                break
+    except UnicodeDecodeError as error:
+        raise LogUnreadable("job log is not UTF-8 text") from error
+    except (http.client.HTTPException, OSError) as error:
+        raise LogUnreadable(f"the job log broke off after {total} bytes ({type(error).__name__}: {error})") from error
+    # `read(n)` returns short, without raising, when the connection drops before the declared length.
+    declared = (getattr(response, "headers", None) or {}).get("Content-Length")
+    if declared is not None and str(declared).isdigit() and int(declared) != total:
+        raise LogUnreadable(f"only {total} of the job log's {declared} bytes arrived — refusing a truncated parse")
+    return "\n".join(kept) if reduced else text
 
 
 # ───────────────────────────────── GitHub REST (no `gh`, see above) ─────────────────────────────────
@@ -217,13 +273,7 @@ def github_fetch_with(token: str):
                             api=GITHUB_API, timeout=60,
                             user_agent="meshweaver-retry-known-transients") as response:
             if path.endswith("/logs"):
-                raw = response.read(MAX_LOG_BYTES + 1)
-                if len(raw) > MAX_LOG_BYTES:
-                    raise LogUnreadable(f"job log exceeds {MAX_LOG_BYTES} bytes — refusing a truncated parse")
-                try:
-                    return raw.decode("utf-8", "strict")
-                except UnicodeDecodeError as error:
-                    raise LogUnreadable("job log is not UTF-8 text") from error
+                return read_log_stream(response)
             body = response.read()
             if not body:
                 return {}
@@ -1016,15 +1066,29 @@ def self_test() -> int:
     this inside the REAL job, so its synthetic retries and declines would land in the live summary
     (review on #6898). The variable is unset for the duration and restored afterwards."""
     import os
+    # Every log any case judges is recorded, so the long-log cases can replay ALL of them inside a log over
+    # the cap: a signature added later is covered without anyone remembering to.
+    global classify, verdict_excused
+    judged, excusals, real_classify, real_excused = set(), set(), classify, verdict_excused
+
+    def classify(log):
+        judged.add(log)
+        return real_classify(log)
+
+    def verdict_excused(own, log):
+        excusals.add((tuple(own), log))
+        return real_excused(own, log)
+
     saved = os.environ.pop("GITHUB_STEP_SUMMARY", None)
     try:
-        return _self_test_cases(saved)
+        return _self_test_cases(saved, judged, excusals)
     finally:
+        classify, verdict_excused = real_classify, real_excused
         if saved is not None:
             os.environ["GITHUB_STEP_SUMMARY"] = saved
 
 
-def _self_test_cases(live_summary: str | None) -> int:
+def _self_test_cases(live_summary: str | None, judged: set, excusals: set) -> int:
     import os
     import tempfile
     failures: list[str] = []
@@ -1649,12 +1713,74 @@ def _self_test_cases(live_summary: str | None) -> int:
     # to prevent. So the adapter is driven against a loopback server (offline, no network) over
     # the shape that broke: a 302 to signed storage, answering an escape-bearing log.
     failures.extend(_self_test_adapter(check))
+    _self_test_log_stream(check, set(judged), set(excusals))
     if live_summary is not None:
         after = os.path.getsize(live_summary) if os.path.exists(live_summary) else -1
         check("the LIVE job summary was not written by the self-test", after == before)
 
     print(f"{'FAILED: ' + ', '.join(failures) if failures else 'all cases passed'}")
     return 1 if failures else 0
+
+
+def _self_test_log_stream(check, judged: set, excusals: set) -> None:
+    """`read_log_stream` over logs above the cap (lowered here): the same verdict as over the whole text."""
+    import io
+    global MAX_LOG_BYTES, LOG_CHUNK_BYTES
+
+    class Response(io.BytesIO):
+        def __init__(self, data: bytes, declared: int | None = None, breaks: Exception | None = None):
+            super().__init__(data)
+            self.headers = {} if declared is None else {"Content-Length": str(declared)}
+            self.breaks, self.largest = breaks, 0
+
+        def read(self, n=-1):
+            self.largest = max(self.largest, n)
+            out = super().read(n)
+            if not out and self.breaks is not None:
+                raise self.breaks
+            return out
+
+    def refusal(response) -> str:
+        try:
+            read_log_stream(response)
+        except LogUnreadable as error:
+            return str(error)
+        return ""
+
+    noise = "2026-09-17T04:35:32.0Z CS0246 The type or namespace name could not be found\n"
+    caps = MAX_LOG_BYTES, LOG_CHUNK_BYTES
+    MAX_LOG_BYTES, LOG_CHUNK_BYTES = 64 * 1024, 997        # an odd chunk, so its edges fall inside lines
+    try:
+        padding = noise * (2 * MAX_LOG_BYTES // len(noise))
+
+        def long(log: str) -> str:
+            return read_log_stream(Response((padding + log + "\n" + padding).encode("utf-8")))
+
+        check("the replayed fixtures really hold matches, a block signature and declines (positive control)",
+              len({classify(log) for log in judged}) >= 4 and any(BLOCK_SIGNATURES.search(log.replace("\n", " "))
+                                                                  for log in judged))
+        wrong = [log[-160:] for log in judged if len(log) < MAX_LOG_BYTES and classify(long(log)) != classify(log)]
+        check(f"every log judged above ({len(judged)}) gets the SAME verdict inside a log over the cap", not wrong)
+        wrong = [own for own, log in excusals if verdict_excused(list(own), long(log)) != verdict_excused(list(own), log)]
+        check(f"...and so does every verdict-step excusal ({len(excusals)})", bool(excusals) and not wrong)
+        reduced = long("2026-09-17T04:35:33.0Z dial tcp 51.12.25.82:443: connect: connection refused")
+        check("...and only its evidence is kept, still recognisable as a job log",
+              len(reduced) < 300 and JOB_LOG_LINE.search(reduced) is not None)
+        whole = Response(noise.encode("utf-8"), declared=len(noise.encode("utf-8")))
+        check("a log under the cap is returned whole, in bounded reads",
+              read_log_stream(whole) == noise and whole.largest == LOG_CHUNK_BYTES)
+        data = padding.encode("utf-8")
+        check("a log shorter than its declared length is REFUSED, not judged", "arrived" in refusal(Response(data, len(data) + 1)))
+        check("a log that breaks off is REFUSED, not judged",
+              "broke off" in refusal(Response(data, breaks=ConnectionResetError("reset")))
+              and "broke off" in refusal(Response(data, breaks=http.client.IncompleteRead(b""))))
+        evidence = "2026-09-17T04:35:33.0Z dial tcp 51.12.25.82:443: connect: connection refused\n"
+        check("evidence over the cap, or one line over it, is REFUSED, not cut",
+              "exceed" in refusal(Response((evidence * (2 * MAX_LOG_BYTES // len(evidence))).encode("utf-8")))
+              and "exceed" in refusal(Response(b"x" * (2 * MAX_LOG_BYTES))))
+        check("a log that is not UTF-8 is REFUSED", "UTF-8" in refusal(Response(data + b"\xff\xfe")))
+    finally:
+        MAX_LOG_BYTES, LOG_CHUNK_BYTES = caps
 
 
 def _self_test_adapter(check) -> list[str]:
@@ -1747,14 +1873,12 @@ def _self_test_adapter(check) -> list[str]:
         except LogUnreadable as error:
             adapter_check("an unparseable 200 raises LogUnreadable", "unparseable JSON" in str(error))
 
-        # The byte cap refuses rather than truncating: a half log can only produce a false decline.
+        # A log over the byte cap is judged on its evidence, through the real adapter (the 103 MB shard log).
         global MAX_LOG_BYTES
-        cap, MAX_LOG_BYTES = MAX_LOG_BYTES, 10
+        cap, MAX_LOG_BYTES = MAX_LOG_BYTES, 200
         try:
-            fetch("/repos/o/r/actions/jobs/1/logs")
-            adapter_check("a log over the byte cap is REFUSED, not truncated", False)
-        except LogUnreadable as error:
-            adapter_check("a log over the byte cap is REFUSED, not truncated", "exceeds" in str(error))
+            adapter_check("a log over the byte cap is still read to its end and matched",
+                          len(log_body) > MAX_LOG_BYTES and classify(fetch("/repos/o/r/actions/jobs/1/logs")) is not None)
         finally:
             MAX_LOG_BYTES = cap
     finally:

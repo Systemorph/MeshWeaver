@@ -14,6 +14,7 @@ using System.Text.Json.Schema;
 using MeshWeaver.ContentCollections;
 using MeshWeaver.ContentCollections.Indexing;
 using MeshWeaver.Data;
+using MeshWeaver.Hosting;
 using MeshWeaver.Hosting.Persistence.Parsers;
 using MeshWeaver.Markdown;
 using MeshWeaver.Layout;
@@ -2408,27 +2409,6 @@ public partial class MeshOperations
                         "patch", jsonObj, nodeType => StringContentContract(nodeType ?? existing.NodeType)) is { } stringified)
                     return Observable.Return(stringified);
 
-                // 🚨 Deep-merge content (RFC 7396), never wholesale-replace it. A bare
-                // `jsonObj["content"]` carries ONLY the keys the caller sent, so
-                // deserialising it straight into MeshNode.Content would DROP every
-                // existing content field the caller omitted — the 2026-06-13 logo patch
-                // ({"content":{"logo":…}}) clobbered name/description/body exactly this
-                // way. Merge the delta onto the existing content, serialised via the FULL
-                // node so the polymorphic `$type` discriminator is present, so omitted
-                // keys are preserved and only the provided keys change. A null member
-                // deletes that key; arrays/scalars replace wholesale (RFC 7396).
-                // 🚨 Snapshot the CALLER'S OWN keys BEFORE the content merge below overwrites
-                // jsonObj["content"] with the full merged blob: the unknown-member refusal further
-                // down judges exactly the keys the caller named, never the merged snapshot.
-                var callerDelta = jsonObj.DeepClone().AsObject();
-
-                if (jsonObj["content"] is JsonObject contentPatch)
-                {
-                    var existingNodeJson = JsonSerializer.SerializeToNode(existing, hub.JsonSerializerOptions) as JsonObject;
-                    if (existingNodeJson?["content"] is JsonObject existingContent)
-                        jsonObj["content"] = MergePatch(existingContent, contentPatch);
-                }
-
                 // 🚨 REFUSE what we cannot apply — never report success for a field that was
                 // dropped. The merge below reads a FIXED set of keys off the payload; anything else
                 // the caller sent was parsed into `partial` and then silently discarded while the
@@ -2448,23 +2428,9 @@ public partial class MeshOperations
                         + "Identity and audit fields (id, path, namespace, version, created*, lastModified*) are "
                         + "owned by the mesh; to change a node's shape beyond these, use Update with the full node.");
 
-                var partial = jsonObj.Deserialize<MeshNode>(hub.JsonSerializerOptions)
-                    ?? new MeshNode(existing.Id, existing.Namespace);
-
-                var merged = existing with
-                {
-                    Name = jsonObj.ContainsKey("name") ? partial.Name : existing.Name,
-                    Description = jsonObj.ContainsKey("description") ? partial.Description : existing.Description,
-                    Icon = jsonObj.ContainsKey("icon") ? partial.Icon : existing.Icon,
-                    Category = jsonObj.ContainsKey("category") ? partial.Category : existing.Category,
-                    Order = jsonObj.ContainsKey("order") ? partial.Order : existing.Order,
-                    Content = jsonObj.ContainsKey("content") ? partial.Content : existing.Content,
-                    PreRenderedHtml = jsonObj.ContainsKey("preRenderedHtml") ? partial.PreRenderedHtml : existing.PreRenderedHtml,
-                    // MainNode is the SCOPE of a grant, not decoration: AccessAssignmentGuard reads
-                    // it to decide what an _Access node actually confers, and the write boundary
-                    // re-validates it, so a bad value is refused rather than stored.
-                    MainNode = jsonObj.ContainsKey("mainNode") ? partial.MainNode : existing.MainNode,
-                };
+                // What the patch makes of the node as READ: judged by the checks below. What is WRITTEN is the
+                // same delta applied to the LIVE node, inside the write (see the UpdateWithValidation call).
+                var merged = ApplyDelta(existing, jsonObj);
 
                 // 🚨 REFUSE content members the bound type does not declare. The merged content was
                 // deserialised into the TYPE this portal has bound for the NodeType, and System.Text.Json
@@ -2473,8 +2439,8 @@ public partial class MeshOperations
                 // nothing of what the caller asked. Measured on a Crm/Counterparty node whose NodeType had just gained
                 // aliases/domains/matchCaseSensitive: "Patched" twice, version unchanged, keys absent on
                 // read-back — because the running type was the one compiled BEFORE the fields existed.
-                if (callerDelta["content"] is JsonObject callerContent
-                    && partial.Content is { } typedContent
+                if (jsonObj["content"] is JsonObject callerContent
+                    && merged.Content is { } typedContent
                     && UnknownContentMembers(callerContent, typedContent, hub.JsonSerializerOptions, honourRoundTripBuffer: false)
                         is { Count: > 0 } unknownMembers)
                     return Observable.Return(UnknownContentMembersMessage(
@@ -2514,7 +2480,19 @@ public partial class MeshOperations
                     .SelectMany(validationError =>
                     validationError != null
                         ? Observable.Return(validationError)
-                        : mesh.UpdateNode(merged)
+                        // 🚨 THE DELTA IS APPLIED TO THE LIVE NODE, INSIDE THE WRITE. `merged` was composed
+                        // from a read that is older than the write by a schema check and the validators.
+                        // Written as a full node it put that older state back: a member (or a name) another
+                        // writer had added meanwhile was deleted, and both callers were told "Patched"
+                        // (Plugins#6864: two verifiers, one verdict left). Only the caller's keys are the
+                        // caller's to write.
+                        : Observable.Defer(() => NodeUpdatePipeline.UpdateWithValidation(hub, merged, live =>
+                                string.Equals(live.NodeType, existing.NodeType, StringComparison.Ordinal)
+                                    ? ApplyDelta(live, jsonObj)
+                                    : throw new InvalidOperationException(
+                                        $"the node's type changed from '{existing.NodeType}' to '{live.NodeType}' while the patch was "
+                                        + "checked, so the check no longer covers it. Nothing was written; read the node and retry.")))
+                            .CarryAccessContext(hub.ServiceProvider)
                             // 🚨 The success string is gated on the OWNER'S COMMIT VERDICT, which
                             // is what UpdateNode emits (#2661) — a late Conflict/AccessDenied NACK
                             // faults it and lands in the Catch below. Never on re-reading the
@@ -2993,6 +2971,42 @@ public partial class MeshOperations
         // WithNamespace, not `with { Namespace = … }`: MainNode is a STORED default and would keep
         // the un-normalised "@/ACME/Projects/x" while Path became "ACME/Projects/x" (#2939).
         return normalized == ns ? node : node.WithNamespace(normalized);
+    }
+
+    /// <summary>
+    /// <paramref name="target"/> with the caller's <paramref name="delta"/> applied: only the keys the delta names
+    /// change. Pure — it runs again on the live node inside the write.
+    ///
+    /// <para>🚨 Content is deep-merged (RFC 7396), never replaced wholesale. The delta's <c>content</c> carries ONLY
+    /// the keys the caller sent, so deserialising it straight into <see cref="MeshNode.Content"/> would DROP every
+    /// field the caller omitted — the 2026-06-13 logo patch (<c>{"content":{"logo":…}}</c>) clobbered
+    /// name/description/body exactly this way. The target's content is serialised via the FULL node so the
+    /// polymorphic <c>$type</c> discriminator is present. A null member deletes that key; arrays and scalars
+    /// replace wholesale.</para>
+    /// </summary>
+    private MeshNode ApplyDelta(MeshNode target, JsonObject delta)
+    {
+        var fields = delta.DeepClone().AsObject();
+        if (fields["content"] is JsonObject contentPatch
+            && (JsonSerializer.SerializeToNode(target, hub.JsonSerializerOptions) as JsonObject)?["content"] is JsonObject current)
+            fields["content"] = MergePatch(current, contentPatch);
+
+        var partial = fields.Deserialize<MeshNode>(hub.JsonSerializerOptions)
+            ?? new MeshNode(target.Id, target.Namespace);
+        return target with
+        {
+            Name = fields.ContainsKey("name") ? partial.Name : target.Name,
+            Description = fields.ContainsKey("description") ? partial.Description : target.Description,
+            Icon = fields.ContainsKey("icon") ? partial.Icon : target.Icon,
+            Category = fields.ContainsKey("category") ? partial.Category : target.Category,
+            Order = fields.ContainsKey("order") ? partial.Order : target.Order,
+            Content = fields.ContainsKey("content") ? partial.Content : target.Content,
+            PreRenderedHtml = fields.ContainsKey("preRenderedHtml") ? partial.PreRenderedHtml : target.PreRenderedHtml,
+            // MainNode is the SCOPE of a grant, not decoration: AccessAssignmentGuard reads
+            // it to decide what an _Access node actually confers, and the write boundary
+            // re-validates it, so a bad value is refused rather than stored.
+            MainNode = fields.ContainsKey("mainNode") ? partial.MainNode : target.MainNode,
+        };
     }
 
     /// <summary>
@@ -6214,8 +6228,8 @@ public partial class MeshOperations
         || string.Equals(node.NodeType, MeshNode.NodeTypePath, StringComparison.Ordinal);
 
     /// <summary>
-    /// The top-level keys <see cref="Patch"/> actually applies. This list and the <c>merged</c>
-    /// record copy in Patch are ONE fact expressed twice — adding a field to the copy without
+    /// The top-level keys <see cref="Patch"/> actually applies. This list and the record copy
+    /// in <see cref="ApplyDelta"/> are ONE fact expressed twice — adding a field to the copy without
     /// adding it here makes Patch reject a field it now supports, and the reverse makes it claim
     /// success for a field it silently drops. Change both, and the pinned test will tell you.
     /// </summary>

@@ -614,8 +614,8 @@ def self_test() -> int:
     expect("the moved service lines are still protected (ocr, ollama)",
            is_protected(real, "tesseract-5.5") and is_protected(real, "0.33.2-qwen3.6-bge-m3"))
     expect("the network control server line is protected (headscale)",
-           is_protected(real, "0.29.7")
-           and tags_for(real, "3.1.10050", "headscale-image.yml", job="publish", repository="headscale") == ["0.29.7"])
+           is_protected(real, "0.29.9")
+           and tags_for(real, "3.1.10050", "headscale-image.yml", job="publish", repository="headscale") == ["0.29.9"])
     expect("the ingress bridge line is protected (tailnet-bridge)",
            is_protected(real, "1.104.4")
            and tags_for(real, "3.1.10050", "tailnet-bridge-image.yml", job="publish", repository="tailnet-bridge") == ["1.104.4"])

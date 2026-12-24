@@ -142,11 +142,11 @@ public class AModuleLandsThroughItsInstallRecordTest(ITestOutputHelper output) :
     /// <summary>One landing of <paramref name="module"/> at <paramref name="version"/>; the version
     /// rides a static asset so two versions are two contents.</summary>
     private static ModuleLandingArguments Bytes(string module, string version, string? packagePath) =>
-        new(module, [(module + ".dll", RealAssemblyBytes)])
+        new(module, [ModuleBundleEntry.Of(module + ".dll", RealAssemblyBytes)])
         {
             PackagePath = packagePath,
             Version = version,
-            StaticAssets = [("wwwroot/version.txt", Encoding.UTF8.GetBytes(version))],
+            StaticAssets = [ModuleBundleEntry.Of("wwwroot/version.txt", Encoding.UTF8.GetBytes(version))],
         };
 
     private static MeshNode Record(string id, string module) =>
