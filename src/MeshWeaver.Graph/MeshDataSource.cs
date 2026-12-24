@@ -1279,6 +1279,7 @@ public static class MeshDataSourceExtensions
         private readonly object retryGate = new();
         private MeshNode? lastFailed;
         private int failedRetries;
+        private bool shuttingDown;
 
         /// <summary>The pauses <see cref="ScheduleFailedSaveRetry"/> asks for; the sampler waits them out and posts again.</summary>
         public IObservable<TimeSpan> FailedSaveRetries => _failedSaveRetries.AsObservable();
@@ -1291,7 +1292,8 @@ public static class MeshDataSourceExtensions
         /// state starts afresh — and never resets while the same state keeps failing.
         /// </summary>
         /// <param name="node">The exact instance whose write failed, already un-marked.</param>
-        /// <returns>The pause, or null when this state's <see cref="MaxFailedSaveRetries"/> are used up.</returns>
+        /// <returns>The pause — zero once the hub is shutting down — or null when this state's
+        /// <see cref="MaxFailedSaveRetries"/> are used up.</returns>
         public TimeSpan? ScheduleFailedSaveRetry(MeshNode node)
         {
             TimeSpan pause;
@@ -1305,11 +1307,33 @@ public static class MeshDataSourceExtensions
 
                 if (failedRetries >= MaxFailedSaveRetries)
                     return null;
-                pause = FailedSaveRetryPause(++failedRetries);
+                failedRetries++;
+                pause = shuttingDown ? TimeSpan.Zero : FailedSaveRetryPause(failedRetries);
             }
 
             _failedSaveRetries.OnNext(pause);
             return pause;
+        }
+
+        /// <summary>
+        /// The hub starts shutting down: a state waiting out its retry pause is due NOW, and so is one whose
+        /// write fails from here on. 🚨 Neither the pause nor the dispose flush may decide this: the flush runs
+        /// only once the hub has finished quiescing, and a silo stop can dispose the write lanes before that
+        /// (MeshWeaver#9684) — the state was then refused, and lost with the pod. A retry without a pause still
+        /// counts against <see cref="MaxFailedSaveRetries"/>, so a store that stays down is not asked for ever;
+        /// the dispose flush stays the last attempt. A hub with no failed save is not nudged. Nothing waits for this.
+        /// </summary>
+        public void RetryFailedSaveNow()
+        {
+            lock (retryGate)
+            {
+                shuttingDown = true;
+                if (lastFailed is null)
+                    return;
+            }
+
+            if (TakeUnsaved() is not null)
+                _failedSaveRetries.OnNext(TimeSpan.Zero);
         }
 
         /// <summary>
@@ -1865,6 +1889,8 @@ public static class MeshDataSourceExtensions
                 var saveSub = InstallPersistenceSampler(
                     ownStream, resumeNudges, cache, new WeakReference<IMessageHub>(hub), SaveSampleInterval, pending);
                 hub.RegisterForDisposal(saveSub);
+                // Captures the tracker only, never the hub (see InstallPersistenceSampler).
+                hub.RegisterForDisposal(hub.ShuttingDown.Subscribe(_ => pending.RetryFailedSaveNow(), _ => { }));
                 // 🚨 Final flush — the update-path twin of MeshNodeTypeSource's
                 // FlushPendingWrites dispose action (which covers creates/deletes). A write
                 // that commits and ACKS during the Quiescing window sits in the 200 ms Sample

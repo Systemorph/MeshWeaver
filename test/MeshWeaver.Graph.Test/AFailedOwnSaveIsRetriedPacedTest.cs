@@ -112,6 +112,53 @@ public class AFailedOwnSaveIsRetriedPacedTest
     }
 
     [Fact]
+    public void AShutdown_MakesAPendingRetryDueAtOnce_AndALaterFailureToo()
+    {
+        using var sampler = new Sampler { StoreAccepts = _ => false };
+        sampler.Own.OnNext(Node(5));
+        sampler.Advance(TimeSpan.FromSeconds(120));
+        var before = sampler.Posted.Count;
+
+        var failures = 1;
+        sampler.StoreAccepts = _ => failures-- <= 0;
+        sampler.Pending.RetryFailedSaveNow();
+        // Two sample windows: the retry the shutdown asked for fails, and the next one lands.
+        sampler.Advance(Interval * 2 + TimeSpan.FromMilliseconds(10));
+
+        Assert.Equal(before + 2, sampler.Posted.Count);
+        Assert.Null(sampler.Pending.TakeUnpersisted());
+    }
+
+    [Fact]
+    public void AShutdown_OverAStoreThatStaysDown_IsStillBounded()
+    {
+        using var sampler = new Sampler { StoreAccepts = _ => false };
+        sampler.Own.OnNext(Node(5));
+        sampler.Advance(Interval);
+
+        sampler.Pending.RetryFailedSaveNow();
+        sampler.Advance(TimeSpan.FromHours(1));
+
+        // the first save, the retry the shutdown asked for, and what is left of the state's budget
+        Assert.InRange(sampler.Posted.Count, 2, 2 + MeshDataSourceExtensions.PendingOwnSave.MaxFailedSaveRetries);
+        Assert.True(sampler.GaveUp);
+        Assert.NotNull(sampler.Pending.TakeUnpersisted());
+    }
+
+    [Fact]
+    public void AShutdown_WithNoFailedSave_PostsNothing()
+    {
+        using var sampler = new Sampler();
+        sampler.Own.OnNext(Node(5));
+        sampler.Advance(Interval);
+
+        sampler.Pending.RetryFailedSaveNow();
+        sampler.Advance(TimeSpan.FromHours(1));
+
+        Assert.Single(sampler.Posted);
+    }
+
+    [Fact]
     public void ADisposedSampler_RetriesNothing()
     {
         var sampler = new Sampler { StoreAccepts = _ => false };

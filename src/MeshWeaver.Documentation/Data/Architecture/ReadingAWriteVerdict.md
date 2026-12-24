@@ -160,8 +160,14 @@ sampler after 5 s, doubling to at most 5 min, 10 times per state (about 25 min).
 a snapshot, so the sampler stays the one poster, reads the newest state at its tick, and writes nothing
 when a newer save went first. The Error line says which case it is: `retried in N s`, or `GAVE UP after
 10 retries` — then only the next save or the dispose flush is left, and the store needs a person. A
-deletion seal's refusal is not paced; it still waits for the seal's lift. Pinned by
-`AFailedOwnSave_OfANodeThatNeverChangesAgain_StillReachesTheStore` and `AFailedOwnSaveIsRetriedPacedTest`.
+deletion seal's refusal is not paced; it still waits for the seal's lift.
+
+A shutdown neither waits for a pause nor loses the state with it. When the hub starts shutting down, a
+pending retry is due at once (`PendingOwnSave.RetryFailedSaveNow`). The dispose flush alone would be too
+late for a hub that is still waiting for an answer: a silo stop can dispose the write lanes before that
+hub has finished quiescing. Pinned by
+`AFailedOwnSave_OfANodeThatNeverChangesAgain_StillReachesTheStore`, `AFailedOwnSaveIsRetriedPacedTest` and
+`APendingRetryAtASiloStopTest`.
 
 **A refusal by an in-flight deletion is not a store fault, and is logged at Information.** When the
 write fails with `SubtreeDeletionInFlightException`, the node or a subtree containing it is being
