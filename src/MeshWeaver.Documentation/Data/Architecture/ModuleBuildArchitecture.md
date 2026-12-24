@@ -887,7 +887,8 @@ keeps the supersede model in the next section.
    direct leg) now read the tip run's state (`GET …/actions/runs?head_sha=`, filtered to the
    caller's workflow path; `module-publication.py tip-run`) and stand a module down only when that
    run is `in_progress`. Any other state publishes: queued, waiting, absent, completed, or
-   `unreadable` (a caller that grants no `actions: read`). Publishing on "cannot tell" is safe here
+   `unreadable` (a caller that grants no `actions: read`; the publication lane demands nothing and
+   runs with its caller's grant, so the caller decides). Publishing on "cannot tell" is safe here
    because of two other rules. The shelf's head is the highest version it holds, and an older upload
    never displaces it (#3996, [Module Adoption Policy](../ModuleAdoptionPolicy) → "The registry
    shelf"). And a version names one tree (`tag-modules.py`). So a late hand-over of an older tree
