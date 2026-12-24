@@ -167,6 +167,11 @@ jobs:
           "$RUNNER_TEMP/mw-core-file" "${SCRIPTS_REF}" ".github/scripts/${s}" > "$RUNNER_TEMP/${s}" \
             || { echo "::error::could not fetch .github/scripts/${s} at ${SCRIPTS_REF} from Systemorph/MeshWeaver"; exit 1; }
           head -c 400 "$RUNNER_TEMP/${s}" | grep -q "DERIVED" || { echo "::error::the fetched ${s} at ${SCRIPTS_REF} does not look like itself"; exit 1; }
+          # Core's own test of a sealed set, loaded from beside the derivation.
+          r=resolve-platform.py
+          "$RUNNER_TEMP/mw-core-file" "${SCRIPTS_REF}" ".github/scripts/${r}" > "$RUNNER_TEMP/${r}" \
+            || { echo "::error::could not fetch .github/scripts/${r} at ${SCRIPTS_REF} from Systemorph/MeshWeaver"; exit 1; }
+          grep -q "^def seal_jobs" "$RUNNER_TEMP/${r}" || { echo "::error::the fetched ${r} at ${SCRIPTS_REF} does not look like itself"; exit 1; }
           # The lock generator too: a floor line edits `index.json`, which is hashed into the module's
           # `moduleVersion`, so in a repository whose locks are BRANCH-owned the same commit must carry
           # the regenerated `manifest.lock` (Reinsurance#370: the bot's index-only commit turned
