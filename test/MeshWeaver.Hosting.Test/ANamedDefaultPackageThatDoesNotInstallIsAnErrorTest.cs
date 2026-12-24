@@ -245,6 +245,50 @@ public class ANamedDefaultPackageThatDoesNotInstallIsAnErrorTest
     }
 
     /// <summary>
+    /// MeshWeaver#10071: the entry's own source lists the package as REFUSED while an earlier source's row won
+    /// the id. The registry did answer for the named package, so the error is the refusal, not "not listed".
+    /// </summary>
+    [Fact]
+    public void AnEntryItsOwnSourceRefuses_WhileAnEarlierSourceWinsTheId_IsTheRefusalError()
+    {
+        var logger = new RecordingLogger();
+        var second = new PluginGrantEntry { Source = "Second", PackageId = "Hosting" };
+        var catalog = new[] { Listed("Hosting") };
+
+        var reported = InstanceAutoRegistrationService.ReportUnselectedOperatorEntries(
+            logger, [second], [second], catalog, [Source, "Second"], selectedCount: 0, listingComplete: true,
+            listed: [.. catalog, Refused("Hosting", "enterprise", "free") with { Source = "Second" }]);
+
+        reported.Should().Equal([second]);
+        var error = logger.Entries.Single(e => e.Level == LogLevel.Error);
+        error.Template.Should().Be(InstanceAutoRegistrationService.NamedEntryRefusedButOfferedElsewhereTemplate);
+        error.Message.Should().Contain("Second/Hosting").And.Contain("needs plan tier enterprise")
+            .And.Contain("Source Plugins lists the same id first");
+    }
+
+    /// <summary>
+    /// MeshWeaver#10071: the row that won the id is itself REFUSED. "Name the package from that source" would
+    /// send the person into the refusal, so the error names the refusal and the order of the sources instead.
+    /// </summary>
+    [Fact]
+    public void AnEntryShadowedByARefusedRow_IsAnErrorNamingThatRefusal_NotTheAdviceToNameIt()
+    {
+        var logger = new RecordingLogger();
+        var second = new PluginGrantEntry { Source = "Second", PackageId = "Hosting" };
+        var catalog = new[] { Refused("Hosting", "enterprise", "free") };
+
+        var reported = InstanceAutoRegistrationService.ReportUnselectedOperatorEntries(
+            logger, [second], [second], catalog, [Source, "Second"], selectedCount: 0, listingComplete: true,
+            listed: [.. catalog, Listed("Hosting") with { Source = "Second" }]);
+
+        reported.Should().Equal([second]);
+        var error = logger.Entries.Single(e => e.Level == LogLevel.Error);
+        error.Message.Should().Contain("Second/Hosting").And.Contain("source Plugins lists the same id first")
+            .And.Contain("needs plan tier enterprise").And.Contain("on free");
+        error.Message.Should().NotContain("Name the package from that source");
+    }
+
+    /// <summary>
     /// MeshWeaver#9182: a source that answered and listed NOTHING of its own says something about the grant, not
     /// about one package. It has its own template, because telemetry carries the template and masks the values.
     /// </summary>
