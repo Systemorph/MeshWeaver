@@ -516,9 +516,9 @@
     },
     {
       "id": "headscale-line",
-      "tag": "0.29.7",
+      "tag": "0.29.9",
       "edition": "service",
-      "meaning": "The private network control server line tag (MeshWeaver.Deploy deploy/headscale: the upstream Headscale 0.29.7 release pinned by digest), re-pushed by every main build of that image (the per-build tag is <line>-<sha>). Version-SHAPED, which is allowed only because no self-updater lists this repository. A service image, never a self-update candidate.",
+      "meaning": "The private network control server line tag (MeshWeaver.Deploy deploy/headscale: the upstream Headscale 0.29.9 release pinned by digest), re-pushed by every main build of that image (the per-build tag is <line>-<sha>). Version-SHAPED, which is allowed only because no self-updater lists this repository. A service image, never a self-update candidate.",
       "platforms": [
         "linux/amd64"
       ],
