@@ -6143,6 +6143,15 @@ internal static class NodeTypeCompilationHelpers
             // moved during the compile; otherwise the bytes' version is unknown.
             BuiltModuleVersion = BuiltModuleVersionOfCompile(def, compiledInput, result.CompiledSources, assemblyMvid),
             BuiltModuleVersionMvid = assemblyMvid ?? def.BuiltModuleVersionMvid,
+            // 🚨 #9409 — and the fingerprint of the source they were built from, measured by the
+            // compile over its own input. A result that states none keeps the standing pair, whose
+            // MVID still decides: new bytes make it read as unknown, the same bytes keep it true.
+            BuiltSourceFingerprint = assemblyMvid is null || result.SourceFingerprint is null
+                ? def.BuiltSourceFingerprint
+                : result.SourceFingerprint,
+            BuiltSourceFingerprintMvid = assemblyMvid is null || result.SourceFingerprint is null
+                ? def.BuiltSourceFingerprintMvid
+                : assemblyMvid,
             // The framework the assembly bound against — HasUsableBuild compares this to the
             // live FrameworkVersion so a MeshWeaver redeploy forces a recompile instead of
             // loading an ABI-stale DLL.
