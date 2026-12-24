@@ -2405,7 +2405,7 @@ jobs:
           python3 .github/scripts/gate-oidc.py header-file "$URL" "$RUNNER_TEMP/gate.h"
           code=$(curl -sS -o "$RUNNER_TEMP/closure-resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
             -X POST "$URL" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: $SIG" -H "@$RUNNER_TEMP/gate.h" \
-            --data-binary "@$BODY_FILE") || { grep -qs '"signature"[^}]*}' "$RUNNER_TEMP/closure-resp" || code=000; }   # a complete answer counts although the connection hung (MeshWeaver#10052)
+            --data-binary "@$BODY_FILE") || { python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("signature") != "verified")' "$RUNNER_TEMP/closure-resp" 2>/dev/null || code=000; }   # only a whole, verified answer counts when the connection hung (MeshWeaver#10055)
           echo "POST $URL -> $code"; cat "$RUNNER_TEMP/closure-resp" || true; echo
           verdict=$(tr -d '\n' < "$RUNNER_TEMP/closure-resp" 2>/dev/null | sed -n 's/.*"signature"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
           case "$code" in
@@ -5013,7 +5013,7 @@ jobs:
           # is wrong. The timeouts stop an unreachable instance from burning the job timeout.
           code=$(curl -sS -o /tmp/resp -w '%{http_code}' --connect-timeout 10 --max-time 60 \
             -X POST "$URL" -H 'Content-Type: application/json' \
-            -H "X-Hub-Signature-256: $SIG" --data "$BODY") || { grep -qs '"signature"[^}]*}' /tmp/resp || code=000; }   # a complete answer counts although the connection hung (MeshWeaver#10052)
+            -H "X-Hub-Signature-256: $SIG" --data "$BODY") || { python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("signature") != "verified")' /tmp/resp 2>/dev/null || code=000; }   # only a whole, verified answer counts when the connection hung (MeshWeaver#10055)
           echo "POST $URL -> $code"; cat /tmp/resp || true
           case "$code" in
             2*)

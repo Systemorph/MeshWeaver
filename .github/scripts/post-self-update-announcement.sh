@@ -37,7 +37,7 @@ trap 'rm -f "$gate_hdr" "$resp"' EXIT   # the ONE exit trap (traps do not stack)
 # 🚨 THE ANSWER IS THE BODY, NOT THE END OF THE CONNECTION (MeshWeaver#10052, #10029). Twice the inbox sent its
 # whole `accepted, verified` answer and the connection then stayed open until curl's 60 s limit; reading that as
 # "could not reach" reported a build as not handed over that WAS. A complete answer counts however the transfer
-# ended. No complete answer, or a 502/503/504 (a control roll), is asked again: the receiver dedupes the same bytes.
+# ended — if it is whole and VERIFIED. Anything else on a failed transfer, or a 502/503/504 (a control roll), is asked again: the receiver dedupes the same bytes.
 tries=4 wait_s="${ANNOUNCE_RETRY_SECONDS:-20}"
 for try in $(seq 1 "$tries"); do
   : > "$resp"
@@ -48,7 +48,7 @@ for try in $(seq 1 "$tries"); do
     -H "X-Hub-Signature-256: $SIG" -H "@$gate_hdr" --data "$BODY") || curl_rc=$?
   echo "POST $URL -> ${code:-000} (curl $curl_rc, attempt $try of $tries): $(cat "$resp")"
   if [ "$curl_rc" != 0 ]; then
-    if [ "${code:0:1}" = 2 ] && python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("signature") is None)' "$resp" 2>/dev/null; then
+    if [ "${code:0:1}" = 2 ] && python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("signature") != "verified")' "$resp" 2>/dev/null; then
       echo "::warning::the inbox answered in full, but its connection did not end cleanly (curl $curl_rc) — reading the answer it gave"
     else
       code=000
@@ -80,7 +80,7 @@ case "$code" in
       echo "- $WHO handed \`$VERSION\`: \`self-update-available\` for \`$WHO\` STORED and signature-verified at \`${URL%/api/hooks/*}\` (HTTP $code). That is not yet a roll: the plane opens one only if it holds the \`$WHO\` record — \`arm\` reads whether $WHO actually runs this build" >> "$GITHUB_STEP_SUMMARY"
     fi
     ;;
-  000) echo "::error::the control plane's inbox gave no complete answer in $tries attempts (see the curl errors above) — nothing proves $WHO was handed $VERSION"; exit 1 ;;
+  000) echo "::error::the control plane's inbox gave no complete, verified answer in $tries attempts (see the curl errors above) — nothing proves $WHO was handed $VERSION"; exit 1 ;;
   401) echo "::error::the control plane's inbox REFUSED the signature (HTTP 401): secrets.CONTROL_WEBHOOK_SECRET and that instance's Hosting:PlatformWebhookSecret are not byte-identical — $WHO was NOT handed $VERSION"; exit 1 ;;
   404) echo "::error::the control plane's inbox answered 404 (an unlisted target or a wrong URL) — check vars.CONTROL_WEBHOOK_URL; $WHO was NOT handed $VERSION"; exit 1 ;;
   *)   echo "::error::the control plane's inbox refused the announcement (HTTP $code) — $WHO was NOT handed $VERSION"; exit 1 ;;
