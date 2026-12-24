@@ -419,6 +419,8 @@ A timeout is an error, never a pace: a test that passes only by sitting out a re
 
 `MeshWeaver.Fixture.ManualTimeProvider` is the clock. **Arm first, then advance**: a timer is relative to the clock's time when it is created, so wait for `clock.WhenArmed(dueIn)` — and for every precondition the deadline must FOLLOW (the request received, the gate opened, the re-probe delivered) — and only then `clock.Advance(dueIn)`. Bound the wait for the outcome, and assert it carries the framework's own message, so a deadline that did not fire fails by name instead of wedging. Putting every bound of a nested ladder on the same clock keeps their ORDER under test: advancing by the inner bound fires the outer one too whenever the outer is not strictly larger.
 
+**Make every time input virtual, not only the clock.** `DisposalWatchdogRegistry` counts running time: it takes a scheduler and the process's total garbage-collection pause. A test that gave it a `TestScheduler` and left the pause at its default (`GC.GetTotalPauseDuration`) was red whenever a real collection landed between arming and the tick: a pause of 1 ms moved the deadline 1 ms past the virtual tick. Give both (`() => TimeSpan.Zero`, or the pause the test is about).
+
 ---
 
 ### ❌ A "never through" assertion made on one sample
