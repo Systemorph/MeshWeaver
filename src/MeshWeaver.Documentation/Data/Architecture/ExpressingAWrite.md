@@ -196,6 +196,22 @@ Two gaps are visible in that table and both are real:
 - **The CLI has no anchored-edit verb.** `memex patch` can replace a whole content field; there is no
   `memex edit-content`, so a scripted text edit re-emits the document.
 
+### A `patch` is applied to the live node, never to the node its caller read
+
+`MeshOperations.Patch` reads the node to check the result: the schema, the undeclared members, the
+validators. What it WRITES is the caller's delta, applied to the live node inside the `Update` lambda. Until
+2026-12-23 it wrote the checked node back whole, so a member another writer had added during the check was
+deleted again and both callers were told "Patched" (MeshWeaver.Plugins#6864: two verifiers each added a
+verdict, one was left). Two consequences:
+
+- **Give every writer its own member.** Members of an object merge, so writers that each add their own key never
+  meet. A list is replaced whole, and a key two writers both name goes to the later write.
+- **A node whose NodeType changed during the check is not written.** The check covered the old type; the caller is
+  told to read and retry.
+
+`update` is still pattern 3: it writes the node its caller sent. Pinned by `TwoPatchesAtOnceBothLandTest`
+(MeshWeaver.Graph.Test).
+
 ### A payload one closer short is repaired — and nothing else is
 
 Every JSON-taking tool body (`create`, `update`, `patch`, `delete`) passes its payload through

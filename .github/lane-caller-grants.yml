@@ -196,7 +196,14 @@ repos:
         job: publish-modules
         lane: node-repo-module-publish.yml
         grants: {contents: read}
-        pending: Systemorph/MeshWeaver.Plugins#4842 lands the caller (MeshWeaver.Plugins#4478 slice 2)
+        pending: replaced by the wider row below once MeshWeaver.Plugins#7240's caller half lands; remove this one then
+      # The same caller with the grant its newest-only check needs to read the trunk tip's run. Both rows
+      # stand until the caller half lands, so neither order reds that repository.
+      - workflow: ci.yml
+        job: publish-modules
+        lane: node-repo-module-publish.yml
+        grants: {contents: read, actions: read}
+        pending: the caller half of MeshWeaver.Plugins#7240 adds actions read to publish-modules
       # (The template-feed private publisher, MeshWeaver#7660, was RETIRED in MeshWeaver.Plugins 1e5652e0cb,
       # 2026-11-14 — its row is gone; core's own `workflow_run` lane is the template-feed lane's only caller.)
 

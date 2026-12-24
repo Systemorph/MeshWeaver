@@ -719,6 +719,15 @@ def check_callers(root: Path) -> int:
             if not names(str(required or "")):
                 problems.append(f"{wf.name}: `{pid}` declares no `required-jobs` — the lane refuses an "
                                 "empty list at run time, so this publisher would never publish.")
+            # The lane writes no `permissions:` of its own (a demand no caller could miss without a
+            # `startup_failure`), so its job holds whatever this job grants. No block means the repository's
+            # default, which can be write access to everything.
+            grants = pj.get("permissions")
+            if not isinstance(grants, dict) or not set(grants.items()) <= {("contents", "read"), ("actions", "read")} \
+                    or "contents" not in grants:
+                problems.append(f"{wf.name}: `{pid}` must write `permissions:` itself: `contents: read`, and "
+                                "`actions: read` for a newest-only check that can read the trunk tip's run, nothing "
+                                f"else — got {grants!r}. The publication lane runs with exactly this grant.")
             print(f"== {wf.name}#{pid}: the caller-graph check the publication lane runs on trunk")
             if check_caller(wf, PUBLISH_LANE, str(required or ""), str(unrelated)) != 0:
                 problems.append(f"{wf.name}: `{pid}` fails the caller-graph check above — on trunk "
@@ -1744,6 +1753,7 @@ jobs:
       github.event_name == 'push' ||
       github.event_name == 'schedule'
     needs: [validate, modules, gate]
+    permissions: { contents: read, actions: read }
     uses: Systemorph/MeshWeaver/.github/workflows/node-repo-module-publish.yml@main
     with:
       verdicts: ${{ toJSON(needs) }}
@@ -1763,6 +1773,16 @@ jobs:
 
         rc, out = callers(wired)
         check("a staged pack call with one publisher on the same events passes", rc == 0, out)
+        grant = "    permissions: { contents: read, actions: read }\n"
+        rc, out = callers(wired.replace(", actions: read }", " }"))
+        check("a publisher granting `contents: read` alone passes (its newest-only read then publishes)", rc == 0, out)
+        for what, block in (("no `permissions:` (the repository's default)", ""), ("`write-all`", "    permissions: write-all\n"),
+                            ("a wider grant", grant.replace("contents: read", "contents: write")),
+                            ("an extra grant", grant.replace(" }", ", id-token: write }")),
+                            ("no `contents: read`", "    permissions: { actions: read }\n")):
+            rc, out = callers(wired.replace(grant, block))
+            check(f"MUTATION: a publisher with {what} is caught — the lane runs with its caller's grant",
+                  rc == 1 and "must write `permissions:` itself" in out, out)
         rc, out = callers(wired.split("  publish-modules:")[0])
         check("MUTATION: a staged pack call whose publisher was never added is caught",
               rc == 1 and "reach nobody" in out, out)
