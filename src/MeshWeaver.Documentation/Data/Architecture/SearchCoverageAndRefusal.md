@@ -279,7 +279,8 @@ that applied, and `truncated` is measured against it. So `limit:2` returns two r
 parameter says, and `limit:200` in the text alone still returns at most 50: raise the parameter too.
 A text limit that is not a positive number (`limit:abc`, `limit:0`, `limit:all`) bounds nothing. The
 rule is applied in `MeshOperations.Search`, so the agent tool, the MCP tool and the REST `/search`
-endpoints share it. The REST endpoints take no parameter, so their ceiling is 50. Until
+endpoints share it. The REST `/search` endpoints take no parameter, so their ceiling is 50. REST
+`/query` (`MeshOperations.QueryNodes`) follows the same rule and does take a `limit`. Until
 MeshWeaver.Plugins#8497 the parameter overrode the text silently.
 
 ## A degraded answer — every row, a weaker method

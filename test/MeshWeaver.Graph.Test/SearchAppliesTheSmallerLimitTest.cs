@@ -27,22 +27,30 @@ public class SearchAppliesTheSmallerLimitTest(ITestOutputHelper output) : Monoli
 
     private async Task<JsonElement> Search(string queryLimit, int? parameter, string? basePath, CancellationToken ct)
     {
+        await Seed(ct);
+        var location = basePath is null ? $"namespace:{Folder} " : "";
+        var query = $"{location}nodeType:Markdown {queryLimit}".Trim();
+        var operations = new MeshOperations(Mesh);
+        return await Answer(parameter is { } limit
+            ? operations.Search(query, basePath, limit)
+            : operations.Search(query, basePath), ct);
+    }
+
+    private async Task<JsonElement> Answer(IObservable<string> operation, CancellationToken ct)
+    {
+        var answer = await operation.Should().Within(TestTimeouts.Convergence).Emit("the operation must answer", ct);
+        Output.WriteLine(answer);
+        return JsonDocument.Parse(answer).RootElement;
+    }
+
+    private async Task Seed(CancellationToken ct)
+    {
         var service = Mesh.ServiceProvider.GetRequiredService<IMeshService>();
         await service.CreateNode(new MeshNode("SearchLimitProbe", TestPartition) { Name = "Probe", NodeType = "Markdown" })
             .FirstAsync().Await(ct);
         for (var i = 1; i <= Matches; i++)
             await service.CreateNode(new MeshNode($"Doc{i}", Folder) { Name = $"Doc {i}", NodeType = "Markdown" })
                 .FirstAsync().Await(ct);
-
-        var location = basePath is null ? $"namespace:{Folder} " : "";
-        var query = $"{location}nodeType:Markdown {queryLimit}".Trim();
-        var operations = new MeshOperations(Mesh);
-        var answer = await (parameter is { } limit
-                ? operations.Search(query, basePath, limit)
-                : operations.Search(query, basePath))
-            .Should().Within(TestTimeouts.Convergence).Emit("search must answer", ct);
-        Output.WriteLine(answer);
-        return JsonDocument.Parse(answer).RootElement;
     }
 
     /// <summary>The smaller limit cuts the answer; a text limit that is no positive number bounds nothing.</summary>
@@ -80,5 +88,31 @@ public class SearchAppliesTheSmallerLimitTest(ITestOutputHelper output) : Monoli
         envelope.GetProperty("limit").GetInt32().Should().Be(Matches);
         envelope.GetProperty("truncated").GetBoolean().Should().BeFalse();
         envelope.TryGetProperty("hint", out _).Should().BeFalse();
+    }
+
+    /// <summary><see cref="MeshOperations.QueryNodes"/> (REST <c>/query</c>) follows the same rule.</summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData("limit:2", null, 2)]
+    [InlineData("", 3, 3)]
+    [InlineData("limit:2", 4, 2)]
+    [InlineData("limit:4", 2, 2)]
+    [InlineData("limit:abc", 3, 3)]
+    [InlineData("limit:0", 3, 3)]
+    [InlineData("limit:-3", 3, 3)]
+    [InlineData("limit:all", 3, 3)]
+    [InlineData("limit:200", null, Matches)]
+    public async Task QueryNodes_AppliesTheSmallerLimit(string queryLimit, int? parameter, int applied)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await Seed(ct);
+        var query = $"namespace:{Folder} nodeType:Markdown {queryLimit}".Trim();
+        var operations = new MeshOperations(Mesh);
+
+        var envelope = await Answer(parameter is { } limit
+            ? operations.QueryNodes(query, limit)
+            : operations.QueryNodes(query), ct);
+
+        envelope.GetProperty("results").GetArrayLength().Should().Be(applied);
+        envelope.GetProperty("count").GetInt32().Should().Be(applied);
     }
 }
