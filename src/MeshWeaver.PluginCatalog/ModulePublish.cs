@@ -148,6 +148,48 @@ public static class ModulePublish
         IReadOnlyList<BundleReader.ModuleAsset>? staticAssets = null,
         IReadOnlyList<BundleReader.ModuleAsset>? nativeAssets = null)
     {
+        var (accepted, decline) = Judge(plugin, manifest, [.. files.Select(f => f.FileName)], version,
+            packagePath, (nativeAssets ?? []).Select(n => n.RelativePath));
+        return accepted is null
+            ? (null, decline)
+            : (accepted with
+            {
+                Files = [.. files.Select(f => (f.FileName, f.Bytes))],
+                StaticAssets = staticAssets is { Count: > 0 }
+                    ? [.. staticAssets.Select(a => (a.RelativePath, a.Bytes))]
+                    : null,
+                // #4126 — the shelf carries the engine, or every consumer downstream gets a module
+                // that loads and then throws at its first P/Invoke.
+                NativeAssets = nativeAssets is { Count: > 0 }
+                    ? [.. nativeAssets.Select(a => (a.RelativePath, a.Bytes))]
+                    : null,
+            }, null);
+    }
+
+    /// <summary>
+    /// <see cref="Validate"/> for a bundle whose bytes stay in its archive (MeshWeaver.Plugins#8031): the
+    /// same rules, decided from the manifest and the file names. The accepted upload carries NO bytes —
+    /// <see cref="Accepted.Files"/> is empty — because the bundle itself is what
+    /// <c>ModuleLandingService.ShelveBundle</c> lands.
+    /// </summary>
+    /// <param name="plugin">Package id from the route.</param>
+    /// <param name="bundle">The opened bundle.</param>
+    /// <param name="version">The version the publisher states (<c>?version=</c>).</param>
+    /// <param name="packagePath">The package's source path (<c>?packagePath=</c>).</param>
+    /// <returns>The accepted upload, or the reason it is declined.</returns>
+    public static (Accepted? Accepted, string? DeclineReason) ValidateBundle(
+        string plugin, ModuleBundle bundle, string? version = null, string? packagePath = null)
+        => Judge(plugin, bundle.Manifest, [.. bundle.Files.Select(f => f.Path)], version, packagePath,
+            bundle.NativeAssets.Select(n => n.Path));
+
+    private static (Accepted? Accepted, string? DeclineReason) Judge(
+        string plugin,
+        BundleReader.Manifest? manifest,
+        IReadOnlyList<string> files,
+        string? version,
+        string? packagePath,
+        IEnumerable<string> nativePaths)
+    {
         // The package path ("Plugins/AzureBlob") is what stamps the landed entry's SOURCE — the
         // key every PluginGrant and serve-side filter matches on. Optional (an older publisher
         // simply lands an unstamped entry, servable to nobody until re-published), but when
@@ -187,19 +229,19 @@ public static class ModulePublish
         if (files.Count == 0)
             return (null, $"the bundle carries no files for module '{module}'");
 
-        foreach (var file in files)
+        foreach (var fileName in files)
         {
             // These names become paths under modules/<module>/. A separator or a traversal segment
             // is a write outside the folder, so it is refused HERE, before any of it reaches disk.
-            if (string.IsNullOrWhiteSpace(file.FileName)
-                || file.FileName is "." or ".."
-                || file.FileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
-                || file.FileName.Contains('/') || file.FileName.Contains('\\'))
-                return (null, $"'{file.FileName}' is not a valid file name in a module bundle");
+            if (string.IsNullOrWhiteSpace(fileName)
+                || fileName is "." or ".."
+                || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+                || fileName.Contains('/') || fileName.Contains('\\'))
+                return (null, $"'{fileName}' is not a valid file name in a module bundle");
         }
 
         var entry = module + ".dll";
-        if (!files.Any(f => string.Equals(f.FileName, entry, StringComparison.OrdinalIgnoreCase)))
+        if (!files.Any(f => string.Equals(f, entry, StringComparison.OrdinalIgnoreCase)))
             return (null, $"the bundle carries no entry assembly '{entry}'");
 
         // 🚨 A NATIVE path is refused HERE, before any byte reaches the shelf, and by the ONE
@@ -209,10 +251,10 @@ public static class ModulePublish
         // ModuleNativeAssets never probes, which is bytes that read as shipped and behave as
         // absent. The landing refuses it too — this is the registry's own check, which does not
         // depend on which producer sent the bytes.
-        foreach (var native in nativeAssets ?? [])
-            if (!NuGetPackageWriter.IsModuleNativeLayout(native.RelativePath))
+        foreach (var native in nativePaths)
+            if (!NuGetPackageWriter.IsModuleNativeLayout(native))
                 return (null,
-                    $"'{native.RelativePath}' is not the layout the module loader probes "
+                    $"'{native}' is not the layout the module loader probes "
                     + "(exactly runtimes/<rid>/native/<file>) — a native landed anywhere else is "
                     + "shipped in appearance and absent in behaviour");
 
@@ -273,21 +315,13 @@ public static class ModulePublish
             declaredVersion ?? statedVersion,
             manifest.Module.MinMeshVersion,
             manifest.FrameworkMvid,
-            [.. files.Select(f => (f.FileName, f.Bytes))],
-            string.IsNullOrWhiteSpace(packagePath) ? null : packagePath,
-            staticAssets is { Count: > 0 }
-                ? [.. staticAssets.Select(a => (a.RelativePath, a.Bytes))]
-                : null)
+            [],
+            string.IsNullOrWhiteSpace(packagePath) ? null : packagePath)
         {
             // #4158 — carried, never derived. Blank reads as absent everywhere downstream, so it is
             // normalised to null HERE rather than shelved as a field that renders empty.
             SourceCommit = string.IsNullOrWhiteSpace(manifest.SourceCommit)
                 ? null : manifest.SourceCommit,
-            // #4126 — the shelf carries the engine, or every consumer downstream gets a module
-            // that loads and then throws at its first P/Invoke.
-            NativeAssets = nativeAssets is { Count: > 0 }
-                ? [.. nativeAssets.Select(a => (a.RelativePath, a.Bytes))]
-                : null,
         }, null);
     }
 }
