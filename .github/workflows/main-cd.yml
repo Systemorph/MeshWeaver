@@ -743,7 +743,7 @@ jobs:
       (github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == github.ref_name)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     # Job-level permissions REPLACE the workflow-level map, so EVERY one this job needs is here —
     # an omission surfaces as a 403 at runtime, on main, in the job that decides whether anything
     # ships at all:
