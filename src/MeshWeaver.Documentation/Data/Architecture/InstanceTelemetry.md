@@ -99,6 +99,14 @@ every instance leaves, not a second inventory.
   template, would fold every such alarm into one item that names neither. The line still reaches the
   log pipeline, and every other Error of that category is still collected.
 
+**The signature on the log line.** `Telemetry:ErrorReports:PrintSignature=true` (off by default) ends the first line
+of every collected record's console message with its signature: `… failed [sig 0123456789abcdef]`. A log watch
+that reads the line then holds the same key as the registry, and one fault reported by both can end in one issue. The
+line and the digest compute it in one place (`ErrorRecordIdentity`), so they agree for every record. The host's `simple`
+console formatter keeps its name and layout; a record the digest skips is printed unchanged, and other formatters are not
+touched. Turn it on only after the log watcher and the portal that files its incidents know the suffix: an older reader
+takes it for message text, and its fingerprints change.
+
 Both are presented with the same credential the instance pulls bundles with, so the registry files
 everything under the instance it **authenticated**, never one the body claims — exactly as the
 consumer inventory does.

@@ -50,6 +50,30 @@ concentrated the load, but it is not the cause.
 | `LatestValueSubject<int>` | 256 (also 256 at 100 observers) |
 | `OneShotSignal` | 112 (also 112 at 100 observers) |
 
+## A shared chain must also share what is derived from its snapshot
+
+Attaching in O(1) removed the array copies. What was left, once they were gone, was the work each reader did
+AFTER attaching (MeshWeaver#9614). `GetSharedQuery` hands every hub a memoised observable whose `Select` converts
+the rows' content, and a `Select` runs per subscriber. So every permission check converted every membership, role
+and grant row of the mesh again, and `ResolveUserGroups` then built the graph of all groups from them to look up
+one person. A change to a role or a membership makes every open read re-check at once, so the cost of that moment
+was (open reads) x (rows), inside a budget each re-check has to meet on its own. In the allocation samples of
+2026-12-22, taken with the arrays already gone, `Enumerator[MembershipEntry]` and `MeshNode[]` were the largest
+types that name the permission fold.
+
+A permission input is now converted once per snapshot, for every hub (`PermissionInputSnapshot`), and the group
+graph is built once on it. Rules that keep this safe:
+
+- **Rows are shared, verdicts never.** Every check still runs for its own subject and path.
+- **Only the platform's own record types are shared**: `GroupMembership`, `Role`, `AccessAssignment` and
+  `PartitionAccessPolicy`. One row that converts to anything else, or not at all, sends the whole snapshot down
+  the per-reader path, which registers types on demand and reports what did not convert.
+- **There is nothing to invalidate.** The conversion is keyed by the snapshot itself. A committed change is a new
+  snapshot.
+
+`APermissionInputIsConvertedOncePerSnapshotTest` pins the sharing across two hubs, and that an open check still
+follows a membership that is added and removed.
+
 ## Not established
 
 - **What multiplied the churn at 4.0.15608.** Between 4.0.15595 and 4.0.15608, core changed only #8865 (a log
