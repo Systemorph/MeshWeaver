@@ -99,6 +99,14 @@ every instance leaves, not a second inventory.
   template, would fold every such alarm into one item that names neither. The line still reaches the
   log pipeline, and every other Error of that category is still collected.
 
+**The signature on the log line.** `Telemetry:ErrorReports:PrintSignature=true` (off by default) ends the first line
+of every collected record's console message with its signature: `… failed [sig 0123456789abcdef]`. A log watch
+that reads the line then holds the same key as the registry, and one fault reported by both can end in one issue. The
+line and the digest compute it in one place (`ErrorRecordIdentity`), so they agree for every record. The host's `simple`
+console formatter keeps its name and layout; a record the digest skips is printed unchanged, and other formatters are not
+touched. Turn it on only after the log watcher and the portal that files its incidents know the suffix: an older reader
+takes it for message text, and its fingerprints change.
+
 Both are presented with the same credential the instance pulls bundles with, so the registry files
 everything under the instance it **authenticated**, never one the body claims — exactly as the
 consumer inventory does.
@@ -121,6 +129,17 @@ The report is one `Critical` signature per exception type, *"A process of this i
 clean shutdown (build …)"*, with the exception type when the process could still write it, the build that
 died, the count, and the first and last time. It carries no message, stack, log line or dump, and no dump
 is opened. When no exception was recorded, the time is the start of the next process: an upper bound.
+
+**An end at the memory limit says so** ([#10025](https://github.com/Systemorph/MeshWeaver/issues/10025)). The
+kernel kills a container that goes over its limit without telling the process, and the container that replaces
+it has a new control group, so nothing inside can read afterwards that it happened. An armed process therefore
+reads its container's own accounting every two seconds and records when it is at the limit (90 % or more, not
+counting file cache the kernel takes back by itself) and when it no longer is. An end without an exception
+whose last reading was at the limit is reported as *"A process of this instance ended without a clean shutdown,
+while its container was at its memory limit (build …)"*, a signature of its own. The report states that fact and
+no size. It is a strong sign, not proof: the proof is the container's last termination reason, which the
+control instance reads (`NodeEvents`). A process that goes from below the mark to over the limit between two
+readings keeps the plain text. Off Linux, or without a limit, nothing is read.
 
 **A crash loop is one signature with a count.** The count lives in the record, not in the process, and is
 carried from boot to boot until a registry accepts it. The build is in the text but not in the signature,

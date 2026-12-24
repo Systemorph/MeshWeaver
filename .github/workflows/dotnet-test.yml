@@ -2818,11 +2818,18 @@ jobs:
 
     # main-cd's push path delivers in BUILD-COMPLETION order, not commit order, so a parent can be
     # handed to delivery after its child already published (CD #10796 → 6b9944c after #10795 →
-    # 04d56c7, 2026-10-14) and mint a higher version for older code. Proven both ways here: strictly
-    # behind ⇒ declined; ahead, same commit, diverged, identical, no set, unreadable compare ⇒ publish.
-    - name: "CD never publishes a commit older than the newest published set (self-test)"
+    # 04d56c7, 2026-10-14) and mint a higher version for older code. Proven both ways here: behind or
+    # diverged (#10114) ⇒ declined; ahead, same commit, identical, no set, unreadable compare ⇒ publish.
+    # Asked again before tagging, where an unreadable answer ⇒ refused.
+    - name: "CD never publishes a commit that lacks the newest published set (self-test)"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/cd-superseded.py --self-test
+
+    # What a reconcile delivers (#10114): the newest FIRST-parent commit of the line whose required check
+    # is green. A merged branch's own head is reachable from main and green, and was never main.
+    - name: "A reconcile delivers a state its line really had, never a merged branch's head (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/cd-target.py --self-test
 
     # The other half of the same rule (#9936): a run's number is fixed when it is created and its
     # commit when its gate starts, so a run that waited can put NEWER code under a LOWER number.
