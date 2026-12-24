@@ -154,6 +154,36 @@ public class APushNeverTakesASpaceBackTest(ITestOutputHelper output) : MonolithM
         await DeliverAndExpect(Oldest, Newest, "the held commit was read from the other branch");
     }
 
+    /// <summary>Two Spaces of one owner at the same commit, one of them pointed at another folder since: its
+    /// neighbour's "already newer" does not answer for it, whichever config was written — and so read — last.</summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ASourceWhoseFolderChanged_IsNotSkippedWithItsNeighbour(bool neighbourLast)
+    {
+        var neighbour = await SpaceAt(Held, "Neighbour", TestContext.Current.CancellationToken);
+        var changed = await SpaceAt(Held, "Changed", TestContext.Current.CancellationToken);
+        await Folder(changed, "other");
+        if (neighbourLast)
+        {
+            // There and back: the neighbour's configuration is the one it attempted with, written last.
+            await Folder(neighbour, "elsewhere");
+            await Folder(neighbour, null);
+        }
+
+        var head = Fetches(Newest, "what the Space held came from another folder, so the branch's head lands");
+        (await Deliver(Oldest)).Should().BeGreaterThan(0);
+        await head;
+
+        async Task Folder(string space, string? folder)
+        {
+            await Sync.SaveConfig(space, RepoUrl, "main", folder,
+                    createBranchIfMissing: false, createRepoIfMissing: false)
+                .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+            await ConfigReads(space, c => c.Subdirectory == folder);
+        }
+    }
+
     /// <summary>An import that NAMES a proven or sealed commit is not a push and still lands on an older one.</summary>
     [Fact(Timeout = 120_000)]
     public async Task AnImportAtANamedCommit_MayStillGoBack()

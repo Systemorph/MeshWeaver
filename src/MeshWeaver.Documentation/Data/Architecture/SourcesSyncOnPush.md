@@ -98,6 +98,10 @@ compares the pushed commit with the one each source last attempted:
 | is contained in the source's commit | skipped, and the log says it is older |
 | cannot be ordered: a force push, a diverged history, a source whose configuration changed since its last attempt, a comparison that failed | the branch's **current head** is imported instead, for every source of that repository and branch |
 
+The head is asked for once, with the credential of the first source that could not be ordered. If that one
+cannot read the repository, nothing is imported, a warning is logged, and the branch reconcile asks again for
+each source.
+
 - **A revert passes.** It is a new commit on top, so it contains what the Space holds.
 - **A force push back to an older commit is followed**, because that commit is then the branch's head.
   A late one is not: the branch has moved on.
