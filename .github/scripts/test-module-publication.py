@@ -39,6 +39,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -612,6 +613,16 @@ def main() -> int:  # noqa: C901
           "publication", len(ledger_published) == 1
           and "steps.publish.outcome == 'success'" in str(ledger_published[0].get("if")),
           str(ledger_published[0].get("if")) if ledger_published else "")
+
+    # `head` / `grep -q` leave the pipe early; a sed/grep/find/ls still writing then dies of Broken pipe,
+    # and `pipefail` turns that into a red leg although the build was fine (Plugins run 51379526662).
+    # Matches a writer piped DIRECTLY into the reader, on ONE line: the lane keeps one pipeline per line.
+    early = re.compile(r"\b(?:sed|grep|find|ls)\b[^|]*\|\s*(?:head\b|grep\s+-\w*q)")
+    hits = [f"{no}: {line.strip()[:120]}"
+            for no, line in enumerate(PACK_WORKFLOW.read_text(encoding="utf-8").splitlines(), 1)
+            if not line.lstrip().startswith("#") and early.search(line)]
+    check("no sed/grep/find/ls in the pack lane feeds a reader that leaves early (use `sed -n 1p`)",
+          not hits, "; ".join(hits))
 
     pub = yaml.safe_load(PUBLISH_WORKFLOW.read_text(encoding="utf-8"))
     job = pub["jobs"]["publish"]

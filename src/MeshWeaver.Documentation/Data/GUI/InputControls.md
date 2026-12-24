@@ -60,6 +60,18 @@ Controls.Stack
 
 ---
 
+# Colour
+
+`Controls.Text(...).WithColorPicker()` is a text field that shows its colour and opens the browser's colour
+picker. The bound value is a CSS colour, `#rrggbb`. Keep a plain text field on the same pointer beside it when
+people should be able to type an exact value. A renderer that does not know the flag shows the plain text field.
+
+```csharp --render InputColour --show-code
+Controls.Text("#2563eb").WithLabel("Accent").WithColorPicker()
+```
+
+---
+
 # Date and Time
 
 `DateTimeControl` renders a date picker bound to a `DateTime` value. The `Editor` macro selects it
