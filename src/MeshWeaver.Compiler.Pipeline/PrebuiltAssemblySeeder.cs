@@ -769,6 +769,45 @@ public static class PrebuiltAssemblySeeder
             : null;
     }
 
+    /// <summary>
+    /// 🚨 MeshWeaver#9409 — the fingerprint of the source the build a record NAMES was built from,
+    /// or <c>null</c> when the record cannot prove one: the fingerprint counterpart of
+    /// <see cref="ModuleVersionOfBuild"/>, and what a registry states for the bytes it serves.
+    ///
+    /// <list type="bullet">
+    ///   <item><b>A record that keyed a fingerprint to its bytes</b> (a compile's own measurement, or
+    ///     the producer's statement an adoption carried) —
+    ///     <see cref="NodeTypeDefinition.BuiltSourceFingerprint"/>, while its
+    ///     <see cref="NodeTypeDefinition.BuiltSourceFingerprintMvid"/> is the
+    ///     <see cref="NodeTypeDefinition.LatestAssemblyMvid"/>, else unknown. A delivery hold relabels
+    ///     the provenance and not the bytes, so it does not change the answer.</item>
+    ///   <item><b>A record written before that pair, adopted and verified</b> —
+    ///     <see cref="NodeTypeDefinition.AdoptedSourceFingerprint"/> (#9542), unless its version pair
+    ///     shows that the bytes are no longer the adopted ones: a resolve that compiled locally keeps
+    ///     the adopted provenance and records the version as unknown.</item>
+    ///   <item><b>Anything else</b> — <c>null</c>. <see cref="NodeTypeDefinition.CurrentSourceFingerprint"/>
+    ///     is never used: it follows the live source, and a consumer adopts on equality, so a
+    ///     guess would be worse than no answer.</item>
+    /// </list>
+    /// </summary>
+    /// <param name="def">The record whose build is being served.</param>
+    public static string? SourceFingerprintOfBuild(NodeTypeDefinition def)
+    {
+        ArgumentNullException.ThrowIfNull(def);
+        if (def.BuiltSourceFingerprintMvid is { } measuredFor)
+            return string.Equals(measuredFor, def.LatestAssemblyMvid, StringComparison.Ordinal)
+                   && def.BuiltSourceFingerprint is { Length: > 0 } built
+                ? built
+                : null;
+        return def.BuildProvenance is BuildProvenance.AdoptedVerified
+               && def.AdoptedSourceFingerprint is { Length: > 0 } adopted
+               && (def.BuiltModuleVersionMvid is null
+                   || (string.Equals(def.BuiltModuleVersionMvid, def.LatestAssemblyMvid, StringComparison.Ordinal)
+                       && string.Equals(def.BuiltModuleVersion, def.AdoptedModuleVersion, StringComparison.Ordinal)))
+            ? adopted
+            : null;
+    }
+
     /// <summary>Whether the record's build is PROVEN to correspond to the live source: adopted with
     /// a fingerprint equal to the live one, or compiled here from exactly the live source
     /// versions.</summary>
@@ -1974,6 +2013,10 @@ public static class PrebuiltAssemblySeeder
                             // served version reads as unknown rather than as a guess.
                             BuiltModuleVersion = adoptedMvid is null ? null : moduleVersion,
                             BuiltModuleVersionMvid = adoptedMvid,
+                            // #9409 — likewise the producer's fingerprint, keyed to THESE bytes, so
+                            // a later writer that names others cannot pass them off as its source.
+                            BuiltSourceFingerprint = adoptedMvid is null ? null : sourceFingerprint,
+                            BuiltSourceFingerprintMvid = adoptedMvid,
                             // #6832 — new bytes; the owner's stamp re-judges whether a hold stands
                             // and, if so, writes its own reason.
                             DeliveryHoldReason = null,
