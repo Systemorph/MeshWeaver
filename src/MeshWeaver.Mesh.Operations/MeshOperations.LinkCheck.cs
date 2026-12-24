@@ -196,9 +196,8 @@ public partial class MeshOperations
     private IObservable<bool> ContentFileIsGone(
         string nodePath, string collectionName, string file, AccessContext caller)
     {
-        if (hub.ServiceProvider.GetService<IContentService>() is not { } contentService)
+        if (hub.ServiceProvider.GetService<IContentService>() is not ContentService contentService)
             return Observable.Return(false);
-        var qualifiedName = $"{nodePath}/{collectionName}";
         return CollectionConfigOf(nodePath, collectionName, caller)
             .SelectMany(lookup =>
             {
@@ -206,25 +205,31 @@ public partial class MeshOperations
                     return Observable.Return(false);
                 if (lookup.Config is not { } config)
                     return Observable.Return(true);
+                // As every borrower does (upload, listing, staging): the same entry under the qualified name again,
+                // which only matters when the owner moved the collection — the store opened before is then dropped.
                 contentService.AddConfiguration(config);
                 var folder = Path.GetDirectoryName(file)?.Replace('\\', '/') ?? "";
-                return NodeFolderAccess.IsReadable(
-                        hub, lookup.Owner, folder, NodeFolderAccess.ViewerOf(hub, caller))
+                var viewer = NodeFolderAccess.ViewerOf(hub, caller);
+                return NodeFolderAccess.IsReadable(hub, lookup.Owner, folder, viewer)
                     .SelectMany(readable => !readable
                         ? Observable.Return(true)
-                        : contentService.GetCollection(qualifiedName).Take(1).SelectMany(collection => collection is null
-                            ? Observable.Return(false)
-                            : collection.GetContentSize(file).SelectMany(size => size is not null
+                        // 🚨 The bare STORE, never GetCollection: that one parses every markdown file under the
+                        // root and attaches a watcher (MeshWeaver#8158), for a question about one name.
+                        : contentService.OpenStore(config).Take(1).SelectMany(store => store.GetContentSize(file)
+                            .SelectMany(size => size is not null
                                 ? Observable.Return(false)
-                                : IsNoFolder(collection, folder, Path.GetFileName(file)))));
+                                : IsNoFolder(store, folder, Path.GetFileName(file)).SelectMany(noFolder => noFolder
+                                    ? Observable.Return(true)
+                                    // A folder is judged by its own name too: it may stand for a hidden node.
+                                    : NodeFolderAccess.IsReadable(hub, lookup.Owner, file, viewer)
+                                        .Select(folderReadable => !folderReadable)))));
             });
     }
 
-    /// <summary>The path is no file; whether it is no folder either. A name with an extension is never taken for one.</summary>
-    private static IObservable<bool> IsNoFolder(ContentCollection collection, string parent, string name) =>
-        Path.HasExtension(name)
-            ? Observable.Return(true)
-            : collection.GetFolders(parent)
-                .Any(folder => string.Equals(folder.Name, name, StringComparison.OrdinalIgnoreCase))
-                .Select(found => !found);
+    /// <summary>The path is no file; whether it is no folder either. A parent that is not there holds neither.</summary>
+    private static IObservable<bool> IsNoFolder(ContentCollection store, string parent, string name) =>
+        store.GetFolders(parent)
+            .Any(folder => string.Equals(folder.Name, name, StringComparison.OrdinalIgnoreCase))
+            .Select(found => !found)
+            .Catch((DirectoryNotFoundException _) => Observable.Return(true));
 }

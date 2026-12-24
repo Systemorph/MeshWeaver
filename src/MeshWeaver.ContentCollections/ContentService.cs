@@ -389,7 +389,7 @@ public class ContentService : IContentService
     /// </summary>
     /// <param name="config">The resolved (never mapped) config of the collection to open.</param>
     /// <returns>A collection whose file operations work; its markdown stream is never loaded.</returns>
-    internal IObservable<ContentCollection> OpenStore(ContentCollectionConfig config)
+    public IObservable<ContentCollection> OpenStore(ContentCollectionConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
         // 🚨 Never the entry in `collections`, even when one exists: it may still be SCANNING, and

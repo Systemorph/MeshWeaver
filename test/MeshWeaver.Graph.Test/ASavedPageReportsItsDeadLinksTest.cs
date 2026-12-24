@@ -35,7 +35,7 @@ public class ASavedPageReportsItsDeadLinksTest(ITestOutputHelper output) : Monol
     /// <inheritdoc />
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
     {
-        Directory.CreateDirectory(Path.Combine(_contentRoot, "papers"));
+        Directory.CreateDirectory(Path.Combine(_contentRoot, "papers", "1.0"));
         File.WriteAllText(Path.Combine(_contentRoot, "papers", "Contract 1.pdf"), "stand-in bytes");
         return base.ConfigureMesh(builder)
             .AddMeshNodes(
@@ -80,6 +80,7 @@ public class ASavedPageReportsItsDeadLinksTest(ITestOutputHelper output) : Monol
             - [no such area](/{Target}/NoSuchThing)
             - [the file](@/{Target}/content/papers/Contract%201.pdf)
             - [its folder](/{Target}/content/papers)
+            - [a folder with a dot](/{Target}/content/papers/1.0)
             - [the node](/{Target})
             - [an area](/{Target}/Settings)
             - [a portal page](/login)
@@ -150,20 +151,40 @@ public class ADeadLinkReportHidesUnreadableNodesTest(ITestOutputHelper output) :
     private const string Space = "LinkSpace";
     private const string Closed = "LinkClosed";
     private const string Writer = "link-writer";
+    private const string SpaceType = "LinkSpaceType";
+
+    private readonly string _contentRoot = Path.Combine(
+        AppContext.BaseDirectory, "Files", "LinkCheckHidden", Guid.NewGuid().ToString("N"));
 
     /// <inheritdoc />
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
-        => ConfigureMeshBase(builder)
+    {
+        Directory.CreateDirectory(Path.Combine(_contentRoot, "Secret"));
+        Directory.CreateDirectory(Path.Combine(_contentRoot, "Open"));
+        return ConfigureMeshBase(builder)
             .AddMeshNodes(
-                new MeshNode(Space) { Name = Space, NodeType = MarkdownNodeType.NodeType },
+                new MeshNode(SpaceType)
+                {
+                    Name = "Link Space",
+                    HubConfiguration = config => config.AddContentCollection(_ => new ContentCollectionConfig
+                    {
+                        Name = ContentCollectionsExtensions.DefaultCollectionName,
+                        SourceType = "FileSystem",
+                        BasePath = _contentRoot,
+                    }),
+                },
+                new MeshNode(Space) { Name = Space, NodeType = SpaceType },
+                new MeshNode("Open", Space) { Name = "Open", NodeType = MarkdownNodeType.NodeType },
                 new MeshNode("Secret", Space) { Name = "Secret", NodeType = MarkdownNodeType.NodeType },
                 new MeshNode(Closed) { Name = Closed, NodeType = MarkdownNodeType.NodeType },
                 AssignmentNodeFactory.Policy($"{Space}/Secret", new PartitionAccessPolicy { BreaksInheritance = true }),
                 AssignmentNodeFactory.UserRole(Writer, Role.Editor.Id, Space));
+    }
 
     [Theory(Timeout = 180_000)]
     [InlineData($"@/{Space}/Secret", $"@/{Space}/Missing", true)]
     [InlineData($"/{Space}/Secret", $"/{Space}/Missing", true)]
+    [InlineData($"/{Space}/content/Secret", $"/{Space}/content/Missing", true)]
     [InlineData($"@/{Closed}", "@/LinkMissing", true)]
     [InlineData($"/{Closed}", "/LinkMissing", false)]
     public async Task AHiddenNode_ReadsLikeNoNode(string hidden, string missing, bool reported)
@@ -176,7 +197,7 @@ public class ADeadLinkReportHidesUnreadableNodesTest(ITestOutputHelper output) :
             @namespace = Space,
             name = "Page",
             nodeType = MarkdownNodeType.NodeType,
-            content = new { content = $"[one]({hidden}) [two]({missing}) [ok](/{Space})" },
+            content = new { content = $"[one]({hidden}) [two]({missing}) [ok](/{Space}) [folder](/{Space}/content/Open)" },
         });
 
         string answer;
@@ -185,6 +206,7 @@ public class ADeadLinkReportHidesUnreadableNodesTest(ITestOutputHelper output) :
 
         Output.WriteLine(answer);
         answer.Should().StartWith("Created: ");
+        answer.Should().NotContain("content/Open", "a folder the writer may read leads somewhere");
         answer.Contains($"- {hidden} ", StringComparison.Ordinal).Should().Be(reported);
         answer.Contains($"- {missing} ", StringComparison.Ordinal).Should().Be(reported);
     }
