@@ -1782,7 +1782,7 @@ public sealed class ModuleLandingService : IDisposable
                     cancellationToken.ThrowIfCancellationRequested();
                     var destination = Path.Combine(
                         staging, file.Path.Replace('/', Path.DirectorySeparatorChar));
-                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination) ?? staging);
                     using var source = file.Open();
                     using var target = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None);
                     source.CopyTo(target);
