@@ -230,8 +230,8 @@ def self_test() -> int:
     # known to list everything (any other is refused here), in what `tagged` returns, or in what `main` uses.
     filler = [(f"sha256:{n}", [f"staging-{n:07d}-1"]) for n in range(20000)]
     listed = [{"name": name, "digest": digest} for digest, names in
-              [("sha256:late", ["4.0.16659", "bef7788"])] + filler
-              + [("sha256:high", ["4.0.16663", "e4e19a3"]), ("sha256:quiet", ["3.1.16834", "59c85b7"])]
+              filler + [("sha256:late", ["4.0.16659", "bef7788"]), ("sha256:high", ["4.0.16663", "e4e19a3"]),
+                        ("sha256:quiet", ["3.1.16834", "59c85b7"])]
               + [(f"{digest}-old", [f"{names[0]}0"]) for digest, names in filler] for name in names]
     whole = ["az", "acr", "repository", "show-tags", "-n", "meshweaver", "--repository", "any",
              "--detail", "-o", "json", "--only-show-errors"]
@@ -246,9 +246,12 @@ def self_test() -> int:
         with (mock.patch.object(subprocess, "run", az), contextlib.redirect_stdout(printed),
               mock.patch.object(sys, "argv", ["", "--newest-set", "--repository", "any", "--major", major])):
             main()
-        return printed.getvalue().splitlines()[-1]
+        return (printed.getvalue().splitlines() or ["main printed nothing"])[-1]
     check("a late push of a lower number does not hide the highest one", newest_short("4"), "newest_short=e4e19a3")
     check("a quiet line's set is found behind any number of others", newest_short("3"), "newest_short=59c85b7")
+    with mock.patch.object(subprocess, "run", az):
+        check("...and the lower set is still there to be compared with",
+              sets_of_line(tagged("any"), "4"), [(16663, "4.0.16663", "e4e19a3"), (16659, "4.0.16659", "bef7788")])
     for bad in (row("4.0.9000"), row("4.0.9000", "aaaaaaa", "bbbbbbb")):
         try:
             admit("e4e19a3", 9001, sets_of_line([bad], "4"), lambda base, head: {"status": "ahead"})
