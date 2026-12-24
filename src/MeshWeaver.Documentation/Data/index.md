@@ -43,4 +43,6 @@ graph LR
 | **[GUI](GUI)** | Controls, layout areas, data binding, and reactive observables |
 | **[AI Integration](AI)** | Agents, MCP tools, and natural-language access to your mesh |
 
+Looking for a quick answer, such as how to upload a document? See **[How do I…?](HowTo)**.
+
 New to the vocabulary? The **[Glossary](Glossary)** defines every core term in one breath each — mesh node, partition, satellite, hub, stream, and friends.
