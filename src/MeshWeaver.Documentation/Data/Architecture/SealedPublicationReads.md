@@ -416,8 +416,13 @@ does not. A disk-cache hit states it too, since the hit is granted only when the
 the cached build's input digest. An empty source set and an include left verbatim state nothing: a
 wrong fingerprint would be worse than none, because consumers adopt on equality.
 
+An adoption records its producer's fingerprint in the same pair. `AdoptedSourceFingerprint` alone is
+not enough: the contract handler's resolve write can compile locally and name new bytes while the
+record keeps its adopted provenance, and those bytes must not be passed off as the producer's.
+
 `PrebuiltAssemblySeeder.SourceFingerprintOfBuild` is the one reader, for compiled and adopted
-records alike. The registry endpoint asks it once the build it runs on carries it. A record compiled
+records alike. A record written before the pair existed states its adopted fingerprint only while its
+module-version pair still describes the adopted bytes. The registry endpoint asks it once the build it runs on carries it. A record compiled
 before the field existed stays unknown until its type is next compiled or adopted.
 
 Pinned by `test/MeshWeaver.Compiler.Pipeline.Test/ABuildStatesTheSourceItWasCompiledFromTest.cs`.

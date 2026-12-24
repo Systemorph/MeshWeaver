@@ -906,10 +906,11 @@ public record NodeTypeDefinition : IDeclaresSourceGenerators
     public string? BuiltModuleVersionMvid { get; init; }
 
     /// <summary>
-    /// 🚨 MeshWeaver#9409 — the source fingerprint a LOCAL compile measured over the input it built
-    /// the bytes named by <see cref="LatestAssemblyMvid"/> from. Valid only while
-    /// <see cref="BuiltSourceFingerprintMvid"/> equals <see cref="LatestAssemblyMvid"/>; an adoption
-    /// states its producer's value in <see cref="AdoptedSourceFingerprint"/> instead.
+    /// 🚨 MeshWeaver#9409 — the fingerprint of the source the bytes named by
+    /// <see cref="LatestAssemblyMvid"/> were built from, recorded in the same write that names those
+    /// bytes: a local compile's measurement of its own input, or the producer's statement an adoption
+    /// carried. Valid only while <see cref="BuiltSourceFingerprintMvid"/> equals
+    /// <see cref="LatestAssemblyMvid"/>.
     ///
     /// <para><see cref="CurrentSourceFingerprint"/> cannot say it: it follows the live source, not
     /// the bytes. Without this a registry that compiled a type itself served its build with no

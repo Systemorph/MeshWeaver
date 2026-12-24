@@ -141,6 +141,39 @@ public class ABuildStatesTheSourceItWasCompiledFromTest(ITestOutputHelper output
                 [source], typePath, [raw with { Code = "public record A;\n\n" + greeting }], closure));
     }
 
+    /// <summary>
+    /// Review of #10121: the contract handler's resolve write can compile locally, name the new bytes
+    /// and keep the adopted provenance. The producer's fingerprint must not pass to those bytes — for a
+    /// record adopted before the pair existed, and for one that carries it.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALocalResolveOverAnAdoptedRecord_DoesNotInheritTheProducersFingerprint(bool carriesThePair)
+    {
+        var adopted = Definition with
+        {
+            BuildProvenance = BuildProvenance.AdoptedVerified,
+            AdoptedModuleVersion = "1.0.1",
+            BuiltModuleVersion = "1.0.1",
+            BuiltSourceFingerprint = carriesThePair ? Definition.AdoptedSourceFingerprint : null,
+            BuiltSourceFingerprintMvid = carriesThePair ? Definition.LatestAssemblyMvid : null,
+        };
+        Assert.Equal("the-previous-bundle", PrebuiltAssemblySeeder.SourceFingerprintOfBuild(adopted));
+
+        var resolved = NodeTypeContractHandler.ApplyResolvedSuccess(
+            adopted,
+            new GetCompilationPathResponse(
+                Success: true, AssemblyLocation: typeof(BuildDeliveryHold).Assembly.Location,
+                Collection: "local", Version: "3", Error: null, HubConfiguration: null)
+                { ContentPath = "T/v3-built.dll" },
+            freshCompile: true, new MeshNode("T", "P") { Content = adopted });
+
+        Assert.NotEqual(adopted.LatestAssemblyMvid, resolved.LatestAssemblyMvid);
+        Assert.Equal(BuildProvenance.AdoptedVerified, resolved.BuildProvenance);
+        Assert.Null(PrebuiltAssemblySeeder.SourceFingerprintOfBuild(resolved));
+    }
+
     [Fact]
     public void AnAdoptedRecord_StatesItsProducersFingerprint_OnlyWhenVerified()
     {
