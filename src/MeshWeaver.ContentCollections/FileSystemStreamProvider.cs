@@ -177,7 +177,10 @@ public class FileSystemStreamProvider(string basePath) : IStreamProvider
             yield return new FileItem(
                 '/' + Path.GetRelativePath(basePath, filePath),
                 Path.GetFileName(filePath),
-                fileInfo.LastWriteTime);
+                fileInfo.LastWriteTime)
+            {
+                Size = fileInfo.Length
+            };
         }
     }
 
