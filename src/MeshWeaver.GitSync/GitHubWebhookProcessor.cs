@@ -359,9 +359,10 @@ public sealed class GitHubWebhookProcessor
             if (targets.Count == 0)
                 return Observable.Return(Import(repo, push.Branch, push.HeadSha, SyncTrigger.Push, targets));
             var sync = hub.ServiceProvider.GetRequiredService<GitHubSyncService>();
-            // Sources that hold the same commit get the same answer, so each is asked for once.
+            // Sources that hold the same commit get the same answer, so each is asked for once. A source
+            // whose configuration changed since its last attempt has no answer to share.
             return targets
-                .GroupBy(t => (Held: HeldCommit(t), t.Target.UserId))
+                .GroupBy(t => (Held: HeldCommit(t), t.Target.UserId, Changed: ConfigChanged(t)))
                 .Select(group => OrderOf(sync, push, group.Key.Held, group.First())
                     .Select(order => (Order: order, Targets: group.ToImmutableList())))
                 .MergeBounded(4)
@@ -375,8 +376,15 @@ public sealed class GitHubWebhookProcessor
                             "GitSync push of {Repo}@{Branch} ({Sha}) is OLDER than {Held}, which {Space} already "
                             + "holds — a late delivery; not importing it, the source stays where it is.",
                             repo, push.Branch, push.HeadSha, HeldCommit(older), older.Target.SpacePath);
-                    return Observable.Return(Import(repo, push.Branch, push.HeadSha, SyncTrigger.Push,
-                        [.. judged.Where(j => j.Order == PushOrder.Newer).SelectMany(j => j.Targets)]));
+                    ImmutableList<BuildImport> newer =
+                        [.. judged.Where(j => j.Order == PushOrder.Newer).SelectMany(j => j.Targets)];
+                    if (newer.Count > 0)
+                        return Observable.Return(Import(repo, push.Branch, push.HeadSha, SyncTrigger.Push, newer));
+                    logger?.LogInformation(
+                        "GitSync push of {Repo}@{Branch} ({Sha}): a late delivery — all {Count} matched source(s) "
+                        + "already hold newer content, nothing to import.",
+                        repo, push.Branch, push.HeadSha, targets.Count);
+                    return Observable.Return(0);
                 });
         });
 
@@ -400,14 +408,16 @@ public sealed class GitHubWebhookProcessor
             : IsCommitSha(import.Config?.ContentCommitSha) ? import.Config!.ContentCommitSha
             : null;
 
+    private static bool ConfigChanged(BuildImport import)
+        => import.Config is { } config && GitHubSyncService.AttemptedUnderAnotherConfig(config);
+
     private IObservable<PushOrder> OrderOf(GitHubSyncService sync, PushEvent push, string? held, BuildImport import)
     {
         // The same commit again is a re-attempt, which the per-source skips already judged.
         if (held is null || string.Equals(held, push.HeadSha, StringComparison.OrdinalIgnoreCase))
             return Observable.Return(PushOrder.Newer);
-        if (push.Forced || GitHubSyncService.AttemptedUnderAnotherConfig(import.Config!))
+        if (push.Forced || ConfigChanged(import) || import.Config?.RepositoryUrl is not { Length: > 0 } url)
             return Observable.Return(PushOrder.Unknown);
-        var url = import.Config!.RepositoryUrl!;
         var userId = import.Target.UserId;
         var accessService = hub.ServiceProvider.GetRequiredService<AccessService>();
         IObservable<bool> Contains(string ancestor, string descendant) => accessService
