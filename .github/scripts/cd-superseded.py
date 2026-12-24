@@ -59,7 +59,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ghrest  # noqa: E402
 
 ADMIT_AGAINST = 3
-RECENT = 300                    # manifests; a line that has not published for a while is read in full
 COMMIT_TAG = re.compile(r"^(?:staging-)?([0-9a-f]{7})(?:-\d+)?$")
 
 
@@ -81,7 +80,7 @@ def sets_of_line(manifests: list[dict], major: str) -> list[tuple[int, str, str]
     along, and staging tags are cleaned up)."""
     found = []
     for row in manifests:
-        tags = row.get("tags") or []                   # an orphaned per-platform child has `tags: null`
+        tags = row["tags"]
         versions = [t for t in tags if PV.line_of(t) == str(major) and PV.ordinal(t) is not None]
         if not versions:
             continue
@@ -95,12 +94,6 @@ def commit_of(published_set: tuple[int, str, str]) -> str:
     if not published_set[2]:
         raise ValueError(f"the tags of set {published_set[1]} do not name exactly one commit")
     return published_set[2]
-
-
-def published(major: str, list_manifests: Callable[[int | None], list[dict]]) -> list[tuple[int, str, str]]:
-    """The line's sets from the recent window, or from the WHOLE repository when the window holds none:
-    every line shares it, so a quiet line's newest set drops out of any window (#10112)."""
-    return sets_of_line(list_manifests(RECENT), major) or sets_of_line(list_manifests(None), major)
 
 
 def admit(target: str, number: int, sets: list[tuple[int, str, str]],
@@ -220,7 +213,7 @@ def self_test() -> int:
         print(f"{'✓' if got == want else '✗'} {name}" + ("" if got == want else f": got {got!r}, want {want!r}"))
 
     def row(*tags: str) -> dict:
-        return {"digest": "sha256:0", "tags": list(tags) or None}
+        return {"digest": "sha256:0", "tags": list(tags)}
 
     rows = [row("3.1.16834", "59c85b7", "staging-59c85b7-51664978357", "main3"), row(), row("staging-0000000-9"),
             row("4.0.16663", "e4e19a3", "staging-e4e19a3-51275906948", "main"),
@@ -229,13 +222,21 @@ def self_test() -> int:
           sets_of_line(rows, "4"), [(16663, "4.0.16663", "e4e19a3"), (16659, "4.0.16659", "bef7788")])
     check("...and the other line sees only its own", sets_of_line(rows, "3"), [(16834, "3.1.16834", "59c85b7")])
     check("the newest is the highest NUMBER, whatever order the registry lists", sets_of_line(rows[::-1], "4")[0][0], 16663)
-    asked: list[int | None] = []
+    # The registry as #10112 and #10119 met it: the highest number was pushed long ago, a lower one late.
+    listed = [{"name": name, "digest": digest} for digest, names in
+              [("sha256:late", ["4.0.16659", "bef7788"])] + [(f"sha256:{n}", [f"staging-{n:07d}-1"]) for n in range(400)]
+              + [("sha256:high", ["4.0.16663", "e4e19a3"]), ("sha256:quiet", ["3.1.16834", "59c85b7"])] for name in names]
 
-    def listing(top: int | None) -> list[dict]:
-        asked.append(top)
-        return rows if top is None else rows[3:]
-    check("a line outside the recent window is found in the full listing", published("3", listing)[0][1], "3.1.16834")
-    check("...which is read only then", asked, [RECENT, None])
+    def az(cmd: list[str], **_: object) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(listed[:300] if "--top" in cmd else listed))
+    real, subprocess.run = subprocess.run, az
+    try:
+        everything = tagged("any")
+    finally:
+        subprocess.run = real
+    check("a late push of a lower number does not hide the highest one",
+          sets_of_line(everything, "4"), [(16663, "4.0.16663", "e4e19a3"), (16659, "4.0.16659", "bef7788")])
+    check("a quiet line's set is found behind any number of others", sets_of_line(everything, "3"), [(16834, "3.1.16834", "59c85b7")])
     for bad in (row("4.0.9000"), row("4.0.9000", "aaaaaaa", "bbbbbbb")):
         try:
             admit("e4e19a3", 9001, sets_of_line([bad], "4"), lambda base, head: {"status": "ahead"})
@@ -270,13 +271,17 @@ def self_test() -> int:
     return 0
 
 
-def az_manifests(repository: str) -> Callable[[int | None], list[dict]]:
-    """Newest first. Without `--top` the CLI follows every page, so an empty answer means there is none."""
-    def read(top: int | None) -> list[dict]:
-        cmd = ["az", "acr", "manifest", "list-metadata", "--registry", "meshweaver", "--name", repository,
-               "--orderby", "time_desc", "-o", "json", "--only-show-errors"] + (["--top", str(top)] if top else [])
-        return json.loads(subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=True).stdout)
-    return read
+def tagged(repository: str) -> list[dict]:
+    """Every TAGGED manifest with its tags. No window is safe: all lines share the repository, so a quiet
+    line's sets drop out of one (#10112), and a late run with a lower number can stand in it while the
+    highest number does not (#10119). Without `--top` the CLI follows every page. The tags are read, not
+    the manifests: those are mostly untagged children, and one full listing of them took 175 s."""
+    cmd = ["az", "acr", "repository", "show-tags", "-n", "meshweaver", "--repository", repository,
+           "--detail", "-o", "json", "--only-show-errors"]
+    rows: dict[str, dict] = {}
+    for tag in json.loads(subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=True).stdout):
+        rows.setdefault(tag["digest"], {"tags": []})["tags"].append(tag["name"])
+    return list(rows.values())
 
 
 def retried(read: Callable[[], object], attempts: int = 3, wait: float = 10) -> object:
@@ -311,7 +316,7 @@ def main() -> int:
         if args.admit and not (args.target and args.run_number):
             ap.error("--admit needs --target and --run-number")
         try:
-            sets = retried(lambda: published(args.major, az_manifests(args.repository)))
+            sets = retried(lambda: sets_of_line(tagged(args.repository), args.major))
             if args.newest_set:
                 print(f"newest set of line {args.major}.x in {args.repository}: {sets[0][1] if sets else '<none>'}")
                 print(f"newest_short={commit_of(sets[0]) if sets else ''}")
