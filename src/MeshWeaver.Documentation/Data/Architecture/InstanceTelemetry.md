@@ -122,6 +122,17 @@ clean shutdown (build …)"*, with the exception type when the process could sti
 died, the count, and the first and last time. It carries no message, stack, log line or dump, and no dump
 is opened. When no exception was recorded, the time is the start of the next process: an upper bound.
 
+**An end at the memory limit says so** ([#10025](https://github.com/Systemorph/MeshWeaver/issues/10025)). The
+kernel kills a container that goes over its limit without telling the process, and the container that replaces
+it has a new control group, so nothing inside can read afterwards that it happened. An armed process therefore
+reads its container's own accounting every two seconds and records when it is at the limit (90 % or more, not
+counting file cache the kernel takes back by itself) and when it no longer is. An end without an exception
+whose last reading was at the limit is reported as *"A process of this instance ended without a clean shutdown,
+while its container was at its memory limit (build …)"*, a signature of its own. The report states that fact and
+no size. It is a strong sign, not proof: the proof is the container's last termination reason, which the
+control instance reads (`NodeEvents`). A process that goes from below the mark to over the limit between two
+readings keeps the plain text. Off Linux, or without a limit, nothing is read.
+
 **A crash loop is one signature with a count.** The count lives in the record, not in the process, and is
 carried from boot to boot until a registry accepts it. The build is in the text but not in the signature,
 so a loop that spans two builds is still one. The report goes out ten seconds after the record is read,
