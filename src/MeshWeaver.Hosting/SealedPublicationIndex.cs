@@ -24,8 +24,8 @@ public sealed record SealedSource(
     /// The PRODUCING platform build of this publication — the newest
     /// <c>BundleReader.Manifest.ProducerPlatformVersion</c> over the bundles its seal lists (policy
     /// <c>platform-backwards-compatibility</c>: the publication's platform FLOOR), or null when no
-    /// bundle records one (unknown producer = older = accepted). Init-only: the positional
-    /// constructor is binary API.
+    /// bundle records one (nothing to hold on; each bundle's bytes are measured when they are adopted).
+    /// Init-only: the positional constructor is binary API.
     /// </summary>
     public string? ProducerPlatformVersion { get; init; }
 
@@ -635,10 +635,10 @@ public static class SealedPublicationIndex
             if (missing is not null)
                 return (new SealedSource(source, repository, commit, false,
                     $"the seal lists '{missing}', which is not on disk"), publication, false);
-            // 🚨 An UNREADABLE manifest is not an absent field. "Unknown producer = older" is the
-            // rule for a producer that predates the field; a manifest that could not be READ may
-            // belong to a newer publication, and treating it as older would let this instance
-            // advance onto the forbidden rung. So it makes the reading UNREADABLE — the gate holds.
+            // 🚨 An UNREADABLE manifest is not an absent field. An absent producer holds nothing here
+            // and its bytes are measured at adoption; a manifest that could not be READ may belong to
+            // a newer publication, and passing it would let this instance advance onto the forbidden
+            // rung. So it makes the reading UNREADABLE — the gate holds.
             var (producer, manifestFault) = ProducerOf(publication, listed, logger, io, cancellationToken);
             if (manifestFault is not null)
                 return (new SealedSource(source, repository, commit, false,
@@ -771,7 +771,7 @@ public static class SealedPublicationIndex
     /// <summary>
     /// The newest producing platform build any listed bundle's manifest records
     /// (<c>ProducerPlatformVersion</c>), by sealed-publication lineage — null when none records one
-    /// (a producer that predates the field: unknown = older = accepted) — and the FAULT when a
+    /// (nothing to hold on; the bytes are measured at adoption) — and the FAULT when a
     /// manifest could not be read at all, which the caller turns into an unreadable reading.
     /// </summary>
     private static (string? Producer, string? Fault) ProducerOf(

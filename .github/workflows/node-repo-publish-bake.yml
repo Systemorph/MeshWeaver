@@ -1552,6 +1552,7 @@ jobs:
           REPO_DIR: ${{ github.workspace }}
           EVENT_NAME: ${{ github.event_name }}
           STATE_DIR: ${{ runner.temp }}/bake-scope
+          PLATFORM_VERSION: ${{ steps.platform-version.outputs.version }}
           # Per-package seal: the sealed publication is read up front, whatever the scope.
           WITHHOLD_PACKAGES: ${{ inputs.withhold-packages }}
         run: mw-platform-gate/.github/scripts/bake-scope.sh
@@ -2585,6 +2586,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           STATE_DIR: ${{ runner.temp }}/bake-scope
           WITHHOLD_PACKAGES: ${{ inputs.withhold-packages }}
+          PLATFORM_VERSION: ${{ steps.platform-version.outputs.version }}
           ORIGINAL_SCOPE: ${{ steps.scope.outputs.scope }}
         run: mw-platform/.github/scripts/rebind-bake-scope.sh
       - name: "Superseded while baking — nothing to publish"
@@ -2992,7 +2994,7 @@ jobs:
           SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.*= /sha256=/')
           code=$(curl -sS -o "$RESP" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
             -X POST "$URL" -H 'Content-Type: application/json' \
-            -H "X-Hub-Signature-256: $SIG" --data "$BODY") || code=000
+            -H "X-Hub-Signature-256: $SIG" --data "$BODY") || { python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("signature") != "verified")' "$RESP" 2>/dev/null || code=000; }   # only a whole, verified answer counts when the connection hung (MeshWeaver#10055)
           echo "POST $URL -> $code"; cat "$RESP" || true
           case "$code" in
             2*)

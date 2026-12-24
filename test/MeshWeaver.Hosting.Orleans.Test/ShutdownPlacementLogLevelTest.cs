@@ -1,100 +1,76 @@
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Orleans.Hosting;
+using Orleans.Runtime;
 using Xunit;
 
 namespace MeshWeaver.Hosting.Orleans.Test;
 
 /// <summary>
-/// Pins #9152: Orleans' <c>Orleans.Messaging</c> "Failed to address message" record, logged at Error
-/// when a placement is CANCELLED, is written at Warning once the host is stopping — and only then.
-/// Steady state, other exceptions and other categories keep their level. The last test resolves the
-/// factory from a silo configured by <c>ConfigureMeshWeaverServer</c>, as production hosts do; before
-/// #9152 it fails because the record arrives at Error.
+/// Pins #9152: Orleans' <c>Orleans.Messaging</c> "Failed to address message" record is written at Warning
+/// when it says that THIS silo is stopping, once the host is stopping — and only then. Steady state,
+/// another silo, an expired message, other exceptions and other categories keep their level. The refusal
+/// itself is taken from a real stop by <see cref="APlacementRefusedByTheStoppingSiloTest"/>; these cases
+/// pin the edges of the filter.
 /// </summary>
 public class ShutdownPlacementLogLevelTest
 {
-    private static readonly Exception CancelledPlacement =
-        new InvalidOperationException("wrapper", new OperationCanceledException());
+    private static readonly SiloAddress Local = SiloAddress.New(System.Net.IPAddress.Loopback, 11111, 7);
+    private static readonly SiloAddress Other = SiloAddress.New(System.Net.IPAddress.Loopback, 11112, 7);
 
-    [Fact]
-    public void CancelledPlacementWhileStopping_IsWarning()
-    {
-        var (factory, sink) = Create(stopping: true);
-        Log(factory, ShutdownPlacementLogLevel.MessagingCategory, CancelledPlacement);
-        Assert.Equal(LogLevel.Warning, Assert.Single(sink.Records).Level);
-    }
+    private static Exception RefusalBy(SiloAddress silo) =>
+        new SiloUnavailableException($"Silo '{silo}' is shutting down.");
 
-    [Fact]
-    public void CancelledPlacementInSteadyState_StaysError()
-    {
-        var (factory, sink) = Create(stopping: false);
-        Log(factory, ShutdownPlacementLogLevel.MessagingCategory, CancelledPlacement);
-        Assert.Equal(LogLevel.Error, Assert.Single(sink.Records).Level);
-    }
-
-    [Fact]
-    public void OtherFaultWhileStopping_StaysError()
-    {
-        var (factory, sink) = Create(stopping: true);
-        Log(factory, ShutdownPlacementLogLevel.MessagingCategory, new InvalidOperationException("no route"));
-        Assert.Equal(LogLevel.Error, Assert.Single(sink.Records).Level);
-    }
-
-    [Fact]
-    public void OtherMessagingEventWhileStopping_StaysError()
-    {
-        var (factory, sink) = Create(stopping: true);
-        factory.CreateLogger(ShutdownPlacementLogLevel.MessagingCategory)
-            .Log(LogLevel.Error, new EventId(100070), CancelledPlacement, "another messaging record");
-        Assert.Equal(LogLevel.Error, Assert.Single(sink.Records).Level);
-    }
-
-    [Fact]
-    public void OtherCategoryWhileStopping_StaysError()
-    {
-        var (factory, sink) = Create(stopping: true);
-        Log(factory, "Orleans.Runtime.Catalog", CancelledPlacement);
-        Assert.Equal(LogLevel.Error, Assert.Single(sink.Records).Level);
-    }
-
-    [Fact]
-    public void CancellationInsideAggregate_IsRecognised()
-    {
-        Assert.True(ShutdownPlacementLogLevel.IsCancellation(
-            new AggregateException(new InvalidOperationException(), new TaskCanceledException())));
-        Assert.False(ShutdownPlacementLogLevel.IsCancellation(new InvalidOperationException()));
-        Assert.False(ShutdownPlacementLogLevel.IsCancellation(null));
-    }
-
-    [Fact]
-    public void MeshWeaverSilo_LogsCancelledPlacementAtWarningOnceStopping()
+    private static LogLevel LevelOf(
+        Exception exception, bool stopping = true, SiloAddress? local = null,
+        string category = ShutdownPlacementLogLevel.MessagingCategory,
+        int eventId = ShutdownPlacementLogLevel.FailedToAddressMessage)
     {
         var sink = new Sink();
-        var builder = global::Microsoft.Extensions.Hosting.Host.CreateEmptyApplicationBuilder(
-            new HostApplicationBuilderSettings());
-        builder.Logging.AddProvider(sink);
-        builder.UseOrleans(silo => silo.ConfigureMeshWeaverServer());
-        using var provider = builder.Services.BuildServiceProvider();
-
-        var factory = provider.GetRequiredService<ILoggerFactory>();
-        Log(factory, ShutdownPlacementLogLevel.MessagingCategory, CancelledPlacement);
-        provider.GetRequiredService<IHostApplicationLifetime>().StopApplication();
-        Log(factory, ShutdownPlacementLogLevel.MessagingCategory, CancelledPlacement);
-
-        Assert.Equal([LogLevel.Error, LogLevel.Warning], sink.Records.Select(r => r.Level));
+        using var factory = new ShutdownPlacementLoggerFactory(
+            LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Trace).AddProvider(sink)),
+            ownsInner: true, () => stopping, () => local ?? Local);
+        Log(factory, category, exception, eventId);
+        return Assert.Single(sink.Records).Level;
     }
 
-    private static (ILoggerFactory Factory, Sink Sink) Create(bool stopping)
-    {
-        var sink = new Sink();
-        var inner = LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Trace).AddProvider(sink));
-        return (new ShutdownPlacementLoggerFactory(inner, ownsInner: true, () => stopping), sink);
-    }
+    [Fact]
+    public void TheStoppingSilosOwnRefusal_IsWarning() =>
+        Assert.Equal(LogLevel.Warning, LevelOf(RefusalBy(Local)));
 
-    private static void Log(ILoggerFactory factory, string category, Exception exception)
-        => factory.CreateLogger(category).Log(LogLevel.Error, new EventId(ShutdownPlacementLogLevel.FailedToAddressMessage), exception,
+    [Fact]
+    public void TheSameRefusalInSteadyState_StaysError() =>
+        Assert.Equal(LogLevel.Error, LevelOf(RefusalBy(Local), stopping: false));
+
+    [Fact]
+    public void AnotherSilosRefusal_StaysError() =>
+        Assert.Equal(LogLevel.Error, LevelOf(RefusalBy(Other)));
+
+    [Fact]
+    public void AnUnavailableSiloForAnotherReason_StaysError() =>
+        Assert.Equal(LogLevel.Error, LevelOf(new SiloUnavailableException("no compatible silo")));
+
+    /// <summary>
+    /// 🚨 Orleans' only cancellation on this record: the message outlived its time to live. A stall is a
+    /// defect during a stop too, and the filter's first version would have lowered it.
+    /// </summary>
+    [Fact]
+    public void AnExpiredMessageWhileStopping_StaysError() =>
+        Assert.Equal(LogLevel.Error, LevelOf(
+            new OperationCanceledException("Message expired before placement could complete for grain x.")));
+
+    [Fact]
+    public void OtherFaultWhileStopping_StaysError() =>
+        Assert.Equal(LogLevel.Error, LevelOf(new InvalidOperationException("no route")));
+
+    [Fact]
+    public void OtherMessagingEventWhileStopping_StaysError() =>
+        Assert.Equal(LogLevel.Error, LevelOf(RefusalBy(Local), eventId: 100070));
+
+    [Fact]
+    public void OtherCategoryWhileStopping_StaysError() =>
+        Assert.Equal(LogLevel.Error, LevelOf(RefusalBy(Local), category: "Orleans.Runtime.Catalog"));
+
+    private static void Log(ILoggerFactory factory, string category, Exception exception, int eventId)
+        => factory.CreateLogger(category).Log(LogLevel.Error, new EventId(eventId), exception,
             "Failed to address message {Message}", "m");
 
     private sealed record Record(string Category, LogLevel Level);

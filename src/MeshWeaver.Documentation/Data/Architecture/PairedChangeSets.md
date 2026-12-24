@@ -27,17 +27,18 @@ That is all. What happens:
 | where | what runs | what it proves |
 |---|---|---|
 | core PR — `Cross-repo pair (public surface)` | core's own gate, reading the `Pairs-with:` line | a core half that REMOVES public surface lands only after its counterpart (deleting half last) |
-| Plugins PR — `Resolve the released platform` | the normal Plugins CI against the newest sealed core set | once the core half has landed AND is in a sealed set, the Plugins half is tested against it like any other change |
+| Plugins PR — `Resolve the released platform` | the normal Plugins CI against the build server's core set | the Plugins half WAITS until that set contains the core half, then is tested against it like any other change |
 | Plugins `main` — push and daily runs | Plugins' own suites against each new sealed core set | a core change that breaks Plugins is seen THERE, as Plugins' red, and fixed by a counterpart pull request |
 
 ## The order
 
 1. **Core merges first**, on its own checks — nothing on the core side waits for Plugins.
 2. core's CD builds and promotes the landed commit (~25 minutes to a promoted set).
-3. **The Plugins half re-runs** — push, or re-run the workflow. `Resolve the released platform` checks
-   that the resolved set CONTAINS the declared core pull request's merge commit (by ancestry) and is
-   RED, naming the set it saw, while it does not — so the Plugins half never goes green against a
-   core that lacks what it needs.
+3. **The Plugins half waits.** The `Core-ref:` line is a requirement: `Resolve the released platform`
+   takes the set the build server runs and checks that it CONTAINS the declared core pull request's
+   merge commit (by ancestry). While it does not, the pull request builds nothing and its required
+   checks read *Waiting for platform*, naming the set it needs — so the Plugins half never goes green
+   against a core that lacks what it needs, and never merges above the build server's set.
 4. The Plugins half merges; the next main-cd build pairs both, and the promotion gate arms the set
    on its platform verdict.
 

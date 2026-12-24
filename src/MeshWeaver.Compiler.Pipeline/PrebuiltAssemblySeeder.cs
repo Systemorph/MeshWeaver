@@ -460,6 +460,11 @@ public static class PrebuiltAssemblySeeder
         /// but the shared record, the assembly store and the node's version are left untouched.
         /// See <see cref="StandingBuildKept"/>.</summary>
         AlreadyServed = 9,
+
+        /// <summary>Declined because the bytes call a platform type or member this process does not
+        /// carry — MEASURED over the assembly before anything was written (MeshWeaver#10011). Never
+        /// returned by the seeder itself: the adoption lane that ran the link check reports it.</summary>
+        DeclinedUnlinkable = 10,
     }
 
     /// <summary>
@@ -1859,7 +1864,7 @@ public static class PrebuiltAssemblySeeder
                             CompiledFrameworkVersion = NodeTypeCompilationHelpers.FrameworkVersion,
                             // The bytes' platform RANGE, as the PRODUCER stated it — the floor is
                             // the build that compiled them, never this adopting process (policy
-                            // platform-backwards-compatibility). Unknown stays unknown (= older).
+                            // platform-backwards-compatibility). Unknown stays unknown.
                             CompiledPlatformVersion = producerPlatformVersion,
                             PlatformCeiling = platformCeiling,
                             // The adopted build retires any standing FAILURE verdict, so

@@ -156,6 +156,54 @@ public class ANodeTypeAuthoredBeforeItsSourcesConvergesTest(ITestOutputHelper ou
     }
 
     /// <summary>
+    /// 🚨 #9126 — the same order on a type that already HAS a build. A new definition names a type
+    /// whose source has not arrived, so the compile fails over the last good build; the process that
+    /// parked it is gone (the park is in memory, so removing it is what a restart leaves); then the
+    /// source lands. The type must build again with no further request.
+    /// </summary>
+    [Fact(Timeout = 600_000)]
+    public async Task ABuiltTypeWhoseNewSourceLandsAfterARestart_BuildsAgainWithoutARequest()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var typePath = $"{NewPartition()}/Module/Core";
+        const string first = "Ft9126First";
+        const string second = "Ft9126Second";
+
+        await MeshSvc.CreateNode(TypeNode(typePath, first))
+            .SelectMany(_ => MeshSvc.CreateNode(SourceNode(typePath, first)))
+            .FirstAsync().Timeout(120.Seconds()).Await(ct);
+        await Settled(typePath, d => d.CompilationStatus is CompilationStatus.Ok, ct);
+
+        var requestedAt = DateTimeOffset.UtcNow;
+        await Mesh.GetMeshNodeStream(typePath).Update(node => node with
+            {
+                Content = node.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)! with
+                {
+                    Configuration = $"config => config.WithContentType<{second}>()",
+                    RequestedReleaseAt = requestedAt,
+                    RequestedReleaseForce = true,
+                },
+            })
+            .FirstAsync().Timeout(120.Seconds()).Await(ct);
+
+        var failed = await Settled(typePath,
+            d => d.LastReleaseRequestHandledAt >= requestedAt
+                 && d.CompilationStatus is CompilationStatus.Ok or CompilationStatus.Error, ct);
+        failed.CompilationError.Should().Contain("CS0246");
+        failed.LatestAssemblyPath.Should().NotBeNullOrEmpty("the last good build keeps serving");
+
+        Mesh.ServiceProvider.GetRequiredService<NodeTypeCompileParkRegistry>().Unpark(typePath);
+
+        await MeshSvc.CreateNode(SourceNode(typePath, second))
+            .FirstAsync().Timeout(120.Seconds()).Await(ct);
+
+        var healed = await Settled(typePath, d => d.CompilationStatus is CompilationStatus.Ok, ct);
+        healed.CurrentSourceVersions!.Keys.Should().Contain(
+            $"{typePath}/{CodeConventions.SourceSubNamespace}/{second}");
+        healed.RequestedReleaseAt.Should().Be(requestedAt, "nobody asked for a second build");
+    }
+
+    /// <summary>
     /// 🚨 NEGATIVE CONTROL — the incident with no next step. Without the source the type must NOT
     /// read Ok (which would mean the two cases above prove nothing about the source arriving), and
     /// its Error must name the cause: the declared <c>Source</c> query matched nothing.

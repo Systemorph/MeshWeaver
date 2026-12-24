@@ -79,8 +79,13 @@ with open(os.environ["FAKE_DOCKER_LOG"], "a") as f:
     f.write(" ".join(args) + "\n")
 if args[:3] == ["buildx", "imagetools", "inspect"]:
     if "--raw" in args: sys.exit(0)
+    reads = open(os.environ["FAKE_DOCKER_LOG"]).read().count("--format")
+    if reads <= int(os.environ.get("FAKE_DOCKER_READ_FAILURES", "0")): sys.exit(1)
     print('"sha256:' + "a" * 64 + '"'); sys.exit(0)
 if args[:3] == ["buildx", "imagetools", "create"]:
+    tries = open(os.environ["FAKE_DOCKER_LOG"]).read().count("imagetools create")
+    if tries <= int(os.environ.get("FAKE_DOCKER_CREATE_FAILURES", "0")):
+        print("ERROR: failed to copy: " + os.environ["FAKE_DOCKER_CREATE_ERROR"], file=sys.stderr); sys.exit(1)
     sys.exit(int(os.environ.get("FAKE_DOCKER_CREATE_EXIT", "0")))
 sys.exit(0)
 '''
@@ -107,7 +112,7 @@ def run(root: Path, argv: list[str], plan: list, env_extra: dict | None = None, 
     env.update({
         "PATH": f"{bindir}{os.pathsep}{env['PATH']}",
         "FAKE_CURL_PLAN": str(root / "plan.json"), "FAKE_CURL_LOG": str(root / "curl.log"),
-        "FAKE_DOCKER_LOG": str(root / "docker.log"), "FAKE_CONTROL_SECRET": SECRET,
+        "FAKE_DOCKER_LOG": str(root / "docker.log"), "FAKE_CONTROL_SECRET": SECRET, "MW_MIRROR_RETRY_SECONDS": "0",
         "GITHUB_REPOSITORY": "Systemorph/MeshWeaver", "GITHUB_RUN_ID": "4242", "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_JOB": "selftest", "RUNNER_TEMP": str(root),
         "MW_REGISTRY_ADMISSION_POLL_SECONDS": "0", "MW_REGISTRY_ADMISSION_WAIT_SECONDS": "2",
@@ -229,6 +234,38 @@ def _(root: Path) -> None:
     code, out, calls, docker = run(root, [ACR, CR], [200], tool=MIRROR, env_extra={"FAKE_DOCKER_CREATE_EXIT": "1"})
     ops = [c["body"].get("op") for c in calls]
     check(code != 0 and ops == ["admit", "complete"], f"mirror: a failed copy still completes its admission — got {code}, ops={ops}")
+
+
+RESET = 'failed to do request: Put "https://cr.example/v2/x/blobs/uploads/1?_state=abc&digest=y": stream error: stream ID 57; PROTOCOL_ERROR; received from peer'
+
+
+@scenario("mirror: a lost connection is tried again, inside one admission (#10023)")
+def _(root: Path) -> None:
+    def copy(**env: str) -> tuple[int, str, list[str], list[str]]:
+        code, out, calls, docker = run(root, [ACR, CR], [200], tool=MIRROR,
+                                       env_extra={"FAKE_DOCKER_CREATE_ERROR": RESET, **env})
+        return code, out, [c["body"]["op"] for c in calls], [d for d in docker if "imagetools create" in d]
+
+    code, out, ops, tries = copy(FAKE_DOCKER_CREATE_FAILURES="1")
+    check(code == 0 and len(tries) == 2 and ops == ["admit", "complete"] and "attempt 2 of 3. The attempt before it ended with: ERROR: failed to copy" in out,
+          f"mirror: one reset costs a second attempt, not the build — got {code}, {len(tries)} tries, ops={ops}")
+    check(len(set(tries)) == 1 and tries[0].endswith("@sha256:" + "a" * 64),
+          f"mirror: every attempt copies the digest that was read, not a tag — got {tries}")
+    code, out, ops, tries = copy(FAKE_DOCKER_CREATE_FAILURES="99")
+    check(code == 1 and len(tries) == 3 and ops == ["admit", "complete"] and "GAVE UP" in out and "PROTOCOL_ERROR" in out
+          and "_state=…" in out and "_state=abc" not in out,
+          f"mirror: a registry that stays down is RED after three attempts, with the reason — got {code}, {len(tries)} tries, ops={ops}")
+    code, out, _, tries = copy(FAKE_DOCKER_CREATE_FAILURES="99", FAKE_DOCKER_CREATE_ERROR="push access denied")
+    check(code == 1 and len(tries) == 1 and "REFUSED" in out, f"mirror: a refusal is not repeated — got {code}, {len(tries)} tries")
+    code, out, _, tries = copy(FAKE_DOCKER_CREATE_FAILURES="1", FAKE_DOCKER_CREATE_ERROR="blob upload unknown: 404 Not Found")
+    check(code == 0 and len(tries) == 2, f"mirror: an expired upload session (404) is tried again — got {code}, {len(tries)} tries")
+    code, out, _, tries = copy(FAKE_DOCKER_CREATE_FAILURES="99", MW_MIRROR_RETRY_WINDOW_SECONDS="0")
+    check(code == 1 and len(tries) == 1 and "maintenance admission" in out,
+          f"mirror: no attempt starts after the retry window — got {code}, {len(tries)} tries")
+    code, out, _, tries = copy(FAKE_DOCKER_READ_FAILURES="1")
+    check(code == 0 and len(tries) == 1, f"mirror: one failed digest read is read again — got {code}, {len(tries)} tries")
+    code, out, ops, tries = copy(FAKE_DOCKER_READ_FAILURES="99")
+    check(code == 1 and not tries and not ops, f"mirror: a source that cannot be read copies nothing — got {code}, {len(tries)} tries, ops={ops}")
 
 
 @scenario("mirror: no lease-governed target asks control nothing")

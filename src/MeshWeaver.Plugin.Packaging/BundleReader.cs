@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Compression;
 using System.Text.Json;
 
@@ -82,7 +83,9 @@ public static class BundleReader
         /// (<see cref="FrameworkMvid"/>) bytes adopt on the producing build and every LATER one; a
         /// consumer running an OLDER build declines them loudly
         /// (<c>PlatformCompatibility.DeclineReason</c>). Null from a producer that predates the
-        /// field: "unknown producer = older", accepted. An INIT property for the binary-break reason
+        /// field: unknown, which is not "older" — the consumer measures every member the bytes call
+        /// before it adopts them (MeshWeaver#10011). A registry that re-serves a bundle must carry the
+        /// value on. An INIT property for the binary-break reason
         /// <see cref="AssemblyRef.SourceFingerprint"/> states.
         /// </summary>
         public string? ProducerPlatformVersion { get; init; }
@@ -553,7 +556,7 @@ public static class BundleReader
         return Read(file, nodePaths, cancellationToken);
     }
 
-    private static Manifest? ManifestOf(ZipArchive archive)
+    internal static Manifest? ManifestOf(ZipArchive archive)
     {
         var manifestEntry = archive.GetEntry(NuGetPackageWriter.ManifestEntry);
         if (manifestEntry is null)
@@ -677,24 +680,27 @@ public static class BundleReader
     {
         using var archive = new ZipArchive(bundle, ZipArchiveMode.Read, leaveOpen: true);
 
-        var manifestEntry = archive.GetEntry(NuGetPackageWriter.ManifestEntry);
-        if (manifestEntry is null)
-            return [];
-        Manifest? manifest;
-        using (var stream = manifestEntry.Open())
-            manifest = JsonSerializer.Deserialize<Manifest>(stream, Json);
-        if (manifest?.Module?.StaticAssets is not { Count: > 0 } declared)
-            return [];
+        return DeclaredStaticAssets(archive, ManifestOf(archive))
+            .Select(a => new ModuleAsset(a.Path, ReadAll(a.Entry))).ToArray();
+    }
 
-        var assets = new List<ModuleAsset>();
-        foreach (var relative in declared)
+    /// <summary>The declared static assets and their archive entries — none when one is missing.</summary>
+    internal static IReadOnlyList<(string Path, ZipArchiveEntry Entry)> DeclaredStaticAssets(
+        ZipArchive archive, Manifest? manifest)
+        => Declared(archive, manifest?.Module?.StaticAssets, NuGetPackageWriter.ModuleAssetEntryPathFor);
+
+    /// <summary>All or nothing: a declared path the archive lacks makes the whole list empty.</summary>
+    private static IReadOnlyList<(string Path, ZipArchiveEntry Entry)> Declared(
+        ZipArchive archive, IReadOnlyList<string>? declared, Func<string, string> entryPathFor)
+    {
+        var entries = new List<(string Path, ZipArchiveEntry Entry)>();
+        foreach (var path in declared ?? [])
         {
-            var entry = archive.GetEntry(NuGetPackageWriter.ModuleAssetEntryPathFor(relative));
-            if (entry is null)
+            if (archive.GetEntry(entryPathFor(path)) is not { } entry)
                 return [];
-            assets.Add(new ModuleAsset(relative, ReadAll(entry)));
+            entries.Add((path, entry));
         }
-        return assets;
+        return entries;
     }
 
     /// <summary>
@@ -724,17 +730,17 @@ public static class BundleReader
     {
         using var archive = new ZipArchive(bundle, ZipArchiveMode.Read, leaveOpen: true);
 
-        var manifestEntry = archive.GetEntry(NuGetPackageWriter.ManifestEntry);
-        if (manifestEntry is null)
-            return [];
-        Manifest? manifest;
-        using (var stream = manifestEntry.Open())
-            manifest = JsonSerializer.Deserialize<Manifest>(stream, Json);
-        if (manifest?.Module?.NativeAssets is not { Count: > 0 } declared)
-            return [];
+        return DeclaredNativeAssets(archive, ManifestOf(archive))
+            .Select(n => new ModuleAsset(n.Path, ReadAll(n.Entry))).ToArray();
+    }
 
-        var natives = new List<ModuleAsset>();
-        foreach (var relative in declared)
+    /// <summary>The declared native payloads and their archive entries — none when one is missing, a
+    /// refusal when one is declared outside the layout the loader probes.</summary>
+    internal static IReadOnlyList<(string Path, ZipArchiveEntry Entry)> DeclaredNativeAssets(
+        ZipArchive archive, Manifest? manifest)
+    {
+        var declared = manifest?.Module?.NativeAssets;
+        foreach (var relative in declared ?? [])
         {
             // 🚨 The EXACT layout, validated HERE and not only in the packer. This is the
             // boundary for a PRODUCER-controlled bundle, and the landing stage writes these paths
@@ -752,12 +758,8 @@ public static class BundleReader
                     + "the module loader probes (exactly runtimes/<rid>/native/<file>). Landing it "
                     + "would write bytes to a path nothing ever looks at — shipped in appearance, "
                     + "absent in behaviour — so the bundle is refused instead");
-            var entry = archive.GetEntry(NuGetPackageWriter.ModuleNativeEntryPathFor(relative));
-            if (entry is null)
-                return [];
-            natives.Add(new ModuleAsset(relative, ReadAll(entry)));
         }
-        return natives;
+        return Declared(archive, declared, NuGetPackageWriter.ModuleNativeEntryPathFor);
     }
 
     public static (Manifest? Manifest, IReadOnlyList<ModuleFile> Files) ReadModule(byte[] bundle)
@@ -797,30 +799,21 @@ public static class BundleReader
         cancellationToken.ThrowIfCancellationRequested();
         using var archive = new ZipArchive(bundle, ZipArchiveMode.Read, leaveOpen: true);
 
-        var manifestEntry = archive.GetEntry(NuGetPackageWriter.ManifestEntry);
-        if (manifestEntry is null)
-            return (null, []);
-
-        Manifest? manifest;
-        using (var stream = manifestEntry.Open())
-            manifest = JsonSerializer.Deserialize<Manifest>(stream, Json);
-
-        if (manifest?.Module?.Assemblies is not { Count: > 0 } declared)
-            return (manifest, []);
-
+        var manifest = ManifestOf(archive);
         var files = new List<ModuleFile>();
-        foreach (var fileName in declared)
+        foreach (var (fileName, entry) in DeclaredAssemblies(archive, manifest))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var entry = archive.GetEntry(NuGetPackageWriter.ModuleEntryPathFor(fileName));
-            if (entry is null)
-                // Incomplete closure — all or nothing (see remarks).
-                return (manifest, []);
             files.Add(new ModuleFile(fileName, ReadAll(entry)));
         }
 
         return (manifest, files);
     }
+
+    /// <summary>The module's declared assemblies and their archive entries — none when one is missing.</summary>
+    internal static IReadOnlyList<(string Path, ZipArchiveEntry Entry)> DeclaredAssemblies(
+        ZipArchive archive, Manifest? manifest)
+        => Declared(archive, manifest?.Module?.Assemblies, NuGetPackageWriter.ModuleEntryPathFor);
 
     /// <summary>
     /// One entry's bytes, allocated ONCE at the size the archive declares (#5501).
@@ -842,6 +835,48 @@ public static class BundleReader
 
     private static byte[] ReadAll(ZipArchiveEntry entry)
     {
+        RefuseImpossibleLength(entry);
+        using var source = entry.Open();
+        var bytes = GC.AllocateUninitializedArray<byte>((int)entry.Length);
+        source.ReadExactly(bytes);
+        RefuseTrailingBytes(entry, source);
+        return bytes;
+    }
+
+    /// <summary>Reads the entry to its end and keeps nothing: it throws what <see cref="ReadAll"/> throws
+    /// for the same defect, in one pooled buffer whatever the entry's size.</summary>
+    internal static void Verify(ZipArchiveEntry entry)
+    {
+        RefuseImpossibleLength(entry);
+        using var source = entry.Open();
+        var buffer = ArrayPool<byte>.Shared.Rent(VerifyBufferBytes);
+        try
+        {
+            for (var left = entry.Length; left > 0;)
+            {
+                var chunk = (int)Math.Min(left, buffer.Length);
+                source.ReadExactly(buffer, 0, chunk);
+                left -= chunk;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+        RefuseTrailingBytes(entry, source);
+    }
+
+    private const int VerifyBufferBytes = 64 * 1024;
+
+    private static void RefuseTrailingBytes(ZipArchiveEntry entry, Stream source)
+    {
+        if (source.ReadByte() != -1)
+            throw new InvalidDataException(
+                $"bundle entry '{entry.FullName}' holds more than the {entry.Length:N0} bytes it declares");
+    }
+
+    private static void RefuseImpossibleLength(ZipArchiveEntry entry)
+    {
         // 🚨 The declared length comes from the PRODUCER's central directory, so it is checked
         // before anything is allocated from it. Deflate cannot expand beyond ~1032:1, and a Stored
         // entry cannot expand at all, so a length past that bound is a lie. Allocating it would
@@ -851,12 +886,5 @@ public static class BundleReader
             throw new InvalidDataException(
                 $"bundle entry '{entry.FullName}' declares {entry.Length:N0} bytes from "
                 + $"{entry.CompressedLength:N0} compressed, which no Deflate stream can expand to");
-        using var source = entry.Open();
-        var bytes = GC.AllocateUninitializedArray<byte>((int)entry.Length);
-        source.ReadExactly(bytes);
-        if (source.ReadByte() != -1)
-            throw new InvalidDataException(
-                $"bundle entry '{entry.FullName}' holds more than the {entry.Length:N0} bytes it declares");
-        return bytes;
     }
 }

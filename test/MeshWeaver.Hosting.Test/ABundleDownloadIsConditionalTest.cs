@@ -38,6 +38,15 @@ public class ABundleDownloadIsConditionalTest(ITestOutputHelper output) : Monoli
     private PluginBundleClient Client() =>
         new(Mesh, Url, "mwi_key") { BundleCacheDirectory = cacheDirectory };
 
+    private static byte[] BytesOf(PluginBundleClient.FetchResult result)
+    {
+        using var archive = result.Bytes;
+        archive.Should().NotBeNull();
+        using var bytes = new MemoryStream();
+        archive?.FromStart().CopyTo(bytes);
+        return bytes.ToArray();
+    }
+
     private async Task<PluginBundleClient.FetchResult> Download(PluginBundleClient client) =>
         await client.DownloadOverHttp("Cursor", "1.0.0")
             .Should().Within(TestTimeouts.Convergence).Emit("the download answers", TestContext.Current.CancellationToken);
@@ -50,7 +59,7 @@ public class ABundleDownloadIsConditionalTest(ITestOutputHelper output) : Monoli
         var first = await Download(Client());
 
         first.Kind.Should().Be(BundleAdoptionKind.Adopted);
-        first.Bytes.Should().Equal(registry.Body);
+        BytesOf(first).Should().Equal(registry.Body);
         registry.IfNoneMatch.Should().ContainSingle().Which.Should().BeNull("nothing is held yet");
     }
 
@@ -67,7 +76,7 @@ public class ABundleDownloadIsConditionalTest(ITestOutputHelper output) : Monoli
         registry.IfNoneMatch.Last().Should().Be(registry.ETag, "the held tag is presented");
         registry.Served200.Should().Be(1, "the archive was sent once");
         second.Kind.Should().Be(BundleAdoptionKind.Adopted);
-        second.Bytes.Should().Equal(registry.Body, "a 304 keeps the local bytes");
+        BytesOf(second).Should().Equal(registry.Body, "a 304 keeps the local bytes");
     }
 
     [Fact(Timeout = 120_000)]
@@ -80,12 +89,12 @@ public class ABundleDownloadIsConditionalTest(ITestOutputHelper output) : Monoli
 
         registry.Replace("\"v2\"", [9, 9, 9, 9]);
         var changed = await Download(client);
-        changed.Bytes.Should().Equal(registry.Body, "the registry's tag moved, so the new archive was sent");
+        BytesOf(changed).Should().Equal(registry.Body, "the registry's tag moved, so the new archive was sent");
         registry.Served200.Should().Be(2);
 
         var again = await Download(client);
         registry.IfNoneMatch.Last().Should().Be("\"v2\"", "the new tag replaced the old one");
-        again.Bytes.Should().Equal([9, 9, 9, 9]);
+        BytesOf(again).Should().Equal([9, 9, 9, 9]);
         registry.Served200.Should().Be(2, "and is now a 304");
     }
 
@@ -111,12 +120,12 @@ public class ABundleDownloadIsConditionalTest(ITestOutputHelper output) : Monoli
         using var cancelled = new CancellationTokenSource();
         await cancelled.CancelAsync();
 
-        await cache.Keep("https://registry.test/x", "\"t\"", [1, 2, 3], cancelled.Token);
+        await cache.Keep("https://registry.test/x", "\"t\"", new MemoryStream([1, 2, 3]), cancelled.Token);
 
         cache.HeldTag("https://registry.test/x").Should().BeNull();
         (Directory.Exists(cacheDirectory) ? Directory.GetFiles(cacheDirectory, "*.tmp") : [])
             .Should().BeEmpty();
-        await cache.Keep("https://registry.test/x", "\"t\"", [1, 2, 3], ct);
+        await cache.Keep("https://registry.test/x", "\"t\"", new MemoryStream([1, 2, 3]), ct);
         cache.HeldTag("https://registry.test/x").Should().Be("\"t\"");
     }
 
@@ -130,7 +139,7 @@ public class ABundleDownloadIsConditionalTest(ITestOutputHelper output) : Monoli
         File.SetLastWriteTimeUtc(orphan, DateTime.UtcNow.AddHours(-3));
 
         await new BundleBodyCache(cacheDirectory, BundleBodyCache.DefaultMaxBytes)
-            .Keep("https://registry.test/y", "\"t\"", [1], ct);
+            .Keep("https://registry.test/y", "\"t\"", new MemoryStream([1]), ct);
 
         File.Exists(orphan).Should().BeFalse();
     }

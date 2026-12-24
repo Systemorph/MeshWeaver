@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Reactive.Linq;
 using System.Text.Json;
 using MeshWeaver.Graph.Configuration;
+using MeshWeaver.Hosting;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
@@ -124,6 +125,16 @@ public sealed class PluginBundleClient
     /// directory under the temp path; a test sets its own.
     /// </summary>
     internal string? BundleCacheDirectory { get; init; }
+
+    /// <summary>Where a download is spooled until its landing has read it. Defaults to the temp path; a
+    /// test sets its own.</summary>
+    internal string? BundleSpoolDirectory { get; init; }
+
+    private SpooledBundle NewArchive() => SpooledBundle.Create(
+        BundleSpoolDirectory ?? Path.GetTempPath(),
+        ex => _logger?.LogWarning(ex,
+            "Bundle downloads from {Registry} cannot be spooled to disk ({Cause}) — held in memory instead",
+            _registryUrl, ex.Message));
 
     /// <summary>Creates the client.</summary>
     /// <param name="hub">Calling hub — supplies the I/O pool, the workspace the seeder writes
@@ -336,12 +347,13 @@ public sealed class PluginBundleClient
         // connection and never beginning a response — and a buffered `SendAsync(request, ct)`
         // left that to the transport pipeline, whose attempt timeout retries inside a budget that
         // cannot hold the retry and whose event names neither the route nor the stage.
-        var receipt = await Receive(request, "Bundle index", ct).ConfigureAwait(false);
+        var receipt = await Receive(request, "Bundle index", SpooledBundle.InMemory, ct).ConfigureAwait(false);
 
         if (receipt.Status == System.Net.HttpStatusCode.NotFound)
             return new BundleIndex(null, []);
 
-        var json = System.Text.Encoding.UTF8.GetString(receipt.Body);
+        using var text = new StreamReader(receipt.Archive.FromStart(), System.Text.Encoding.UTF8);
+        var json = await text.ReadToEndAsync(ct).ConfigureAwait(false);
         if (!receipt.IsSuccess)
             // Carries the status (see RegistryResponseException): the index read shares the
             // registry's availability, so a caller deciding whether to re-ask must be able to
@@ -372,7 +384,7 @@ public sealed class PluginBundleClient
         _logger?.LogInformation(
             "Bundle index from {Registry}: {Bytes} byte(s) in {Elapsed} ms, {Count} bundle(s) "
             + "advertised on {Identity}/{Architecture}",
-            _registryUrl, receipt.Body.Length, (long)receipt.Elapsed.TotalMilliseconds,
+            _registryUrl, receipt.Archive.Length, (long)receipt.Elapsed.TotalMilliseconds,
             index.Bundles?.Count ?? 0, PrebuiltAssemblySeeder.LiveFrameworkMvid,
             ReleaseArchitecture.Live);
         return index;
@@ -567,11 +579,12 @@ public sealed class PluginBundleClient
                     return Observable.Return<IReadOnlyList<ShippedBuild>>([]);
                 }
                 var origin = $"{_registryUrl} {pluginId}@{bundle.Version}";
-                var exact = MeshWeaver.Hosting.PrebuiltAdoptionPolicy.Resolve(_hub.ServiceProvider) == MeshWeaver.Hosting.VersionStrictness.Exact;
+                var exact = PrebuiltAdoptionPolicy.Resolve(_hub.ServiceProvider) == VersionStrictness.Exact;
                 return Download(pluginId, bundle, index)
                     .SelectMany(result => result.Bytes is null
                         ? Observable.Return<IReadOnlyList<ShippedBuild>>([])
-                        : _httpPool.InvokeBlocking(ct => ShippedBuildsOf(BundleReader.Read(result.Bytes, ct), origin, _logger, exact)));
+                        : result.Bytes.Reading(archive => _httpPool.InvokeBlocking(ct => ShippedBuildsOf(
+                            BundleReader.Read(archive.FromStart(), null, ct), origin, _logger, exact))));
             })
             .Catch((Exception ex) =>
             {
@@ -603,48 +616,59 @@ public sealed class PluginBundleClient
         ILogger? logger, string liveKey, string? livePlatformVersion, bool exact = false)
     {
         var (manifest, assemblies) = read;
-        // A producer NEWER than the running build under THIS compatibility key is not declined on the
-        // comparison: each payload is measured (types and members, against the running process) and
-        // only those that link are returned. Everything else declines exactly as before.
-        // Exact (Modules:VersionStrictness) keeps the plain producer-floor decline here too, as in the sweep.
-        if (!exact
-            && manifest is not null
-            && MeshWeaver.Compiler.PlatformCompatibility.IsFloorOnlyDecline(
-                manifest.FrameworkMvid, manifest.ProducerPlatformVersion, manifest.PlatformCeiling,
-                liveKey, livePlatformVersion))
-        {
-            var closure = assemblies.Select(a => Path.GetFileNameWithoutExtension(a.NodePath))
-                .Concat((manifest!.Assemblies ?? []).Select(e => Path.GetFileNameWithoutExtension(e.Assembly ?? "")))
-                .Concat((manifest.Module?.Assemblies ?? []).Select(f => Path.GetFileNameWithoutExtension(f)))
-                .Where(n => !string.IsNullOrEmpty(n))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var surface = ModulePlatformSurface.OfRunningProcess(AppContext.BaseDirectory);
-            var linked = new List<ShippedBuild>();
-            foreach (var a in assemblies)
-            {
-                var link = ModulePlatformLink.Check(a.Assembly, a.NodePath, closure, surface, ModuleLinkOptions.WithMembers);
-                if (link.MayLoad)
-                    linked.Add(new ShippedBuild(a.NodePath, a.Assembly, a.Pdb, origin));
-                else
-                    logger?.LogInformation(
-                        "Shipped build {NodePath} from {Origin} (platform {Producer}, running {Running}) needs "
-                        + "surface this platform lacks: {Report} - compiling instead",
-                        a.NodePath, origin, manifest.ProducerPlatformVersion,
-                        livePlatformVersion, link.Report());
-            }
-            return linked;
-        }
+        if (manifest is null)
+            return DeclinedWhole("the bundle has no readable manifest");
         if (PrebuiltAssemblySeeder.DeclineReason(
-                manifest?.FrameworkMvid, manifest?.ProducerPlatformVersion, manifest?.PlatformCeiling,
-                liveKey, livePlatformVersion) is { } reason)
+                manifest.FrameworkMvid, null, manifest.PlatformCeiling, liveKey, livePlatformVersion) is { } reason)
+            return DeclinedWhole(reason);
+
+        // Same compatibility key, inside the ceiling. A producer NEWER than the running build, or one
+        // the manifest does not name (MeshWeaver#10011), is not judged on a version: each payload is
+        // measured (types and members, against the running process) and only those that link are
+        // returned. Exact (Modules:VersionStrictness) keeps the plain decline of a newer producer.
+        var live = new PrebuiltAdoptionPolicy.Live(liveKey, livePlatformVersion, RequirePrebuilt: false);
+        var decision = PrebuiltAdoptionPolicy.Decide(
+            exact ? VersionStrictness.Exact : VersionStrictness.Family, CandidateOf(manifest), live);
+        if (!decision.Adopts)
+            return DeclinedWhole(decision.Reason);
+
+        var closure = PrebuiltAdoptionPolicy.ClosureOf(manifest);
+        var surface = RunningSurface();
+        var linked = new List<ShippedBuild>();
+        foreach (var a in assemblies)
         {
-            logger?.LogInformation("Shipped builds from {Origin} declined whole: {Reason}", origin, reason);
+            var verdict = PrebuiltAdoptionPolicy.Measure(decision, a.Assembly, a.NodePath, closure, surface, live);
+            if (verdict.Adopts)
+                linked.Add(new ShippedBuild(a.NodePath, a.Assembly, a.Pdb, origin));
+            else
+                logger?.LogWarning(
+                    "Shipped build {NodePath} from {Origin} (platform {Producer}, running {Running}) not used: "
+                    + "{Reason}",
+                    a.NodePath, origin, manifest.ProducerPlatformVersion ?? "(not stated)",
+                    livePlatformVersion, verdict.Reason);
+        }
+        return linked;
+
+        IReadOnlyList<ShippedBuild> DeclinedWhole(string why)
+        {
+            logger?.LogInformation("Shipped builds from {Origin} declined whole: {Reason}", origin, why);
             return [];
         }
-        return assemblies
-            .Select(a => new ShippedBuild(a.NodePath, a.Assembly, a.Pdb, origin))
-            .ToList();
     }
+
+    /// <summary>The bundle as <see cref="PrebuiltAdoptionPolicy"/> sees it. No release marker is
+    /// consulted: every caller has already established the compatibility key.</summary>
+    private static PrebuiltAdoptionPolicy.Candidate CandidateOf(BundleReader.Manifest manifest) =>
+        new(manifest.FrameworkMvid, null, manifest.Module?.MinMeshVersion)
+        {
+            ProducerPlatformVersion = manifest.ProducerPlatformVersion,
+            PlatformCeiling = manifest.PlatformCeiling,
+        };
+
+    /// <summary>The running process's surface, read on the first assembly that owes a measurement.</summary>
+    private static Lazy<ModulePlatformSurface> RunningSurface() =>
+        new(() => ModulePlatformSurface.OfRunningProcess(AppContext.BaseDirectory),
+            LazyThreadSafetyMode.ExecutionAndPublication);
 
     /// <summary>
     /// Records a miss and reports it as the zero every caller already handles — or, on a mesh that
@@ -1054,7 +1078,7 @@ public sealed class PluginBundleClient
     internal IObservable<int> LandFromBundle(
         string pluginId, string moduleName, string? packagePath, string version, byte[] bundleBytes,
         string? advertisedFrameworkMvid = null) =>
-        LandFromBundleOutcome(pluginId, moduleName, packagePath, version, bundleBytes, advertisedFrameworkMvid)
+        LandFromBundleOutcome(pluginId, moduleName, packagePath, version, SpooledBundle.Of(bundleBytes), advertisedFrameworkMvid)
             .Select(landed => landed.Count);
 
     /// <summary>
@@ -1064,14 +1088,18 @@ public sealed class PluginBundleClient
     /// still faults, exactly as before, and the caller's catch names it.
     /// </summary>
     internal IObservable<(int Count, string? Version, string? Refusal, bool Transient)> LandFromBundleOutcome(
-        string pluginId, string moduleName, string? packagePath, string version, byte[] bundleBytes,
+        string pluginId, string moduleName, string? packagePath, string version, SpooledBundle archive,
         string? advertisedFrameworkMvid = null, string? intent = null, bool recordAtPlan = false,
         string? incarnationAtPlan = null) =>
-        // Not atomic: the closure is one decompression per declared assembly, checked between them.
-        _httpPool.InvokeBlocking(ct => BundleReader.ReadModule(bundleBytes, ct))
-            .SelectMany(payload =>
+        // The archive and the bundle read from it stay open until the landing has ANSWERED: the entries are
+        // opened one at a time wherever they are written (staged for the owner, or landed here).
+        archive.Reading(spooled =>
+        // Not atomic: opening verifies one entry at a time, and the token is checked between them.
+        _httpPool.InvokeBlocking(ct => ModuleBundle.Open(spooled.FromStart(), ct))
+            .SelectMany(opened => Observable.Using(() => opened, bundle =>
             {
-                var (manifest, files) = payload;
+                var manifest = bundle.Manifest;
+                var files = bundle.Files;
                 // Exactly the condition under which SeedAll would answer "declares no NodeTypes":
                 // a manifest this lane does not decline, no stated miss, no NodeType assembly.
                 if (PrebuiltAssemblySeeder.DeclineReason(manifest?.FrameworkMvid) is null
@@ -1133,8 +1161,7 @@ public sealed class PluginBundleClient
                 // operation at a time, against the retirement as it stands then; or, for a fresh
                 // package with no record, against the module's own tombstone on the volume.
                 return ModuleLandingOwner.Land(_hub, landing, new ModuleLandingArguments(
-                        moduleName,
-                        files.Select(f => (f.FileName, f.Bytes)).ToArray())
+                        moduleName, files)
                     {
                         // Which exact platform build produced these bytes — the registry's
                         // per-bundle claim first, the archive's requested-lane stamp only as the
@@ -1148,9 +1175,7 @@ public sealed class PluginBundleClient
                         // A view pack's wwwroot rides the bundle (#1724's provider serves it from
                         // the module folder); without this the pack lands unstyled and its
                         // collocated JS 404s.
-                        StaticAssets = BundleReader.ReadModuleAssets(bundleBytes) is { Count: > 0 } assets
-                            ? [.. assets.Select(a => (a.RelativePath, a.Bytes))]
-                            : null,
+                        StaticAssets = bundle.StaticAssets,
                         // #4158 — the producing repository's commit these bytes were built from,
                         // read off the bundle the consumer actually downloaded. Recorded on the
                         // activation entry so this deployment's [ModuleLoad] line can say what the
@@ -1164,9 +1189,7 @@ public sealed class PluginBundleClient
                         // and is checked on both sides — the reader refuses a bundle declaring
                         // anything but runtimes/<rid>/native/<file>, and the landing refuses it
                         // again before a byte reaches disk.
-                        NativeAssets = BundleReader.ReadModuleNativeAssets(bundleBytes) is { Count: > 0 } natives
-                            ? [.. natives.Select(n => (n.RelativePath, n.Bytes))]
-                            : null,
+                        NativeAssets = bundle.NativeAssets,
                     }, intent, recordAtPlan, _logger, incarnationAtPlan)
                     .Select(verdict => verdict.Applied
                         ? (Count: files.Count, Version: (string?)declaredVersion, Refusal: (string?)null, Transient: false)
@@ -1181,7 +1204,7 @@ public sealed class PluginBundleClient
                             _logger?.LogInformation(
                                 "Module '{Module}' of {Plugin}: NOT landed — {Refusal}", moduleName, pluginId, landed.Refusal);
                     });
-            });
+            })));
 
     /// <summary>
     /// The version a downloaded bundle declares for its MODULE bytes: the module section's own
@@ -1240,7 +1263,7 @@ public sealed class PluginBundleClient
     /// the tag a 304 confirmed, or the one a 200 stated; null for an OCI artifact (its digest is its
     /// identity) and for a registry that states none.</param>
     internal sealed record FetchResult(
-        byte[]? Bytes, BundleAdoptionKind Kind, string? Reason = null, bool Transient = false, string? ETag = null);
+        SpooledBundle? Bytes, BundleAdoptionKind Kind, string? Reason = null, bool Transient = false, string? ETag = null);
 
     /// <summary>
     /// The bytes of <paramref name="bundle"/>: from the fleet's OCI registry by digest when the
@@ -1335,9 +1358,6 @@ public sealed class PluginBundleClient
             var client = new OciRegistryClient(
                 _hub, reference.Registry, _credential,
                 httpClientName: InstanceRegistrationClient.BundleHttpClientName, logger: _logger);
-            // Dropped, never landed, when the transfer faults: ToArray is read only after the
-            // receipt, which the client emits only once the bytes hashed to the layer's digest.
-            var buffer = new MemoryStream();
             return client.GetManifest(reference.Repository, reference.Digest)
                 .SelectMany(manifest =>
                 {
@@ -1347,7 +1367,10 @@ public sealed class PluginBundleClient
                         return Observable.Throw<FetchResult>(new RegistryRefusedException(
                             $"the manifest {reference.Digest} at {reference.Registry}/{reference.Repository} "
                             + $"carries no {OciRegistryClient.BundleLayerMediaType} layer"));
-                    return client.GetBlob(reference.Repository, layer.Digest, () => buffer)
+                    // Closed, never landed, when the transfer faults: the archive is handed on only with
+                    // the receipt, which the client emits only once the bytes hashed to the layer's digest.
+                    var archive = NewArchive();
+                    return client.GetBlob(reference.Repository, layer.Digest, archive.Destination)
                         .Select(receipt =>
                         {
                             _logger?.LogInformation(
@@ -1355,8 +1378,9 @@ public sealed class PluginBundleClient
                                 + "digest-verified", pluginId, version, receipt.Size, artifact);
                             _bootProgress?.BundleDownloaded(pluginId, version, receipt.Size,
                                 Stopwatch.GetElapsedTime(started));
-                            return new FetchResult(buffer.ToArray(), BundleAdoptionKind.Adopted);
-                        });
+                            return new FetchResult(archive, BundleAdoptionKind.Adopted);
+                        })
+                        .Do(_ => { }, _ => archive.Dispose());
                 });
         })
         .Catch((OciDigestMismatchException ex) =>
@@ -1409,12 +1433,12 @@ public sealed class PluginBundleClient
             var heldTag = kept.HeldTag(url);
             if (heldTag is not null)
                 request.Headers.TryAddWithoutValidation("If-None-Match", heldTag);
-            var receipt = await Receive(request, $"Bundle for {pluginId}@{version}", ct)
+            var receipt = await Receive(request, $"Bundle for {pluginId}@{version}", NewArchive, ct)
                 .ConfigureAwait(false);
 
             if (receipt.Status == System.Net.HttpStatusCode.NotModified && heldTag is not null)
             {
-                var local = await kept.ReadBody(url, ct).ConfigureAwait(false);
+                var local = kept.OpenBody(url);
                 if (local is not null)
                 {
                     _logger?.LogInformation(
@@ -1473,15 +1497,15 @@ public sealed class PluginBundleClient
             _logger?.LogInformation(
                 "Bundle for {Plugin}@{Version}: {Bytes} byte(s) over HTTP from {Registry} in "
                 + "{Elapsed} ms ({Throughput} KiB/s)",
-                pluginId, version, receipt.Body.Length, _registryUrl,
+                pluginId, version, receipt.Archive.Length, _registryUrl,
                 (long)receipt.Elapsed.TotalMilliseconds,
-                ThroughputKibPerSecond(receipt.Body.Length, receipt.Elapsed));
-            _bootProgress?.BundleDownloaded(pluginId, version, receipt.Body.Length, receipt.Elapsed);
+                ThroughputKibPerSecond(receipt.Archive.Length, receipt.Elapsed));
+            _bootProgress?.BundleDownloaded(pluginId, version, receipt.Archive.Length, receipt.Elapsed);
 
             if (!string.IsNullOrEmpty(receipt.ETag))
-                await kept.Keep(url, receipt.ETag, receipt.Body, ct).ConfigureAwait(false);
+                await kept.Keep(url, receipt.ETag, receipt.Archive.FromStart(), ct).ConfigureAwait(false);
 
-            return new FetchResult(receipt.Body, BundleAdoptionKind.Adopted, ETag: receipt.ETag);
+            return new FetchResult(receipt.Archive, BundleAdoptionKind.Adopted, ETag: receipt.ETag);
         }));
 
     /// <summary>
@@ -1530,12 +1554,17 @@ public sealed class PluginBundleClient
     /// </summary>
     internal IObservable<string?> CurrentBytesTag(string pluginId, string version) =>
         DownloadOverHttp(pluginId, version)
-            .Select(result => result.Bytes is null || string.IsNullOrEmpty(result.ETag) ? null : result.ETag);
+            .Select(result =>
+            {
+                // Only the tag is wanted; the body, when there is one, is already kept.
+                using var archive = result.Bytes;
+                return archive is null || string.IsNullOrEmpty(result.ETag) ? null : result.ETag;
+            });
 
     /// <summary>One registry transfer that ran to the end of its body: the status the registry
     /// answered, the body, and how long the whole transfer took from the request going out.</summary>
     internal sealed record TransferReceipt(
-        System.Net.HttpStatusCode Status, byte[] Body, TimeSpan Elapsed, string? ETag = null)
+        System.Net.HttpStatusCode Status, SpooledBundle Archive, TimeSpan Elapsed, string? ETag = null)
     {
         /// <summary>A 2xx answer.</summary>
         public bool IsSuccess => (int)Status is >= 200 and < 300;
@@ -1576,11 +1605,12 @@ public sealed class PluginBundleClient
     /// it names the registry, because an instance may have several configured.</para>
     /// </summary>
     private async Task<TransferReceipt> Receive(
-        HttpRequestMessage request, string transfer, CancellationToken ct)
+        HttpRequestMessage request, string transfer, Func<SpooledBundle> destination, CancellationToken ct)
     {
         var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         var progress = new TransferProgress();
         long? declared = null;
+        SpooledBundle? archive = null;
         try
         {
             using var resp = await BeginResponse(request, transfer, startedAt, ct).ConfigureAwait(false);
@@ -1593,18 +1623,18 @@ public sealed class PluginBundleClient
                     System.Diagnostics.Stopwatch.GetElapsedTime(startedAt), 0, declared, bound);
 
             await using var body = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            using var buffer = declared is > 0 and <= int.MaxValue
-                ? new System.IO.MemoryStream((int)declared.Value)
-                : new System.IO.MemoryStream();
-            await CopyStallBounded(body, buffer, transfer, declared, bound, progress, startedAt, ct)
+            // A refusal's body is a sentence, not an archive.
+            archive = resp.IsSuccessStatusCode ? destination() : SpooledBundle.InMemory();
+            await CopyStallBounded(body, archive.FromStart(), transfer, declared, bound, progress, startedAt, ct)
                 .ConfigureAwait(false);
 
             return new TransferReceipt(
-                resp.StatusCode, buffer.ToArray(), System.Diagnostics.Stopwatch.GetElapsedTime(startedAt),
+                resp.StatusCode, archive, System.Diagnostics.Stopwatch.GetElapsedTime(startedAt),
                 resp.Headers.ETag?.ToString());
         }
         catch (Exception ex)
         {
+            archive?.Dispose();
             _logger?.LogWarning(
                 "{Transfer} over HTTP from {Registry} did NOT complete after {Elapsed} ms — "
                 + "{Received} of {Declared} byte(s) had arrived. Cause: {Cause}",
@@ -1735,9 +1765,9 @@ public sealed class PluginBundleClient
     /// Merge: each seed writes the NodeType node through its owning hub, and letting them overlap
     /// buys nothing (the writes serialise there anyway) while making the log order meaningless.</para>
     /// </summary>
-    private IObservable<int> SeedAll(string pluginId, byte[] bundleBytes) =>
+    private IObservable<int> SeedAll(string pluginId, SpooledBundle archive) =>
         // Not atomic: one decompression per manifest assembly, checked between them.
-        _httpPool.InvokeBlocking(ct => BundleReader.Read(bundleBytes, ct))
+        archive.Reading(spooled => _httpPool.InvokeBlocking(ct => BundleReader.Read(spooled.FromStart(), null, ct)))
             .SelectMany(payload =>
             {
                 var (manifest, assemblies) = payload;
@@ -1819,8 +1849,28 @@ public sealed class PluginBundleClient
                         "the bundle carried no assemblies" + why);
                 }
 
+                // 🚨 MeshWeaver#10011 — the same decision and the same measurement the published share
+                // applies (PrebuiltAdoptionPolicy). This lane used to compare versions only: a NEWER
+                // producer was declined whole, and a manifest that named NO producer (which is what the
+                // registry served) was adopted unmeasured, as if unknown meant older. 25 NodeTypes
+                // compiled on a newer platform landed that way and called a member this one lacks.
+                var live = PrebuiltAdoptionPolicy.LiveOf(_hub.ServiceProvider);
+                var decision = PrebuiltAdoptionPolicy.Decide(
+                    PrebuiltAdoptionPolicy.Resolve(_hub.ServiceProvider), CandidateOf(manifest!), live);
+                if (!decision.Adopts)
+                {
+                    _logger?.LogWarning(
+                        "Bundle for {Plugin} DECLINED whole: {Reason} — {Consequence}",
+                        pluginId, decision.Reason, MissConsequence("compiling instead"));
+                    return Miss(pluginId, BundleAdoptionKind.BundleDeclined, decision.Reason);
+                }
+                var closure = PrebuiltAdoptionPolicy.ClosureOf(manifest!);
+                var surface = RunningSurface();
+
                 return assemblies
-                    .Select(a => PrebuiltAssemblySeeder.SeedDetailed(
+                    .Select(a => Measured(a, pluginId, decision, closure, surface, live) is { } refused
+                        ? Observable.Return((a.NodePath, Outcome: refused))
+                        : PrebuiltAssemblySeeder.SeedDetailed(
                         _hub, a.NodePath, a.Assembly, a.Pdb, manifest!.FrameworkMvid, _logger,
                         a.Dependencies,
                         // 🚨 #2813 — the producer's source fingerprint, or null from a legacy
@@ -1840,8 +1890,11 @@ public sealed class PluginBundleClient
                         a.SourcePaths,
                         a.SourceIncludes,
                         // The bytes' platform RANGE (policy platform-backwards-compatibility):
-                        // declined loudly outside floor..ceiling, never adopted.
-                        manifest.ProducerPlatformVersion,
+                        // declined loudly outside floor..ceiling, never adopted. Bytes that crossed
+                        // the floor on the measurement are stamped with the RUNNING build, the one
+                        // they were verified to bind on.
+                        PrebuiltAdoptionPolicy.StampedPlatformVersion(
+                            decision, live.PlatformVersion, manifest.ProducerPlatformVersion),
                         manifest.PlatformCeiling)
                         // The producer's dependency edges for the build the record now serves
                         // (Doc/Architecture/DependencyGraph → adopted prebuilts). Never changes the verdict.
@@ -1887,6 +1940,25 @@ public sealed class PluginBundleClient
                     })
                     .Select(seeded => seeded.Count(s => PrebuiltAssemblySeeder.IsCovered(s.Outcome)));
             });
+
+    /// <summary>
+    /// Runs the link check <paramref name="decision"/> calls for over one payload; null when it may be
+    /// seeded, else the outcome to record. Named loudly, with the missing member: the type keeps the
+    /// build it serves (or compiles), and this line is the only place that says why.
+    /// </summary>
+    private PrebuiltAssemblySeeder.SeedOutcome? Measured(
+        BundleReader.Payload payload, string pluginId, AdoptionDecision decision,
+        IReadOnlySet<string> closure, Lazy<ModulePlatformSurface> surface, PrebuiltAdoptionPolicy.Live live)
+    {
+        var verdict = PrebuiltAdoptionPolicy.Measure(
+            decision, payload.Assembly, payload.NodePath, closure, surface, live);
+        if (verdict.Adopts)
+            return null;
+        _logger?.LogWarning(
+            "Bundle for {Plugin}: {NodePath} NOT adopted ({Verdict}): {Reason}",
+            pluginId, payload.NodePath, verdict.Verdict, verdict.Reason);
+        return PrebuiltAssemblySeeder.SeedOutcome.DeclinedUnlinkable;
+    }
 
     // Per-REQUEST auth header — never on the client: _http can be the process-wide SharedHttp, and
     // mutating its DefaultRequestHeaders would leak this registry's token to every other registry.

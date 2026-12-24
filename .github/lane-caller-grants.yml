@@ -137,22 +137,20 @@ repos:
         job: review-answered
         lane: node-repo-review-answered.yml
         grants: {actions: write, checks: read, contents: read, issues: read, pull-requests: read}
-      # ── Review answered, outage retry (MeshWeaver#7187) — ARRIVING. Plugins called the review-answered lane but never the
+      # ── Review answered, outage retry (MeshWeaver#7187). Plugins called the review-answered lane but never the
       # retry listener beside it, so an API-outage red ("API rate limit exceeded for installation", Plugins#5708, 2026-11-20)
       # was never re-run and the pull request stayed blocked until a person re-ran it (control triage fb-0048a712).
       - workflow: review-answered-retry.yml
         job: retry
         lane: node-repo-review-answered-retry.yml
         grants: {actions: write, contents: read, pull-requests: read}
-        pending: the thin review-answered-retry.yml caller lands in the MeshWeaver.Plugins pull request that follows core's roster row (control triage fb-0048a712)
-      # ── Request review on real change (policy review-on-real-change) — ARRIVING. With the ruleset's Copilot rule at
+      # ── Request review on real change (policy review-on-real-change). With the ruleset's Copilot rule at
       # `review_on_push: false`, this caller requests the review a push still owes (its own diff changed); the lane's
       # one GraphQL requestReviews needs `pull-requests: write`.
       - workflow: request-review-on-change.yml
         job: request
         lane: node-repo-request-review.yml
         grants: {contents: read, pull-requests: write}
-        pending: this repository's thin request-review-on-change.yml caller lands after core's node-repo-request-review.yml is on main (policy review-on-real-change)
       # ── Standing build hosts (H7) — LANDED (H7, 2026-10-25): who runs the heavy legs, and the follow jobs that carry a host's verdict.
       - workflow: ci.yml
         job: compile-check-follow
@@ -195,8 +193,8 @@ repos:
       - workflow: ci.yml
         job: publish-modules
         lane: node-repo-module-publish.yml
-        grants: {contents: read}
-        pending: Systemorph/MeshWeaver.Plugins#4842 lands the caller (MeshWeaver.Plugins#4478 slice 2)
+        # `actions: read`: its newest-only check reads the trunk tip's run (MeshWeaver.Plugins#7240).
+        grants: {contents: read, actions: read}
       # (The template-feed private publisher, MeshWeaver#7660, was RETIRED in MeshWeaver.Plugins 1e5652e0cb,
       # 2026-11-14 — its row is gone; core's own `workflow_run` lane is the template-feed lane's only caller.)
 
