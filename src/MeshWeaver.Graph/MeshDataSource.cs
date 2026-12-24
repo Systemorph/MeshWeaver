@@ -1255,6 +1255,24 @@ public static class MeshDataSourceExtensions
     private static bool SealStillHolds(RecentlyDeletedRegistry registry, string path)
         => registry.IsVersionGuardedDeletionInFlight(path) || registry.IsUnderActiveDeletion(path, out string? _);
 
+    /// <summary>
+    /// Makes a failed save due at the first instant of the hub's shutdown
+    /// (<see cref="PendingOwnSave.RetryFailedSaveNow"/>). A signal that faults leaves a failed save to the
+    /// dispose flush, which can come too late on a stopping silo, so that is logged.
+    /// </summary>
+    /// <param name="shuttingDown">The hub's shutdown signal.</param>
+    /// <param name="pending">The own-save tracker.</param>
+    /// <param name="logger">Resolved while the hub is alive; never the hub itself.</param>
+    /// <param name="path">The node's path, for the log line.</param>
+    /// <returns>The subscription to the signal.</returns>
+    internal static IDisposable RetryFailedSaveOnShutdown(
+        IObservable<Unit> shuttingDown, PendingOwnSave pending, ILogger? logger, string path)
+        => shuttingDown.Subscribe(
+            _ => pending.RetryFailedSaveNow(),
+            ex => logger?.LogWarning(ex,
+                "[SaveMeshNode] the shutdown signal of {Path} faulted: a failed save is no longer retried at once "
+                + "when the hub shuts down, only by its pause or the dispose flush", path));
+
     internal sealed class PendingOwnSave
     {
         private volatile MeshNode? latest;
@@ -1941,7 +1959,9 @@ public static class MeshDataSourceExtensions
                     ownStream, resumeNudges, cache, new WeakReference<IMessageHub>(hub), SaveSampleInterval, pending);
                 hub.RegisterForDisposal(saveSub);
                 // Captures the tracker only, never the hub (see InstallPersistenceSampler).
-                hub.RegisterForDisposal(hub.ShuttingDown.Subscribe(_ => pending.RetryFailedSaveNow(), _ => { }));
+                hub.RegisterForDisposal(RetryFailedSaveOnShutdown(hub.ShuttingDown, pending,
+                    hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("MeshWeaver.Graph.SaveMeshNodeHandler"),
+                    hub.Address.Path));
                 // 🚨 Final flush — the update-path twin of MeshNodeTypeSource's
                 // FlushPendingWrites dispose action (which covers creates/deletes). A write
                 // that commits and ACKS during the Quiescing window sits in the 200 ms Sample
