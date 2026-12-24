@@ -258,7 +258,7 @@ The read-only rendering is a plain label showing the stored path.
 
 ### `[MeshNodeCollection]`
 
-The collection counterpart of `[MeshNode]`: marks a collection property as holding mesh-node references. The Editor renders a full-width inline collection section — existing entries as chips, with add/remove actions when the property is editable. Queries use the same syntax and template variables as `[MeshNode]`.
+The collection counterpart of `[MeshNode]`: marks a collection property as holding mesh-node references. The Editor renders a full-width inline collection section — existing entries as chips, with add/remove actions when the property is editable. Queries use the same syntax and template variables as `[MeshNode]`. On a node's page each add and remove is written to the node itself, against the list the node holds at that moment; in an `Edit` macro form it changes the form's own value.
 
 ```csharp
 public record Team
