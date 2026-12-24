@@ -222,6 +222,18 @@ Two checks hold it. `run-node-tests.py --self-test-trampoline <assemblies>` exec
 three kinds of case, in the build job. `TheSchedulerStateOfAnAreasCasesTest` renders areas and pins the
 first table.
 
+## A skipped case was not run, and a Release suite is no substitute
+
+The mesh compiles node code in **Debug** (`EmitPipeline.CreateCompilationOptions`), and so does the harness; `--self-test`
+holds the two together. The level shows in behaviour: Release drops an initializer that sets the CLR default
+(`State { get; init; } = JobState.Queued`), and the hub's serializer reads the constructor's IL to decide whether such a
+value may be omitted. The same record is therefore stored **with** its state in Debug and **without** it in Release.
+
+A case that takes an argument (a hub, a layout area host) is `SKIP`ped here: only the `Tests` area can supply it. When a
+repository's own suite links the same sources and passes a hub, build that suite with `-c Debug` before reading its green
+as the mesh's; a Release run answers for a compiled module, not for node code. Node code compiled into a module runs as
+Release, so a case must hold at both levels.
+
 ## 🚨 It compiles anywhere and RUNS only where the reference set can be loaded
 
 This harness does two things, and only the first is host-agnostic. **Compiling against the platform

@@ -789,6 +789,19 @@ def exit_code_reading(code: int) -> str:
     return f"exit {code}, with no compiler diagnostic to attribute it to"
 
 
+MESH_CONFIGURATION = "Debug"
+
+
+def mesh_optimization_level(checkout: Path):
+    """The OptimizationLevel the mesh compiles node code with, read from EmitPipeline; None outside a core checkout."""
+    source = checkout / "src" / "MeshWeaver.Compiler" / "EmitPipeline.cs"
+    if not source.is_file():
+        return None
+    body = source.read_text(encoding="utf-8").partition("CSharpCompilationOptions CreateCompilationOptions()")[2].partition(";")[0]
+    level = re.search(r"WithOptimizationLevel\(OptimizationLevel\.(\w+)\)", body)
+    return level.group(1) if level else "unreadable"
+
+
 def run_set(work: Path, sources, refs_xml, analyzers, cc, ai_available, list_only, restored, env=None):
     """Compile and run ONE NodeType's source set.
 
@@ -810,7 +823,10 @@ def run_set(work: Path, sources, refs_xml, analyzers, cc, ai_available, list_onl
     (work / "NodeTests.csproj").write_text(
         CSPROJ.format(compiles=compiles, references=refs_xml, analyzers=analyzers), encoding="utf-8")
 
-    cmd = ["dotnet", "run", "-c", "Debug", "--project", str(work / "NodeTests.csproj")]
+    # The mesh emits node code with OptimizationLevel.Debug, and that is visible to a test: Release drops an initializer that
+    # sets the CLR default, and the hub's serializer reads the constructor's IL to decide what it writes. --self-test holds
+    # this to the level the mesh's own EmitPipeline sets.
+    cmd = ["dotnet", "run", "-c", MESH_CONFIGURATION, "--project", str(work / "NodeTests.csproj")]
     if restored:
         cmd.append("--no-restore")
     cmd += ["--"] + (["--list"] if list_only else [])
@@ -1234,6 +1250,11 @@ def self_test() -> int:
              "Commented" not in {n for _m, n in declarations(
                  "// public sealed class Commented { }\npublic sealed class Real { }\n")},
              "the comment stripper let it through")
+
+        level = mesh_optimization_level(Path(__file__).resolve().parents[2])
+        case("the harness compiles at the mesh's own optimization level",
+             level in (None, MESH_CONFIGURATION),
+             "not a core checkout: nothing to compare with" if level is None else f"mesh {level}, harness {MESH_CONFIGURATION}")
 
         # An UNREADABLE declared source fails CLOSED — it used to be dropped from the set, so a run
         # could go green over source that was never compiled while the gate raises on the same path.
