@@ -449,7 +449,7 @@ jobs:
           GATE
           code=$(curl -sS -o "$RUNNER_TEMP/resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
             -X POST "$URL" -H 'Content-Type: application/json' \
-            -H "X-Hub-Signature-256: $SIG" -H "@$RUNNER_TEMP/gate.h" --data-binary "@$BODY_FILE") || code=000
+            -H "X-Hub-Signature-256: $SIG" -H "@$RUNNER_TEMP/gate.h" --data-binary "@$BODY_FILE") || { grep -qs '"signature"[^}]*}' "$RUNNER_TEMP/resp" || code=000; }   # a complete answer counts although the connection hung (MeshWeaver#10052)
           echo "POST $URL -> $code"; cat "$RUNNER_TEMP/resp" || true; echo
           case "$code" in
             2*)
