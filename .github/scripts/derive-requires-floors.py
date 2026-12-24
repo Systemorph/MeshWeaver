@@ -983,13 +983,15 @@ class CoreSets:
         """Whether the finished run `ordinal` sealed its set: promote, verify and the platform bake succeeded.
         The test is resolve-platform.py's own, never a copy: a floor names a set the resolver takes."""
         if ordinal not in self._sealed:
-            resolver, run = platform_resolver(), self._listed.get(ordinal) or {"status": "completed"}
+            resolver = platform_resolver()
             try:
+                # Only an injected job list goes without a listed run; a real one without it is a KeyError, refused.
+                run = self._listed[ordinal] if self._jobs is None else {"status": "completed"}
                 jobs = (self._jobs.get(ordinal, []) if self._jobs is not None else resolver.seal_jobs(
                     lambda path: self._get(path.removeprefix(f"/repos/{CORE_REPO}/")), run, log=lambda line: None))
+                self._sealed[ordinal] = resolver.verdict(jobs, run).sealed
             except Exception as e:  # noqa: BLE001 - any failure is a refusal, never "not sealed"
-                raise SystemExit(f"✗ cannot read whether core CD #{ordinal} sealed its set: {e}")
-            self._sealed[ordinal] = resolver.verdict(jobs, run).sealed
+                raise SystemExit(f"✗ cannot read whether core CD #{ordinal} sealed its set: {e!r}")
         return self._sealed[ordinal]
 
     def sealed_before(self, ordinal, at):
@@ -2007,11 +2009,12 @@ def core_cases():
             return {"jobs": ended(), "total_count": 4}
         cs._get = job_list
         assert cs.sealed(420) is True
-        try:
-            cs.sealed(430)
-            raise AssertionError("an unreadable seal must be refused")
-        except SystemExit as refused:
-            assert "cannot read whether core CD #430 sealed its set" in str(refused), refused
+        for number in (430, 440):      # 430: its jobs cannot be read; 440: never listed
+            try:
+                cs.sealed(number)
+                raise AssertionError("an unreadable seal must be refused")
+            except SystemExit as refused:
+                assert f"cannot read whether core CD #{number} sealed its set" in str(refused), refused
         # Plugins#8320: the newest set is read whatever its run concluded.
         for gone, want in ((old, []), (new, ["4.0.330"]), (None, ["4.0.330"])):
             edits = run(c0, visible=listed, sources={**built, 420: gone}, times={**clock, 420: ("T900", "T950")},
