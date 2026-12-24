@@ -152,14 +152,11 @@ public class EmbeddedResourceStreamProvider(Assembly assembly, string basePath) 
         string path,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        EnsureInitialized();
-        var normalizedPath = path.TrimStart('/').Replace('/', '.');
-        var folders = resourcePaths.Keys
-            .Where(p => p.StartsWith(normalizedPath, StringComparison.OrdinalIgnoreCase) && p != normalizedPath)
-            .Select(p => p[(normalizedPath.Length == 0 ? 0 : normalizedPath.Length + 1)..])
-            .Where(p => p.Contains('.'))
-            .Select(p => p[..p.IndexOf('.')])
-            .Distinct();
+        var folders = Below(path)
+            .Select(f => f.Relative)
+            .Where(relative => relative.Contains('/'))
+            .Select(relative => relative[..relative.IndexOf('/')])
+            .Distinct(StringComparer.OrdinalIgnoreCase);
         foreach (var name in folders)
         {
             ct.ThrowIfCancellationRequested();
@@ -172,26 +169,30 @@ public class EmbeddedResourceStreamProvider(Assembly assembly, string basePath) 
         string path,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        EnsureInitialized();
-        // resourcePaths keys are already clean slash-paths with extension (see ExtractPath), e.g.
-        // "DataMesh/UnifiedPath/logo.svg". Match by the slash-path prefix (NOT a dot-path — the old
-        // code converted '/'→'.' and never matched the slash keys, so only the .md fallback ever
-        // surfaced, and even that yielded a mangled "md.md" name). Enumerate ANY direct-child file of
-        // any extension under the path — mirrors FileSystemStreamProvider.GetFiles (one folder level,
-        // no recursion).
-        var prefix = path.Trim('/');
-        var prefixWithSlash = prefix.Length == 0 ? string.Empty : prefix + "/";
-        foreach (var key in resourcePaths.Keys)
+        foreach (var (key, relative) in Below(path))
         {
             ct.ThrowIfCancellationRequested();
-            if (prefixWithSlash.Length > 0
-                && !key.StartsWith(prefixWithSlash, StringComparison.OrdinalIgnoreCase))
-                continue;
-            var relative = prefixWithSlash.Length == 0 ? key : key[prefixWithSlash.Length..];
-            if (relative.Length == 0 || relative.Contains('/'))
+            if (relative.Contains('/'))
                 continue; // nested under a sub-folder — not a direct child of `path`
             yield return new FileItem(key, relative, DateTime.UtcNow);
         }
+    }
+
+    /// <summary>
+    /// Every file below <paramref name="path"/>, with its path relative to it — the ONE path rule of both listings
+    /// (MeshWeaver#10064). The keys of <c>resourcePaths</c> are slash paths with an extension (see <c>ExtractPath</c>), e.g.
+    /// <c>DataMesh/UnifiedPath/logo.svg</c>, so a level ends at a SLASH, never at a dot: a listing that matched dot paths
+    /// named every file a folder and never found a folder two levels down.
+    /// </summary>
+    /// <param name="path">The folder, with or without leading and trailing slashes; empty for the root.</param>
+    private IEnumerable<(string Key, string Relative)> Below(string path)
+    {
+        EnsureInitialized();
+        var folder = path.Trim('/');
+        var prefix = folder.Length == 0 ? string.Empty : folder + "/";
+        return resourcePaths.Keys
+            .Where(key => key.Length > prefix.Length && key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .Select(key => (key, key[prefix.Length..]));
     }
 
     /// <inheritdoc />
