@@ -1962,6 +1962,16 @@ public sealed class InstanceAutoRegistrationService(
         + "Name the package from that source, or change the order of the sources.";
 
     /// <summary>
+    /// The stable template of the Error a named entry raises when the earlier row that took its id is itself
+    /// REFUSED by plan tier (MeshWeaver#10071): naming the package from that source would only reach the refusal.
+    /// </summary>
+    internal const string NamedEntryShadowedByRefusedTemplate =
+        "[DefaultInstall] PluginCatalog:InstallByDefault names {Entry} exactly, and the default install "
+        + "selects NOTHING for it: source {Winner} lists the same id first, the first source wins, and the "
+        + "registry REFUSES that one by plan tier: it needs plan tier {RequiredTier}, this instance is on "
+        + "{Plan}. Put source {Source} first; naming the package from the earlier source works only on that plan.";
+
+    /// <summary>
     /// The stable template of the Error a named entry raises when its source answered and listed no package
     /// of its own (MeshWeaver#9182): the finding is about the source, not about one package.
     /// </summary>
@@ -2015,9 +2025,11 @@ public sealed class InstanceAutoRegistrationService(
     /// Warning that fired only when NO pattern matched — so the fleet heartbeat never installed for
     /// 13 days and nobody was told.</item>
     /// <item>The same entry, when an earlier source lists the same id
-    /// (<see cref="NamedEntryShadowedTemplate"/>) or its source listed nothing at all
+    /// (<see cref="NamedEntryShadowedTemplate"/>, or <see cref="NamedEntryShadowedByRefusedTemplate"/> when
+    /// that earlier row is refused by plan tier) or its source listed nothing at all
     /// (<see cref="NamedEntrySourceListsNothingTemplate"/>) → <see cref="LogLevel.Error"/> naming that.</item>
-    /// <item>The same entry whose package the listing carries as REFUSED by plan tier →
+    /// <item>The same entry whose package its own source lists as REFUSED by plan tier, also when an
+    /// earlier source's row took the id →
     /// <see cref="LogLevel.Error"/> (<see cref="NamedEntryRefusedByPlanTemplate"/>).</item>
     /// <item>Every other entry of <paramref name="wanted"/> — the whole-source <c>Source/*</c>
     /// patterns, and exact choices that are the instance's own rather than the record's — keeps
@@ -2061,7 +2073,7 @@ public sealed class InstanceAutoRegistrationService(
             sourceNames.Any(n => string.Equals(n, e.Source, StringComparison.OrdinalIgnoreCase));
         // The plan the registry decided at, as its own refusals state it — the same words the
         // plan-tier refusal line uses ("this instance is on free").
-        var plan = catalog.Select(p => p.Refusal?.InstancePlan)
+        var plan = (listed ?? catalog).Select(p => p.Refusal?.InstancePlan)
             .FirstOrDefault(p => !string.IsNullOrWhiteSpace(p)) ?? PlanUnknown;
 
         // 🚨 A bare pre-install id is qualified against EVERY mount by the deployment renderer
@@ -2079,17 +2091,30 @@ public sealed class InstanceAutoRegistrationService(
         var reported = new List<PluginGrantEntry>();
         foreach (var entry in named.Where(IsExact).Where(SourceConfigured).Distinct())
         {
-            var rows = catalog.Where(p => entry.Matches(p.Source ?? "", p.Id)).ToList();
+            bool IsNamedRow(PackageManifest p) => entry.Matches(p.Source ?? "", p.Id);
+            var rows = catalog.Where(IsNamedRow).ToList();
+            // What the entry's OWN source said about the package, whichever row the catalog kept.
+            var own = rows.Count > 0 ? rows : listed?.Where(IsNamedRow).ToList() ?? [];
             if (rows.Count == 0 || rows.All(p => p.IsRefused))
                 if (listedElsewhere.Contains(entry.PackageId))
                     continue;
             if (rows.Count == 0 && SourceFailed(entry))
                 logger.LogWarning(NamedEntrySourceNotListedTemplate, entry.ToString(), entry.Source);
-            else if (rows.Count == 0
-                     && listed?.Any(p => !p.IsRefused && entry.Matches(p.Source ?? "", p.Id)) == true
+            else if (own.Count > 0 && own.All(p => p.IsRefused) && own[0].Refusal is { } refusal)
+            {
+                logger.LogError(NamedEntryRefusedByPlanTemplate,
+                    entry.ToString(), refusal.PackageId, refusal.RequiredTier, refusal.InstancePlan);
+                reported.Add(entry);
+            }
+            else if (rows.Count == 0 && own.Count > 0
                      && catalog.FirstOrDefault(p => string.Equals(p.Id, entry.PackageId, StringComparison.Ordinal)) is { } winner)
             {
-                logger.LogError(NamedEntryShadowedTemplate, entry.ToString(), winner.Source ?? "(unnamed)");
+                var winnerSource = winner.Source ?? "(unnamed)";
+                if (winner.Refusal is { } winnerRefusal)
+                    logger.LogError(NamedEntryShadowedByRefusedTemplate, entry.ToString(), winnerSource,
+                        winnerRefusal.RequiredTier, winnerRefusal.InstancePlan, entry.Source);
+                else
+                    logger.LogError(NamedEntryShadowedTemplate, entry.ToString(), winnerSource);
                 reported.Add(entry);
             }
             else if (rows.Count == 0
@@ -2102,12 +2127,6 @@ public sealed class InstanceAutoRegistrationService(
             {
                 logger.LogError(NamedEntryNotListedTemplate,
                     entry.ToString(), plan, listingComplete, entry.Source);
-                reported.Add(entry);
-            }
-            else if (rows.All(p => p.IsRefused) && rows[0].Refusal is { } refusal)
-            {
-                logger.LogError(NamedEntryRefusedByPlanTemplate,
-                    entry.ToString(), refusal.PackageId, refusal.RequiredTier, refusal.InstancePlan);
                 reported.Add(entry);
             }
         }
