@@ -2006,6 +2006,9 @@ public partial class MeshOperations
     {
         logger.LogInformation("Create called");
 
+        // The link check below runs after the write, on the thread that delivered its verdict; whose
+        // links they are is decided now (MeshWeaver#6570).
+        var caller = CaptureCaller();
         return Observable.Defer(() =>
         {
             MeshNode? meshNode;
@@ -2082,8 +2085,9 @@ public partial class MeshOperations
                         NodeType = created.NodeType,
                         NodeName = created.Name
                     });
-                    return $"Created: {created.Path}";
+                    return created;
                 })
+                .SelectMany(created => WithDeadLinks($"Created: {created.Path}", created, before: null, caller))
                 .Catch((Exception ex) =>
                 {
                     logger.LogWarning(ex, "Error creating node");
@@ -2301,8 +2305,9 @@ public partial class MeshOperations
                                                 NodeType = after.NodeType,
                                                 NodeName = after.Name
                                             });
-                                            return $"Updated: {after.Path}";
+                                            return after;
                                         }))
+                                    .SelectMany(after => WithDeadLinks($"Updated: {after.Path}", after, before: null, caller))
                                     .Catch((Exception ex) =>
                                         Observable.Return($"Error: updating {currentPath}: {ex.Message}")))));
                 }
@@ -2529,8 +2534,9 @@ public partial class MeshOperations
                                     var versionText = after.Version > versionBefore
                                         ? $" (v{versionBefore} → v{after.Version})"
                                         : "";
-                                    return $"Patched: {after.Path}{versionText}";
+                                    return (Answer: $"Patched: {after.Path}{versionText}", After: after);
                                 }))
+                            .SelectMany(patched => WithDeadLinks(patched.Answer, patched.After, existing, caller))
                             .Catch((Exception ex) =>
                                 Observable.Return($"Error: patching {merged.Path}: {ex.Message}")));
             })
@@ -2636,12 +2642,12 @@ public partial class MeshOperations
                     // text is read per emission (Func) so a Conflict re-enqueue's re-run —
                     // which rewrites expectedText — is picked up by the live predicate.
                     .SelectMany(_ => WaitForEditApplied(resolvedPath, oldText, newText, () => expectedText))
-                    .Select(after =>
+                    .SelectMany(after =>
                     {
                         if (after is null)
-                            return $"Error: the edit did not land on {resolvedPath} — a concurrent " +
+                            return Observable.Return($"Error: the edit did not land on {resolvedPath} — a concurrent " +
                                    "change conflicted with it. Get the node to see its current " +
-                                   "content and retry with a fresh oldText.";
+                                   "content and retry with a fresh oldText.");
                         OnNodeChange?.Invoke(new NodeChangeEntry
                         {
                             Path = after.Path,
@@ -2652,7 +2658,8 @@ public partial class MeshOperations
                             NodeName = after.Name
                         });
                         var plural = appliedCount == 1 ? "" : "s";
-                        return $"Edited: {after.Path} ({appliedCount} replacement{plural})";
+                        return WithDeadLinks(
+                            $"Edited: {after.Path} ({appliedCount} replacement{plural})", after, existing, caller);
                     })
                     .Catch((Exception ex) =>
                         Observable.Return(TranslateAnchoredEditError(ex, resolvedPath)));
