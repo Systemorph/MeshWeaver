@@ -641,7 +641,9 @@ public sealed class BootProgress : IDisposable
             .Concat()
             .Repeat()
             // No limit to read here, now or later: a control group's limit does not appear under a running process.
-            .TakeWhile(reading => reading is not null)
+            // A later reading that fails says nothing, so the last answer stands and the watch goes on.
+            .TakeWhile((reading, index) => index > 0 || reading is not null)
+            .Where(reading => reading is not null)
             .Subscribe(
                 reading => MemoryRead(reading is true),
                 ex => logger?.LogInformation("[BootProgress] the container's memory is not watched: {Cause}", ex.Message));
@@ -679,6 +681,7 @@ public sealed class BootProgress : IDisposable
 
     /// <summary>Records that a registry accepted <paramref name="count"/> ends of <paramref name="exceptionType"/>,
     /// so the next boot does not report the same ones again.</summary>
+    /// <remarks>For ends without a <see cref="UncleanEnd.Cause"/>. Only the type and the count are read.</remarks>
     public void UncleanEndsReported(string? exceptionType, long count) =>
         UncleanEndsReported(new UncleanEnd(exceptionType, "", count, default, default));
 

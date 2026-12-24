@@ -179,6 +179,16 @@ public class AProcessThatDiedIsReportedByTheNextOneTest : IDisposable
             after.Should().ContainSingle("a planned stop is never an unclean end").Which.Count.Should().Be(1);
     }
 
+    [Fact]
+    public async Task OneReadingThatFailsDoesNotEndTheWatch()
+    {
+        var readings = 0;
+        var (boot, _) = await Start(T0, atMemoryLimit: () => Interlocked.Increment(ref readings) switch { 1 => false, 2 => null, _ => true });
+        using (boot)
+            await boot.Changed.Select(_ => boot.Current).Where(s => s.Run!.AtMemoryLimit)
+                .Should().Within(TestTimeouts.Convergence).Emit("the watch went on", TestContext.Current.CancellationToken);
+    }
+
     [Theory]
     [InlineData("95", "100", "inactive_file 0", true)]
     [InlineData("89", "100", "inactive_file 0", false)]
