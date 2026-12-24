@@ -784,8 +784,9 @@ strictly **behind** the newest published set (GitHub's compare `newest...target`
 `status: behind`, `ahead_by: 0`)? If so, it declines with `⏭️ … is OLDER than the newest published
 set`. Nothing is lost, because the newer set already carries every change of the older commit. The
 rule and its self-test live in `.github/scripts/cd-superseded.py`; the PR lane runs the self-test.
-An unreadable compare, a diverged history or no published set is **not** superseded, so in those
-cases the decision is the one it was before this check existed.
+An unreadable compare or no published set is **not** superseded, so in those cases the decision is the
+one it was before this check existed. A target that has **diverged** from the newest set is declined too
+since [MeshWeaver#10114](https://github.com/Systemorph/MeshWeaver/issues/10114): it lacks a change that already shipped.
 
 ## Property 1a — how the set already spans repos, and what the GUI move actually breaks
 
