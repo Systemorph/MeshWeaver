@@ -21,8 +21,8 @@ your language is German.
 A file can be at most 20 MB. To sort files, create a folder with **New folder** (*Neuer Ordner*) and
 open it before you upload.
 
-**There is no Upload button?** Then you may read this Space but not change it. Ask an Admin of the Space
-for the Editor role.
+**There is no Upload button, or the upload is refused?** You probably may read this Space but not change it.
+Ask an Admin of the Space for the Editor role.
 
 ## Attach a file to a chat message
 
