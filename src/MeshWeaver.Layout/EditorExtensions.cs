@@ -473,11 +473,24 @@ public static class EditorExtensions
         this IServiceProvider serviceProvider,
         IObservable<T> observable,
         string id)
-        => observable.Bind(_ =>
+        => ToolbarObservable(serviceProvider, observable, id);
+
+    /// <summary>
+    /// The one body of the observable-bound toolbar. Its data id is allocated HERE, before its fields are
+    /// built: Bind would otherwise allocate it afterwards (the overloads handed no id pass null), and a
+    /// [MeshNodeCollection] field reads and writes the whole edited object at this id, so it could not be
+    /// dispatched to it (#9327) - the same order EditObservable keeps for the form.
+    /// </summary>
+    private static ToolbarControl ToolbarObservable<T>(
+        IServiceProvider serviceProvider, IObservable<T> observable, string? id)
+    {
+        var dataId = id ?? Guid.NewGuid().AsString();
+        return observable.Bind(_ =>
                 typeof(T).GetProperties()
                     .Aggregate(new ToolbarControl(),
-                        serviceProvider.MapToControl),
-            id);
+                        (toolbar, property) => serviceProvider.MapToUnskinnedControl(toolbar, property, dataId)),
+            dataId);
+    }
 
 
     /// <summary>
@@ -533,6 +546,20 @@ public static class EditorExtensions
         this IServiceProvider serviceProvider,
         T editor,
         PropertyInfo propertyInfo)
+    where T : ContainerControl<T>
+        => serviceProvider.MapToUnskinnedControl(editor, propertyInfo, dataId: null);
+
+    /// <summary>
+    /// The unskinned field builder, with the data id of the form it builds for when the caller knows it
+    /// (#9327). A [MeshNodeCollection] list is rendered only with that id, as the collection section reads
+    /// and writes the whole edited object there: the toolbar passes it; the public MapToControl hands none,
+    /// so a caller of it still gets no field for such a list.
+    /// </summary>
+    private static T MapToUnskinnedControl<T>(
+        this IServiceProvider serviceProvider,
+        T editor,
+        PropertyInfo propertyInfo,
+        string? dataId)
     where T : ContainerControl<T>
     {
         var label = propertyInfo.GetEditorLabel(AmbientViewerLocale(serviceProvider));
@@ -595,6 +622,18 @@ public static class EditorExtensions
             return editor.WithView((host, _) => RenderControl(host, typeof(DateTimeControl), propertyInfo, label, jsonPointerReference));
         if (propertyInfo.PropertyType == typeof(bool) || propertyInfo.PropertyType == typeof(bool?))
             return editor.WithView((host, _) => RenderControl(host, typeof(CheckBoxControl), propertyInfo, label, jsonPointerReference));
+
+        // #9327: a list declared [MeshNodeCollection] is the collection section (its caption, the items and the
+        // add button), the renderer the node content editor uses. It reads and writes the WHOLE edited object at
+        // the form's one /data id, so it needs that id: the toolbar allocates it before dispatching and passes it;
+        // the public MapToControl<T> is handed none and still leaves the property out. No property skin paints a
+        // caption on this path, so the section paints its own.
+        if (propertyInfo.GetCustomAttribute<MeshNodeCollectionAttribute>() != null && dataId is { } formDataId)
+        {
+            var isEditable = propertyInfo.GetCustomAttribute<EditableAttribute>()?.AllowEdit != false
+                             && !propertyInfo.HasAttribute<KeyAttribute>();
+            return editor.WithView((host, _) => BuildCollectionSection(host, propertyInfo, formDataId, isEditable));
+        }
 
         // TODO V10: Need so see if we can at least return some readonly display (20.09.2024, Roland Bürgi)
         return editor;

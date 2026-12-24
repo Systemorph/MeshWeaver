@@ -356,7 +356,7 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
 
         // The section reads the WHOLE edited object at the toolbar's data id: the record's one member is listed.
         // Bound to any other id the items would never render.
-        parts[1].Should().BeOfType<StackControl>("the items of the edited record are listed")
+        parts.OfType<StackControl>().Should().ContainSingle("the items of the edited record are listed")
             .Which.Areas.Should().ContainSingle("the edited record has one member");
     }
 
