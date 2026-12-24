@@ -274,6 +274,12 @@ public static class ActivityControlPlaneExtensions
     ///     single RoutingGrain in 14 min, starving unrelated subscriptions). That is the
     ///     exact "resubscribe to recover from a state that shouldn't happen" pattern the
     ///     deleted 2026-06-08 watchdog was. STOP; the orphaned hub idle-disposes.</description></item>
+    ///   <item><description><b>Own hub failed to initialize</b> — the fault IS the failure this
+    ///     watcher's own hub recorded (<see cref="IsOwnHubFailed"/>, hub-owned watchers only). The hub
+    ///     stays FAILED for this activation and its streams replay the failure, so a re-open can only
+    ///     meet it again: once a minute, or once a second where the stream still replays a value
+    ///     before it. STOP, at Warning; the hub has said why at Error
+    ///     (MeshWeaver#10118).</description></item>
     ///   <item><description><b>Everything else</b> — a genuinely transient fault (hub
     ///     hiccup, cross-hub delivery blip, a stalled query provider) where the source must not
     ///     be left unobserved: re-establish with a fresh subscription on a PACED cadence
@@ -580,6 +586,19 @@ public static class ActivityControlPlaneExtensions
                             faultLogContext, address);
                         return;
                     }
+                    if (IsOwnHubFailed(ex, hub))
+                    {
+                        // Terminal: our own hub's data context failed to initialize and stays FAILED
+                        // for this activation (Doc/Architecture/HubInitializationFailure). Its streams
+                        // replay that failure to every new subscriber, so a re-open can only meet it
+                        // again. The hub has reported the failure at Error, with its cause.
+                        logger?.LogWarning(
+                            "{Context}: own hub {Address} FAILED to initialize — the watch stops with it, no "
+                            + "re-establish. The next activation installs a fresh watcher; recycle the node "
+                            + "once the cause the hub reported is fixed.",
+                            faultLogContext, address);
+                        return;
+                    }
                     consecutive++;
                     var delay = ReEstablishBackoff(consecutive);
                     if (consecutive >= SustainedOutageReEstablish && !escalated)
@@ -656,6 +675,21 @@ public static class ActivityControlPlaneExtensions
     /// <param name="address">The watcher's own hub/node address.</param>
     public static bool IsOwnHubDisposing(Exception? ex, Address address) =>
         FaultClassifier.IsHubDisposalOf(ex, address);
+
+    /// <summary>
+    /// True when <paramref name="ex"/> IS (or wraps) the failure <paramref name="hub"/>'s own data
+    /// context recorded when its initialization failed (<c>DataContext.InitializationError</c>).
+    ///
+    /// <para>By INSTANCE, never by type or text: a failed hub hands that one exception to every stream
+    /// it holds, so any other fault, including another hub's initialization failure, is some other
+    /// source's and may recover. A hub that retires instead of latching (a transient fault, a timed-out
+    /// start of an on-demand hub) records nothing and is recognised by its disposal.</para>
+    /// </summary>
+    /// <param name="ex">The fault to classify.</param>
+    /// <param name="hub">The hub that owns the watcher, or null for a watcher without one.</param>
+    internal static bool IsOwnHubFailed(Exception ex, IMessageHub? hub)
+        => hub?.ServiceProvider.GetService<IWorkspace>()?.DataContext.InitializationError is { } failure
+           && ExceptionChain.Contains(ex, e => ReferenceEquals(e, failure));
 
     /// <summary>
     /// True when <paramref name="ex"/> (or an inner exception) is a
