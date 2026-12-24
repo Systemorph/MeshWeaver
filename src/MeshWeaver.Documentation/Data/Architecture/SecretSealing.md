@@ -31,7 +31,30 @@ refuses a key id its own reader would refuse (1 to 64 characters). For a vault w
 with a different context fails authentication, like a wrong key, a wrong key id, a different version or any changed
 byte. `Unseal` answers `null` for every failure, never an exception that could say which.
 
-Wire form: `{ "v":1, "kid":"…", "epk":"…", "salt":"…", "nonce":"…", "ct":"…", "tag":"…" }`.
+### Version 2: the post-quantum hybrid
+
+A version 1 envelope recorded today opens once a quantum computer can break P-256. Version 2 adds a second,
+quantum-resistant exchange, and both must be broken to open it:
+
+- **ML-KEM-768** (FIPS 203): the sender encapsulates to the recipient's ML-KEM key; the 1,088-byte ciphertext travels in `kem`.
+- The AES key is HKDF-SHA256 over the ECDH secret followed by the ML-KEM secret, with info `mw-secret-envelope v2`
+  and the SHA-256 of the associated data.
+- The associated data starts `mw-secret-envelope v2` and has the ML-KEM ciphertext as one more length-prefixed field.
+  Removing `kem` and rewriting `v` to 1 does not authenticate.
+
+AES-256-GCM, HKDF-SHA256 and HMAC-SHA256 are not at risk and stay.
+
+**How it is negotiated.** The published key keeps `version: 1` and its algorithm name, because installations in the
+field accept only those. It gains an optional `mlKemPublicKey`. An installation that knows the field seals version 2;
+an older one ignores it and seals version 1, which still opens. A malformed ML-KEM key is refused, never downgraded.
+
+**Where it is available.** .NET takes ML-KEM from the operating system: OpenSSL 3.5 or later on Linux (the portal
+image has it), and none on macOS. A sender without it seals version 1. A control instance without it publishes no
+ML-KEM key.
+
+**Retiring version 1** is a later, separate change: refuse it once every installation runs a build that seals version 2.
+
+Wire form: `{ "v":1, "kid":"…", "epk":"…", "salt":"…", "nonce":"…", "ct":"…", "tag":"…" }`, plus `"kem":"…"` in version 2.
 
 **Hostile input is refused before anything is decoded.** `TryParse` reads at most 16 384 characters, and both
 `TryParse` and `Unseal` check every field against what a sealed envelope can carry (a P-256 SPKI key, 16/12/16 random
@@ -42,6 +65,9 @@ bytes, 1..8192 bytes of ciphertext), so an envelope with a bad tag cannot make t
 `SecretSealingKeyService` (`MeshWeaver.PluginCatalog`) owns one node, `Admin/SecretSealingKey/current`, minted by the
 control plane itself (never by a request) and read back so replicas agree. It holds the **public key in the clear** and the **private key only as `enc:` ciphertext of the
 platform key protector**, refused when no master key exists.
+
+Where ML-KEM is available the node also holds the ML-KEM public key, and its private seed as `enc:` ciphertext. A key
+minted before version 2 is rotated once, on the next resolve, to one that has both.
 
 **Rotation:** every 90 days, or on demand. Each outgoing key stays accepted for 7 days from its own rotation, so a
 value sealed just before the rotation still opens; after that only the newer keys do. **Every** retired key inside its
@@ -73,7 +99,7 @@ decided fails closed.
 
 `GET /api/instances/seal-key` is anonymous and read-only: it is a public key, and an installation that holds only its
 announcement key (the control-inbox credential) must be able to fetch it. It answers `{ keyId, publicKey, algorithm,
-version }`, or 404 until the control plane has minted the pair, or a logged 503 when the key cannot be read. Only a
+version, mlKemPublicKey? }`, or 404 until the control plane has minted the pair, or a logged 503 when the key cannot be read. Only a
 read that answers *absent* counts as "no key"; a delete in flight or an unanswered read is a fault, so no caller ever
 mints a second key over a stored one. It
 authenticates nobody, so an answer from it is never an authentication boundary. A request can never provoke the mint, and nothing else
