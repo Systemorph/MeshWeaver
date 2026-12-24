@@ -230,6 +230,10 @@ Controls.Button("Open billing page ↗")
 Use it for an external page the viewer should not leave the portal for: a payment provider's
 billing page, a document on another site.
 
+It also fits a page the viewer will want to come back FROM. *Copy to my home* on a read-only code
+cell offers the finished copy this way: the course page stays open in its own tab, because a copy
+does not record where it came from.
+
 🚨 **A tab opened by script after a server round trip is blocked as a pop-up.** When the URL only
 exists after a click (a billing session the server creates on demand), the first click creates
 it, and the view then shows a second button that carries the URL and `WithOpenInNewTab()`. That
