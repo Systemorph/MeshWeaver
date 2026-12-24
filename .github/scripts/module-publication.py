@@ -720,8 +720,9 @@ def check_callers(root: Path) -> int:
                 problems.append(f"{wf.name}: `{pid}` declares no `required-jobs` — the lane refuses an "
                                 "empty list at run time, so this publisher would never publish.")
             # The lane writes no `permissions:` of its own (a demand no caller could miss without a
-            # `startup_failure`), so its job holds whatever this job grants. No block means the repository's
-            # default, which can be write access to everything.
+            # `startup_failure`), so its job holds whatever this job grants. Without a block of its own
+            # the job inherits the workflow's `permissions:`, or without one the repository's default, which can be
+            # write access to everything. An inherited grant is refused on purpose: it changes with other jobs' needs.
             grants = pj.get("permissions")
             if not isinstance(grants, dict) or not set(grants.items()) <= {("contents", "read"), ("actions", "read")} \
                     or "contents" not in grants:
