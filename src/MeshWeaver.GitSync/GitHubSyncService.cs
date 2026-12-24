@@ -772,6 +772,14 @@ public sealed class GitHubSyncService
            && string.Equals(config.LastAttemptedConfigFingerprint, SourceFingerprint(config),
                StringComparison.Ordinal);
 
+    /// <summary>Whether the source's configuration (its branch, its folder) changed since its last
+    /// recorded attempt, so the attempted commit says nothing about where the source stands now. False
+    /// when no fingerprint was recorded. Pure.</summary>
+    /// <param name="config">The source.</param>
+    internal static bool AttemptedUnderAnotherConfig(GitHubSyncConfig config)
+        => config.LastAttemptedConfigFingerprint is { Length: > 0 } attempted
+           && !string.Equals(attempted, SourceFingerprint(config), StringComparison.Ordinal);
+
     /// <summary>
     /// The inputs a decline condition is computed from, as this instance has them NOW — the running
     /// platform, the newer platform it knows of, and the modules it has loaded — read through the
@@ -903,6 +911,20 @@ public sealed class GitHubSyncService
     /// have none).</param>
     public IObservable<string> GetBranchHead(string repositoryUrl, string branch, string userId)
         => ResolveReadAuth(userId, repositoryUrl).SelectMany(auth => repoClient.GetHeadSha(repositoryUrl, branch, auth.Token));
+
+    /// <summary>
+    /// Whether <paramref name="descendantSha"/> contains <paramref name="ancestorSha"/>, as
+    /// <see cref="IGitHubRepoClient.IsAncestor"/> answers it: false also when that could not be
+    /// established. Authenticates as <see cref="GetBranchHead"/> does.
+    /// </summary>
+    /// <param name="repositoryUrl">The repository.</param>
+    /// <param name="ancestorSha">The commit that may be contained.</param>
+    /// <param name="descendantSha">The commit that may contain it.</param>
+    /// <param name="userId">Whose GitHub credential authenticates the lookup.</param>
+    /// <returns>True only when the containment was shown.</returns>
+    public IObservable<bool> IsAncestor(string repositoryUrl, string ancestorSha, string descendantSha, string userId)
+        => ResolveReadAuth(userId, repositoryUrl)
+            .SelectMany(auth => repoClient.IsAncestor(repositoryUrl, ancestorSha, descendantSha, auth.Token));
 
     /// <summary>A resolved GitHub authentication: the token plus the user credential when the token is theirs (null = App identity).</summary>
     private sealed record ResolvedGitHubAuth(string Token, GitHubCredential? Credential, IGitHostingProvider? Provider = null);
