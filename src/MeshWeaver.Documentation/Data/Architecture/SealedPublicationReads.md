@@ -396,6 +396,32 @@ for the compile-to-hold, include-only, update-during-compile and compile-after-o
 transitions,
 `test/MeshWeaver.Compiler.Pipeline.Test/BuiltModuleVersionFollowsTheBytesTest.cs`.
 
+### The source fingerprint on each assembly (#9409, #9542)
+
+A bundle is only as useful as what it says its bytes were built from: a consumer holding a
+fingerprinted build refuses one that states no fingerprint (`HeldBuildOutranks`). Every bake records
+one, so the bundles without it came from the ordinary route, which assembles the archive from the
+registry's own records. Two kinds of record had nothing to state:
+
+- **adopted ones**, whose producer fingerprint the serve dropped (#9542);
+- **types the registry compiled itself**, because their source reached it ahead of the sealed bake.
+  The compile recorded no fingerprint at all. `CurrentSourceFingerprint` could not stand in for it,
+  because it follows the live source and not the bytes.
+
+A compile therefore records `BuiltSourceFingerprint`: `NodeTypeSourceFingerprint` over exactly the
+source snapshot it shaped and the `@@` closure its own substitution collected, the same value a bake
+records for the same source. It is keyed to the bytes by `BuiltSourceFingerprintMvid`, so a writer
+that names other bytes makes it unknown, and a delivery hold, which relabels only the provenance,
+does not. A disk-cache hit states it too, since the hit is granted only when the snapshot regenerates
+the cached build's input digest. An empty source set and an include left verbatim state nothing: a
+wrong fingerprint would be worse than none, because consumers adopt on equality.
+
+`PrebuiltAssemblySeeder.SourceFingerprintOfBuild` is the one reader, for compiled and adopted
+records alike. The registry endpoint asks it once the build it runs on carries it. A record compiled
+before the field existed stays unknown until its type is next compiled or adopted.
+
+Pinned by `test/MeshWeaver.Compiler.Pipeline.Test/ABuildStatesTheSourceItWasCompiledFromTest.cs`.
+
 ### Three refusals the lookup carries, and why each is not optional
 
 Reaching the share from the PACKAGE route turns a value that used to be compared into a value that

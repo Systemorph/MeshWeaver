@@ -52,6 +52,15 @@ public record NodeCompilationResult(
     /// and the platform it loads into.
     /// </summary>
     public DependencyEdgeSet? DependencyEdges { get; init; }
+
+    /// <summary>
+    /// The source fingerprint of the input this compile consumed (<c>NodeTypeSourceFingerprint</c>),
+    /// or null when it is not established (no compile, an empty source set, an unresolved
+    /// <c>@@</c> include). Stamped as <c>NodeTypeDefinition.BuiltSourceFingerprint</c> so a
+    /// registry can state what its own build was compiled from (MeshWeaver#9409). Init-only for the
+    /// same binary-compatibility reason as <see cref="DependencyEdges"/>.
+    /// </summary>
+    public string? SourceFingerprint { get; init; }
 }
 
 /// <summary>
