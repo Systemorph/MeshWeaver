@@ -431,6 +431,10 @@ internal class MeshNodeCompilationService(
         /// <summary>The forward dependency edges a FRESH emit read (null on a cache hit or a
         /// failure — no compilation ran here to read them from).</summary>
         public DependencyEdgeSet? Edges { get; init; }
+
+        /// <summary>The fingerprint of the source these bytes were built from (#9409), or null when
+        /// it is not established (<see cref="SourceFingerprintOfCompile"/>).</summary>
+        public string? SourceFingerprint { get; init; }
     }
 
     /// <summary>
@@ -557,7 +561,11 @@ internal class MeshNodeCompilationService(
 
                     IObservable<CompileAttempt> CompileSnapshot() =>
                         CompileCore(node, ntDef, selfPath, log, sources)
-                            .Select(t => new CompileAttempt(t.Path, t.InputDigest, t.Log, sources) { Edges = t.Edges });
+                            .Select(t => new CompileAttempt(t.Path, t.InputDigest, t.Log, sources)
+                            {
+                                Edges = t.Edges,
+                                SourceFingerprint = t.SourceFingerprint,
+                            });
 
                     if (cacheService.IsDiskCacheEnabled)
                     {
@@ -582,9 +590,9 @@ internal class MeshNodeCompilationService(
                             // digest with this exact snapshot's generated input before reusing it;
                             // never stamp today's digest onto unverified earlier bytes.
                             return RegenerateCapturedInputDigest(node, ntDef, selfPath, sources)
-                                .SelectMany(currentInputDigest =>
+                                .SelectMany(current =>
                                 {
-                                    if (!string.Equals(cachedInputDigest, currentInputDigest, StringComparison.Ordinal))
+                                    if (!string.Equals(cachedInputDigest, current?.Digest, StringComparison.Ordinal))
                                         return CompileSnapshot();
 
                                     logger.LogDebug(
@@ -599,7 +607,12 @@ internal class MeshNodeCompilationService(
                                                 ("path", cachedDllPath),
                                                 ("lastModified", effectiveLastModified.ToString("O")))
                                             .FinishByOutcome((int)hub.Version),
-                                        sources));
+                                        sources)
+                                    {
+                                        // The digests are equal, so this snapshot generates exactly
+                                        // the input the cached bytes came from (#9409).
+                                        SourceFingerprint = current?.SourceFingerprint,
+                                    });
                                 });
                         }
                     }
@@ -1032,7 +1045,7 @@ internal class MeshNodeCompilationService(
     /// no <c>await</c> on hub round-trips — both are the canonical deadlock
     /// patterns documented in <c>Doc/Architecture/AsynchronousCalls.md</c>.
     /// </summary>
-    private IObservable<(string? Path, string? InputDigest, ActivityLog Log, DependencyEdgeSet? Edges)> CompileCore(
+    private IObservable<(string? Path, string? InputDigest, ActivityLog Log, DependencyEdgeSet? Edges, string? SourceFingerprint)> CompileCore(
         MeshNode node, NodeTypeDefinition? ntDef, string selfPath, ActivityLog log,
         IReadOnlyList<MeshNode>? sourcesOverride = null)
     {
@@ -1042,6 +1055,9 @@ internal class MeshNodeCompilationService(
             .Concat(CodeQueryResolver.ExpandAll(ntDef?.Tests, CodeQueryResolver.DefaultTests, selfPath))
             .ToList();
         var matchedCodePaths = new List<string>();
+        // The RAW node set the compile input below was shaped from — what the source fingerprint
+        // is taken over (#9409).
+        IReadOnlyList<MeshNode> compiledNodes = [];
         // The @@ include closure the substitution actually consumed (included path → its text),
         // collected BY the one include walk (NodeCompileShaping.ResolveCodeIncludes) — the
         // dependency-edge extraction attributes an included type to the INCLUDED node's owner.
@@ -1066,10 +1082,11 @@ internal class MeshNodeCompilationService(
         var discoverCodeFiles = SnapshotSources(ntDef, selfPath, sourcesOverride)
             .Select(matches =>
             {
+                compiledNodes = matches as IReadOnlyList<MeshNode> ?? matches.ToList();
                 // The dedup + executable filter + join order live in the toolchain
                 // (NodeCompileShaping, #1707) — they shape the compile input.
                 var (acc, matched) = NodeCompileShaping.CollectCompileSources(
-                    matches, node.Path, logger);
+                    compiledNodes, node.Path, logger);
                 matchedCodePaths.AddRange(matched);
                 logger.LogDebug(
                     "Source discovery for {NodePath}: matched {Count} Code nodes from {QueryCount} queries",
@@ -1104,6 +1121,8 @@ internal class MeshNodeCompilationService(
                 // the only Task→Observable bridge in this whole method. The join order
                 // lives in the toolchain (it shapes the emitted bytes).
                 var codeFile = NodeCompileShaping.CombineSources(codeFiles);
+                var sourceFingerprint = SourceFingerprintOfCompile(
+                    compiledNodes, node.Path, codeFiles, includeClosure);
                 var configuration = ntDef?.Configuration;
                 var contentCollections = ntDef?.ContentCollections;
 
@@ -1248,7 +1267,8 @@ internal class MeshNodeCompilationService(
                         }
                         return (finalPath, emit.InputDigest,
                             finalLog.FinishByOutcome((int)hub.Version),
-                            finalPath is null ? null : emit.Edges);
+                            finalPath is null ? null : emit.Edges,
+                            finalPath is null ? null : sourceFingerprint);
                     })
                     // 🚨 THE SINGLE REPORTER of a compile failure. Every CompilationException —
                     // Roslyn diagnostics from the disk emit (EmitCompilationToDirectory) or the
@@ -1259,7 +1279,7 @@ internal class MeshNodeCompilationService(
                     // same diagnostics too, which double-counted every failure in prod and put a
                     // context-free record first — do not re-add a log next to a `throw new
                     // CompilationException`.
-                    .Catch<(string?, string?, ActivityLog, DependencyEdgeSet?), CompilationException>(ex =>
+                    .Catch<(string?, string?, ActivityLog, DependencyEdgeSet?, string?), CompilationException>(ex =>
                     {
                         var diag = CompileDiagnostics.BuildSourceDiscoveryReport(executedQueries, matchedCodePaths);
                         // 🚨 ORDER BY ACTIONABILITY — issue #1840. This report leads with the
@@ -1296,10 +1316,38 @@ internal class MeshNodeCompilationService(
                                 "activity.compile.failedWithDiscovery",
                                 ("detail", ex.Message), ("report", diag))
                             .Finish((int)hub.Version, ActivityStatus.Failed);
-                        return Observable.Return<(string?, string?, ActivityLog, DependencyEdgeSet?)>(
-                            (null, null, failedLog, null));
+                        return Observable.Return<(string?, string?, ActivityLog, DependencyEdgeSet?, string?)>(
+                            (null, null, failedLog, null, null));
                     });
             });
+    }
+
+    /// <summary>
+    /// 🚨 MeshWeaver#9409 — the <see cref="NodeTypeSourceFingerprint"/> of exactly the input a
+    /// compile consumed: the snapshot it shaped and the <c>@@</c> closure its own substitution
+    /// collected. It is the same value a bake records for the same source, so a registry that
+    /// compiled a type itself can state what its bytes were built from.
+    ///
+    /// <para>Null (not established) for an empty input, whose hash measures nothing, and when a
+    /// directive is still VERBATIM in the substituted text: that include did not resolve, the
+    /// closure is short of it, and a stalled read looks the same as an absent node here. An
+    /// unstated fingerprint is safe; a wrong one is not.</para>
+    /// </summary>
+    /// <param name="compiledNodes">The raw source node set the compile was shaped from.</param>
+    /// <param name="nodeTypePath">The NodeType's path (diagnostics only).</param>
+    /// <param name="resolvedFiles">The compile's files AFTER include substitution.</param>
+    /// <param name="includeClosure">The include closure that substitution collected.</param>
+    internal static string? SourceFingerprintOfCompile(
+        IReadOnlyList<MeshNode> compiledNodes, string nodeTypePath,
+        IReadOnlyList<CodeConfiguration> resolvedFiles, IReadOnlyDictionary<string, string> includeClosure)
+    {
+        if (resolvedFiles.Any(f => f.Code is { Length: > 0 } code
+                                   && NodeCompileShaping.FindCodeIncludes(code).Count > 0))
+            return null;
+        var fingerprint = NodeTypeSourceFingerprint.Compute(compiledNodes, nodeTypePath, includeClosure);
+        return string.Equals(fingerprint, NodeTypeSourceFingerprint.EmptySourceSet, StringComparison.Ordinal)
+            ? null
+            : fingerprint;
     }
 
     /// <summary>
@@ -1558,7 +1606,11 @@ internal class MeshNodeCompilationService(
                 // ActivityLog.FinishByOutcome).
                 .Select(result => result is null
                     ? result
-                    : result with { Log = result.Log?.FinishByOutcome((int)hub.Version) })
+                    : result with
+                    {
+                        Log = result.Log?.FinishByOutcome((int)hub.Version),
+                        SourceFingerprint = result.AssemblyLocation is null ? null : attempt.SourceFingerprint,
+                    })
                 .SelectMany(result => UploadToStoreIfNeeded(result, node));
         });
 
@@ -2342,58 +2394,71 @@ internal class MeshNodeCompilationService(
         var ntDef = node.ContentAs<NodeTypeDefinition>(JsonOptions);
         return ntDef is null
             ? Observable.Return<string?>(null)
-            : RegenerateCapturedInputDigest(node, ntDef, node.Path, sourcesOverride: null);
+            : RegenerateCapturedInputDigest(node, ntDef, node.Path, sourcesOverride: null)
+                .Select(input => input?.Digest);
     }
+
+    /// <summary>One regenerated compile input: its content-key digest and the fingerprint of the
+    /// source it was generated from.</summary>
+    private sealed record RegeneratedInput(string Digest, string? SourceFingerprint);
 
     // The cache check supplies the snapshot already captured by this compile. Re-evaluation
     // retains its existing discovery path; both callers use the same shaping and digest logic.
-    private IObservable<string?> RegenerateCapturedInputDigest(
+    private IObservable<RegeneratedInput?> RegenerateCapturedInputDigest(
         MeshNode node, NodeTypeDefinition? ntDef, string selfPath,
         IReadOnlyList<MeshNode>? sourcesOverride)
     {
         // An absent/unresolved definition is not an empty configuration. The cache cannot
         // establish input equality until the definition itself is known; compile as before.
         if (ntDef is null)
-            return Observable.Return<string?>(null);
+            return Observable.Return<RegeneratedInput?>(null);
 
         var assemblyName = $"DynamicNode_{cacheService.SanitizeNodeName(node.Path)}";
         return BoundLeg(
                 _ => SnapshotSources(ntDef, selfPath, sourcesOverride)
-                    .Select(matches => NodeCompileShaping.CollectCompileSources(matches, node.Path, logger))
+                    .Select(matches => matches as IReadOnlyList<MeshNode> ?? matches.ToList())
                     // The same declared-generator resolution the compile makes, so the regenerated
                     // key carries the same stamp.
-                    .SelectMany(collected =>
+                    .SelectMany(nodes =>
                     {
+                        var collected = NodeCompileShaping.CollectCompileSources(nodes, node.Path, logger);
                         var closure = new Dictionary<string, string>(StringComparer.Ordinal);
                         return ResolveIncludesForCodeFiles(collected.Sources, node.Path, closure)
                             .SelectMany(codeFiles => ResolveDeclaredGenerators(selfPath, ntDef,
                                     [.. collected.MatchedPaths, .. closure.Keys])
-                                .Select(declaredGenerators => PrepareGeneratedSource(
-                                    node, NodeCompileShaping.CombineSources(codeFiles),
-                                    ntDef.Configuration, ntDef.ContentCollections, declaredGenerators)));
+                                .Select(declaredGenerators => (
+                                    Prepared: PrepareGeneratedSource(
+                                        node, NodeCompileShaping.CombineSources(codeFiles),
+                                        ntDef.Configuration, ntDef.ContentCollections, declaredGenerators),
+                                    SourceFingerprint: SourceFingerprintOfCompile(
+                                        nodes, node.Path, codeFiles, closure))));
                     })
-                    .SelectMany(prepared => prepared.NuGetReferences.Length == 0
-                        ? Observable.Return(
-                            GeneratedInputDigestOf(assemblyName, prepared.Source, [], CancellationToken.None))
-                        : nugetResolver
-                            .Resolve(prepared.NuGetReferences)
-                            // The digest reads the generator assemblies (their MVIDs); a warm
-                            // resolution replays on the subscriber's thread, so the read is a
-                            // blocking leaf on the file-system lane, entered only once the
-                            // resolution has emitted.
-                            .SelectMany(resolved => _fileSystemPool.InvokeBlocking(ct => GeneratedInputDigestOf(
-                                assemblyName, prepared.Source, resolved.AssemblyPaths, ct))))
+                    .SelectMany(input => DigestOf(input.Prepared)
+                        .Select(digest => new RegeneratedInput(digest, input.SourceFingerprint)))
                     .Take(1),
                 _cacheOptions.RoslynCompileTimeout, "regenerate-content-key", node.Path)
-            .Select(digest => (string?)digest)
-            .Catch<string?, Exception>(ex =>
+            .Select(input => (RegeneratedInput?)input)
+            .Catch<RegeneratedInput?, Exception>(ex =>
             {
                 logger.LogInformation(ex,
                     "Re-evaluation for {NodePath}: the compile input could not be regenerated, so "
                     + "the content key has no live counterpart — no input equality is established",
                     node.Path);
-                return Observable.Return<string?>(null);
+                return Observable.Return<RegeneratedInput?>(null);
             });
+
+        IObservable<string> DigestOf((string Source, NuGetPackageReference[] NuGetReferences) prepared) =>
+            prepared.NuGetReferences.Length == 0
+                ? Observable.Return(
+                    GeneratedInputDigestOf(assemblyName, prepared.Source, [], CancellationToken.None))
+                : nugetResolver
+                    .Resolve(prepared.NuGetReferences)
+                    // The digest reads the generator assemblies (their MVIDs); a warm
+                    // resolution replays on the subscriber's thread, so the read is a
+                    // blocking leaf on the file-system lane, entered only once the
+                    // resolution has emitted.
+                    .SelectMany(resolved => _fileSystemPool.InvokeBlocking(ct => GeneratedInputDigestOf(
+                        assemblyName, prepared.Source, resolved.AssemblyPaths, ct)));
     }
 
     /// <summary>
