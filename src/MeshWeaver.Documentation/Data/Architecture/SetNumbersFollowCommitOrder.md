@@ -83,7 +83,7 @@ Three rules prevent it, each with a self-test that runs on every pull request:
    published.
 3. **The question is asked again before anything is tagged.** Another lane may publish while a run
    builds, so `promote` and `control-promote` ask against the last three sets below their number. An
-   unreadable registry refuses here. In `gate` it does not, because nothing has been written yet.
+   unreadable registry refuses here, and so does a line none of whose sets names its commit. In `gate` it does not, because nothing has been written yet.
 
 ### When no commit of the line is green
 
@@ -154,7 +154,9 @@ overtaken by 4.0.16610 while both were baking. The resolver reads such a set in 
   control and the fleet already run. A receipt that does not verify is still refused.
 
 A rule applies to a line once that line's copy of `main-cd.yml` carries it. The renumbering is on `main`
-only. The rules of *A set is a state its line really had* are on every line.
+only. The rules of *A set is a state its line really had* are for every line: `main` in
+[#10116](https://github.com/Systemorph/MeshWeaver/pull/10116), `main3` in
+[#10117](https://github.com/Systemorph/MeshWeaver/pull/10117).
 
 ## See also
 
