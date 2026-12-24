@@ -190,9 +190,13 @@ public static class BroadGrantGuard
     public const string PackageRootNodeType = "Store/Plugin";
 
     /// <summary>
-    /// The plan tiers whose group may be granted by the exempt shape: the PAID plans. The free plan is
-    /// deliberately absent (every signed-in viewer holds it, so a grant to its group is a grant to
-    /// everybody by another name), and so is any id not listed here: a new plan is a reviewed change.
+    /// The plan tiers whose group may be granted by the exempt shape: the PAID plans. They mirror the
+    /// Store's <c>PlanGroups.Tiers</c> (MeshWeaver.Plugins, Store/Licensing), the only tiers its gating pass
+    /// writes a grant for (<c>PlanGroups.CoveringTiers</c> draws from that list), less <c>free</c>: every
+    /// signed-in viewer holds the free plan (<c>PlanTiers.Free</c>), so it is no paid entitlement, and a
+    /// grant to its group stays a finding. The retired id <c>learn</c> never reaches a grant, because
+    /// <c>PlanTiers.Canonical</c> maps it to <c>personal</c> before the id and the subject are built. Any id
+    /// not listed here stays a finding too: a new plan is a reviewed change, and it fails closed until then.
     /// </summary>
     private static readonly ImmutableHashSet<string> PlanTiers = ImmutableHashSet.Create(
         StringComparer.Ordinal, "personal", "pro", "dedicated", "enterprise");
@@ -203,6 +207,12 @@ public static class BroadGrantGuard
     /// <c>{root}/_Access/plantier-{tier}</c>, where <c>{root}</c> is ONE segment and never <c>Admin</c>,
     /// the subject is <c>Admin/Tiers/{tier}</c> for the SAME tier, the tier is a paid plan, and
     /// the assignment holds one role entry, a granted <c>Viewer</c>. Every comparison is ordinal.
+    ///
+    /// <para><b>Why the id and the subject must name the same tier.</b> The Store builds both from one
+    /// value: the id as <c>plantier-{PlanTiers.Canonical(tier)}</c> (<c>PlanGroups.TierGrantId</c>) and the
+    /// subject as <c>Admin/Tiers/{PlanTiers.Canonical(tier)}</c> (<c>Subscriptions.TierPath</c>). A grant it
+    /// writes therefore names one canonical tier on both sides, the retired <c>learn</c> included (it
+    /// arrives as <c>personal</c>), and a pair that differs is not the Store's.</para>
     ///
     /// <para>🚨 <b>The shape alone authorises nothing.</b> <see cref="Evaluate"/> still reports it as
     /// <see cref="BroadGrantKind.SystemForOther"/>; the write boundary lets it through only when the root

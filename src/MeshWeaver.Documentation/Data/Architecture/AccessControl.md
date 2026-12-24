@@ -339,11 +339,11 @@ A `Denied` assignment only removes access and always passes; a person sharing th
 |---|---|
 | Path | `{root}/_Access/plantier-{tier}`, `{root}` one segment and not `Admin` |
 | Root, read from the store | node type `Store/Plugin`; a home, a Space or a missing root is refused |
-| Subject | `Admin/Tiers/{tier}`, the same tier as the id |
-| Tier | `personal`, `pro`, `dedicated` or `enterprise`; never `free`, which every signed-in viewer holds |
+| Subject | `Admin/Tiers/{tier}`, the same tier as the id: the Store builds both from `PlanTiers.Canonical(tier)` (`PlanGroups.TierGrantId`, `Subscriptions.TierPath`), so the retired `learn` arrives as `personal` on both |
+| Tier | `personal`, `pro`, `dedicated` or `enterprise`: the Store's `PlanGroups.Tiers` less `free`. Every signed-in viewer holds the free plan, so it is no paid entitlement; `free`, `learn`, the self-hosting tiers and any other id stay findings |
 | Roles | one entry, a granted `Viewer` |
 
-🚨 **What this does not prove.** It does not identify the writer: any code running as System can write this grant on any package. It does not know whether the package is sold by plan: core cannot read the Store's price, plan or audience declaration, so a package priced on its own or limited to an audience is not protected. The governed alternatives (a grant rule per plan, or the grants written by the `package.provision` executor) close both. The gating pass also writes its audience grants, entitlement repairs and `_Policy` as System with no governed activity; those stay findings, so this shape alone does not make `Enforce` safe for the Store.
+🚨 **What this does not prove.** It does not identify the writer: any code running as System can write this grant on any package. It does not know whether the package is sold by plan: core cannot read the Store's price, plan or audience declaration, so a package priced on its own or limited to an audience is not protected. The governed alternatives (a grant rule per plan, or the grants written by the `package.provision` executor) close both. The gating pass also writes its audience grants, entitlement repairs and `_Policy` as System with no governed activity, and for a plan-gated package at the free tier a `plantier-free` grant (`PlanGroups.CoveringTiers` covers the free tier with all five tiers); those stay findings, so this shape alone does not make `Enforce` safe for the Store.
 
 **Break-glass** once no person holds standing platform admin: a deployment pull request adds the name back to `Auth:GlobalAdmins` (applied by CD, so it is reviewed and on record), together with the Azure subscription Owner role through PIM for the infrastructure side. Nothing else is built for it.
 

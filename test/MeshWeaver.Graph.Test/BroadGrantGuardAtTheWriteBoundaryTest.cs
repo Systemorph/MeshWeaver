@@ -344,6 +344,8 @@ public class BroadGrantGuardEnforcedAtTheWriteBoundaryTest(ITestOutputHelper out
     [InlineData("Viewer", "Admin/Tiers/free", null)]
     [InlineData("Viewer", "Admin/Tiers/free", "plantier-free")]
     [InlineData("Viewer", "Admin/Tiers/everyone", "plantier-everyone")]
+    [InlineData("Viewer", "Admin/Tiers/personal", "plantier-learn")]
+    [InlineData("Viewer", "Admin/Tiers/learn", "plantier-learn")]
     [InlineData("Viewer", "Admin/Tiers/pro/extra", null)]
     [InlineData("Viewer", "Admin/Groups/pro", null)]
     [InlineData("Viewer", "Public", null)]

@@ -132,17 +132,32 @@ public class BroadGrantGuardTest
         NotThePlanTierShape(PlanTierGrant("pro", subject: subject));
 
     /// <summary>
-    /// Only the paid plans. The free plan is held by every signed-in viewer, so its group is everybody by
-    /// another name, and a group somebody adds under <c>Admin/Tiers</c> is not a plan the platform knows.
+    /// Only the paid plans the Store writes a grant for (<c>PlanGroups.Tiers</c> less <c>free</c>). Every
+    /// signed-in viewer holds the free plan, so it is no paid entitlement; the self-hosting tiers are never a
+    /// group; <c>learn</c> is retired, and <c>PlanTiers.Canonical</c> maps it to <c>personal</c> before the Store
+    /// builds a grant, so <c>plantier-learn</c> is never written; and a group somebody adds under
+    /// <c>Admin/Tiers</c> is not a plan the platform knows.
     /// </summary>
     [Theory]
     [InlineData("free")]
+    [InlineData("learn")]
+    [InlineData("selfhosting-mini")]
     [InlineData("everyone")]
     [InlineData("selfhosting")]
     [InlineData("PRO")]
     [InlineData("")]
     public void AnUnlistedTier_IsNotThePlanTierShape(string tier) =>
         NotThePlanTierShape(PlanTierGrant(tier));
+
+    /// <summary>
+    /// A retired id beside its canonical group (<c>plantier-learn</c> granting <c>Admin/Tiers/personal</c>) is no
+    /// grant the Store writes: <c>PlanGroups.TierGrantId</c> and <c>Subscriptions.TierPath</c> both pass the tier
+    /// through <c>PlanTiers.Canonical</c>, so the id and the subject name the same canonical tier. A pair that
+    /// differs stays a finding.
+    /// </summary>
+    [Fact]
+    public void ARetiredIdBesideItsCanonicalGroup_IsNotThePlanTierShape() =>
+        NotThePlanTierShape(PlanTierGrant("personal", id: "plantier-learn"));
 
     [Theory]
     [InlineData("tiergrant")]
