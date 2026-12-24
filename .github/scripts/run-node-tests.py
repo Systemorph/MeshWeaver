@@ -160,10 +160,37 @@ CSPROJ = """<Project Sdk="Microsoft.NET.Sdk">
 RUNNER = r"""
 using System;
 using System.Linq;
+using System.Reactive.Concurrency;
 using System.Reflection;
+using System.Threading;
 
 internal static class NodeTestRunner
 {
+    // How long one case may take. It only bounds a case that never ends: such a case is named, and the next one runs.
+    private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(
+        double.TryParse(Environment.GetEnvironmentVariable("NODETESTS_CASE_SECONDS"), out var seconds) ? seconds : 300);
+
+    // 🚨 Inside an active Rx current-thread trampoline, as a Tests area that calls its cases while it is built runs them
+    // (core TheSchedulerStateOfAnAreasCasesTest pins that). There the parameterless ToObservable() only QUEUES: a case
+    // that reads its answer after Subscribe gets none, and one that blocks for it never ends. Outside a trampoline both
+    // pass, so a plain Invoke is green on code the mesh gate reds. A MeshTestCase runs outside one on the mesh; it is held
+    // to the stricter state here too, because which area runs a case is not decidable from the source set.
+    // Its own thread, so the state is known and a case that never ends can be left behind.
+    private static Exception? RunAsTheAreaDoes(MethodInfo test)
+    {
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try { CurrentThreadScheduler.Instance.Schedule(() => { test.Invoke(null, null); }); }
+            catch (Exception ex) { failure = ex; }
+        }) { IsBackground = true };
+        thread.Start();
+        return thread.Join(Deadline)
+            ? failure
+            : new TimeoutException($"not finished after {Deadline.TotalSeconds:0} s. A case that blocks for an answer which was "
+                + "queued on its own thread never ends: iterate with ToInlineObservable(), not ToObservable()");
+    }
+
     private static int Main(string[] args)
     {
         var listOnly = args.Contains("--list");
@@ -209,22 +236,21 @@ internal static class NodeTestRunner
             foreach (var test in cases)
             {
                 if (listOnly) { Console.WriteLine($"  {test.Name}"); continue; }
-                try
+                switch (RunAsTheAreaDoes(test))
                 {
-                    test.Invoke(null, null);
-                    Console.WriteLine($"  PASS  {test.Name}");
-                    passed++;
-                }
-                catch (TargetInvocationException ex)
-                {
-                    Console.WriteLine($"  FAIL  {test.Name}");
-                    Console.WriteLine($"        {ex.InnerException?.Message}");
-                    failed++;
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"  ERROR {test.Name}: {ex.Message}");
-                    failed++;
+                    case null:
+                        Console.WriteLine($"  PASS  {test.Name}");
+                        passed++;
+                        break;
+                    case TargetInvocationException ex:
+                        Console.WriteLine($"  FAIL  {test.Name}");
+                        Console.WriteLine($"        {ex.InnerException?.Message}");
+                        failed++;
+                        break;
+                    case var ex:
+                        Console.WriteLine($"  ERROR {test.Name}: {ex.Message}");
+                        failed++;
+                        break;
                 }
             }
         }
@@ -951,6 +977,74 @@ def hoist_self_test(cc, case) -> None:
              "using var d" in body_var and "using var d" not in head_var, body_var[:200])
 
 
+TRAMPOLINE_FIXTURE = """using System;
+using System.Reactive.Concurrency;
+using System.Reactive.Linq;
+using System.Threading;
+
+public static class TrampolineTests
+{
+    private static void Reads(IObservable<int> source)
+    {
+        var sum = 0;
+        using (source.Subscribe(x => sum += x))
+            if (sum != 3) throw new Exception($"sum {sum}");
+    }
+
+    private static void Blocks(IObservable<int> source)
+    {
+        using var done = new ManualResetEventSlim();
+        using (source.Subscribe(_ => { }, done.Set))
+            done.Wait();
+    }
+
+    public static void Queued_IsRead() => Reads(new[] { 1, 2 }.ToObservable());
+    public static void Inline_IsRead() => Reads(new[] { 1, 2 }.ToObservable(ImmediateScheduler.Instance));
+    public static void Queued_IsWaitedFor() => Blocks(new[] { 1, 2 }.ToObservable());
+    public static void Inline_IsWaitedFor() => Blocks(new[] { 1, 2 }.ToObservable(ImmediateScheduler.Instance));
+}
+"""
+
+
+def trampoline_self_test(assemblies: str) -> int:
+    """EXECUTE the runner: a case that reads or waits for what `ToObservable()` queued must go red, as it does on the mesh.
+
+       Needs the .NET SDK and a folder of built platform assemblies, so it is not part of `--self-test` (textual, no SDK)."""
+    dlls = sorted([*Path(assemblies).glob("MeshWeaver.*.dll"), *Path(assemblies).glob("System.Reactive.dll")])
+    if not any(d.name == "System.Reactive.dll" for d in dlls):
+        print(f"✗ no System.Reactive.dll in {assemblies}")
+        return 2
+    cc = load_compile_check()
+    work = Path(tempfile.mkdtemp(prefix="node-tests-trampoline-"))
+    try:
+        (work / "NodeTestRunner.cs").write_text(RUNNER, encoding="utf-8")
+        source = work / "Fixture" / "TrampolineTests.cs"
+        source.parent.mkdir()
+        source.write_text(TRAMPOLINE_FIXTURE, encoding="utf-8")
+        refs = "\n".join(f'    <Reference Include="{d.stem}"><HintPath>{d.resolve()}</HintPath></Reference>' for d in dlls)
+        tally, errors, body, _ = run_set(work, [str(source)], refs, "", cc, True, False, False,
+                                         {**os.environ, "NODETESTS_CASE_SECONDS": "5"})
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print(body)
+    failures = []
+    for name, ok in (
+            ("the fixture ran (positive)", tally is not None),
+            ("a case that reads what ToObservable() queued FAILS", "FAIL  Queued_IsRead" in body and "sum 0" in body),
+            ("a case that waits for it is named, not waited out", "ERROR Queued_IsWaitedFor: not finished after 5 s" in body),
+            ("the same cases on the immediate scheduler pass (negative)",
+             "PASS  Inline_IsRead" in body and "PASS  Inline_IsWaitedFor" in body),
+            ("the case after the one that never ends still ran, and the tally counts all four",
+             tally is not None and (tally["passed"], tally["failed"]) == (2, 2))):
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}")
+        if not ok:
+            failures.append(name)
+    for e in errors:
+        print(f"      {e}")
+    print("\n✓ trampoline self-test green" if not failures else f"\n✗ {len(failures)} trampoline case(s) FAILED")
+    return 0 if not failures else 1
+
+
 def self_test() -> int:
     """Pin the collision diagnostics (#113 option 3, PR #119) AND the hoist fidelity (#4785).
 
@@ -1232,6 +1326,9 @@ def main() -> int:
     parser.add_argument("module", nargs="?", help="module folder to test, e.g. Ifrs17")
     parser.add_argument("--self-test", action="store_true",
                         help="check the collision diagnostics still fire and still name the symbol")
+    parser.add_argument("--self-test-trampoline", metavar="ASSEMBLIES",
+                        help="execute the runner on a fixture, against this folder of built platform assemblies: "
+                             "a case that depends on what ToObservable() queued goes red")
     parser.add_argument("--refs", help="directory of framework assemblies (default: sibling MeshWeaver build)")
     parser.add_argument("--list", action="store_true", help="list the tests instead of running them")
     parser.add_argument("--keep", action="store_true", help="keep the generated project for inspection")
@@ -1249,6 +1346,8 @@ def main() -> int:
 
     if args.self_test:
         return self_test()
+    if args.self_test_trampoline:
+        return trampoline_self_test(args.self_test_trampoline)
     if not args.module:
         parser.error("a module is required (or pass --self-test)")
 
