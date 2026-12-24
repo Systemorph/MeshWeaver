@@ -258,7 +258,7 @@ public sealed record Autoscaling
     [Description("CPU target % (scale up past this)")]
     public int? CpuTarget { get; init; }
 
-    /// <summary>% memory utilisation to scale up past. Null → the chart's 80.</summary>
+    /// <summary>% memory utilisation to scale up past. Null → the chart's default (<c>keda.memoryTarget</c>).</summary>
     [Description("Memory target %")]
     public int? MemoryTarget { get; init; }
 
