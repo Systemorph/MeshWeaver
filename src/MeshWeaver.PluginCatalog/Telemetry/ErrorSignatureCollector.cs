@@ -163,6 +163,10 @@ public sealed class ErrorSignatureCollector
     /// spans two builds stays one signature.</summary>
     public const string UncleanEndTemplate = "A process of this instance ended without a clean shutdown";
 
+    /// <summary>What is added when the container was at its memory limit. It names a cause, so it is a
+    /// signature of its own; an end nothing explains keeps the one it always had.</summary>
+    public const string UncleanEndAtMemoryLimit = ", while its container was at its memory limit";
+
     /// <summary>
     /// Enters what <c>BootProgress</c> found of the processes BEFORE this one (MeshWeaver#9928) — the one
     /// entry not folded from a log record, because the process it is about can no longer log. It carries
@@ -174,8 +178,11 @@ public sealed class ErrorSignatureCollector
         var exceptionType = end.ExceptionType is null
             ? null
             : Clip(TelemetryRedaction.Mask(end.ExceptionType), ErrorDigestPayloads.MaxFieldLength);
-        var signature = ComputeSignature(UncleanEndCategory, 0, UncleanEndTemplate, exceptionType, topFrame: null);
-        var template = Clip(TelemetryRedaction.Mask($"{UncleanEndTemplate} (build {end.Build})"), ErrorDigestPayloads.MaxTemplateLength);
+        var said = end.Cause == MeshWeaver.Mesh.UncleanEndCauses.ContainerMemoryLimit
+            ? UncleanEndTemplate + UncleanEndAtMemoryLimit
+            : UncleanEndTemplate;
+        var signature = ComputeSignature(UncleanEndCategory, 0, said, exceptionType, topFrame: null);
+        var template = Clip(TelemetryRedaction.Mask($"{said} (build {end.Build})"), ErrorDigestPayloads.MaxTemplateLength);
         if (!TryReserveSlot())
             Interlocked.Increment(ref dropped);
         else if (!entries.TryAdd(signature, new SignatureEntry(signature, UncleanEndCategory, 0, LogLevel.Critical,

@@ -181,8 +181,8 @@ public sealed class InstanceErrorReporter(
                 foreach (var end in ends.Where(end => end.Count > end.ReportedCount))
                 {
                     logger.LogWarning(
-                        "[InstanceErrorReport] {Count} process(es) of this host ended without a clean shutdown, last at {LastAt:u} on build {Build}, exception {ExceptionType}.",
-                        end.Count, end.LastAt, end.Build, end.ExceptionType ?? "unknown");
+                        "[InstanceErrorReport] {Count} process(es) of this host ended without a clean shutdown, last at {LastAt:u} on build {Build}, exception {ExceptionType}, cause {Cause}.",
+                        end.Count, end.LastAt, end.Build, end.ExceptionType ?? "unknown", end.Cause ?? "unknown");
                     uncleanEnds = uncleanEnds.SetItem(collector.RecordUncleanEnd(end), end);
                 }
                 return !uncleanEnds.IsEmpty;
@@ -195,7 +195,7 @@ public sealed class InstanceErrorReporter(
         var boot = hub.ServiceProvider.GetService<BootProgress>();
         foreach (var signature in signatures)
             if (uncleanEnds.TryGetValue(signature.Signature, out var end))
-                boot?.UncleanEndsReported(end.ExceptionType, end.Count);
+                boot?.UncleanEndsReported(end);
     }
 
     /// <summary>

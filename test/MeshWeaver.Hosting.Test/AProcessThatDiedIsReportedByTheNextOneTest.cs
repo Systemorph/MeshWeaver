@@ -47,9 +47,11 @@ public class AProcessThatDiedIsReportedByTheNextOneTest : IDisposable
     }
 
     /// <summary>A process of the host, up to the point where it read the record of the one before it.</summary>
-    private async Task<(BootProgress Boot, ImmutableList<UncleanEnd> Found)> Start(DateTimeOffset at, string? build = "4.0.100")
+    private async Task<(BootProgress Boot, ImmutableList<UncleanEnd> Found)> Start(
+        DateTimeOffset at, string? build = "4.0.100", Func<bool?>? atMemoryLimit = null)
     {
-        var boot = new BootProgress(dir, IoPool.Unbounded, null, new FixedClock(at), Host, at, MachineStart);
+        var boot = new BootProgress(dir, IoPool.Unbounded, null, new FixedClock(at), Host, at, MachineStart,
+            atMemoryLimit ?? (() => null));
         var found = await boot.UncleanEnds.Should().Within(TestTimeouts.Convergence)
             .Emit("the previous record is read, or known to be absent", TestContext.Current.CancellationToken);
         if (build is not null)
@@ -60,11 +62,15 @@ public class AProcessThatDiedIsReportedByTheNextOneTest : IDisposable
     /// <summary>Waits until the armed record is on the volume, then kills: nothing more is written.</summary>
     private async Task Kill(BootProgress boot)
     {
+        await Written(boot);
+        boot.Dispose();
+    }
+
+    /// <summary>Waits until the volume holds the record as it is now, so no write of it is in flight.</summary>
+    private async Task Written(BootProgress boot) =>
         await Observable.Interval(TimeSpan.FromMilliseconds(50)).StartWith(0L)
             .Select(_ => ReadRecord()).Where(r => r?.Run is { } run && run == boot.Current.Run && r.ProcessStartedAt == boot.Current.ProcessStartedAt)
             .Should().Within(TestTimeouts.Convergence).Emit("the armed record is written", TestContext.Current.CancellationToken);
-        boot.Dispose();
-    }
 
     private BootProgressSnapshot? ReadRecord()
     {
@@ -116,6 +122,75 @@ public class AProcessThatDiedIsReportedByTheNextOneTest : IDisposable
         using (second)
             found.Should().Equal(new UncleanEnd(OutOfMemory, "4.0.100", 1, T0, T0));
     }
+
+    /// <summary>
+    /// MeshWeaver#10025: the kernel kills a container over its memory limit without a word, and the container
+    /// that replaces it cannot read that it happened. The record says the process was at the limit.
+    /// </summary>
+    [Fact]
+    public async Task AProcessKilledAtItsMemoryLimitSaysSo()
+    {
+        var (first, _) = await Start(T0, atMemoryLimit: () => true);
+        await first.Changed.Select(_ => first.Current).StartWith(first.Current).Where(s => s.Run!.AtMemoryLimit)
+            .Should().Within(TestTimeouts.Convergence).Emit("the reading is recorded", TestContext.Current.CancellationToken);
+        await Kill(first);
+
+        var (second, found) = await Start(T0.AddMinutes(5));
+        second.UncleanEndsReported(found[0]);
+        second.Current.UncleanEnds!.Should().ContainSingle(e => e.ReportedCount == 1);
+        await Kill(second);
+        found.Should().Equal(new UncleanEnd(null, "4.0.100", 1, T0.AddMinutes(5), T0.AddMinutes(5))
+            { Cause = UncleanEndCauses.ContainerMemoryLimit });
+
+        // The next one dies away from its limit: another way to end, counted by itself.
+        var (third, both) = await Start(T0.AddMinutes(9));
+        using (third)
+            both.Select(e => (e.Cause, e.Count)).Should().Equal((null, 1L), (UncleanEndCauses.ContainerMemoryLimit, 1L));
+
+        var collector = new ErrorSignatureCollector();
+        var unexplained = collector.RecordUncleanEnd(both[0]);
+        collector.RecordUncleanEnd(both[1]).Should().NotBe(unexplained, "it names a cause, so it is its own signature");
+        collector.Pending().Select(s => s.Template).Should().Contain(
+            "A process of this instance ended without a clean shutdown, while its container was at its memory limit (build 4.0.100)");
+    }
+
+    [Fact]
+    public async Task ALimitLeftAgainAndAPlannedStopAtTheLimitAreNotPutDownToMemory()
+    {
+        var atLimit = true;
+        var (first, _) = await Start(T0, atMemoryLimit: () => Volatile.Read(ref atLimit));
+        IObservable<bool> Recorded() => first.Changed.Select(_ => first.Current).StartWith(first.Current)
+            .Select(s => s.Run!.AtMemoryLimit);
+        await Recorded().Where(at => at).Should().Within(TestTimeouts.Convergence).Emit("at the limit", TestContext.Current.CancellationToken);
+        Volatile.Write(ref atLimit, false);
+        await Recorded().Where(at => !at).Should().Within(TestTimeouts.Convergence).Emit("and away from it again", TestContext.Current.CancellationToken);
+        await Kill(first);
+
+        var (second, found) = await Start(T0.AddMinutes(5), atMemoryLimit: () => true);
+        found.Should().ContainSingle(e => e.Cause == null);
+        await second.Changed.Select(_ => second.Current).StartWith(second.Current).Where(s => s.Run!.AtMemoryLimit)
+            .Should().Within(TestTimeouts.Convergence).Emit("at the limit", TestContext.Current.CancellationToken);
+        await Written(second);
+        second.Stopping();
+        second.Dispose();
+
+        var (third, after) = await Start(T0.AddMinutes(9));
+        using (third)
+            after.Should().ContainSingle("a planned stop is never an unclean end").Which.Count.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData("95", "100", "inactive_file 0", true)]
+    [InlineData("89", "100", "inactive_file 0", false)]
+    [InlineData("100\n", "100\n", "anon 40\ninactive_file 60\n", false)] // the kernel takes file cache back by itself
+    [InlineData("95", "max", "inactive_file 0", null)] // no limit
+    [InlineData("", "", "", null)]
+    public void TheContainersOwnAccountingDecides(string current, string max, string stat, bool? expected) =>
+        ContainerMemory.IsAtLimit(current, max, stat).Should().Be(expected);
+
+    [Fact]
+    public void WithoutAControlGroupNothingIsClaimed() =>
+        ContainerMemory.IsAtLimit(Path.Combine(dir, "none")).Should().BeNull();
 
     [Fact]
     public async Task AFaultWhileStoppingStaysAPlannedExit()

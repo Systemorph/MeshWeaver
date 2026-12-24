@@ -133,11 +133,23 @@ public sealed record BootRun(string Build, int ProcessId)
     public DateTimeOffset? FaultedAt { get; init; }
     /// <summary>The TYPE of that exception — never its message or stack.</summary>
     public string? ExceptionType { get; init; }
+
+    /// <summary>Whether the container was at its memory limit at the last reading. An end nobody announced
+    /// while this is <c>true</c> is what the kernel's out-of-memory kill looks like from inside.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AtMemoryLimit { get; init; }
+}
+
+/// <summary>What an <see cref="UncleanEnd"/> without an exception is put down to. Open vocabulary.</summary>
+public static class UncleanEndCauses
+{
+    /// <summary>The container was at its memory limit when the process was last heard of.</summary>
+    public const string ContainerMemoryLimit = "container-memory-limit";
 }
 
 /// <summary>
-/// The processes of this host that ended without a clean shutdown, folded per exception type: one entry
-/// however often the host restarts (MeshWeaver#9928).
+/// The processes of this host that ended without a clean shutdown, folded per exception type and cause: one
+/// entry however often the host restarts (MeshWeaver#9928).
 /// </summary>
 /// <param name="ExceptionType">The unhandled exception's type, or null when the process could not say.</param>
 /// <param name="Build">The build that ended this way most recently.</param>
@@ -148,6 +160,11 @@ public sealed record UncleanEnd(string? ExceptionType, string Build, long Count,
 {
     /// <summary>The <see cref="Count"/> a registry last accepted.</summary>
     public long ReportedCount { get; init; }
+
+    /// <summary>One of <see cref="UncleanEndCauses"/>, or null when the record cannot say. Never set beside an
+    /// <see cref="ExceptionType"/>: that names the cause itself.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Cause { get; init; }
 }
 
 /// <summary>
@@ -386,12 +403,18 @@ public sealed class BootProgress : IDisposable
     /// <summary>How often the snapshot is written to the volume while it changes.</summary>
     public static readonly TimeSpan PersistInterval = TimeSpan.FromSeconds(2);
 
+    /// <summary>How long the armed process waits between two readings of its container's memory.</summary>
+    internal static readonly TimeSpan MemoryInterval = TimeSpan.FromSeconds(2);
+
     private BootProgressSnapshot state;
     private readonly ISubject<Unit> changed = Subject.Synchronize(new Subject<Unit>());
     private readonly IDisposable persistence;
     private readonly TimeProvider clock;
     private readonly ILogger? logger;
     private readonly string? recordDirectory;
+    private readonly IIoPool? pool;
+    private readonly Func<bool?> atMemoryLimit;
+    private readonly System.Reactive.Disposables.SerialDisposable memoryWatch = new();
     private readonly AsyncSubject<ImmutableList<UncleanEnd>> uncleanEnds = new();
     private volatile bool previousRead;
 
@@ -413,11 +436,12 @@ public sealed class BootProgress : IDisposable
         DateTimeOffset? processStartedAt = null)
         : this(directory, pool, logger, clock, host, processStartedAt, machineStartedAt: null) { }
 
-    /// <summary>The recorder, with the machine's own start injected (tests).</summary>
+    /// <summary>The recorder, with the machine's own start and the memory reading injected (tests).</summary>
     internal BootProgress(
         string? directory, IIoPool? pool, ILogger? logger, TimeProvider? clock, string? host,
-        DateTimeOffset? processStartedAt, DateTimeOffset? machineStartedAt)
+        DateTimeOffset? processStartedAt, DateTimeOffset? machineStartedAt, Func<bool?>? atMemoryLimit = null)
     {
+        this.atMemoryLimit = atMemoryLimit ?? (static () => ContainerMemory.IsAtLimit());
         this.clock = clock ?? TimeProvider.System;
         this.logger = logger;
         var name = host ?? Environment.MachineName;
@@ -434,6 +458,7 @@ public sealed class BootProgress : IDisposable
             return;
         }
         recordDirectory = directory;
+        this.pool = pool;
         var file = Path.Combine(directory, FileName(name));
         var machineStart = machineStartedAt ?? this.clock.GetUtcNow() - TimeSpan.FromMilliseconds(Environment.TickCount64);
         var previous = pool.InvokeBlocking(ct => ReadPrevious(file, ct))
@@ -599,8 +624,35 @@ public sealed class BootProgress : IDisposable
     /// stamping its record reads as a crash.
     /// </summary>
     /// <param name="build">The platform build this process runs.</param>
-    public void Arm(string build) =>
+    public void Arm(string build)
+    {
         Update(s => s with { Run = new BootRun(build, Environment.ProcessId) });
+        if (pool is null)
+            return;
+        // One reading at a time, and the next one only MemoryInterval after the last ended: a process short of
+        // memory is slow, and readings must not queue up behind it. Written only when the answer CHANGES.
+        memoryWatch.Disposable = Observable
+            .Timer(MemoryInterval, System.Reactive.Concurrency.TaskPoolScheduler.Default)
+            .Select(_ => pool.InvokeBlocking(_ => atMemoryLimit()))
+            .Concat()
+            .Repeat()
+            // No limit to read here, now or later: a control group's limit does not appear under a running process.
+            .TakeWhile(reading => reading is not null)
+            .Subscribe(
+                reading => MemoryRead(reading is true),
+                ex => logger?.LogInformation("[BootProgress] the container's memory is not watched: {Cause}", ex.Message));
+    }
+
+    private void MemoryRead(bool atLimit)
+    {
+        if (Current.Run is not { StoppedAt: null, FaultedAt: null } run || run.AtMemoryLimit == atLimit)
+            return;
+        Update(s => s.Run is { StoppedAt: null, FaultedAt: null } live
+            ? s with { Run = live with { AtMemoryLimit = atLimit } }
+            : s);
+        if (atLimit)
+            logger?.LogWarning("[BootProgress] the container is at its memory limit; the kernel ends this process without notice when it goes over.");
+    }
 
     /// <summary>
     /// Stamps the record: this process was told to stop, or is exiting in order. Written before it returns,
@@ -624,12 +676,21 @@ public sealed class BootProgress : IDisposable
     /// <summary>Records that a registry accepted <paramref name="count"/> ends of <paramref name="exceptionType"/>,
     /// so the next boot does not report the same ones again.</summary>
     public void UncleanEndsReported(string? exceptionType, long count) =>
+        UncleanEndsReported(new UncleanEnd(exceptionType, "", count, default, default));
+
+    /// <summary>Records that a registry accepted <paramref name="reported"/>, so the next boot does not report
+    /// the same ends again.</summary>
+    /// <param name="reported">What was reported, with the count that was accepted.</param>
+    public void UncleanEndsReported(UncleanEnd reported)
+    {
+        var count = reported.Count;
         Update(s => s with
         {
             UncleanEnds = s.UncleanEnds?
-                .Select(e => e.ExceptionType == exceptionType ? e with { ReportedCount = Math.Max(e.ReportedCount, count) } : e)
+                .Select(e => e.ExceptionType == reported.ExceptionType && e.Cause == reported.Cause ? e with { ReportedCount = Math.Max(e.ReportedCount, count) } : e)
                 .ToImmutableList(),
         });
+    }
 
     private void End(Func<BootRun, BootRun> stamp)
     {
@@ -669,11 +730,13 @@ public sealed class BootProgress : IDisposable
             || run.FaultedAt is null && (machineStartedAt > previous.ProcessStartedAt || stillRunning(run, previous.ProcessStartedAt)))
             return ends;
         var at = run.FaultedAt ?? startedAt;
-        var known = ends.FirstOrDefault(e => e.ExceptionType == run.ExceptionType);
+        var cause = run is { FaultedAt: null, AtMemoryLimit: true } ? UncleanEndCauses.ContainerMemoryLimit : null;
+        bool SameWay(UncleanEnd e) => e.ExceptionType == run.ExceptionType && e.Cause == cause;
+        var known = ends.FirstOrDefault(SameWay);
         var folded = known is null
-            ? new UncleanEnd(run.ExceptionType, run.Build, 1, at, at)
+            ? new UncleanEnd(run.ExceptionType, run.Build, 1, at, at) { Cause = cause }
             : known with { Build = run.Build, Count = known.Count + 1, LastAt = at > known.LastAt ? at : known.LastAt };
-        return ends.RemoveAll(e => e.ExceptionType == run.ExceptionType)
+        return ends.RemoveAll(SameWay)
             .Insert(0, folded)
             .Take(MaxUncleanEnds)
             .ToImmutableList();
@@ -698,7 +761,11 @@ public sealed class BootProgress : IDisposable
     private static string? TypeNameOf(Exception? exception) => exception?.GetType().FullName?.Split('[')[0];
 
     /// <inheritdoc />
-    public void Dispose() => persistence.Dispose();
+    public void Dispose()
+    {
+        memoryWatch.Dispose();
+        persistence.Dispose();
+    }
 
     private void UpdateModule(string package, Func<BootModuleStep, BootModuleStep> change) =>
         Update(s => s.Modules.Any(m => string.Equals(m.Package, package, StringComparison.OrdinalIgnoreCase))
