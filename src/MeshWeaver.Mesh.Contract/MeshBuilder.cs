@@ -64,6 +64,7 @@ public partial record MeshBuilder
             });
             // The layout client re-reads held modules' views from their current generations.
             services.TryAddSingleton<MeshWeaver.Layout.Client.IViewContributionSource>(sp => sp.GetRequiredService<ModuleContexts>());
+            services.TryAddSingleton<MeshWeaver.Layout.INodeBoundFields, NodeBoundFields>();
             // 🚨 The installed-module set is ONE registry the mesh owns (MeshWeaver#6557), and the
             // enumerable every consumer resolves IS that registry — an explicit IEnumerable<T>
             // registration, which the standard provider and MeshServiceProvider alike answer ahead of the per-descriptor collection.

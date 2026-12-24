@@ -448,7 +448,7 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
         var chip = (StackControl)await Rendered(area, chips.Areas.Last().Area.ToString()!, c => c is StackControl);
         var removeArea = chip.Areas.Last().Area.ToString()!;
         ((ButtonControl)await Rendered(area, removeArea, c => c is ButtonControl)).Label
-            .Should().Be("Remove", "a glyph-only button needs a name");
+            .Should().Be($"Remove: {picked}", "a glyph-only button needs a name, and the item's own");
         await Click(client, area, removeArea);
         await Rendered(area, result, c => c is MarkdownControl { Markdown: string text } && text == string.Join(",", before));
     }
