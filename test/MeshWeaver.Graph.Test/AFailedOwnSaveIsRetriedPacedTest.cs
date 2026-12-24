@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reactive;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using Microsoft.Extensions.Logging;
 using Microsoft.Reactive.Testing;
 using MeshWeaver.Mesh;
 using Xunit;
@@ -106,8 +107,11 @@ public class AFailedOwnSaveIsRetriedPacedTest
         Assert.True(sampler.GaveUp);
 
         sampler.Own.OnNext(Node(6));
-        sampler.Advance(Interval);
+        sampler.Advance(MeshDataSourceExtensions.PendingOwnSave.FailedSaveRetryPause(1) + Interval * 2);
 
+        var posts = sampler.Posted.FindAll(p => p.Version == 6);
+        Assert.Equal(2, posts.Count);
+        Assert.Equal(MeshDataSourceExtensions.PendingOwnSave.FailedSaveRetryPause(1) + Interval, posts[1].At - posts[0].At);
         Assert.False(sampler.GaveUp);
     }
 
@@ -168,5 +172,30 @@ public class AFailedOwnSaveIsRetriedPacedTest
         sampler.Advance(TimeSpan.FromHours(1));
 
         Assert.Single(sampler.Posted);
+    }
+
+    [Fact]
+    public void AShutdownSignalThatFaults_IsLogged()
+    {
+        var logger = new RecordingLogger();
+        var fault = new InvalidOperationException("signal gone");
+
+        using var subscription = MeshDataSourceExtensions.RetryFailedSaveOnShutdown(
+            Observable.Throw<Unit>(fault), new MeshDataSourceExtensions.PendingOwnSave(), logger, "Doc/Retried");
+
+        var (level, message, exception) = Assert.Single(logger.Lines);
+        Assert.Equal(LogLevel.Warning, level);
+        Assert.Contains("Doc/Retried", message);
+        Assert.Same(fault, exception);
+    }
+
+    private sealed class RecordingLogger : ILogger
+    {
+        public readonly List<(LogLevel Level, string Message, Exception? Exception)> Lines = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+            => Lines.Add((logLevel, formatter(state, exception), exception));
     }
 }
