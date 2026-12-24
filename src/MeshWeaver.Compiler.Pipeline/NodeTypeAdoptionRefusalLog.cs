@@ -68,6 +68,34 @@ public sealed class NodeTypeAdoptionRefusalLog(IServiceProvider services)
     public bool FirstHeldBuildRefusal(string nodeTypePath, string? heldMvid, string? incomingMvid)
         => heldRefusals.TryAdd((nodeTypePath, heldMvid ?? string.Empty, incomingMvid ?? string.Empty), 0);
 
+    private readonly ConcurrentDictionary<RefusedBuildKey, byte> refusedBuilds = new();
+
+    /// <summary>
+    /// Whether <paramref name="site"/>'s refusal of this type's adopted build is a NEW fact on this
+    /// process. Two sites meet one refusal many times over: the execute-time gate
+    /// (<see cref="NodeTypeExecutionGate"/>) once per activating INSTANCE, each at Critical
+    /// (MeshWeaver#10097: 13 in under five minutes), and the owner's judgement once per run of its
+    /// update fold, which is re-run on a contended write (MeshWeaver#10087). The first is said at
+    /// full level, the rest at Information. A moved source, another refused build or another module
+    /// version is a new fact.
+    /// </summary>
+    /// <param name="site">The refusing site; each says its own consequence, so each is said once.</param>
+    /// <param name="nodeTypePath">The NodeType whose build is refused.</param>
+    /// <param name="definition">Its refused record.</param>
+    /// <returns><see langword="true"/> the first time this site sees this refusal.</returns>
+    public bool FirstRefusedBuild(string site, string nodeTypePath, NodeTypeDefinition definition)
+        => refusedBuilds.TryAdd(new RefusedBuildKey(
+            site,
+            nodeTypePath,
+            definition.AdoptedModuleVersion ?? string.Empty,
+            definition.AdoptedSourceFingerprint ?? string.Empty,
+            definition.CurrentModuleVersion ?? string.Empty,
+            definition.CurrentSourceFingerprint ?? string.Empty), 0);
+
+    private readonly record struct RefusedBuildKey(
+        string Site, string NodeTypePath, string AdoptedVersion, string AdoptedFingerprint,
+        string CurrentVersion, string CurrentFingerprint);
+
     private readonly ConcurrentDictionary<StaleSourceDeclineKey, byte> staleSourceDeclines = new();
 
     /// <summary>

@@ -1527,6 +1527,17 @@ The rule (`StaleAdoptionBound`, policy `stale-adoption-bound` in
   the same refusal at Error on every re-check (398 Error lines of that logger in seven days), and
   instance telemetry re-reported the same fingerprint each time. A move on either side is a new
   fact and is an Error again.
+  The owner's judgement (`ADOPTION REFUSED … (Memex#668)`) follows the same rule. The execute-time
+  gate says a refused type at **Critical** once per type and refusal; the following instances of
+  that type are said at Information, each still named (MeshWeaver#10097).
+- **A refused adoption does not cover the type.** The compile watcher skips a compile when this
+  process's own adoption already is the build (`NodeTypeAdoptionRegistry.StampNaming`). A record
+  whose owner refused that adoption, or found it stale, is not covered, so the compile the refusal
+  asks for runs. Until 2026-12-24 a refused bundle that carried no source fingerprint still read as
+  covered, and the type stood at `Pending` with no build until a forced release, a build of the
+  current source or a restart.
+- **A bundle without a fingerprint that the owner already refused is not written again** while
+  neither module version nor the bound has moved (`PrebuiltAssemblySeeder.OwnerAlreadyRefused`).
 - **A bundle the seeder declines is not a refusal of a serving build**, so it is said at the level
   its consequence earns (`PrebuiltAssemblySeeder.StaleBoundLogLevel`, MeshWeaver#8744/#8745). The
   decline warning always prints the distance and the bound. The bound refuses only one thing there

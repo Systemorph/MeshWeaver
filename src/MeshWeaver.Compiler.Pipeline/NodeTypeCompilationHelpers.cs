@@ -2529,8 +2529,15 @@ internal static class NodeTypeCompilationHelpers
         if (StaleAdoptionBound.Exceeds(def.AdoptedModuleVersion, def.CurrentModuleVersion, bound))
         {
             // Memex#668 — refused on the BOUND, not on a MAJOR bump: said as such, at Error, with
-            // both versions, the distance and the configured bound.
-            logger?.LogError(
+            // both versions, the distance and the configured bound. ONCE per hold, as at the compile
+            // watcher's gate: a record that already carries this very refusal is re-said at
+            // Information (BuildDeliveryHold.IsUnchangedHold), and so is a re-run of this fold on a
+            // contended write, which judges the same record a second time (the ledger).
+            var newRefusal = !BuildDeliveryHold.IsUnchangedHold(def, result)
+                && (hub.ServiceProvider.GetService<NodeTypeAdoptionRefusalLog>()
+                    ?.FirstRefusedBuild("AdoptedSourceStamp", hubPath, result) ?? true);
+            logger?.Log(
+                newRefusal ? LogLevel.Error : LogLevel.Information,
                 "ADOPTION REFUSED for {HubPath} (Memex#668): the adopted build is module version "
                 + "{AdoptedVersion} and the current source is {CurrentVersion} — {Distance}, past the "
                 + "stale-adoption {Bound}. The build is not run: {Next}",
