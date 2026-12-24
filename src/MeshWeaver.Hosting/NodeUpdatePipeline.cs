@@ -28,7 +28,16 @@ namespace MeshWeaver.Hosting;
 /// </summary>
 internal static class NodeUpdatePipeline
 {
-    public static IObservable<MeshNode> UpdateWithValidation(IMessageHub hub, MeshNode node)
+    /// <summary>Validates <paramref name="node"/> and writes it to its owner.</summary>
+    /// <param name="hub">The hub that issues the write.</param>
+    /// <param name="node">The proposed node: what the validators judge, and what is written when
+    /// <paramref name="applyTo"/> is null (a full-entity write).</param>
+    /// <param name="applyTo">For a PARTIAL write: the same change, expressed as a function of the live node. It runs
+    /// inside the write, so a member another writer added after the caller's read is kept instead of being
+    /// written back out of existence by <paramref name="node"/>, which was composed from that older read. It may run
+    /// more than once and must be pure. A throw refuses the write and surfaces to the caller.</param>
+    public static IObservable<MeshNode> UpdateWithValidation(
+        IMessageHub hub, MeshNode node, Func<MeshNode, MeshNode>? applyTo = null)
     {
         var accessService = hub.ServiceProvider.GetService<AccessService>();
         var ctx = accessService?.Context ?? accessService?.CircuitContext;
@@ -69,7 +78,7 @@ internal static class NodeUpdatePipeline
                     //    identity (see DoUpdate). The version bump happens INSIDE the write
                     //    lambda, off the live node it receives — not off this early `existing`
                     //    read, which is already stale by the time the cross-hub write lands.
-                    : DoUpdate(hub, accessService, ctx, node)));
+                    : DoUpdate(hub, accessService, ctx, node, applyTo)));
     }
 
     // The canonical write. 🚨 Re-establish the caller's identity at SUBSCRIBE: the
@@ -80,7 +89,8 @@ internal static class NodeUpdatePipeline
     // it (the McpUpdate_User1CannotUpdate regression). Observable.Using sets the context
     // before UpdateRemote's capture and restores it when the write observable terminates.
     private static IObservable<MeshNode> DoUpdate(
-        IMessageHub hub, AccessService? accessService, AccessContext? ctx, MeshNode node)
+        IMessageHub hub, AccessService? accessService, AccessContext? ctx, MeshNode node,
+        Func<MeshNode, MeshNode>? applyTo)
         => Observable.Using(
             () => accessService is not null && ctx is not null
                 ? accessService.SwitchAccessContext(ctx)
@@ -125,7 +135,7 @@ internal static class NodeUpdatePipeline
                     // keeps the live values UNCONDITIONALLY — a node without a stamp stays without
                     // one (#6745). Applied BEFORE the no-op gate, so an update that differs from
                     // the live node only in creation metadata is a no-op.
-                    var candidate = node with
+                    var candidate = (applyTo is null ? node : applyTo(live)) with
                     {
                         Version = live.Version,
                         LastModified = live.LastModified,
