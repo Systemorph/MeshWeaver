@@ -980,7 +980,8 @@ public sealed class GitHubSyncService
     /// <param name="ancestorSha">The commit that may be contained.</param>
     /// <param name="descendantSha">The commit that may contain it.</param>
     /// <param name="userId">Whose GitHub credential authenticates the lookup.</param>
-    internal IObservable<bool> IsAncestor(string repositoryUrl, string ancestorSha, string descendantSha, string userId)
+    /// <returns>True only when the containment was shown.</returns>
+    public IObservable<bool> IsAncestor(string repositoryUrl, string ancestorSha, string descendantSha, string userId)
         => ResolveReadAuth(userId, repositoryUrl)
             .SelectMany(auth => repoClient.IsAncestor(repositoryUrl, ancestorSha, descendantSha, auth.Token));
 
