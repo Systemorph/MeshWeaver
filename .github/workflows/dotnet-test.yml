@@ -3889,7 +3889,7 @@ jobs:
         private-key: ${{ secrets.FLEET_READER_APP_PRIVATE_KEY }}
         owner: Systemorph
         repositories: >-
-          MeshWeaver,MeshWeaver.Plugins,MeshWeaver.Education,MeshWeaver.Reinsurance,MeshWeaver.SocialMedia,MeshWeaver.Manufacturing,Memex,CreditReRate,DecisionModels
+          MeshWeaver,MeshWeaver.Plugins,MeshWeaver.Education,MeshWeaver.Reinsurance,Memex,MeshWeaver.Deploy
         permission-contents: read
 
     # PRESENT is not VALID. Prove the capability this gate actually needs — reading each repo —
@@ -4077,7 +4077,7 @@ jobs:
         # must be able to resolve one there. The probe below reads both lists and fails on any
         # repo this mint does not reach.
         repositories: >-
-          MeshWeaver,MeshWeaver.Plugins,MeshWeaver.Education,MeshWeaver.Reinsurance,MeshWeaver.SocialMedia,MeshWeaver.Manufacturing,Memex,CreditReRate,DecisionModels,MeshWeaver.Deploy
+          MeshWeaver,MeshWeaver.Plugins,MeshWeaver.Education,MeshWeaver.Reinsurance,Memex,MeshWeaver.Deploy
         permission-contents: read
         permission-pull-requests: read
 
