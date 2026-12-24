@@ -21,6 +21,9 @@
          it asserts is about the record under test and not a listing that had not caught up
          (Plugins#2799). -->
     <InternalsVisibleTo Include="MeshWeaver.Updates.Test" />
+    <!-- MeshOperations.Patch applies its delta to the live node inside the one validated write
+         (NodeUpdatePipeline.UpdateWithValidation), rather than writing back a node it composed earlier. -->
+    <InternalsVisibleTo Include="MeshWeaver.Mesh.Operations" />
   </ItemGroup>
   <PropertyGroup>
     <ProjectGuid>{93595120-3ccf-45c6-8783-4829a1120166}</ProjectGuid>
