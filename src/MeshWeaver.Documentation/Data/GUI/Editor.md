@@ -153,7 +153,7 @@ Apply any of these attributes directly to a property to alter how the field rend
 | `[Range(min, max)]` | Restricts numeric input to the given inclusive range |
 | `[Editable(false)]` | Renders the value as read-only; the user cannot change it |
 | `[MeshNode("query")]` | Searchable mesh-node picker; stores the selected node's path |
-| `[MeshNodeCollection("query")]` | Full-width inline chip collection of node references. **Node content editor only:** the `Edit` macro (`hub.Edit` / `host.Edit` / `host.Toolbar`) does not render it yet, because its collection section reads and writes one `/data` id that the macro assigns only after the fields are built (MeshWeaver#9327) |
+| `[MeshNodeCollection("query")]` | Full-width inline chip collection of node references (records, or bare node paths) — in the node content editor and the `Edit` macro (`hub.Edit` / `host.Edit` / `host.Toolbar`) alike. "+ Add" and the × are offered unless the property is `[Editable(false)]` or `[Key]`. The macro edits its own form value and knows no node, so a page that shows it for a node checks the viewer's `Update` permission first, as for every other field |
 | `[Markdown]` | Markdown display + editor with preview / track-changes options |
 | `[ContentItem("collection")]` | Text field + Browse button over a content collection — in the node content editor and the `Edit` macro alike |
 
