@@ -480,6 +480,12 @@ public class BuildTriggeredSyncPinsTheBuiltCommitTest(ITestOutputHelper output)
         public IObservable<string> GetHeadSha(string repositoryUrl, string commitish, string accessToken)
             => Observable.Return(Head);
 
+        /// <summary>Every push here extends what the source holds: the order of deliveries is
+        /// <see cref="APushNeverTakesASpaceBackTest"/>'s subject, not this class's.</summary>
+        public IObservable<bool> IsAncestor(
+            string repositoryUrl, string ancestorSha, string descendantRef, string accessToken)
+            => Observable.Return(true);
+
         public IObservable<GitHubPushResult> Push(GitHubPushRequest request) => NotUsed<GitHubPushResult>();
 
         public IObservable<GitHubBranchResult> CreateBranch(GitHubCreateBranchRequest request)
