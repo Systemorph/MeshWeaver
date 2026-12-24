@@ -33,7 +33,7 @@ Run 16524 was a rebuild request that waited 14 minutes behind another rebuild. T
 commit was 4.0.16532, promoted at 14:31:22. Among the 221 sets promoted from 15690 to 16564, 16525
 and 16527 are the only ones that lack a commit a lower-numbered set has.
 
-The older check, `cd-superseded.py`, does not see this. It refuses a commit that is older than the
+The older check, `cd-superseded.py` in `gate`, does not see this. It refuses a commit that is older than the
 newest **published** set. Here the older commits were published first, so nothing was superseded.
 
 ## Who reads the number, and what an inversion costs
@@ -55,6 +55,44 @@ there until the next set. That did not happen on 2026-12-22, because both older 
 What happened is the milder half: the newest code was offered to nobody for about half an hour. Until
 16532 was promoted, the fleet gate offered none of the three sets, because it was waiting for
 control. Control itself was handed 16525 and 16527, not 16524.
+
+## A set is a state its line really had
+
+The order of numbers is only half of the promise. The other half is what a set is built **from**
+([MeshWeaver#10114](https://github.com/Systemorph/MeshWeaver/issues/10114)).
+
+The reconcile delivers the newest commit whose required check is green. It used to take the candidates
+from `commits?sha=main`, which lists every commit *reachable* from main. Right after a merge that list
+offers the merged branch's own head, already green from its pull request run, before the previous state
+of main. That tree was never main, and it can lack commits main already had.
+
+Measured from 2026-12-22 21:05 to 2026-12-24 21:20 (UTC): 13 of the 55 sets the reconcile built came
+from a branch head. Two of them were followed by a higher number without their change:
+
+| Lower number | Built from | Next number | Built from | What the higher number lacked |
+|---|---|---|---|---|
+| 4.0.16659 | `bef7788e6`, a branch head | 4.0.16663 | `e4e19a3d8`, main before that merge | the branch's change |
+| 4.0.16748 | `718436202`, a branch head | 4.0.16751 | `1d625f568`, main before that merge | the branch's change |
+
+Three rules prevent it, each with a self-test that runs on every pull request:
+
+1. **Only first parents are candidates.** `cd-target.py` starts at the line's tip and follows first
+   parents. Each of those commits is a state the line had.
+2. **A set contains the newest set before it.** `cd-superseded.py` compares with the highest-numbered
+   published set *of the same line*. A commit that is older than it, or has diverged from it, is not
+   published.
+3. **The question is asked again before anything is tagged.** Another lane may publish while a run
+   builds, so `promote` and `control-promote` ask against the last three sets below their number. An
+   unreadable registry refuses here, and so does a line none of whose sets names its commit. In `gate` it does not, because nothing has been written yet.
+
+### When no commit of the line is green
+
+Nothing newer is delivered. The run says how long the oldest commit has been waiting. The check needs
+about 15 minutes, so after 120 minutes a run that publishes nothing is **red** and files the usual
+delivery alert. The cure is a green check on the tip, never a branch head in its place.
+
+The cost of the rule is that wait: a merged change ships once main's own check on the merge is green,
+not on the strength of the pull request's run.
 
 ## Options compared
 
@@ -98,7 +136,8 @@ until it is promoted.
 
 A push run delivers the commit whose tests triggered it, not the newest one. If a lower-numbered run
 is already building a newer commit when such a push run starts, the push run still publishes older
-code under the higher number. `cd-superseded.py` catches it only once the newer set is published. In
+code under the higher number. `cd-superseded.py` refuses it at the latest before it is tagged, provided
+the newer set is published by then. In
 the same 94 runs a push run started eight times while a lower-numbered run was still publishing, and
 none of the eight produced an inversion. If one does, the same hand-over fits: a push run whose
 commit is behind the newest green commit gives its delivery to a fresh run.
@@ -114,7 +153,10 @@ overtaken by 4.0.16610 while both were baking. The resolver reads such a set in 
   Every set reaches that state as soon as the next one bakes, so it is no reason to refuse one that
   control and the fleet already run. A receipt that does not verify is still refused.
 
-The rule applies to a line once that line's copy of `main-cd.yml` carries it. It is on `main` only.
+A rule applies to a line once that line's copy of `main-cd.yml` carries it. The renumbering is on `main`
+only. The rules of *A set is a state its line really had* are for every line: `main` in
+[#10116](https://github.com/Systemorph/MeshWeaver/pull/10116), `main3` in
+[#10117](https://github.com/Systemorph/MeshWeaver/pull/10117).
 
 ## See also
 
