@@ -624,26 +624,30 @@ public static class MeshDataSourceExtensions
                     // pending (un-marked below) and is re-attempted — see the summary. A refusal by an
                     // in-flight deletion is the guard doing its job, and is logged lower — see
                     // SaveFailureLevel.
-                    var sealRefused = ex is SubtreeDeletionInFlightException && sealRegistry is not null;
-                    var reattempted = pending is not null
-                        && (sealRefused
+                    var sealRefused = ex is SubtreeDeletionInFlightException;
+                    var reattempted = false;
+                    TimeSpan? retryIn = null;
+                    if (pending is not null)
+                    {
+                        if (!sealRefused)
+                        {
+                            // A store fault is retried on its own, paced.
+                            reattempted = pending.MarkWriteFailed(sampled);
+                            if (reattempted)
+                                retryIn = pending.ScheduleFailedSaveRetry(sampled);
+                        }
+                        else if (sealRegistry is not null)
                             // A delete seal's row guard refused it (#6856): pending again, and if
                             // the seal already lifted the sampler is nudged to post it.
-                            ? OnSealRefusedSave(pending, sampled, () => SealStillHolds(sealRegistry!, node.Path))
-                            : pending.MarkWriteFailed(sampled));
-                    // A store fault is retried on its own, paced; a seal's refusal waits for the seal's lift.
-                    var retryIn = reattempted && !sealRefused ? pending!.ScheduleFailedSaveRetry(sampled) : null;
+                            reattempted = OnSealRefusedSave(pending, sampled, () => SealStillHolds(sealRegistry, node.Path));
+                        else
+                            // No registry here to say when the seal lifts: pending, never timed.
+                            reattempted = pending.MarkWriteFailed(sampled);
+                    }
                     logger?.Log(SaveFailureLevel(ex), ex,
                         "[SaveMeshNode] the store write of {Path} (version={Version}) FAILED — the state is "
                         + "not durable. {Disposition}",
-                        node.Path, node.Version,
-                        !reattempted
-                            ? "A newer save of this node already superseded it."
-                            : retryIn is { } pause
-                                ? $"It stays pending and is retried in {pause.TotalSeconds:0} s, unless a newer save goes first."
-                                : sealRefused
-                                    ? "It stays pending: the end of the deletion, the next save or the hub's dispose flush re-attempts it."
-                                    : $"GAVE UP after {PendingOwnSave.MaxFailedSaveRetries} retries: it stays pending, and only the next save or the hub's dispose flush re-attempts it.");
+                        node.Path, node.Version, FailedSaveDisposition(reattempted, sealRefused, retryIn));
                 })
             .Select(_ => Unit.Default);
         // 🚨 ONE store write per node at a time, in order. The write is queued behind the previous
@@ -1178,6 +1182,22 @@ public static class MeshDataSourceExtensions
     /// <returns>The level to log the failure at.</returns>
     internal static LogLevel SaveFailureLevel(Exception ex)
         => ex is SubtreeDeletionInFlightException ? LogLevel.Information : LogLevel.Error;
+
+    /// <summary>What happens next to a save the store did not take, for its log line.</summary>
+    /// <param name="reattempted">Whether the failed state is pending again.</param>
+    /// <param name="sealRefused">Whether an in-flight deletion refused it, rather than a store fault.</param>
+    /// <param name="retryIn">The pause before the paced retry, or null when none is scheduled.</param>
+    /// <returns>The sentence that ends the log line.</returns>
+    private static string FailedSaveDisposition(bool reattempted, bool sealRefused, TimeSpan? retryIn)
+    {
+        if (!reattempted)
+            return "A newer save of this node already superseded it.";
+        if (sealRefused)
+            return "It stays pending: the end of the deletion, the next save or the hub's dispose flush re-attempts it.";
+        if (retryIn is { } pause)
+            return $"It stays pending and is retried in {pause.TotalSeconds:0} s, unless a newer save goes first.";
+        return $"GAVE UP after {PendingOwnSave.MaxFailedSaveRetries} retries: it stays pending, and only the next save or the hub's dispose flush re-attempts it.";
+    }
 
     /// <summary>
     /// A save refused by a delete seal's row guard (#6856). It becomes pending again — and when the
