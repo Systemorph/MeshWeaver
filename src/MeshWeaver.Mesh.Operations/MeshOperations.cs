@@ -1471,7 +1471,8 @@ public partial class MeshOperations
     /// </summary>
     /// <param name="query">The GitHub-style query string (e.g. <c>nodeType:Agent name:*sales*</c>).</param>
     /// <param name="basePath">Optional path to search UNDER; <c>null</c> means the query must anchor or declare itself.</param>
-    /// <param name="limit">Maximum number of results, clamped to 1..200 (default 50).</param>
+    /// <param name="limit">Maximum number of results, clamped to 1..200 (default 50). A smaller
+    /// <c>limit:N</c> in <paramref name="query"/> applies instead (MeshWeaver.Plugins#8497).</param>
     /// <returns>A cold observable emitting the JSON results envelope or an <c>"Error: …"</c> string.</returns>
     public IObservable<string> Search(string query, string? basePath = null, int limit = 50)
     {
@@ -1566,6 +1567,12 @@ public partial class MeshOperations
                 + $"{ParsedQuery.CrossPartitionQualifier}) if spanning every readable partition is what this read means.");
         }
 
+        // The request's Limit overrides a `limit:N` in the text, so the text's own limit has to be
+        // applied HERE or it is dropped without a word (MeshWeaver.Plugins#8497). The smaller one
+        // wins; `limit:all` (NoLimit) and anything that is not a positive number bound nothing.
+        if (parsed.Limit is { } stated and > 0)
+            limit = Math.Min(limit, stated);
+
         // Snapshot semantics: Take(1) on Query gives us the Initial change
         // containing every match for this query in one batch — no async enumeration,
         // no FromAsync bridge. ONE row past the limit is asked for, so `truncated` is a
@@ -1612,7 +1619,7 @@ public partial class MeshOperations
                 };
                 if (truncated)
                     payload["hint"] =
-                        "Result set hit the limit — there may be more matches. Narrow the query (namespace:/nodeType:/name:) or raise 'limit' (max 200).";
+                        "Result set hit the limit — there may be more matches. Narrow the query (namespace:/nodeType:/name:) or raise the limit (max 200): the smaller of the 'limit' parameter and a limit:N in the query applies.";
                 if (change.Degradations is { Count: > 0 })
                     payload["degradedHint"] =
                         "Every match is counted, but found by a weaker method (coverage.degraded) — e.g. word "
