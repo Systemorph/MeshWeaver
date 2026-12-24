@@ -806,6 +806,7 @@
   "files.newArticle": "New article",
   "files.dropToUpload": "Drop files here or choose files",
   "files.empty": "This folder is empty.",
+  "files.none": "No files are stored here.",
   "files.itemCount.one": "{0} item",
   "files.itemCount.other": "{0} items",
   "files.open": "Open",

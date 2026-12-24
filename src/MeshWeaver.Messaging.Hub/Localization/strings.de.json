@@ -806,6 +806,7 @@
   "files.newArticle": "Neuer Artikel",
   "files.dropToUpload": "Dateien hier ablegen oder Dateien auswählen",
   "files.empty": "Dieser Ordner ist leer.",
+  "files.none": "Hier sind keine Dateien gespeichert.",
   "files.itemCount.one": "{0} Element",
   "files.itemCount.other": "{0} Elemente",
   "files.open": "Öffnen",

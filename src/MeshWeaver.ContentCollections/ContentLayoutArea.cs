@@ -412,7 +412,7 @@ public static class ContentLayoutArea
     /// <summary>The access-controlled address of the original file; each path segment is URL-encoded.</summary>
     private static string OriginalUrl(LayoutAreaHost host, string collectionName, string filePath)
         => ContentCollectionsExtensions.GetContentFileUrl(
-            host.Hub.Address.ToString()!, collectionName,
+            host.Hub.Address.ToString(), collectionName,
             string.Join('/', filePath.Split('/').Select(Uri.EscapeDataString)));
 
     private static LinkControl DownloadOriginal(LayoutAreaHost host, string collectionName, string filePath)

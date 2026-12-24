@@ -2461,7 +2461,7 @@ public static class MeshNodeLayoutAreas
         var contentService = host.Hub.ServiceProvider.GetService<IContentService>();
         var collections = FilesCollections(contentService?.GetAllCollectionConfigs(), host.Hub.Address);
         if (collections.Count == 0)
-            return Controls.Label(host.Localize("files.empty")).WithColor(HintColor);
+            return Controls.Label(host.Localize("files.none")).WithColor(HintColor);
 
         var stack = Controls.Stack.WithWidth("100%");
         foreach (var collection in collections)
