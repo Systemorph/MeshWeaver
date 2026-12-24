@@ -3499,36 +3499,12 @@ public partial class MeshOperations
             if (dirParts.Any(p => p is "." or ".." || p.Contains('\\') || p.Contains("..")))
                 return Observable.Return("Error: the directory path must not contain '.', '..', or backslash segments.");
             var dir = string.Join("/", dirParts);
-            var targetAddress = (Address)resolution.Prefix;
             var qualifiedCollectionName = $"{resolution.Prefix}/{collectionName}";
 
-            // Same collection-config lookup the static GET endpoint + Upload use — .Timeout is
-            // mandatory (a node hub without AddContentCollections never answers this).
-            // 🚨 ISSUED OFF THE ROUTER (#1140) — see ReadHub.
-            return ReadHub.Observe(
-                new GetDataRequest(new ContentCollectionReference([collectionName])),
-                o => o.WithTarget(targetAddress).WithAccessContext(caller))
-                .Take(1)
-                .Timeout(TimeSpan.FromSeconds(30))
-                .Select(collectionResponse =>
-                {
-                    IReadOnlyCollection<ContentCollectionConfig>? configs = collectionResponse?.Message switch
-                    {
-                        GetDataResponse { Data: JsonElement je } =>
-                            JsonSerializer.Deserialize<ContentCollectionConfig[]>(je, hub.JsonSerializerOptions),
-                        GetDataResponse { Data: IReadOnlyCollection<ContentCollectionConfig> direct } => direct,
-                        _ => null
-                    };
-                    var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
-                    if (sourceConfig == null) return (Config: (ContentCollectionConfig?)null, Owner: resolution.Prefix);
-                    // The node the collection BELONGS to — an inherited Space collection reports the
-                    // Space, whose folders the listing paths are relative to (MeshWeaver#9602).
-                    return (Config: sourceConfig.Borrowed(qualifiedCollectionName, targetAddress),
-                        Owner: sourceConfig.Address?.ToString() ?? resolution.Prefix);
-                })
+            return CollectionConfigOf(resolution.Prefix, collectionName, caller)
                 .SelectMany(resolved =>
                 {
-                    var (collectionConfig, collectionOwner) = resolved;
+                    var (_, collectionConfig, collectionOwner) = resolved;
                     if (collectionConfig == null)
                         return Observable.Return($"Error: collection '{collectionName}' not found on '{resolution.Prefix}'.");
 
@@ -3595,6 +3571,39 @@ public partial class MeshOperations
             return Observable.Return($"Error: {message}");
         });
     }
+
+    /// <summary>
+    /// The configuration of <paramref name="nodePath"/>'s collection <paramref name="collectionName"/>, as that
+    /// node answers it, named for use from here (<c>{node}/{collection}</c>). <c>Answered</c> tells "the node has
+    /// no such collection" (true, no config) from a reply that settles nothing.
+    /// </summary>
+    private IObservable<(bool Answered, ContentCollectionConfig? Config, string Owner)> CollectionConfigOf(
+        string nodePath, string collectionName, AccessContext caller) =>
+        // Same collection-config lookup the static GET endpoint + Upload use — .Timeout is
+        // mandatory (a node hub without AddContentCollections never answers this).
+        // 🚨 ISSUED OFF THE ROUTER (#1140) — see ReadHub.
+        ReadHub.Observe(
+            new GetDataRequest(new ContentCollectionReference([collectionName])),
+            o => o.WithTarget((Address)nodePath).WithAccessContext(caller))
+            .Take(1)
+            .Timeout(TimeSpan.FromSeconds(30))
+            .Select(collectionResponse =>
+            {
+                IReadOnlyCollection<ContentCollectionConfig>? configs = collectionResponse?.Message switch
+                {
+                    GetDataResponse { Data: JsonElement je } =>
+                        JsonSerializer.Deserialize<ContentCollectionConfig[]>(je, hub.JsonSerializerOptions),
+                    GetDataResponse { Data: IReadOnlyCollection<ContentCollectionConfig> direct } => direct,
+                    _ => null
+                };
+                var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
+                // The node the collection BELONGS to — an inherited Space collection reports the
+                // Space, whose folders the listing paths are relative to (MeshWeaver#9602).
+                return (
+                    Answered: configs is not null,
+                    Config: sourceConfig?.Borrowed($"{nodePath}/{collectionName}", (Address)nodePath),
+                    Owner: sourceConfig?.Address?.ToString() ?? nodePath);
+            });
 
     /// <summary>
     /// Deletes one or more nodes (and their descendants) given a JSON array of path strings.

@@ -199,29 +199,17 @@ public partial class MeshOperations
         if (hub.ServiceProvider.GetService<IContentService>() is not { } contentService)
             return Observable.Return(false);
         var qualifiedName = $"{nodePath}/{collectionName}";
-        var address = new Address(nodePath);
-        return ReadHub.Observe(
-                new GetDataRequest(new ContentCollectionReference([collectionName])),
-                o => o.WithTarget(address).WithAccessContext(caller))
-            .Take(1)
-            .SelectMany(response =>
+        return CollectionConfigOf(nodePath, collectionName, caller)
+            .SelectMany(lookup =>
             {
-                if (response.Message is not GetDataResponse { Error: null } answer)
+                if (!lookup.Answered)
                     return Observable.Return(false);
-                var configs = answer.Data switch
-                {
-                    JsonElement json => JsonSerializer.Deserialize<ContentCollectionConfig[]>(json, hub.JsonSerializerOptions),
-                    IReadOnlyCollection<ContentCollectionConfig> direct => direct,
-                    _ => null,
-                };
-                if (configs is null)
-                    return Observable.Return(false);
-                if (configs.FirstOrDefault(c => c.Name == collectionName) is not { } config)
+                if (lookup.Config is not { } config)
                     return Observable.Return(true);
-                contentService.AddConfiguration(config.Borrowed(qualifiedName, address));
+                contentService.AddConfiguration(config);
                 var folder = Path.GetDirectoryName(file)?.Replace('\\', '/') ?? "";
                 return NodeFolderAccess.IsReadable(
-                        hub, config.Address?.ToString() ?? nodePath, folder, NodeFolderAccess.ViewerOf(hub, caller))
+                        hub, lookup.Owner, folder, NodeFolderAccess.ViewerOf(hub, caller))
                     .SelectMany(readable => !readable
                         ? Observable.Return(true)
                         : contentService.GetCollection(qualifiedName).Take(1).SelectMany(collection => collection is null
