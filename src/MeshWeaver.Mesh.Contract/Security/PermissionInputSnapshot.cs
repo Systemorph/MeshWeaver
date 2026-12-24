@@ -40,6 +40,11 @@ internal sealed class PermissionInputSnapshot : ReadOnlyCollection<MeshNode>
            && (type == typeof(GroupMembership) || type == typeof(Role)
                || type == typeof(AccessAssignment) || type == typeof(PartitionAccessPolicy));
 
+    /// <summary>Whether a node of this type is supposed to hold one of those records.</summary>
+    /// <param name="nodeType">A row's node type.</param>
+    public static bool IsPlatformRecord(string? nodeType)
+        => nodeType is nameof(GroupMembership) or nameof(Role) or nameof(AccessAssignment) or nameof(PartitionAccessPolicy);
+
     /// <summary>Indexes memberships by member. A row that is no usable membership contributes nothing.</summary>
     /// <param name="memberships">The memberships, <c>null</c> for a row that is none.</param>
     public static FrozenDictionary<string, ImmutableArray<string>> IndexGroups(IEnumerable<GroupMembership?> memberships)

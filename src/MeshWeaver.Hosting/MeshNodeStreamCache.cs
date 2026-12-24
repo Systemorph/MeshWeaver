@@ -4953,7 +4953,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 ? existing
                 : (state.raw, WrapWithOptions(state.raw, state.options, state.logger, state.registry, state.degradations, state.ensureRegistered, state.share)),
             (raw, options, logger, registry: contentTypeRegistry, degradations, ensureRegistered,
-                share: SecurityQueries.IsFoldInput(id) ? SharePermissionInput : (Func<IEnumerable<MeshNode>, PermissionInputSnapshot?>?)null)).Wrapper;
+                share: SecurityQueries.IsFoldInput(id) ? items => SharePermissionInput(id, items) : (Func<IEnumerable<MeshNode>, PermissionInputSnapshot?>?)null)).Wrapper;
     }
 
     // 🚨 A permission input is converted ONCE per snapshot, not once per reader (MeshWeaver#9614). The
@@ -4973,7 +4973,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// convert to one of the platform's permission types. The caller then converts for itself, exactly as
     /// before, with its own on-demand registrations and its own report of what did not convert.
     /// </summary>
-    private PermissionInputSnapshot? SharePermissionInput(IEnumerable<MeshNode> snapshot)
+    private PermissionInputSnapshot? SharePermissionInput(object id, IEnumerable<MeshNode> snapshot)
         => _sharedPermissionInputs.GetValue(snapshot, items =>
         {
             var rows = System.Collections.Immutable.ImmutableArray.CreateBuilder<MeshNode>();
@@ -4992,14 +4992,25 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 catch (Exception ex)
                 {
                     // Not swallowed: the per-reader conversion parses this row again and reports it.
-                    logger.LogDebug(ex, "MeshNodeStreamCache: a permission input row does not convert; its snapshot is not shared.");
-                    return new SharedInput(null);
+                    return NotShared(node, ex);
                 }
                 if (!PermissionInputSnapshot.IsPlatformContent(content))
-                    return new SharedInput(null);
+                    return NotShared(node, null);
                 rows.Add(ReferenceEquals(content, node.Content) ? node : node with { Content = content });
             }
             return new SharedInput(new PermissionInputSnapshot(rows.ToImmutable()));
+
+            // Said once per snapshot, because every check then pays for the whole input again. The kind only: a
+            // row's path can name a person. Inputs made of other records (gated nodes, account locks) are
+            // expected here and say nothing.
+            SharedInput NotShared(MeshNode row, Exception? why)
+            {
+                if (PermissionInputSnapshot.IsPlatformRecord(row.NodeType))
+                    logger.LogInformation(why,
+                        "MeshNodeStreamCache: the permission input '{Input}' holds a {NodeType} row that does not convert, so every check converts the whole input for itself.",
+                        SecurityQueries.InputKind(id), row.NodeType);
+                return new SharedInput(null);
+            }
         }).Snapshot;
 
     /// <summary>
