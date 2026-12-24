@@ -70,11 +70,13 @@ internal sealed class SpooledBundle : IDisposable
     public Stream Destination() => new Unowned(stream);
 
     /// <summary>Runs <paramref name="read"/> over this archive and closes it when that ends, fails or is
-    /// abandoned. Cold; subscribed once.</summary>
+    /// abandoned. Cold; subscribed once.
+    /// <para>The archive is closed BEFORE the end or the error is passed on, so whoever sees the read end finds
+    /// the spool file gone. <c>Using</c> alone closes it after passing them on; it stays for the abandoned read.</para></summary>
     /// <typeparam name="T">What the read emits.</typeparam>
     /// <param name="read">The work that reads the archive.</param>
     public IObservable<T> Reading<T>(Func<SpooledBundle, IObservable<T>> read) =>
-        Observable.Using(() => this, read);
+        Observable.Using(() => this, archive => read(archive).Do(_ => { }, _ => Dispose(), Dispose));
 
     /// <inheritdoc />
     public void Dispose() => stream.Dispose();
