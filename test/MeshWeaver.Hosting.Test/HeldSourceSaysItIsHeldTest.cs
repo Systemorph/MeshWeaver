@@ -428,6 +428,11 @@ public class HeldSourceSaysItIsHeldTest(ITestOutputHelper output)
             return Observable.Return(new RepoSnapshot(commitish, Array.Empty<RepoFile>()));
         }
 
+        /// <summary>Every push in these tests extends what the source holds.</summary>
+        public IObservable<bool> IsAncestor(
+            string repositoryUrl, string ancestorSha, string descendantRef, string accessToken)
+            => Observable.Return(true);
+
         public IObservable<GitHubPushResult> Push(GitHubPushRequest request) => NotUsed<GitHubPushResult>();
 
         public IObservable<GitHubBranchResult> CreateBranch(GitHubCreateBranchRequest request)

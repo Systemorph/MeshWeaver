@@ -402,7 +402,8 @@ public sealed class GitHubWebhookProcessor
 
     private IObservable<PushOrder> OrderOf(GitHubSyncService sync, PushEvent push, string? held, BuildImport import)
     {
-        if (held is null)
+        // The same commit again is a re-attempt, which the per-source skips already judged.
+        if (held is null || string.Equals(held, push.HeadSha, StringComparison.OrdinalIgnoreCase))
             return Observable.Return(PushOrder.Newer);
         if (push.Forced || GitHubSyncService.AttemptedUnderAnotherConfig(import.Config!))
             return Observable.Return(PushOrder.Unknown);
