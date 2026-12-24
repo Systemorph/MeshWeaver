@@ -36,6 +36,7 @@ public class ContentFilesUseStandardControlsTest : HubTestBase
             "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><script>alert(1)</script><rect width='10' height='10'/></svg>");
         File.WriteAllBytes(Path.Combine(_basePath, "annual report.pdf"), "%PDF-1.4"u8.ToArray());
         File.WriteAllBytes(Path.Combine(_basePath, "figures #2.xlsx"), "PK"u8.ToArray());
+        File.WriteAllBytes(Path.Combine(_basePath, "letter.docx"), "PK"u8.ToArray());
         // Two SVGs as design tools and hand authors write them: no xmlns, and an undeclared xlink prefix.
         File.WriteAllText(Path.Combine(_basePath, "bare.svg"), "<svg viewBox='0 0 10 10'><rect width='10' height='10'/></svg>");
         File.WriteAllText(Path.Combine(_basePath, "xlink.svg"),
@@ -160,6 +161,17 @@ public class ContentFilesUseStandardControlsTest : HubTestBase
         (link.Download?.ToString()).Should().Be("figures #2.xlsx");
         controls.OfType<MarkdownControl>().Should().BeEmpty("the bytes of a workbook are not text");
         controls.OfType<HtmlControl>().Should().BeEmpty();
+    }
+
+    /// <summary>A Word document's page shows converted text, so it offers the original above it.</summary>
+    [Fact]
+    public async Task AWordDocument_OffersItsOriginalAboveTheText()
+    {
+        var controls = await Render("content/letter.docx");
+        var link = controls.OfType<LinkControl>().Should().ContainSingle().Subject;
+        link.Href.ToString().Should().EndWith("/content/letter.docx?download");
+        (link.Download?.ToString()).Should().Be("letter.docx");
+        controls.OfType<MarkdownControl>().Should().ContainSingle("the text still follows the link");
     }
 
     /// <summary>A listing states each file's size, so a browser can show it without opening the file.</summary>

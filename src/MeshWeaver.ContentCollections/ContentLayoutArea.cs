@@ -121,33 +121,24 @@ public static class ContentLayoutArea
 
     private static bool IsDocumentFile(string extension) => extension is ".docx";
 
-    /// <summary>
-    /// A Word document as readable text, under a link to the ORIGINAL file: the text is a conversion,
-    /// so the page always offers the document itself too.
-    /// </summary>
     private static IObservable<UiControl?> RenderDocumentContent(
-        LayoutAreaHost host,
+        IIoPool ioPool,
         ContentCollection collection,
-        string collectionName,
+        IMessageHub hub,
         string filePath)
     {
-        var hub = host.Hub;
         var ext = Path.GetExtension(filePath).ToLowerInvariant();
         var transformer = hub.ServiceProvider.GetServices<IContentTransformer>()
             .FirstOrDefault(t => t.SupportedExtensions.Contains(ext));
 
         if (transformer == null)
-            return Observable.Return<UiControl?>(RenderDownloadCard(host, collectionName, filePath));
+            return Observable.Return<UiControl?>(new MarkdownControl($"No converter available for {ext} files"));
 
         // The file read + document→markdown transform run inside the collection's pooled leaf.
         return collection.GetContentAsText(filePath, [transformer])
             .Select(markdown => (UiControl?)(markdown is null
                 ? new MarkdownControl($"Document not found: {filePath}")
-                : Controls.Stack
-                    .WithWidth("100%")
-                    .WithVerticalGap(8)
-                    .WithView(DownloadOriginal(host, collectionName, filePath))
-                    .WithView(new MarkdownControl(markdown))))
+                : new MarkdownControl(markdown)))
             .Catch((Exception ex) => Observable.Return<UiControl?>(
                 new MarkdownControl($"Error converting document {filePath}: {ex.Message}")));
     }
@@ -370,7 +361,13 @@ public static class ContentLayoutArea
 
         // For binary document formats, convert to markdown via IContentTransformer
         if (IsDocumentFile(extension))
-            return RenderDocumentContent(host, collection, collectionName, filePath);
+            // The text is a conversion, so the original is offered above it; the link stands at once and
+            // the text streams in below.
+            return Observable.Return<UiControl?>(Controls.Stack
+                .WithWidth("100%")
+                .WithVerticalGap(8)
+                .WithView(DownloadOriginal(host, collectionName, filePath))
+                .WithView((_, _) => RenderDocumentContent(ioPool, collection, host.Hub, filePath)));
 
         // PDFs render embedded from the static endpoint (the markdown pipeline would read binary).
         if (extension == ".pdf")

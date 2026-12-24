@@ -15,8 +15,8 @@ your language is German.
 1. Open the Space, or the page inside it that the document belongs to.
 2. Choose **Actions → Files** (*Aktionen → Dateien*) next to the title. The address of that page is the
    address of the Space followed by `/Files`, for example `/MySpace/Files`.
-3. Drag the files from your computer onto **Drop files here to upload them** (*Dateien hier ablegen, um
-   sie hochzuladen*), or press **Upload** (*Hochladen*) and pick them. You can take several at once.
+3. Press the **Upload** button (*Hochladen*) and pick your files, or drag them from your computer
+   onto **Drop files here or choose files** (*Dateien hier ablegen oder Dateien auswählen*). You can take several at once.
 
 A file can be at most 20 MB. To sort files, create a folder with **New folder** (*Neuer Ordner*) and
 open it before you upload.
