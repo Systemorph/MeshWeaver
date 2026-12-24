@@ -45,4 +45,19 @@ public class FilesPageListsTheNodesOwnCollectionsTest
         Assert.Empty(MeshNodeLayoutAreas.FilesCollections([Config("static", Owner, editable: false)], Owner));
         Assert.Empty(MeshNodeLayoutAreas.FilesCollections(null, Owner));
     }
+
+    /// <summary>
+    /// The Documents area shows the same files with nothing that changes them, and opens a folder in
+    /// place: an embedding page is never left for a page of the browser.
+    /// </summary>
+    [Fact]
+    public void TheDocumentsArea_IsReadOnly_AndNavigatesInPlace()
+    {
+        var browser = MeshNodeLayoutAreas.DocumentsBrowser(Config("content", Owner), Owner);
+
+        Assert.True(browser.ReadOnly);
+        Assert.Equal("content", browser.Collection);
+        Assert.Equal(Owner.ToString(), browser.NodePath);
+        Assert.Null(browser.UrlBasePath);
+    }
 }

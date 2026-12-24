@@ -19,4 +19,8 @@ public record FolderItem(string Path, string Name, int ItemCount) : CollectionIt
 /// <param name="Path">The file's path within the collection.</param>
 /// <param name="Name">The file's display name.</param>
 /// <param name="LastModified">The file's last-modified timestamp.</param>
-public record FileItem(string Path, string Name, DateTime LastModified) : CollectionItem(Path, Name);
+public record FileItem(string Path, string Name, DateTime LastModified) : CollectionItem(Path, Name)
+{
+    /// <summary>The file's size in bytes, or null when the store does not state one in its listing.</summary>
+    public long? Size { get; init; }
+}

@@ -917,7 +917,9 @@ that platform.
      carries it (MeshWeaver.Plugins#8313). So each set is read at the commit its `promotion-record`
      names, never at the run's head, and while the newest set lacks the name nothing is written and the
      run says so. A run that promoted its set and then failed, was cancelled or timed out counts as well,
-     below the floor, within the range read and as the newest set.
+     below the floor, within the range read and as the newest set. It is the floor itself when its set is
+     sealed: promote, verify and the platform bake succeeded, by the same test the platform resolver uses.
+     A later job that failed does not change that.
      A record that has expired is refused, never read as "no set". A run still in flight is not seen.
      A name core already used as a word at the floor is never blamed. What only the compiler can
      attribute is left to the compile error.
