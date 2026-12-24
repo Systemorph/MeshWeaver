@@ -420,7 +420,9 @@ reads it the same way. A read that faults holds the source — an unobserved sea
 and a mesh that has a published root but no pool registry keeps the configured ref and says so,
 rather than running untracked I/O.
 
-**Out-of-order builds can move a Space backwards.** Two green builds of one branch can finish out of
+**Out-of-order builds could move a Space backwards.** (A build no longer imports; for a push, the
+trigger that replaced it, a late delivery is skipped — [Sources Sync on Push](../SourcesSyncOnPush),
+"A late delivery never takes a Space back".) Two green builds of one branch can finish out of
 order, so a later webhook may name an earlier commit — and it is imported, not skipped: GitHub's
 compare answers `behind` when the recorded base is not an ancestor, `GetChangedPaths` returns `null`
 for anything that is not `ahead`/`identical`, and a null diff means *full import* (never a silent
