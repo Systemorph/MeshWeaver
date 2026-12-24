@@ -918,6 +918,37 @@ public static class MeshDataSourceExtensions
                    > StorageIncarnation.Normalize(lastHeld.CreatedDate));
 
     /// <summary>
+    /// True when an entity-less notification only repeats what this hub already holds, so the own-node
+    /// re-read it would trigger is an echo before it starts (<see cref="IsSelfWriteEcho"/> would discard
+    /// its answer) and need not be issued.
+    ///
+    /// <para><b>Why.</b> PostgreSQL delivers a process's own NOTIFY back to it, and that notification
+    /// never carries the row. Without this test, EVERY write a live node hub made cost one extra
+    /// one-row read whose answer was thrown away — the store's one-row lane then carries a read per
+    /// write (#9672).</para>
+    ///
+    /// <para>Deliberately narrow; everything else re-reads as before. An update with no version hint is
+    /// unclassifiable. A <see cref="DataChangeKind.Created"/> may be a new incarnation that restarted the
+    /// version counter at exactly the version held (#9092), and the payload carries no creation date to
+    /// tell. The same goes for any notification on a hub whose own node is marked deleted. A version
+    /// other than the one held says the row moved, or that the mirror did. And while an earlier re-read
+    /// is still owed, the notification is that read's retry.</para>
+    /// </summary>
+    /// <param name="notification">The entity-less notification for this hub's own path.</param>
+    /// <param name="lastHeld">The own node this hub last held, or null before its first emission.</param>
+    /// <param name="ownNodeDeleted">Whether the hub's own node is marked deleted.</param>
+    /// <param name="reReadOwed">Whether an earlier trigger has not been answered by a read yet.</param>
+    /// <returns><c>true</c> to issue no re-read.</returns>
+    internal static bool IsNotifiedSelfWriteEcho(
+        DataChangeNotification notification, MeshNode? lastHeld, bool ownNodeDeleted, bool reReadOwed)
+        => !reReadOwed
+           && !ownNodeDeleted
+           && notification.Kind == DataChangeKind.Updated
+           && notification.Version is { } version
+           && lastHeld is not null
+           && version == lastHeld.Version;
+
+    /// <summary>
     /// Per-hub long-standing cache: holds the latest own MeshNode (kept fresh by a
     /// subscription to <c>workspace.GetMeshNodeStream()</c> at hub init) and the
     /// IsDeleted flag flipped by <c>IDataChangeNotifier</c>. Both fields
@@ -1972,13 +2003,28 @@ public static class MeshDataSourceExtensions
         // ordering trap the synced-query pipelines document. An OnNext into a subject whose only
         // subscription is already disposed is a harmless no-op.
         var reReadTrigger = new System.Reactive.Subjects.Subject<Unit>();
+        // Triggers asked for, and how many of them a SUCCESSFUL read has answered. Unequal = a re-read is
+        // owed (pending, running or failed), and then no notification may be skipped as an echo: it is
+        // the retry the failure arm below promises.
+        long reReadsAsked = 0, reReadsAnswered = 0;
+        void TriggerReRead()
+        {
+            Interlocked.Increment(ref reReadsAsked);
+            reReadTrigger.OnNext(Unit.Default);
+        }
         // 🚨 THE coalescer (ReReadCoalescing): a storm on this path collapses to at most one read
         // per quiet window, the last trigger always reads, and reads are serialised — one at a
         // time, so a second burst can never interleave its adoption with the first's. The
         // process-wide StorageChangeFeedRelay coalesces through the SAME operator and window;
         // it once read ahead of it and 200 notifications cost 201 reads (#4139).
         var reReadSub = reReadTrigger
-            .CoalesceReReads(_ => storage.Read(ownPath, hub.JsonSerializerOptions)
+            .CoalesceReReads(_ => Observable.Defer(() =>
+                {
+                    // Taken as the read STARTS: it answers every trigger up to here and none after.
+                    var asked = Interlocked.Read(ref reReadsAsked);
+                    return storage.Read(ownPath, hub.JsonSerializerOptions)
+                        .Do(_ => Interlocked.Exchange(ref reReadsAnswered, asked));
+                })
                 .Catch((Exception ex) =>
                 {
                     // Surfaced, not swallowed: without this the coalescer's serialised queue would
@@ -2029,8 +2075,13 @@ public static class MeshDataSourceExtensions
                         AdoptDurable(newNode);
                         return;
                     }
+                    // Entity-less, but it names the version this hub already holds: the feed's echo of
+                    // our own write. The re-read's answer would be discarded, so it is not issued.
+                    if (IsNotifiedSelfWriteEcho(notification, lastSelfWrite.Value, cache.IsDeleted,
+                            Interlocked.Read(ref reReadsAnswered) != Interlocked.Read(ref reReadsAsked)))
+                        return;
                     // Entity-less ⇒ the durable CROSS-PROCESS feed. Trigger the coalesced re-read.
-                    reReadTrigger.OnNext(Unit.Default);
+                    TriggerReRead();
                     return;
             }
         });
@@ -2045,7 +2096,7 @@ public static class MeshDataSourceExtensions
         // notification path: the delete itself reaches this hub as a lifecycle request
         // (HandleDeleteNodeRequest's fan-out), not through the feed.
         var gapSub = storage.ChangeFeedGaps.Subscribe(
-            _ => reReadTrigger.OnNext(Unit.Default),
+            _ => TriggerReRead(),
             ex => TryLogWarning(hub, ex,
                 "Change-feed gap subscription faulted on {Hub} — a later gap will not re-read this "
                 + "node", hub.Address));
