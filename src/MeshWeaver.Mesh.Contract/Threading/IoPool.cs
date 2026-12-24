@@ -959,18 +959,21 @@ public sealed class IoPool : IIoPool, IDisposable
                     // admission only when a slot was actually granted. A cancelled wait never became
                     // an admission, and folding it into the distribution would blend "how long work
                     // waited to run" with "how long a teardown took to unwind".
-                    // At the gate from here until WaitAsync returns (#5057): what is NOT counted here but
-                    // is waiting has not yet been given a thread to reach the gate at all.
-                    Interlocked.Increment(ref _atGate);
                     try
                     {
                         if (!refuseWhenFull)
-                            await _gate.WaitAsync(ct).ConfigureAwait(false);
+                        {
+                            // Counted at the gate once WaitAsync has RETURNED, so this leaf has its place
+                            // in the queue - see _atGate (#5057, #10074).
+                            var turn = _gate.WaitAsync(ct);
+                            Interlocked.Increment(ref _atGate);
+                            try { await turn.ConfigureAwait(false); }
+                            finally { Interlocked.Decrement(ref _atGate); }
+                        }
                         else if (!_gate.Wait(0, ct))
                             throw new IoPoolSaturatedException(_maxConcurrency);
                     }
-                    catch { Interlocked.Decrement(ref _atGate); LeaveWaitOnce(); throw; }
-                    Interlocked.Decrement(ref _atGate);
+                    catch { LeaveWaitOnce(); throw; }
                     LeaveWaitOnce();
                     RecordWait(queuedAt);
                     Interlocked.Increment(ref _inFlight);
@@ -1099,10 +1102,15 @@ public sealed class IoPool : IIoPool, IDisposable
     // gate's own free-permit count — see AdmissionReading (#5057).
     private int _blockingWaiting;
 
-    // How many async leaves are INSIDE `_gate.WaitAsync` right now — from the call until it returns,
-    // granted or cancelled (#5057). The rest of the async queue has been accepted and has not yet
-    // been given a ThreadPool thread to reach the gate. A permit granted to one of these waiters
-    // keeps it counted here until its continuation runs, which is what GrantedNotRunning measures.
+    // How many async leaves have their PLACE in the gate's queue right now — from the moment
+    // `_gate.WaitAsync` returned its task until that task is resumed, granted or cancelled (#5057).
+    // 🚨 Counted AFTER the call, never before it: the semaphore takes its queue lock inside the call,
+    // so a leaf preempted there was counted at the gate with no place in it, and one that asked later
+    // was served first (#10074 — under CPU load, 15 counted with 1 queued). The gate serves its queue
+    // in order, so "at the gate" does mean "ahead of whoever asks next".
+    // The rest of the async queue has been accepted and is not queued yet. A permit granted to one of
+    // these waiters keeps it counted here until its continuation runs, which is what
+    // GrantedNotRunning measures.
     private int _atGate;
 
     /// <summary>
@@ -1223,12 +1231,16 @@ public sealed class IoPool : IIoPool, IDisposable
                     var ct = linked.Token;
                     // Ends the wait that began at SUBSCRIBE; records an admission only when a slot
                     // was granted — see InvokeCore for why a cancelled wait is not one.
-                    // At the gate from here until WaitAsync returns (#5057): what is NOT counted here but
-                    // is waiting has not yet been given a thread to reach the gate at all.
-                    Interlocked.Increment(ref _atGate);
-                    try { await _gate.WaitAsync(ct).ConfigureAwait(false); }
-                    catch { Interlocked.Decrement(ref _atGate); LeaveWaitOnce(); throw; }
-                    Interlocked.Decrement(ref _atGate);
+                    // Counted at the gate once WaitAsync has RETURNED, so this leaf has its place in the
+                    // queue - see _atGate (#5057, #10074).
+                    try
+                    {
+                        var turn = _gate.WaitAsync(ct);
+                        Interlocked.Increment(ref _atGate);
+                        try { await turn.ConfigureAwait(false); }
+                        finally { Interlocked.Decrement(ref _atGate); }
+                    }
+                    catch { LeaveWaitOnce(); throw; }
                     LeaveWaitOnce();
                     RecordWait(queuedAt);
                     Interlocked.Increment(ref _inFlight);
@@ -1731,12 +1743,16 @@ public sealed class IoPool : IIoPool, IDisposable
                             var ct = linked.Token;
                             // Ends the wait that began at SUBSCRIBE; an admission is recorded only
                             // when a slot was granted (see InvokeCore).
-                            // At the gate from here until WaitAsync returns (#5057): what is NOT counted here but
-                            // is waiting has not yet been given a thread to reach the gate at all.
-                            Interlocked.Increment(ref _atGate);
-                            try { await _gate.WaitAsync(ct).ConfigureAwait(false); }
-                            catch { Interlocked.Decrement(ref _atGate); LeaveWaitOnce(); throw; }
-                            Interlocked.Decrement(ref _atGate);
+                            // Counted at the gate once WaitAsync has RETURNED, so this leaf has its place in the
+                            // queue - see _atGate (#5057, #10074).
+                            try
+                            {
+                                var turn = _gate.WaitAsync(ct);
+                                Interlocked.Increment(ref _atGate);
+                                try { await turn.ConfigureAwait(false); }
+                                finally { Interlocked.Decrement(ref _atGate); }
+                            }
+                            catch { LeaveWaitOnce(); throw; }
                             LeaveWaitOnce();
                             RecordWait(queuedAt);
                             Interlocked.Increment(ref _inFlight);
