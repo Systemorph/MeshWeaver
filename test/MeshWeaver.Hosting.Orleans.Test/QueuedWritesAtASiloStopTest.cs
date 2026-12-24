@@ -11,6 +11,7 @@ using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Messaging;
+using MeshWeaver.Testing.FaultInjection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -175,6 +176,57 @@ public class AQuiescingHubsWriteAtASiloStopTest(AQuiescingHubsWriteAtASiloStopTe
             => base.ConfigureAdditional(builder)
                 .ConfigureDefaultNodeHub(config => config.WithQuiesceTimeout(TimeSpan.FromSeconds(10)));
     }
+}
+
+/// <summary>
+/// #9040: a save the store FAILED is retried after a pause. A stop that begins during the pause must not
+/// wait for it, and must not lose the state with it.
+/// </summary>
+[Collection(nameof(ProcessDumping))]
+public class APendingRetryAtASiloStopTest(APendingRetryAtASiloStopTest.Cluster mesh, ITestOutputHelper output)
+    : IClassFixture<APendingRetryAtASiloStopTest.Cluster>
+{
+    private sealed record NeverAnswered : IRequest<object>;
+
+    /// <summary>
+    /// The hub still waits for an answer, so its dispose flush comes too late; its failed state waits out its retry pause
+    /// and no new write arrives. The stop must neither wait for the pause nor lose the state with it: the
+    /// retry is due the moment the hub starts shutting down.
+    /// </summary>
+    [Fact(Timeout = 240_000)]
+    public async Task AFailedSaveWaitingForItsRetry_IsSavedByTheStop_WhichDoesNotWaitForThePause()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const int owner = 1;
+        var path = (await QueuedWrites.ActivateOn(mesh, owner, 1, ct)).Single();
+        QueuedWrites.PutOnOneLane(mesh, owner, TimeSpan.Zero);
+        var own = mesh.Hub(owner).GetHostedHub(new Address(path), HostedHubCreation.Never);
+        Assert.NotNull(own);
+        var access = mesh.Silo(owner).GetRequiredService<AccessService>();
+
+        // Three failures: the state then waits 20 s for its next retry, longer than the whole stop here.
+        var fault = mesh.Storage(owner).FailOperations(path, StorageLegs.Write,
+            p => new TimeoutException($"injected store timeout for {p}"), times: 3);
+        await access.RunAsSystem(() => own.GetWorkspace().GetMeshNodeStream().Update(n => n with { Name = "v2" }))
+            .Should().Within(TestTimeouts.Convergence).Emit("the owner acknowledges the write", ct);
+        await fault.Arrivals.Skip(2).Should().Within(TestTimeouts.Convergence).Emit("the third attempt failed too", ct);
+        mesh.Stored(path)?.Name.Should().Be("v1", "the store holds the older row while the retry is pending");
+
+        var silent = own.GetHostedHub(new Address("silent", "two"), c => c
+            .WithHandler<NeverAnswered>((_, request) => request.Processed()));
+        using var asked = access.RunAsSystem(() => own.Observe(new NeverAnswered(), o => o.WithTarget(silent.Address)))
+            .Subscribe(_ => { }, _ => { });
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await mesh.Drain(owner);
+        output.WriteLine($"stop took {clock.Elapsed}; stored={mesh.Stored(path)?.Name}");
+
+        mesh.Stored(path)?.Name.Should().Be("v2", "a pending retry must not be lost with the pod");
+        clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(20), "the stop must not wait for the retry's pause");
+    }
+
+    /// <summary>Its own cluster: the case stops a silo. Hubs quiesce for up to ten seconds, the stop waits one.</summary>
+    public class Cluster : AQuiescingHubsWriteAtASiloStopTest.Cluster;
 }
 
 /// <summary>What the cases above arrange: nodes activated on one silo, their writes on one slow lane.</summary>
