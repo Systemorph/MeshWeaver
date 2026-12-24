@@ -72,7 +72,11 @@ that the run exits 3 with "NO VERDICT — GitHub API rate-limited until <reset>"
 from __future__ import annotations
 
 import argparse
+import codecs
+import contextlib
 import hashlib
+import http.client
+import io
 import json
 import os
 import re
@@ -184,7 +188,13 @@ MISS_TITLE = "ci-artifact-store-miss: an artifact-store miss — NOT MEASURED (i
 MISS_SEVERITY = "sev:M"          # infra, tracked and visible; a person raises it if it threatens production
 MISS_LINE = re.compile(r"##\[error\]ci-run-artifacts: NOT MEASURED — artifact store miss \(infra\)")
 JOB_LOG_LINE = re.compile(r"^\ufeff?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z ", re.MULTILINE)  # as retry-known-transients.py
-MAX_LOG_BYTES = 16 * 1024 * 1024  # over the cap is RED — a match over part of a log is a false "no miss"
+# A red job's log has no useful upper size (103 MB measured, Plugins run 51396930151), so it is SCANNED as a
+# stream: LOG_CHUNK_BYTES plus LOG_OVERLAP_CHARS in memory, whatever its length. The overlap carries a
+# line cut by a chunk edge into the next one; both patterns below are far shorter. MAX_STREAM_BYTES only
+# stops a body that never ends. A scan that did not reach the end is NOT MEASURED, never "no miss".
+LOG_CHUNK_BYTES = 1024 * 1024
+LOG_OVERLAP_CHARS = 1024
+MAX_STREAM_BYTES = 1024 * 1024 * 1024
 LABEL_DESCRIPTIONS = {
     MISS_LABEL: "a CI job could not read an artifact its producer published — NOT MEASURED (infra), the miss ledger",
 }
@@ -687,7 +697,7 @@ def _wait_budget_seconds() -> int:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect is surfaced as the HTTPError it is, never followed (see `GitHub.job_log`)."""
+    """A redirect is surfaced as the HTTPError it is, never followed (see `GitHub.job_printed_store_miss`)."""
     def redirect_request(self, *args, **kwargs):
         return None
 
@@ -907,16 +917,16 @@ class GitHub:
                 break
         return tuple(found)
 
-    def job_log(self, job_id: int) -> str | None:
-        """One job's log text, or None when GitHub holds no log for it (404/410: a runner that died
-        before uploading one). Needs `actions: read`, which this lane already demands.
+    def job_printed_store_miss(self, job_id: int) -> bool | None:
+        """Whether one job's log carries the store miss, or None when GitHub holds no log for it (404/410:
+        a runner that died before uploading one). Needs `actions: read`, which this lane already demands.
 
         The API answers 302 to signed blob storage; the redirect is followed WITHOUT the token (a
         bearer must never travel to another origin), which is why the API leg uses an opener that does
         not follow redirects itself. A rate limit, 5xx or dropped connection on the API leg is retried
         under the SAME script-wide wait budget and `outage_wait` policy as every other read (`call`),
-        and a wait the budget cannot cover is an ApiOutage naming the reset. Anything else that is not
-        a log is RED or an ApiOutage, never "no miss"."""
+        and a wait the budget cannot cover is an ApiOutage naming the reset. A refusal of the API leg (a
+        missing grant) is RED. A log that then cannot be read to its end is LogNotMeasured, never "no miss"."""
         path = f"actions/jobs/{job_id}/logs"
         attempt = 0
         while True:
@@ -926,15 +936,13 @@ class GitHub:
             headers = None
             try:
                 with self._open_no_redirect(req, timeout=60) as resp:
-                    data = resp.read(MAX_LOG_BYTES + 1)
-                break
+                    return scan_job_log(job_id, resp)
             except urllib.error.HTTPError as e:
                 if e.code in (404, 410):
                     return None
                 location = e.headers.get("Location") if e.code in (301, 302, 303, 307, 308) else None
                 if location:
-                    data = self._download_log(job_id, path, location)
-                    break
+                    return self._scan_stored_log(job_id, location)
                 headers = e.headers
                 try:
                     status, text = e.code, e.read().decode(errors="replace")
@@ -954,21 +962,17 @@ class GitHub:
                   f"(wait budget {int(self._deadline - self._clock())}s left)", file=sys.stderr)
             self._sleep(delay)
             attempt += 1
-        if len(data) > MAX_LOG_BYTES:
-            raise Red(f"the log of job {job_id} is over {MAX_LOG_BYTES} bytes — refusing a truncated read, "
-                      "which could only produce a false 'no miss'")
-        return checked_job_log(job_id, data)
 
-    def _download_log(self, job_id: int, path: str, location: str) -> bytes:
-        """The storage leg: the signed URL, fetched WITHOUT the token."""
+    def _scan_stored_log(self, job_id: int, location: str) -> bool:
+        """The storage leg: the signed URL, fetched WITHOUT the token and scanned as it arrives."""
         try:
             with self._urlopen(urllib.request.Request(location, headers={"User-Agent": "ci-failure-ledger"}),
                                timeout=60) as resp:
-                return resp.read(MAX_LOG_BYTES + 1)
+                return scan_job_log(job_id, resp)
         except urllib.error.HTTPError as e:
-            raise Red(f"the log of job {job_id} could not be downloaded from storage: HTTP {e.code}") from e
+            raise LogNotMeasured(f"storage answered HTTP {e.code}") from e
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise ApiOutage("GET", path, f"could not read the log from storage ({getattr(e, 'reason', e)})") from e
+            raise LogNotMeasured(f"storage could not be read ({getattr(e, 'reason', e)})") from e
 
 
 # ── apply the verdict ─────────────────────────────────────────────────────────────────────────
@@ -1106,19 +1110,43 @@ def jobs_of_listing(data, run_id, page: int) -> list[dict]:
     return data["jobs"]
 
 
-def checked_job_log(job_id, data: bytes) -> str:
-    """One downloaded job log, decoded STRICTLY and proven to be a log. Pure. An undecodable, empty or
-    non-log body (no timestamped line) is RED — matching it would be a false "no store miss". The same
-    rule as retry-known-transients.py's `read_job_log`."""
+class LogNotMeasured(Exception):
+    """One red job's log could not be read to its end, so whether it printed the miss is unknown. SAID as
+    a warning, never counted as "no miss", and never by itself a reason to turn this job red."""
+
+
+def scan_job_log(job_id, resp) -> bool:
+    """Whether the log in `resp` carries the store miss, read as a STREAM in bounded memory.
+
+    True as soon as the miss is seen: it is proven whatever follows. False only after the WHOLE log was
+    read and proven to be one (UTF-8, at least one timestamped line, as many bytes as the server
+    declared — `read(n)` returns short without raising when a connection drops). Else LogNotMeasured."""
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    total, window, is_log, first = 0, "", False, True
     try:
-        text = data.decode("utf-8")
+        while True:
+            chunk = resp.read(LOG_CHUNK_BYTES)
+            total += len(chunk)
+            window += decoder.decode(chunk, final=not chunk)
+            if MISS_LINE.search(window):
+                return True
+            # `^` also matches where the overlap was cut, which is no line start: ask for a real one.
+            is_log = is_log or JOB_LOG_LINE.search(window if first else window.partition("\n")[2]) is not None
+            if not chunk:
+                break
+            if total > MAX_STREAM_BYTES:
+                raise LogNotMeasured(f"it did not end within {MAX_STREAM_BYTES} bytes")
+            first, window = False, window[-LOG_OVERLAP_CHARS:]
     except UnicodeDecodeError as e:
-        raise Red(f"the log of job {job_id} is not UTF-8 ({e}) — not a job log") from e
-    if not text.strip():
-        raise Red(f"the log of job {job_id} came back EMPTY — not a job log")
-    if not JOB_LOG_LINE.search(text):
-        raise Red(f"the {len(data)}-byte body for job {job_id} carries no timestamped log line — not a job log")
-    return text
+        raise LogNotMeasured(f"it is not UTF-8 ({e.reason} near byte {total}) — not a job log") from e
+    except (http.client.HTTPException, OSError) as e:
+        raise LogNotMeasured(f"the read broke off after {total} bytes ({type(e).__name__}: {e})") from e
+    declared = (getattr(resp, "headers", None) or {}).get("Content-Length")
+    if declared is not None and str(declared).isdigit() and int(declared) != total:
+        raise LogNotMeasured(f"only {total} of {declared} bytes arrived")
+    if not is_log:
+        raise LogNotMeasured(f"the {total}-byte body carries no timestamped log line — not a job log")
+    return False
 
 
 def printed_a_store_miss(log: str) -> bool:
@@ -1126,21 +1154,25 @@ def printed_a_store_miss(log: str) -> bool:
     return any(MISS_LINE.search(line) for line in log.splitlines())
 
 
-def store_miss_jobs(gh, run_id: str) -> tuple[tuple[dict, ...], tuple[str, ...]]:
-    """(the run's red jobs that printed the miss, as ledger jobs; the red jobs GitHub holds no log for).
+def store_miss_jobs(gh, run_id: str) -> tuple[tuple[dict, ...], tuple[tuple[str, str], ...]]:
+    """(the run's red jobs that printed the miss, as ledger jobs; the red jobs NOT MEASURED, with why).
 
-    A log that cannot be read is RED (or an ApiOutage), never "this job did not miss" — the same rule
-    as retry-known-transients.py's #4534 guard. A job with NO log held (a runner that died before
-    uploading one) cannot have its miss read; it is NAMED, never silently counted as clean."""
+    A job whose log GitHub does not hold (a runner that died before uploading one), or whose log could
+    not be read to its end, cannot have its miss read; it is NAMED, never silently counted as clean."""
     misses: list[dict] = []
-    no_log: list[str] = []
+    unmeasured: list[tuple[str, str]] = []
     for job in gh.red_jobs_of_run(run_id):
-        log = gh.job_log(job["id"])
-        if log is None:
-            no_log.append(str(job.get("name", "?")))
-        elif printed_a_store_miss(log):
+        name = str(job.get("name", "?"))
+        try:
+            missed = gh.job_printed_store_miss(job["id"])
+        except LogNotMeasured as e:
+            unmeasured.append((name, f"its log could not be read to the end: {e}"))
+            continue
+        if missed is None:
+            unmeasured.append((name, "GitHub holds NO log for it (its annotation names why)"))
+        elif missed:
             misses.append(failed_job_entry(job))
-    return tuple(misses), tuple(no_log)
+    return tuple(misses), tuple(unmeasured)
 
 
 def artifact_miss_ledger(gh, a, now: datetime) -> tuple[Verdict, Issue | None]:
@@ -1152,13 +1184,17 @@ def artifact_miss_ledger(gh, a, now: datetime) -> tuple[Verdict, Issue | None]:
               f"`{DEFAULT_LABEL}`); this call reports the `{a.label}` lane — nothing read, nothing written")
         return Verdict("noop", None, "not the main build lane"), None
     if a.outcome == "failure":
-        misses, no_log = store_miss_jobs(gh, a.run_id)
-        for name in no_log:
-            print(f"::warning title=ci-failure-ledger::job {name!r} is red and GitHub holds NO log for it — "
-                  "whether it missed an artifact is NOT MEASURED (its annotation names why it has no log)")
+        misses, unmeasured = store_miss_jobs(gh, a.run_id)
+        for name, why in unmeasured:
+            print(f"::warning title=ci-failure-ledger — NOT MEASURED::job {name!r} is red and whether it missed an "
+                  f"artifact is NOT MEASURED — {why}")
+        if not misses and unmeasured:
+            print(f"NOT MEASURED: {len(unmeasured)} red job(s) of run {a.run_id} could not be read (named above) and no "
+                  "other printed the store miss — this is not a 'no miss'; the miss ledger is left as it is")
+            return Verdict("noop", None, f"NOT MEASURED for {len(unmeasured)} red job(s)"), None
         if not misses:
             print(f"no red job of run {a.run_id} printed `ci-run-artifacts: NOT MEASURED — artifact store miss "
-                  f"(infra)` ({len(no_log)} without a log, named above) — this red is about something else and "
+                  f"(infra)`, every log read to its end — this red is about something else and "
                   "says nothing about the store, so the miss ledger is left as it is")
             return Verdict("noop", None, "no store miss in this red"), None
         print(f"{len(misses)} red job(s) printed the store miss: " + ", ".join(j["name"] for j in misses))
@@ -1428,13 +1464,13 @@ class _Fake:
         self.reads = getattr(self, "reads", 0) + 1
         return tuple(j for j in self.run_jobs if j.get("conclusion") in LISTED_CONCLUSIONS)
 
-    def job_log(self, job_id):
+    def job_printed_store_miss(self, job_id):
         # `logs` maps a job id to its text, to None (GitHub holds no log), or to an exception to raise.
         self.reads = getattr(self, "reads", 0) + 1
         value = getattr(self, "logs", {}).get(job_id)
         if isinstance(value, Exception):
             raise value
-        return value
+        return None if value is None else scan_job_log(job_id, io.BytesIO(value.encode("utf-8")))
 
 
 def self_test() -> int:
@@ -1938,7 +1974,6 @@ def self_test() -> int:
     #     must grant `actions: read`" — grants that job already had. Driven through a fake transport:
     #     nothing here reaches GitHub.
     import email.message
-    import io
 
     class _Answer:
         def __init__(self, status, text):
@@ -2049,7 +2084,6 @@ def self_test() -> int:
         os.environ.pop("GITHUB_OUTPUT", None)
         urllib.request.urlopen = lambda req, timeout=None: (_ for _ in ()).throw(
             http_error(403, rate_body, x_ratelimit_remaining=0, x_ratelimit_reset=int(time.time()) + 3000))
-        import contextlib
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             code_list = main(["--list-failed-jobs", "40598141020"])
@@ -2137,27 +2171,100 @@ def self_test() -> int:
           all(refused(jobs_of_listing, d, "777", 1) for d in (None, "", {}, {"jobs": None}, [], {"total_count": 0})))
     check("…while a genuine `{\"jobs\": []}` is an empty list, and a real page passes through",
           jobs_of_listing({"jobs": []}, "777", 1) == [] and jobs_of_listing({"jobs": [{"id": 1}]}, "777", 1) == [{"id": 1}])
-    check("a log body that is empty, blank, non-UTF-8 or carries no timestamped line is RED, never 'no miss'",
-          all(refused(checked_job_log, 5, b) for b in (b"", b"  \n", b"\xff\xfe\x00garbage", b"<html>Gateway</html>")))
+    def not_measured(fn, *args):
+        try:
+            fn(*args)
+        except LogNotMeasured:
+            return True
+        return False
+
+    def scan(data: bytes):
+        return scan_job_log(5, io.BytesIO(data))
+
+    check("a log body that is empty, blank, non-UTF-8 or carries no timestamped line is NOT MEASURED, never 'no miss'",
+          all(not_measured(scan, b) for b in (b"", b"  \n", b"\xff\xfe\x00garbage", b"<html>Gateway</html>")))
     check("…while a real log (BOM included) decodes and still shows its miss",
-          printed_a_store_miss(checked_job_log(5, ("\ufeff" + emitted).encode("utf-8"))))
+          scan(("\ufeff" + emitted).encode("utf-8")) is True)
 
-    blind = _Fake(run_jobs=[red_job(1, "x")])
-    blind.logs = {1: Red("GET actions/jobs/1/logs answered HTTP 500")}
-    try:
-        artifact_miss_ledger(blind, miss_args("failure"), now)
-        check("an unreadable log is RED, never 'no miss'", False, "returned")
-    except Red:
-        check("an unreadable log is RED, never 'no miss'", blind.writes == 0)
+    # A log far over the retired 16 MiB cap, served as a stream that records the largest read asked of it.
+    class _Stream:
+        def __init__(self, head: bytes, filler: bytes, repeat: int, tail: bytes = b"", length=None, breaks=None):
+            self.parts, self.buffer, self.largest = iter([head] + [filler] * repeat + [tail]), b"", 0
+            self.headers = {} if length is None else {"Content-Length": str(length)}
+            self.breaks = breaks
 
-    # The REAL `GitHub.job_log` transport, driven offline (the cases above replace it with `_Fake`):
+        def read(self, n):
+            self.largest = max(self.largest, n)
+            while len(self.buffer) < n:
+                part = next(self.parts, None)
+                if part is None:
+                    if self.breaks is not None and not self.buffer:
+                        raise self.breaks
+                    break
+                self.buffer += part
+            out, self.buffer = self.buffer[:n], self.buffer[n:]
+            return out
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    plain = b"2026-11-01T10:00:01.0000000Z CS0246 The type or namespace name could not be found\n"
+    filler, reps = plain * 12_000, 40                           # about 39 MB
+    size = len(filler) * reps
+    big = _Stream(b"", filler, reps, emitted.encode("utf-8"))
+    check("a log over the old 16 MiB cap whose LAST line is the miss reads as a miss, in bounded reads",
+          size > 32 * 1024 * 1024 and scan_job_log(5, big) is True and big.largest == LOG_CHUNK_BYTES, f"{size} bytes")
+    check("…and one without the miss is a real 'no miss': it was read to its end",
+          scan_job_log(5, _Stream(b"", filler, reps, length=size)) is False)
+    check("a miss cut by a chunk edge, at every offset of the line, is still seen",
+          all(scan(plain * ((LOG_CHUNK_BYTES - cut) // len(plain)) + b"x" * ((LOG_CHUNK_BYTES - cut) % len(plain))
+                   + b"\n" + emitted.encode("utf-8")) is True for cut in range(0, len(emitted.encode("utf-8")) + 2)))
+    check("a stream that ends short of its declared length is NOT MEASURED, never 'no miss'",
+          not_measured(scan_job_log, 5, _Stream(b"", filler, 2, length=len(filler) * 2 + 1)))
+    check("a stream that breaks off is NOT MEASURED, never 'no miss'",
+          all(not_measured(scan_job_log, 5, _Stream(b"", filler, 2, breaks=b))
+              for b in (ConnectionResetError("reset"), http.client.IncompleteRead(b""), TimeoutError("read"))))
+    check("…but a miss seen BEFORE the break is proven, and counts",
+          scan_job_log(5, _Stream(emitted.encode("utf-8") + b"\n", filler, 2, breaks=ConnectionResetError("reset"))) is True)
+
+    def said(fake):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            verdict, issue = artifact_miss_ledger(fake, miss_args("failure"), now)
+        return verdict, issue, out.getvalue()
+
+    blind = _Fake(run_jobs=[red_job(1, "Gate shard"), red_job(2, "Compile")])
+    blind.logs = {1: LogNotMeasured("storage answered HTTP 500"), 2: "2026-11-01T10:00:01.0000000Z ##[error]CS1061 boom"}
+    vb, ib, out = said(blind)
+    check("an unreadable log is said as NOT MEASURED naming the job, turns nothing red, and is never 'no miss'",
+          vb.action == "noop" and "NOT MEASURED" in vb.reason and "no store miss in this red" not in vb.reason
+          and ib is None and blind.writes == 0 and "::warning" in out and "'Gate shard'" in out
+          and "every log read to its end" not in out, out[-300:])
+    half = _Fake(run_jobs=[red_job(1, "Gate shard"), red_job(2, "Portal hosts")])
+    half.logs = {1: LogNotMeasured("storage answered HTTP 500"), 2: emitted}
+    vh, ih, out = said(half)
+    check("…and it does not hide the miss another job of the run printed",
+          vh.action == "create" and ih is not None and "Portal hosts" in ih.body and "'Gate shard'" in out)
+    nolog = _Fake(run_jobs=[red_job(3, "Runner died")])
+    nolog.logs = {3: None}
+    vn, _, out = said(nolog)
+    check("a red whose only job has no log is NOT MEASURED, never 'no miss'",
+          vn.action == "noop" and "NOT MEASURED" in vn.reason and "'Runner died'" in out)
+    denied = _Fake(run_jobs=[red_job(1, "x")])
+    denied.logs = {1: Red("GET actions/jobs/1/logs answered HTTP 403")}
+    check("a missing grant on the log read stays RED — it would blind every later run", refused(said, denied))
+
+    # The REAL `GitHub.job_printed_store_miss` transport, driven offline (the cases above replace it with `_Fake`):
     # the API leg goes through the no-redirect opener, the storage leg through `urlopen`.
     class _Body:
         def __init__(self, data: bytes):
-            self.data = data
+            self.rest = io.BytesIO(data)
 
         def read(self, n=-1):
-            return self.data if n is None or n < 0 else self.data[:n]
+            return self.rest.read(n)
 
         def __enter__(self):
             return self
@@ -2205,26 +2312,26 @@ def self_test() -> int:
     signed = "https://results-receiver.example/blob?sig=x"
 
     tr = _LogTransport([log_err(302, Location=signed)], [_Body(real_log)])
-    got = log_client(tr).job_log(9)
-    check("job_log follows the 302 to storage WITHOUT the token, and reads the log",
-          got is not None and printed_a_store_miss(got)
+    got = log_client(tr).job_printed_store_miss(9)
+    check("job_printed_store_miss follows the 302 to storage WITHOUT the token, and reads the log",
+          got is True
           and tr.api_reqs[0].get_header("Authorization") == "Bearer t"
           and tr.storage_reqs[0].full_url == signed and not tr.storage_reqs[0].has_header("Authorization"),
           f"{len(tr.api_reqs)} api / {len(tr.storage_reqs)} storage requests")
 
     for code in (404, 410):
         tn = _LogTransport([log_err(code)])
-        check(f"job_log answers None for HTTP {code} (no log held), reading no storage",
-              log_client(tn).job_log(9) is None and not tn.storage_reqs)
+        check(f"job_printed_store_miss answers None for HTTP {code} (no log held), reading no storage",
+              log_client(tn).job_printed_store_miss(9) is None and not tn.storage_reqs)
 
     t5 = _LogTransport([log_err(502, "bad gateway"), log_err(302, Location=signed)], [_Body(real_log)])
     check("a 5xx on the log GET is retried under the shared budget, then the log is read",
-          printed_a_store_miss(log_client(t5).job_log(9) or "") and len(t5.api_reqs) == 2 and len(t5.slept) == 1,
+          log_client(t5).job_printed_store_miss(9) is True and len(t5.api_reqs) == 2 and len(t5.slept) == 1,
           f"{len(t5.api_reqs)} api requests, slept {t5.slept}")
 
     t5b = _LogTransport([log_err(502, "bad gateway")])
     try:
-        log_client(t5b, budget=0).job_log(9)
+        log_client(t5b, budget=0).job_printed_store_miss(9)
         check("a 5xx past the budget is an ApiOutage", False, "returned")
     except ApiOutage:
         check("…NEGATIVE CONTROL: a 5xx the budget cannot cover is an ApiOutage at once, nothing slept",
@@ -2232,7 +2339,7 @@ def self_test() -> int:
 
     tr8 = _LogTransport([log_err(403, rate_body, x_ratelimit_remaining=0, x_ratelimit_reset=1_003_600)])
     try:
-        log_client(tr8).job_log(9)
+        log_client(tr8).job_printed_store_miss(9)
         check("a rate limit on the log GET beyond the budget is an ApiOutage", False, "returned")
     except ApiOutage as e:
         check("a rate limit on the log GET beyond the budget is NO VERDICT naming the reset",
@@ -2241,16 +2348,17 @@ def self_test() -> int:
     tr9 = _LogTransport([log_err(403, '{"message":"Resource not accessible by integration"}',
                                  x_ratelimit_remaining=4000)])
     try:
-        log_client(tr9).job_log(9)
+        log_client(tr9).job_printed_store_miss(9)
         check("a permission 403 on the log GET is Red", False, "returned")
     except Red:
         check("a permission 403 on the log GET is Red, unretried", len(tr9.api_reqs) == 1 and tr9.slept == [])
 
-    tbig = _LogTransport([log_err(302, Location=signed)], [_Body(b"x" * (MAX_LOG_BYTES + 1))])
-    check("a log over the size cap is RED, never matched in part", refused(log_client(tbig).job_log, 9))
+    tbig = _LogTransport([log_err(302, Location=signed)], [_Stream(b"", filler, reps, emitted.encode("utf-8"))])
+    check("the real transport scans a log over the old cap to its last line",
+          log_client(tbig).job_printed_store_miss(9) is True)
 
     tsto = _LogTransport([log_err(302, Location=signed)], [log_err(403, "AuthenticationFailed")])
-    check("a storage refusal is RED", refused(log_client(tsto).job_log, 9))
+    check("a storage refusal is NOT MEASURED", not_measured(log_client(tsto).job_printed_store_miss, 9))
 
     if fails:
         print("::error title=ci-failure-ledger self-test::" + "; ".join(fails), file=sys.stderr)
