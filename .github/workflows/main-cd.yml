@@ -780,6 +780,11 @@ jobs:
       overtaken_by: ${{ steps.number.outputs.overtaken_by }}
       sha: ${{ steps.target.outputs.sha }}
       short_sha: ${{ steps.target.outputs.short_sha }}
+      # Minutes the line has had no vouched state newer than `sha` (reconcile only; 0 = the tip is it).
+      held_minutes: ${{ steps.target.outputs.held_minutes }}
+      # Why a declined reconcile is NOT a stuck delivery although `sha` has no image set: a newer set is
+      # already out (`relevance`, #10114). Empty = no such reason, and `delivery-verdict` alarms.
+      stand_down: ${{ steps.relevance.outputs.stand_down }}
       staging_tag: ${{ steps.target.outputs.staging_tag }}
       reason: ${{ steps.target.outputs.reason }}
       # The three facts the delivery verdict below judges. Exposed as outputs so the check is a
@@ -878,69 +883,30 @@ jobs:
             # called "main" in its own repo; it can never be the tip of THIS repo's main. The tip of
             # THIS RUN'S LINE (`main`, `main3`): a push to a non-default line enters here too, because
             # Build-and-Test has not vouched for the pushed commit yet (see `on.push`).
-            tip=$(gh api "repos/${{ github.repository }}/commits/$LINE" --jq '.sha')
             reason="reconcile"
 
-            # 🚨 SHIP THE NEWEST COMMIT CI HAS VOUCHED FOR — NOT NECESSARILY THE TIP (#3077).
+            # 🚨 SHIP THE NEWEST STATE OF THE LINE CI HAS VOUCHED FOR — NOT NECESSARILY THE TIP (#3077),
+            # AND NEVER A COMMIT THE LINE NEVER WAS (#10114). Under sustained merging the tip is always
+            # minutes old with no required check yet: targeting it unconditionally shipped nothing for
+            # 4h46m on 2026-09-02 while every dashboard stayed green. So the walk goes back to the
+            # newest commit whose check is green, along FIRST parents only. The listing it used before
+            # (`commits?sha=<line>`) also returns merged branches' own heads, and 13 of 55 sets in two
+            # days were built from such a tree.
             #
-            # The reconcile used to target the tip unconditionally. Under sustained merging the tip
-            # is always seconds old with no required check yet, so the gate declined on every tick —
-            # correctly, by its own contract, which deliberately separates "no check YET" from "no
-            # check EVER". Meanwhile the push path's runs were being evicted from the single pending
-            # concurrency slot. BOTH delivery paths starved together, and neither reported a
-            # failure: the reconcile went green having published nothing, and the evicted push runs
-            # reported `cancelled`, which nothing alerts on.
-            #
-            # Measured 2026-09-02: nothing promoted between 03:33:50 and 08:19:44 — 4h46m — while
-            # every dashboard stayed green. At 07:32 the gate logged
-            # `Required check … → absent/none (commit is 0 min old)` and skipped every publishing
-            # job, then annotated "main <sha> does NOT have a complete image set" and reported
-            # SUCCESS. A correct decision on a badly chosen target.
-            #
-            # The healing mechanism was being defeated by the very condition it exists to heal, and
-            # it got WORSE the busier the repo was. So the reconcile now walks back from the tip to
-            # the newest commit whose required check is COMPLETED/SUCCESS. Shipping a slightly older
-            # green commit strictly beats shipping nothing: the next tick ships newer, and the
-            # image-set probe below makes a re-target idempotent (a complete set means bake-only).
-            #
-            # 🚨 Bounded, and it FALLS BACK TO THE TIP. If no commit in the window is green, `sha`
-            # stays the tip and the existing age/absent logic reports it unchanged — which is how
-            # "CI has never run on main" (AGENTS.md trap #1) keeps being said out loud instead of
-            # being silently re-targeted onto some older commit that happens to be green.
-            # 🚨 `while read`, never `for x in $list`. Word-splitting a newline-separated list
-            # depends on IFS and on the shell: the same loop written with `for` silently treats the
-            # whole list as ONE value under zsh, which does not word-split at all. Actions runs
-            # bash, so it would have worked here — and that is precisely the kind of difference
-            # that makes a shell bug survive review and surface somewhere else. Reading line by
-            # line is unambiguous in every shell.
-            # 🚨 `check_name=` — ASK THE API FOR THE CHECK, never filter a page of them in jq.
-            # `commits/<sha>/check-runs` pages at 100 and this repository puts FAR more than 100
-            # check-runs on a main commit (every workflow, every matrix leg, both probes, the
-            # combo verdict). Measured 2026-09-17 on `be8f452` (main's tip, 278 check-runs): page 1
-            # holds ZERO `Consolidate test results` and page 3 holds its two — so the unfiltered
-            # read answered `absent/none` for a commit whose required check had been green since
-            # 22:41Z, the walk skipped the tip, and every reconcile for six hours targeted its
-            # PARENT instead. That parent then spent its 3 heal attempts and delivery stopped with
-            # main green (#4526). The failure grows with the repository's own check volume, which
-            # is why it appeared now and why a bigger `per_page` is not the fix. `check_name`
-            # filters SERVER-side, so the answer cannot be truncated away.
-            sha="$tip"
-            while IFS= read -r candidate; do
-              [ -n "$candidate" ] || continue
-              read -r c_status c_concl < <(gh api \
-                "repos/${{ github.repository }}/commits/$candidate/check-runs?per_page=100&check_name=Consolidate%20test%20results" \
-                --jq '[.check_runs[] | select(.name=="Consolidate test results")]
-                      | sort_by(.started_at) | last // {}
-                      | "\(.status // "absent") \(.conclusion // "none")"')
-              echo "  candidate ${candidate:0:7} → $c_status/$c_concl"
-              if [ "$c_status" = "completed" ] && [ "$c_concl" = "success" ]; then
-                sha="$candidate"
-                break
-              fi
-            done < <(gh api "repos/${{ github.repository }}/commits?sha=$LINE&per_page=10" --jq '.[].sha')
-            if [ "$sha" != "$tip" ]; then
-              echo "::notice::$LINE's tip ${tip:0:7} has no completed required check yet; targeting ${sha:0:7}, the newest commit CI has vouched for. The tip ships on a later tick."
+            # When nothing in the window is green, `sha` is the tip: the age/absent logic below declines
+            # it, and `held_minutes` makes the wait visible (`delivery-verdict` → "held").
+            # The rule, its bound and its failure answers: `.github/scripts/cd-target.py`.
+            answer=$(python3 .github/scripts/cd-target.py --line "$LINE") || { printf '%s\n' "$answer"; exit 1; }
+            printf '%s\n' "$answer"
+            sha=$(sed -n 's/^sha=//p' <<<"$answer")
+            tip=$(sed -n 's/^tip=//p' <<<"$answer")
+            held=$(sed -n 's/^held_minutes=//p' <<<"$answer")
+            [ -n "$sha" ] && [ -n "$tip" ] && [ -n "$held" ] || { echo "::error::cd-target.py named no commit to deliver"; exit 1; }
+            if [ "$held" -gt 0 ]; then
+              echo "### ⏳ Line \`$LINE\`: the newest vouched state is behind the tip \`${tip:0:7}\`, which waits for its required check (the oldest waiting commit: $held min)" >> "$GITHUB_STEP_SUMMARY"
             fi
+            echo "tip=$tip"           >> "$GITHUB_OUTPUT"
+            echo "held_minutes=$held" >> "$GITHUB_OUTPUT"
           fi
           # 🚨 The ONE definition of the short SHA — every job, and the image-set check, use this
           # output. `git rev-parse --short` uses core.abbrev=auto, which can hand out 8 characters
@@ -1120,6 +1086,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.target.outputs.sha }}
+          TIP: ${{ steps.target.outputs.tip }}
+          MAJOR: ${{ needs.line.outputs.major }}
         run: |
           set -uo pipefail
           # Policy `image-rebuild-own-inputs`: an image is rebuilt only when one of ITS inputs
@@ -1135,14 +1103,14 @@ jobs:
           # into a build every tick.
           relevant=true
           superseded=false
-          # `--detail` is load-bearing: WITHOUT it show-tags returns an array of plain STRINGS,
-          # so `[].name` matches nothing and newest_short is ALWAYS empty. Every gate log has read
-          # `Newest published set: <none>` for as long as this step has existed. It fails open
-          # (relevant stays true), so it never turned CD red — it only meant the image-irrelevant
-          # skip below could never fire. The batching probe above already passes --detail.
-          newest_short=$(az acr repository show-tags -n meshweaver --repository memex-portal-ai \
-            --orderby time_desc --detail --top 60 --query "[].name" -o tsv \
-            | grep -E '^[0-9a-f]{7}$' | head -1 || true)
+          stand_down=""
+          # 🚨 The newest set of THIS LINE, by set number — every consumer takes the highest one. Every
+          # line writes the same repositories, so the newest commit tag can be another line's, and a
+          # compare against that says `diverged` about every commit (#10114). Fails OPEN here, with the
+          # script's error on the log: `promote` asks again before it tags anything, and fails closed.
+          newest=$(python3 .github/scripts/cd-superseded.py --newest-set --repository mw-plugin-test --major "$MAJOR") || newest=""
+          newest_short=$(sed -n 's/^newest_short=//p' <<<"$newest")
+          printf '%s\n' "$newest"
           if [ -n "$newest_short" ] && [ "$newest_short" != "$(printf '%s' "$SHA" | cut -c1-7)" ]; then
             base=$(gh api "repos/$GITHUB_REPOSITORY/commits/$newest_short" --jq .sha || true)
             if [ -n "$base" ]; then
@@ -1159,8 +1127,8 @@ jobs:
                   relevant=false
                 fi
               fi
-              # 🚨 NEVER PUBLISH A COMMIT OLDER THAN THE NEWEST PUBLISHED SET. The same compare
-              # says whether this target is strictly BEHIND that set; the Decide step declines
+              # 🚨 NEVER PUBLISH A COMMIT THAT DOES NOT CONTAIN THE NEWEST PUBLISHED SET. The same compare
+              # says whether this target is BEHIND that set or has DIVERGED from it; the Decide step declines
               # it, because the version is this RUN's number and every consumer takes the
               # highest one. Measured 2026-10-14: CD #10796 published 6b9944c (the parent) as
               # 3.1.10796 right after #10795 had published 04d56c7, and every
@@ -1170,11 +1138,18 @@ jobs:
               printf '%s\n' "$sverdict"
               if [ "$(printf '%s\n' "$sverdict" | tail -1)" = "superseded=true" ]; then
                 superseded=true
+                # `behind`: the newest set carries this commit. `diverged`: the line's tip carries both, so
+                # the wait ends when the tip is vouched for — unless this IS the tip, and then nothing
+                # that is coming contains the published set: no reason to stand down, so it alarms.
+                case "$(printf '%s\n' "$sverdict" | sed -n 's/^relation=//p')" in
+                  behind) stand_down="the newest published set $newest_short already carries every change in it" ;;
+                  diverged) [ "$SHA" = "${TIP:-$SHA}" ] || stand_down="it lacks a change of the newest published set $newest_short; the tip ${TIP:0:7} contains both and is delivered once its required check is green" ;;
+                esac
               fi
             fi
           fi
           echo "Newest published set: ${newest_short:-<none>}; image-relevant changes since: $relevant; target superseded by it: $superseded"
-          { echo "relevant=$relevant"; echo "superseded=$superseded"; echo "newest_short=${newest_short:-}"; } >> "$GITHUB_OUTPUT"
+          { echo "relevant=$relevant"; echo "superseded=$superseded"; echo "newest_short=${newest_short:-}"; echo "stand_down=$stand_down"; } >> "$GITHUB_OUTPUT"
       # 🚨 NOT asked when `relevance` has POSITIVELY found that nothing since the newest published set
       # is an image input (MeshWeaver#8066). Such a commit is never built, so it has no set of its
       # own by construction, and asking printed one `::error::<repo>:<sha> could not be verified`
@@ -1400,6 +1375,7 @@ jobs:
           DELIVERED_BY: ${{ steps.delivered_by.outputs.delivered_by }}
           SUPERSEDED: ${{ steps.relevance.outputs.superseded }}
           NEWEST_SHORT: ${{ steps.relevance.outputs.newest_short }}
+          STAND_DOWN: ${{ steps.relevance.outputs.stand_down }}
           SHORT: ${{ steps.target.outputs.short_sha }}
           REASON: ${{ steps.target.outputs.reason }}
           GREEN: ${{ steps.required.outputs.green }}
@@ -1492,17 +1468,19 @@ jobs:
             exit 0
           fi
 
-          # ── NEVER BEHIND THE NEWEST PUBLISHED SET ─────────────────────────────────────────────
-          # Both paths, before every other verdict: a target strictly behind the newest published
-          # set would be published under THIS run's higher number, and every consumer — each
+          # ── NEVER WITHOUT THE NEWEST PUBLISHED SET ───────────────────────────────────────────
+          # Both paths, before every other verdict: a target that does not CONTAIN the newest published
+          # set (older than it, or diverged from it — #10114) would be published under THIS run's higher
+          # number, and every consumer — each
           # install's self-updater and every satellite lane resolving "the newest sealed platform"
           # — would roll onto older code. `workflow_run` delivers in BUILD-COMPLETION order, which
           # is not commit order: on 2026-10-14 CD #10796 published 6b9944c, the parent of the set
           # #10795 had just published, and MeshWeaver.Plugins main resolved the older code
           # (NU1109 on every portal-hosts unit) until a later set superseded it. Nothing is lost by
-          # declining: the newer set already contains every change of this commit.
+          # declining: the newer set already contains every change of this commit, or a commit of the
+          # line that contains both follows.
           if [ "${SUPERSEDED:-false}" = "true" ]; then
-            decision false "⏭️ \`$SHORT\` is OLDER than the newest published set \`${NEWEST_SHORT}\` (an ancestor of it) — not publishing: this run's number is higher, so every consumer would roll back onto older code. The newer set already carries every change in \`$SHORT\`."
+            decision false "⏭️ \`$SHORT\` does not contain the newest published set \`${NEWEST_SHORT}\` — not publishing: this run's number is higher, so every consumer would lose a change that already shipped. ${STAND_DOWN:+Nothing is lost: ${STAND_DOWN}.}"
             exit 0
           fi
 
@@ -2726,8 +2704,10 @@ jobs:
           set -euo pipefail
           # Version-shaped tags only (3.0.0-…); staging-<sha>-<run> and the sha/main pointers are not
           # releases. The listing failing is RED — "could not read" must never become "first run".
-          tags=$(az acr repository show-tags -n meshweaver --repository memex-control --orderby time_desc --top 1000 -o tsv)
-          ntags=$(printf '%s\n' "$tags" | grep -c . || true)
+          # 🚨 THE WHOLE LISTING, no `--top`: the CLI follows every page, so a line without a tag here has
+          # none. Every line shares this repository, and a line that is quiet for two weeks drops out of
+          # any window: 3.1.16834 was refused because `main` had written the newest 1000 tags (#10112).
+          tags=$(az acr repository show-tags -n meshweaver --repository memex-control --orderby time_desc -o tsv)
           versions=$(printf '%s\n' "$tags" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || true)
           # 🚨 N−1 IS OF THIS BUILD'S OWN LINE (its MAJOR; policy `major-lines-run-separately`).
           # `memex-control` holds the versions of EVERY line, newest first; the newest of ANY line
@@ -2749,12 +2729,6 @@ jobs:
             echo "::error::memex-control carries only this run's own version ($V_CONTROL) in its line — a partial promotion of this version, not a first run. Refusing to skip leg (c); the next commit's run will judge against $V_CONTROL."
             exit 1
           else
-            # A listing that hit the window cannot prove the line's absence: that is "could not see",
-            # never "first run" — fail closed (the listing is newest-first, --top 1000).
-            if [ "$ntags" -ge 1000 ]; then
-              echo "::error::memex-control listing hit the 1000-tag window without a tag of this build's line ($V_CONTROL) — cannot establish that this is the first image of the line. Refusing to skip leg (c); page the listing or prune the repository."
-              exit 1
-            fi
             others=$(printf '%s\n' "$versions" | grep -v '^$' | head -n 3 | tr '\n' ' ' || true)
             [ -n "$others" ] && others=" (${others% })" || others=""
             echo "::notice::memex-control carries no version tag of this build's line ($V_CONTROL) yet — this is the FIRST control image of the line, so leg (c) (previous image against this run's migrated database) is not applicable. Other lines' images${others} are never an N−1 for it. Every later run of the line resolves a previous version and must pass it."
@@ -2811,6 +2785,15 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      # Control is handed this build without waiting for `promote`, so it asks the same question itself,
+      # against the sets control was given. Fail-closed, as there (#10114).
+      - name: "This commit contains every newer change control was already given"
+        id: admit_control
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.gate.outputs.sha }}
+          MAJOR: ${{ needs.gate.outputs.major }}
+        run: python3 .github/scripts/cd-superseded.py --admit --repository memex-control --major "$MAJOR" --target "$TARGET" --run-number "$GITHUB_RUN_NUMBER"
       - name: ACR login
         run: bash .github/scripts/acr-login.sh
       - name: Log in to the fleet registry (publisher)
@@ -3269,10 +3252,14 @@ jobs:
           R_ACCEPT: ${{ needs.control-acceptance.result }}
           R_PROMOTE: ${{ needs.control-promote.result }}
           VERSION: ${{ needs.control-image.outputs.version }}
+          LINE: ${{ needs.gate.outputs.line }}
         run: |
           set -euo pipefail
+          # 🚨 ONE ISSUE PER LINE, by title: a promotion of `main` says nothing about main3's control
+          # image, and it used to close main3's alert (#10112).
+          title="Control image lane failed on $LINE: run"
           existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --label control-image --state open \
-            --limit 1 --json number --jq '.[0].number // empty')
+            --limit 100 --json number,title --jq "[.[] | select(.title | startswith(\"$title \"))] | .[0].number // empty")
           if [ "$R_PROMOTE" = success ]; then
             if [ -n "$existing" ]; then
               gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "✅ [run ${GITHUB_RUN_ID}](${RUN_URL}) built, accepted and promoted \`memex-control:${VERSION}\` (commit \`${HEAD_SHA}\`). Closing."
@@ -3289,14 +3276,14 @@ jobs:
           gh label create control-image --repo "$GITHUB_REPOSITORY" \
             --description "The control-instance image lane (main-cd control-*) failed" \
             --color D93F0B --force || echo "::warning::could not ensure the control-image label (continuing)"
-          body="The control image lane failed on main: [run ${GITHUB_RUN_ID}](${RUN_URL}), commit \`${HEAD_SHA}\` — control-image=\`${R_IMAGE}\`, control-acceptance=\`${R_ACCEPT}\`, control-promote=\`${R_PROMOTE}\`.
+          body="The control image lane failed on \`${LINE}\`: [run ${GITHUB_RUN_ID}](${RUN_URL}), commit \`${HEAD_SHA}\` — control-image=\`${R_IMAGE}\`, control-acceptance=\`${R_ACCEPT}\`, control-promote=\`${R_PROMOTE}\`.
 
-          No new \`memex-control\` version was promoted. The fleet's own delivery (memex-portal-ai) is NOT affected — this lane is outside it by design. A red \`control-acceptance\` names its leg and carries the pod's /health body and log tail: (a) empty DB, (b) broken NodeType row, (c) the previous control version on this run's migrated DB. This issue closes itself when a run promotes a control image."
+          No new \`memex-control\` version was promoted. The fleet's own delivery (memex-portal-ai) is NOT affected — this lane is outside it by design. A red \`control-acceptance\` names its leg and carries the pod's /health body and log tail: (a) empty DB, (b) broken NodeType row, (c) the previous control version on this run's migrated DB. This issue closes itself when a run of \`${LINE}\` promotes a control image."
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
           else
             url=$(gh issue create --repo "$GITHUB_REPOSITORY" \
-              --title "Control image lane failed on main: run ${GITHUB_RUN_ID}" \
+              --title "$title ${GITHUB_RUN_ID}" \
               --label control-image --body "$body")
             # 🏷️ TYPE + SEVERITY (Doc/Architecture/IssueTaxonomy): a bug; sev:M — no new control image,
             # the fleet's delivery unaffected. Non-fatal by this file's label rule (see control-first above).
@@ -3620,6 +3607,16 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      # 🚨 THE LAST WORD BEFORE ANYTHING IS TAGGED (#10114). The gate compared with the newest set about
+      # twenty minutes ago; a run in another lane may have published since. Fail-closed: a refusal or
+      # an unreadable registry tags nothing, and the next run delivers.
+      - name: "This commit contains every newer change the line already published"
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.gate.outputs.sha }}
+          MAJOR: ${{ needs.gate.outputs.major }}
+        run: python3 .github/scripts/cd-superseded.py --admit --repository mw-plugin-test --major "$MAJOR" --target "$TARGET" --run-number "$GITHUB_RUN_NUMBER"
       # buildx reads registry credentials from ~/.docker/config.json, which is what both of these
       # logins write — one store, both registries.
       - name: ACR login
@@ -5985,6 +5982,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           WORKFLOW_NAME: ${{ github.workflow }}
           OVERTAKEN_BY: ${{ needs.gate.outputs.overtaken_by }}
+          STAND_DOWN: ${{ needs.gate.outputs.stand_down }}
         run: |
           set -euo pipefail
           echo "gate=$GATE_RESULT reason=$REASON publish=$PUBLISH complete=$COMPLETE delivered=${DELIVERED:-} delivered_by=${DELIVERED_BY:-} green=$GREEN sha=$SHORT"
@@ -6023,6 +6021,14 @@ jobs:
           # not, and then this step never runs). That is a delivery handed on, not a stuck one.
           if [ -n "${OVERTAKEN_BY:-}" ]; then
             echo "🔢 \`$SHORT\` was not published under this run's number: run $OVERTAKEN_BY chose its commit first, and a fresh run has been dispatched (MeshWeaver#9936)."
+            exit 0
+          fi
+
+          # A reconcile that declined because a newer set is already out is not stuck either (#10114): the
+          # gate states the reason only when that set carries this commit, or a newer tip carries both.
+          # A line whose tip is never vouched for is caught by the "held" step below.
+          if [ "$REASON" = "reconcile" ] && [ "$PUBLISH" != "true" ] && [ -n "${STAND_DOWN:-}" ]; then
+            echo "⏭️ \`$SHORT\` was not published: $STAND_DOWN."
             exit 0
           fi
 
@@ -6243,6 +6249,23 @@ jobs:
             exit 1
           fi
           echo "every platform leg this reconcile owed ran and succeeded: $BAKE_LEGS"
+
+      # 🚨 DELIVERING LATER MUST BE SAID (#10114). The reconcile delivers only states the line really had,
+      # so while none of the newer ones gets a green required check, nothing newer ships. The check
+      # takes about 15 minutes; two hours without one is a standstill, and a green run would hide it.
+      - name: A line with no vouched state for two hours is a standstill
+        id: held
+        if: ${{ !cancelled() && needs.gate.outputs.publish != 'true' && needs.gate.outputs.overtaken_by == '' }}
+        env:
+          LINE: ${{ needs.gate.outputs.line }}
+          HELD_MINUTES: ${{ needs.gate.outputs.held_minutes }}
+        run: |
+          set -euo pipefail
+          if [ "${HELD_MINUTES:-0}" -ge 120 ]; then
+            echo "::error::delivery is held on $LINE: its commits have had no green 'Consolidate test results' for $HELD_MINUTES minutes, so nothing newer than what is published can ship. Get the check green on the tip of $LINE (re-run or fix Build and Test); the next reconcile then delivers it. No branch head is delivered in its place."
+            exit 1
+          fi
+          echo "not held: the oldest commit of the line waiting for its required check waits ${HELD_MINUTES:-0} min"
 
       # Make the outcome unmissable on the run page. A 3-second success and a 20-minute delivery
       # are otherwise identical at a glance, which is how a merged fix sat unshipped.
