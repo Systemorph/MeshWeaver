@@ -81,6 +81,25 @@ public class ControlsSerializationTest(ITestOutputHelper output) : HubTestBase(o
         Controls.Button("x").StatusPlacement.Should().BeNull("an existing button says nothing and keeps its place");
     }
 
+    /// <summary>
+    /// <see cref="TextFieldControl.ColorPicker"/> must cross the wire under the name the renderers read: without it a
+    /// colour choice is a plain text box (Memex#1410).
+    /// </summary>
+    [HubFact]
+    public void TextFieldColorPickerSurvivesSerialization()
+    {
+        var host = GetHost();
+        var field = Controls.Text("#2563eb").WithColorPicker();
+
+        var serialized = JsonSerializer.Serialize<UiControl>(field, host.JsonSerializerOptions);
+        serialized.Should().Contain("\"colorPicker\":true");
+        JsonSerializer.Deserialize<UiControl>(serialized, host.JsonSerializerOptions)
+            .Should().BeOfType<TextFieldControl>().Subject.ColorPicker.Should().BeTrue();
+
+        Controls.Text("x").ColorPicker.Should().BeFalse("an ordinary text field stays one");
+        field.WithColorPicker(false).ColorPicker.Should().BeFalse();
+    }
+
     /// <summary><see cref="MeshSearchControl.ItemHref"/> must cross the wire: a client without it opens the result's own page.</summary>
     [HubFact]
     public void MeshSearchItemHrefSurvivesSerialization()
