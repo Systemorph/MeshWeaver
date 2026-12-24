@@ -1012,6 +1012,131 @@ def run_verdict_cases(root, case) -> None:
 
 
 # ── the HEAL step: the one that told a human to close an issue and then never closed one ─────
+def own_line_problems(workflow_text: str) -> list[str]:
+    """MeshWeaver#10114, the wiring: nothing is tagged before `--admit` has run in the same job, and the
+    gate lists no commits by reachability."""
+    import yaml
+    jobs = yaml.safe_load(workflow_text)["jobs"]
+    problems = []
+    for name, repository in (("promote", "mw-plugin-test"), ("control-promote", "memex-control")):
+        steps = jobs[name]["steps"]
+        admits = [i for i, s in enumerate(steps) if f"cd-superseded.py --admit --repository {repository}" in str(s.get("run", ""))]
+        writes = [i for i, s in enumerate(steps) if "imagetools create" in str(s.get("run", ""))]
+        if len(admits) != 1 or not writes or admits[0] > writes[0]:
+            problems.append(f"{name} tags images before it asked whether the commit contains the published sets")
+        elif {"if", "continue-on-error"} & set(steps[admits[0]]):
+            problems.append(f"{name}'s containment check can be skipped or ignored")
+    code = "\n".join(line for s in jobs["gate"]["steps"] for line in str(s.get("run", "")).splitlines()
+                     if not line.lstrip().startswith("#"))
+    if "commits?sha=" in code:
+        problems.append("the gate lists commits by reachability; only first parents are states of the line")
+    return problems
+
+
+def run_own_line_cases(root, case) -> None:
+    """MeshWeaver#10114: a set is a state its line really had, and contains the sets before it. The two
+    scripts' self-tests prove the rules; these cases prove that the steps act on the answers."""
+    def scripted(td: str, name: str, body: str) -> None:
+        path = Path(td) / ".github/scripts" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+
+    try:
+        target = workflow_yaml.step_run(root / WORKFLOW, "target", job_name="gate", expressions={
+            "github.event_name": "schedule", "github.event.workflow_run.head_sha": ""})
+    except workflow_yaml.WorkflowYamlError as e:
+        die(str(e))
+    sha, tip = "e" * 40, "c" * 40
+    for held in ("0", "1", "290"):
+        with tempfile.TemporaryDirectory() as td:
+            scripted(td, "cd-target.py", f"print('a reason\\nsha={sha}\\ntip={tip}\\nheld_minutes={held}')")
+            rc, log, out = run_step(target, {"GITHUB_RUN_ID": "7"}, None, cwd=td)
+        case(f"target: the gate takes the script's commit and relays the wait ({held} min)",
+             rc == 0 and f"sha={sha}\n" in out and f"tip={tip}\n" in out and f"held_minutes={held}\n" in out
+             and "staging_tag=staging-eeeeeee-7\n" in out and ("### ⏳" in log) == (held != "0"), f"rc={rc} out={out} log={log}")
+    for answer in ("import sys; print('::error::unreadable'); sys.exit(1)", "print('no commit')"):
+        with tempfile.TemporaryDirectory() as td:
+            scripted(td, "cd-target.py", answer)
+            rc, log, out = run_step(target, {"GITHUB_RUN_ID": "7"}, None, cwd=td)
+        case("target: no answer is RED and names no commit", rc != 0 and "::error::" in log and "sha=" not in out, f"rc={rc} out={out}")
+
+    relevance = extract_step(root, "relevance")
+    published, target_sha, tip_sha = "bef7788", "e4e19a3" + "0" * 33, "cd6303a" + "0" * 33
+    fake = ("import sys\nif '--newest-set' in sys.argv: print('newest_short=%s'); sys.exit(0)\n"
+            "print('relation=%s'); print('superseded=%s')")
+    for relation, at_tip, stands_down in (("behind", False, True), ("diverged", False, True), ("diverged", True, False), ("ahead", False, False)):
+        superseded = "false" if relation == "ahead" else "true"
+        with tempfile.TemporaryDirectory() as td:
+            scripted(td, "cd-superseded.py", fake % (published, relation, superseded))
+            scripted(td, "core-image-relevance.py", "print('relevant=true')")
+            gh = Path(td) / "gh"
+            gh.write_text("#!/usr/bin/env bash\ncase \"$*\" in *compare/*) echo '{\"files\": []}';; *) echo " + published + ";; esac\n")
+            gh.chmod(0o755)
+            rc, log, out = run_step(f'PATH="{td}:$PATH"\n' + relevance, {
+                "SHA": target_sha, "TIP": target_sha if at_tip else tip_sha, "MAJOR": "4"}, None, cwd=td)
+        case(f"relevance: {relation}{' at the tip' if at_tip else ''} → superseded={superseded}, "
+             f"{'stands down with a reason' if stands_down else 'no reason to stand down'}",
+             rc == 0 and f"superseded={superseded}\n" in out and f"newest_short={published}\n" in out
+             and ("stand_down=\n" not in out) == stands_down, f"rc={rc} out={out} log={log}")
+    with tempfile.TemporaryDirectory() as td:
+        scripted(td, "cd-superseded.py", "import sys; sys.exit(1)")
+        rc, log, out = run_step(relevance, {"SHA": target_sha, "TIP": tip_sha, "MAJOR": "4"}, None, cwd=td)
+    case("relevance: an unreadable registry leaves the decision to `promote` (which fails closed)",
+         rc == 0 and "relevant=true\n" in out and "superseded=false\n" in out, f"rc={rc} out={out} log={log}")
+
+    stuck = {"REASON": "reconcile", "PUBLISH": "false", "COMPLETE": "false", "GREEN": "true",
+             "CONCLUSION": "completed/success", "SHA": target_sha, "SHORT": "e4e19a3", "GATE_RESULT": "success",
+             "UPSTREAM_EVENT": "", "UPSTREAM_BRANCH": "", "GITHUB_EVENT_NAME": "schedule", "GH_TOKEN": ""}
+    me = [wf_run(1000, "in_progress", "2026-12-23T07:40:00Z")]
+    for why in ("the newest published set bef7788 already carries every change in it", ""):
+        rc, log, _ = run_step(extract_step(root, VERDICT_STEP_ID), {**stuck, "STAND_DOWN": why}, None, runs=me)
+        case(f"verdict: a declined reconcile {'with' if why else 'without'} a reason to stand down is {'green' if why else 'RED'}",
+             (rc == 0) == bool(why) and (not why or why in log), f"rc={rc} log={log}")
+    for minutes, red in (("", False), ("0", False), ("119", False), ("120", True)):
+        rc, log, _ = run_step(extract_step(root, "held"), {"HELD_MINUTES": minutes, "SHORT": "e4e19a3"}, None)
+        case(f"held: {minutes or 'no'} minutes without a vouched state is {'RED' if red else 'green'}",
+             (rc != 0) == red and ("::error::" in log) == red, f"rc={rc} log={log}")
+
+    text = (root / WORKFLOW).read_text(encoding="utf-8")
+    case("nothing is tagged before the containment check, on either lane", not own_line_problems(text), f"{own_line_problems(text)}")
+    for what, broken in (
+            ("a promote that does not ask", text.replace("--admit --repository mw-plugin-test", "--help --repository mw-plugin-test", 1)),
+            ("a control lane that does not ask", text.replace("--admit --repository memex-control", "--help --repository memex-control", 1)),
+            ("a check that may be ignored", text.replace("        id: admit\n", "        id: admit\n        continue-on-error: true\n", 1)),
+            ("a gate that lists reachable commits", text.replace("cd-target.py --line", "x 'commits?sha=y' --line", 1))):
+        case(f"MUTATION CONTROL: {what} is caught", broken != text and bool(own_line_problems(broken)))
+
+    # #10112: the control image of a quiet line, whose newest tag is older than any window.
+    previous = workflow_yaml.step_run(root / WORKFLOW, "previous", job_name="control-acceptance", expressions={"env.ACR": LP_ACR})
+    many = [f"4.0.{n}" for n in range(16833, 15000, -1)]
+    asked = {"V_CONTROL": "3.1.16834", "AZ_TAGS": "memex-control=" + ",".join(many + ["3.1.15100", "3.1.15090"])}
+    with tempfile.TemporaryDirectory() as td:
+        scripted(td, "platform-version.py", (root / ".github/scripts/platform-version.py").read_text())
+        rc, log, out = run_step(previous, asked, None, cwd=td)
+        case("previous: a line quiet for more than 1000 tags still finds its own previous control image",
+             rc == 0 and out == f"args=--previous {LP_ACR}/memex-control:3.1.15100\n", f"rc={rc} out={out} log={log}")
+        rc, log, out = run_step(previous, {**asked, "AZ_TAGS": "memex-control=" + ",".join(many)}, None, cwd=td)
+        case("previous: a line with no tag in the whole listing is a first run", rc == 0 and out == "args=--first-run\n", f"rc={rc} out={out}")
+        rc, log, out = run_step(previous, {**asked, "AZ_TAGS_FAIL": "memex-control"}, None, cwd=td)
+        case("previous: an unreadable listing is RED, never a first run", rc != 0 and not out, f"rc={rc} out={out}")
+    case("previous: the listing has no window", "--top" not in re.sub(r"(?m)^\s*#.*$", "", previous), previous)
+
+    # One control-lane alert per line.
+    report = next(st["run"] for st in __import__("yaml").safe_load(text)["jobs"]["control-lane-report"]["steps"] if "R_PROMOTE" in st["run"])
+    issues = [{"number": 7, "title": "Control image lane failed on main3: run 1"}]
+    for line, closes in (("main", False), ("main3", True)):
+        with tempfile.TemporaryDirectory() as td:
+            gh = Path(td) / "gh"
+            gh.write_text('#!/usr/bin/env bash\necho "$*" >> calls\ncase "$*" in *"issue list"*) while [ "$1" != --jq ]; do shift; done; '
+                          "jq -r \"$2\" <<<'" + json.dumps(issues) + "';; esac\n")
+            gh.chmod(0o755)
+            rc, log, _ = run_step(f'PATH="{td}:$PATH"\n' + report, {
+                "LINE": line, "R_IMAGE": "success", "R_ACCEPT": "success", "R_PROMOTE": "success", "VERSION": "1", "HEAD_SHA": "a",
+                "RUN_URL": "u", "GITHUB_RUN_ID": "1"}, None, cwd=td)
+            closed = "issue close 7" in (Path(td) / "calls").read_text()
+        case(f"control lane: a promotion of {line} {'closes' if closes else 'leaves'} main3's alert", rc == 0 and closed == closes, f"rc={rc} log={log}")
+
+
 def run_handoff_cases(root, case) -> None:
     """
     🚨 <b>MeshWeaver#4652 — the deferral nobody ever discharged.</b>
@@ -2871,6 +2996,8 @@ def main() -> int:
 
     print()
     print(f"── step `{HANDOFF_STEP_ID}` ──")
+    print("\n── a set is a state of its line, and contains the sets before it (#10114, #10112) ──")
+    run_own_line_cases(root, case)
     run_handoff_cases(root, case)
 
     print()
