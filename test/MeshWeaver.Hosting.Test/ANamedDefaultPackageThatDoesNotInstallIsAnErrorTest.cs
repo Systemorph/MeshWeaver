@@ -261,8 +261,9 @@ public class ANamedDefaultPackageThatDoesNotInstallIsAnErrorTest
 
         reported.Should().Equal([second]);
         var error = logger.Entries.Single(e => e.Level == LogLevel.Error);
-        error.Template.Should().Be(InstanceAutoRegistrationService.NamedEntryRefusedByPlanTemplate);
-        error.Message.Should().Contain("Second/Hosting").And.Contain("needs plan tier enterprise");
+        error.Template.Should().Be(InstanceAutoRegistrationService.NamedEntryRefusedButOfferedElsewhereTemplate);
+        error.Message.Should().Contain("Second/Hosting").And.Contain("needs plan tier enterprise")
+            .And.Contain("Source Plugins lists the same id first");
     }
 
     /// <summary>

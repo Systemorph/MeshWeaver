@@ -1972,6 +1972,17 @@ public sealed class InstanceAutoRegistrationService(
         + "{Plan}. Put source {Source} first; naming the package from the earlier source works only on that plan.";
 
     /// <summary>
+    /// The stable template of the Error a named entry raises when its own source's row is refused by plan tier
+    /// while an earlier source's row, which the registry does offer, holds the id (MeshWeaver#10071). Raising the
+    /// plan alone would not select the entry; naming the package from the earlier source does.
+    /// </summary>
+    internal const string NamedEntryRefusedButOfferedElsewhereTemplate =
+        "[DefaultInstall] PluginCatalog:InstallByDefault names {Entry} exactly, and the registry REFUSES it by "
+        + "plan tier: it needs plan tier {RequiredTier}, this instance is on {Plan}. Source {Winner} lists the "
+        + "same id first, and the registry offers that one: name the package from there. Raising the plan alone "
+        + "does not select the named one, because the first source wins.";
+
+    /// <summary>
     /// The stable template of the Error a named entry raises when its source answered and listed no package
     /// of its own (MeshWeaver#9182): the finding is about the source, not about one package.
     /// </summary>
@@ -2030,7 +2041,8 @@ public sealed class InstanceAutoRegistrationService(
     /// (<see cref="NamedEntrySourceListsNothingTemplate"/>) → <see cref="LogLevel.Error"/> naming that.</item>
     /// <item>The same entry whose package its own source lists as REFUSED by plan tier, also when an
     /// earlier source's row took the id →
-    /// <see cref="LogLevel.Error"/> (<see cref="NamedEntryRefusedByPlanTemplate"/>).</item>
+    /// <see cref="LogLevel.Error"/> (<see cref="NamedEntryRefusedByPlanTemplate"/>, or
+    /// <see cref="NamedEntryRefusedButOfferedElsewhereTemplate"/> when that earlier row is offered).</item>
     /// <item>Every other entry of <paramref name="wanted"/> — the whole-source <c>Source/*</c>
     /// patterns, and exact choices that are the instance's own rather than the record's — keeps
     /// today's Warning when none of them matched anything.</item>
@@ -2095,6 +2107,8 @@ public sealed class InstanceAutoRegistrationService(
             var rows = catalog.Where(IsNamedRow).ToList();
             // What the entry's OWN source said about the package, whichever row the catalog kept.
             var own = rows.Count > 0 ? rows : listed?.Where(IsNamedRow).ToList() ?? [];
+            // The row the catalog kept for the id, whichever source it came from.
+            var holder = catalog.FirstOrDefault(p => string.Equals(p.Id, entry.PackageId, StringComparison.Ordinal));
             if (rows.Count == 0 || rows.All(p => p.IsRefused))
                 if (listedElsewhere.Contains(entry.PackageId))
                     continue;
@@ -2102,12 +2116,15 @@ public sealed class InstanceAutoRegistrationService(
                 logger.LogWarning(NamedEntrySourceNotListedTemplate, entry.ToString(), entry.Source);
             else if (own.Count > 0 && own.All(p => p.IsRefused) && own[0].Refusal is { } refusal)
             {
-                logger.LogError(NamedEntryRefusedByPlanTemplate,
-                    entry.ToString(), refusal.PackageId, refusal.RequiredTier, refusal.InstancePlan);
+                if (holder is { IsRefused: false })
+                    logger.LogError(NamedEntryRefusedButOfferedElsewhereTemplate, entry.ToString(),
+                        refusal.RequiredTier, refusal.InstancePlan, holder.Source ?? "(unnamed)");
+                else
+                    logger.LogError(NamedEntryRefusedByPlanTemplate,
+                        entry.ToString(), refusal.PackageId, refusal.RequiredTier, refusal.InstancePlan);
                 reported.Add(entry);
             }
-            else if (rows.Count == 0 && own.Count > 0
-                     && catalog.FirstOrDefault(p => string.Equals(p.Id, entry.PackageId, StringComparison.Ordinal)) is { } winner)
+            else if (rows.Count == 0 && own.Count > 0 && holder is { } winner)
             {
                 var winnerSource = winner.Source ?? "(unnamed)";
                 if (winner.Refusal is { } winnerRefusal)
