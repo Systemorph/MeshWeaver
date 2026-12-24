@@ -85,6 +85,26 @@ What it could do is move a Space **backwards**. Builds finish out of order. A gr
 A, finishing after a push of B had already landed, would import A over B. The Space would then stay
 on A if B's build went red.
 
+### A late delivery never takes a Space back
+
+A delivery says when a push happened, not when it arrives. A stored or redelivered one can arrive
+days late, and until 2026-12-24 it was imported at its own commit: the Space went back to that tree
+and stayed there until the next reconcile, once for every late delivery. `TriggerSyncOnPush` now
+compares the pushed commit with the one each source last attempted:
+
+| The pushed commit | What happens |
+|---|---|
+| contains the source's commit, or the source holds none yet | imported, as pushed |
+| is contained in the source's commit | skipped, and the log says it is older |
+| cannot be ordered: a force push, a diverged history, a source whose configuration changed since its last attempt, a comparison that failed | the branch's **current head** is imported instead, for every source of that repository and branch |
+
+- **A revert passes.** It is a new commit on top, so it contains what the Space holds.
+- **A force push back to an older commit is followed**, because that commit is then the branch's head.
+  A late one is not: the branch has moved on.
+- **If the head cannot be resolved, nothing is imported.** The reconcile below asks again.
+- **Only pushes are judged.** An import that names a commit (a sealed or proven one, or a person's
+  choice) may still go back.
+
 ### The lost-delivery reconcile
 
 GitHub does not redeliver a failed webhook by itself. A push whose delivery never reached the
@@ -129,9 +149,10 @@ module**, where the damage would be. It is not per repository.
 - **Non-code content has no compile step.** A broken Markdown page or a malformed JSON node is
   imported as it is. A refusal that is a verdict about the bytes is recorded and not re-attempted
   at the same commit (#3945).
-- **Out-of-order push deliveries can still move a Space backwards.** If GitHub delivers B's push
-  before A's, A lands last. The next push or reconcile pass brings the Space to the head, so the
-  window is bounded by the reconcile interval. Nothing compares ancestry before importing.
+- **Two imports in flight at once can still finish out of order.** The order of a push is judged
+  against what the source has recorded, and an import that is still running has recorded nothing yet.
+  The next push or reconcile pass brings the Space to the head, so the window is bounded by the
+  reconcile interval.
 - **Replicas each run the reconcile.** Two replicas can find the same source behind in the same
   minute and both import it. The import holds the Space's root while it writes (#3510), and the
   second import then finds the source already at the commit. This duplication is not prevented, it
@@ -222,6 +243,9 @@ runs** (the build record the plugin catalog consumes), and **Issues** / **Issue 
   - a green build records and does not import, while a push at the same sha does;
   - a lost delivery is caught by `ReconcileBranches`, and a settled source is not fetched again;
   - an incompatible module is declined while its sibling syncs.
+- `APushNeverTakesASpaceBackTest` covers the order of deliveries: a late push, a push on top, a
+  diverged history, a failed comparison, force pushes, an unresolvable head, a Space moved to another
+  branch, and an import at a named older commit.
 - `StaticRepoImporterSyncModeTest` and `ARuntimeNodeSurvivesAnImportTest` cover the prune. In the
   second, a runtime node survives a `FullReplace` import that prunes the retired source node (the
   positive control).
