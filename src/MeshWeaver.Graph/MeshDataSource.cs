@@ -561,10 +561,13 @@ public static class MeshDataSourceExtensions
     /// connect timeout — used to leave its state marked as saved while the row stayed behind: a
     /// recycle then reloaded the older row and the change was silently gone (the in-RAM state was
     /// the only copy). A failure now un-marks that save, so the state reads as unsaved again and is
-    /// durably re-attempted by the next sampled save or, at the latest, by the dispose flush — which
-    /// first waits for this write to SETTLE, so a failure that lands after teardown began is still
-    /// re-attempted. Not a retry loop: one re-attempt per later save or teardown, and a failure of
-    /// that re-attempt surfaces as a dispose-action fault.</para>
+    /// re-attempted by the next sampled save, by a paced retry
+    /// (<see cref="PendingOwnSave.ScheduleFailedSaveRetry"/>) or, at the latest, by the dispose flush —
+    /// which first waits for this write to SETTLE, so a failure that lands after teardown began is still
+    /// re-attempted. 🚨 The paced retry is what saves a QUIET node (#9040): a node that reached its last
+    /// state has no next save, and while anything keeps addressing its hub there is no dispose either, so
+    /// one store timeout left the row behind and every query answered the older state. The retry is
+    /// bounded, its pauses grow, and its exhaustion is said in the Error line.</para>
     /// <para>🚨 <b>ONE WRITE AT A TIME, IN ORDER.</b> Every own write — and the dispose flush — is
     /// queued on <see cref="PendingOwnSave.Enqueue"/>, so a write starts only once the previous one
     /// has terminated. Without it an older write still in flight (the file-system adapter's pool runs
@@ -621,19 +624,30 @@ public static class MeshDataSourceExtensions
                     // pending (un-marked below) and is re-attempted — see the summary. A refusal by an
                     // in-flight deletion is the guard doing its job, and is logged lower — see
                     // SaveFailureLevel.
-                    var reattempted = pending is not null
-                        && (ex is SubtreeDeletionInFlightException && sealRegistry is not null
+                    var sealRefused = ex is SubtreeDeletionInFlightException;
+                    var reattempted = false;
+                    TimeSpan? retryIn = null;
+                    if (pending is not null)
+                    {
+                        if (!sealRefused)
+                        {
+                            // A store fault is retried on its own, paced.
+                            reattempted = pending.MarkWriteFailed(sampled);
+                            if (reattempted)
+                                retryIn = pending.ScheduleFailedSaveRetry(sampled);
+                        }
+                        else if (sealRegistry is not null)
                             // A delete seal's row guard refused it (#6856): pending again, and if
                             // the seal already lifted the sampler is nudged to post it.
-                            ? OnSealRefusedSave(pending, sampled, () => SealStillHolds(sealRegistry, node.Path))
-                            : pending.MarkWriteFailed(sampled));
+                            reattempted = OnSealRefusedSave(pending, sampled, () => SealStillHolds(sealRegistry, node.Path));
+                        else
+                            // No registry here to say when the seal lifts: pending, never timed.
+                            reattempted = pending.MarkWriteFailed(sampled);
+                    }
                     logger?.Log(SaveFailureLevel(ex), ex,
                         "[SaveMeshNode] the store write of {Path} (version={Version}) FAILED — the state is "
                         + "not durable. {Disposition}",
-                        node.Path, node.Version,
-                        reattempted
-                            ? "It stays pending: the next save or the hub's dispose flush re-attempts it."
-                            : "A newer save of this node already superseded it.");
+                        node.Path, node.Version, FailedSaveDisposition(reattempted, sealRefused, retryIn));
                 })
             .Select(_ => Unit.Default);
         // 🚨 ONE store write per node at a time, in order. The write is queued behind the previous
@@ -918,6 +932,37 @@ public static class MeshDataSourceExtensions
                    > StorageIncarnation.Normalize(lastHeld.CreatedDate));
 
     /// <summary>
+    /// True when an entity-less notification only repeats what this hub already holds, so the own-node
+    /// re-read it would trigger is an echo before it starts (<see cref="IsSelfWriteEcho"/> would discard
+    /// its answer) and need not be issued.
+    ///
+    /// <para><b>Why.</b> PostgreSQL delivers a process's own NOTIFY back to it, and that notification
+    /// never carries the row. Without this test, EVERY write a live node hub made cost one extra
+    /// one-row read whose answer was thrown away — the store's one-row lane then carries a read per
+    /// write (#9672).</para>
+    ///
+    /// <para>Deliberately narrow; everything else re-reads as before. An update with no version hint is
+    /// unclassifiable. A <see cref="DataChangeKind.Created"/> may be a new incarnation that restarted the
+    /// version counter at exactly the version held (#9092), and the payload carries no creation date to
+    /// tell. The same goes for any notification on a hub whose own node is marked deleted. A version
+    /// other than the one held says the row moved, or that the mirror did. And while an earlier re-read
+    /// is still owed, the notification is that read's retry.</para>
+    /// </summary>
+    /// <param name="notification">The entity-less notification for this hub's own path.</param>
+    /// <param name="lastHeld">The own node this hub last held, or null before its first emission.</param>
+    /// <param name="ownNodeDeleted">Whether the hub's own node is marked deleted.</param>
+    /// <param name="reReadOwed">Whether an earlier trigger has not been answered by a read yet.</param>
+    /// <returns><c>true</c> to issue no re-read.</returns>
+    internal static bool IsNotifiedSelfWriteEcho(
+        DataChangeNotification notification, MeshNode? lastHeld, bool ownNodeDeleted, bool reReadOwed)
+        => !reReadOwed
+           && !ownNodeDeleted
+           && notification.Kind == DataChangeKind.Updated
+           && notification.Version is { } version
+           && lastHeld is not null
+           && version == lastHeld.Version;
+
+    /// <summary>
     /// Per-hub long-standing cache: holds the latest own MeshNode (kept fresh by a
     /// subscription to <c>workspace.GetMeshNodeStream()</c> at hub init) and the
     /// IsDeleted flag flipped by <c>IDataChangeNotifier</c>. Both fields
@@ -1056,7 +1101,13 @@ public static class MeshDataSourceExtensions
             .Do(pending.Track)
             .Select(_ => System.Reactive.Unit.Default)
             .MergeInline(nudges)
-            .MergeInline(pending.RefusalNudges);
+            .MergeInline(pending.RefusalNudges)
+            // The paced retry of a save the STORE failed (#9040). Its timer lives in this subscription, so
+            // it dies with the sampler, and a later failure replaces an earlier one's pending retry.
+            .MergeInline(pending.FailedSaveRetries
+                .Select(pause => Observable.Timer(pause, scheduler ?? FlowFree.Default))
+                .Switch()
+                .Select(_ => System.Reactive.Unit.Default));
         return (ticks is null ? triggers.SampleWhenPending(interval, scheduler) : triggers.Sample(ticks))
             .Select(_ => pending.TakeUnsaved())
             .Where(node => node is not null)
@@ -1163,6 +1214,22 @@ public static class MeshDataSourceExtensions
     internal static LogLevel SaveFailureLevel(Exception ex)
         => ex is SubtreeDeletionInFlightException ? LogLevel.Information : LogLevel.Error;
 
+    /// <summary>What happens next to a save the store did not take, for its log line.</summary>
+    /// <param name="reattempted">Whether the failed state is pending again.</param>
+    /// <param name="sealRefused">Whether an in-flight deletion refused it, rather than a store fault.</param>
+    /// <param name="retryIn">The pause before the paced retry, or null when none is scheduled.</param>
+    /// <returns>The sentence that ends the log line.</returns>
+    private static string FailedSaveDisposition(bool reattempted, bool sealRefused, TimeSpan? retryIn)
+    {
+        if (!reattempted)
+            return "A newer save of this node already superseded it.";
+        if (sealRefused)
+            return "It stays pending: the end of the deletion, the next save or the hub's dispose flush re-attempts it.";
+        if (retryIn is { } pause)
+            return $"It stays pending and is retried in {pause.TotalSeconds:0} s, unless a newer save goes first.";
+        return $"GAVE UP after {PendingOwnSave.MaxFailedSaveRetries} retries: it stays pending, and only the next save or the hub's dispose flush re-attempts it.";
+    }
+
     /// <summary>
     /// A save refused by a delete seal's row guard (#6856). It becomes pending again — and when the
     /// seal has ALREADY lifted (its abort nudge and sample tick ran before this refusal arrived, and
@@ -1187,6 +1254,24 @@ public static class MeshDataSourceExtensions
 
     private static bool SealStillHolds(RecentlyDeletedRegistry registry, string path)
         => registry.IsVersionGuardedDeletionInFlight(path) || registry.IsUnderActiveDeletion(path, out string? _);
+
+    /// <summary>
+    /// Makes a failed save due at the first instant of the hub's shutdown
+    /// (<see cref="PendingOwnSave.RetryFailedSaveNow"/>). A signal that faults leaves a failed save to the
+    /// dispose flush, which can come too late on a stopping silo, so that is logged.
+    /// </summary>
+    /// <param name="shuttingDown">The hub's shutdown signal.</param>
+    /// <param name="pending">The own-save tracker.</param>
+    /// <param name="logger">Resolved while the hub is alive; never the hub itself.</param>
+    /// <param name="path">The node's path, for the log line.</param>
+    /// <returns>The subscription to the signal.</returns>
+    internal static IDisposable RetryFailedSaveOnShutdown(
+        IObservable<Unit> shuttingDown, PendingOwnSave pending, ILogger? logger, string path)
+        => shuttingDown.Subscribe(
+            _ => pending.RetryFailedSaveNow(),
+            ex => logger?.LogWarning(ex,
+                "[SaveMeshNode] the shutdown signal of {Path} faulted: a failed save is no longer retried at once "
+                + "when the hub shuts down, only by its pause or the dispose flush", path));
 
     internal sealed class PendingOwnSave
     {
@@ -1251,6 +1336,74 @@ public static class MeshDataSourceExtensions
 
         /// <summary>The nudges <see cref="NudgeAfterRefusal"/> sends; merged into the sampler's triggers.</summary>
         public IObservable<Unit> RefusalNudges => _refusalNudges.AsObservable();
+
+        /// <summary>How many times one state's failed store write is retried on its own.</summary>
+        internal const int MaxFailedSaveRetries = 10;
+
+        /// <summary>The pause before retry <paramref name="retry"/> (1-based): 5 s, doubling, at most 5 min.</summary>
+        internal static TimeSpan FailedSaveRetryPause(int retry)
+            => TimeSpan.FromSeconds(Math.Min(300, 5 * Math.Pow(2, Math.Max(0, retry - 1))));
+
+        private readonly ISubject<TimeSpan> _failedSaveRetries = Subject.Synchronize(new Subject<TimeSpan>());
+        private readonly object retryGate = new();
+        private MeshNode? lastFailed;
+        private int failedRetries;
+        private bool shuttingDown;
+
+        /// <summary>The pauses <see cref="ScheduleFailedSaveRetry"/> asks for; the sampler waits them out and posts again.</summary>
+        public IObservable<TimeSpan> FailedSaveRetries => _failedSaveRetries.AsObservable();
+
+        /// <summary>
+        /// Asks the sampler to post the latest unsaved state again after a pause, because the STORE failed
+        /// the write of <paramref name="node"/> (#9040). A payload-free nudge like
+        /// <see cref="NudgeAfterRefusal"/>: the sampler stays the one poster and reads the newest state at
+        /// its tick, so a state saved meanwhile is not written again. The budget is per state — a newer
+        /// state starts afresh — and never resets while the same state keeps failing.
+        /// </summary>
+        /// <param name="node">The exact instance whose write failed, already un-marked.</param>
+        /// <returns>The pause — zero once the hub is shutting down — or null when this state's
+        /// <see cref="MaxFailedSaveRetries"/> are used up.</returns>
+        public TimeSpan? ScheduleFailedSaveRetry(MeshNode node)
+        {
+            TimeSpan pause;
+            lock (retryGate)
+            {
+                if (!ReferenceEquals(lastFailed, node))
+                {
+                    lastFailed = node;
+                    failedRetries = 0;
+                }
+
+                if (failedRetries >= MaxFailedSaveRetries)
+                    return null;
+                failedRetries++;
+                pause = shuttingDown ? TimeSpan.Zero : FailedSaveRetryPause(failedRetries);
+            }
+
+            _failedSaveRetries.OnNext(pause);
+            return pause;
+        }
+
+        /// <summary>
+        /// The hub starts shutting down: a state waiting out its retry pause is due NOW, and so is one whose
+        /// write fails from here on. 🚨 Neither the pause nor the dispose flush may decide this: the flush runs
+        /// only once the hub has finished quiescing, and a silo stop can dispose the write lanes before that
+        /// (MeshWeaver#9684) — the state was then refused, and lost with the pod. A retry without a pause still
+        /// counts against <see cref="MaxFailedSaveRetries"/>, so a store that stays down is not asked for ever;
+        /// the dispose flush stays the last attempt. A hub with no failed save is not nudged. Nothing waits for this.
+        /// </summary>
+        public void RetryFailedSaveNow()
+        {
+            lock (retryGate)
+            {
+                shuttingDown = true;
+                if (lastFailed is null)
+                    return;
+            }
+
+            if (TakeUnsaved() is not null)
+                _failedSaveRetries.OnNext(TimeSpan.Zero);
+        }
 
         /// <summary>
         /// The store write of <paramref name="node"/> FAILED: un-mark it, so the latest state reads
@@ -1805,6 +1958,10 @@ public static class MeshDataSourceExtensions
                 var saveSub = InstallPersistenceSampler(
                     ownStream, resumeNudges, cache, new WeakReference<IMessageHub>(hub), SaveSampleInterval, pending);
                 hub.RegisterForDisposal(saveSub);
+                // Captures the tracker only, never the hub (see InstallPersistenceSampler).
+                hub.RegisterForDisposal(RetryFailedSaveOnShutdown(hub.ShuttingDown, pending,
+                    hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("MeshWeaver.Graph.SaveMeshNodeHandler"),
+                    hub.Address.Path));
                 // 🚨 Final flush — the update-path twin of MeshNodeTypeSource's
                 // FlushPendingWrites dispose action (which covers creates/deletes). A write
                 // that commits and ACKS during the Quiescing window sits in the 200 ms Sample
@@ -1972,13 +2129,28 @@ public static class MeshDataSourceExtensions
         // ordering trap the synced-query pipelines document. An OnNext into a subject whose only
         // subscription is already disposed is a harmless no-op.
         var reReadTrigger = new System.Reactive.Subjects.Subject<Unit>();
+        // Triggers asked for, and how many of them a SUCCESSFUL read has answered. Unequal = a re-read is
+        // owed (pending, running or failed), and then no notification may be skipped as an echo: it is
+        // the retry the failure arm below promises.
+        long reReadsAsked = 0, reReadsAnswered = 0;
+        void TriggerReRead()
+        {
+            Interlocked.Increment(ref reReadsAsked);
+            reReadTrigger.OnNext(Unit.Default);
+        }
         // 🚨 THE coalescer (ReReadCoalescing): a storm on this path collapses to at most one read
         // per quiet window, the last trigger always reads, and reads are serialised — one at a
         // time, so a second burst can never interleave its adoption with the first's. The
         // process-wide StorageChangeFeedRelay coalesces through the SAME operator and window;
         // it once read ahead of it and 200 notifications cost 201 reads (#4139).
         var reReadSub = reReadTrigger
-            .CoalesceReReads(_ => storage.Read(ownPath, hub.JsonSerializerOptions)
+            .CoalesceReReads(_ => Observable.Defer(() =>
+                {
+                    // Taken as the read STARTS: it answers every trigger up to here and none after.
+                    var asked = Interlocked.Read(ref reReadsAsked);
+                    return storage.Read(ownPath, hub.JsonSerializerOptions)
+                        .Do(_ => Interlocked.Exchange(ref reReadsAnswered, asked));
+                })
                 .Catch((Exception ex) =>
                 {
                     // Surfaced, not swallowed: without this the coalescer's serialised queue would
@@ -2029,8 +2201,13 @@ public static class MeshDataSourceExtensions
                         AdoptDurable(newNode);
                         return;
                     }
+                    // Entity-less, but it names the version this hub already holds: the feed's echo of
+                    // our own write. The re-read's answer would be discarded, so it is not issued.
+                    if (IsNotifiedSelfWriteEcho(notification, lastSelfWrite.Value, cache.IsDeleted,
+                            Interlocked.Read(ref reReadsAnswered) != Interlocked.Read(ref reReadsAsked)))
+                        return;
                     // Entity-less ⇒ the durable CROSS-PROCESS feed. Trigger the coalesced re-read.
-                    reReadTrigger.OnNext(Unit.Default);
+                    TriggerReRead();
                     return;
             }
         });
@@ -2045,7 +2222,7 @@ public static class MeshDataSourceExtensions
         // notification path: the delete itself reaches this hub as a lifecycle request
         // (HandleDeleteNodeRequest's fan-out), not through the feed.
         var gapSub = storage.ChangeFeedGaps.Subscribe(
-            _ => reReadTrigger.OnNext(Unit.Default),
+            _ => TriggerReRead(),
             ex => TryLogWarning(hub, ex,
                 "Change-feed gap subscription faulted on {Hub} — a later gap will not re-read this "
                 + "node", hub.Address));

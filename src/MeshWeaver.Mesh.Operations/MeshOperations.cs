@@ -1471,7 +1471,8 @@ public partial class MeshOperations
     /// </summary>
     /// <param name="query">The GitHub-style query string (e.g. <c>nodeType:Agent name:*sales*</c>).</param>
     /// <param name="basePath">Optional path to search UNDER; <c>null</c> means the query must anchor or declare itself.</param>
-    /// <param name="limit">Maximum number of results, clamped to 1..200 (default 50).</param>
+    /// <param name="limit">Maximum number of results, clamped to 1..200 (default 50). A smaller
+    /// <c>limit:N</c> in <paramref name="query"/> applies instead (MeshWeaver.Plugins#8497).</param>
     /// <returns>A cold observable emitting the JSON results envelope or an <c>"Error: …"</c> string.</returns>
     public IObservable<string> Search(string query, string? basePath = null, int limit = 50)
     {
@@ -1566,6 +1567,8 @@ public partial class MeshOperations
                 + $"{ParsedQuery.CrossPartitionQualifier}) if spanning every readable partition is what this read means.");
         }
 
+        limit = SmallerLimit(parsed, limit);
+
         // Snapshot semantics: Take(1) on Query gives us the Initial change
         // containing every match for this query in one batch — no async enumeration,
         // no FromAsync bridge. ONE row past the limit is asked for, so `truncated` is a
@@ -1612,7 +1615,7 @@ public partial class MeshOperations
                 };
                 if (truncated)
                     payload["hint"] =
-                        "Result set hit the limit — there may be more matches. Narrow the query (namespace:/nodeType:/name:) or raise 'limit' (max 200).";
+                        "Result set hit the limit — there may be more matches. Narrow the query (namespace:/nodeType:/name:) or raise the limit (max 200): the smaller of the 'limit' parameter and a limit:N in the query applies.";
                 if (change.Degradations is { Count: > 0 })
                     payload["degradedHint"] =
                         "Every match is counted, but found by a weaker method (coverage.degraded) — e.g. word "
@@ -1638,6 +1641,15 @@ public partial class MeshOperations
                 return Observable.Return($"Error: {ex.Message}");
             });
     }
+
+    /// <summary>
+    /// The smaller of the limit written in the query text and the operation's own parameter. The
+    /// request's Limit overrides a <c>limit:N</c> in the text, so the text's limit has to be applied
+    /// before the request is built or it is dropped without a word (MeshWeaver.Plugins#8497).
+    /// <c>limit:all</c> and anything that is not a positive number bound nothing.
+    /// </summary>
+    private static int SmallerLimit(ParsedQuery query, int parameter)
+        => query.Limit is { } stated and > 0 ? Math.Min(stated, parameter) : parameter;
 
     /// <summary>
     /// The search tool's answer when the query fan-in gave up waiting for a store provider's Initial
@@ -1892,7 +1904,8 @@ public partial class MeshOperations
     /// yields the Initial batch, exactly like <see cref="Search"/>.
     /// </summary>
     /// <param name="query">Mesh query string (same syntax as <see cref="Search"/>).</param>
-    /// <param name="limit">Maximum rows (clamped 1–200).</param>
+    /// <param name="limit">Maximum rows (clamped 1–200). A smaller <c>limit:N</c> in
+    /// <paramref name="query"/> applies instead, as in <see cref="Search"/>.</param>
     /// <returns>A cold observable emitting <c>{"count":N,"results":[MeshNode…]}</c> or an
     /// <c>"Error: …"</c> sentinel.</returns>
     public IObservable<string> QueryNodes(string query, int limit = 50)
@@ -1901,7 +1914,7 @@ public partial class MeshOperations
         // the notification bell) — Information would ship a line per keystroke to Loki.
         logger.LogDebug("QueryNodes called with query={Query}, limit={Limit}", query, limit);
 
-        limit = Math.Clamp(limit, 1, 200);
+        limit = SmallerLimit(new QueryParser().Parse(query), Math.Clamp(limit, 1, 200));
 
         return mesh.Query<MeshNode>(new MeshQueryRequest { Query = query, Limit = limit })
             .Take(1)

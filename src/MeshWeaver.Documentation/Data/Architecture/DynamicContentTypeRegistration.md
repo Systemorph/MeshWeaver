@@ -396,6 +396,22 @@ patches a record of a type it does not compile reads the record first, which doe
 **Acceptance on a portal:** after the roll that carries this, `|~ "NOT registered in this \\(receiving\\) hub"`
 over a pod's first minute drops from about 90 lines to the types the pass could not register.
 
+## Two packages may use the same record name
+
+A content record's `$type` is its bare CLR name, which is unique only inside its own package. When two
+installed packages declare the same name, `MeshContentTypeRegistry` stops resolving that name and logs
+it once (*"Content type discriminator … is claimed by two different declarations"*). **That line is no
+fault by itself and calls for no rename.** A mesh node's content is typed by the node's own NodeType
+(`TryRecoverForNodeType`), which is unique, so each package's nodes resolve to that package's record.
+
+- **Do not rename a published content record to silence it.** Stored nodes, including copies in
+  people's own spaces, keep the old `$type`, and there is no alias for a retired name.
+- **What stays untyped** is a payload read without its node: a message, or a value nested in another
+  record. Read it with `ContentAs<T>`, which names the type itself.
+
+Pinned by `MeshContentTypeRegistryTest.TryRecoverForNodeType_ResolvesBothClaimantsOfAContestedName` and
+`OverviewUnresolvedContentTypeTest`.
+
 ## A read never waits for the pass
 
 The window above stops the warning from claiming a verdict too early. It does not change what the

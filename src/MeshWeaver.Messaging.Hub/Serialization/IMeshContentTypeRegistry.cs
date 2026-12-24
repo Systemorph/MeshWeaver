@@ -320,8 +320,8 @@ public interface IMeshContentTypeRegistry
 /// held as a DI singleton for the process lifetime.
 /// </summary>
 /// <param name="logger">Names an ambiguous discriminator once, with both declarations — the only
-/// place the collision is visible, and the one thing an operator needs to fix it (rename one of the
-/// two content records).</param>
+/// place the collision is visible. It is a fact to know when a payload read WITHOUT its node stays
+/// untyped, not an instruction to rename: a node's content resolves by its NodeType.</param>
 public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? logger = null)
     : IMeshContentTypeRegistry
 {
@@ -760,11 +760,12 @@ public sealed class MeshContentTypeRegistry(ILogger<MeshContentTypeRegistry>? lo
             return;
         logger.LogWarning(
             "Content type discriminator '{Discriminator}' is claimed by two different declarations "
-            + "({First} and {Second}) — it can no longer be resolved by name, and content carrying it "
-            + "stays an untyped JsonElement on any hub that has not registered the type itself. "
-            + "Answering with one of the two would deserialise one package's content into the other's "
-            + "record (members dropped, foreign defaults materialised) and the winner would depend on "
-            + "compile order. Rename one of the two content records to make the name unique.",
+            + "({First} and {Second}) — it is no longer resolved by NAME, because answering with one of "
+            + "the two would deserialise one package's content into the other's record. This is no fault "
+            + "by itself: a mesh node's content is typed by the node's own NodeType, which is unique, so "
+            + "both packages keep working and nothing has to be renamed. Only a payload read without its "
+            + "node (a message, a nested value) stays an untyped JsonElement on a hub that has not "
+            + "registered the type itself; read it with ContentAs<T>.",
             discriminator, first, second);
     }
 

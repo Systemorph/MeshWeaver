@@ -388,23 +388,7 @@ public static class MeshNodeBindingExtensions
         var pointer = Combine(subPath, reference.Pointer);
 
         hub.GetMeshNodeStream(nodePath)
-            .Update(node =>
-            {
-                if (bindContent)
-                {
-                    var content = ToJsonObject(node.Content, options) ?? new JsonObject();
-                    SetField(content, pointer, valueNode, options.PropertyNamingPolicy, ContentRootType(hub, node));
-                    return node with { Content = JsonSerializer.Deserialize<object>(content.ToJsonString(), options) };
-                }
-
-                // Whole-node mode: top-level node fields (Name/Description/Icon/Category/Order) plus
-                // an optional nested content/… path. Round-trip the node through JSON, patch the
-                // field, deserialize back — so an arbitrary form pointer maps onto the node's own
-                // JSON shape without the editor hand-mapping every property.
-                var nodeObj = JsonSerializer.SerializeToNode(node, options) as JsonObject ?? new JsonObject();
-                SetField(nodeObj, pointer, valueNode, options.PropertyNamingPolicy, typeof(MeshNode));
-                return JsonSerializer.Deserialize<MeshNode>(nodeObj.ToJsonString(), options) ?? node;
-            })
+            .Update(node => WithField(hub, node, bindContent, pointer, valueNode))
             .Subscribe(
                 _ => { },
                 ex =>
@@ -415,6 +399,44 @@ public static class MeshNodeBindingExtensions
                     // a swallowed combobox/selection write is the silent "screen disappears on select".
                     onError?.Invoke(ex);
                 });
+    }
+
+    /// <summary>
+    /// Changes the field at <paramref name="reference"/> from the value the node holds when the write is
+    /// applied, so an edit of a list (add one, remove one) never puts back what somebody else changed
+    /// meanwhile. <paramref name="change"/> returning null leaves the node as it is. Cold; a refusal is
+    /// the observable's error.
+    /// </summary>
+    internal static IObservable<MeshNode> Update(
+        IMessageHub hub, string nodePath, bool bindContent, string? subPath,
+        JsonPointerReference reference, Func<JsonElement?, JsonNode?> change)
+    {
+        var pointer = Combine(subPath, reference.Pointer);
+        return hub.GetMeshNodeStream(nodePath).Update(node =>
+            change(EvaluateField(BindingRoot(node, bindContent, hub.JsonSerializerOptions), pointer)) is { } value
+                ? WithField(hub, node, bindContent, pointer, value)
+                : node);
+    }
+
+    /// <summary><paramref name="node"/> with the field at <paramref name="pointer"/> set, everything else preserved.</summary>
+    private static MeshNode WithField(
+        IMessageHub hub, MeshNode node, bool bindContent, string pointer, JsonNode? value)
+    {
+        var options = hub.JsonSerializerOptions;
+        if (bindContent)
+        {
+            var content = ToJsonObject(node.Content, options) ?? new JsonObject();
+            SetField(content, pointer, value, options.PropertyNamingPolicy, ContentRootType(hub, node));
+            return node with { Content = JsonSerializer.Deserialize<object>(content.ToJsonString(), options) };
+        }
+
+        // Whole-node mode: top-level node fields (Name/Description/Icon/Category/Order) plus
+        // an optional nested content/… path. Round-trip the node through JSON, patch the
+        // field, deserialize back — so an arbitrary form pointer maps onto the node's own
+        // JSON shape without the editor hand-mapping every property.
+        var nodeObj = JsonSerializer.SerializeToNode(node, options) as JsonObject ?? new JsonObject();
+        SetField(nodeObj, pointer, value, options.PropertyNamingPolicy, typeof(MeshNode));
+        return JsonSerializer.Deserialize<MeshNode>(nodeObj.ToJsonString(), options) ?? node;
     }
 
     /// <summary>

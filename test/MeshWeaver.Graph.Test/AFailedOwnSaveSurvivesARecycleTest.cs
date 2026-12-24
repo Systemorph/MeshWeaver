@@ -63,14 +63,9 @@ public class AFailedOwnSaveSurvivesARecycleTest(ITestOutputHelper output) : Mono
             .Where(n => TextOf(n) == text)
             .Should().Within(60.Seconds()).Emit(because, cancellationToken: TestContext.Current.CancellationToken);
 
-    /// <summary>
-    /// Creates a page, waits until its row is durable and its hub is live, then changes it through the
-    /// OWNER's own data change (the sampler route, not a patch's post-commit flush), optionally with
-    /// the store armed to fail that save once, and recycles the hub.
-    /// </summary>
-    private async Task<string> ChangeThenRecycle(bool failTheSave)
+    /// <summary>Creates a page, waits until its row is durable, and returns it with its live hub.</summary>
+    private async Task<(string Path, IMessageHub Hub)> LivePage(CancellationToken ct)
     {
-        var ct = TestContext.Current.CancellationToken;
         var id = NewId();
         var path = $"{TestPartition}/{id}";
         var meshService = Mesh.ServiceProvider.GetRequiredService<IMeshService>();
@@ -89,6 +84,18 @@ public class AFailedOwnSaveSurvivesARecycleTest(ITestOutputHelper output) : Mono
             .Should().Within(60.Seconds()).Emit("the node's hub serves the created state", cancellationToken: ct);
         var before = Mesh.GetHostedHub(new Address(path), HostedHubCreation.Never);
         before.Should().NotBeNull("the node's hub is activated before the change");
+        return (path, before!);
+    }
+
+    /// <summary>
+    /// Creates a page, waits until its row is durable and its hub is live, then changes it through the
+    /// OWNER's own data change (the sampler route, not a patch's post-commit flush), optionally with
+    /// the store armed to fail that save once, and recycles the hub.
+    /// </summary>
+    private async Task<string> ChangeThenRecycle(bool failTheSave)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (path, before) = await LivePage(ct);
 
         // ONE write of the path fails, then the switch releases itself: every later write — the
         // re-attempt — goes through. The reservation is atomic, so two racing writes cannot both fail.
@@ -100,7 +107,7 @@ public class AFailedOwnSaveSurvivesARecycleTest(ITestOutputHelper output) : Mono
 
         // The change is the OWNER's own write — the route the persistence sampler persists (a
         // client's patch is written by the post-commit flush instead, which answers its caller).
-        await before!.GetWorkspace().GetMeshNodeStream()
+        await before.GetWorkspace().GetMeshNodeStream()
             .Update(n => n with { Content = new MarkdownContent { Content = "v2" } })
             .Take(1).Should().Within(60.Seconds()).Emit("the owner commits its own change", cancellationToken: ct);
         await Mesh.GetWorkspace().GetMeshNodeStream(path)
@@ -144,6 +151,33 @@ public class AFailedOwnSaveSurvivesARecycleTest(ITestOutputHelper output) : Mono
             .Where(n => n is not null && TextOf(n) == "v2")
             .Should().Within(60.Seconds()).Emit("the re-activated hub serves the change, not the older row",
                 cancellationToken: TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>
+    /// 🚨 THE QUIET NODE (#9040). The store fails the own save once and then NOTHING else happens: no
+    /// further change, no recycle. The state must still reach the durable row. Before the fix only "the
+    /// next save or the dispose flush" re-attempted it, so a node that had just reached its LAST state — a
+    /// finished queue job on control, 2026-12-24 — stayed behind in the store, and every query kept
+    /// answering the older state.
+    /// </summary>
+    [Fact(Timeout = 240000)]
+    public async Task AFailedOwnSave_OfANodeThatNeverChangesAgain_StillReachesTheStore()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (path, hub) = await LivePage(ct);
+        var fault = Injector.FailOperations(path, StorageLegs.Write,
+            p => new InvalidOperationException($"injected store failure for {p} (quiet node)"), times: 1);
+
+        await hub.GetWorkspace().GetMeshNodeStream()
+            .Update(n => n with { Content = new MarkdownContent { Content = "v2" } })
+            .Take(1).Should().Within(60.Seconds()).Emit("the owner commits its last change", cancellationToken: ct);
+        await fault.Arrivals.Should().Within(60.Seconds())
+            .Emit("the sampled save reached the store and was failed once", cancellationToken: ct);
+
+        await DurableRowCarries(path, "v2",
+            "a failed save is retried on its own — nothing else will ever save a node that no longer changes");
+        Mesh.GetHostedHub(new Address(path), HostedHubCreation.Never)
+            .Should().BeSameAs(hub, "the same activation persisted it, so no dispose flush did");
     }
 
     /// <summary>

@@ -204,12 +204,16 @@ public static class EditorExtensions
     private static EditorControl EditObservable<T>(
         IServiceProvider serviceProvider, IObservable<T> observable, string? id, string? viewerLocale)
     {
+        // The form's data id is allocated HERE, before the form is built: Bind would otherwise allocate it
+        // afterwards, and a [MeshNodeCollection] field (it reads and writes the whole edited object at this id)
+        // could not be dispatched to it (#9327).
+        var dataId = id ?? Guid.NewGuid().AsString();
         Func<EditorControl, PropertyInfo, EditorControl> map =
-            (editor, property) => serviceProvider.MapToSkinnedControl<EditorControl, EditorSkin>(editor, property, viewerLocale);
+            (editor, property) => serviceProvider.MapToSkinnedControl<EditorControl, EditorSkin>(editor, property, viewerLocale, dataId);
         return observable.Bind(_ =>
                 typeof(T).GetProperties()
                     .Aggregate(new EditorControl() { Style = "width: 100%;" }, map),
-            id!);
+            dataId);
     }
     /// <summary>
     /// Primary type-based implementation: renders an auto-generated editor for <paramref name="type"/>
@@ -225,7 +229,7 @@ public static class EditorExtensions
     private static EditorControl EditType(IServiceProvider serviceProvider, Type type, string id, string? viewerLocale)
         => type.GetProperties()
                     .Aggregate(new EditorControl(),
-                        (editor, property) => serviceProvider.MapToSkinnedControl<EditorControl, EditorSkin>(editor, property, viewerLocale)) with
+                        (editor, property) => serviceProvider.MapToSkinnedControl<EditorControl, EditorSkin>(editor, property, viewerLocale, id)) with
         { DataContext = LayoutAreaReference.GetDataPointer(id), Style = "width: 100%;" };
 
 
@@ -469,11 +473,24 @@ public static class EditorExtensions
         this IServiceProvider serviceProvider,
         IObservable<T> observable,
         string id)
-        => observable.Bind(_ =>
+        => ToolbarObservable(serviceProvider, observable, id);
+
+    /// <summary>
+    /// The one body of the observable-bound toolbar. Its data id is allocated HERE, before its fields are
+    /// built: Bind would otherwise allocate it afterwards (the overloads handed no id pass null), and a
+    /// [MeshNodeCollection] field reads and writes the whole edited object at this id, so it could not be
+    /// dispatched to it (#9327) - the same order EditObservable keeps for the form.
+    /// </summary>
+    private static ToolbarControl ToolbarObservable<T>(
+        IServiceProvider serviceProvider, IObservable<T> observable, string? id)
+    {
+        var dataId = id ?? Guid.NewGuid().AsString();
+        return observable.Bind(_ =>
                 typeof(T).GetProperties()
                     .Aggregate(new ToolbarControl(),
-                        serviceProvider.MapToControl),
-            id);
+                        (toolbar, property) => serviceProvider.MapToUnskinnedControl(toolbar, property, dataId)),
+            dataId);
+    }
 
 
     /// <summary>
@@ -529,6 +546,20 @@ public static class EditorExtensions
         this IServiceProvider serviceProvider,
         T editor,
         PropertyInfo propertyInfo)
+    where T : ContainerControl<T>
+        => serviceProvider.MapToUnskinnedControl(editor, propertyInfo, dataId: null);
+
+    /// <summary>
+    /// The unskinned field builder, with the data id of the form it builds for when the caller knows it
+    /// (#9327). A [MeshNodeCollection] list is rendered only with that id, as the collection section reads
+    /// and writes the whole edited object there: the toolbar passes it; the public MapToControl hands none,
+    /// so a caller of it still gets no field for such a list.
+    /// </summary>
+    private static T MapToUnskinnedControl<T>(
+        this IServiceProvider serviceProvider,
+        T editor,
+        PropertyInfo propertyInfo,
+        string? dataId)
     where T : ContainerControl<T>
     {
         var label = propertyInfo.GetEditorLabel(AmbientViewerLocale(serviceProvider));
@@ -592,6 +623,16 @@ public static class EditorExtensions
         if (propertyInfo.PropertyType == typeof(bool) || propertyInfo.PropertyType == typeof(bool?))
             return editor.WithView((host, _) => RenderControl(host, typeof(CheckBoxControl), propertyInfo, label, jsonPointerReference));
 
+        // #9327: a list declared [MeshNodeCollection] is the collection section (its caption, the items and the
+        // add button), the renderer the node content editor uses. It reads and writes the WHOLE edited object at
+        // the form's one /data id, so it needs that id: the toolbar allocates it before dispatching and passes it;
+        // the public MapToControl<T> is handed none and still leaves the property out. No property skin paints a
+        // caption on this path, so the section paints its own.
+        if (propertyInfo.GetCustomAttribute<MeshNodeCollectionAttribute>() != null && dataId is { } formDataId)
+        {
+            return editor.WithView((host, _) => BuildCollectionSection(host, propertyInfo, formDataId, AllowsEditing(propertyInfo)));
+        }
+
         // TODO V10: Need so see if we can at least return some readonly display (20.09.2024, Roland Bürgi)
         return editor;
 
@@ -623,7 +664,8 @@ public static class EditorExtensions
         this IServiceProvider serviceProvider,
         T editor,
         PropertyInfo propertyInfo,
-        string? viewerLocale)
+        string? viewerLocale,
+        string? dataId = null)
         where T : ContainerControlWithItemSkin<T, TSkin, PropertySkin>
         where TSkin : Skin<TSkin>
     {
@@ -728,6 +770,16 @@ public static class EditorExtensions
             return editor.WithView(Described((host, _) => RenderControl(host, typeof(DateTimeControl), propertyInfo, label, jsonPointerReference)), skinConfiguration);
         if (propertyInfo.PropertyType == typeof(bool) || propertyInfo.PropertyType == typeof(bool?))
             return editor.WithView(Described((host, _) => RenderControl(host, typeof(CheckBoxControl), propertyInfo, label, jsonPointerReference)), skinConfiguration);
+
+        // #9327: a list declared [MeshNodeCollection] is the collection section (the items and the add button),
+        // the renderer the node content editor uses. It reads and writes the WHOLE edited object at the form's
+        // one /data id, so it needs that id: the forms that allocate it before dispatching (EditObservable,
+        // EditType) pass it; the public MapToControl<T, TSkin> is handed none and still leaves the property out.
+        // The property skin paints the caption, so the section does not paint it a second time.
+        if (propertyInfo.GetCustomAttribute<MeshNodeCollectionAttribute>() != null && dataId is { } formDataId)
+        {
+            return editor.WithView(Described((host, _) => BuildCollectionSection(host, propertyInfo, formDataId, AllowsEditing(propertyInfo), showCaption: false)), skinConfiguration);
+        }
 
         // TODO V10: Need so see if we can at least return some readonly display (20.09.2024, Roland Bürgi)
         return editor;
@@ -1134,14 +1186,12 @@ public static class EditorExtensions
             .StartWithInline(!isToggleable) // matches the seed at line above; read-only when toggleable
             .DistinctUntilChanged();
 
-        var isEditable = canEdit &&
-                         property.GetCustomAttribute<EditableAttribute>()?.AllowEdit != false &&
-                         !property.HasAttribute<KeyAttribute>();
+        var isEditable = canEdit && AllowsEditing(property);
 
         // Handle MeshNodeCollectionAttribute - full width inline collection view
         if (property.GetCustomAttribute<MeshNodeCollectionAttribute>() != null)
         {
-            return BuildCollectionSection(host, property, dataId, isEditable);
+            return BuildCollectionSection(host, property, dataId, isEditable, boundDataContext: boundDataContext);
         }
 
         // Handle markdown properties - full width with Done button
@@ -1210,6 +1260,14 @@ public static class EditorExtensions
     /// </summary>
     private static string AmbientViewerLocale(IServiceProvider serviceProvider)
         => serviceProvider.GetService<AccessService>().ViewerLocale();
+
+    /// <summary>
+    /// Whether the property's own declaration lets it be edited: no <c>[Editable(false)]</c>, no
+    /// <c>[Key]</c>. One rule for the node content editor, the Edit macro and the toolbar (#9327).
+    /// </summary>
+    private static bool AllowsEditing(PropertyInfo property)
+        => property.GetCustomAttribute<EditableAttribute>()?.AllowEdit != false
+           && !property.HasAttribute<KeyAttribute>();
 
     private static string GetToggleableDisplayName(PropertyInfo property, LayoutAreaHost host)
     {
@@ -1890,23 +1948,25 @@ public static class EditorExtensions
     /// <param name="property">The collection property to render.</param>
     /// <param name="dataId">The data ID used for data binding.</param>
     /// <param name="isEditable">Whether delete and add controls are shown.</param>
+    /// <param name="showCaption">Whether the section paints its own caption; false where a property skin already paints it.</param>
+    /// <param name="boundDataContext">When supplied, the items are read from and written to this bound node, never to <c>/data</c>.</param>
     private static UiControl BuildCollectionSection(
         LayoutAreaHost host,
         PropertyInfo property,
         string dataId,
-        bool isEditable)
+        bool isEditable,
+        bool showCaption = true,
+        string? boundDataContext = null)
     {
-        var propName = property.Name.ToCamelCase()!;
-        var displayName = GetToggleableDisplayName(property, host);
-
+        var field = new CollectionField(dataId, property.Name.ToCamelCase()!, boundDataContext);
         var stack = Controls.Stack
             .WithWidth("100%")
-            .WithStyle("margin-top: 16px;")
-            .WithView(Controls.Label(displayName)
-                .WithStyle("font-weight: 600; color: var(--neutral-foreground-hint); font-size: 0.875rem; margin-bottom: 8px;"))
-            .WithView((h, _) =>
-                h.Stream.GetDataStream<JsonElement>(dataId)
-                    .Select(data => BuildCollectionChips(h, data, propName, dataId, isEditable)));
+            .WithStyle("margin-top: 16px;");
+        if (showCaption)
+            stack = stack.WithView(Controls.Label(GetToggleableDisplayName(property, host))
+                .WithStyle("font-weight: 600; color: var(--neutral-foreground-hint); font-size: 0.875rem; margin-bottom: 8px;"));
+        stack = stack.WithView((h, _) =>
+            field.Observe(h).Select(items => BuildCollectionChips(h, items, field, isEditable)));
 
         // Add "+" button when editable
         if (isEditable)
@@ -1919,7 +1979,7 @@ public static class EditorExtensions
                     .WithStyle("align-self: flex-start; margin-top: 4px; font-size: 0.85rem;")
                     .WithClickAction(ctx =>
                     {
-                        ShowAddCollectionItemDialog(ctx, property, collectionAttr, dataId, propName);
+                        ShowAddCollectionItemDialog(ctx, property, collectionAttr, field);
                         return Task.CompletedTask;
                     }));
             }
@@ -1930,12 +1990,11 @@ public static class EditorExtensions
 
     private static UiControl BuildCollectionChips(
         LayoutAreaHost host,
-        JsonElement data,
-        string propName,
-        string dataId,
+        JsonElement? items,
+        CollectionField field,
         bool isEditable)
     {
-        if (!data.TryGetProperty(propName, out var arr) || arr.ValueKind != JsonValueKind.Array)
+        if (items is not { ValueKind: JsonValueKind.Array } arr)
             return Controls.Hint(host.Localize("ui.none"));
 
         var chipStack = Controls.Stack
@@ -1945,8 +2004,10 @@ public static class EditorExtensions
         var index = 0;
         foreach (var item in arr.EnumerateArray())
         {
-            var label = GetCollectionItemLabel(item);
-            var isDenied = item.TryGetProperty("denied", out var d) && d.GetBoolean();
+            var itemLabel = GetCollectionItemLabel(item);
+            var label = itemLabel ?? host.Localize("ui.empty");
+            var isDenied = item.ValueKind == JsonValueKind.Object
+                           && item.TryGetProperty("denied", out var d) && d.ValueKind == JsonValueKind.True;
             var capturedIndex = index;
 
             // A collection item is a neutral badge; a denied one is struck through.
@@ -1962,10 +2023,14 @@ public static class EditorExtensions
                     .WithStyle("display: inline-flex; align-items: center; gap: 0;")
                     .WithView(chip)
                     .WithView(Controls.Button("×")
+                        // The glyph is all a reader sees; the label is the button's tooltip and accessible name.
+                        // Naming the item also makes the button of another item a DIFFERENT control: an equal
+                        // one is not re-rendered and would keep the click of the item it replaced.
+                        .WithLabel($"{host.Localize("common.remove")}: {label}")
                         .WithAppearance(Appearance.Stealth)
                         .WithStyle("min-width: 18px; padding: 0 2px; height: 20px; font-size: 14px; line-height: 1;")
                         .WithReactiveClickAction(ctx =>
-                            RemoveCollectionItem(ctx.Host, dataId, propName, capturedIndex)));
+                            RemoveCollectionItem(ctx.Host, field, capturedIndex, itemLabel)));
                 chipStack = chipStack.WithView(chipRow);
             }
             else
@@ -1982,8 +2047,14 @@ public static class EditorExtensions
         return chipStack;
     }
 
-    private static string GetCollectionItemLabel(JsonElement item)
+    /// <summary>The text of a collection item: a bare node path is its own label; null when there is none.</summary>
+    private static string? GetCollectionItemLabel(JsonElement item)
     {
+        if (item.ValueKind == JsonValueKind.String)
+            return item.GetString() is { Length: > 0 } path ? path : null;
+        if (item.ValueKind != JsonValueKind.Object)
+            return null;
+
         // Try common property names for the display label
         foreach (var name in new[] { "role", "group", "name", "id", "value" })
         {
@@ -1994,34 +2065,72 @@ public static class EditorExtensions
                     return str;
             }
         }
-        // Don't show raw JSON — show a placeholder
-        return "(empty)";
+        // Don't show raw JSON — the caller shows a placeholder
+        return null;
     }
 
     /// <summary>
-    /// The chip's × click: reads the current data once, removes the item at
-    /// <paramref name="indexToRemove"/> and writes it back. Returned, never subscribed here — the
-    /// click owns the subscription, so a fault reaches the person as the click's refusal.
+    /// The list a collection section shows and edits: the bound node's own field when the form is bound to
+    /// a node, otherwise the property of the edited object at the form's <c>/data</c> id. On a node page
+    /// <c>/data</c> is only a one-way mirror of the node, so an edit written there never reached it (#10063).
     /// </summary>
-    private static IObservable<Unit> RemoveCollectionItem(LayoutAreaHost host, string dataId, string propName, int indexToRemove)
+    private sealed record CollectionField(string DataId, string PropName, string? BoundDataContext)
     {
-        // Read current data, remove item at index, write back
-        var current = host.Stream.GetDataStream<JsonElement>(dataId);
-        return current.Take(1).Do(data =>
-        {
-            if (!data.TryGetProperty(propName, out var arr) || arr.ValueKind != JsonValueKind.Array)
-                return;
+        public IObservable<JsonElement?> Observe(LayoutAreaHost host)
+            => BoundDataContext is null
+                ? host.Stream.GetDataStream<JsonElement>(DataId)
+                    .Select(data => data.TryGetProperty(PropName, out var items) ? items : (JsonElement?)null)
+                : NodeFields(host).Observe(host.Hub, BoundDataContext, PropName);
 
-            var jsonObj = System.Text.Json.Nodes.JsonNode.Parse(data.GetRawText())!.AsObject();
-            var jsonArr = jsonObj[propName]!.AsArray();
-            if (indexToRemove >= 0 && indexToRemove < jsonArr.Count)
-            {
-                jsonArr.RemoveAt(indexToRemove);
-                var updated = JsonSerializer.Deserialize<JsonElement>(jsonObj.ToJsonString());
-                host.UpdateData(dataId, updated);
-            }
-        }).Select(_ => Unit.Default);
+        /// <summary>
+        /// Applies <paramref name="edit"/> to the CURRENT items and writes them back; an edit answering
+        /// false changes nothing. Returned, never subscribed here: the click owns the subscription, so a
+        /// refusal reaches the person as the click's own.
+        /// </summary>
+        public IObservable<Unit> Update(LayoutAreaHost host, Func<System.Text.Json.Nodes.JsonArray, bool> edit)
+            => BoundDataContext is null
+                ? host.Stream.GetDataStream<JsonElement>(DataId).Take(1).Do(data =>
+                {
+                    var edited = System.Text.Json.Nodes.JsonNode.Parse(data.GetRawText())!.AsObject();
+                    if (Edited(data.TryGetProperty(PropName, out var items) ? items : null, edit) is not { } changed)
+                        return;
+                    edited[PropName] = changed;
+                    host.UpdateData(DataId, JsonSerializer.Deserialize<JsonElement>(edited.ToJsonString()));
+                }).Select(_ => Unit.Default)
+                : NodeFields(host).Update(host.Hub, BoundDataContext, PropName, items => Edited(items, edit));
+
+        private static System.Text.Json.Nodes.JsonArray? Edited(
+            JsonElement? items, Func<System.Text.Json.Nodes.JsonArray, bool> edit)
+        {
+            var array = items is { ValueKind: JsonValueKind.Array } current
+                ? System.Text.Json.Nodes.JsonNode.Parse(current.GetRawText())!.AsArray()
+                : new System.Text.Json.Nodes.JsonArray();
+            return edit(array) ? array : null;
+        }
+
+        private static INodeBoundFields NodeFields(LayoutAreaHost host)
+            => host.Hub.ServiceProvider.GetRequiredService<INodeBoundFields>();
     }
+
+    /// <summary>
+    /// The chip's × click: takes the item it was drawn for out of the list. The list may have changed since
+    /// the chip was drawn, so the position counts only while it still holds that item; otherwise the first
+    /// item with the same label goes, and none when it is already gone.
+    /// </summary>
+    private static IObservable<Unit> RemoveCollectionItem(
+        LayoutAreaHost host, CollectionField field, int index, string? label)
+        => field.Update(host, items =>
+        {
+            bool IsIt(int i) => string.Equals(
+                GetCollectionItemLabel(JsonSerializer.SerializeToElement(items[i])), label, StringComparison.Ordinal);
+            var position = index < items.Count && IsIt(index)
+                ? index
+                : Enumerable.Range(0, items.Count).Where(IsIt).DefaultIfEmpty(-1).First();
+            if (position < 0)
+                return false;
+            items.RemoveAt(position);
+            return true;
+        });
 
     /// <summary>
     /// Shows a dialog with a MeshNodePickerControl to select a node, then adds it as a new item
@@ -2031,8 +2140,7 @@ public static class EditorExtensions
         UiActionContext ctx,
         PropertyInfo property,
         MeshNodeCollectionAttribute collectionAttr,
-        string dataId,
-        string propName)
+        CollectionField field)
     {
         var formId = $"add_collection_{Guid.NewGuid().AsString()}";
         ctx.Host.UpdateData(formId, new Dictionary<string, object?> { ["selectedItem"] = "" });
@@ -2040,6 +2148,9 @@ public static class EditorExtensions
         // Resolve queries with the node's namespace
         var nodeNamespace = ctx.Hub.Address.ToString();
         var queries = MeshNodeCollectionAttribute.ResolveQueries(collectionAttr.Queries, nodeNamespace, nodeNamespace);
+
+        // The field's own caption, in the viewer's language, names the picker and the dialog.
+        var caption = GetToggleableDisplayName(property, ctx.Host);
 
         // Determine the element type and its key property name (first string property)
         var elementType = GetCollectionElementType(property);
@@ -2049,7 +2160,7 @@ public static class EditorExtensions
             .WithView(new MeshNodePickerControl(new JsonPointerReference("selectedItem"))
             {
                 Queries = queries,
-                Label = property.Name.Wordify(),
+                Label = caption,
                 Required = true,
                 DataContext = LayoutAreaReference.GetDataPointer(formId)
             });
@@ -2075,7 +2186,7 @@ public static class EditorExtensions
                                 return Observable.Return(Unit.Default);
                             }
                             addCtx.Host.UpdateArea(DialogControl.DialogArea, null!);
-                            return AddCollectionItem(addCtx.Host, dataId, propName, elementType, keyPropName, selectedValue);
+                            return AddCollectionItem(addCtx.Host, field, elementType, keyPropName, selectedValue);
                         })))
             .WithView(Controls.Button(ctx.Host.Localize("common.cancel"))
                 .WithAppearance(Appearance.Neutral)
@@ -2085,7 +2196,7 @@ public static class EditorExtensions
                     return Task.CompletedTask;
                 }));
 
-        var dialog = Controls.Dialog(formContent, $"Add {property.Name.Wordify()}")
+        var dialog = Controls.Dialog(formContent, $"{ctx.Host.Localize("ui.add")}: {caption}")
             .WithSize("M")
             .WithActions(actions);
 
@@ -2093,32 +2204,26 @@ public static class EditorExtensions
     }
 
     /// <summary>
-    /// Adds a new item to a collection array in the data stream.
+    /// Adds a new item to the collection.
     /// Creates a default instance of the element type with the key property set to the selected value.
     /// </summary>
     private static IObservable<Unit> AddCollectionItem(
         LayoutAreaHost host,
-        string dataId,
-        string propName,
+        CollectionField field,
         Type? elementType,
         string? keyPropName,
         string selectedValue)
     {
-        var current = host.Stream.GetDataStream<JsonElement>(dataId);
-        return current.Take(1).Do(data =>
+        return field.Update(host, items =>
         {
-            var jsonObj = System.Text.Json.Nodes.JsonNode.Parse(data.GetRawText())!.AsObject();
-
-            // Ensure the array exists
-            if (jsonObj[propName] is not System.Text.Json.Nodes.JsonArray jsonArr)
-            {
-                jsonArr = new System.Text.Json.Nodes.JsonArray();
-                jsonObj[propName] = jsonArr;
-            }
-
             // Build the new item JSON
-            System.Text.Json.Nodes.JsonObject newItem;
-            if (elementType != null)
+            System.Text.Json.Nodes.JsonNode? newItem;
+            if (elementType == typeof(string))
+            {
+                // A list of bare node paths: the item IS the path.
+                newItem = System.Text.Json.Nodes.JsonValue.Create(selectedValue);
+            }
+            else if (elementType != null)
             {
                 // Create a default instance and set the key property
                 var instance = Activator.CreateInstance(elementType)!;
@@ -2127,8 +2232,9 @@ public static class EditorExtensions
                     var prop = elementType.GetProperty(keyPropName);
                     prop?.SetValue(instance, selectedValue);
                 }
-                var serialized = JsonSerializer.Serialize(instance);
-                newItem = System.Text.Json.Nodes.JsonNode.Parse(serialized)!.AsObject();
+                // The hub's own options: the item must carry the same member names (camelCase) as the
+                // items already in the list, or the chip finds no label to show.
+                newItem = JsonSerializer.SerializeToNode(instance, elementType, host.Hub.JsonSerializerOptions);
             }
             else
             {
@@ -2138,10 +2244,9 @@ public static class EditorExtensions
                 };
             }
 
-            jsonArr.Add(newItem);
-            var updated = JsonSerializer.Deserialize<JsonElement>(jsonObj.ToJsonString());
-            host.UpdateData(dataId, updated);
-        }).Select(_ => Unit.Default);
+            items.Add(newItem);
+            return true;
+        });
     }
 
     /// <summary>
