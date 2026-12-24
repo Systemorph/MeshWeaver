@@ -126,7 +126,8 @@ public class APermissionInputIsConvertedOncePerSnapshotTest(ITestOutputHelper ou
         snapshot.GroupsByMember["alice"].Should().Equal(Group);
 
         PermissionInputSnapshot.IsPlatformContent(new GroupMembership { Member = "x" }).Should().BeTrue();
-        PermissionInputSnapshot.IsPlatformContent(JsonDocument.Parse("{}").RootElement).Should().BeFalse(
+        using var unconverted = JsonDocument.Parse("{}");
+        PermissionInputSnapshot.IsPlatformContent(unconverted.RootElement).Should().BeFalse(
             "a row that did not convert keeps the per-reader conversion and its report");
         PermissionInputSnapshot.IsPlatformContent(ImmutableList<string>.Empty).Should().BeFalse();
     }

@@ -4961,7 +4961,9 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     // permission check parsed every membership, role and grant row of the snapshot again, and a change
     // that makes every open read re-check at once parsed them (open reads) times. Keyed weakly by the
     // snapshot the query's replay holds, so the converted rows go with it and a new snapshot is a new
-    // entry: nothing here can serve an old one.
+    // entry: nothing here can serve an old one. That holds because the query emits a view over an
+    // IMMUTABLE dictionary (SyncedQueryMeshNodes folds into one and emits its Values), a new view per
+    // frame; a source that changed a collection it had already emitted would break it.
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<IEnumerable<MeshNode>, SharedInput>
         _sharedPermissionInputs = new();
 
@@ -5016,6 +5018,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// <summary>
     /// Round-trips each emitted node's Content through the caller's options — the body of the
     /// memoised wrapper built by <see cref="GetQuery(object, JsonSerializerOptions, string[])"/>.
+    /// A snapshot <paramref name="share"/> answers for (a permission input,
+    /// <see cref="SharePermissionInput"/>) is handed on as it is: converted once, by the mesh hub's options.
     ///
     /// <para>🚨 Plugins#2799 — when an emission holds content of types that are BUILT but not yet
     /// registered on this replica, the emission waits for those registrations

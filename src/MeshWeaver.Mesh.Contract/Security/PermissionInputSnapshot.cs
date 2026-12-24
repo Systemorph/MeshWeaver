@@ -49,8 +49,9 @@ internal sealed class PermissionInputSnapshot : ReadOnlyCollection<MeshNode>
     /// <param name="memberships">The memberships, <c>null</c> for a row that is none.</param>
     public static FrozenDictionary<string, ImmutableArray<string>> IndexGroups(IEnumerable<GroupMembership?> memberships)
         => memberships
-            .Where(m => m is not null && !string.IsNullOrEmpty(m.Member) && m.Groups is not null)
-            .SelectMany(m => m!.Groups
+            .OfType<GroupMembership>()
+            .Where(m => !string.IsNullOrEmpty(m.Member) && m.Groups is not null)
+            .SelectMany(m => m.Groups
                 .Where(entry => !string.IsNullOrEmpty(entry.Group))
                 .Select(entry => (m.Member, entry.Group)))
             .GroupBy(edge => edge.Member, edge => edge.Group, StringComparer.Ordinal)
