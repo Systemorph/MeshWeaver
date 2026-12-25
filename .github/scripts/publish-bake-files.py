@@ -500,7 +500,8 @@ def cmd_stamp(args: argparse.Namespace) -> int:
 #   * An ABANDONED holder — a runner that died without running either — is recovered ONLY on
 #     evidence, never on impatience, and only by releasing THAT holder's own lease (never a break,
 #     which could revoke whoever holds it now): (1) the holder's own workflow run attempt has COMPLETED (asked of the
-#     GitHub API when a token is available), or (2) the lease is older than any CI job can live:
+#     GitHub API when a token is available; an EARLIER attempt of this very run needs no question, see
+#     `earlier_attempt_of_this_run`), or (2) the lease is older than any CI job can live:
 #     every job in the fleet is hard-capped at 45 minutes (check-workflow-timeouts.py), so a holder
 #     acquired more than STALE_AFTER_SECONDS ago is provably not running. Waiting is BOUNDED by
 #     `--wait-seconds`, and running out of it is RED, naming the holder — never a silent proceed.
@@ -535,6 +536,30 @@ def holder_record(holder: str) -> dict[str, str]:
 # own Retry-After, when it names a longer one. The lease poll is never delayed by it.
 RUN_CHECK_SECONDS = 60
 RUN_CHECK_BACKOFF_SECONDS = 300
+
+
+def earlier_attempt_of_this_run(md: dict[str, str]) -> str | None:
+    """A sentence when the holder is an EARLIER attempt of the run this process belongs to, else None.
+
+    GitHub starts attempt N+1 of a run only once attempt N has completed, so this process running is
+    the answer `holder_run_completed` would ask for: the same evidence, with no token, permission or
+    request. Measured 2026-12-25 (MeshWeaver.Reinsurance#435): attempt 1 lost its runner while it
+    published, attempt 2 was refused the question (HTTP 403, the job's token has no `actions: read`),
+    waited out its 900 s and failed on a lock its own predecessor had left.
+
+    The SAME attempt is not earlier: two jobs of one attempt do run side by side.
+    """
+    repo, run_id = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_RUN_ID")
+    if not (repo and run_id) or (md.get("repository"), md.get("runid")) != (repo, run_id):
+        return None
+    try:
+        theirs, ours = int(md.get("runattempt") or ""), int(os.environ.get("GITHUB_RUN_ATTEMPT") or "")
+    except ValueError:
+        return None
+    if theirs >= ours:
+        return None
+    return (f"it belongs to attempt {theirs} of this very run ({repo}#{run_id}), and attempt {ours} "
+            f"could only start once that one had completed")
 
 
 def holder_run_completed(md: dict[str, str]) -> tuple[str | None, float]:
@@ -582,6 +607,9 @@ def abandoned_because(md: dict[str, str], modified: float | None,
     """
     if not md.get("holder"):
         return None
+    earlier = earlier_attempt_of_this_run(md)
+    if earlier:
+        return earlier
     acquired: float | None = None
     try:
         acquired = float(md["acquired"])
