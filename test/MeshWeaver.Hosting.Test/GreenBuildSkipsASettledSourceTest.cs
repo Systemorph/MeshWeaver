@@ -407,7 +407,7 @@ public class GreenBuildSkipsASettledSourceTest(ITestOutputHelper output)
     /// </summary>
     private sealed class ScriptedRepoClient : IGitHubRepoClient
     {
-        private readonly Subject<string> fetches = new();
+        private readonly FetchRecord fetches = new();
 
         /// <summary>Every commitish a fetch asks for, as it happens.</summary>
         public IObservable<string> Fetches => fetches;
@@ -424,7 +424,7 @@ public class GreenBuildSkipsASettledSourceTest(ITestOutputHelper output)
             // fetch composed and never subscribed transfers nothing and must count as nothing.
             => Observable.Defer(() =>
             {
-                fetches.OnNext(commitish);
+                fetches.Add(commitish);
                 return Observable.Return(new RepoSnapshot(Sha, Files.ToArray()));
             });
 
