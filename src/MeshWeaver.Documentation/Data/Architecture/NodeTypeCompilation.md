@@ -1528,8 +1528,10 @@ The rule (`StaleAdoptionBound`, policy `stale-adoption-bound` in
   instance telemetry re-reported the same fingerprint each time. A move on either side is a new
   fact and is an Error again.
   The owner's judgement (`ADOPTION REFUSED … (Memex#668)`) follows the same rule. The execute-time
-  gate says a refused type at **Critical** once per type and refusal; the following instances of
-  that type are said at Information, each still named (MeshWeaver#10097).
+  gate says a refused type once per type and refusal: at **Warning** where the mesh compiles module
+  content, because the refusal already asked for the compile that ends it (MeshWeaver#10182), and at
+  **Critical** where only a new bundle can. The following instances of that type are said at
+  Information, each still named (MeshWeaver#10097).
 - **A refused adoption does not cover the type.** The compile watcher skips a compile when this
   process's own adoption already is the build (`NodeTypeAdoptionRegistry.StampNaming`). A record
   whose owner refused that adoption, or found it stale, is not covered, so the compile the refusal
