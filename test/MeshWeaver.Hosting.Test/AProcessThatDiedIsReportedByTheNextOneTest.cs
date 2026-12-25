@@ -37,6 +37,7 @@ public class AProcessThatDiedIsReportedByTheNextOneTest : IDisposable
     private static readonly DateTimeOffset MachineStart = T0.AddDays(-3);
 
     private readonly string dir = Path.Combine(Path.GetTempPath(), "mw-end-" + Guid.NewGuid().ToString("N")[..8]);
+    private readonly CountingPool pool = new();
     private string Record => Path.Combine(dir, Host + ".json");
 
     /// <inheritdoc />
@@ -47,9 +48,11 @@ public class AProcessThatDiedIsReportedByTheNextOneTest : IDisposable
     }
 
     /// <summary>A process of the host, up to the point where it read the record of the one before it.</summary>
-    private async Task<(BootProgress Boot, ImmutableList<UncleanEnd> Found)> Start(DateTimeOffset at, string? build = "4.0.100")
+    private async Task<(BootProgress Boot, ImmutableList<UncleanEnd> Found)> Start(
+        DateTimeOffset at, string? build = "4.0.100", Func<bool?>? atMemoryLimit = null)
     {
-        var boot = new BootProgress(dir, IoPool.Unbounded, null, new FixedClock(at), Host, at, MachineStart);
+        var boot = new BootProgress(dir, pool, null, new FixedClock(at), Host, at, MachineStart,
+            atMemoryLimit ?? (() => null));
         var found = await boot.UncleanEnds.Should().Within(TestTimeouts.Convergence)
             .Emit("the previous record is read, or known to be absent", TestContext.Current.CancellationToken);
         if (build is not null)
@@ -60,11 +63,27 @@ public class AProcessThatDiedIsReportedByTheNextOneTest : IDisposable
     /// <summary>Waits until the armed record is on the volume, then kills: nothing more is written.</summary>
     private async Task Kill(BootProgress boot)
     {
+        await Written(boot);
+        await Gone(boot);
+    }
+
+    /// <summary>
+    /// Ends the recorder and waits for the work it had running. A killed process takes its half-done write with it;
+    /// a disposed recorder does not, and that write would land under the next process (MeshWeaver#10133).
+    /// </summary>
+    private async Task Gone(BootProgress boot)
+    {
+        boot.Dispose();
+        await Observable.Interval(TimeSpan.FromMilliseconds(10)).StartWith(0L).Where(_ => pool.CurrentInFlight == 0)
+            .Should().Within(TestTimeouts.Convergence).Emit("nothing of the ended process runs on", TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>Waits until the volume holds the record as it is now. That does not mean no write is in flight: an
+    /// older record can look the same.</summary>
+    private async Task Written(BootProgress boot) =>
         await Observable.Interval(TimeSpan.FromMilliseconds(50)).StartWith(0L)
             .Select(_ => ReadRecord()).Where(r => r?.Run is { } run && run == boot.Current.Run && r.ProcessStartedAt == boot.Current.ProcessStartedAt)
             .Should().Within(TestTimeouts.Convergence).Emit("the armed record is written", TestContext.Current.CancellationToken);
-        boot.Dispose();
-    }
 
     private BootProgressSnapshot? ReadRecord()
     {
@@ -116,6 +135,108 @@ public class AProcessThatDiedIsReportedByTheNextOneTest : IDisposable
         using (second)
             found.Should().Equal(new UncleanEnd(OutOfMemory, "4.0.100", 1, T0, T0));
     }
+
+    /// <summary>
+    /// MeshWeaver#10025: the kernel kills a container over its memory limit without a word, and the container
+    /// that replaces it cannot read that it happened. The record says the process was at the limit.
+    /// </summary>
+    [Fact]
+    public async Task AProcessKilledAtItsMemoryLimitSaysSo()
+    {
+        var (first, _) = await Start(T0, atMemoryLimit: () => true);
+        await first.Changed.Select(_ => first.Current).StartWith(first.Current).Where(s => s.Run!.AtMemoryLimit)
+            .Should().Within(TestTimeouts.Convergence).Emit("the reading is recorded", TestContext.Current.CancellationToken);
+        await Kill(first);
+
+        var (second, found) = await Start(T0.AddMinutes(5));
+        second.UncleanEndsReported(found[0]);
+        second.Current.UncleanEnds!.Should().ContainSingle(e => e.ReportedCount == 1);
+        await Kill(second);
+        found.Should().Equal(new UncleanEnd(null, "4.0.100", 1, T0.AddMinutes(5), T0.AddMinutes(5))
+            { Cause = UncleanEndCauses.ContainerMemoryLimit });
+
+        // The next one dies away from its limit: another way to end, counted by itself.
+        var (third, both) = await Start(T0.AddMinutes(9));
+        using (third)
+            both.Select(e => (e.Cause, e.Count)).Should().Equal((null, 1L), (UncleanEndCauses.ContainerMemoryLimit, 1L));
+
+        var collector = new ErrorSignatureCollector();
+        var unexplained = collector.RecordUncleanEnd(both[0]);
+        collector.RecordUncleanEnd(both[1]).Should().NotBe(unexplained, "it names a cause, so it is its own signature");
+        collector.Pending().Select(s => s.Template).Should().Contain(
+            "A process of this instance ended without a clean shutdown, while its container was at its memory limit (build 4.0.100)");
+    }
+
+    [Fact]
+    public async Task ALimitLeftAgainAndAPlannedStopAtTheLimitAreNotPutDownToMemory()
+    {
+        var atLimit = true;
+        var (first, _) = await Start(T0, atMemoryLimit: () => Volatile.Read(ref atLimit));
+        IObservable<bool> Recorded() => first.Changed.Select(_ => first.Current).StartWith(first.Current)
+            .Select(s => s.Run!.AtMemoryLimit);
+        await Recorded().Where(at => at).Should().Within(TestTimeouts.Convergence).Emit("at the limit", TestContext.Current.CancellationToken);
+        Volatile.Write(ref atLimit, false);
+        await Recorded().Where(at => !at).Should().Within(TestTimeouts.Convergence).Emit("and away from it again", TestContext.Current.CancellationToken);
+        await Kill(first);
+
+        var (second, found) = await Start(T0.AddMinutes(5), atMemoryLimit: () => true);
+        found.Should().ContainSingle(e => e.Cause == null);
+        await second.Changed.Select(_ => second.Current).StartWith(second.Current).Where(s => s.Run!.AtMemoryLimit)
+            .Should().Within(TestTimeouts.Convergence).Emit("at the limit", TestContext.Current.CancellationToken);
+        await Written(second);
+        second.Stopping();
+        await Gone(second);
+
+        var (third, after) = await Start(T0.AddMinutes(9));
+        using (third)
+            after.Should().ContainSingle("a planned stop is never an unclean end").Which.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task OneReadingThatFailsDoesNotEndTheWatch()
+    {
+        var readings = 0;
+        var (boot, _) = await Start(T0, atMemoryLimit: () => Interlocked.Increment(ref readings) switch { 1 => false, 2 => null, _ => true });
+        using (boot)
+            await boot.Changed.Select(_ => boot.Current).Where(s => s.Run!.AtMemoryLimit)
+                .Should().Within(TestTimeouts.Convergence).Emit("the watch went on", TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>MeshWeaver#10126: hovering at the mark is one warning an hour; the record follows every crossing.</summary>
+    [Fact]
+    public void HoveringAtTheLimitWarnsOnceAnHour()
+    {
+        var clock = new FixedClock(T0);
+        var log = new Warnings();
+        using var boot = new BootProgress(null, null, log, clock);
+        boot.Arm("4.0.100");
+        for (var i = 0; i < 10; i++)
+        {
+            boot.MemoryRead(true);
+            boot.Current.Run!.AtMemoryLimit.Should().BeTrue();
+            boot.MemoryRead(false);
+            boot.Current.Run!.AtMemoryLimit.Should().BeFalse();
+            clock.Now += BootProgress.MemoryInterval;
+        }
+        log.Count.Should().Be(1);
+
+        clock.Now = T0 + BootProgress.MemoryWarningInterval;
+        boot.MemoryRead(true);
+        log.Count.Should().Be(2, "it is still worth saying after an hour");
+    }
+
+    [Theory]
+    [InlineData("95", "100", "inactive_file 0", true)]
+    [InlineData("89", "100", "inactive_file 0", false)]
+    [InlineData("100\n", "100\n", "anon 40\ninactive_file 60\n", false)] // the kernel takes file cache back by itself
+    [InlineData("95", "max", "inactive_file 0", null)] // no limit
+    [InlineData("", "", "", null)]
+    public void TheContainersOwnAccountingDecides(string current, string max, string stat, bool? expected) =>
+        ContainerMemory.IsAtLimit(current, max, stat).Should().Be(expected);
+
+    [Fact]
+    public void WithoutAControlGroupNothingIsClaimed() =>
+        ContainerMemory.IsAtLimit(Path.Combine(dir, "none")).Should().BeNull();
 
     [Fact]
     public async Task AFaultWhileStoppingStaysAPlannedExit()
@@ -234,9 +355,42 @@ public class AProcessThatDiedIsReportedByTheNextOneTest : IDisposable
         boot.Current.Run.Should().BeNull();
     }
 
+    /// <summary>The unbounded pool, counting the blocking work that is running (the only kind the recorder uses).</summary>
+    private sealed class CountingPool : IIoPool
+    {
+        private int running;
+        public int CurrentInFlight => Volatile.Read(ref running);
+        public IObservable<T> InvokeBlocking<T>(Func<CancellationToken, T> work) => IoPool.Unbounded.InvokeBlocking(ct =>
+        {
+            Interlocked.Increment(ref running);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                return work(ct);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref running);
+            }
+        });
+        public IObservable<T> Invoke<T>(Func<CancellationToken, Task<T>> io) => IoPool.Unbounded.Invoke(io);
+        public IObservable<T> InvokeStream<T>(Func<CancellationToken, IAsyncEnumerable<T>> source) => IoPool.Unbounded.InvokeStream(source);
+        public IObservable<T> SubscribeThroughPool<T>(IObservable<T> source) => IoPool.Unbounded.SubscribeThroughPool(source);
+    }
+
     private sealed class FixedClock(DateTimeOffset now) : TimeProvider
     {
-        public override DateTimeOffset GetUtcNow() => now;
+        public DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private sealed class Warnings : ILogger
+    {
+        public int Count { get; private set; }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Count += logLevel == LogLevel.Warning ? 1 : 0;
     }
 
     private sealed class Lifetime : IHostApplicationLifetime, IDisposable

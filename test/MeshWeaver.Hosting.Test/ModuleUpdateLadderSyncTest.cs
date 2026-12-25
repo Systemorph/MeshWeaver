@@ -362,7 +362,7 @@ public class ModuleUpdateLadderSyncTest(ITestOutputHelper output) : MonolithMesh
     /// </summary>
     private sealed class TreeRepoClient : IGitHubRepoClient
     {
-        private readonly Subject<string> fetched = new();
+        private readonly FetchRecord fetched = new();
         private ImmutableDictionary<string, ImmutableList<RepoFile>> trees =
             ImmutableDictionary<string, ImmutableList<RepoFile>>.Empty;
 
@@ -377,7 +377,7 @@ public class ModuleUpdateLadderSyncTest(ITestOutputHelper output) : MonolithMesh
         public IObservable<RepoSnapshot> Fetch(string repositoryUrl, string commitish, string? subdirectory, string accessToken)
             => Observable.Defer(() =>
             {
-                fetched.OnNext(commitish);
+                fetched.Add(commitish);
                 return Trees.TryGetValue(commitish, out var files)
                     ? Observable.Return(new RepoSnapshot(commitish, files))
                     : Observable.Throw<RepoSnapshot>(new InvalidOperationException(
@@ -391,6 +391,11 @@ public class ModuleUpdateLadderSyncTest(ITestOutputHelper output) : MonolithMesh
                 ? Observable.Return(PushedSha)
                 : Observable.Throw<string>(new InvalidOperationException(
                     $"the test repository resolves only the configured branch 'main', not '{commitish}'"));
+
+        /// <summary>Every push in these tests extends what the source holds.</summary>
+        public IObservable<bool> IsAncestor(
+            string repositoryUrl, string ancestorSha, string descendantRef, string accessToken)
+            => Observable.Return(true);
 
         public IObservable<GitHubPushResult> Push(GitHubPushRequest request) => NotUsed<GitHubPushResult>();
         public IObservable<GitHubBranchResult> CreateBranch(GitHubCreateBranchRequest request) => NotUsed<GitHubBranchResult>();

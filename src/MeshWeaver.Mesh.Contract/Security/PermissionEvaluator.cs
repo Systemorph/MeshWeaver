@@ -1678,24 +1678,13 @@ internal static partial class PermissionEvaluator
     private static ImmutableHashSet<string> ResolveUserGroups(
         string userId, IEnumerable<MeshNode> memberships, JsonSerializerOptions options)
     {
-        // member -> the groups it is DIRECTLY a member of.
-        var edges = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        foreach (var node in memberships)
-        {
-            if (node.NodeType != GroupMembershipNodeType)
-                continue;
-            var m = DeserializeMembership(node, options);
-            if (m is null || string.IsNullOrEmpty(m.Member) || m.Groups is null)
-                continue;
-            foreach (var entry in m.Groups)
-            {
-                if (string.IsNullOrEmpty(entry.Group))
-                    continue;
-                if (!edges.TryGetValue(m.Member, out var list))
-                    edges[m.Member] = list = new List<string>();
-                list.Add(entry.Group);
-            }
-        }
+        // member -> the groups it is DIRECTLY a member of. Built once per snapshot when the cache shares
+        // one (MeshWeaver#9614); a snapshot it could not share is indexed here, as every check used to.
+        var edges = memberships is PermissionInputSnapshot shared
+            ? shared.GroupsByMember
+            : PermissionInputSnapshot.IndexGroups(memberships
+                .Where(node => node.NodeType == GroupMembershipNodeType)
+                .Select(node => DeserializeMembership(node, options)));
 
         var result = ImmutableHashSet<string>.Empty;
         if (edges.Count == 0)

@@ -407,7 +407,7 @@ public class GreenBuildSkipsASettledSourceTest(ITestOutputHelper output)
     /// </summary>
     private sealed class ScriptedRepoClient : IGitHubRepoClient
     {
-        private readonly Subject<string> fetches = new();
+        private readonly FetchRecord fetches = new();
 
         /// <summary>Every commitish a fetch asks for, as it happens.</summary>
         public IObservable<string> Fetches => fetches;
@@ -424,13 +424,18 @@ public class GreenBuildSkipsASettledSourceTest(ITestOutputHelper output)
             // fetch composed and never subscribed transfers nothing and must count as nothing.
             => Observable.Defer(() =>
             {
-                fetches.OnNext(commitish);
+                fetches.Add(commitish);
                 return Observable.Return(new RepoSnapshot(Sha, Files.ToArray()));
             });
 
         // The default GetChangedPaths (null → full import) is deliberately inherited: a client with
         // no compare support is the documented safe fallback, and these sources never advance their
         // baseline anyway, so there is no base sha for a diff to be computed against.
+
+        /// <summary>Every push in these tests extends what the source holds.</summary>
+        public IObservable<bool> IsAncestor(
+            string repositoryUrl, string ancestorSha, string descendantRef, string accessToken)
+            => Observable.Return(true);
 
         public IObservable<GitHubPushResult> Push(GitHubPushRequest request) => NotUsed<GitHubPushResult>();
 

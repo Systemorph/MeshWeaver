@@ -127,9 +127,18 @@ public class AModuleBundleIsFetchedToDiskTest(ITestOutputHelper output) : Monoli
         return archive;
     }
 
-    /// <summary>The suite runs one test at a time, so what the process allocates across the adoption is the
-    /// adoption's. The old path allocated the archive at least twice and the closure once — once more
-    /// when the owner read the staged files back.</summary>
+    /// <summary>
+    /// What an adoption allocates must not grow with the closure it lands. The old path allocated the
+    /// archive at least twice and the closure once — once more when the owner read the staged files back.
+    ///
+    /// <para>🚨 Only the DIFFERENCE between two adoptions says that (#10131). An adoption also allocates
+    /// what has nothing to do with its payload: the platform check reads a platform assembly and every
+    /// type name in it (about 28 MB), and a landing through an install record builds the record's hub
+    /// when none is alive (about 6 MB, and whether one is alive when the measurement starts is a race).
+    /// So the same adoption runs first with files of a few bytes: once for the one-time costs, once to
+    /// measure the fixed ones. The bound is a quarter of the closure, which one copy of either the
+    /// archive or the closure exceeds four times and the record's hub stays well under.</para>
+    /// </summary>
     [Theory(Timeout = 120_000)]
     [InlineData(false)]
     [InlineData(true)]
@@ -152,25 +161,41 @@ public class AModuleBundleIsFetchedToDiskTest(ITestOutputHelper output) : Monoli
                     }))
                 .Should().Within(TestTimeouts.Convergence).Emit("the install record is created", ct);
         Directory.CreateDirectory(root);
-        registry.File = Path.Combine(root, "served.zip");
-        await File.WriteAllBytesAsync(registry.File, Bundle(Files, FileBytes), ct);
+        await AllocatedByAdopting(path, "small", 16, ct);
+        var fixedCost = await AllocatedByAdopting(path, "small-again", 32, ct);
+        var allocated = await AllocatedByAdopting(path, "large", FileBytes, ct);
 
-        var before = GC.GetTotalAllocatedBytes(precise: true);
-        var outcome = await Adopt(path);
-        var allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
-
-        outcome.Failure.Should().BeNull();
-        outcome.FilesLanded.Should().Be(Files + 1);
-        Landed(root).Should().Contain(f => f.EndsWith("/" + Asset, StringComparison.Ordinal))
-            .And.Contain(f => f.EndsWith("/" + Native, StringComparison.Ordinal))
-            .And.HaveCount(Files + 3);
-        allocated.Should().BeLessThan(Files * (long)FileBytes / 2,
+        (allocated - fixedCost).Should().BeLessThan(Files * (long)FileBytes / 4,
             "neither the archive nor the closure is held in memory");
-        Directory.EnumerateFiles(Spool).Should().BeEmpty("the download is deleted once its landing answered");
         var staged = Path.Combine(root, "modules", ModuleLandingService.LandingRequestsFolder);
         Directory.Exists(staged).Should().Be(withInstallRecord, "a package with an install record lands through its owner");
         if (withInstallRecord)
             Directory.EnumerateFileSystemEntries(staged).Should().BeEmpty("the staged copy is dropped on the answer");
+    }
+
+    /// <summary>What the process allocates while it adopts a bundle whose <see cref="Files"/> payload files
+    /// have <paramref name="fileBytes"/> bytes each. The suite runs one test at a time.</summary>
+    private async Task<long> AllocatedByAdopting(string packagePath, string name, int fileBytes, CancellationToken ct)
+    {
+        registry.File = Path.Combine(root, name + ".zip");
+        await File.WriteAllBytesAsync(registry.File, Bundle(Files, fileBytes), ct);
+        var earlier = Landed(root).ToHashSet(StringComparer.Ordinal);
+
+        var before = GC.GetTotalAllocatedBytes(precise: true);
+        var outcome = await Adopt(packagePath);
+        var allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+
+        outcome.Failure.Should().BeNull();
+        outcome.FilesLanded.Should().Be(Files + 1);
+        var landed = Landed(root).Where(f => !earlier.Contains(f)).ToArray();
+        landed.Should().Contain(f => f.EndsWith("/" + Asset, StringComparison.Ordinal))
+            .And.Contain(f => f.EndsWith("/" + Native, StringComparison.Ordinal))
+            .And.HaveCount(Files + 3);
+        landed.Where(f => f.Contains(".L", StringComparison.Ordinal))
+            .Select(f => new FileInfo(Path.Combine(root, "modules", f)).Length)
+            .Should().OnlyContain(length => length == fileBytes, "this bundle landed, not an earlier one");
+        Directory.EnumerateFiles(Spool).Should().BeEmpty("the download is deleted once its landing answered");
+        return allocated;
     }
 
     [Fact(Timeout = 120_000)]
@@ -227,7 +252,7 @@ public class AModuleBundleIsFetchedToDiskTest(ITestOutputHelper output) : Monoli
             {
                 Content = new StreamContent(System.IO.File.OpenRead(File)),
             };
-            response.Headers.ETag = new EntityTagHeaderValue("\"one\"");
+            response.Headers.ETag = new EntityTagHeaderValue($"\"{Path.GetFileNameWithoutExtension(File)}\"");
             return Task.FromResult(response);
         }
     }

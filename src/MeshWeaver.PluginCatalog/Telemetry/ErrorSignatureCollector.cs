@@ -115,16 +115,12 @@ public sealed class ErrorSignatureCollector
     /// <see cref="ErrorDigestPayloads.WellFormedCode"/> is dropped.</param>
     public void Record(string category, int eventId, LogLevel level, string template, string? exceptionType, string? topFrame, DateTimeOffset at,
         string? localShape = null, string? exceptionCode = null)
+        => Record(ErrorRecordIdentity.Of(category, eventId, template, exceptionType, topFrame, localShape, exceptionCode), eventId, level, at);
+
+    /// <summary>Folds one identified error record into the ledger. Never throws, never blocks.</summary>
+    internal void Record(ErrorRecordIdentity identity, int eventId, LogLevel level, DateTimeOffset at)
     {
-        var code = ErrorDigestPayloads.WellFormedCode(exceptionCode);
-        // MASK, then clip: clipping first could cut a quoted credential in half and leave the half
-        // that no quote-aware pattern matches any more. Masked text is clipped safely.
-        var boundedTemplate = Clip(TelemetryRedaction.Mask(template), ErrorDigestPayloads.MaxTemplateLength);
-        var boundedCategory = Clip(TelemetryRedaction.Mask(category), ErrorDigestPayloads.MaxFieldLength);
-        var boundedException = exceptionType is null ? null : Clip(TelemetryRedaction.Mask(exceptionType), ErrorDigestPayloads.MaxFieldLength);
-        var boundedFrame = topFrame is null ? null : Clip(TelemetryRedaction.Mask(topFrame), ErrorDigestPayloads.MaxFieldLength);
-        var hashedTemplate = localShape is null ? boundedTemplate : boundedTemplate + '\n' + localShape;
-        var signature = ComputeSignature(boundedCategory, eventId, hashedTemplate, boundedException, boundedFrame, code);
+        var (signature, boundedCategory, boundedTemplate, boundedException, boundedFrame, code) = identity;
 
         while (true)
         {
@@ -163,6 +159,10 @@ public sealed class ErrorSignatureCollector
     /// spans two builds stays one signature.</summary>
     public const string UncleanEndTemplate = "A process of this instance ended without a clean shutdown";
 
+    /// <summary>What is added when the container was at its memory limit. It names a cause, so it is a
+    /// signature of its own; an end nothing explains keeps the one it always had.</summary>
+    public const string UncleanEndAtMemoryLimit = ", while its container was at its memory limit";
+
     /// <summary>
     /// Enters what <c>BootProgress</c> found of the processes BEFORE this one (MeshWeaver#9928) — the one
     /// entry not folded from a log record, because the process it is about can no longer log. It carries
@@ -174,8 +174,11 @@ public sealed class ErrorSignatureCollector
         var exceptionType = end.ExceptionType is null
             ? null
             : Clip(TelemetryRedaction.Mask(end.ExceptionType), ErrorDigestPayloads.MaxFieldLength);
-        var signature = ComputeSignature(UncleanEndCategory, 0, UncleanEndTemplate, exceptionType, topFrame: null);
-        var template = Clip(TelemetryRedaction.Mask($"{UncleanEndTemplate} (build {end.Build})"), ErrorDigestPayloads.MaxTemplateLength);
+        var said = end.Cause == MeshWeaver.Mesh.UncleanEndCauses.ContainerMemoryLimit
+            ? UncleanEndTemplate + UncleanEndAtMemoryLimit
+            : UncleanEndTemplate;
+        var signature = ComputeSignature(UncleanEndCategory, 0, said, exceptionType, topFrame: null);
+        var template = Clip(TelemetryRedaction.Mask($"{said} (build {end.Build})"), ErrorDigestPayloads.MaxTemplateLength);
         if (!TryReserveSlot())
             Interlocked.Increment(ref dropped);
         else if (!entries.TryAdd(signature, new SignatureEntry(signature, UncleanEndCategory, 0, LogLevel.Critical,
@@ -246,9 +249,36 @@ public sealed class ErrorSignatureCollector
         return true;
     }
 
-    private static string Clip(string value, int max)
+    internal static string Clip(string value, int max)
     {
         var trimmed = value.Trim();
         return trimmed.Length <= max ? trimmed : trimmed[..max];
     }
+}
+
+/// <summary>
+/// The identity of ONE error record: its signature and the masked, bounded fields it is hashed over. The one
+/// place both users of a signature get it from — the digest (<see cref="ErrorSignatureCollector"/>) and the
+/// console line (<see cref="SignedConsoleFormatter"/>) — so the two can never disagree about a record.
+/// </summary>
+internal sealed record ErrorRecordIdentity(
+    string Signature, string Category, string Template, string? ExceptionType, string? TopFrame, string? ExceptionCode)
+{
+    public static ErrorRecordIdentity Of(string category, int eventId, string template, string? exceptionType, string? topFrame,
+        string? localShape, string? exceptionCode)
+    {
+        var code = ErrorDigestPayloads.WellFormedCode(exceptionCode);
+        // MASK, then clip: clipping first could cut a quoted credential in half and leave the half
+        // that no quote-aware pattern matches any more. Masked text is clipped safely.
+        var boundedTemplate = Clip(TelemetryRedaction.Mask(template), ErrorDigestPayloads.MaxTemplateLength);
+        var boundedCategory = Clip(TelemetryRedaction.Mask(category), ErrorDigestPayloads.MaxFieldLength);
+        var boundedException = exceptionType is null ? null : Clip(TelemetryRedaction.Mask(exceptionType), ErrorDigestPayloads.MaxFieldLength);
+        var boundedFrame = topFrame is null ? null : Clip(TelemetryRedaction.Mask(topFrame), ErrorDigestPayloads.MaxFieldLength);
+        var hashedTemplate = localShape is null ? boundedTemplate : boundedTemplate + '\n' + localShape;
+        return new(
+            ErrorSignatureCollector.ComputeSignature(boundedCategory, eventId, hashedTemplate, boundedException, boundedFrame, code),
+            boundedCategory, boundedTemplate, boundedException, boundedFrame, code);
+    }
+
+    private static string Clip(string value, int max) => ErrorSignatureCollector.Clip(value, max);
 }

@@ -6,6 +6,7 @@ using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using MeshWeaver.Mesh;
 using MeshWeaver.Messaging;
+using MeshWeaver.Mesh.Services;
 
 namespace MeshWeaver.Graph.Configuration;
 
@@ -245,6 +246,10 @@ public sealed class NodeTypeAdoptionRegistry
             return null;
         if (current.RequestedReleaseForce)
             return null;
+        // The OWNER already judged exactly this adoption and refused it, or found it behind its
+        // source: that verdict is newer than the stamp, and it asked for another build.
+        if (OwnerJudgedBehindItsSource(current, adopted))
+            return null;
         // Every compile and every adoption stamps CompiledFrameworkVersion with the LIVE framework
         // (the framework identity is fixed for the process), so a newer build can only appear under
         // the live framework; a foreign-framework record is the previous platform's build or a write
@@ -275,6 +280,36 @@ public sealed class NodeTypeAdoptionRegistry
             return null;
         return stamp;
     }
+
+    /// <summary>
+    /// Whether <paramref name="current"/> records the owner's own verdict that the bytes
+    /// <paramref name="adopted"/> stamped are behind the live source
+    /// (<see cref="BuildProvenance.AdoptionRefused"/> / <see cref="BuildProvenance.StaleAdopted"/>).
+    ///
+    /// <para>🚨 A refusal on a mesh that compiles CLEARS the coordinates, and "names no build" is
+    /// also what a clobbered record looks like, which <see cref="StampNaming"/> must go on covering.
+    /// The verdict is what tells them apart. Without it a refused bundle that carried no source
+    /// fingerprint (nothing for the fingerprint clause to compare) read as "covered by this process's
+    /// adoption": the Pending the refusal raised for a compile of the live source was handed to
+    /// nobody, and the type stood at Pending with no build (MeshWeaver#10087, #10092).</para>
+    ///
+    /// <para>The verdict is about THIS adoption only when the stamp request is spent and the record
+    /// still carries this adoption's module version and fingerprint. A provenance left over from an
+    /// earlier adoption (the seeder writes the new bytes and leaves the verdict to the owner) has
+    /// the request standing, or names other values, and is not this verdict.</para>
+    ///
+    /// <para>A STALE build keeps its coordinates, so its verdict also names the framework it was
+    /// built for. One written by another generation of a roll says nothing about the bytes this
+    /// process adopted for its own framework, and must not un-cover them (MeshWeaver#8440). A
+    /// refusal goes by module version alone, which is the same on every generation.</para>
+    /// </summary>
+    private static bool OwnerJudgedBehindItsSource(NodeTypeDefinition current, NodeTypeDefinition adopted)
+        => (current.BuildProvenance is BuildProvenance.AdoptionRefused
+            || (current.BuildProvenance is BuildProvenance.StaleAdopted
+                && string.Equals(current.CompiledFrameworkVersion, adopted.CompiledFrameworkVersion, StringComparison.Ordinal)))
+           && current.RequestedSourceStampAt is null
+           && string.Equals(current.AdoptedModuleVersion, adopted.AdoptedModuleVersion, StringComparison.Ordinal)
+           && string.Equals(current.AdoptedSourceFingerprint, adopted.AdoptedSourceFingerprint, StringComparison.Ordinal);
 
     /// <summary>
     /// The overlay's identity clause: the snapshot is newer than the adoption by VERSION, but it

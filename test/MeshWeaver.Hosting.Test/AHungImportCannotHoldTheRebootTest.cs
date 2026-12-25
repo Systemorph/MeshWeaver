@@ -344,7 +344,7 @@ public class AHungImportCannotHoldTheRebootTest(ITestOutputHelper output) : Mono
     /// <summary>The transport reduced to a fetch that never answers, recorded on subscribe.</summary>
     private sealed class HangingRepoClient : IGitHubRepoClient
     {
-        private readonly Subject<string> fetches = new();
+        private readonly FetchRecord fetches = new();
 
         public IObservable<string> Fetches => fetches;
 
@@ -352,7 +352,7 @@ public class AHungImportCannotHoldTheRebootTest(ITestOutputHelper output) : Mono
             string repositoryUrl, string commitish, string? subdirectory, string accessToken)
             => Observable.Defer(() =>
             {
-                fetches.OnNext(commitish);
+                fetches.Add(commitish);
                 return Observable.Never<RepoSnapshot>();
             });
 

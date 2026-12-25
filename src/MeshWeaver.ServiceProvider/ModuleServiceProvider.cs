@@ -81,6 +81,34 @@ public static class ModuleServiceProvider
         Func<Type, bool> isModuleType,
         IEnumerable<ServiceDescriptor> rootOpenGenerics,
         Func<Type, IReadOnlyList<Func<MeshServiceProvider?, object>>> registrationsElsewhere)
+        => CreateForCallers(services, root, isModuleType, rootOpenGenerics, registrationsElsewhere, null);
+
+    /// <summary>
+    /// As <see cref="CreateForCallers(IServiceCollection, IServiceProvider, Func{Type, bool}, IEnumerable{ServiceDescriptor}, Func{Type, IReadOnlyList{Func{MeshServiceProvider?, object}}})"/>,
+    /// with <paramref name="resolveForwarded"/>: how THIS container resolves a module registration the root
+    /// only forwards (<see cref="NotOwnedServiceDescriptor.Forwards"/>).
+    ///
+    /// <para>🚨 A module's registration of a platform CLASS is held in its container under its index key, so an
+    /// unkeyed resolve inside the module falls back to the root, whose forwarder answers from the CURRENT
+    /// generation. While a live swap builds generation N+1 that is N: N+1's singletons captured N's instance,
+    /// N was retired and disposed it, and N+1 served the disposed one until the process ended
+    /// (MeshWeaver.Plugins#8524). Resolved through here it is the generation this container belongs to.</para>
+    /// </summary>
+    /// <param name="services">The module's own registrations.</param>
+    /// <param name="root">The mesh's root provider.</param>
+    /// <param name="isModuleType">Whether a type names the module (its own type or a generic over one).</param>
+    /// <param name="rootOpenGenerics">The root's open-generic registrations.</param>
+    /// <param name="registrationsElsewhere">A module type's registrations in other module containers, in order,
+    /// each resolving for a caller.</param>
+    /// <param name="resolveForwarded">Resolves registration <c>index</c> of <c>module</c> for a caller, or null to
+    /// ask the root's forwarder.</param>
+    public static IServiceProvider CreateForCallers(
+        IServiceCollection services,
+        IServiceProvider root,
+        Func<Type, bool> isModuleType,
+        IEnumerable<ServiceDescriptor> rootOpenGenerics,
+        Func<Type, IReadOnlyList<Func<MeshServiceProvider?, object>>> registrationsElsewhere,
+        Func<string, int, MeshServiceProvider?, object>? resolveForwarded)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(root);
@@ -111,7 +139,7 @@ public static class ModuleServiceProvider
             : [diagnostics, new OwnershipTransferObserver(owners)];
         var container = MeshServiceProvider.Build(
             descriptors.ToImmutable(),
-            [new ModuleFallbackSource(root, isModuleType, rootOpenGenerics, registrationsElsewhere)],
+            [new ModuleFallbackSource(root, isModuleType, rootOpenGenerics, registrationsElsewhere, resolveForwarded)],
             observers,
             tag: "module container");
         callers.Attach(container);
@@ -161,7 +189,7 @@ public static class ModuleServiceProvider
     /// it is that caller's instance, built against that caller's <c>NavigationManager</c> and
     /// <c>IJSRuntime</c>.</para>
     /// </summary>
-    /// <param name="moduleContainer">A provider <see cref="CreateForCallers"/> built.</param>
+    /// <param name="moduleContainer">A provider <c>CreateForCallers</c> built.</param>
     /// <param name="caller">The root-side scope resolving, or null.</param>
     public static IServiceProvider InCallerScope(IServiceProvider moduleContainer, MeshServiceProvider? caller)
     {
@@ -195,7 +223,7 @@ public static class ModuleServiceProvider
     /// <para>Throws what a constructor throws; the caller fails the module's load or swap with it, and
     /// disposes the container.</para>
     /// </summary>
-    /// <param name="moduleContainer">A provider <see cref="CreateForCallers"/> built, not yet reachable from the root.</param>
+    /// <param name="moduleContainer">A provider <c>CreateForCallers</c> built, not yet reachable from the root.</param>
     /// <param name="root">The mesh's root provider — whose registrations the module's fallback resolves.</param>
     /// <param name="rootReachable">The services (type and key) the root reaches the module by — its
     /// forwarders and its module-type stand-ins. A singleton under none of them is left to its first resolve.</param>
@@ -212,7 +240,7 @@ public static class ModuleServiceProvider
     /// built the other module's scoped service with no caller, against scoped state nobody initialised —
     /// which threw and withdrew the module.
     /// </summary>
-    /// <param name="moduleContainer">A provider <see cref="CreateForCallers"/> built, not yet reachable from the root.</param>
+    /// <param name="moduleContainer">A provider <c>CreateForCallers</c> built, not yet reachable from the root.</param>
     /// <param name="root">The mesh's root provider — whose registrations the module's fallback resolves.</param>
     /// <param name="rootReachable">The services the root reaches the module by.</param>
     /// <param name="registrationsElsewhere">For a type a module declares, EVERY module container that
@@ -297,7 +325,7 @@ public static class ModuleServiceProvider
     /// is handed to <paramref name="caller"/> although the module scope it was built in is owned by another
     /// caller, or by none. Nothing happens for any other instance, or when there is no caller.
     /// </summary>
-    /// <param name="moduleContainer">A provider <see cref="CreateForCallers"/> built.</param>
+    /// <param name="moduleContainer">A provider <c>CreateForCallers</c> built.</param>
     /// <param name="instance">The instance being handed out.</param>
     /// <param name="caller">The root-side scope it is handed to, or null.</param>
     public static void ReportIfServedAcrossCallers(IServiceProvider moduleContainer, object instance, MeshServiceProvider? caller)
@@ -505,7 +533,8 @@ internal sealed class ModuleFallbackSource(
     IServiceProvider root,
     Func<Type, bool> isModuleType,
     IEnumerable<ServiceDescriptor> rootOpenGenerics,
-    Func<Type, IReadOnlyList<Func<MeshServiceProvider?, object>>> registrationsElsewhere) : IServiceRegistrationSource
+    Func<Type, IReadOnlyList<Func<MeshServiceProvider?, object>>> registrationsElsewhere,
+    Func<string, int, MeshServiceProvider?, object>? resolveForwarded) : IServiceRegistrationSource
 {
     private readonly ImmutableDictionary<Type, ServiceDescriptor> openGenerics = rootOpenGenerics
         .Where(d => d.ServiceType.IsGenericTypeDefinition && d.ImplementationType is not null && !d.IsKeyedService)
@@ -566,8 +595,18 @@ internal sealed class ModuleFallbackSource(
             foreach (var rootRegistration in rootScope.RegistrationsOf(type))
             {
                 var stood = rootRegistration;
+                // 🚨 A registration a module made is asked of the generation THIS container belongs to, never of
+                // the root's forwarder, which answers from the current one (MeshWeaver.Plugins#8524). For the
+                // same caller the forwarder would have resolved it for.
+                var forwarded = resolveForwarded is null ? null : (stood.Descriptor as NotOwnedServiceDescriptor)?.Forwards;
                 yield return ServiceRegistration.ForDelegate(type, null,
-                    scope => scope.GetRequiredService<RootResolutionScope>().Scope.ResolveRegistration(stood, type),
+                    scope =>
+                    {
+                        var rootSide = scope.GetRequiredService<RootResolutionScope>().Scope;
+                        return forwarded is { } own && resolveForwarded is not null
+                            ? resolveForwarded(own.Module, own.Index, ModuleServiceProvider.CallerOfRootScope(rootSide))
+                            : rootSide.ResolveRegistration(stood, type);
+                    },
                     // Names the root registration it resolves, so the scoped-dependency walk follows
                     // exactly what this module's fallback reaches (ScopedDependencyWalk).
                     standsInFor: stood);

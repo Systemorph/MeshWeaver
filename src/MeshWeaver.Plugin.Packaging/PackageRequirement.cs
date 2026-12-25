@@ -67,6 +67,18 @@ public static class PackageRequirement
             : null;
     }
 
+    /// <summary>
+    /// Whether <paramref name="version"/> is ABOVE <paramref name="range"/>, so no newer version meets it
+    /// either: only a change of the requirement does. False for a version that is met or below, for a range
+    /// without an upper bound and for a shape <see cref="Satisfies"/> cannot read. Pure.
+    /// </summary>
+    /// <param name="range">The constraint half of a requirement (<c>^1.21.0</c>), or empty.</param>
+    /// <param name="version">The dependency's version.</param>
+    public static bool IsAbove(string? range, string version) =>
+        Satisfies(range, version) == false
+        && Parse(range!.Trim().TrimStart('^', '~', '=', '>')) is { } floor
+        && NuGetVersionComparer.Instance.Compare(version, floor.Text) > 0;
+
     private sealed record ParsedVersion(string Text, int Major, int Minor, int Patch);
 
     private static ParsedVersion? Parse(string? text)

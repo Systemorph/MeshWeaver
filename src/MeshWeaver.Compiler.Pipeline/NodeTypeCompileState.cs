@@ -213,6 +213,13 @@ public record NodeTypeCompileState
     /// <summary>See <see cref="NodeTypeDefinition.BuiltModuleVersionMvid"/> (#6831).</summary>
     public string? BuiltModuleVersionMvid { get; init; }
 
+    /// <summary>See <see cref="NodeTypeDefinition.BuiltSourceFingerprint"/> (#9409). Mirrored because
+    /// the sync seams mask it.</summary>
+    public string? BuiltSourceFingerprint { get; init; }
+
+    /// <summary>See <see cref="NodeTypeDefinition.BuiltSourceFingerprintMvid"/> (#9409).</summary>
+    public string? BuiltSourceFingerprintMvid { get; init; }
+
     /// <summary>See <see cref="NodeTypeDefinition.DeliveryHoldReason"/> (#6832). Mirrored because
     /// the sync seams mask it.</summary>
     public string? DeliveryHoldReason { get; init; }
@@ -276,6 +283,8 @@ public record NodeTypeCompileState
                 AdoptedModuleVersion = definition.AdoptedModuleVersion,
                 BuiltModuleVersion = definition.BuiltModuleVersion,
                 BuiltModuleVersionMvid = definition.BuiltModuleVersionMvid,
+                BuiltSourceFingerprint = definition.BuiltSourceFingerprint,
+                BuiltSourceFingerprintMvid = definition.BuiltSourceFingerprintMvid,
                 CurrentModuleVersion = definition.CurrentModuleVersion,
                 DeliveryHoldReason = definition.DeliveryHoldReason,
                 CurrentSourceFingerprint = definition.CurrentSourceFingerprint,
@@ -309,6 +318,7 @@ public record NodeTypeCompileState
         && AdoptedSourceIncludes is null && CurrentSourceIncludes is null
         && AdoptedModuleVersion is null
         && BuiltModuleVersion is null && BuiltModuleVersionMvid is null
+        && BuiltSourceFingerprint is null && BuiltSourceFingerprintMvid is null
         && CurrentModuleVersion is null
         && DeliveryHoldReason is null
         && CurrentSourceFingerprint is null

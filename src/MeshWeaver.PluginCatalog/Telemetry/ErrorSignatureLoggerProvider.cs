@@ -146,6 +146,34 @@ public sealed class ErrorSignatureLoggerProvider(ErrorSignatureCollector collect
         return null;
     }
 
+    /// <summary>
+    /// What the digest identifies a log record by, or <c>null</c> for a record it does not collect: below
+    /// <c>Error</c>, the reporter's own category, or a fault that already has its own ticket.
+    /// </summary>
+    internal static ErrorRecordIdentity? IdentityOf<TState>(string category, LogLevel logLevel, EventId eventId, TState state,
+        Exception? exception, Func<TState, Exception?, string> formatter)
+    {
+        if (logLevel is < LogLevel.Error or >= LogLevel.None
+            || category.StartsWith(OwnCategoryPrefix, StringComparison.Ordinal)
+            || string.Equals(eventId.Name, OwnTicketEventName, StringComparison.Ordinal))
+            return null;
+        var template = TemplateOf(state);
+        string? localShape = null;
+        if (template is null)
+        {
+            // No trustworthy template: the text is a value and stays here. Its shape tells
+            // this site apart from the next inside the signature; the wire gets the constant.
+            localShape = TelemetryRedaction.Normalize(formatter(state, exception));
+            template = WithheldTemplate;
+        }
+        else if (template.Length == 0)
+        {
+            template = exception?.GetType().FullName ?? "(no message)";
+        }
+        return ErrorRecordIdentity.Of(category, eventId.Id, template, exception?.GetType().FullName,
+            TopFrame(exception), localShape, ExceptionCodeOf(exception));
+    }
+
     private sealed class SignatureLogger(ErrorSignatureCollector collector, string category) : ILogger
     {
         private readonly bool isOwn = category.StartsWith(OwnCategoryPrefix, StringComparison.Ordinal);
@@ -156,25 +184,12 @@ public sealed class ErrorSignatureLoggerProvider(ErrorSignatureCollector collect
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            if (!IsEnabled(logLevel) || string.Equals(eventId.Name, OwnTicketEventName, StringComparison.Ordinal))
+            if (!IsEnabled(logLevel))
                 return;
             try
             {
-                var template = TemplateOf(state);
-                string? localShape = null;
-                if (template is null)
-                {
-                    // No trustworthy template: the text is a value and stays here. Its shape tells
-                    // this site apart from the next inside the signature; the wire gets the constant.
-                    localShape = TelemetryRedaction.Normalize(formatter(state, exception));
-                    template = WithheldTemplate;
-                }
-                else if (template.Length == 0)
-                {
-                    template = exception?.GetType().FullName ?? "(no message)";
-                }
-                collector.Record(category, eventId.Id, logLevel, template, exception?.GetType().FullName,
-                    TopFrame(exception), DateTimeOffset.UtcNow, localShape, ExceptionCodeOf(exception));
+                if (IdentityOf(category, logLevel, eventId, state, exception, formatter) is { } identity)
+                    collector.Record(identity, eventId.Id, logLevel, DateTimeOffset.UtcNow);
             }
             catch (Exception)
             {

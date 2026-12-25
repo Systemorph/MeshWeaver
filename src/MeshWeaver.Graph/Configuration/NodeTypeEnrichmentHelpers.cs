@@ -1389,8 +1389,12 @@ internal static class NodeTypeEnrichmentHelpers
             var summary = NodeTypeExecutionGate.RefusalSummary(nodeType, def);
             // Critical, not Warning: nothing this process does will change the verdict — only a
             // recompile of the live source or a rebake will. Same class of statement DbVersionGate
-            // makes when a portal is ahead of its schema.
-            logger?.LogCritical(
+            // makes when a portal is ahead of its schema. Critical ONCE per type and refusal: the
+            // next instance of the same type meets the same refusal, which is not a new fact.
+            var firstRefusal = meshHub.ServiceProvider.GetService<NodeTypeAdoptionRefusalLog>()
+                ?.FirstRefusedBuild("EnrichWithNodeType", nodeType, def) ?? true;
+            logger?.Log(
+                firstRefusal ? LogLevel.Critical : LogLevel.Information,
                 "EnrichWithNodeType: {Summary} Instance '{InstancePath}' is NOT being armed with "
                 + "those bytes; it serves the refusal overlay instead. {Recovery}",
                 summary, node.Path, NodeTypeExecutionGate.RecoveryVerb);

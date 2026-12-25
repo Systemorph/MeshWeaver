@@ -578,6 +578,29 @@ built. `AModuleWithCircuitBoundServicesLoadsAtBootTest` and
 `ModuleRootServicesSwapTest.AnUpdateWithCircuitBoundServices_SwapsLive` carry the Radzen shape, against
 a root-scoped stand-in that throws exactly as `RemoteNavigationManager` does.
 
+### A staged generation resolves its own registrations (MeshWeaver.Plugins#8524)
+
+A module can register a **platform class**: one whose assembly the image binds, so every generation shares its
+type. Such a registration is held in the module's container under its index key. An unkeyed resolve inside the
+module therefore falls back to the root, whose forwarder answers from the **current** generation.
+
+At boot that is the module itself. During a live swap it was not. Generation N+1 is built before it is made
+current, so its singletons captured **N's** instance. N was then retired and disposed it, and N+1 went on
+serving the disposed instance. Nothing repaired that by itself. Recycling a hub did not
+help, every further swap repeated it, and only a restart of the process ended it.
+
+The effect on a portal: after a live update of the content-indexing module, every upload, delete and bulk write
+on that process was dropped with "Content indexing observer is disposed".
+
+The root's forwarder now names the registration it hands out (`NotOwnedServiceDescriptor.Forwards`). A module
+container resolves that registration in the generation it belongs to: its own, or that of a module staged in the
+same swap. `AStagedGenerationHoldsItsOwnPlatformServiceTest` swaps a real module twice; without the change it
+fails on the first swap.
+
+**Not covered.** A consumer OUTSIDE the swapped modules that keeps an instance of a module's platform class (a
+root singleton, or a module that does not depend on it) still holds the retired generation's. Register an
+interface for such a consumer: its proxy follows the swap.
+
 ### A module's scoped service is the caller's (MeshWeaver#6584)
 
 Not building a scoped registration at boot only moved its construction to its first resolve — and

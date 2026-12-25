@@ -168,6 +168,32 @@ public static class ModuleDependencyFloor
     }
 
     /// <summary>
+    /// <paramref name="unmet"/>, each saying what it waits for when that is KNOWN: the dependency's install
+    /// record holds a version that meets the requirement and that needs a newer platform than the one running
+    /// (<see cref="PackagePlatformFloorGate.HeldSentence"/>). Nothing here can meet such a floor before the
+    /// platform rolls, and the roll does. Without that record nothing is claimed: a dependency that is merely
+    /// behind may as well be stuck. A hold the running platform already satisfies is stale and is not a wait.
+    /// Pure.
+    /// </summary>
+    /// <param name="unmet">The unmet floors.</param>
+    /// <param name="installed">The install records they were judged on.</param>
+    /// <param name="runningPlatform">The running platform version, or null when unknown.</param>
+    internal static ImmutableList<UnmetDependencyFloor> WithPlatformWait(
+        ImmutableList<UnmetDependencyFloor> unmet, IReadOnlyList<PackageManifest> installed, string? runningPlatform) =>
+    [
+        .. from floor in unmet
+           let held = installed.Where(p => string.Equals(p.Id, floor.Dependency, StringComparison.Ordinal))
+               .Select(p => (Version: PackagePlatformFloorGate.HeldVersionOf(p.HeldUpdate),
+                   Platform: PackagePlatformFloorGate.HeldFloorOf(p.HeldUpdate)))
+               .FirstOrDefault(h => h.Version is not null
+                   && Satisfies(PackageRequirement.RangeOf(floor.Requirement), h.Version) == true
+                   && PlatformFloor.Evaluate(h.Platform, runningPlatform).IsHeld)
+           select held.Version is null
+               ? floor
+               : floor with { AwaitedVersion = held.Version, AwaitedPlatform = held.Platform },
+    ];
+
+    /// <summary>
     /// Whether <paramref name="dependent"/>'s requirements can speak about the dependency build
     /// <paramref name="entry"/>: a dependent that states a floor is already on the tree's line
     /// (<see cref="OnLine"/>); one that states none speaks only about builds of the legacy line, and
@@ -300,8 +326,28 @@ public sealed record UnmetDependencyFloor(
     /// unmet (<see cref="ModuleLandingService.ProposeCheckedModuleSet"/>).</summary>
     public string? DependentModule { get; init; }
 
-    /// <summary>The one sentence every surface prints for it — both packages, both versions.</summary>
-    public string Describe() =>
+    /// <summary>The platform version this floor waits for, or null when it is not known to wait for one
+    /// (<see cref="ModuleDependencyFloor.WithPlatformWait"/>).</summary>
+    public string? AwaitedPlatform { get; init; }
+
+    /// <summary>The dependency's version that meets the floor and needs <see cref="AwaitedPlatform"/>.</summary>
+    public string? AwaitedVersion { get; init; }
+
+    /// <summary>Whether the loaded dependency is already ABOVE the requirement: no later build of it can meet
+    /// the floor, so only an update of the dependent ends the refusal.</summary>
+    public bool NeedsADependentUpdate =>
+        LoadedVersion.Length > 0 && PackageRequirement.IsAbove(PackageRequirement.RangeOf(Requirement), LoadedVersion);
+
+    /// <summary>The one sentence every surface prints for it — both packages, both versions, and what ends it
+    /// when that is known.</summary>
+    public string Describe() => Finding()
+        + (AwaitedPlatform is { } platform
+            ? $"; '{Dependency}' {AwaitedVersion} meets it and needs platform ≥ {platform}"
+            : NeedsADependentUpdate
+                ? $"; no later '{Dependency}' can meet it, '{Dependent}' itself has to be updated"
+                : "");
+
+    private string Finding() =>
         $"'{Dependent}'{(DependentVersion is { Length: > 0 } v ? $" {v}" : "")} requires {Requirement}, "
         + (LoadedVersion.Length == 0
             ? $"but package '{Dependency}' is MISSING its module: no copy of '{Module}' is landed here"
