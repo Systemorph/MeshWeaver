@@ -1387,17 +1387,23 @@ internal static class NodeTypeEnrichmentHelpers
         if (NodeTypeExecutionGate.Evaluate(def) is BuildExecutionVerdict.Refused)
         {
             var summary = NodeTypeExecutionGate.RefusalSummary(nodeType, def);
-            // Critical, not Warning: nothing this process does will change the verdict — only a
-            // recompile of the live source or a rebake will. Same class of statement DbVersionGate
-            // makes when a portal is ahead of its schema. Critical ONCE per type and refusal: the
-            // next instance of the same type meets the same refusal, which is not a new fact.
+            // Critical only where nothing this process does will change the verdict (a mesh that takes
+            // prebuilt bundles only). Where the mesh compiles, the refusal already asked for the
+            // compile that ends it: a Warning (NodeTypeExecutionGate.RefusalLogLevel, #10182). Full
+            // level ONCE per type and refusal: the next instance of the same type meets the same
+            // refusal, which is not a new fact. The mode is part of the key, because a reloaded
+            // Modules:RequirePrebuilt changes what the refusal means.
+            var canCompileLocally = !PrebuiltAssemblySeeder.RequirePrebuilt(meshHub.ServiceProvider);
             var firstRefusal = meshHub.ServiceProvider.GetService<NodeTypeAdoptionRefusalLog>()
-                ?.FirstRefusedBuild("EnrichWithNodeType", nodeType, def) ?? true;
+                ?.FirstRefusedBuild(
+                    canCompileLocally ? "EnrichWithNodeType" : "EnrichWithNodeType/RequirePrebuilt",
+                    nodeType, def) ?? true;
             logger?.Log(
-                firstRefusal ? LogLevel.Critical : LogLevel.Information,
+                firstRefusal ? NodeTypeExecutionGate.RefusalLogLevel(canCompileLocally) : LogLevel.Information,
                 "EnrichWithNodeType: {Summary} Instance '{InstancePath}' is NOT being armed with "
                 + "those bytes; it serves the refusal overlay instead. {Recovery}",
-                summary, node.Path, NodeTypeExecutionGate.RecoveryVerb);
+                summary, node.Path,
+                canCompileLocally ? NodeTypeExecutionGate.RecoveryHealedHere : NodeTypeExecutionGate.RecoveryVerb);
             return Observable.Return(
                 WithOverlaySelfHeal(
                     WithExecutionRefusedOverlay(
