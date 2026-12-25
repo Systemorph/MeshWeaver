@@ -66,6 +66,6 @@ public class TheSchedulerStateOfAnAreasCasesTest(ITestOutputHelper output) : Hub
             CreateHostAddress(), new LayoutAreaReference(area));
         var control = await stream.GetControlStream(area).Should().Within(10.Seconds())
             .Match(c => c is HtmlControl, cancellationToken: TestContext.Current.CancellationToken);
-        Assert.Equal(expected, ((HtmlControl)control!).Data);
+        Assert.Equal(expected, Assert.IsType<HtmlControl>(control).Data);
     }
 }
