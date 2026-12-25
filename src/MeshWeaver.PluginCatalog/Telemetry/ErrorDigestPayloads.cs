@@ -111,7 +111,8 @@ public static class ErrorDigestPayloads
 /// <param name="Category">The logger category (the type that logged).</param>
 /// <param name="EventId">The log event id, 0 when none.</param>
 /// <param name="Level"><c>Error</c> or <c>Critical</c>.</param>
-/// <param name="Template">The message TEMPLATE with placeholders, never a formatted message.</param>
+/// <param name="Template">The message TEMPLATE with placeholders, never a formatted message. A router-traffic report has
+/// its message type and role NAMES in place of those two placeholders (<see cref="MeshWeaver.Messaging.RouterTrafficReport"/>).</param>
 /// <param name="ExceptionType">The full type name of the exception, when one was logged.</param>
 /// <param name="TopFrame">The first application frame of the exception's stack, <c>Type.Method</c>, no arguments.</param>
 /// <param name="Count">Occurrences since the signature was first seen on this process.</param>
