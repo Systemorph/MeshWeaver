@@ -301,13 +301,22 @@ public static class ModuleDependencyFloor
     {
         ArgumentNullException.ThrowIfNull(landing);
         ArgumentNullException.ThrowIfNull(aboutToInstall);
+        return ProposeHoldingBack(hub, landing, aboutToInstall, ImmutableHashSet<string>.Empty).Select(answer => answer.Set);
+    }
+
+    /// <summary>The same, for a pass that may not activate every landed module
+    /// (<see cref="ModuleLandingService.ProposeHoldingBack"/>).</summary>
+    internal static IObservable<(ModuleSet? Set, ImmutableSortedSet<string> Held)> ProposeHoldingBack(
+        IMessageHub hub, ModuleLandingService landing, IReadOnlyList<PackageManifest> aboutToInstall,
+        IReadOnlySet<string> uncleared)
+    {
         // 🚨 BOTH, never one in place of the other: the record read is an eventually consistent
         // query that may still return a manifest phase 2 has just replaced, and the selection's
         // manifest may not have installed at all (held, failed). Every requirement either states
         // must be met — a stricter check fails closed, and the next wave proposes again.
-        return ReadInstalled(hub).SelectMany(installed => landing.ProposeCheckedModuleSet(installed
+        return ReadInstalled(hub).SelectMany(installed => landing.ProposeHoldingBack(installed
             .Concat(aboutToInstall.Where(p => !string.IsNullOrWhiteSpace(p.Id)))
-            .ToImmutableList()));
+            .ToImmutableList(), uncleared));
     }
 }
 
