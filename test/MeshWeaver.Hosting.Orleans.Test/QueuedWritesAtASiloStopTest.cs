@@ -72,6 +72,58 @@ public class QueuedWritesAtASiloStopTest(QueuedWritesAtASiloStopTest.Cluster mes
 }
 
 /// <summary>
+/// 🚨 #9684 as it was read on a running instance: ONE statement the store takes long to answer, and the
+/// accepted writes of other nodes queued behind it on the lane when the silo stops.
+/// </summary>
+[Collection(nameof(ProcessDumping))]
+public class OneSlowWriteAtASiloStopTest(OneSlowWriteAtASiloStopTest.Cluster mesh, ITestOutputHelper output)
+    : IClassFixture<OneSlowWriteAtASiloStopTest.Cluster>
+{
+    private const int Nodes = 10;
+
+    /// <summary>
+    /// The nine others are in the store while the first write is still unanswered, and that one is saved
+    /// when the store answers it.
+    /// </summary>
+    [Fact(Timeout = 240_000)]
+    public async Task TheOtherNodesWrites_DoNotWaitForIt_AndItIsSavedWhenTheStoreAnswers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const int owner = 1;
+        var paths = await QueuedWrites.ActivateOn(mesh, owner, Nodes, ct);
+        QueuedWrites.PutOnOneLane(mesh, owner, TimeSpan.Zero);
+        var access = mesh.Silo(owner).GetRequiredService<AccessService>();
+        IObservable<MeshNode> Write(string path) => access.RunAsSystem(() => mesh.Hub(owner)
+            .GetHostedHub(new Address(path), HostedHubCreation.Never)!.GetWorkspace().GetMeshNodeStream()
+            .Update(n => n with { Name = "v2" }));
+
+        using var held = mesh.Storage(owner).HoldWrites(paths[0]);
+        var executing = mesh.Storage(owner).HeldWrites(paths[0]).Replay();
+        using var connection = executing.Connect();
+        await Write(paths[0]).Should().Within(TestTimeouts.Convergence).Emit("the owner acknowledges the write", ct);
+        await executing.Should().Within(TestTimeouts.Convergence).Emit("its save is with the store, which does not answer", ct);
+        foreach (var path in paths.Skip(1))
+            await Write(path).Should().Within(TestTimeouts.Convergence).Emit("the owner acknowledges the write", ct);
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var drained = mesh.Drain(owner);
+        await Observable.Interval(TimeSpan.FromMilliseconds(50))
+            .Where(_ => paths.Skip(1).All(p => mesh.Stored(p)?.Name == "v2"))
+            .Should().Within(TestTimeouts.Convergence).Emit("the other nodes' writes reach the store past the one that waits", ct);
+        output.WriteLine($"the other {Nodes - 1} were saved after {clock.Elapsed}");
+        mesh.Stored(paths[0])?.Name.Should().Be("v1", "the store has not answered the first one yet");
+
+        held.Release();
+        await drained;
+        output.WriteLine($"stop took {clock.Elapsed}");
+        mesh.Stored(paths[0])?.Name.Should().Be("v2", "the stop still waited for the write the store was executing");
+    }
+
+    /// <summary>Its own cluster: the case stops a silo.</summary>
+    public class Cluster : QueuedWritesCluster;
+}
+
+/// <summary>
 /// The same stop, with the writes sent by ANOTHER silo. Such a patch is saved by the owner's post-commit
 /// flush, which queues on the lane on its own: the hub's dispose has nothing left to write and settles
 /// while the patch still waits, so waiting for the hubs alone does not cover it (#9684). Before the fix 11

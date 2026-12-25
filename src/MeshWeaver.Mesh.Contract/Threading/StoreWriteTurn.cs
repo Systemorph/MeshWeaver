@@ -19,7 +19,7 @@ namespace MeshWeaver.Mesh.Threading;
 /// <see cref="StoreWriteTurnExtensions.TrackStoreWriteTurn{T}"/>, which makes this turn the AMBIENT one
 /// for the duration of that subscribe. The ambient value lives in an <see cref="AsyncLocal{T}"/>,
 /// which the <see cref="ExecutionContext"/> carries across the storage chain's pool hops — the same
-/// carriage the lane already relies on for the caller's identity (<see cref="SerialWriteLane.Run{T}"/>
+/// carriage the lane already relies on for the caller's identity (<see cref="SerialWriteLane"/>
 /// captures it). A lane entered under it reports QUEUED, then STARTED when its leaf is invoked. Where
 /// the context does not reach (a write routed to another hub, a store with no lane) the turn simply
 /// stays <see cref="StoreWriteTurnState.NotQueued"/> and the deadline keeps answering "unknown" —
