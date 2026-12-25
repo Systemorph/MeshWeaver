@@ -1539,6 +1539,69 @@ def run_handoff_cases(root, case) -> None:
          rc == 0 and not dispatched, f"rc={rc} dispatched={dispatched} log={log}")
 
 
+CLOSURE_POST_STEP_ID = "closure_post"
+
+
+def run_closure_post_cases(root, case) -> None:
+    """`image-closure-record`'s POST, EXECUTED against a stub curl (MeshWeaver#10174): the inbox's "not now" is asked
+    again, a refusal is red at once, and an outage that lasts stays red."""
+    body = extract_step(root, CLOSURE_POST_STEP_ID)
+    accepted = '{"status":"accepted","signature":"verified","sender":null}'
+    busy = '{"error":"The inbox could not store the delivery just now — the store was busy; retry shortly."}'
+    record = '{"event":"image-closure","digest":"sha256:00"}'
+
+    def post(*answers: tuple[int, str, str]) -> tuple[int, str, int]:
+        """Each answer is (curl exit code, HTTP code, body); the last repeats. -> (rc, output, POSTs sent)"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            for no, (rc, http, text) in enumerate(answers, 1):
+                (tmp / f"a{no}").write_text(text)
+                (tmp / f"c{no}").write_text(f"{rc} {http}\n")
+            (tmp / "bin").mkdir()
+            stub = tmp / "bin" / "curl"
+            stub.write_text(f"""#!/usr/bin/env bash
+n=$(( $(cat {tmp}/n 2>/dev/null || echo 0) + 1 )); echo $n > {tmp}/n
+[ $n -le {len(answers)} ] || n={len(answers)}
+while [ $# -gt 0 ]; do
+  case "$1" in -o) cp {tmp}/a$n "$2" ;; --data-binary) cat "${{2#@}}" >> {tmp}/sent; echo >> {tmp}/sent ;; esac; shift
+done
+read -r rc http < {tmp}/c$n
+printf %s "$http"; exit "$rc"
+""")
+            stub.chmod(0o755)
+            (tmp / "image-closure").mkdir()
+            (tmp / "image-closure" / "image-closure.json").write_text(record)
+            env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp),
+                   "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "SECRET": "x", "CLOSURE_RETRY_SECONDS": "0 0 0",
+                   "CONTROL_URL": "https://control.example/api/hooks/Hosting/PlatformBuilds"}
+            done = subprocess.run(["bash", "-c", body], capture_output=True, text=True, cwd=root, env=env)
+            sent = (tmp / "sent").read_text().splitlines() if (tmp / "sent").exists() else []
+            if any(line != record for line in sent):
+                die(f"closure record: an attempt sent other bytes than the record: {sent}")
+            return done.returncode, done.stdout + done.stderr, len(sent)
+
+    got = post((0, "200", accepted))
+    case("closure record: a plain verified answer passes with ONE POST", got[0] == 0 and got[2] == 1, str(got))
+    for label, first in (("a busy store (503, the #10174 answer)", (0, "503", busy)), ("a gateway 502", (0, "502", "")),
+                         ("a gateway 504", (0, "504", "")), ("no connection", (7, "000", "")),
+                         ("a cut answer", (28, "200", accepted[:30]))):
+        got = post(first, (0, "200", accepted))
+        case(f"closure record: {label} is asked again, and the next answer decides", got[0] == 0 and got[2] == 2, str(got))
+    got = post((0, "503", busy))
+    case("closure record: a store that stays busy is RED after the bounded attempts, saying the record needs a re-run",
+         got[0] == 1 and got[2] == 4 and "::error::" in got[1] and "re-run this job" in got[1], str(got))
+    got = post((7, "000", ""))
+    case("closure record: an unreachable instance is RED after the bounded attempts", got[0] == 1 and got[2] == 4, str(got))
+    for http, text in (("401", ""), ("404", ""), ("413", ""), ("500", ""), ("500", "<html>fault</html>"), ("422", "{}")):
+        got = post((0, http, text), (0, "200", accepted))
+        case(f"closure record: a refusal is RED at once, never repeated: HTTP {http} {'with' if text else 'without'} a body",
+             got[0] == 1 and got[2] == 1, str(got))
+    got = post((0, "503", busy), (0, "401", ""))
+    case("closure record: a refusal after a busy answer is still RED", got[0] == 1 and got[2] == 2, str(got))
+    got = post((0, "503", accepted), (0, "200", accepted.replace("verified", "not-required")))
+    case("closure record: a stored but unverified answer is RED", got[0] == 1 and got[2] == 2, str(got))
+
+
 def run_heal_cases(root, case) -> None:
     """
     🚨 <b>MeshWeaver#3176 — an alert that cannot be resolved stops being an alert.</b>
@@ -3250,6 +3313,7 @@ printf %s "$http"; exit "$rc"
     print()
     print(f"── step `{HEAL_STEP_ID}` ──")
     run_heal_cases(root, case)
+    run_closure_post_cases(root, case)
 
     print()
     print("── control webhook preflight guard ──")
