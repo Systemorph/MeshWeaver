@@ -981,7 +981,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                 return Disposable.Empty;
             }
 
-            var typedObserver = new TypedContentObserver(observer, _jsonOptions, _contentTypeRegistry);
+            var typedObserver = new TypedContentObserver(observer, _jsonOptions, _contentTypeRegistry, LogUnhandledFault);
             // 🚨 Cross-hub reads route through IMeshNodeStreamCache (when one is
             // registered): one shared process-wide upstream subscription per
             // path. The cache holds the upstream alive; ad-hoc GetRemoteStream
@@ -989,13 +989,15 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             // making writes invisible to readers of the cached stream. See
             // Doc/GUI/ItemTemplateMeshNodeStreamBinding.
             if (_cache is not null && !IsOwn && _path is not null)
-                return new CompositeDisposable(
-                    _cache.GetStream(_path, _jsonOptions)
-                        .Where(n => n is not null)
-                        .Subscribe(typedObserver),
-                    // The observer holds the late-retype wait (see TypedContentObserver); it must
-                    // die with the subscription, not with the last emission.
-                    typedObserver);
+            {
+                var shared = _cache.GetStream(_path, _jsonOptions)
+                    .Where(n => n is not null)
+                    .Subscribe(typedObserver);
+                typedObserver.IsLive = true;
+                // The observer holds the late-retype wait (see TypedContentObserver); it must
+                // die with the subscription, not with the last emission.
+                return new CompositeDisposable(shared, typedObserver);
+            }
 
             // 🚨 The lease lives exactly as long as this subscription. The shared mesh-node
             // cache's hydration comes through here, so its entry IS the declared holder of the
@@ -1011,6 +1013,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                     .Where(change => change.Value != null)
                     .Select(change => change.Value!)
                     .Subscribe(typedObserver);
+                typedObserver.IsLive = true;
                 return new CompositeDisposable(subscription, lease, typedObserver);
             }
             catch
@@ -1025,6 +1028,22 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
         {
             observer.OnError(ex);
             return Disposable.Empty;
+        }
+    }
+
+    /// <summary>Records a subscriber that threw on a fault. Debug: the stream itself has already reported the fault.</summary>
+    private void LogUnhandledFault(Exception thrown)
+    {
+        try
+        {
+            _workspace.Hub.ServiceProvider.GetService<ILoggerFactory>()
+                ?.CreateLogger("MeshWeaver.Mesh.MeshNodeStream")
+                .LogDebug(thrown, "A subscriber of the node stream {Path} threw on its fault; the other subscribers are told all the same",
+                    _path ?? _workspace.Hub.Address.Path);
+        }
+        catch (ObjectDisposedException)
+        {
+            // The hub's scope is gone: there is nowhere left to write.
         }
     }
 
@@ -1063,9 +1082,18 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     /// </remarks>
     private sealed class TypedContentObserver(
         IObserver<MeshNode> inner, JsonSerializerOptions jsonOptions,
-        MeshWeaver.Mesh.Services.IMeshContentTypeRegistry? contentTypeRegistry = null)
+        MeshWeaver.Mesh.Services.IMeshContentTypeRegistry? contentTypeRegistry = null,
+        Action<Exception>? unhandledFault = null)
         : IObserver<MeshNode>, IDisposable
     {
+        private volatile bool _isLive;
+
+        /// <summary>
+        /// Set once the subscribe has returned: from then on a fault arrives in the shared stream's
+        /// fan-out. Before that it belongs to the subscribing caller, who is still there to catch it.
+        /// </summary>
+        public bool IsLive { set => _isLive = value; }
+
         // 🚨 A late re-type is delivered off the registering thread (the registry's documented
         // contract), so it can race a stream emission. Rx's own gate serialises the two — the
         // IObserver grammar is not optional, and hand-rolling the lock here would be one more
@@ -1198,10 +1226,23 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             return retyped.Content is JsonElement ? null : retyped;
         }
 
+        /// <remarks>
+        /// 🚨 A live fault is delivered to every subscriber of ONE shared subject, in turn. Rx rethrows
+        /// for a subscriber without an error handler, and that throw ended the fan-out: every
+        /// subscriber after it saw neither the fault nor another node, so a watcher that reopens on a
+        /// fault never did (Plugins#8528). The throw stays with the subscriber that caused it.
+        /// </remarks>
         public void OnError(Exception error)
         {
             _lateRetype.Disposable = Disposable.Empty;
-            _out.OnError(error);
+            try
+            {
+                _out.OnError(error);
+            }
+            catch (Exception thrown) when (_isLive)
+            {
+                unhandledFault?.Invoke(thrown);
+            }
         }
 
         public void OnCompleted()
