@@ -1183,6 +1183,12 @@ public sealed class ModuleLandingService : IDisposable
                         ? new[] { (kv.Key, Version: version) } : [])
                     .ToImmutableSortedDictionary(kv => kv.Key, kv => kv.Version, StringComparer.OrdinalIgnoreCase),
                 Environment.MachineName);
+            // After the set it explains, and only from a wave that judged: an unchecked proposal knows of no hold.
+            if (!judged.IsEmpty)
+                ModuleHoldStore.Write(baseDirectory,
+                    ModuleHoldStore.Of(plan, installed ?? [], landed, unmet,
+                        versionOf, DateTimeOffset.UtcNow),
+                    msg => logger?.LogWarning("[ModuleSet] {Message}", msg));
             if (proposed is not null)
                 logger?.LogInformation(
                     "[ModuleSet] landing wave complete — the mesh's module set is now {Sequence} "
