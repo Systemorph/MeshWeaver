@@ -929,6 +929,7 @@ jobs:
     - name: "The local node-test harness reds a case that depends on what ToObservable() queued (self-test)"
       run: |
         set -euo pipefail
+        shopt -s nullglob   # without a match the pattern itself would count as the one folder
         built=(tools/MeshWeaver.PluginTester/bin/Release/*/)
         [ "${#built[@]}" -eq 1 ] || { echo "::error::expected one tester build, found ${#built[@]}: ${built[*]}"; exit 1; }
         python3 .github/scripts/run-node-tests.py --self-test-trampoline "${built[0]}"
