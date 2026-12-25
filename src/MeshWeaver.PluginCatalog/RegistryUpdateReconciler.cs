@@ -1578,11 +1578,18 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             if (outcome.Failure is not null || landing is null)
                 return Observable.Return(outcome);
             // 🚨 #3395 — a landing reaches a boot (or a swap) only through the mesh's module set, and
-            // the set is checked against what installed packages require (#6067). A refusal here
-            // means a restart would NOT load the module, so it is the reload's failure, named.
+            // the set is checked against what installed packages require (#6067). A refusal here, or a
+            // set that holds THIS module back (#9295), means a restart would NOT load what landed, so
+            // it is the reload's failure, named.
             return ModuleDependencyFloor.ProposeChecked(hub, landing)
-                .Select(_ => outcome)
-                .DefaultIfEmpty(outcome)
+                .DefaultIfEmpty()
+                .SelectMany(_ => landing.IsHeldBack(moduleName))
+                .Select(held => !held ? outcome : outcome with
+                {
+                    Failure = $"{moduleName} is held back: it is landed, but the mesh keeps the build it runs until "
+                              + "what it requires, or what requires it, fits (the '[ModuleSet] HOLDING BACK' log line names it)",
+                    Transient = true,
+                })
                 .Catch((Exception ex) => Observable.Return(outcome with
                 {
                     Failure = $"the module set could not be proposed, so neither a swap nor a restart "
@@ -1948,9 +1955,9 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
         var landing = hub.ServiceProvider.GetService<ModuleLandingService>();
         if (landing is null)
             return Observable.Return(Unit.Default);
-        // 🚨 #6067 — CHECKED against what the installed packages require: a set whose declared
-        // dependency floors are not met is refused (faults), and the catch below keeps the mesh on
-        // the set it runs.
+        // 🚨 #6067 — CHECKED against what the installed packages require: what an unmet floor concerns
+        // is held back and the rest is proposed (#9295). A proposal that faults keeps the mesh on the
+        // set it runs.
         return ModuleDependencyFloor.ProposeChecked(hub, landing)
             .Select(_ => Unit.Default)
             .Catch((Exception ex) =>

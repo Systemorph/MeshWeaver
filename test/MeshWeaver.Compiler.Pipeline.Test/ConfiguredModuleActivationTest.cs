@@ -897,9 +897,9 @@ public class ConfiguredModuleActivationTest
     }
 
     /// <summary>
-    /// The projection onto the mesh's set carries the fallback pointer with the entry, and drops
-    /// it only when it names the set's own generation (the mid-wave shape: the entry moved to D
-    /// with the set's G as its fallback — G is the head now and needs no fallback to itself).
+    /// The projection onto the mesh's set carries the fallback pointer with the entry, except when it
+    /// names the set's own generation (the entry moved to D with the set's G as its fallback): G is the
+    /// head now, and D becomes the fallback.
     /// </summary>
     [Fact]
     public void TheProjectionOntoTheMeshSet_CarriesTheFallbackPointer_UnlessItNamesTheSetsGeneration()
@@ -924,14 +924,71 @@ public class ConfiguredModuleActivationTest
         var midWave = ModuleActivationBoot.ProjectOntoMeshSet(Record(name + "@d", name + "@g"), set)
             .Entries.Single();
         Assert.Equal(name + "@g", midWave.Directory);
-        Assert.Null(midWave.PreviousDirectory);
-        Assert.Null(midWave.PreviousVersion);
+        Assert.Equal("1.0.0", midWave.Version);
+        // Never a fallback to itself: the landed generation is the one left to try (#9295).
+        Assert.Equal(name + "@d", midWave.PreviousDirectory);
 
         var carried = ModuleActivationBoot.ProjectOntoMeshSet(Record(name + "@d", name + "@a"), set)
             .Entries.Single();
         Assert.Equal(name + "@g", carried.Directory);
         Assert.Equal(name + "@a", carried.PreviousDirectory);
         Assert.Equal("1.0.0", carried.PreviousVersion);
+
+        // Two builds landed while @g is held: the entry's labels are @d's, so @g states no identity of its
+        // own, and the newest build is the one to fall back to. The module's name may differ in case.
+        var heldLong = ModuleActivationBoot.ProjectOntoMeshSet(Record(name + "@d", name + "@c"),
+                set with { Versions = ImmutableSortedDictionary<string, string>.Empty
+                    .WithComparers(StringComparer.OrdinalIgnoreCase).Add(name.ToUpperInvariant(), "0.9.0") })
+            .Entries.Single();
+        Assert.Equal((name + "@g", "0.9.0", null), (heldLong.Directory, heldLong.Version, heldLong.FrameworkMvid));
+        Assert.Equal(name + "@d", heldLong.PreviousDirectory);
+    }
+
+    /// <summary>
+    /// 🚨 #9295 — a platform roll while a module is held back. The set still names the generation built for
+    /// the older platform. It loads after a roll within the major (first case). Should the new platform refuse
+    /// it, the landed build is measured next, so the boot never ends up without a module whose newer build
+    /// lies on the volume (second case).
+    /// </summary>
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(true, 3)]
+    [InlineData(false, 1)]
+    [InlineData(false, 3)]
+    public async Task AHeldModule_IsStillThereAfterAPlatformRoll(bool heldBuildLoads, int laterBuilds)
+    {
+        using var deployment = new Deployment();
+        var held = heldBuildLoads
+            ? await Land(deployment, ModuleBuiltAgainstThisPlatform(deployment.Module), "1.0.0", "an-older-build-of-this-major")
+            : await Shelve(deployment, ModuleBuiltAgainstAFuturePlatform(deployment.Module), "1.0.0", "an-older-build-of-this-major");
+        Assert.NotNull(await deployment.Landing.ProposeModuleSet().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken));
+        // Later builds land and are not proposed: that is what held back means.
+        var landed = new List<KeyValuePair<string, string>>();
+        for (var build = 1; build <= laterBuilds; build++)
+            landed.Add(new(await Land(deployment, ModuleBuiltAgainstThisPlatform(deployment.Module, "build" + build), $"1.{build}.0"), $"1.{build}.0"));
+
+        var (services, sets) = Boot(deployment);
+
+        Assert.NotNull(sets.Proposed);
+        Assert.Equal(held, sets.Proposed.Generations[deployment.Module]);
+        Assert.Empty(services.GetServices<IncompatibleModule>());
+        var installed = Assert.Single(services.GetServices<InstalledModuleAssembly>(),
+            m => string.Equals(m.Assembly.GetName().Name, deployment.Module, StringComparison.Ordinal));
+        var fallbacks = services.GetServices<FallbackModule>().ToArray();
+        if (heldBuildLoads)
+        {
+            Assert.Equal(held, Path.GetFileName(Path.GetDirectoryName(installed.Assembly.Location)));
+            Assert.Empty(fallbacks);
+        }
+        else
+        {
+            var fallback = Assert.Single(fallbacks);
+            Assert.Equal(held, fallback.Generation);
+            Assert.Equal("1.0.0", fallback.Version);
+            // The newest landed build, not one between: it is the likeliest to load on the new platform.
+            Assert.Equal(landed.Last(), KeyValuePair.Create(fallback.PreviousGeneration, fallback.PreviousVersion ?? ""));
+            Assert.Contains(FutureType, fallback.Reason, StringComparison.Ordinal);
+        }
     }
 
     /// <summary>
@@ -1468,12 +1525,12 @@ public class ConfiguredModuleActivationTest
 
     /// <summary>A module compiled against the REAL contract this process runs — the generation
     /// that loads.</summary>
-    private static byte[] ModuleBuiltAgainstThisPlatform(string moduleName) =>
-        Emit(moduleName, """
+    private static byte[] ModuleBuiltAgainstThisPlatform(string moduleName, string marker = "") =>
+        Emit(moduleName, $$"""
             using MeshWeaver.Mesh;
             public static class CodeViews
             {
-                public static string BuildContent(MeshNode node) => node.Id;
+                public static string BuildContent(MeshNode node) => node.Id + "{{marker}}";
             }
             """);
 
