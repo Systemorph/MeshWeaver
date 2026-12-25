@@ -2199,7 +2199,7 @@ def resolve_images(resolve: Resolve, tester: str, portal: str, version: str | No
                    short_sha: str, run_number: int, migration: str | None = None,
                    portal_tags: list[str] | None = None, armed: bool = False) -> tuple[dict[str, str], str] | str:
     """Required digests of one promoted set, or the reason they could not be had. The version tag is
-    tried in both historical shapes, then the exact identity tags promote writes in phase A.
+    tried in both historical shapes, then the exact identity tags promote writes.
 
     `armed` — the TARGET-SET question (core Doc/Architecture/OnePromotionGate → "The target set"):
     only a set whose PORTAL carries its version tag counts, because main-cd's `arm` job is the only

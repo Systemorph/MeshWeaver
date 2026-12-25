@@ -13,7 +13,7 @@ if (args.Length > 0 && args[0] == ModulePackCommand.Verb)
     return ModulePackCommand.Run(args.Skip(1).ToArray());
 
 if (args.Length > 0 && args[0] == ModuleFetchCommand.Verb)
-    return ModuleFetchCommand.Run(args.Skip(1).ToArray());
+    return await ModuleFetchCommand.RunAsync(args.Skip(1).ToArray());
 
 Console.Error.WriteLine("""
     usage: meshweaver-plugin-build module-pack <moduleOutputDir> [options]   (see module-pack --help)
