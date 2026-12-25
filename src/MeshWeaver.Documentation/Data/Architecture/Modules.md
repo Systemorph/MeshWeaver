@@ -458,7 +458,7 @@ What changed:
   changes.
 - **The reason says what is true:** *"landed on the volume, but NOT in the mesh's module set N (…)
   — boot DEFERS it, so a restart does NOT activate it"*, and where to look when no wave proposes:
-  the `[ModuleSet] NOT proposing` and `[DefaultInstall] module phase` log lines name the refusal
+  the `[ModuleSet] HOLDING BACK`, `[ModuleSet] NOT proposing` and `[DefaultInstall] module phase` log lines name the cause
   (an unmet dependency floor, a package the pass could not clear, an unreadable record).
 - The state stays `ExpectedLater` (Degraded): under `required-modules-readiness-only` only the
   image's own lost packs and an incompatible present module stall a roll.

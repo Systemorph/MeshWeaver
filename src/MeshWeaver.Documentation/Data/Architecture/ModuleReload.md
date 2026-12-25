@@ -78,8 +78,8 @@ a step. Pinned by `AModuleReloadStepHoldsItsActivationTest` (MeshWeaver.Hosting.
    `PluginBundleClient.AdoptModuleOutcome` with `unattended: false`: the reload is attended, like a
    Provision click, so the package's own update policy does not decline it. It runs on the
    reconciler's serialised lane and ends by proposing the module set
-   (`ModuleDependencyFloor.ProposeChecked`); a refused set is the reload's failure, because neither a
-   swap nor a restart would load the module.
+   (`ModuleDependencyFloor.ProposeChecked`); a refused set, or one that holds this module back, is the reload's
+   failure, because neither a swap nor a restart would load the module.
 2. **Compatibility is the floor, never a seal.** A bundle whose declared `minMeshVersion` is above the
    running platform is not downloaded, the landed generation keeps serving, and the item reads
    `declined — version X needs platform ≥ F; running R …` (policy `package-min-mesh-version`). Neither a

@@ -23,9 +23,9 @@ namespace MeshWeaver.PluginCatalog;
 ///
 /// <para><b>Where it is enforced — the proposal, and only there.</b> A landing wave does not move
 /// what the mesh runs; its PROPOSAL does (<c>Doc/Architecture/ModuleSetConvergence</c>). So the
-/// check runs when a wave proposes: a set in which a requirement is not met is NOT proposed, the
-/// refusal names both packages and both versions, and the mesh stays on the set it runs until a
-/// wave lands a dependency that satisfies the floor. Checking at boot instead would have to read
+/// check runs when a wave proposes: a package whose requirement is not met holds back itself and what
+/// depends on it (<see cref="ModuleSetPlan"/>), the log names both packages and both versions, and the
+/// unrelated part of the wave is proposed. Checking at boot instead would have to read
 /// install records before the mesh exists; checking per landing would judge a half-landed wave.</para>
 ///
 /// <para><b>What it deliberately does not judge.</b> A requirement whose dependency has no landed
@@ -204,6 +204,12 @@ public static class ModuleDependencyFloor
         MeshWeaver.Hosting.PrebuiltAdoptionPolicy.MajorOf(dependent.MinMeshVersion) is not null
         || BundleLine.Read(entry.FrameworkMvid, entry.MinMeshVersion, fallbackIdentity: null).Line == BundleLine.LegacyLine;
 
+    /// <summary>Whether a requirement of <paramref name="dependent"/> says anything about
+    /// <paramref name="entry"/> on platform line <paramref name="line"/> — the filter
+    /// <see cref="UnmetOnLine"/> applies. Pure.</summary>
+    internal static bool SpeaksAbout(PackageManifest dependent, ModuleActivationEntry entry, int? line) =>
+        OnLine(dependent, line) && (line is null || SameLine(dependent, entry));
+
     /// <summary>Whether <paramref name="record"/> belongs to platform line <paramref name="line"/>: its
     /// declared floor's line equals it, or it declares no floor, or the line is unknown. Pure.</summary>
     private static bool OnLine(PackageManifest record, int? line) =>
@@ -217,7 +223,7 @@ public static class ModuleDependencyFloor
     /// through the entry's own <see cref="ModuleActivationEntry.PackagePath"/>
     /// (<c>&lt;source&gt;/&lt;package&gt;</c>). Null when this deployment lands none.
     /// </summary>
-    private static ModuleActivationEntry? LandedModuleOf(
+    internal static ModuleActivationEntry? LandedModuleOf(
         string dependencyId, IReadOnlyList<PackageManifest> installed, ModuleActivationList landed)
     {
         static bool Usable(ModuleActivationEntry e) => e.Enabled && !string.IsNullOrWhiteSpace(e.Version);
@@ -265,9 +271,9 @@ public static class ModuleDependencyFloor
 
     /// <summary>
     /// Ends a landing wave the one checked way: reads the install records, then proposes the set
-    /// the activation record describes only when every requirement is met
+    /// the activation record describes, less what an unmet requirement holds back
     /// (<see cref="ModuleLandingService.ProposeCheckedModuleSet"/>).
-    /// Faults when the set is refused or the records cannot be read — the callers' existing answer
+    /// Faults when no safe set can be named or the records cannot be read — the callers' existing answer
     /// to a fault is "the mesh stays on its current set, the next wave proposes again".
     /// </summary>
     /// <param name="hub">The mesh hub.</param>
@@ -334,7 +340,7 @@ public sealed record UnmetDependencyFloor(
     public string? AwaitedVersion { get; init; }
 
     /// <summary>Whether the loaded dependency is already ABOVE the requirement: no later build of it can meet
-    /// the floor, so only an update of the dependent ends the refusal.</summary>
+    /// the floor, so only an update of the dependent ends the hold.</summary>
     public bool NeedsADependentUpdate =>
         LoadedVersion.Length > 0 && PackageRequirement.IsAbove(PackageRequirement.RangeOf(Requirement), LoadedVersion);
 

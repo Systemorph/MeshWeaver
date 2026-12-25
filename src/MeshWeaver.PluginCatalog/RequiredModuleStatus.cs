@@ -314,7 +314,7 @@ public static class RequiredModuleStatus
                     + (string.IsNullOrWhiteSpace(meshSet.ProposedBy) ? string.Empty : $" by {meshSet.ProposedBy}")
                     + ") — boot DEFERS it, so a restart does NOT activate it. It loads at the first "
                     + "restart after a landing wave proposes a module set naming it. If none does, "
-                    + "the proposal is being refused or withheld: the '[ModuleSet] NOT proposing' and "
+                    + "the module is held back or the proposal withheld: the '[ModuleSet] HOLDING BACK', '[ModuleSet] NOT proposing' and "
                     + "'[DefaultInstall] module phase' log lines name the cause (an unmet dependency "
                     + "floor, a package the pass could not clear, an unreadable activation record).";
             }
