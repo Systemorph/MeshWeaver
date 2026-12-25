@@ -2350,7 +2350,7 @@ jobs:
     needs: [preflight, gate, portal-image]
     if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25   # seven POSTs of at most 60 s and 10.5 min of waiting between them, with room to spare
     permissions:
       contents: read
       id-token: write   # the incoming gate checks the caller's GitHub OIDC token (gate-oidc.py)
@@ -2366,6 +2366,7 @@ jobs:
           name: image-closure
           path: ${{ runner.temp }}/image-closure
       - name: "POST the signed closure record; require ACCEPTED + VERIFIED"
+        id: closure_post   # executed by test-cd-steps.py against a stub curl
         env:
           CONTROL_URL: ${{ vars.CONTROL_WEBHOOK_URL }}
           SECRET: ${{ secrets.CONTROL_WEBHOOK_SECRET }}
@@ -2379,12 +2380,26 @@ jobs:
           BODY_FILE="$RUNNER_TEMP/image-closure/image-closure.json"
           [ -s "$BODY_FILE" ] || { echo "::error::the image-closure artifact is empty — portal-image recorded nothing"; exit 1; }
           SIG=$(openssl dgst -sha256 -hmac "$SECRET" -hex < "$BODY_FILE" | sed 's/^.*= /sha256=/')
-          # the job's OIDC token for the incoming gate, from a 0600 file (empty when none can be minted)
-          python3 .github/scripts/gate-oidc.py header-file "$URL" "$RUNNER_TEMP/gate.h"
-          code=$(curl -sS -o "$RUNNER_TEMP/closure-resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
-            -X POST "$URL" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: $SIG" -H "@$RUNNER_TEMP/gate.h" \
-            --data-binary "@$BODY_FILE") || { python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("signature") != "verified")' "$RUNNER_TEMP/closure-resp" 2>/dev/null || code=000; }   # only a whole, verified answer counts when the connection hung (MeshWeaver#10055)
-          echo "POST $URL -> $code"; cat "$RUNNER_TEMP/closure-resp" || true; echo
+          # 🚨 AN ANSWER THAT SAYS "NOT NOW" IS ASKED AGAIN (MeshWeaver#10174). The inbox answers 503 while the
+          # control instance's store is busy, and its write may still land afterwards; a cut connection proves as
+          # little. ONE such answer used to leave the image without a record for good: the reconciler re-attempts
+          # IMAGES, so no later run delivers this one (#9824, #9848, #10160, #10174). Repeating is safe: the record
+          # is keyed by the image's digest and ImageClosureIngest replaces it whole, so a second copy of these bytes
+          # writes the same node. No delivery GUID on purpose: the ingest claims a delivery's path once per process,
+          # so a repeat under the same id would lie undrained in the inbox. A refusal is never repeated.
+          read -ra delays <<< "${CLOSURE_RETRY_SECONDS:-15 30 60 120 180 225}"
+          tries=$(( ${#delays[@]} + 1 ))
+          for try in $(seq 1 "$tries"); do
+            : > "$RUNNER_TEMP/closure-resp"   # never read an earlier attempt's answer
+            # the job's OIDC token for the incoming gate, from a 0600 file (empty when none can be minted); per POST: it lives minutes
+            python3 .github/scripts/gate-oidc.py header-file "$URL" "$RUNNER_TEMP/gate.h"
+            code=$(curl -sS -o "$RUNNER_TEMP/closure-resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
+              -X POST "$URL" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: $SIG" -H "@$RUNNER_TEMP/gate.h" \
+              --data-binary "@$BODY_FILE") || { python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("signature") != "verified")' "$RUNNER_TEMP/closure-resp" 2>/dev/null || code=000; }   # only a whole, verified answer counts when the connection hung (MeshWeaver#10055)
+            echo "POST $URL -> $code (attempt $try of $tries)"; cat "$RUNNER_TEMP/closure-resp" || true; echo
+            case "$code" in 000|502|503|504) ;; *) break ;; esac
+            [ "$try" = "$tries" ] || sleep "${delays[$((try - 1))]}"
+          done
           verdict=$(tr -d '\n' < "$RUNNER_TEMP/closure-resp" 2>/dev/null | sed -n 's/.*"signature"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
           case "$code" in
             2*)
@@ -2394,7 +2409,8 @@ jobs:
               fi
               echo "- closure record for \`memex-portal-ai\` ACCEPTED, signature verified, at \`${URL%/api/hooks/*}\` — ingested as \`Admin/ImageClosures/memex-portal-ai-<digest>\`" >> "$GITHUB_STEP_SUMMARY"
               ;;
-            000) echo "::error::could not reach the control instance at all (DNS/TLS/connection) — the closure record was NOT delivered; the image itself is unaffected"; exit 1 ;;
+            000) echo "::error::the control instance gave no complete, verified answer in $tries attempts (see the curl errors above) — nothing proves the closure record was delivered; the image itself is unaffected. No later run delivers it: re-run this job"; exit 1 ;;
+            502|503|504) echo "::error::the control instance could not store the closure record in $tries attempts (last answer HTTP $code) — the image itself is unaffected. No later run delivers it: re-run this job once that instance's store answers again"; exit 1 ;;
             401) echo "::error::the control instance REFUSED the signature (401): secrets.CONTROL_WEBHOOK_SECRET and that instance's Hosting:PlatformWebhookSecret are not byte-identical"; exit 1 ;;
             404) echo "::error::the control instance does not allowlist the inbox target Admin/ImageClosures (404). Add a WebhookInbox slot to the control record: target 'Admin/ImageClosures', secretConfigKey 'Hosting:PlatformWebhookSecret' (renders WebhookInbox__Targets__N and __SecretConfigKey), then Reconcile — and the control image must carry ImageClosureIngest (#4066)."; exit 1 ;;
             413) echo "::error::the closure record exceeds the inbox cap (413) — image-closure-record.py should have refused it first; read its size"; exit 1 ;;
@@ -6598,7 +6614,7 @@ jobs:
           * an IMAGE job / promote / verify-images: no complete image set was published. Publication is all-or-nothing, so every self-updating install stays on the PREVIOUS image until a CD run promotes the full set.
           * arm: the FLEET is frozen on control (policy control-first-never-silent) when its ::error reads 'FLEET DELIVERY FROZEN ON CONTROL' - every image is published, but control has run none of the builds it was given for longer than the platformLagBoundMinutes bound, so control-first offers the fleet nothing. The error names control's running commit, the first build it missed and control's OWN self-update verdict (its /health self_update line); the open control-lag issue carries the same reading. The remedy is control's roll, never an arm override.
           * preflight / notify-platform-update: the images may be fine, but the release EVENT did not reach the control instance, so no node repo re-bakes against this commit until its own schedule poll (#2235). Read the job's ::error:: line - it names what to provision or what refused the delivery.
-          * image-closure-record: every image IS published - what failed is recording portal-ai's closure as mesh data on the control instance (#4066, Doc/Architecture/ImageClosureAsMeshData). Read the job's ::error:: line: a 404 means the control record does not yet allowlist the inbox target Admin/ImageClosures with secretConfigKey Hosting:PlatformWebhookSecret; a 401 a secret mismatch; an unverified 2xx a target declared without a secret key. No image and no publication is missing.
+          * image-closure-record: every image IS published - what failed is recording portal-ai's closure as mesh data on the control instance (#4066, Doc/Architecture/ImageClosureAsMeshData). Read the job's ::error:: line: a 404 means the control record does not yet allowlist the inbox target Admin/ImageClosures with secretConfigKey Hosting:PlatformWebhookSecret; a 401 a secret mismatch; an unverified 2xx a target declared without a secret key; no answer or a 503 means every one of the job's repeated attempts failed. No image and no publication is missing, but NO later run delivers this record and the automatic close below does not prove it exists: re-run the failed job (its artifact is kept 30 days) and read Admin/ImageClosures/memex-portal-ai-<digest> on the control instance.
           * satellite-compat (a matrix leg) / satellite-compat-image: the set IS published and the release event WAS sent - what failed is the per-build measurement that a satellite's NodeTypes still compile against it (the counterweight to the daily rebuild, 2026-09-12). A red leg means THIS BUILD BROKE that satellite: its types compiled against the set the fleet is on and do not against this one (a satellite that was already broken, or an unestablished baseline, is an advisory on the run page, never a red). The lines under Compatibility below name the types. No image and no publication is missing.
 
           The hourly reconciler will re-attempt main's HEAD on its own (bounded at 3 attempts per commit, logged here); you do NOT need to force a merge to trigger delivery. This issue CLOSES ITSELF when a CD run reports a successful heal (#3176). While it is open, a later red with the SAME failing job and ::error signature is commented here; a different cause files its own issue, and an arm freeze is commented on the open control-lag / fleet-unarmed issue instead.${compat}"
