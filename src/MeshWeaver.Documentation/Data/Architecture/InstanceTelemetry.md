@@ -45,7 +45,7 @@ every instance leaves, not a second inventory.
   addresses, bearer/basic credentials, JWTs, known token prefixes, query-string and `key=value`
   secrets and URL user info — on the sender before it leaves, and again on the registry.
 - **No log lines.** A signature is a logger category, an event id, the message TEMPLATE (the
-  `{OriginalFormat}` of the structured log call — placeholders, no values), the exception TYPE and the
+  `{OriginalFormat}` of the structured log call — placeholders, no values; one exception below), the exception TYPE and the
   first application FRAME (`Type.Method`, no arguments, no file, no line), with a count and first/last
   seen. There is no field for a formatted message, a stack trace or a sample, so a digest cannot leak
   what a line might carry. A record logged WITHOUT a template (`LogError($"…")`, a pre-formatted
@@ -64,6 +64,21 @@ every instance leaves, not a second inventory.
   filters it again and files it on the submission: in the message's Exception line as
   ``(SQLSTATE `53200`)`` and in its context as `exceptionCode=53200`. A submission without a code reads
   as before.
+- **A router-traffic report names its message type and role, and nothing else of itself.** In the two
+  `ROUTER_TRAFFIC` templates ([Router Traffic Detection](/Doc/Architecture/RouterTrafficDetection)) the
+  `{MessageType}` and `{Role}` placeholders are replaced by those two NAMES, for example
+  `ROUTER_TRAFFIC ORIGIN: SubscribeRequest was POSTED with the mesh hub as sender (sender: {Sender}, …`,
+  so two call sites that post different types are two signatures (MeshWeaver#10150). The names do not come
+  from the logged values: a NACK's `{MessageType}` value holds two addresses and a failure reason. The
+  detector states them in the record's event name (`RouterTrafficReport`), built from CLR types, and the
+  sender accepts only a known role and plain type identifiers. A NACK reads
+  `DeliveryFailure/<failed type>`; the failed type of a packaged message is named only when the hub's type
+  registry knows it. No address, id, path or payload has a form that passes. Every other template keeps
+  its placeholders and the signature it always had.
+  🚨 **An instance on a build with this change reports router traffic under NEW signatures.** An issue or
+  submission filed before it carries the old shared signature, which goes silent on that instance when it
+  updates, whether or not anything was fixed. Read the new signatures, by message type and role, before
+  closing one.
 - **No package names** in the summary — a count and a digest.
 - **Nothing from an instance that opted out** (below), and nothing from an instance that is not
   registered: an unregistered mesh has no key, so it has no channel.
