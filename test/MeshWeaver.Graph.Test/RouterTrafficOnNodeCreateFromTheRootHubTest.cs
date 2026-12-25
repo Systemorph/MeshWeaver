@@ -9,8 +9,10 @@ using MeshWeaver.AI;
 using MeshWeaver.Data;
 using MeshWeaver.Fixture;
 using MeshWeaver.Graph;
+using MeshWeaver.Graph.Logon;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
+using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
@@ -517,6 +519,42 @@ public class RouterTrafficOnNodeCreateFromTheRootHubTest : MonolithMeshTestBase
         messageType is nameof(SubscribeRequest) or nameof(SubscribeAck)
             or nameof(DataChangedEvent) or nameof(StreamEndedEvent)
             or nameof(StreamErrorEvent) or nameof(UnsubscribeRequest);
+
+    /// <summary>
+    /// #10150: the sign-in announcement. <c>LogonActionRunner</c> is a mesh singleton, so the hub it hands
+    /// every logon action is the router; this resolves the runner exactly as production does. The arrival
+    /// at the subscriber is the positive anchor: silence means nothing if nothing was announced.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ASignInAnnouncement_ReachesItsSubscriberWithoutTheRouterAsSender()
+    {
+        var arrived = new System.Reactive.Subjects.AsyncSubject<UserSignedIn>();
+        var client = GetClient(c => c.WithTypes(typeof(UserSignedIn)).WithHandler<UserSignedIn>((_, delivery) =>
+        {
+            arrived.OnNext(delivery.Message);
+            arrived.OnCompleted();
+            return delivery.Processed();
+        }));
+        Mesh.ServiceProvider.GetRequiredService<SignInNotificationTargets>().Add(client.Address);
+
+        const string user = "router-traffic-sign-in";
+        // The runner runs nothing for an identity without a profile.
+        await Mesh.ServiceProvider.GetRequiredService<AccessService>()
+            .RunAsSystem(() => Mesh.ServiceProvider.GetRequiredService<IMeshService>().CreateNode(
+                MeshNode.FromPath(user) with { NodeType = "User", Name = user, Content = new User { FullName = user } }))
+            .FirstAsync().Await(TestContext.Current.CancellationToken);
+        Mesh.ServiceProvider.GetRequiredService<LogonActionRunner>()
+            .RunFor(new AccessContext { ObjectId = user, Name = user }, [new AnnounceSignInLogonAction()])
+            .Subscribe(_ => { }, ex => Output.WriteLine(ex.ToString()));
+
+        var announcement = await arrived.Should().Within(TestTimeouts.Convergence)
+            .Emit(cancellationToken: TestContext.Current.CancellationToken);
+        announcement.UserPath.Should().Be(user);
+
+        DumpReports();
+        Origins().Where(r => r.MessageType == nameof(UserSignedIn)).Should().BeEmpty();
+        Reports().Where(r => r.Target == client.Address.ToString()).Should().BeEmpty();
+    }
 
     /// <summary>The node the recycle targets has to exist before it can be torn down.</summary>
     private async Task<string> SeedNode(string id)

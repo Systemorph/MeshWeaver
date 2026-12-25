@@ -522,6 +522,31 @@ answers `null` there. `GetMeshNodeOutcome` (and so `GetMeshNode`) settles the re
 the truth. `ReadIssuingHub()` keeps its fallback for its other callers. A caller that can settle
 without posting should take `TryReadIssuingHub()`.
 
+### A hub handed on inside a context, and a subscription no post shows (#10103, #10150)
+
+Two more shapes the ratchets could not see:
+
+- **`context.Hub` of a logon action.** `LogonActionRunner` is a singleton, so the hub it hands every
+  `ILogonAction` is the router. `AnnounceSignInLogonAction` posted `UserSignedIn` straight off it to
+  every registered subscriber. It now posts from `NodeOperationIssuingHub()`, and the receiver guard
+  treats `{context}.Hub` in a logon action as declared router-capable.
+- **`hub.GetWorkspace().GetRemoteStream(…)` in a helper.** The missing-page check in
+  MeshWeaver.Plugins (#10103) took its hub as a parameter and opened a layout-area stream on it, so the
+  router became the subscriber. `NoRemoteStreamIsOpenedOnAHubWithoutTheSubscribingSeam` now requires
+  `StreamSubscribingHub()` in front of every such chain in `src/`. The one exception is
+  `LayoutExtensions.GetControlStream(this IMessageHub, …)`, whose assembly sits below the seam's: its
+  caller hops.
+
+MeshWeaver.Plugins holds the same rule with `scripts/check-router-origins.py`: every targeted post,
+request and remote stream there names a seam or is one of a reviewed, shrink-only list.
+
+**A telemetry report cannot name the call site.** An instance's error digest carries the log template,
+never its values, so every ORIGIN report has one signature and every receiver report another, whatever
+the message was. Two reports with the same signature are therefore not shown to have the same cause.
+In a deployment of several processes, one request and its answer give each process one ORIGIN and one
+receiver line, and so does a one-way post handled in the process that sent it: the count does not
+separate them either. The instance's own log line names the message type and the frame.
+
 ## Reading a report
 
 `ROUTER_TRAFFIC ORIGIN:` prints up to twelve frames, with `MessageHub`'s own plumbing dropped off the
@@ -603,6 +628,8 @@ another process.
   plus the half that matters for the third: `StreamSubscribingHub()` must not resolve to
   `ReadIssuingHub()`'s hub, because that one registers no handlers and could never deliver a
   fan-out.
+- `RouterTrafficOnNodeCreateFromTheRootHubTest.ASignInAnnouncement_ReachesItsSubscriberWithoutTheRouterAsSender`
+  — #10150: the sign-in announcement, run by the runner the root container resolves.
 - `RouterAsNodeOperationOriginRatchetGuard` — the message-keyed `src/` ratchet, in two tests that
   fail independently: one asserts no new router-issued lifecycle site, the other asserts that the
   denominator was actually DERIVED (both families non-empty, every derived name resolving to a real
