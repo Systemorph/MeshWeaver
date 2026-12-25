@@ -158,9 +158,13 @@ public sealed class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDisposable
             {
                 var result = await client.CallToolAsync(
                     "delete",
-                    new Dictionary<string, object?> { ["path"] = "@" + path }!,
+                    DeleteArguments(path)!,
                     progress: null, options: null, cancellationToken: ct).ConfigureAwait(false);
                 ThrowIfError(result, $"delete({path})");
+                // The tool reports a refused path as a text line of an otherwise successful result.
+                if (DeleteFailure(ExtractText(result)) is { } failure)
+                    throw new InvalidOperationException(
+                        $"Remote MeshWeaver MCP call failed (delete({path})): {failure}");
                 return Unit.Default;
             }));
 
@@ -270,6 +274,23 @@ public sealed class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDisposable
             sdkLogs.EndConnect();
         }
     }
+
+    /// <summary>
+    /// The arguments of the remote <c>delete</c> tool: ONE argument, <c>paths</c>, holding a JSON
+    /// array as a string. A singular <c>path</c> is refused by the remote as an unknown argument.
+    /// </summary>
+    internal static Dictionary<string, object?> DeleteArguments(string path) =>
+        new() { ["paths"] = JsonSerializer.Serialize(new[] { "@" + path }) };
+
+    /// <summary>
+    /// The failure a <c>delete</c> answer reports, or null when the path is gone. The tool answers one
+    /// line per path; only <c>Deleted:</c> and <c>Nothing to delete at</c> mean that it no longer exists.
+    /// </summary>
+    internal static string? DeleteFailure(string text) =>
+        text.StartsWith("Deleted:", StringComparison.Ordinal)
+        || text.StartsWith("Nothing to delete at", StringComparison.Ordinal)
+            ? null
+            : string.IsNullOrWhiteSpace(text) ? "(empty answer)" : text;
 
     private static string ExtractText(CallToolResult result)
     {
