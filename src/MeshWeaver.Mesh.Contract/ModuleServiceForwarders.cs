@@ -622,9 +622,10 @@ internal static class ModuleServiceForwarding
                     // Resolved for the CALLER — the scope this transient forwarder is resolved in — so a
                     // module's scoped registration is that circuit's / request's / hub's instance, built
                     // against its NavigationManager and IJSRuntime (MeshWeaver#6584).
-                    root.Add(NotOwnedServiceDescriptor.Forwarder(type, sp => sp.GetRequiredService<ModuleContexts>()
-                        .ResolveModuleService(module, index, ModuleServiceProvider.CallerOfRootScope(sp)),
-                        ServiceLifetime.Transient));
+                    // It names the registration it hands out: a module container building a STAGED generation
+                    // must not take the instance from here, where the current one answers (MeshWeaver.Plugins#8524).
+                    root.Add(NotOwnedServiceDescriptor.ModuleForwarder(type, module, index, sp => sp.GetRequiredService<ModuleContexts>()
+                        .ResolveModuleService(module, index, ModuleServiceProvider.CallerOfRootScope(sp))));
                     break;
             }
         }
