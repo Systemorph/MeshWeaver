@@ -190,6 +190,50 @@ because calling a missing mesh-supplied assembly a broken NodeType sends the rea
 that was never broken. And every build diagnostic carries the **authored file and line** it came from,
 mapped back through the unit's origin map, instead of a line number in a generated `Combined.cs`.
 
+## A case runs in the strictest state the mesh runs one in
+
+Rx opens a *current-thread trampoline* around every subscription. Whether a case runs inside one depends on its area:
+
+| how the `Tests` area runs the case | inside a trampoline |
+|---|---|
+| calls it while the area is built (most areas) | yes |
+| `[MeshFact]`, through `MeshTestRunner` | yes, until its first real `await` |
+| `MeshTestCase.Of`, through `MeshTestRunner` | no |
+
+Inside a trampoline the parameterless `ToObservable()` only **queues** its
+items; they come after the caller has returned. A case that reads its answer right after `Subscribe` gets none, and one
+that blocks for it never ends. Called plainly, as the harness did until 2026-12, the same case passes, so the local loop
+was green on code the mesh gate then turned red.
+
+The harness now runs every case inside a trampoline, each on its own thread. For a `MeshTestCase` that is stricter than
+the mesh, on purpose: which area runs a case cannot be told from the source set, and production callers can be in either
+state.
+
+| the case | result |
+|---|---|
+| reads what `ToObservable()` queued | `FAIL`, with the case's own message |
+| blocks for it | `ERROR … not finished after 300 s`; the next case still runs |
+| iterates with `ToInlineObservable()` (`MeshWeaver.Mesh.Services`) | passes |
+
+**Fix the product code, not the case**, wherever the read is meant to answer during `Subscribe`: production callers
+can be inside a trampoline too, and one that blocks there gets no answer and no error.
+
+Two checks hold it. `run-node-tests.py --self-test-trampoline <assemblies>` executes the runner on a fixture with all
+three kinds of case, in the build job. `TheSchedulerStateOfAnAreasCasesTest` renders areas and pins the
+first table.
+
+## A skipped case was not run, and a Release suite is no substitute
+
+The mesh compiles node code in **Debug** (`EmitPipeline.CreateCompilationOptions`), and so does the harness; `--self-test`
+holds the two together. The level shows in behaviour: Release drops an initializer that sets the CLR default
+(`State { get; init; } = JobState.Queued`), and the hub's serializer reads the constructor's IL to decide whether such a
+value may be omitted. The same record is therefore stored **with** its state in Debug and **without** it in Release.
+
+A case that takes an argument (a hub, a layout area host) is `SKIP`ped here: only the `Tests` area can supply it. When a
+repository's own suite links the same sources and passes a hub, build that suite with `-c Debug` before reading its green
+as the mesh's; a Release run answers for a compiled module, not for node code. Node code compiled into a module runs as
+Release, so a case must hold at both levels.
+
 ## 🚨 It compiles anywhere and RUNS only where the reference set can be loaded
 
 This harness does two things, and only the first is host-agnostic. **Compiling against the platform
