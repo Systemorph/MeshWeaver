@@ -260,7 +260,8 @@ the process does not hold can only arrive with a restart. What was missing was t
 
 **A landing recycles each owner address ONCE.** `ModuleLiveActivation` hands every pending module of a
 pass to `ModuleLiveUpdater.SwapAll` as ONE swap. Each module is still loaded, refused or committed on
-its own, in order, with exactly the checks a single swap applies. What they share is the recycle: every
+its own, a dependency before the modules that reference it (whatever order the pass lists them in, since a
+dependent built against the new generation only links once that one is current), with exactly the checks a single swap applies. What they share is the recycle: every
 hub bound to any committed generation is torn down once, after the last commit, and every old
 generation is retired after those hubs are dead.
 
@@ -319,6 +320,13 @@ the first listed copy won (the suspected cause of the following, not yet observe
 `MeshWeaver.Reactive.ParallelReadExtensions`, a type the running `MeshWeaver.Messaging.Hub` defines, and the
 retry minutes later passed. A refusal for a missing type now also carries an advisory naming the copy it
 read (path, load context, mvid, type count). Tests: `ModuleLinkProbePlatformStaticClassTest`.
+
+**Among a module's own generations it reads the CURRENT one (2026-12-24).** A superseded generation stays
+in the process until its last reader lets go, and the list named it first: `MeshWeaver.AI` went live, and
+`MeshWeaver.Mcp`, built against that build, was refused in the same wave for a type only AI's boot
+generation lacked. It kept running its old build, and every later pass refused it again until a restart. The probe now ranks
+the default context first, then every live copy, then staged and superseded generations
+(`ModuleLoadContext.IsCurrentGeneration`). Tests: `ADependentLandingWithItsDependencyGoesLiveTest`.
 
 ### A hub with a step in flight is recycled when the step ends (MeshWeaver#7324)
 
