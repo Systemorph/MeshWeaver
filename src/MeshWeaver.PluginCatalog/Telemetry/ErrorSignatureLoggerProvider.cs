@@ -179,6 +179,12 @@ public sealed class ErrorSignatureLoggerProvider(ErrorSignatureCollector collect
             template = template.Replace("{MessageType}", report.MessageType, StringComparison.Ordinal)
                 .Replace("{Role}", report.Role, StringComparison.Ordinal);
         }
+        else if (string.Equals(category, ResilienceReport.Category, StringComparison.Ordinal))
+        {
+            // Every caller of the process shares this category and template; only the pipeline's own names
+            // tell them apart (MeshWeaver#8990).
+            template = ResilienceReport.Named(template, state);
+        }
         return ErrorRecordIdentity.Of(category, eventId.Id, template, exception?.GetType().FullName,
             TopFrame(exception), localShape, ExceptionCodeOf(exception));
     }

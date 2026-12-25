@@ -158,7 +158,8 @@ public static class WebhookInbox
     /// <see cref="AcceptedEventsName"/>.</summary>
     public const string GitHubEventHeader = "X-GitHub-Event";
 
-    /// <summary>The header GitHub stamps with the delivery's GUID — the same on a redelivery of it.</summary>
+    /// <summary>The header GitHub stamps with the delivery's GUID — the same on a redelivery of it. The fleet's
+    /// own signed reporters send it too, one GUID per report, so a retry is met as the same delivery (#10177).</summary>
     public const string GitHubDeliveryHeader = "X-GitHub-Delivery";
 
     /// <summary>A create refused because the inbox node is already stored — typed first, the message as the fallback.</summary>
@@ -178,7 +179,7 @@ public static class WebhookInbox
     /// The inbox id a VERIFIED delivery is stored under: GitHub's own delivery GUID (<see cref="GitHubDeliveryHeader"/>)
     /// in <c>N</c> form, so a redelivery of a delivery that WAS stored — and answered late, which GitHub records as
     /// a failure — lands on the same node instead of a second one. Null when the delivery carries no parseable GUID
-    /// (a sender that is not GitHub), which then gets a fresh id as before. Pure.
+    /// (a sender that names none), which then gets a fresh id as before. Pure.
     /// </summary>
     internal static string? DeliveryIdOf(IReadOnlyDictionary<string, string> headers) =>
         headers.TryGetValue(GitHubDeliveryHeader, out var raw) && Guid.TryParse(raw?.Trim(), out var guid)

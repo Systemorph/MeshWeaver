@@ -45,7 +45,7 @@ every instance leaves, not a second inventory.
   addresses, bearer/basic credentials, JWTs, known token prefixes, query-string and `key=value`
   secrets and URL user info — on the sender before it leaves, and again on the registry.
 - **No log lines.** A signature is a logger category, an event id, the message TEMPLATE (the
-  `{OriginalFormat}` of the structured log call — placeholders, no values; one exception below), the exception TYPE and the
+  `{OriginalFormat}` of the structured log call — placeholders, no values; two exceptions below), the exception TYPE and the
   first application FRAME (`Type.Method`, no arguments, no file, no line), with a count and first/last
   seen. There is no field for a formatted message, a stack trace or a sample, so a digest cannot leak
   what a line might carry. A record logged WITHOUT a template (`LogError($"…")`, a pre-formatted
@@ -73,12 +73,24 @@ every instance leaves, not a second inventory.
   detector states them in the record's event name (`RouterTrafficReport`), built from CLR types, and the
   sender accepts only a known role and plain type identifiers. A NACK reads
   `DeliveryFailure/<failed type>`; the failed type of a packaged message is named only when the hub's type
-  registry knows it. No address, id, path or payload has a form that passes. Every other template keeps
-  its placeholders and the signature it always had.
+  registry knows it. No address, id, path or payload has a form that passes. Every template not named in this list
+  keeps its placeholders and the signature it always had.
   🚨 **An instance on a build with this change reports router traffic under NEW signatures.** An issue or
   submission filed before it carries the old shared signature, which goes silent on that instance when it
   updates, whether or not anything was fixed. Read the new signatures, by message type and role, before
   closing one.
+- **A resilience record names its pipeline, and nothing else of itself.** Polly logs every caller of the
+  process under one category and one template, and a timeout event carries no exception and no frame, so the
+  digest said that *a* pipeline had timed out and not which (MeshWeaver#8990). In a record of category
+  `Polly` the `{EventName}`, `{PipelineName}`, `{PipelineInstance}` and `{StrategyName}` placeholders are
+  replaced by their values, for example
+  `Resilience event occurred. EventName: 'OnTimeout', Source: '-standard/deployment-report/Standard-TotalRequestTimeout', …`.
+  These are identifiers fixed in code: the instance is the name the HTTP client was registered under. A value
+  is accepted only as letters, digits, `-` and `_`, starting with a letter, at most 80 long; a host, an
+  address, a path, an e-mail, a GUID or a sentence stays a placeholder (`ResilienceReport`). 🚨 So never build an HTTP
+  client's name from data: a bare word passes that shape. The operation key and the result are never read.
+  Each pipeline and strategy is a signature of its own, and a signature filed before this change goes silent
+  when the instance updates, whether or not anything was fixed.
 - **No package names** in the summary — a count and a digest.
 - **Nothing from an instance that opted out** (below), and nothing from an instance that is not
   registered: an unregistered mesh has no key, so it has no channel.
