@@ -543,6 +543,17 @@ public class SerialWriteLaneLifecycleTest
         lane.HeldPaths().Should().BeEmpty();
     }
 
+    /// <summary>"/" names no path; taken as an empty one it would be unrelated to its own subtree.</summary>
+    [Theory]
+    [InlineData("/")]
+    [InlineData("")]
+    public void RunForAPath_RefusesAPathThatNamesNothing(string path)
+    {
+        using var registry = new IoPoolRegistry();
+        var lane = registry.GetSerialLane("pg:Postgres:nopath", registry.Get(IoPoolNames.PostgresWriteBudgetPrefix + "Postgres"));
+        Assert.Throws<ArgumentException>(() => lane.Run(_ => Task.FromResult(1), path));
+    }
+
     /// <summary>A delete, and a write that names no path, are overtaken by nothing.</summary>
     [Theory]
     [InlineData(true)]

@@ -126,8 +126,10 @@ public sealed class SerialWriteLane : IDisposable
     /// <returns>The write's result, or its fault.</returns>
     public IObservable<T> Run<T>(Func<CancellationToken, Task<T>> io, string path, bool isDelete = false)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        return RunCore(io, path.Trim('/'), isDelete);
+        // Trimmed first: "/" names no path, and as an empty one it would count as unrelated to its own subtree.
+        var onePath = path?.Trim('/');
+        ArgumentException.ThrowIfNullOrWhiteSpace(onePath, nameof(path));
+        return RunCore(io, onePath, isDelete);
     }
 
     private IObservable<T> RunCore<T>(Func<CancellationToken, Task<T>> io, string? path, bool isDelete)
@@ -253,14 +255,21 @@ public sealed class SerialWriteLane : IDisposable
         foreach (var write in ready)
             write.Turn.Subscribe(
                 _ => { },
-                ex => _logger?.LogError(ex, "[SerialWriteLane] a write that ran ahead of its turn on lane {Lane} faulted the lane", Name),
-                () =>
+                ex =>
                 {
-                    if (write.Ticket <= Interlocked.Read(ref _closedAfter))
-                        Interlocked.Increment(ref _overtaken);
-                    Leave(write);
-                    write.End();
-                });
+                    _logger?.LogError(ex, "[SerialWriteLane] a write that ran ahead of its turn on lane {Lane} faulted the lane", Name);
+                    // Over all the same: its turn waits for it, and with it everything behind.
+                    Ended(write);
+                },
+                () => Ended(write));
+
+        void Ended(PendingWrite write)
+        {
+            if (write.Ticket <= Interlocked.Read(ref _closedAfter))
+                Interlocked.Increment(ref _overtaken);
+            Leave(write);
+            write.End();
+        }
     }
 
     private static bool Related(string a, string b)
