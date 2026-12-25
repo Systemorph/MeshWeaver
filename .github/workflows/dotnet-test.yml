@@ -924,6 +924,15 @@ jobs:
         set -euo pipefail
         python3 .github/scripts/check-pinned-closure.py --self-test
         python3 .github/scripts/check-pinned-closure.py tools/MeshWeaver.PluginTester/bin/Release/*/mw-plugin-test.deps.json
+    # The local node-test harness runs a case in the scheduler state the mesh's Tests area runs it in. Proven by
+    # EXECUTING the runner, so it needs this job's SDK and build; the textual half is in `workflow-shell`.
+    - name: "The local node-test harness reds a case that depends on what ToObservable() queued (self-test)"
+      run: |
+        set -euo pipefail
+        shopt -s nullglob   # without a match the pattern itself would count as the one folder
+        built=(tools/MeshWeaver.PluginTester/bin/Release/*/)
+        [ "${#built[@]}" -eq 1 ] || { echo "::error::expected one tester build, found ${#built[@]}: ${built[*]}"; exit 1; }
+        python3 .github/scripts/run-node-tests.py --self-test-trampoline "${built[0]}"
     - name: "Every test project is in the solution"
       # 🚨 shard-assign.sh globs `find test -name '*.csproj'`, but the build builds
       # MeshWeaver.slnx. A test project missing from the solution is therefore ASSIGNED to a

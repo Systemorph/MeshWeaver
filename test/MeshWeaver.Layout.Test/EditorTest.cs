@@ -171,11 +171,12 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
         }
         catch (ObservableAssertionException ex)
         {
-            // Twice in CI this stream delivered not even its base frame, and nothing said where it stopped
+            // Twice in CI this wait gave up with nothing matched, and nothing said where it stopped
             // (#3413, #9956). Each hub's run level, closed gates and queue tell the cases apart: a stream hub
-            // still starting behind a gate, a turn never scheduled, or every hub idle and the frame lost.
+            // still starting behind a gate, a turn never scheduled, or every hub idle and the frame lost; the
+            // frame's version and keys tell a base frame whose area never came from no frame at all.
             throw new ObservableAssertionException(
-                $"{ex.Message}\nThe area's stream holds {(area?.Current is null ? "NO frame" : "a frame")}. Hubs:\n"
+                $"{ex.Message}\nThe area's stream holds {(area?.Current is null ? "NO frame" : "a frame")}. Frame: {DescribeFrame(area?.Current)}. Hubs:\n"
                 + Mesh.GetDisposalDiagnostics());
         }
 
@@ -836,6 +837,41 @@ public class EditorTest(ITestOutputHelper output) : HubTestBase(output)
 
     #endregion
 
+
+    /// <summary>
+    /// What the area's stream held when the wait in TestEditorWithoutResult gave up (#9956): the frame's
+    /// version, change type and author, then each collection with its keys and the type (or text) of each
+    /// value. Diagnostics only: it reads the frame on the failure path and changes nothing.
+    /// </summary>
+    private static string DescribeFrame(object? current)
+    {
+        if (current is null)
+            return "none";
+        if (current is not ChangeItem<EntityStore> item)
+            return "of type " + current.GetType().Name;
+        var head = "v" + item.Version + " " + item.ChangeType + " by " + (item.ChangedBy ?? "-");
+        if (item.Value is not { } store)
+            return head + ", no store";
+        if (store.Collections.IsEmpty)
+            return head + ", no collections";
+        return head + ", " + string.Join("; ", store.Collections
+            .OrderBy(c => c.Key, StringComparer.Ordinal)
+            .Select(c => c.Key + ": [" + string.Join(", ", c.Value.Instances
+                .Select(i => i.Key + "=" + DescribeValue(i.Value))
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .Take(20)) + (c.Value.Instances.Count > 20 ? ", ..." : "") + "]"));
+    }
+
+    private static string DescribeValue(object? value) => value switch
+    {
+        null => "null",
+        string text => Quote(text),
+        MarkdownControl markdown => "Markdown " + Quote(markdown.Markdown?.ToString()),
+        { } other => other.GetType().Name
+    };
+
+    private static string Quote(string? text) =>
+        text is null ? "null" : "'" + (text.Length > 120 ? text[..120] + "..." : text) + "'";
 
     protected override MessageHubConfiguration ConfigureHost(MessageHubConfiguration configuration)
     {

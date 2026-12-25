@@ -140,8 +140,8 @@ back the fixed 1 s / Error-per-re-open body fails both of its tests.
 All readers of a hub's own node share one stream, and a live fault is delivered to them in turn. Rx
 rethrows a fault for a subscriber without an error handler. That throw ended the delivery, so every
 subscriber behind it heard neither the fault nor another state, and a `SubscribeHubWatcher` among them
-never re-opened. The framework has such subscribers itself: the persistence sampler and the compile
-watcher.
+never re-opened. The framework had such subscribers itself: the persistence sampler and the compile
+kickoffs, until #10146 (below).
 
 `GetMeshNodeStream` now keeps the throw with the subscriber that caused it. It logs a
 plain rethrow at Debug, because the stream has already reported the fault, and a failing error handler
@@ -166,6 +166,25 @@ a query subscribed in another statement or by a method's caller, a `GetMeshNodeS
 change-feed watch, and a standing chain with a per-item `Take`. A green run means no new watch of
 the measured shape, not that every watch is guarded. The baseline is zero: the two sites it counted
 at seeding, the portal's e-mail senders, are converted.
+
+### Subscriptions of a hub to its own node (MeshWeaver#10146)
+
+A node hub saves its own node through a standing subscription, the persistence sampler. A fault of the
+node's stream ended it, and nothing opened it again. A later write by the hub that is not flushed on
+commit then existed only in memory. It was saved when the hub was disposed, and lost if the process died
+first. The hub's mark of its own writes and the automatic compile kickoffs had the same shape.
+
+They now read the node through `ActivityControlPlaneExtensions.ReopenAfterFault`. It has the hub
+watcher's cadence and the same terminal cases, so a hub that failed to initialize is not retried. The
+difference is what re-opens: only the source. State behind it survives the fault:
+
+- a pending save and a paced retry of a failed save are still carried out;
+- the replayed state is recognised and not saved again;
+- a one-shot kickoff that has run stays spent, so a re-open starts no second build.
+
+The two save subscriptions keep delivering while the hub shuts down, because a quiescing hub still
+accepts and acknowledges writes. `OwnNodeSubscriptionsReopenAfterAFaultTest` (`MeshWeaver.Graph.Test`)
+pins this on a running hub.
 
 ## Tests
 
