@@ -75,6 +75,9 @@ public sealed class ModuleVolumeReadingHostedService : IHostedService, IDisposab
             {
                 taken.OnNext(Unit.Default);
                 taken.OnCompleted();
+                // On the reader's pool thread, over the reading just taken.
+                if (activations.Read().DescribeNotCarriedOver() is { } missing)
+                    logger?.LogWarning("[ModuleActivation] {Missing}.", missing);
             },
             exception =>
             {

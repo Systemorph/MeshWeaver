@@ -152,6 +152,34 @@ public class ModuleTreePerPlatformLineTest : IDisposable
         Directory.Exists(Path.Combine(root, ModuleRoot.LinesDirectoryName)).Should().BeTrue();
     }
 
+    /// <summary>
+    /// 🚨 After a MAJOR roll the new major starts from its own empty tree, so what the installation had must be
+    /// landed again. Until then the process says which modules it lost, and by name.
+    /// </summary>
+    [Fact]
+    public void AfterAMajorRoll_EveryModuleTheEarlierMajorRan_IsNamedUntilItRunsAgain()
+    {
+        ModuleSetStore.Propose(V4, List(Entry("Chat", "Chat@v4", "4.9.0"), Entry("Mail", "Mail@v4", "4.9.0"),
+            Entry("Gone", "Gone@v4", "4.9.0")), "v4-replica").Should().NotBeNull();
+        var v5 = ModuleRoot.ForLine(root, 5);
+        ModuleActivationReport Report(params string[] loaded) => new PendingModuleActivations(v5)
+        {
+            EarlierMajor = new(() => ModuleSetStore.OfEarlierMajor(root, 5)),
+        }.Read(loaded.ToHashSet(StringComparer.OrdinalIgnoreCase));
+
+        var first = Report();
+        first.NotCarriedOver.ToArray().Should().Equal("Chat", "Gone", "Mail");
+        first.Describe().Should().Contain("ran here on platform major 4").And.Contain("Chat, Gone, Mail");
+
+        // Mail came back, and Gone was uninstalled on this major.
+        ModuleActivationSidecar.Write(v5, List(Entry("Gone", "Gone@v5", "5.0.0") with { Enabled = false }));
+        Report("Mail").NotCarriedOver.ToArray().Should().Equal("Chat");
+        Report("Mail", "Chat").DescribeNotCarriedOver().Should().BeNull();
+
+        ModuleSetStore.OfEarlierMajor(root, 4).Should().BeNull("no major before 4 proposed anything here");
+        ModuleSetStore.OfEarlierMajor("  ", 5).Should().BeNull("an unconfigured root is the image's own");
+    }
+
     private static string? Head(string lineRoot) =>
         ModuleActivationSidecar.Read(lineRoot).Entries.Single().Directory;
 

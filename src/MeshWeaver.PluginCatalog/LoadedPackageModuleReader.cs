@@ -87,11 +87,7 @@ public sealed class LoadedPackageModuleReader(ModuleLandingService landing) : IL
                 || string.IsNullOrWhiteSpace(segments[1])
                 || !loadedGenerations.TryGetValue(entry.Name, out var leaf))
                 continue;
-            var version = string.Equals(leaf, entry.Directory, StringComparison.Ordinal)
-                ? entry.Version
-                : string.Equals(leaf, entry.PreviousDirectory, StringComparison.Ordinal)
-                    ? entry.PreviousVersion
-                    : null;
+            var version = ModuleActivationStatus.VersionOf(entry, leaf, activation.MeshModuleSet);
             if (!string.IsNullOrWhiteSpace(version))
                 builder[segments[1]] = new LoadedPackageModule(entry.Name, version);
         }
