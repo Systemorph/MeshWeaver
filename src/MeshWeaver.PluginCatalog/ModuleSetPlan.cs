@@ -36,6 +36,10 @@ internal sealed record ModuleSetPlan(
     /// requires <paramref name="Requirement"/>, which <paramref name="NewVersion"/> does not meet.</summary>
     internal sealed record HeldForRunning(string Module, string Dependent, string Requirement, string NewVersion);
 
+    /// <summary>Module held by rule 2 → the held package it requires.</summary>
+    internal ImmutableSortedDictionary<string, string> HeldThrough { get; init; } =
+        ImmutableSortedDictionary.Create<string, string>(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Plans the set.</summary>
     /// <param name="installed">The install records the wave is judged on.</param>
     /// <param name="landed">The activation record.</param>
@@ -62,6 +66,7 @@ internal sealed record ModuleSetPlan(
         var held = ImmutableSortedSet.Create<string>(ignoreCase);
         var heldPackages = ImmutableHashSet.Create<string>(StringComparer.Ordinal);
         var forRunning = ImmutableList<HeldForRunning>.Empty;
+        var heldThrough = ImmutableSortedDictionary.Create<string, string>(ignoreCase);
 
         // Rule 1.
         foreach (var floor in unmet)
@@ -90,9 +95,13 @@ internal sealed record ModuleSetPlan(
                             && (Planned(r.Module) is not { } version || ModuleDependencyFloor.Satisfies(r.Range, version) == false));
                     if (follows)
                     {
-                        heldPackages = heldPackages.Add(record.Id);
-                        if (module is not null)
+                        if (module is not null && !held.Contains(module))
+                        {
                             held = held.Add(module);
+                            heldThrough = heldThrough.SetItem(module,
+                                record.Requires.Select(PackageDependencyGraph.DependencyId).First(heldPackages.Contains));
+                        }
+                        heldPackages = heldPackages.Add(record.Id);
                         grew = true;
                     }
                 }
@@ -180,7 +189,7 @@ internal sealed record ModuleSetPlan(
                     absent = absent.Add(module);
                 }
             }
-            return new ModuleSetPlan(generations, held, absent, forRunning);
+            return new ModuleSetPlan(generations, held, absent, forRunning) { HeldThrough = heldThrough };
         }
     }
 

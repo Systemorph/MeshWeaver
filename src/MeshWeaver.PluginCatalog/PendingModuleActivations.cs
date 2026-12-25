@@ -211,6 +211,39 @@ public sealed record ModuleActivationReport(
         !IsUndetermined && ModuleActivationStatus.IsPendingForPackage(Quarantined, packagePath);
 
     /// <summary>
+    /// The modules whose newest landed build is held back while the mesh stays on the build it runs (#9295).
+    /// Not <see cref="Pending"/>: a restart loads the set, and the set names the build that runs. Init-only,
+    /// for the same binary-compatibility reason as the rows above.
+    /// </summary>
+    public ImmutableList<ModuleHold> Held { get; init; } = [];
+
+    /// <summary>True when the state is KNOWN and a landed build is held back.</summary>
+    public bool HasHeld => !IsUndetermined && !Held.IsEmpty;
+
+    /// <summary>The hold on the module the install record at <paramref name="packagePath"/> landed, or null.
+    /// Blank matches nothing.</summary>
+    /// <param name="packagePath">The install record's mesh path.</param>
+    /// <returns>The hold, or null.</returns>
+    public ModuleHold? HoldForPackage(string? packagePath) =>
+        IsUndetermined || string.IsNullOrWhiteSpace(packagePath)
+            ? null
+            : Held.FirstOrDefault(h => string.Equals(
+                h.PackagePath?.Trim('/'), packagePath.Trim('/'), StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>One line naming every held module, by which package, and what ends it.</summary>
+    /// <param name="held">The holds.</param>
+    /// <param name="maxNamed">How many are named before the line truncates.</param>
+    /// <returns>The sentence.</returns>
+    public static string DescribeHeld(IReadOnlyCollection<ModuleHold> held, int maxNamed = 10)
+    {
+        ArgumentNullException.ThrowIfNull(held);
+        return $"{held.Count} module build(s) are held back, the build that runs stays and no restart changes that: "
+            + string.Join("; ", held.OrderBy(h => h.Name, StringComparer.OrdinalIgnoreCase)
+                .Take(Math.Max(1, maxNamed)).Select(h => $"{h.Name} {h.Describe()}"))
+            + (held.Count > maxNamed ? $"; …(+{held.Count - maxNamed})" : string.Empty);
+    }
+
+    /// <summary>
     /// The modules the previous platform major ran on this installation that do not run here yet, with that
     /// major. A major never loads another major's builds, so each one is back when a build for this major has
     /// landed and its set names it. Empty on an installation that never rolled from one major to the next.
@@ -276,6 +309,7 @@ public sealed record ModuleActivationReport(
                     + (HasPending ? "; " + ModuleActivationStatus.Describe(Pending) : string.Empty)
                 : ModuleActivationStatus.Describe(Pending))
               + (HasDeferred ? "; " + DescribeDeferred(Deferred) : string.Empty)
+              + (HasHeld ? "; " + DescribeHeld(Held) : string.Empty)
               + (HasDeclined ? "; " + DescribeDeclined(Declined) : string.Empty)
               + (HasQuarantined ? "; " + DescribeQuarantined(Quarantined) : string.Empty)
               + (HasFallbacks ? "; " + DescribeFallbacks(Fallbacks) : string.Empty)
@@ -1248,6 +1282,13 @@ public sealed class PendingModuleActivations(string moduleRoot)
             Quarantined = quarantined,
             Fallbacks = fallbackRows.ToImmutable(),
             FloorAdvisories = floorAdvisories,
+            // A row counts while the set still names another generation than the one that landed.
+            Held = [.. ModuleHoldStore.Read(ModuleRootPath).Where(hold =>
+                activation.Entries.Any(e => e.Enabled
+                    && string.Equals(e.Name, hold.Name, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(e.Directory, hold.Generation, StringComparison.Ordinal))
+                && sets.Proposed is { } set
+                && !string.Equals(set.Generations.GetValueOrDefault(hold.Name), hold.Generation, StringComparison.Ordinal))],
             EarlierMajor = EarlierMajor?.Value?.Major,
             // An entry disabled here was uninstalled on this major: not missing.
             NotCarriedOver = [.. (EarlierMajor?.Value?.Generations.Keys ?? [])

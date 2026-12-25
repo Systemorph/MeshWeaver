@@ -387,6 +387,12 @@ What the rules guarantee:
   platform major M and do NOT run on this one`, by name, and the activation report carries the same line.
   `Modules:Required` keeps a new replica unready until the modules it lists run, and the old replicas serve until then.
 
+**Where a hold is shown.** Every judged wave records its holds in `modules/sets/held.json` (`ModuleHold`): the
+module, the held and the running version, the package that holds it, the requirement, and since when. The package's
+card in the catalog says it in one sentence with what ends the hold, and so do the activation report and the health
+line (`ModuleActivationReport.Held`). The file is a report only: no boot and no wave reads it to decide anything,
+and a row counts only while the newest set still names another build than the one that landed.
+
 🚨 **One package that nobody updates can hold back a major version.** If AI 5 lands and an installed package
 still requires `AI@^4`, AI stays at 4 and so does everything that requires AI, until that package is updated
 or uninstalled. The log names it. Before #9295 the same case refused the whole wave for a package without a
