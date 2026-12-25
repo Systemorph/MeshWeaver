@@ -392,8 +392,8 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
                 [
                     .. modules.Order().Select(i =>
                     {
-                        var stays = ran.TryGetValue($"M{i}", out var old) && random.Next(3) == 0;
-                        var generation = stays ? old! : Generation(i, "new", Version());
+                        var generation = ran.TryGetValue($"M{i}", out var old) && random.Next(3) == 0
+                            ? old : Generation(i, "new", Version());
                         return new ModuleActivationEntry
                         {
                             Name = $"M{i}", Directory = generation, Version = versions[generation], PackagePath = $"Plugins/P{i}",
