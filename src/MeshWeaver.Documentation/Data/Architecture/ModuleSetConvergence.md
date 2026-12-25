@@ -387,6 +387,12 @@ What the rules guarantee:
   platform major M and do NOT run on this one`, by name, and the activation report carries the same line.
   `Modules:Required` keeps a new replica unready until the modules it lists run, and the old replicas serve until then.
 
+**The default install follows the same rule.** A package the pass cannot clear (a gate refusal, an ownership hold,
+missing parameters, an unreadable record) holds back its own newly landed module and what requires it, by rules 1
+to 3, and the rest of the selection is proposed. One whose landed build already runs holds back nothing. Before
+#9295 a single such package withheld the whole proposal: measured on one instance on 2026-12-24, every
+replica of a roll withheld its proposal, and the next lane that tries came five hours later.
+
 **Where a hold is shown.** Every judged wave records its holds in `modules/sets/held.json` (`ModuleHold`): the
 module, the held and the running version, the package that holds it, the requirement, and since when. The package's
 card in the catalog says it in one sentence with what ends the hold, and so do the activation report and the health

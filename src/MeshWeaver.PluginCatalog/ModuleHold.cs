@@ -12,6 +12,9 @@ public enum ModuleHoldKind
     RequiresHeldPackage,
     /// <summary>Another package stays on the build that runs now, and that build does not work with this one.</summary>
     NeededByRunningPackage,
+    /// <summary>The default install could not clear the package: a gate refusal, an ownership hold, missing
+    /// parameters or an unreadable install record.</summary>
+    NotCleared,
 }
 
 /// <summary>
@@ -43,6 +46,8 @@ public sealed record ModuleHold(
                 $": it requires {Requirement}, which is not met; ends when a fitting '{HeldBy}' lands or its own requirement changes",
             ModuleHoldKind.RequiresHeldPackage =>
                 $": it requires '{HeldBy}', which is held back itself; ends with that hold",
+            ModuleHoldKind.NotCleared =>
+                $": the default install could not clear '{HeldBy}' (its log line names the gate); ends when a pass clears it",
             _ => $": '{HeldBy}' stays on the build that runs now, which requires {Requirement}; "
                  + $"ends when '{HeldBy}' moves to a build that fits or is uninstalled",
         };
@@ -118,7 +123,7 @@ internal static class ModuleHoldStore
     /// <summary>The holds of one planned wave.</summary>
     internal static ImmutableList<ModuleHold> Of(
         ModuleSetPlan plan, IReadOnlyList<PackageManifest> installed, ModuleActivationList landed,
-        IReadOnlyList<UnmetDependencyFloor> unmet, Func<string, string, string?> versionOf, DateTimeOffset now)
+        IReadOnlyList<UnmetDependencyFloor> unmet, IReadOnlySet<string> uncleared, Func<string, string, string?> versionOf, DateTimeOffset now)
     {
         var wave = ModuleSetStore.GenerationsOf(landed);
         return
@@ -131,6 +136,8 @@ internal static class ModuleHoldStore
                let running = plan.ForRunning.FirstOrDefault(k => string.Equals(k.Module, module, StringComparison.OrdinalIgnoreCase))
                let reason = own is not null ? new Reason(ModuleHoldKind.Requirement, own.Dependency, own.Requirement)
                    : running is not null ? new Reason(ModuleHoldKind.NeededByRunningPackage, running.Dependent, running.Requirement)
+                   : uncleared.Contains(module) ? new Reason(ModuleHoldKind.NotCleared, installed.FirstOrDefault(p =>
+                       string.Equals(p.Module, module, StringComparison.OrdinalIgnoreCase))?.Id ?? module, null)
                    : new Reason(ModuleHoldKind.RequiresHeldPackage, plan.HeldThrough.GetValueOrDefault(module) ?? module, null)
                select new ModuleHold(module,
                    landed.Entries.FirstOrDefault(e => e.Enabled && string.Equals(e.Name, module, StringComparison.OrdinalIgnoreCase))?.PackagePath,

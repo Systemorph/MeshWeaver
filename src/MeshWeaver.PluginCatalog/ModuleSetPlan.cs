@@ -49,6 +49,9 @@ internal sealed record ModuleSetPlan(
     /// <param name="line">The platform line of the module tree; null judges every record.</param>
     /// <param name="versionOf">The version of one generation of a module, or null when it is not known.</param>
     /// <param name="shippedWithImage">Whether the image itself carries a module.</param>
+    /// <param name="uncleared">The modules the caller may not activate: a build of one that landed is held like a
+    /// package whose requirement is not met, and one that is not here at all is missing for what requires it.
+    /// One whose running build is the landed one holds nothing.</param>
     internal static ModuleSetPlan Of(
         IReadOnlyList<PackageManifest> installed,
         ModuleActivationList landed,
@@ -56,7 +59,8 @@ internal sealed record ModuleSetPlan(
         ModuleSet? newest,
         int? line,
         Func<string, string, string?> versionOf,
-        Func<string, bool> shippedWithImage)
+        Func<string, bool> shippedWithImage,
+        IReadOnlySet<string>? uncleared = null)
     {
         var ignoreCase = StringComparer.OrdinalIgnoreCase;
         var wave = ModuleSetStore.GenerationsOf(landed);
@@ -75,7 +79,16 @@ internal sealed record ModuleSetPlan(
             if (floor.DependentModule is { Length: > 0 } module && wave.ContainsKey(module))
                 held = held.Add(module);
         }
-        if (unmet.Count == 0)
+        foreach (var module in (uncleared ?? ImmutableHashSet<string>.Empty).Order(StringComparer.Ordinal))
+        {
+            if (wave.ContainsKey(module) ? !Moves(module) : shippedWithImage(module))
+                continue;
+            if (wave.ContainsKey(module))
+                held = held.Add(module);
+            heldPackages = heldPackages.Union(records
+                .Where(r => ignoreCase.Equals(ModuleOf(r) ?? r.Module, module)).Select(r => r.Id));
+        }
+        if (held.IsEmpty && heldPackages.IsEmpty)
             return Result();
 
         bool grew;

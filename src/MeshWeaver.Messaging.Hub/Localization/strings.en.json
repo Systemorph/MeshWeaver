@@ -1023,6 +1023,7 @@
   "ui.moduleHeldBack": "Version {0} is installed but held back (for {1} days); the version before it keeps running.",
   "ui.moduleHeldByRequirement": "It needs {0}, which this installation does not have yet. It starts once a fitting version of {1} is installed.",
   "ui.moduleHeldWithPackage": "It needs {0}, which is held back itself. It starts together with {0}.",
+  "ui.moduleHeldNotCleared": "This installation could not clear {0} for activation. It starts once the reason is resolved; the package's status names it.",
   "ui.moduleHeldForRunning": "{0} still needs {1} and would stop working with the new version. It starts once {0} is updated or uninstalled.",
   "ui.moduleHeldAtLanding": "Not installed on this platform: it needs {0}, this platform provides {1}. It installs when this installation updates to a platform that provides it.",
   "ui.moduleHeldAtLandingTypes": "Not installed on this platform: it references {0}, which this platform does not have. It installs when this installation updates.",

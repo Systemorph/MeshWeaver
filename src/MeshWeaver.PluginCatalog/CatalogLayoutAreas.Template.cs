@@ -771,6 +771,7 @@ public static partial class CatalogLayoutAreas
                     + hold.Kind switch
                     {
                         ModuleHoldKind.Requirement => host.Localize("ui.moduleHeldByRequirement", hold.Requirement ?? hold.HeldBy, hold.HeldBy),
+                        ModuleHoldKind.NotCleared => host.Localize("ui.moduleHeldNotCleared", hold.HeldBy),
                         ModuleHoldKind.RequiresHeldPackage => host.Localize("ui.moduleHeldWithPackage", hold.HeldBy),
                         _ => host.Localize("ui.moduleHeldForRunning", hold.HeldBy, hold.Requirement ?? "?"),
                     },

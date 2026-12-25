@@ -425,7 +425,8 @@ The boot default install (`InstanceAutoRegistrationService`) is **not** on this 
 installed package. Its log line `X is HELD, not installed — … could only resolve 'HEAD', which no
 publication sealed for this instance names` is about the package's **nodes**: a partition that a
 sync source keeps current has one writer, its sync, under policy `module-sync-per-manifest-hash`.
-Its `proposing NO module set — withheld` line only means that this pass makes no proposal. The
+When this pass cannot clear a package (such a hold, a gate refusal, missing parameters), it proposes the rest of
+the selection and names the module it `held back` (#9295; before, it proposed nothing at all). The
 module lane (hop 4) still lands and proposes on its own, and policy `packages-auto-update` keeps
 the module half from waiting for the partition's sync.
 
