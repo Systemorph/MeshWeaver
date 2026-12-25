@@ -1540,65 +1540,93 @@ def run_handoff_cases(root, case) -> None:
 
 
 CLOSURE_POST_STEP_ID = "closure_post"
+BUILD_FACT_POST_STEP_ID = "build_fact_post"
 
 
-def run_closure_post_cases(root, case) -> None:
-    """`image-closure-record`'s POST, EXECUTED against a stub curl (MeshWeaver#10174): the inbox's "not now" is asked
-    again, a refusal is red at once, and an outage that lasts stays red."""
-    body = extract_step(root, CLOSURE_POST_STEP_ID)
+def run_inbox_post_cases(root, case) -> None:
+    """main-cd's two signed deliveries, EXECUTED against a stub curl through the real post-signed-inbox.sh
+    (MeshWeaver#10174): the inbox's "not now" is asked again, a refusal is red at once, and an outage that lasts
+    stays red."""
     accepted = '{"status":"accepted","signature":"verified","sender":null}'
     busy = '{"error":"The inbox could not store the delivery just now — the store was busy; retry shortly."}'
     record = '{"event":"image-closure","digest":"sha256:00"}'
+    digest = "sha256:" + "0" * 64
 
-    def post(*answers: tuple[int, str, str]) -> tuple[int, str, int]:
+    def post(step: str, *answers: tuple[int, str, str], waits: str = "0 0 0") -> tuple[int, str, int]:
         """Each answer is (curl exit code, HTTP code, body); the last repeats. -> (rc, output, POSTs sent)"""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             for no, (rc, http, text) in enumerate(answers, 1):
                 (tmp / f"a{no}").write_text(text)
                 (tmp / f"c{no}").write_text(f"{rc} {http}\n")
+            scripts = tmp / ".github" / "scripts"
+            scripts.mkdir(parents=True)
+            for name in ("post-signed-inbox.sh", "gate-oidc.py"):
+                shutil.copy(root / ".github/scripts" / name, scripts / name)
+            (scripts / "acr-login.sh").write_text("exit 0\n")
             (tmp / "bin").mkdir()
-            stub = tmp / "bin" / "curl"
-            stub.write_text(f"""#!/usr/bin/env bash
+            stubs = {"curl": f"""#!/usr/bin/env bash
 n=$(( $(cat {tmp}/n 2>/dev/null || echo 0) + 1 )); echo $n > {tmp}/n
 [ $n -le {len(answers)} ] || n={len(answers)}
 while [ $# -gt 0 ]; do
-  case "$1" in -o) cp {tmp}/a$n "$2" ;; --data-binary) cat "${{2#@}}" >> {tmp}/sent; echo >> {tmp}/sent ;; esac; shift
+  case "$1" in
+    -o) cp {tmp}/a$n "$2" ;;
+    --data-binary) cat "${{2#@}}" >> {tmp}/sent; echo >> {tmp}/sent ;;
+    X-Hub-Signature-256:*) echo "${{1#*: }}" >> {tmp}/signatures ;;
+  esac; shift
 done
 read -r rc http < {tmp}/c$n
 printf %s "$http"; exit "$rc"
-""")
-            stub.chmod(0o755)
+""", "docker": f"#!/usr/bin/env bash\necho '\"{digest}\"'\n"}
+            for name, text in stubs.items():
+                (tmp / "bin" / name).write_text(text)
+                (tmp / "bin" / name).chmod(0o755)
             (tmp / "image-closure").mkdir()
             (tmp / "image-closure" / "image-closure.json").write_text(record)
-            env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp),
-                   "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "SECRET": "x", "CLOSURE_RETRY_SECONDS": "0 0 0",
-                   "CONTROL_URL": "https://control.example/api/hooks/Hosting/PlatformBuilds"}
-            done = subprocess.run(["bash", "-c", body], capture_output=True, text=True, cwd=root, env=env)
+            # The build-fact step hands its answer to the next step in /tmp/resp; a case must not touch the shared /tmp.
+            body = extract_step(root, step).replace("/tmp/resp", f"{tmp}/resp")
+            url = "https://control.example/api/hooks/Hosting/PlatformBuilds"
+            env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp), "SECRET": "x",
+                   "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "GITHUB_REPOSITORY": "Systemorph/MeshWeaver",
+                   "CLOSURE_RETRY_SECONDS": waits, "NOTIFY_RETRY_SECONDS": waits, "CONTROL_URL": url, "URL": url,
+                   "SHA": "abc1234", "V_PLUGIN": "4.0.1", "CORE_SHA": "c" * 40, "PLUGINS_SHA": "d" * 40}
+            done = subprocess.run(["bash", "-c", body], capture_output=True, text=True, cwd=tmp, env=env)
             sent = (tmp / "sent").read_text().splitlines() if (tmp / "sent").exists() else []
-            if any(line != record for line in sent):
-                die(f"closure record: an attempt sent other bytes than the record: {sent}")
+            signed = (tmp / "signatures").read_text().splitlines() if sent else []
+            if sent and (len(set(sent)) != 1 or signed != ["sha256=" + hmac.new(b"x", b.encode(), hashlib.sha256).hexdigest() for b in sent]):
+                die(f"{step}: the attempts did not send one body, each correctly signed: {sent} {signed}")
+            if sent and (sent[0] != record if step == CLOSURE_POST_STEP_ID else json.loads(sent[0])["portalDigest"] != digest):
+                die(f"{step}: sent something else than its fact: {sent[0]}")
             return done.returncode, done.stdout + done.stderr, len(sent)
 
-    got = post((0, "200", accepted))
-    case("closure record: a plain verified answer passes with ONE POST", got[0] == 0 and got[2] == 1, str(got))
-    for label, first in (("a busy store (503, the #10174 answer)", (0, "503", busy)), ("a gateway 502", (0, "502", "")),
-                         ("a gateway 504", (0, "504", "")), ("no connection", (7, "000", "")),
-                         ("a cut answer", (28, "200", accepted[:30]))):
-        got = post(first, (0, "200", accepted))
-        case(f"closure record: {label} is asked again, and the next answer decides", got[0] == 0 and got[2] == 2, str(got))
-    got = post((0, "503", busy))
-    case("closure record: a store that stays busy is RED after the bounded attempts, saying the record needs a re-run",
-         got[0] == 1 and got[2] == 4 and "::error::" in got[1] and "re-run this job" in got[1], str(got))
-    got = post((7, "000", ""))
-    case("closure record: an unreachable instance is RED after the bounded attempts", got[0] == 1 and got[2] == 4, str(got))
-    for http, text in (("401", ""), ("404", ""), ("413", ""), ("500", ""), ("500", "<html>fault</html>"), ("422", "{}")):
-        got = post((0, http, text), (0, "200", accepted))
-        case(f"closure record: a refusal is RED at once, never repeated: HTTP {http} {'with' if text else 'without'} a body",
-             got[0] == 1 and got[2] == 1, str(got))
-    got = post((0, "503", busy), (0, "401", ""))
-    case("closure record: a refusal after a busy answer is still RED", got[0] == 1 and got[2] == 2, str(got))
-    got = post((0, "503", accepted), (0, "200", accepted.replace("verified", "not-required")))
+    for step, what in ((CLOSURE_POST_STEP_ID, "closure record"), (BUILD_FACT_POST_STEP_ID, "build fact")):
+        got = post(step, (0, "200", accepted))
+        case(f"{what}: a plain verified answer passes with ONE POST", got[0] == 0 and got[2] == 1, str(got))
+        for label, first in (("a busy store (503, the #10174 answer)", (0, "503", busy)), ("a gateway 502", (0, "502", "")),
+                             ("a gateway 504", (0, "504", "")), ("no connection", (7, "000", "")),
+                             ("a cut answer", (28, "200", accepted[:30]))):
+            got = post(step, first, (0, "200", accepted))
+            case(f"{what}: {label} is asked again, and the next answer decides", got[0] == 0 and got[2] == 2, str(got))
+        got = post(step, (28, "200", accepted))
+        case(f"{what}: a complete verified answer whose connection hangs passes with ONE POST", got[0] == 0 and got[2] == 1, str(got))
+        got = post(step, (0, "503", busy))
+        case(f"{what}: a store that stays busy is RED after the bounded attempts",
+             got[0] == 1 and got[2] == 4 and "::error::" in got[1] and "HTTP 503" in got[1], str(got))
+        got = post(step, (7, "000", ""))
+        case(f"{what}: an unreachable instance is RED after the bounded attempts",
+             got[0] == 1 and got[2] == 4 and "::error::" in got[1], str(got))
+        for http, text in (("401", ""), ("404", ""), ("413", ""), ("500", ""), ("500", "<html>fault</html>"), ("422", "{}")):
+            got = post(step, (0, http, text), (0, "200", accepted))
+            case(f"{what}: a refusal is RED at once, never repeated: HTTP {http} {'with' if text else 'without'} a body",
+                 got[0] == 1 and got[2] == 1, str(got))
+        got = post(step, (0, "503", busy), (0, "401", ""))
+        case(f"{what}: a refusal after a busy answer is still RED", got[0] == 1 and got[2] == 2, str(got))
+        got = post(step, (0, "200", accepted), waits="15 soon")
+        case(f"{what}: a malformed list of waits is RED before anything is sent, and named",
+             got[0] == 1 and got[2] == 0 and "RETRY_SECONDS" in got[1], str(got))
+    got = post(CLOSURE_POST_STEP_ID, (0, "503", busy))
+    case("closure record: the red of a busy store says the job has to be re-run", "re-run this job" in got[1], str(got))
+    got = post(CLOSURE_POST_STEP_ID, (0, "503", busy), (0, "200", accepted.replace("verified", "not-required")))
     case("closure record: a stored but unverified answer is RED", got[0] == 1 and got[2] == 2, str(got))
 
 
@@ -3092,15 +3120,19 @@ def main() -> int:
     # every process on the runner (review on MeshWeaver#8372). Executed, not grepped: the script's
     # own signing line must sign exactly as `openssl -hmac` would, with the secret in no argv.
     announce = (root / ".github/scripts/post-self-update-announcement.sh").read_text()
-    sig_line = next((ln.strip() for ln in announce.splitlines() if ln.strip().startswith("SIG=")), "")
-    case("post-self-update-announcement.sh puts the HMAC secret on no command line",
-         sig_line != "" and "-hmac" not in "\n".join(ln for ln in announce.splitlines() if not ln.lstrip().startswith("#")),
+    transport = (root / ".github/scripts/post-signed-inbox.sh").read_text()
+    sig_line = next((ln.strip() for ln in transport.splitlines() if ln.strip().startswith("SIG=")), "")
+    case("post-signed-inbox.sh puts the HMAC secret on no command line",
+         sig_line != "" and "-hmac" not in "\n".join(ln for ln in transport.splitlines() if not ln.lstrip().startswith("#")),
          sig_line or "no SIG= line")
+    case("post-self-update-announcement.sh signs and sends through post-signed-inbox.sh, with no copy of its own",
+         "/post-signed-inbox.sh" in announce and "curl -" not in announce and "SIG=" not in announce, "a second transport")
     with tempfile.TemporaryDirectory() as sig_tmp:
         sig_body, sig_secret = '{"event":"self-update-available","deployment":"memex"}', "s3cr3t"
+        (Path(sig_tmp) / "body").write_text(sig_body)
         proc = subprocess.run(["bash", "-c", f"set -euo pipefail\n{sig_line}\nprintf '%s' \"$SIG\""],
                               capture_output=True, text=True, cwd=sig_tmp,
-                              env={**os.environ, "BODY": sig_body, "SECRET": sig_secret})
+                              env={**os.environ, "BODY_FILE": "body", "SECRET": sig_secret})
         want = "sha256=" + hmac.new(sig_secret.encode(), sig_body.encode(), hashlib.sha256).hexdigest()
         case("...and that line signs exactly the X-Hub-Signature-256 the inbox verifies",
              proc.returncode == 0 and proc.stdout == want, f"rc={proc.returncode} got={proc.stdout!r} want={want!r} {proc.stderr}")
@@ -3155,7 +3187,10 @@ printf %s "$http"; exit "$rc"
         got = announce_run((28, "200", text))
         case(f"announcement: a hung connection with this answer is red: {label}", got[0] == 1, str(got))
     # The lanes that POST to an inbox INLINE keep a complete answer too: it turned a green main run red (MeshWeaver#10052).
-    for lane, expected in (("main-cd.yml", 2), ("node-repo-ci-failure.yml", 1), ("node-repo-publish-bake.yml", 1)):
+    case("main-cd.yml: no inline signed POST is left — every delivery goes through post-signed-inbox.sh",
+         "X-Hub-Signature-256: $SIG" not in workflow_text and workflow_text.count("bash .github/scripts/post-signed-inbox.sh") == 2,
+         str(workflow_text.count("bash .github/scripts/post-signed-inbox.sh")))
+    for lane, expected in (("node-repo-ci-failure.yml", 1), ("node-repo-publish-bake.yml", 1)):
         lane_text = (root / ".github/workflows" / lane).read_text()
         posts = re.findall(r'curl -sS -o (\S+) -w [^\n]*\\\n(?:[^\n]*\\\n)*[^\n]*X-Hub-Signature-256(?:[^\n]*\\\n)*[^\n]*\) (\|\| [^#\n]*)', lane_text)
         case(f"{lane}: every inline signed POST is found", len(posts) == expected, str(posts))
@@ -3173,8 +3208,8 @@ printf %s "$http"; exit "$rc"
                     kept[label] = ran.stdout.strip()
             case(f"{lane}: on a hung connection ONLY a whole answer whose signature is `verified` counts",
                  kept == {label: "200" if label == "whole" else "000" for label in hung_answers}, str(kept))
-            case(f"{lane}: …by the same check as post-self-update-announcement.sh, not a second pattern",
-                 fallback.split("||")[1].replace(target, '"$resp"').strip(" {") in announce, fallback)
+            case(f"{lane}: …by the same check as post-signed-inbox.sh, not a second pattern",
+                 fallback.split("||")[1].replace(target, '"$RESP"').strip(" {") in transport, fallback)
     case("...and the shipped control-first hands the build over (no handover problem on main-cd.yml)",
          not any("hands the build" in p or "handover" in p for p in separation_problems(workflow_text)),
          str(separation_problems(workflow_text)))
@@ -3313,7 +3348,7 @@ printf %s "$http"; exit "$rc"
     print()
     print(f"── step `{HEAL_STEP_ID}` ──")
     run_heal_cases(root, case)
-    run_closure_post_cases(root, case)
+    run_inbox_post_cases(root, case)
 
     print()
     print("── control webhook preflight guard ──")
