@@ -1,8 +1,11 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using MeshWeaver.Plugin.Build;
+using MeshWeaver.Plugin.Packaging;
 using Xunit;
 
 namespace MeshWeaver.Graph.Test;
@@ -138,6 +141,101 @@ public class ModuleFetchTransferTest
 
         Assert.Equal(ModuleFetchStage.ConnectionFailed, refused.Stage);
         Assert.Equal(10, refused.Received);
+    }
+
+    [Theory]
+    [InlineData("1.0.0")]   // the bundle is not an archive
+    [InlineData(null)]      // the index is not JSON
+    public async Task TheCommand_ExitsAsARefusedRegistry_WhenThePayloadIsCorrupt(string? version)
+    {
+        await using var registry = new Registry((stream, ct) =>
+            Send(stream, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nnot a load", ct));
+        string[] args = ["Edu", "--registry", registry.Url, "--key", "mwi_probe"];
+
+        var exit = await ModuleFetchCommand.RunAsync(
+            version is null ? args : [.. args, "--version", version], Silence, Ct);
+
+        Assert.Equal(3, exit);
+    }
+
+    [Theory]
+    [InlineData("../escaped.txt")]
+    [InlineData("../../escaped.txt")]
+    [InlineData("Sub/../../escaped.txt")]
+    [InlineData("..\\escaped.txt")]
+    [InlineData("<absolute>")]
+    public async Task ABundleThatDeclaresAPathOutsideItsFolder_IsRefused_AndNothingIsWritten(string declared)
+    {
+        var sandbox = Directory.CreateTempSubdirectory("mw-fetch-escape-").FullName;
+        try
+        {
+            var output = Path.Combine(sandbox, "a", "out");
+            if (declared == "<absolute>")
+                declared = Path.Combine(sandbox, "escaped.txt").Replace('\\', '/');
+            // The harmless file comes FIRST: it must not be written either.
+            var bundle = Bundle("index.json", declared);
+            await using var registry = new Registry(async (stream, ct) =>
+            {
+                await Send(stream, $"HTTP/1.1 200 OK\r\nContent-Length: {bundle.Length}\r\n\r\n", ct);
+                await stream.WriteAsync(bundle, ct);
+            });
+
+            var exit = await ModuleFetchCommand.RunAsync(
+                ["Edu", "--registry", registry.Url, "--key", "mwi_probe", "--version", "1.0.0", "--out", output],
+                Silence, Ct);
+
+            Assert.Equal(3, exit);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(sandbox, "*", SearchOption.AllDirectories));
+        }
+        finally
+        {
+            Directory.Delete(sandbox, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task TheSameBundle_WithoutTheEscapingPath_IsWritten()
+    {
+        var output = Directory.CreateTempSubdirectory("mw-fetch-ok-").FullName;
+        try
+        {
+            var bundle = Bundle("index.json", "Sub/inside.txt");
+            await using var registry = new Registry(async (stream, ct) =>
+            {
+                await Send(stream, $"HTTP/1.1 200 OK\r\nContent-Length: {bundle.Length}\r\n\r\n", ct);
+                await stream.WriteAsync(bundle, ct);
+            });
+
+            var exit = await ModuleFetchCommand.RunAsync(
+                ["Edu", "--registry", registry.Url, "--key", "mwi_probe", "--version", "1.0.0", "--out", output],
+                Silence, Ct);
+
+            Assert.Equal(0, exit);
+            Assert.True(File.Exists(Path.Combine(output, "Edu", "Sub", "inside.txt")));
+        }
+        finally
+        {
+            Directory.Delete(output, recursive: true);
+        }
+    }
+
+    private static byte[] Bundle(params string[] declared)
+    {
+        using var buffer = new MemoryStream();
+        using (var archive = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            void Add(string name, string text)
+            {
+                using var writer = new StreamWriter(archive.CreateEntry(name).Open());
+                writer.Write(text);
+            }
+
+            Add(NuGetPackageWriter.ManifestEntry, JsonSerializer.Serialize(new { version = "1.0.0", content = declared }));
+            foreach (var path in declared)
+                Add($"{NuGetPackageWriter.ContentFolder}/{path}", "{}");
+        }
+
+        return buffer.ToArray();
     }
 
     private static async Task Send(Stream stream, string text, CancellationToken ct)
