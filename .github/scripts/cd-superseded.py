@@ -45,7 +45,9 @@ unreadable registry or compare is a refusal (exit 1). A later run delivers; noth
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -54,6 +56,7 @@ import sys
 import tempfile
 import time
 from typing import Callable
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ghrest  # noqa: E402
@@ -223,20 +226,34 @@ def self_test() -> int:
     check("...and the other line sees only its own", sets_of_line(rows, "3"), [(16834, "3.1.16834", "59c85b7")])
     check("the newest is the highest NUMBER, whatever order the registry lists", sets_of_line(rows[::-1], "4")[0][0], 16663)
     # The registry as #10112 and #10119 met it: the highest number was pushed long ago, a lower one late.
+    # Asked through `main`, so a window is caught wherever it is put back (#10127): in the one command that is
+    # known to list everything (any other is refused here), in what `tagged` returns, or in what `main` uses.
+    # 20,000 tags on each side: a cut that keeps more than that from one end goes unnoticed, and it is far
+    # above any window somebody would write. The second block reuses the first one's digests and names, each made unique.
+    filler = [(f"sha256:{n}", [f"staging-{n:07d}-1"]) for n in range(20000)]
     listed = [{"name": name, "digest": digest} for digest, names in
-              [("sha256:late", ["4.0.16659", "bef7788"])] + [(f"sha256:{n}", [f"staging-{n:07d}-1"]) for n in range(400)]
-              + [("sha256:high", ["4.0.16663", "e4e19a3"]), ("sha256:quiet", ["3.1.16834", "59c85b7"])] for name in names]
+              filler + [("sha256:late", ["4.0.16659", "bef7788"]), ("sha256:high", ["4.0.16663", "e4e19a3"]),
+                        ("sha256:quiet", ["3.1.16834", "59c85b7"])]
+              + [(f"{digest}-old", [f"{names[0]}0"]) for digest, names in filler] for name in names]
+    whole = ["az", "acr", "repository", "show-tags", "-n", "meshweaver", "--repository", "any",
+             "--detail", "-o", "json", "--only-show-errors"]
 
     def az(cmd: list[str], **_: object) -> subprocess.CompletedProcess:
-        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(listed[:300] if "--top" in cmd else listed))
-    real, subprocess.run = subprocess.run, az
-    try:
-        everything = tagged("any")
-    finally:
-        subprocess.run = real
-    check("a late push of a lower number does not hide the highest one",
-          sets_of_line(everything, "4"), [(16663, "4.0.16663", "e4e19a3"), (16659, "4.0.16659", "bef7788")])
-    check("a quiet line's set is found behind any number of others", sets_of_line(everything, "3"), [(16834, "3.1.16834", "59c85b7")])
+        if cmd != whole:
+            raise AssertionError(f"not the command that is known to list every tag: {cmd}")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(listed))
+
+    def newest_short(major: str) -> str:
+        printed = io.StringIO()
+        with (mock.patch.object(subprocess, "run", az), contextlib.redirect_stdout(printed),
+              mock.patch.object(sys, "argv", ["", "--newest-set", "--repository", "any", "--major", major])):
+            main()
+        return (printed.getvalue().splitlines() or ["main printed nothing"])[-1]
+    check("a late push of a lower number does not hide the highest one", newest_short("4"), "newest_short=e4e19a3")
+    check("a quiet line's set is found behind any number of others", newest_short("3"), "newest_short=59c85b7")
+    with mock.patch.object(subprocess, "run", az):
+        check("...and the lower set is still there to be compared with",
+              sets_of_line(tagged("any"), "4"), [(16663, "4.0.16663", "e4e19a3"), (16659, "4.0.16659", "bef7788")])
     for bad in (row("4.0.9000"), row("4.0.9000", "aaaaaaa", "bbbbbbb")):
         try:
             admit("e4e19a3", 9001, sets_of_line([bad], "4"), lambda base, head: {"status": "ahead"})
