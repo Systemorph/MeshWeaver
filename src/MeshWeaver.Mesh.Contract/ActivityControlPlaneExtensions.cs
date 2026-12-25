@@ -433,6 +433,27 @@ public static class ActivityControlPlaneExtensions
             onTransientFault, Delayless(scheduleReEstablish), onPoisonedContent, hub, scheduler: null);
     }
 
+    /// <summary>
+    /// <paramref name="source"/> as a stream that outlives its faults: <see cref="SubscribeHubWatcher{T}"/>
+    /// for a pipeline that keeps STATE behind the source. A fault re-opens only the source, on the same
+    /// cadence and with the same terminal cases; the operators behind it never see the fault. So a
+    /// <c>Take(1)</c> stays spent, a <c>DistinctUntilChanged</c> still knows the state a re-open replays,
+    /// and a pending sample window or retry survives (MeshWeaver#10146). After a terminal case it stays silent.
+    /// </summary>
+    /// <typeparam name="T">Element type produced by the source.</typeparam>
+    /// <param name="hub">The hub that owns the subscription.</param>
+    /// <param name="source">Factory that (re-)opens the source.</param>
+    /// <param name="logger">Optional logger for the fault lines.</param>
+    /// <param name="faultLogContext">Short human-readable name of the subscriber, for fault logs.</param>
+    /// <param name="throughShutdown">True keeps delivering while the hub shuts down, until the subscription
+    /// is disposed. For a subscriber that must see the writes a quiescing hub still accepts.</param>
+    internal static IObservable<T> ReopenAfterFault<T>(
+        IMessageHub hub, Func<IObservable<T>> source, ILogger? logger, string faultLogContext,
+        bool throughShutdown = false)
+        => System.Reactive.Linq.Observable.Create<T>(observer => SubscribeWithReEstablishCore(
+            source, observer.OnNext, hub.Address, logger, faultLogContext,
+            onTransientFault: null, schedule: null, onPoisonedContent: null, hub, scheduler: null, throughShutdown));
+
     private static IDisposable SubscribeWithReEstablishCore<T>(
         Func<IObservable<T>> source,
         Action<T> onNext,
@@ -443,7 +464,8 @@ public static class ActivityControlPlaneExtensions
         Func<TimeSpan, Action, IDisposable>? schedule,
         Action<Exception>? onPoisonedContent,
         IMessageHub? hub,
-        System.Reactive.Concurrency.IScheduler? scheduler)
+        System.Reactive.Concurrency.IScheduler? scheduler,
+        bool throughShutdown = false)
     {
         var serial = new System.Reactive.Disposables.SerialDisposable();
         // 🚨 #991 — the PENDING re-establish must be cancellable, and cancelled by teardown.
@@ -487,7 +509,7 @@ public static class ActivityControlPlaneExtensions
         // dispatched on another thread can still arrive; a hub that is shutting down must not run
         // watcher work (a cross-hub read, an own-node write) for it. Dropping it is correct: the
         // fresh activation installs a fresh watcher and observes the current state anew.
-        Action<T> deliver = hub is null
+        Action<T> deliver = hub is null || throughShutdown
             ? onNext
             : x =>
             {
@@ -631,7 +653,7 @@ public static class ActivityControlPlaneExtensions
         // 🚨 #3026 — the watcher's lifetime is the hub's TEARDOWN STATE, not its ShutDown phase.
         // ShuttingDown replays, so a hub that is already shutting down stops the watcher right
         // here, before Establish() ever subscribes: installing on a disposing hub is inert.
-        var teardown = hub is null
+        var teardown = hub is null || throughShutdown
             ? System.Reactive.Disposables.Disposable.Empty
             : hub.ShuttingDown.Take(1).Subscribe(
                 _ =>
