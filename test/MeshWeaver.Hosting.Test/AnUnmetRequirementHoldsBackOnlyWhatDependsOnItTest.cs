@@ -163,7 +163,8 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
         var (set, held) = await Holding(landing, records, Ai);
 
         held.Should().Equal(Ai, Chat);
-        Required(set).Generations[Mail].Should().Be(Landed()[Mail], "Mail is cleared and has nothing to do with AI");
+        Assert.NotNull(set);
+        set.Generations[Mail].Should().Be(Landed()[Mail], "Mail is cleared and has nothing to do with AI");
         set.Generations[Ai].Should().Be(before.Generations[Ai], "nobody cleared the new AI, and the running one stays");
         set.Generations[Chat].Should().Be(before.Generations[Chat], "Chat requires the package that is held");
         new PendingModuleActivations(root).Read(ImmutableHashSet<string>.Empty).Held
@@ -175,7 +176,8 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
         await Land(landing, Chat, "5.0.1");
         var (moved, nothing) = await Holding(landing, records, Ai);
         nothing.Should().BeEmpty("no unapproved build of AI would be activated");
-        Required(moved).Generations[Chat].Should().Be(Landed()[Chat]);
+        Assert.NotNull(moved);
+        moved.Generations[Chat].Should().Be(Landed()[Chat]);
     }
 
     [Fact]
@@ -189,7 +191,8 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
             [Record("AI", Ai), Record("Chat", Chat, "AI@>=4.0.0"), Record("Mail", Mail)], Ai);
 
         held.Should().Equal(Chat);
-        Required(set).Generations.Keys.Should().Equal(Mail);
+        Assert.NotNull(set);
+        set.Generations.Keys.Should().Equal(Mail);
     }
 
     private static Task<(ModuleSet? Set, ImmutableSortedSet<string> Held)> Holding(
