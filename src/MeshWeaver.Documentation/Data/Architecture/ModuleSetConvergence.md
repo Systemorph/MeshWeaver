@@ -498,7 +498,8 @@ place), so an update is only admitted when the next proposal will accept it. Sec
 landed reading that answers nothing, or faults, HOLDS the update: the record's `heldUpdate` says
 the requirement "could not be judged" and why, and the first pass whose readings answer decides
 again. Not changed: a host with no module host at all, a candidate that declares nothing, a
-dependency with no loaded and no landed module here, and a fresh install. The registry MODULE lane
+dependency that is not on this mesh at all, and a fresh install. (A CONTENT-ONLY dependency was in this
+list until 2026-12-25: see the next paragraph.) The registry MODULE lane
 (`RegistryUpdateReconciler.AdoptChecked`) now plans each adopt first (`PluginBundleClient.PlanModuleAdoption`,
 no transfer). Only a plan that LANDS is guarded: a newer version, a first landing, a repair, a
 rebuild or a fallback recovery. The guard is the same dependency verdict plus a binding of the
@@ -514,6 +515,18 @@ Pinned by
 `ADependencyUpdateIsJudgedAgainstTheLandedSetTest`. Which of the two readings let the 03:16 install
 through, an empty or faulted loaded reading or an image copy reading newer than the landed
 entry, was not read from that replica's logs; the change closes both.
+
+🚨 **A content-only dependency is judged on install exactly as on load.** The load of a NodeType judges a
+requirement on a package without a module against the version that package's root declares on this mesh
+(`NodeTypeDependencyFloorReader.JudgeContentOnly`). The installer did not, so the two disagreed. Measured
+2026-12-25: `Governance` was updated from the registry to a version requiring `Store@^4.3.0` while the mesh
+held Store 4.2, whose own update waited for a newer platform. The record said installed, and every replica
+then refused to load any of its types, among them a control plane other instances were waiting on.
+`PackageDependencyFloorGate.Evaluate` now takes the same reading
+(`NodeTypeDependencyFloorReader.FirstUnmetContent`) and holds the update; the installed version keeps
+serving, and the first pass after the dependency has landed applies it. The GitSync import lane
+(`ModuleSyncDecision.DeclineUnmetRequirements`) still judges loaded modules only, so it can still write
+such an update; that half is tracked in Systemorph/MeshWeaver#9390.
 
 🚨 **The per-process limit has a COMPILE half, and it is closed (#6195).** The import and the
 installer judge the floor where SOURCES are written; once one replica that meets the floor has
