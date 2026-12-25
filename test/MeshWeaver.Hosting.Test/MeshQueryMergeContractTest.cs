@@ -90,6 +90,30 @@ public class MeshQueryMergeContractTest
         paths.Should().Contain("b/two");
     }
 
+    /// <summary>
+    /// A provider fills its limit with rows the merge then folds: the frame is short although the
+    /// provider's page was full, and only <see cref="QueryResultChange{T}.OmittedRows"/> says so. A row two
+    /// providers both returned is not such a row, because neither page was shortened by it.
+    /// </summary>
+    [Fact(Timeout = 30_000)]
+    public async Task RowsOfOneProviderFoldedByTheMerge_AreCounted_RowsTwoProvidersShareAreNot()
+    {
+        var folding = new FakeProvider("folding",
+            () => Observable.Return(Initial(Node("a/Doc"), Node("a/doc"), Node("a/other"))));
+        var overlapping = new FakeProvider("overlapping", () => Observable.Return(Initial(Node("a/other"))));
+
+        var query = new MeshQuery([folding, overlapping], hub: null!);
+
+        var change = await ((IMeshQueryCore)query)
+            .Query<MeshNode>(new MeshQueryRequest { Query = "nodeType:Markdown", Limit = 3 }, Options)
+            .FirstAsync()
+            .Timeout(TimeSpan.FromSeconds(10))
+            .Await(TestContext.Current.CancellationToken);
+
+        change.Items.Should().HaveCount(2, "two paths that differ only in case are one row of the frame");
+        change.OmittedRows.Should().Be(1);
+    }
+
     [Fact(Timeout = 30_000)]
     public async Task AllProvidersSilent_EmitsEmptyInitial()
     {

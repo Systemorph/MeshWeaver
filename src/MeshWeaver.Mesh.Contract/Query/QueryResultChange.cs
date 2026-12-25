@@ -184,6 +184,22 @@ public record QueryResultChange<T>
     public IReadOnlyList<string>? Degradations { get; init; }
 
     /// <summary>
+    /// How many rows a provider returned that <see cref="Items"/> leaves out, because another row of the
+    /// SAME provider has the same path (paths that differ only in case count as the same), or because the
+    /// row was removed while the frame was being assembled.
+    ///
+    /// <para>🚨 <b>Such a row used up a place under the request's limit.</b> The provider applies the limit;
+    /// the aggregator folds afterwards. So <c>Items.Count</c> below the limit does NOT prove that the
+    /// result ends there: compare <c>Items.Count + OmittedRows</c> with the limit. A reader that pages
+    /// ends its walk on an EMPTY page, never on a short one. Measured on PostgreSQL: one such pair among
+    /// 3,000 rows ended a page walk 404 rows early, with no error.</para>
+    ///
+    /// <para>Set by the aggregator on the merged Initial; 0 on live deltas. Rows two DIFFERENT providers
+    /// both returned are not counted: each provider filled its own limit with distinct rows.</para>
+    /// </summary>
+    public int OmittedRows { get; init; }
+
+    /// <summary>
     /// The original query that produced this change.
     /// </summary>
     public ParsedQuery Query { get; init; } = null!;
