@@ -178,7 +178,7 @@ internal sealed class KernelExecutor(IMessageHub publicHub)
     private sealed record PendingRun(AsyncSubject<object?> Result, CancellationTokenSource Cancellation);
 
     private ILogger Logger => publicHub.ServiceProvider.GetRequiredService<ILoggerFactory>()
-        .CreateLogger<KernelExecutor>();
+        .CreateLogger<KernelExecutor>().NeverThrowing();
 
     public MessageHubConfiguration Configure(MessageHubConfiguration config)
     {

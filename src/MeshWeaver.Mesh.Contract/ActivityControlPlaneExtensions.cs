@@ -445,6 +445,8 @@ public static class ActivityControlPlaneExtensions
         IMessageHub? hub,
         System.Reactive.Concurrency.IScheduler? scheduler)
     {
+        // The re-open stands behind the log line that reports the fault.
+        logger = logger.NeverThrowing();
         var serial = new System.Reactive.Disposables.SerialDisposable();
         // 🚨 #991 — the PENDING re-establish must be cancellable, and cancelled by teardown.
         // `Observable.Timer` parks its entry on the process-wide `TimerQueue`, which is a
