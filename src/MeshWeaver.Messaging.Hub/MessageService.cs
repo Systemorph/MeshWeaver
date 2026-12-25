@@ -2132,7 +2132,8 @@ public class MessageService : IMessageService
 
             // Check if we need to defer this message - must check inside lock to avoid race with OpenGate
             bool shouldDefer = !takenByRoute && !gates.IsEmpty;
-            // Set by the two bypasses below. Those deliveries are exempt from gate ORDERING by
+            // Set for a delivery a route has taken, and by the two bypasses below. The bypassed
+            // deliveries are exempt from gate ORDERING by
             // design (deferring them deadlocks the hub), so the arrival-order barrier at the end
             // of this block must exempt them too — re-queueing a ShutdownRequest behind a backlog
             // would reintroduce exactly the teardown hang the bypass exists to prevent.

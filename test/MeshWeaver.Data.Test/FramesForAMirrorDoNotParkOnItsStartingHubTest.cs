@@ -54,8 +54,8 @@ public class FramesForAMirrorDoNotParkOnItsStartingHubTest(ITestOutputHelper out
             .GetRemoteStream<InstanceCollection, CollectionReference>(
                 CreateHostAddress(), new CollectionReference(nameof(FrameItem)))
             .Select(change => change.Value?.Instances.Values.OfType<FrameItem>().SingleOrDefault())
-            .Where(item => item is not null)
-            .Subscribe(item => values.OnNext(item!.Value), values.OnError);
+            .OfType<FrameItem>()
+            .Subscribe(item => values.OnNext(item.Value), values.OnError);
 
         for (var i = 0; i <= Changes; i++)
         {
