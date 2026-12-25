@@ -548,8 +548,13 @@ public sealed class ModulePlatformSurface
         // ordered by precedence. Taking the first of a name measured the module against whichever of
         // them listed first: memex 2026-11-23 refused MeshWeaver.AI and Essentials for lacking
         // ParallelReadExtensions the running platform defines, and the next landing minutes later
-        // passed. OrderBy is stable, so within a context the caller's order still decides.
-        foreach (var assembly in loadedAssemblies.OrderBy(a => IsDefaultContext(a) ? 0 : 1))
+        // passed. OrderBy is stable, so within a rank the caller's order still decides.
+        // 🚨 And a module's SUPERSEDED generation last: a dependent binds the generation the registry
+        // serves now (ModuleContexts.ResolveForDependent), while the one it replaced stays in this list
+        // until its last reader lets go. Measured 2026-12-24: MeshWeaver.AI went live and
+        // MeshWeaver.Mcp, built against that build, was refused in the same wave for lacking a type
+        // that only AI's boot generation lacked.
+        foreach (var assembly in loadedAssemblies.OrderBy(BindingRank))
         {
             var name = assembly.GetName().Name;
             if (!string.IsNullOrEmpty(name))
@@ -571,6 +576,13 @@ public sealed class ModulePlatformSurface
         return new ModulePlatformSurface(
             files.ToImmutable(), loaded.ToImmutable(), platformBound: platformBound);
     }
+
+    /// <summary>How near the front a loaded copy binds: the platform's, then any live copy, then a
+    /// module generation that is staged or superseded (<see cref="ModuleLoadContext.IsCurrentGeneration"/>).</summary>
+    private static int BindingRank(Assembly assembly) =>
+        IsDefaultContext(assembly) ? 0
+        : AssemblyLoadContext.GetLoadContext(assembly) is ModuleLoadContext { IsCurrentGeneration: false } ? 2
+        : 1;
 
     private static bool IsDefaultContext(Assembly assembly) =>
         // A null context (a byte-array load into a hidden context) is NOT the platform's: the
