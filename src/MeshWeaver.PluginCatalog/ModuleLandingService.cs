@@ -1158,8 +1158,13 @@ public sealed class ModuleLandingService : IDisposable
                     logger?.LogWarning("{Message}", msg);
                 },
                 onNotice: msg => logger?.LogWarning("{Message}", msg));
+            // The plan asks for the same few versions many times, and a miss reads the landing records.
+            var versions = new Dictionary<(string Module, string Generation), string?>();
+            string? versionOf(string module, string generation) =>
+                versions.TryGetValue((module, generation), out var known) ? known
+                    : versions[(module, generation)] = VersionOf(landed, index.Proposed, module, generation);
             var plan = ModuleSetPlan.Of(installed ?? [], landed, unmet, index.Proposed, BundleLine.RunningLine(null),
-                (module, generation) => VersionOf(landed, index.Proposed, module, generation), ShippedWithImage);
+                versionOf, ShippedWithImage);
             var identity = platform();
             // #6192 — the dependents this pass JUDGED: only their holds can be found cleared here. The
             // unchecked proposal (a registry publish) judges none and says nothing about them.
@@ -1174,9 +1179,9 @@ public sealed class ModuleLandingService : IDisposable
             var proposed = ModuleSetStore.ProposePlanned(baseDirectory, index, plan.Generations,
                 plan.RequirementsOf(installed ?? [], landed, index.Proposed),
                 plan.Generations
-                    .Select(kv => (kv.Key, Version: VersionOf(landed, index.Proposed, kv.Key, kv.Value)))
-                    .Where(kv => !string.IsNullOrWhiteSpace(kv.Version))
-                    .ToImmutableSortedDictionary(kv => kv.Key, kv => kv.Version!, StringComparer.OrdinalIgnoreCase),
+                    .SelectMany(kv => versionOf(kv.Key, kv.Value) is { } version && !string.IsNullOrWhiteSpace(version)
+                        ? new[] { (kv.Key, Version: version) } : [])
+                    .ToImmutableSortedDictionary(kv => kv.Key, kv => kv.Version, StringComparer.OrdinalIgnoreCase),
                 Environment.MachineName);
             if (proposed is not null)
                 logger?.LogInformation(

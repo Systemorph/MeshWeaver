@@ -72,6 +72,9 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
     private ImmutableSortedDictionary<string, string> Landed(string? at = null) =>
         ModuleSetStore.GenerationsOf(ModuleActivationSidecar.Read(at ?? root));
 
+    private static T Required<T>(T? value) where T : class =>
+        value ?? throw new InvalidOperationException($"the {typeof(T).Name} this test needs is missing");
+
     // ── the unrelated part moves ────────────────────────────────────────────────────────────────
 
     [Fact]
@@ -154,7 +157,7 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
         foreach (var (module, held) in new[] { (OpenAi, true), (Ai, true), (Mail, false) })
             (await landing.IsHeldBack(module).Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken))
                 .Should().Be(held, module);
-        set.Requirements![OpenAi].Should().Equal(["AI@~4.0.0"], "the next wave has to judge the same running build");
+        Required(set.Requirements)[OpenAi].Should().Equal(["AI@~4.0.0"], "the next wave has to judge the same running build");
     }
 
     /// <summary>A set written before requirements were recorded: the pair that runs together is known to work, and a
@@ -173,7 +176,7 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
 
         await Propose(landing, Record("AI", Ai), Record("OpenAI", OpenAi, "AI@^6.0.0"));
 
-        var set = ModuleSetStore.Read(root).Proposed!;
+        var set = Required(ModuleSetStore.Read(root).Proposed);
         set.Generations[OpenAi].Should().Be(before.Generations[OpenAi]);
         set.Generations[Ai].Should().Be(moves ? Landed()[Ai] : before.Generations[Ai]);
     }
@@ -194,7 +197,7 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
 
         var booted = ModuleActivationBoot.ProjectOntoMeshSet(ModuleActivationSidecar.Read(root), set,
             onDeferred: (module, why) => throw new InvalidOperationException($"{module} left the boot: {why}"),
-            landedDllExists: e => File.Exists(Path.Combine(root, "modules", e.Directory!, e.Name + ".dll")),
+            landedDllExists: e => File.Exists(Path.Combine(root, "modules", Required(e.Directory), e.Name + ".dll")),
             onSetGenerationMissing: (module, why) => throw new InvalidOperationException($"{module}: {why}"));
         booted.Entries.Select(e => e.Name).Order(StringComparer.Ordinal).ToArray()
             .Should().Equal(before.Generations.Keys.Order(StringComparer.Ordinal).ToArray());
@@ -221,7 +224,8 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
             ModuleSetStore.RecordAdoption(root, set, "replica");
             ModuleLandingService.CollectGarbage(root, log, TimeSpan.Zero, DateTime.UtcNow.AddYears(wave));
             File.Exists(Bytes(held)).Should().BeTrue($"the set names it after {wave} year(s) too");
-            set.Versions![Chat].Should().Be("4.0.0");
+            Required(Required(ModuleSetStore.Read(root).Proposed).Versions)[Chat.ToUpperInvariant()].Should().Be("4.0.0",
+                "read back, a module's name is not case-sensitive");
         }
         Directory.GetDirectories(Path.Combine(root, "modules"), Mail + "@*").Length.Should().BeLessThan(5, "control: the clean-up does collect");
         ModuleActivationSidecar.ReadLandings(root, Chat).Should().NotContain(r => r.Directory == held, "control: its landing record is gone");
@@ -289,7 +293,7 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
 
         File.WriteAllText(file, intact);
         await Propose(landing, records);
-        ModuleSetStore.Read(root).Proposed!.Generations.Keys.Should().Contain(OpenAi);
+        Required(ModuleSetStore.Read(root).Proposed).Generations.Keys.Should().Contain(OpenAi);
     }
 
     // ── replicas agree ──────────────────────────────────────────────────────────────────────────
@@ -390,7 +394,7 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
                 // What stays: every requirement of the running build that the running set met is still met.
                 var running = module is null ? record.Requires
                     : held && ran.ContainsKey(module)
-                        ? wave[module] == ran[module] ? record.Requires : newest.Requirements!.GetValueOrDefault(module) ?? []
+                        ? wave[module] == ran[module] ? record.Requires : Required(newest.Requirements).GetValueOrDefault(module) ?? []
                         : [];
                 foreach (var requirement in running)
                 {
