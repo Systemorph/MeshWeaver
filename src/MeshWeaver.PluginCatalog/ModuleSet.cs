@@ -55,7 +55,16 @@ public sealed record ModuleSet(
     string Id,
     ImmutableSortedDictionary<string, string> Generations,
     DateTime ProposedAtUtc,
-    string? ProposedBy = null);
+    string? ProposedBy = null)
+{
+    /// <summary>
+    /// Module simple name → what its package requires at the generation this set names. A later wave that
+    /// keeps a module at this generation has to judge the RUNNING build, and by then the install record
+    /// describes the newer one (<see cref="ModuleSetPlan"/>). Null, or without the module, where nothing
+    /// recorded it. Not part of <see cref="Id"/>: it says nothing about which bytes load.
+    /// </summary>
+    public ImmutableSortedDictionary<string, ImmutableList<string>>? Requirements { get; init; }
+}
 
 /// <summary>
 /// What one process recorded when it BOOTED onto a <see cref="ModuleSet"/> — the evidence that the
@@ -456,7 +465,11 @@ public static class ModuleSetStore
     // compared case-sensitively would silently defer a module whose entry differs only in case —
     // the same name reading as two.
     private static ModuleSet WithCaseInsensitiveGenerations(ModuleSet set)
-        => set with { Generations = set.Generations.WithComparers(StringComparer.OrdinalIgnoreCase) };
+        => set with
+        {
+            Generations = set.Generations.WithComparers(StringComparer.OrdinalIgnoreCase),
+            Requirements = set.Requirements?.WithComparers(StringComparer.OrdinalIgnoreCase),
+        };
 
     /// <summary>
     /// Proposes the set the deployment's activation record currently describes — the coordination
@@ -500,6 +513,23 @@ public static class ModuleSetStore
             else
                 generations = generations.Remove(name);
         }
+        return ProposePlanned(baseDirectory, index, generations, requirements: null, proposedBy);
+    }
+
+    /// <summary>Writes <paramref name="generations"/> as the proposal after <paramref name="index"/>'s newest;
+    /// null when they are what is proposed already.</summary>
+    /// <param name="baseDirectory">The deployment root.</param>
+    /// <param name="index">The set index the generations were planned on.</param>
+    /// <param name="generations">Module name → generation.</param>
+    /// <param name="requirements">What each named generation requires (<see cref="ModuleSet.Requirements"/>).</param>
+    /// <param name="proposedBy">Diagnostics — which process completed the wave.</param>
+    internal static ModuleSet? ProposePlanned(
+        string baseDirectory,
+        ModuleSetIndex index,
+        ImmutableSortedDictionary<string, string> generations,
+        ImmutableSortedDictionary<string, ImmutableList<string>>? requirements,
+        string? proposedBy)
+    {
         var id = IdOf(generations);
         if (index.Proposed is { } newest && string.Equals(newest.Id, id, StringComparison.Ordinal))
             return null;
@@ -509,7 +539,10 @@ public static class ModuleSetStore
             id,
             generations,
             DateTime.UtcNow,
-            proposedBy);
+            proposedBy)
+        {
+            Requirements = requirements,
+        };
         WriteOnce(PathOf(baseDirectory, set.Sequence, set.Id, ProposedSuffix),
             JsonSerializer.Serialize(set, Json));
         return set;

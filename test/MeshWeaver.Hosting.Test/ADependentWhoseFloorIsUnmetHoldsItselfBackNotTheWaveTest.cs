@@ -22,8 +22,8 @@ namespace MeshWeaver.Hosting.Test;
 ///
 /// <para><b>The rule pinned here.</b> The proposal names the dependent at the generation the mesh
 /// already runs (or leaves it out when none), proposes everything else that landed, and the wave that
-/// lands the dependency proposes both. A floor with no module to hold back (a content-only dependent)
-/// still refuses, as before.</para>
+/// lands the dependency proposes both. A package without a module holds back what
+/// requires it (#9295, <see cref="AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest"/>).</para>
 ///
 /// <para>Real seams: the real <see cref="ModuleLandingService"/> lands real assembly bytes into a
 /// throwaway module root and proposes through <see cref="ModuleLandingService.ProposeCheckedModuleSet"/>.</para>
@@ -208,28 +208,5 @@ public class ADependentWhoseFloorIsUnmetHoldsItselfBackNotTheWaveTest : IDisposa
         proposed.Generations.Keys.Should().Contain(AiModule);
         proposed.Generations.Keys.Should().NotContain([OpenAiModule, Y],
             "a module whose floor is met only by a held-back module's landed version is not proposed either");
-    }
-
-    [Fact]
-    public async Task AnUnmetFloor_WithNoModuleToHoldBack_StillRefusesTheSet()
-    {
-        using var landing = new ModuleLandingService(baseDirectory: root);
-        await Land(landing, AiModule, "AI", "4.0.13");
-        var contentOnly = new PackageManifest
-        {
-            Id = "Governance",
-            Name = "Governance",
-            Kind = PackageKind.NodeRepo,
-            TargetPartition = "Governance",
-            SourceFolder = "Governance",
-            Version = "1.0.0",
-            ReleasedVersion = "1.0.0",
-            Requires = ["AI@^4.1.0"],
-        };
-
-        Func<Task> act = async () => await Propose(landing, Record("AI", AiModule), contentOnly);
-
-        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("*Not proposing a module set*",
-            "a content-only dependent has no module to hold back — the original refusal stands");
     }
 }
