@@ -970,6 +970,10 @@ public sealed class ModuleLandingService : IDisposable
     /// tests; the system clock in production.</summary>
     internal TimeProvider ServedActivationClock { get; init; } = TimeProvider.System;
 
+    /// <summary>Seam for the platform-wait pin (InternalsVisibleTo): the running platform version a held
+    /// dependency is judged against. A test process is a source build, against which no floor is ordered.</summary>
+    internal Func<string?> RunningPlatformVersion { get; init; } = () => ModulePlatformFloor.RunningVersion;
+
     /// <summary>Seam for the interleaving pins (InternalsVisibleTo): runs on the derivation's own
     /// thread once the list has been read and before it is published, with the write generation
     /// the derivation belongs to. Null in production.</summary>
@@ -1100,7 +1104,8 @@ public sealed class ModuleLandingService : IDisposable
     /// require (MeshWeaver#6067): when any requirement of <paramref name="installed"/> is not met
     /// by the version the set would load for the dependency's module
     /// (<see cref="ModuleDependencyFloor.Unmet"/>), nothing is proposed — every unmet requirement
-    /// is logged as an error naming both packages and both versions, and the call FAULTS, which
+    /// is logged naming both packages and both versions (an error, or a warning when it is known to wait for
+    /// the next platform, <see cref="UnmetDependencyFloor.AwaitedPlatform"/>), and the call FAULTS, which
     /// every caller already answers by leaving the mesh on the set it runs. A set no replica should
     /// boot onto is never written; the next wave that lands a satisfying dependency proposes.
     /// </summary>
@@ -1136,6 +1141,7 @@ public sealed class ModuleLandingService : IDisposable
             // whole dependency set move together, or the dependent stays on the generation the mesh runs.
             var unmet = ModuleDependencyFloor.Unmet(installed ?? [], landed)
                 .AddRange(ModuleDependencyFloor.MissingOnLine(installed ?? [], landed, BundleLine.RunningLine(null), ShippedWithImage));
+            unmet = ModuleDependencyFloor.WithPlatformWait(unmet, installed ?? [], RunningPlatformVersion());
             var holdBack = ImmutableList<string>.Empty;
             var transitive = ImmutableList<(string Module, string Dependent)>.Empty;
             var identity = platform();
@@ -1163,9 +1169,25 @@ public sealed class ModuleLandingService : IDisposable
                         keyed.Select(k => (k.Key, k.Floor.Dependent)));
                     refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, judged,
                         keyed.Select(k => k.Key).ToImmutableHashSet(StringComparer.Ordinal));
+                    // 🚨 #10142 — a floor KNOWN to wait for the next platform is no fault: nothing here can
+                    // meet it earlier, and the roll does. Everything else stays an Error. The three TEMPLATES
+                    // differ on purpose: instance telemetry carries the template and never the sentence, so
+                    // the signature alone says which case an instance nobody can read is in.
                     foreach (var (floor, key) in keyed)
-                        logger?.Log(ModuleSetRefusalLogMemo.LevelFor(news.Contains(key), LogLevel.Error),
-                            "[ModuleSet] NOT proposing the landed module set: {Unmet}", floor.Describe());
+                    {
+                        var isNews = news.Contains(key);
+                        if (floor.AwaitedPlatform is not null)
+                            logger?.Log(ModuleSetRefusalLogMemo.LevelFor(isNews, LogLevel.Warning),
+                                "[ModuleSet] WAITING for platform {Platform} before the landed module set can be proposed: {Unmet}",
+                                floor.AwaitedPlatform, floor.Describe());
+                        else if (floor.NeedsADependentUpdate)
+                            logger?.Log(ModuleSetRefusalLogMemo.LevelFor(isNews, LogLevel.Error),
+                                "[ModuleSet] NOT proposing the landed module set, and no later dependency build can change that: {Unmet}",
+                                floor.Describe());
+                        else
+                            logger?.Log(ModuleSetRefusalLogMemo.LevelFor(isNews, LogLevel.Error),
+                                "[ModuleSet] NOT proposing the landed module set: {Unmet}", floor.Describe());
+                    }
                     throw new ModuleSetRefusedException(
                         $"Not proposing a module set: {unmet.Count} declared dependency floor(s) are not met "
                         + $"by the modules it would load — {string.Join(" | ", unmet.Select(u => u.Describe()))}. "
