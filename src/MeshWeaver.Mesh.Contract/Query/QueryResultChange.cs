@@ -195,7 +195,8 @@ public record QueryResultChange<T>
     /// 3,000 rows ended a page walk 404 rows early, with no error.</para>
     ///
     /// <para>Set by the aggregator on the merged Initial; 0 on live deltas. Rows two DIFFERENT providers
-    /// both returned are not counted: each provider filled its own limit with distinct rows.</para>
+    /// both returned are not counted: each provider filled its own limit with distinct rows. Only
+    /// <see cref="MeshNode"/> rows are counted, because only they have a path.</para>
     /// </summary>
     public int OmittedRows { get; init; }
 

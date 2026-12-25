@@ -1235,10 +1235,14 @@ public partial class MeshQuery : IMeshQueryCore
                                         {
                                             var own = ownPaths[idx] ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                                             var removed = removedBeforeInitial.Contains(node.Path);
-                                            if (!own.Add(node.Path) || removed)
-                                                omittedRows++;
+                                            var repeated = !own.Add(node.Path);
                                             if (removed || !initialPaths.Add(node.Path))
+                                            {
+                                                // Another provider's copy of the row is no loss.
+                                                if (removed || repeated)
+                                                    omittedRows++;
                                                 continue;
+                                            }
                                         }
                                         providerHits[idx].Add((item, score));
                                     }
