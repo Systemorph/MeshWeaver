@@ -38,9 +38,11 @@ namespace MeshWeaver.PluginCatalog;
 /// until it is activated). An unmet one HOLDS the update: nothing is fetched or written, the
 /// installed version keeps running, the record carries <see cref="PackageManifest.HeldUpdate"/> with
 /// both packages and both versions, and the first reconcile after a satisfying dependency is loaded
-/// applies it. A dependency with no loaded module here (a content-only package, a module this
-/// process did not load) and a range <see cref="PackageRequirement.Satisfies"/> cannot read are NOT
-/// judged — absent means "not judged", never "met" or "unmet", exactly as on the GitSync lane.</para>
+/// applies it. A dependency with no loaded module here (a content-only package) is judged against the
+/// version its package root declares on this mesh, by the reading the load of a NodeType uses
+/// (<see cref="NodeTypeDependencyFloorReader"/>). A dependency with neither, and a range
+/// <see cref="PackageRequirement.Satisfies"/> cannot read, are NOT judged — absent means "not judged",
+/// never "met" or "unmet".</para>
 ///
 /// <para><b>Where it sits.</b> On the one install orchestrator (<c>CatalogLayoutAreas.InstallOrUpdate</c>),
 /// which the boot install, the unattended apply and a click on Update all go through, and in
@@ -164,10 +166,10 @@ public static class PackageDependencyFloorGate
     /// a floor the proposal then refused on every wave. The hold names why, and the first pass
     /// whose readings answer decides again (<see cref="ClearMetHold"/>).</para>
     ///
-    /// <para>Unchanged: a host with neither reading (no module host at all) and a candidate that
-    /// declares nothing judge nothing; a dependency with no loaded and no landed module here (a
-    /// content-only package) is not judged — the reading ANSWERED, and absent there means "not
-    /// judged", exactly as on the GitSync lane.</para>
+    /// <para>A dependency without a loaded module (a content-only package) is judged against the version
+    /// its package root declares on this mesh, exactly as the load of the candidate's NodeTypes will judge
+    /// it. A host with neither module reading, a candidate that declares nothing, and a dependency that is
+    /// not on this mesh at all judge nothing: absent means "not judged".</para>
     /// </summary>
     /// <param name="hub">The calling hub.</param>
     /// <param name="candidate">The package version a source serves.</param>
@@ -183,13 +185,14 @@ public static class PackageDependencyFloorGate
         if (candidate.Requires.IsEmpty || (modules is null && landing is null))
             return Observable.Return<UnmetPackageDependency?>(null);
 
+        var none = ImmutableDictionary<string, LoadedPackageModule>.Empty;
         var againstLoaded = modules is null
-            ? Observable.Return<UnmetPackageDependency?>(null)
+            ? Observable.Return((Unmet: (UnmetPackageDependency?)null, Loaded: none))
             : modules.Read()
                 .Take(1)
-                .Select(loaded => Unmet(candidate, loaded))
-                .DefaultIfEmpty(UnmetPackageDependency.Unread(candidate,
-                    "the loaded-module reading answered nothing"));
+                .Select(loaded => (Unmet: Unmet(candidate, loaded), Loaded: loaded))
+                .DefaultIfEmpty((Unmet: UnmetPackageDependency.Unread(candidate,
+                    "the loaded-module reading answered nothing"), Loaded: none));
         var againstLanded = landing is null
             ? Observable.Return<UnmetPackageDependency?>(null)
             // The CHECKED read: a record the read could not take whole drops its module from the
@@ -203,10 +206,20 @@ public static class PackageDependencyFloorGate
                 .DefaultIfEmpty(UnmetPackageDependency.Unread(candidate,
                     "the landed activation record or the install records answered nothing"));
 
+        // The half the load of a NodeType applies to a package without a module (#8680): judged there and
+        // not here, an update was installed whose types this mesh then refused to load. Bounded, because a
+        // path resolution can stay silent; an expired bound holds, like every unread reading.
+        IObservable<UnmetPackageDependency?> AgainstContent(IReadOnlyDictionary<string, LoadedPackageModule> loaded) =>
+            NodeTypeDependencyFloorReader.FirstUnmetContent(
+                    hub, hub.ServiceProvider.GetRequiredService<AccessService>(), candidate.Requires, loaded)
+                .Timeout(NodeTypeDependencyFloorReader.DefaultReadBudget);
+
         return againstLoaded
-            .SelectMany(unmet => unmet is not null
-                ? Observable.Return<UnmetPackageDependency?>(unmet)
-                : againstLanded)
+            .SelectMany(read => read.Unmet is not null
+                ? Observable.Return<UnmetPackageDependency?>(read.Unmet)
+                : againstLanded.SelectMany(unmet => unmet is not null
+                    ? Observable.Return<UnmetPackageDependency?>(unmet)
+                    : AgainstContent(read.Loaded)))
             .Catch((Exception ex) =>
             {
                 logger?.LogWarning(ex,
@@ -236,6 +249,10 @@ public static class PackageDependencyFloorGate
         if (unmet.Unjudged is { Length: > 0 } why)
             return $"held: {version} — {HoldMarker}{unmet.Requirement} could not be judged: {why}; "
                 + "updates once the module readings answer and every requirement is met";
+        if (unmet.ContentOnly)
+            return $"held: {version} — {HoldMarker}{unmet.Requirement} is not met: this mesh holds package "
+                + $"'{unmet.Dependency}' at {unmet.LoadedVersion}; updates once a satisfying "
+                + $"'{unmet.Dependency}' is installed here";
         if (unmet.Landed)
             return $"held: {version} — {HoldMarker}{unmet.Requirement} is not met by the landed module set: "
                 + $"'{unmet.Module}' (package '{unmet.Dependency}') is landed at {unmet.LoadedVersion}; "
@@ -432,6 +449,12 @@ public sealed record UnmetPackageDependency(
     /// loaded (an image copy), which is exactly the case this reading exists for (MeshWeaver#6192).
     /// </summary>
     public bool Landed { get; init; }
+
+    /// <summary>
+    /// True when the dependency ships no module, so <see cref="LoadedVersion"/> is the version its package
+    /// root declares on this mesh and <see cref="Module"/> is blank.
+    /// </summary>
+    public bool ContentOnly { get; init; }
 
     /// <summary>The verdict for a candidate whose requirements could not be judged (pure).</summary>
     /// <param name="candidate">The candidate.</param>
