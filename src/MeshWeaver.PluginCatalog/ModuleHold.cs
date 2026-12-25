@@ -100,7 +100,7 @@ internal static class ModuleHoldStore
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            Directory.CreateDirectory(ModuleSetStore.SetsDirectory(baseDirectory));
             File.WriteAllText(temp, JsonSerializer.Serialize(now, Json));
             File.Move(temp, path, overwrite: true);
         }
