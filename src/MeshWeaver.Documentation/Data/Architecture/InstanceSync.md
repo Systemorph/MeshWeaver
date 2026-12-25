@@ -118,7 +118,9 @@ same node still resolve to the newer whole node (the older side's field edit is 
   merge; the newer whole node wins. A field-level (RFC 7396) merge is the follow-up if both edits
   must survive.
 - **Delete-vs-edit** — a local delete pushes unconditionally, so a delete supersedes a concurrent
-  remote edit (delete-wins), regardless of stamps.
+  remote edit (delete-wins), regardless of stamps. While the remote has not taken it, the entry stays
+  pending and a pull does not bring the page back. When it finally runs, the page is read again first:
+  one that exists locally by then is pushed, not deleted.
 - **Remote deletes don't propagate on pull** — only local deletes push. In a symmetric setup
   (a registration on each side) deletes propagate both ways via each side's push.
 - **Clock skew** between instances shifts newest-writer-wins fairness; stamps come from each
