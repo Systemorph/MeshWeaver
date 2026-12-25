@@ -158,7 +158,7 @@ public sealed class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDisposable
             {
                 var result = await client.CallToolAsync(
                     "delete",
-                    DeleteArguments(path)!,
+                    DeleteArguments(path),
                     progress: null, options: null, cancellationToken: ct).ConfigureAwait(false);
                 ThrowIfError(result, $"delete({path})");
                 // The tool reports a refused path as a text line of an otherwise successful result.
