@@ -209,7 +209,7 @@ public class GitSyncReadsItsPlatformLinesBranchTest(ITestOutputHelper output) : 
     /// Everything else throws.</summary>
     private sealed class RecordingRepoClient : IGitHubRepoClient
     {
-        private readonly Subject<string> fetched = new();
+        private readonly FetchRecord fetched = new();
         private ImmutableList<string> headsAsked = ImmutableList<string>.Empty;
 
         /// <summary>Every commitish a fetch asks for, as it happens (hot).</summary>
@@ -224,7 +224,7 @@ public class GitSyncReadsItsPlatformLinesBranchTest(ITestOutputHelper output) : 
             string repositoryUrl, string commitish, string? subdirectory, string accessToken)
             => Observable.Defer(() =>
             {
-                fetched.OnNext(commitish);
+                fetched.Add(commitish);
                 return Observable.Return(new RepoSnapshot(commitish, ImmutableList.Create(
                     new RepoFile("Page.md", $"---\nNodeType: Markdown\nName: Page\n---\n\nAt {commitish}.\n"))));
             });

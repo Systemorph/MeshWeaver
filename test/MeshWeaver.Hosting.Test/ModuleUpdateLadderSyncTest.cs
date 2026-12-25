@@ -362,7 +362,7 @@ public class ModuleUpdateLadderSyncTest(ITestOutputHelper output) : MonolithMesh
     /// </summary>
     private sealed class TreeRepoClient : IGitHubRepoClient
     {
-        private readonly Subject<string> fetched = new();
+        private readonly FetchRecord fetched = new();
         private ImmutableDictionary<string, ImmutableList<RepoFile>> trees =
             ImmutableDictionary<string, ImmutableList<RepoFile>>.Empty;
 
@@ -377,7 +377,7 @@ public class ModuleUpdateLadderSyncTest(ITestOutputHelper output) : MonolithMesh
         public IObservable<RepoSnapshot> Fetch(string repositoryUrl, string commitish, string? subdirectory, string accessToken)
             => Observable.Defer(() =>
             {
-                fetched.OnNext(commitish);
+                fetched.Add(commitish);
                 return Trees.TryGetValue(commitish, out var files)
                     ? Observable.Return(new RepoSnapshot(commitish, files))
                     : Observable.Throw<RepoSnapshot>(new InvalidOperationException(
