@@ -328,6 +328,14 @@ public static class ModuleFetchCommand
         {
             throw Refused(stage);
         }
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
+        {
+            // Refused, unresolvable, no TLS, or reset mid-body: the transport's own sentence is the cause.
+            throw new ModuleFetchException(
+                ModuleFetchStage.ConnectionFailed, received,
+                $"{transfer}: the connection to the registry at {registry} failed after {received} byte(s) — "
+                + (ex.InnerException?.Message ?? ex.Message), ex);
+        }
     }
 }
 
@@ -336,6 +344,9 @@ public enum ModuleFetchStage
 {
     /// <summary>No status line and no headers arrived within the silence budget.</summary>
     NoResponse,
+
+    /// <summary>The transport failed: refused, unresolvable, no TLS, or reset while the body arrived.</summary>
+    ConnectionFailed,
 
     /// <summary>The body went quiet for the whole silence budget.</summary>
     StalledMidBody,
@@ -348,7 +359,9 @@ public enum ModuleFetchStage
 /// <param name="stage">Where the transfer was refused.</param>
 /// <param name="received">Bytes of the body that had arrived.</param>
 /// <param name="message">The sentence the build log shows.</param>
-public sealed class ModuleFetchException(ModuleFetchStage stage, long received, string message) : Exception(message)
+/// <param name="cause">The transport's own failure, when there was one.</param>
+public sealed class ModuleFetchException(
+    ModuleFetchStage stage, long received, string message, Exception? cause = null) : Exception(message, cause)
 {
     /// <summary>Where the transfer was refused.</summary>
     public ModuleFetchStage Stage { get; } = stage;

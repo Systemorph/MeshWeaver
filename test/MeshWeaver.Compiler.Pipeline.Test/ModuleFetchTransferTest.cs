@@ -1,5 +1,3 @@
-#pragma warning disable CS1591
-
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -115,6 +113,31 @@ public class ModuleFetchTransferTest
             ["Edu", "--registry", registry.Url, "--key", "mwi_probe", "--version", "1.0.0"], Silence, Ct);
 
         Assert.Equal(3, exit);
+    }
+
+    [Fact]
+    public async Task TheCommand_ExitsAsARefusedRegistry_WhenNothingListens()
+    {
+        var registry = new Registry((_, _) => Task.CompletedTask);
+        var url = registry.Url;
+        await registry.DisposeAsync();
+
+        var exit = await ModuleFetchCommand.RunAsync(
+            ["Edu", "--registry", url, "--key", "mwi_probe", "--version", "1.0.0"], Silence, Ct);
+
+        Assert.Equal(3, exit);
+    }
+
+    [Fact]
+    public async Task AConnectionLostMidBody_IsRefusedAsConnectionFailed_WithTheBytesThatArrived()
+    {
+        await using var registry = new Registry((stream, ct) =>
+            Send(stream, "HTTP/1.1 200 OK\r\nContent-Length: 60\r\n\r\n0123456789", ct));
+
+        var refused = await Assert.ThrowsAsync<ModuleFetchException>(() => Receive(registry));
+
+        Assert.Equal(ModuleFetchStage.ConnectionFailed, refused.Stage);
+        Assert.Equal(10, refused.Received);
     }
 
     private static async Task Send(Stream stream, string text, CancellationToken ct)
