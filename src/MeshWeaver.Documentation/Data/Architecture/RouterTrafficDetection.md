@@ -533,19 +533,27 @@ Two more shapes the ratchets could not see:
 - **`hub.GetWorkspace().GetRemoteStream(…)` in a helper.** The missing-page check in
   MeshWeaver.Plugins (#10103) took its hub as a parameter and opened a layout-area stream on it, so the
   router became the subscriber. `NoRemoteStreamIsOpenedOnAHubWithoutTheSubscribingSeam` now requires
-  `StreamSubscribingHub()` in front of every such chain in `src/`. The one exception is
+  `StreamSubscribingHub()` in front of every such chain in `src/`, written inline: a seam's result held in
+  a local first is reported too. The one exception is
   `LayoutExtensions.GetControlStream(this IMessageHub, …)`, whose assembly sits below the seam's: its
   caller hops.
 
 MeshWeaver.Plugins holds the same rule with `scripts/check-router-origins.py`: every targeted post,
 request and remote stream there names a seam or is one of a reviewed, shrink-only list.
 
-**A telemetry report cannot name the call site.** An instance's error digest carries the log template,
-never its values, so every ORIGIN report has one signature and every receiver report another, whatever
-the message was. Two reports with the same signature are therefore not shown to have the same cause.
+**A telemetry report names the message type and the role, not the call site.** An instance's error digest
+carries the log template, never its values. The two router templates are the one exception: the names of
+the message type and of the role stand in place of their placeholders
+([Instance Telemetry](/Doc/Architecture/InstanceTelemetry)), so two sites that post different types are two
+signatures. Two sites that post the SAME type in the same role still share one, and a receiver report of a
+routed delivery reads `RawJson`, so take the type from the ORIGIN report. An instance on an older build
+sends one signature for every ORIGIN report and one for every receiver report, whatever the message was,
+and two such reports are not shown to have the same cause. When it updates, that old signature goes silent
+because it was split, which is no evidence of a fix.
+
 In a deployment of several processes, one request and its answer give each process one ORIGIN and one
 receiver line, and so does a one-way post handled in the process that sent it: the count does not
-separate them either. The instance's own log line names the message type and the frame.
+separate them. The instance's own log line names the frame.
 
 ## Reading a report
 
