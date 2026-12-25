@@ -388,6 +388,26 @@ predicate.
 > thread-hub `SubscribeRequest`s timed out at 30 s because `InitializeHubRequest` was
 > sitting queued behind `MeshNodeInitGateName`.
 
+### A delivery a route has taken is never parked
+
+Routing runs before the gates are asked, and a route may take a delivery that is addressed to the
+hub itself. The important case is a stream frame: a hub with `AddData()` hands each one to the
+`sync/{id}` sub-hub of its mirror and returns `Forwarded`. Such a delivery is finished on this hub,
+so it is neither parked behind the gates nor put back into the queue when a gate opens during its
+turn.
+
+Until MeshWeaver#10132 a copy of every such frame was parked as well. The mirror still received its
+frame, but the copy counted against the limit of 512 parked deliveries. A hub that started slowly
+while many frames arrived logged `GATE-STUCK`, and requests that arrived after that were refused.
+
+**Reading `GATE-STUCK`.** It says 512 deliveries were parked at that moment. It does not prove that
+the gate never opened. The Warning that follows it, `Deferred backlog of hub … by message type and
+sender type`, says what was parked. Requests refused at the limit are answered at once with
+`ErrorType.Unavailable`, and messages nobody waits for are dropped without an answer.
+
+Pinned by `ARoutedDeliveryIsNotParkedBehindTheGateTest` and
+`FramesForAMirrorDoNotParkOnItsStartingHubTest`.
+
 ---
 
 ## Anti-patterns
