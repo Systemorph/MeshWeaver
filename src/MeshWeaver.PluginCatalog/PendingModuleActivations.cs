@@ -210,6 +210,23 @@ public sealed record ModuleActivationReport(
     public bool IsQuarantinedForPackage(string? packagePath) =>
         !IsUndetermined && ModuleActivationStatus.IsPendingForPackage(Quarantined, packagePath);
 
+    /// <summary>
+    /// The modules the previous platform major ran on this installation that do not run here yet, with that
+    /// major. A major never loads another major's builds, so each one is back when a build for this major has
+    /// landed and its set names it. Empty on an installation that never rolled from one major to the next.
+    /// </summary>
+    public ImmutableSortedSet<string> NotCarriedOver { get; init; } = [];
+
+    /// <summary>The major <see cref="NotCarriedOver"/> compares with, or null.</summary>
+    public int? EarlierMajor { get; init; }
+
+    /// <summary>The one line for <see cref="NotCarriedOver"/>, or null when nothing is missing.</summary>
+    /// <returns>The sentence, or null.</returns>
+    public string? DescribeNotCarriedOver() => NotCarriedOver.IsEmpty ? null
+        : $"{NotCarriedOver.Count} module(s) ran here on platform major {EarlierMajor} and do NOT run on this one: "
+          + $"{string.Join(", ", NotCarriedOver)}. A major loads only its own builds; each module returns when a "
+          + "build for this major has landed and the proposed set names it, unless its package was retired";
+
     /// <summary>One line naming which module set the mesh is on and whether a replica has booted
     /// onto it yet (<see cref="ModuleSetStore.Describe"/>), or null on a deployment with no set
     /// records. The mesh-level half of the report; <see cref="Pending"/> is the per-pod half.</summary>
@@ -264,7 +281,8 @@ public sealed record ModuleActivationReport(
               + (HasFallbacks ? "; " + DescribeFallbacks(Fallbacks) : string.Empty)
               + (HasFloorAdvisories ? "; " + DescribeFloorAdvisories(FloorAdvisories) : string.Empty)
               + (HasRefused ? "; " + DescribeRefused(Refused) : string.Empty)
-              + (HasTierRefused ? "; " + DescribeTierRefused(TierRefused) : string.Empty);
+              + (HasTierRefused ? "; " + DescribeTierRefused(TierRefused) : string.Empty)
+              + (DescribeNotCarriedOver() is { } missing ? "; " + missing : string.Empty);
 
     /// <summary>
     /// One human-readable line naming the modules that run their PREVIOUS generation (#3649) or
@@ -570,6 +588,10 @@ public sealed class PendingModuleActivations(string moduleRoot)
     /// </summary>
     public IReadOnlySet<string> ImageShippedModules { get; init; } =
         ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>What the previous platform major ran on this installation
+    /// (<see cref="ModuleSetStore.OfEarlierMajor"/>), read once per process. Null where nothing is wired.</summary>
+    internal Lazy<(int Major, ImmutableSortedDictionary<string, string> Generations)?>? EarlierMajor { get; init; }
 
     /// <summary>
     /// Every identity this platform states about itself — the surface identity it compiles content
@@ -1226,6 +1248,11 @@ public sealed class PendingModuleActivations(string moduleRoot)
             Quarantined = quarantined,
             Fallbacks = fallbackRows.ToImmutable(),
             FloorAdvisories = floorAdvisories,
+            EarlierMajor = EarlierMajor?.Value?.Major,
+            // An entry disabled here was uninstalled on this major: not missing.
+            NotCarriedOver = [.. (EarlierMajor?.Value?.Generations.Keys ?? [])
+                .Where(name => !loadedAssemblyNames.Contains(name)
+                    && !activation.Entries.Any(e => !e.Enabled && string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)))],
             // #4083 — every module whose last landing was refused, from its own marker; a refused
             // first install has no entry, so the markers are the denominator here, not the list.
             Refused = [.. ModuleActivationSidecar.ReadRefusalsObservingToken(

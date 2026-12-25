@@ -872,8 +872,15 @@ public sealed class ModuleLandingService : IDisposable
     /// written to the caller meanwhile.</para>
     /// </summary>
     public IObservable<ModuleActivationList> GetActivation()
-        => ReadPool.InvokeBlocking(ct => ModuleActivationSidecar.ReadFor(baseDirectory,
-            msg => logger?.LogError("{Message}", msg), platform, ct, logMemo));
+        => ReadPool.InvokeBlocking(ct => ReadBesideTheSet(msg => logger?.LogError("{Message}", msg), ct));
+
+    /// <summary>The activation record with the mesh's set beside it, which alone states the version of a
+    /// module held back over several landings.</summary>
+    private ModuleActivationList ReadBesideTheSet(Action<string> onCorrupt, CancellationToken ct) =>
+        ModuleActivationSidecar.ReadFor(baseDirectory, onCorrupt, platform, ct, logMemo) with
+        {
+            MeshModuleSet = ModuleSetStore.ReadObservingToken(baseDirectory, null, null, ct).Proposed,
+        };
 
     /// <summary>
     /// <see cref="GetActivation"/>, read WHOLE or not at all: a read that reported a corrupt or
@@ -887,11 +894,11 @@ public sealed class ModuleLandingService : IDisposable
         => ReadPool.InvokeBlocking(ct =>
         {
             var faults = ImmutableList<string>.Empty;
-            var list = ModuleActivationSidecar.ReadFor(baseDirectory, msg =>
+            var list = ReadBesideTheSet(msg =>
             {
                 faults = faults.Add(msg);
                 logger?.LogError("{Message}", msg);
-            }, platform, ct, logMemo);
+            }, ct);
             if (!faults.IsEmpty)
                 throw new InvalidOperationException(
                     $"the activation record could not be read whole ({faults.Count} fault(s): "
@@ -1050,8 +1057,7 @@ public sealed class ModuleLandingService : IDisposable
             // reader sharing it sees the cancel) and the finally below releases the slot, so the next
             // served read starts a fresh one.
             var served = new ServedActivation(
-                ModuleActivationSidecar.ReadFor(baseDirectory,
-                    msg => logger?.LogError("{Message}", msg), platform, cancellationToken, logMemo),
+                ReadBesideTheSet(msg => logger?.LogError("{Message}", msg), cancellationToken),
                 ServedActivationClock.GetUtcNow(),
                 refresh.Generation);
             BeforeServedPublish?.Invoke(refresh.Generation);
@@ -1101,13 +1107,12 @@ public sealed class ModuleLandingService : IDisposable
 
     /// <summary>
     /// <see cref="ProposeModuleSet"/>, with the set CHECKED against what the installed packages
-    /// require (MeshWeaver#6067): when any requirement of <paramref name="installed"/> is not met
-    /// by the version the set would load for the dependency's module
-    /// (<see cref="ModuleDependencyFloor.Unmet"/>), nothing is proposed — every unmet requirement
-    /// is logged naming both packages and both versions (an error, or a warning when it is known to wait for
-    /// the next platform, <see cref="UnmetDependencyFloor.AwaitedPlatform"/>), and the call FAULTS, which
-    /// every caller already answers by leaving the mesh on the set it runs. A set no replica should
-    /// boot onto is never written; the next wave that lands a satisfying dependency proposes.
+    /// require (MeshWeaver#6067): a package of <paramref name="installed"/> whose requirement the landed
+    /// set does not meet holds back itself and what depends on it, whatever stays has to work with whatever
+    /// moves, and the unrelated part of the wave is proposed (<see cref="ModuleSetPlan"/>, #9295). Every
+    /// hold is logged once per change, naming both packages and both versions. The call FAULTS, and the mesh
+    /// stays on the set it runs, only when a record could not be read or when no set can be named without
+    /// taking away a module that runs.
     /// </summary>
     /// <param name="installed">The install records whose <see cref="PackageManifest.Requires"/>
     /// the set must meet. Empty checks nothing — the unchecked proposal.</param>
@@ -1142,125 +1147,36 @@ public sealed class ModuleLandingService : IDisposable
             var unmet = ModuleDependencyFloor.Unmet(installed ?? [], landed)
                 .AddRange(ModuleDependencyFloor.MissingOnLine(installed ?? [], landed, BundleLine.RunningLine(null), ShippedWithImage));
             unmet = ModuleDependencyFloor.WithPlatformWait(unmet, installed ?? [], RunningPlatformVersion());
-            var holdBack = ImmutableList<string>.Empty;
-            var transitive = ImmutableList<(string Module, string Dependent)>.Empty;
+            // #9295 — an unmet requirement holds back its package and what depends on it, and no more: the
+            // unrelated part of the wave is proposed (ModuleSetPlan states the rules).
+            var unreadable = ImmutableList<string>.Empty;
+            var index = ModuleSetStore.Read(baseDirectory,
+                msg =>
+                {
+                    unreadable = unreadable.Add(msg);
+                    logger?.LogWarning("{Message}", msg);
+                },
+                onNotice: msg => logger?.LogWarning("{Message}", msg));
+            var plan = ModuleSetPlan.Of(installed ?? [], landed, unmet, index.Proposed, BundleLine.RunningLine(null),
+                (module, generation) => VersionOf(landed, index.Proposed, module, generation), ShippedWithImage);
             var identity = platform();
-            // #6192 — the dependents this pass JUDGED: only their refusals can be found cleared here.
+            // #6192 — the dependents this pass JUDGED: only their holds can be found cleared here. The
+            // unchecked proposal (a registry publish) judges none and says nothing about them.
             var judged = (installed ?? []).Select(p => p.Id).Where(id => !string.IsNullOrWhiteSpace(id))
                 .ToImmutableHashSet(StringComparer.Ordinal);
-            var none = ImmutableHashSet<string>.Empty;
-            if (!unmet.IsEmpty)
-            {
-                // A dependent that lands a module HOLDS ITSELF BACK; it does not poison the wave.
-                // Refusing the whole proposal kept every unrelated module of the wave (the providers
-                // that went live beside it) off the mesh until the dependency landed — measured
-                // 2026-11-23 on control: OpenAI's floor (AI@^4.1.0) refused every proposal for two
-                // hours while AI 4.1.0 was published after it. A floor with NO module to hold back
-                // (a content-only dependent) still refuses, exactly as before.
-                if (unmet.Any(u => string.IsNullOrWhiteSpace(u.DependentModule)))
-                {
-                    // 🚨 #6192 — ONE report per change, Debug after: a replica held on an older platform
-                    // refuses every wave until it rolls, and the refusal on every wave was ~2,700 error
-                    // lines a day on one instance. A new dependent, requirement, loaded build or platform
-                    // is a new key and is reported at Error again.
-                    var keyed = unmet.Select(u => (Floor: u, Key: ModuleSetRefusalLogMemo.Key(u.Describe(), identity)))
-                        .ToImmutableList();
-                    var news = refusalLog.Advance(ModuleSetRefusalLogMemo.Refusal,
-                        keyed.Select(k => (k.Key, k.Floor.Dependent)));
-                    refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, judged,
-                        keyed.Select(k => k.Key).ToImmutableHashSet(StringComparer.Ordinal));
-                    // 🚨 #10142 — a floor KNOWN to wait for the next platform is no fault: nothing here can
-                    // meet it earlier, and the roll does. Everything else stays an Error. The three TEMPLATES
-                    // differ on purpose: instance telemetry carries the template and never the sentence, so
-                    // the signature alone says which case an instance nobody can read is in.
-                    foreach (var (floor, key) in keyed)
-                    {
-                        var isNews = news.Contains(key);
-                        if (floor.AwaitedPlatform is not null)
-                            logger?.Log(ModuleSetRefusalLogMemo.LevelFor(isNews, LogLevel.Warning),
-                                "[ModuleSet] WAITING for platform {Platform} before the landed module set can be proposed: {Unmet}",
-                                floor.AwaitedPlatform, floor.Describe());
-                        else if (floor.NeedsADependentUpdate)
-                            logger?.Log(ModuleSetRefusalLogMemo.LevelFor(isNews, LogLevel.Error),
-                                "[ModuleSet] NOT proposing the landed module set, and no later dependency build can change that: {Unmet}",
-                                floor.Describe());
-                        else
-                            logger?.Log(ModuleSetRefusalLogMemo.LevelFor(isNews, LogLevel.Error),
-                                "[ModuleSet] NOT proposing the landed module set: {Unmet}", floor.Describe());
-                    }
-                    throw new ModuleSetRefusedException(
-                        $"Not proposing a module set: {unmet.Count} declared dependency floor(s) are not met "
-                        + $"by the modules it would load — {string.Join(" | ", unmet.Select(u => u.Describe()))}. "
-                        + "The mesh stays on the set it runs until a wave lands a dependency that satisfies "
-                        + "every floor (MeshWeaver#6067).",
-                        repeat: news.IsEmpty);
-                }
-                refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, judged, none);
-                holdBack = unmet.Select(u => u.DependentModule ?? throw new InvalidOperationException("Unmet dependency module name must not be null.")).Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToImmutableList();
-                // Transitive: a held-back module is not what the proposed set loads, so whatever
-                // declares a requirement on its package is held back too (its floor was judged
-                // against the LANDED version, which the set no longer carries). A content-only
-                // dependent has no module in the set and is skipped.
-                var heldPackages = unmet.Select(u => u.Dependent).ToHashSet(StringComparer.Ordinal);
-                var grew = true;
-                while (grew)
-                {
-                    grew = false;
-                    foreach (var record in installed ?? [])
-                    {
-                        if (string.IsNullOrWhiteSpace(record.Id) || heldPackages.Contains(record.Id)
-                            || !record.Requires.Any(r =>
-                                heldPackages.Contains(PackageDependencyGraph.DependencyId(r))))
-                            continue;
-                        if (string.IsNullOrWhiteSpace(record.Module))
-                            continue; // content-only: nothing of it loads in the set
-                        heldPackages.Add(record.Id);
-                        holdBack = holdBack.Add(record.Module);
-                        transitive = transitive.Add((record.Module, record.Id));
-                        grew = true;
-                    }
-                }
-                // #6192 — the same once-per-change rule as the refusal above: a hold-back stands on
-                // every wave until the dependency lands, and only a change is news.
-                var holdKeys = unmet
-                    .Select(u => (Floor: u, Key: ModuleSetRefusalLogMemo.Key(u.Describe(), identity)))
-                    .ToImmutableList();
-                var transitiveKeys = transitive
-                    .Select(t => (t.Module, t.Dependent,
-                        Key: ModuleSetRefusalLogMemo.Key("transitive:" + t.Module, identity)))
-                    .ToImmutableList();
-                var holdFacts = holdKeys.Select(k => (k.Key, k.Floor.Dependent))
-                    .Concat(transitiveKeys.Select(k => (k.Key, k.Dependent)))
-                    .ToImmutableList();
-                var holdNews = refusalLog.Advance(ModuleSetRefusalLogMemo.HoldBack, holdFacts);
-                refusalLog.Retire(ModuleSetRefusalLogMemo.HoldBack, judged,
-                    holdFacts.Select(f => f.Key).ToImmutableHashSet(StringComparer.Ordinal));
-                foreach (var (module, _, key) in transitiveKeys)
-                    logger?.Log(ModuleSetRefusalLogMemo.LevelFor(holdNews.Contains(key), LogLevel.Warning),
-                        "[ModuleSet] HOLDING BACK module '{Module}' too — it requires a held-back package.",
-                        module);
-                foreach (var (floor, key) in holdKeys)
-                    logger?.Log(ModuleSetRefusalLogMemo.LevelFor(holdNews.Contains(key), LogLevel.Warning),
-                        "[ModuleSet] HOLDING BACK module '{Module}' from the proposed set — its floor is not "
-                        + "met by the landed set (it joins the wave that lands the dependency): {Unmet}",
-                        floor.DependentModule, floor.Describe());
-            }
-            else
-            {
-                // Retires only what this pass JUDGED: the unchecked proposal (a registry publish) judges
-                // no record, and says nothing about whether a refusal still stands.
-                refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, judged, none);
-                refusalLog.Retire(ModuleSetRefusalLogMemo.HoldBack, judged, none);
-            }
+            ReportHolds(installed ?? [], landed, unmet, plan, identity, judged);
+            RefuseWhatWouldLoseAModule(plan, index, unreadable, identity, judged);
             // The last boundary: nothing is written until here, so a cancel stops a wave's proposal
             // whole and the mesh stays on the set it runs (the state every caller already handles
             // when a proposal faults). Past this point the proposal is one write and runs to the end.
             ct.ThrowIfCancellationRequested();
-            var proposed = ModuleSetStore.Propose(baseDirectory, landed,
-                proposedBy: Environment.MachineName,
-                onCorrupt: msg => logger?.LogWarning("{Message}", msg),
-                holdBack: holdBack);
+            var proposed = ModuleSetStore.ProposePlanned(baseDirectory, index, plan.Generations,
+                plan.RequirementsOf(installed ?? [], landed, index.Proposed),
+                plan.Generations
+                    .Select(kv => (kv.Key, Version: VersionOf(landed, index.Proposed, kv.Key, kv.Value)))
+                    .Where(kv => !string.IsNullOrWhiteSpace(kv.Version))
+                    .ToImmutableSortedDictionary(kv => kv.Key, kv => kv.Version!, StringComparer.OrdinalIgnoreCase),
+                Environment.MachineName);
             if (proposed is not null)
                 logger?.LogInformation(
                     "[ModuleSet] landing wave complete — the mesh's module set is now {Sequence} "
@@ -1275,6 +1191,136 @@ public sealed class ModuleLandingService : IDisposable
             if (proposed is not null)
                 AnnounceModuleSetProposed(proposed);
         });
+
+    /// <summary>The version of one generation of a module: the entry's own when it names that generation,
+    /// else what the landing recorded for it, else what the newest set recorded (a landing record is retired
+    /// while its module may still be held). Null when nothing states it.</summary>
+    private string? VersionOf(ModuleActivationList landed, ModuleSet? newest, string module, string generation)
+    {
+        var entry = landed.Entries.FirstOrDefault(e => e.Enabled
+            && string.Equals(e.Name, module, StringComparison.OrdinalIgnoreCase));
+        if (string.Equals(entry?.Directory, generation, StringComparison.Ordinal))
+            return entry?.Version;
+        if (string.Equals(entry?.PreviousDirectory, generation, StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(entry?.PreviousVersion))
+            return entry.PreviousVersion;
+        return ModuleActivationSidecar.ReadLandings(baseDirectory, module)
+            .Where(r => string.Equals(r.Directory, generation, StringComparison.Ordinal))
+            .Select(r => r.Version)
+            .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))
+            ?? (string.Equals(newest?.Generations.GetValueOrDefault(module), generation, StringComparison.Ordinal)
+                ? newest?.Versions?.GetValueOrDefault(module) : null);
+    }
+
+    /// <summary>
+    /// Says what the plan holds back and why, ONCE per change and at Debug on every wave after that (#6192:
+    /// a hold stands until the dependency lands or the platform rolls, and repeating it on every wave was
+    /// thousands of lines a day on one instance).
+    ///
+    /// <para>A package that lands a module is a Warning: it joins the wave that lands its dependency. A
+    /// content-only package is live already with a requirement nothing here meets, so it is an Error, unless
+    /// it is KNOWN to wait for the next platform (#10142). The templates differ on purpose: instance telemetry
+    /// carries the template and never the sentence, so the signature alone says which case it is.</para>
+    /// </summary>
+    private void ReportHolds(
+        IReadOnlyList<PackageManifest> installed, ModuleActivationList landed,
+        ImmutableList<UnmetDependencyFloor> unmet, ModuleSetPlan plan, string? identity, ImmutableHashSet<string> judged)
+    {
+        var lines = ImmutableList.CreateBuilder<(string Key, string Dependent, LogLevel Level, string Template, object?[] Args)>();
+        void Say(string fact, string dependent, LogLevel level, string template, params object?[] args) =>
+            lines.Add((ModuleSetRefusalLogMemo.Key(fact, identity), dependent, level, template, args));
+
+        foreach (var floor in unmet)
+        {
+            var sentence = floor.Describe();
+            if (!string.IsNullOrWhiteSpace(floor.DependentModule))
+                Say(sentence, floor.Dependent, LogLevel.Warning,
+                    "[ModuleSet] HOLDING BACK module '{Module}' from the proposed set — its floor is not "
+                    + "met by the landed set (it joins the wave that lands the dependency): {Unmet}",
+                    floor.DependentModule, sentence);
+            else if (floor.AwaitedPlatform is not null)
+                Say(sentence, floor.Dependent, LogLevel.Warning,
+                    "[ModuleSet] WAITING for platform {Platform} — an installed package's requirement is not met, "
+                    + "and only what depends on it is held back: {Unmet}",
+                    floor.AwaitedPlatform, sentence);
+            else if (floor.NeedsADependentUpdate)
+                Say(sentence, floor.Dependent, LogLevel.Error,
+                    "[ModuleSet] an installed package has to be UPDATED: no later dependency build meets its "
+                    + "requirement, and it is held back with what depends on it: {Unmet}",
+                    sentence);
+            else
+                Say(sentence, floor.Dependent, LogLevel.Error,
+                    "[ModuleSet] an installed package's requirement is NOT met, and only what depends on it is "
+                    + "held back: {Unmet}",
+                    sentence);
+        }
+        foreach (var kept in plan.ForRunning)
+            Say($"running:{kept.Module}|{kept.Dependent}|{kept.Requirement}|{kept.NewVersion}", kept.Dependent, LogLevel.Warning,
+                "[ModuleSet] HOLDING BACK module '{Module}' {Version} — '{Dependent}' stays on the build that runs "
+                + "now, and that build requires {Requirement}.",
+                kept.Module, kept.NewVersion, kept.Dependent, kept.Requirement);
+        var said = unmet.Select(u => u.DependentModule).OfType<string>().Concat(plan.ForRunning.Select(k => k.Module))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var module in plan.Held.Where(m => !said.Contains(m)))
+            Say("transitive:" + module,
+                installed.FirstOrDefault(p => string.Equals(ModuleDependencyFloor.LandedModuleOf(p.Id, installed, landed)?.Name,
+                    module, StringComparison.OrdinalIgnoreCase))?.Id ?? module,
+                LogLevel.Warning,
+                "[ModuleSet] HOLDING BACK module '{Module}' too — it requires a held-back package.", module);
+
+        var news = refusalLog.Advance(ModuleSetRefusalLogMemo.HoldBack, lines.Select(l => (l.Key, l.Dependent)));
+        refusalLog.Retire(ModuleSetRefusalLogMemo.HoldBack, judged,
+            lines.Select(l => l.Key).ToImmutableHashSet(StringComparer.Ordinal));
+        foreach (var line in lines)
+            logger?.Log(ModuleSetRefusalLogMemo.LevelFor(news.Contains(line.Key), line.Level), line.Template, line.Args);
+    }
+
+    /// <summary>
+    /// 🚨 The one thing a hold must never do: take away a module a boot has. A held module keeps the
+    /// generation the newest proposal names, so nothing is lost where that proposal can be read. It cannot be
+    /// named in two cases, and then NOTHING is proposed and the mesh stays as it is: a set record that could
+    /// not be read (an older proposal, or none, would answer in its place), and a deployment that never
+    /// proposed, whose boots load the activation record itself, running a module with no earlier generation.
+    /// </summary>
+    private void RefuseWhatWouldLoseAModule(
+        ModuleSetPlan plan, ModuleSetIndex index, ImmutableList<string> unreadable, string? identity, ImmutableHashSet<string> judged)
+    {
+        var reason = plan.Held.IsEmpty ? null
+            : !unreadable.IsEmpty
+                ? $"module(s) [{string.Join(", ", plan.Held)}] stay on the generation the mesh runs, and the set "
+                  + $"that names it could not be read ({string.Join(" | ", unreadable)})"
+            : index.Proposed is null && plan.Absent.Where(LoadedGenerations().ContainsKey).ToImmutableList() is { IsEmpty: false } lost
+                ? $"module(s) [{string.Join(", ", lost)}] are running here and have no earlier generation to stay "
+                  + "on, so the first proposed set would remove them"
+            : null;
+        var key = reason is null ? null : ModuleSetRefusalLogMemo.Key(reason, identity);
+        // Kept under one pseudo-dependent, so the fact retires as soon as a judging pass finds it gone.
+        const string Whole = "(the whole set)";
+        if (key is null)
+        {
+            if (!judged.IsEmpty)
+                refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, ImmutableHashSet.Create(Whole), ImmutableHashSet<string>.Empty);
+            return;
+        }
+        var news = refusalLog.Advance(ModuleSetRefusalLogMemo.Refusal, [(key, Whole)]);
+        refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, ImmutableHashSet.Create(Whole), ImmutableHashSet.Create(key));
+        logger?.Log(ModuleSetRefusalLogMemo.LevelFor(!news.IsEmpty, LogLevel.Error),
+            "[ModuleSet] NOT proposing a module set, a running module would be lost: {Reason}", reason);
+        throw new ModuleSetRefusedException(
+            $"Not proposing a module set: {reason}. The mesh stays on what it runs.", repeat: news.IsEmpty);
+    }
+
+    /// <summary>Whether the newest proposed set keeps <paramref name="module"/> off its landed generation, so
+    /// a restart does not load what landed. False when nothing is landed or proposed.</summary>
+    internal IObservable<bool> IsHeldBack(string module) => pool.InvokeBlocking(ct =>
+        ModuleSetStore.Read(baseDirectory).Proposed is { } proposed
+        && ModuleSetStore.GenerationsOf(ModuleActivationSidecar.ReadFor(baseDirectory, null, platform, ct, logMemo))
+            .TryGetValue(module, out var landed)
+        && !string.Equals(proposed.Generations.GetValueOrDefault(module), landed, StringComparison.Ordinal));
+
+    /// <summary>The generation of every module loaded in this process. A test states its own.</summary>
+    internal Func<IReadOnlyDictionary<string, string>> LoadedGenerations { get; init; } =
+        ModuleActivationStatus.LoadedModuleGenerations;
 
     /// <summary>
     /// Uninstalls a module landed by <see cref="LandModule"/>: disables its activation entry

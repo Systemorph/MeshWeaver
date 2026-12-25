@@ -24,10 +24,9 @@ namespace MeshWeaver.Hosting.Test;
 /// replica, at least 2,700 lines a day on one instance's three pods.</para>
 ///
 /// <para><b>The rule pinned here.</b> The first refusal of a fact (dependent, requirement, loaded
-/// build, platform) is logged at Error; the same fact on later waves at Debug, and the fault the
-/// callers log says it is a repeat (<see cref="ModuleSetRefusedException.Repeat"/>). A NEW fact is
-/// logged at Error again, and a refusal that cleared and returns is news again. Hold-backs follow
-/// the same rule at Warning. The refusal ITSELF is unchanged: the set is still not proposed.</para>
+/// build, platform) is logged at Error; the same fact on later waves at Debug. A NEW fact is
+/// logged at Error again, and one that cleared and returns is news again. Modules held back follow
+/// the same rule at Warning. Since #9295 the floor holds back only what depends on its package.</para>
 ///
 /// <para>Real seams: the real <see cref="ModuleLandingService"/> lands real assembly bytes into a
 /// throwaway module root and proposes through <see cref="ModuleLandingService.ProposeCheckedModuleSet"/>;
@@ -37,7 +36,7 @@ public class AStandingModuleSetRefusalIsLoggedOncePerChangeTest : IDisposable
 {
     private const string AiModule = "MeshWeaver.AI";
     private const string OpenAiModule = "MeshWeaver.AI.OpenAI";
-    private const string Refused = "[ModuleSet] NOT proposing the landed module set";
+    private const string Refused = "[ModuleSet] an installed package's requirement is NOT met";
     private const string Holding = "[ModuleSet] HOLDING BACK module";
 
     private readonly string root =
@@ -61,7 +60,7 @@ public class AStandingModuleSetRefusalIsLoggedOncePerChangeTest : IDisposable
         Version = "4.0.13", ReleasedVersion = "4.0.13", Module = AiModule,
     };
 
-    /// <summary>A content-only dependent: its unmet floor refuses the whole set.</summary>
+    /// <summary>A dependent without a module: its unmet floor is reported, and holds back what requires it.</summary>
     private static PackageManifest ContentOnly(string id, string requirement) => new()
     {
         Id = id, Name = id, Kind = PackageKind.NodeRepo, TargetPartition = id, SourceFolder = id,
@@ -86,12 +85,12 @@ public class AStandingModuleSetRefusalIsLoggedOncePerChangeTest : IDisposable
                 staticAssets: [("wwwroot/version.txt", Encoding.UTF8.GetBytes(module + version))])
             .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
 
-    private async Task<ModuleSetRefusedException> Refuse(ModuleLandingService landing, params PackageManifest[] records)
+    /// <summary>One wave with the unmet floor standing: AI, which has nothing to do with it, is proposed (#9295).</summary>
+    private async Task Wave(ModuleLandingService landing, params PackageManifest[] records)
     {
-        var act = () => landing.ProposeCheckedModuleSet(records)
+        await landing.ProposeCheckedModuleSet(records)
             .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
-        return (await act.Should().ThrowAsync<ModuleSetRefusedException>(
-            "the refusal itself is correct and must stand — only its logging changes")).Which;
+        ModuleSetStore.Read(root).Proposed!.Generations.Keys.Should().Contain(AiModule);
     }
 
     private int Count(string text, LogLevel level) => log.Lines.Count(l => l.Level == level && l.Message.Contains(text));
@@ -103,14 +102,15 @@ public class AStandingModuleSetRefusalIsLoggedOncePerChangeTest : IDisposable
         await Land(landing, AiModule, "AI", "4.0.13");
         var essentials = ContentOnly("Essentials", "AI@^4.12.0");
 
-        var first = await Refuse(landing, Ai, essentials);
-        first.Repeat.Should().BeFalse("the first refusal of a fact is news");
-        for (var wave = 0; wave < 5; wave++)
-            (await Refuse(landing, Ai, essentials)).Repeat.Should().BeTrue("the same fact on a later wave is not news");
+        for (var wave = 0; wave < 6; wave++)
+            await Wave(landing, Ai, essentials);
 
         Count(Refused, LogLevel.Error).Should().Be(1, "a standing refusal is reported once, not on every wave");
         Count(Refused, LogLevel.Debug).Should().Be(5, "every later wave still leaves a Debug trace");
-        ModuleSetRefusedException.LevelFor(first, LogLevel.Warning).Should().Be(LogLevel.Warning);
+        ModuleSetRefusedException.LevelFor(new ModuleSetRefusedException("x", repeat: false), LogLevel.Warning)
+            .Should().Be(LogLevel.Warning, "a first refusal keeps the caller's level");
+        ModuleSetRefusedException.LevelFor(new ModuleSetRefusedException("x", repeat: true), LogLevel.Warning)
+            .Should().Be(LogLevel.Debug, "a repeated one was reported already");
         ModuleSetRefusedException.LevelFor(new InvalidOperationException("x"), LogLevel.Warning)
             .Should().Be(LogLevel.Warning, "a fault that is not a refusal keeps the caller's level");
     }
@@ -121,16 +121,16 @@ public class AStandingModuleSetRefusalIsLoggedOncePerChangeTest : IDisposable
         using var landing = new ModuleLandingService(log, root);
         await Land(landing, AiModule, "AI", "4.0.13");
 
-        await Refuse(landing, Ai, ContentOnly("Essentials", "AI@^4.12.0"));
+        await Wave(landing, Ai, ContentOnly("Essentials", "AI@^4.12.0"));
         // A different requirement is a different fact: reported at Error again.
-        (await Refuse(landing, Ai, ContentOnly("Essentials", "AI@^4.13.0"))).Repeat.Should().BeFalse();
+        await Wave(landing, Ai, ContentOnly("Essentials", "AI@^4.13.0"));
         Count(Refused, LogLevel.Error).Should().Be(2, "a changed requirement is news");
 
         // The refusal clears (a pass that JUDGED Essentials and found its floor met) …
         await landing.ProposeCheckedModuleSet([Ai, ContentOnly("Essentials", "AI@^4.0.0")])
             .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
         // … and returns: news again.
-        (await Refuse(landing, Ai, ContentOnly("Essentials", "AI@^4.12.0"))).Repeat.Should().BeFalse();
+        await Wave(landing, Ai, ContentOnly("Essentials", "AI@^4.12.0"));
         Count(Refused, LogLevel.Error).Should().Be(3, "a refusal that cleared and came back is reported again");
     }
 
@@ -140,12 +140,12 @@ public class AStandingModuleSetRefusalIsLoggedOncePerChangeTest : IDisposable
         using var landing = new ModuleLandingService(log, root);
         await Land(landing, AiModule, "AI", "4.0.13");
         var essentials = ContentOnly("Essentials", "AI@^4.12.0");
-        await Refuse(landing, Ai, essentials);
+        await Wave(landing, Ai, essentials);
 
         // A registry publish proposes unchecked: it judges no record and says nothing about the refusal.
         await landing.ProposeModuleSet().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
 
-        (await Refuse(landing, Ai, essentials)).Repeat.Should().BeTrue();
+        await Wave(landing, Ai, essentials);
         Count(Refused, LogLevel.Error).Should().Be(1);
     }
 
@@ -158,14 +158,13 @@ public class AStandingModuleSetRefusalIsLoggedOncePerChangeTest : IDisposable
         using var landing = new ModuleLandingService(log, root);
         await Land(landing, AiModule, "AI", "4.0.13");
         var essentials = ContentOnly("Essentials", "AI@^4.12.0");
-        await Refuse(landing, Ai, essentials);
+        await Wave(landing, Ai, essentials);
 
         for (var wave = 0; wave < 3; wave++)
         {
             await landing.ProposeCheckedModuleSet([Ai]).Timeout(TestTimeouts.Convergence)
                 .Await(TestContext.Current.CancellationToken);
-            (await Refuse(landing, Ai, essentials)).Repeat.Should().BeTrue(
-                "a lane that did not judge Essentials cannot have seen its refusal clear");
+            await Wave(landing, Ai, essentials);
         }
         Count(Refused, LogLevel.Error).Should().Be(1, "alternating lanes must not re-arm the Error every other wave");
     }

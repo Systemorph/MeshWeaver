@@ -653,6 +653,8 @@ public sealed class ModuleReloadAgent
                         return entry.Version ?? $"generation {leaf} (its version is unrecorded)";
                     if (entry is not null && string.Equals(entry.PreviousDirectory, leaf, StringComparison.Ordinal))
                         return entry.PreviousVersion ?? $"previous generation {leaf} (its version is unrecorded)";
+                    if (entry is not null && ModuleActivationStatus.VersionOf(entry, leaf, activation.MeshModuleSet) is { } held)
+                        return held;
                     return $"generation {leaf}, which the activation record no longer names";
                 }
                 return loadedNames.Contains(m)

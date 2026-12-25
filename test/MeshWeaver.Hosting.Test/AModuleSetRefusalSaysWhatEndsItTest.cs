@@ -13,9 +13,9 @@ using Xunit;
 namespace MeshWeaver.Hosting.Test;
 
 /// <summary>
-/// 🚨 Systemorph/MeshWeaver#10142 — a refused module set says what ENDS the refusal. A dependency whose install
+/// 🚨 Systemorph/MeshWeaver#10142 — an unmet requirement says what ENDS it. A dependency whose install
 /// record holds a satisfying version for a newer platform is a wait and logged at Warning; a dependency that is
-/// already above the range, or behind with no known reason, stays an Error. The refusal itself never changes.
+/// already above the range, or behind with no known reason, stays an Error.
 ///
 /// <para>The real <see cref="ModuleLandingService"/> lands and proposes, and the hold sentence is the one the
 /// platform-floor gate writes (<see cref="PackagePlatformFloorGate.HeldSentence"/>); only the logger and the
@@ -25,9 +25,9 @@ public class AModuleSetRefusalSaysWhatEndsItTest : IDisposable
 {
     private const string AiModule = "MeshWeaver.AI";
     private const string Running = "4.0.16787";
-    private const string Waiting = "[ModuleSet] WAITING for platform {Platform} before the landed module set can be proposed: {Unmet}";
-    private const string Unexplained = "[ModuleSet] NOT proposing the landed module set: {Unmet}";
-    private const string Never = "[ModuleSet] NOT proposing the landed module set, and no later dependency build can change that: {Unmet}";
+    private const string Waiting = "[ModuleSet] WAITING for platform {Platform} — an installed package's requirement is not met, and only what depends on it is held back: {Unmet}";
+    private const string Unexplained = "[ModuleSet] an installed package's requirement is NOT met, and only what depends on it is held back: {Unmet}";
+    private const string Never = "[ModuleSet] an installed package has to be UPDATED: no later dependency build meets its requirement, and it is held back with what depends on it: {Unmet}";
 
     private readonly string root = Path.Combine(Path.GetTempPath(), "mw-10142-" + Guid.NewGuid().ToString("N")[..8]);
     private readonly RecordingLogger log = new();
@@ -75,22 +75,25 @@ public class AModuleSetRefusalSaysWhatEndsItTest : IDisposable
         return landing;
     }
 
-    private static async Task Refuse(ModuleLandingService landing, params PackageManifest[] records)
+    /// <summary>One wave with an unmet floor. It is proposed without what the floor holds back (#9295).</summary>
+    private async Task Wave(ModuleLandingService landing, params PackageManifest[] records)
     {
-        var act = () => landing.ProposeCheckedModuleSet(records)
+        await landing.ProposeCheckedModuleSet(records)
             .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
-        await act.Should().ThrowAsync<ModuleSetRefusedException>("whatever ends it, the set is still not proposed");
+        ModuleSetStore.Read(root).Proposed!.Generations.Keys.Should().Contain(AiModule,
+            "whatever ends the hold, the unrelated module is proposed");
     }
 
     private (LogLevel Level, string Template, string Message)[] Reported() =>
-        [.. log.Lines.Where(l => l.Template.StartsWith("[ModuleSet]", StringComparison.Ordinal))];
+        [.. log.Lines.Where(l => l.Template.StartsWith("[ModuleSet]", StringComparison.Ordinal)
+            && !l.Template.StartsWith("[ModuleSet] landing wave complete", StringComparison.Ordinal))];
 
     [Fact]
     public async Task ADependencyHeldForANewerPlatform_IsAWait_ReportedOnceAtWarning()
     {
         using var landing = await Landed();
         for (var wave = 0; wave < 3; wave++)
-            await Refuse(landing, Ai("4.12.1"), Notes("AI@^4.12.0"));
+            await Wave(landing, Ai("4.12.1"), Notes("AI@^4.12.0"));
 
         Reported().Select(l => (l.Level, l.Template)).Should().Equal(
             (LogLevel.Warning, Waiting), (LogLevel.Debug, Waiting), (LogLevel.Debug, Waiting));
@@ -101,10 +104,10 @@ public class AModuleSetRefusalSaysWhatEndsItTest : IDisposable
     public async Task AHoldThatDoesNotExplainTheRefusal_LeavesItAnError()
     {
         using var landing = await Landed();
-        await Refuse(landing, Ai(), Notes("AI@^4.12.0"));            // no hold at all
-        await Refuse(landing, Ai("4.11.0"), Notes("AI@^4.13.0"));    // the held version would not meet it either
+        await Wave(landing, Ai(), Notes("AI@^4.12.0"));            // no hold at all
+        await Wave(landing, Ai("4.11.0"), Notes("AI@^4.13.0"));    // the held version would not meet it either
         running = "4.0.16798";
-        await Refuse(landing, Ai("4.14.0"), Notes("AI@^4.14.0"));    // the platform has rolled: the hold is stale
+        await Wave(landing, Ai("4.14.0"), Notes("AI@^4.14.0"));    // the platform has rolled: the hold is stale
 
         Reported().Select(l => (l.Level, l.Template)).Should().Equal(
             (LogLevel.Error, Unexplained), (LogLevel.Error, Unexplained), (LogLevel.Error, Unexplained));
@@ -114,7 +117,7 @@ public class AModuleSetRefusalSaysWhatEndsItTest : IDisposable
     public async Task ADependencyAlreadyAboveTheRange_StaysAnError_AndSaysOnlyTheDependentCanEndIt()
     {
         using var landing = await Landed();
-        await Refuse(landing, Ai("4.12.1"), Notes("AI@^3.2.0"));
+        await Wave(landing, Ai("4.12.1"), Notes("AI@^3.2.0"));
 
         var line = Reported().Should().ContainSingle().Which;
         (line.Level, line.Template).Should().Be((LogLevel.Error, Never));
@@ -125,8 +128,8 @@ public class AModuleSetRefusalSaysWhatEndsItTest : IDisposable
     public async Task ARefusalThatBecomesAWait_IsReportedAgain()
     {
         using var landing = await Landed();
-        await Refuse(landing, Ai(), Notes("AI@^4.12.0"));
-        await Refuse(landing, Ai("4.12.1"), Notes("AI@^4.12.0"));
+        await Wave(landing, Ai(), Notes("AI@^4.12.0"));
+        await Wave(landing, Ai("4.12.1"), Notes("AI@^4.12.0"));
 
         Reported().Select(l => (l.Level, l.Template)).Should().Equal((LogLevel.Error, Unexplained), (LogLevel.Warning, Waiting));
     }
