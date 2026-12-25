@@ -311,7 +311,7 @@ public class RefusedSourceIsNotReattemptedTest(ITestOutputHelper output) : Monol
     /// </summary>
     private sealed class FetchCountingRepoClient : IGitHubRepoClient
     {
-        private readonly Subject<string> fetches = new();
+        private readonly FetchRecord fetches = new();
 
         public IObservable<string> Fetches => fetches;
 
@@ -319,7 +319,7 @@ public class RefusedSourceIsNotReattemptedTest(ITestOutputHelper output) : Monol
             string repositoryUrl, string commitish, string? subdirectory, string accessToken)
             => Observable.Defer(() =>
             {
-                fetches.OnNext(commitish);
+                fetches.Add(commitish);
                 return Observable.Return(new RepoSnapshot(commitish, Array.Empty<RepoFile>()));
             });
 
