@@ -1716,6 +1716,11 @@ public static class MeshDataSourceExtensions
             });
     }
 
+    private static IObservable<MeshNode> ReopenedOwnNode(IMessageHub hub, IWorkspace workspace, string subscriber)
+        => ActivityControlPlaneExtensions.ReopenAfterFault<MeshNode>(
+            hub, () => workspace.GetMeshNodeStream(),
+            hub.ServiceProvider.GetService<ILogger<MeshDataSource>>(), subscriber, throughShutdown: true);
+
     private static void SubscribeToOwnDeletion(IMessageHub hub)
     {
         var cache = hub.ServiceProvider.GetService<OwnNodeCache>();
@@ -1735,7 +1740,11 @@ public static class MeshDataSourceExtensions
         try
         {
             var workspace = hub.GetWorkspace();
-            var ownStream = workspace.GetMeshNodeStream();
+            // 🚨 Re-opened after a fault (#10146): these subscriptions live as long as the hub and nothing
+            // else would open them again. Without it one fault ended the sampler, and every later own
+            // write that is not flushed on commit existed only in memory. They keep delivering while the
+            // hub shuts down: a quiescing hub still accepts and acknowledges writes.
+            var ownStream = ReopenedOwnNode(hub, workspace, "Own-node persistence");
 
             var nodeSub = ownStream
                 .Subscribe(node => cache.Current = node, _ => { });
@@ -2096,7 +2105,8 @@ public static class MeshDataSourceExtensions
         // version this hub last held — and suppressing it as an echo left the hub latched deleted
         // over a stored replacement (#9092).
         var lastSelfWrite = new System.Reactive.Subjects.BehaviorSubject<MeshNode?>(null);
-        var saveEchoSub = hub.GetWorkspace().GetMeshNodeStream()
+        // Re-opened after a fault (#10146): a stale mark would no longer recognise this hub's own echoes.
+        var saveEchoSub = ReopenedOwnNode(hub, hub.GetWorkspace(), "Own-write echo mark")
             .Where(n => n is not null)
             .Subscribe(n => lastSelfWrite.OnNext(n));
         hub.RegisterForDisposal(saveEchoSub);
