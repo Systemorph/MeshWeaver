@@ -228,6 +228,8 @@ def self_test() -> int:
     # The registry as #10112 and #10119 met it: the highest number was pushed long ago, a lower one late.
     # Asked through `main`, so a window is caught wherever it is put back (#10127): in the one command that is
     # known to list everything (any other is refused here), in what `tagged` returns, or in what `main` uses.
+    # 20,000 tags on each side: a cut that keeps more than that from one end goes unnoticed, and it is far
+    # above any window somebody would write. The second block reuses the first one's digests and names, each made unique.
     filler = [(f"sha256:{n}", [f"staging-{n:07d}-1"]) for n in range(20000)]
     listed = [{"name": name, "digest": digest} for digest, names in
               filler + [("sha256:late", ["4.0.16659", "bef7788"]), ("sha256:high", ["4.0.16663", "e4e19a3"]),
