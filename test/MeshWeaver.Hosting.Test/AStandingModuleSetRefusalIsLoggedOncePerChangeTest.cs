@@ -90,7 +90,9 @@ public class AStandingModuleSetRefusalIsLoggedOncePerChangeTest : IDisposable
     {
         await landing.ProposeCheckedModuleSet(records)
             .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
-        ModuleSetStore.Read(root).Proposed!.Generations.Keys.Should().Contain(AiModule);
+        var proposed = ModuleSetStore.Read(root).Proposed;
+        Assert.NotNull(proposed);
+        proposed.Generations.Keys.Should().Contain(AiModule);
     }
 
     private int Count(string text, LogLevel level) => log.Lines.Count(l => l.Level == level && l.Message.Contains(text));

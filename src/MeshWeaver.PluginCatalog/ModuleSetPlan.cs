@@ -213,9 +213,11 @@ internal sealed record ModuleSetPlan(
     private static ImmutableSortedDictionary<string, string> RunningOf(ModuleActivationList landed, ModuleSet? newest) =>
         newest?.Generations
         ?? landed.Entries
-            .Where(e => e.Enabled && !string.IsNullOrWhiteSpace(e.Name) && !string.IsNullOrWhiteSpace(e.PreviousDirectory))
+            .SelectMany(e => e is { Enabled: true, PreviousDirectory: { } previous }
+                    && !string.IsNullOrWhiteSpace(e.Name) && !string.IsNullOrWhiteSpace(previous)
+                ? new[] { (e.Name, Previous: previous) } : [])
             .GroupBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
-            .ToImmutableSortedDictionary(g => g.Key, g => g.First().PreviousDirectory!, StringComparer.OrdinalIgnoreCase);
+            .ToImmutableSortedDictionary(g => g.Key, g => g.First().Previous, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>What each proposed module's package requires, for the wave that has to judge it as the
     /// RUNNING build: from the install records for what moves, carried over for what stays.</summary>

@@ -80,7 +80,9 @@ public class AModuleSetRefusalSaysWhatEndsItTest : IDisposable
     {
         await landing.ProposeCheckedModuleSet(records)
             .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
-        ModuleSetStore.Read(root).Proposed!.Generations.Keys.Should().Contain(AiModule,
+        var proposed = ModuleSetStore.Read(root).Proposed;
+        Assert.NotNull(proposed);
+        proposed.Generations.Keys.Should().Contain(AiModule,
             "whatever ends the hold, the unrelated module is proposed");
     }
 

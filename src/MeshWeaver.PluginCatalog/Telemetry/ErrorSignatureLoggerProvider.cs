@@ -1,3 +1,4 @@
+using MeshWeaver.Messaging;
 using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.PluginCatalog;
@@ -169,6 +170,14 @@ public sealed class ErrorSignatureLoggerProvider(ErrorSignatureCollector collect
         else if (template.Length == 0)
         {
             template = exception?.GetType().FullName ?? "(no message)";
+        }
+        else if (RouterTrafficReport.Read(eventId.Name) is { } report)
+        {
+            // The one record whose two NAMES replace their placeholders, so that two call sites are two
+            // signatures (MeshWeaver#10150). They come from the event name, which holds only a role and type
+            // identifiers, never from the logged values: a NACK's {MessageType} value holds addresses.
+            template = template.Replace("{MessageType}", report.MessageType, StringComparison.Ordinal)
+                .Replace("{Role}", report.Role, StringComparison.Ordinal);
         }
         return ErrorRecordIdentity.Of(category, eventId.Id, template, exception?.GetType().FullName,
             TopFrame(exception), localShape, ExceptionCodeOf(exception));

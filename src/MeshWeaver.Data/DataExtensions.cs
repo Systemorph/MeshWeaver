@@ -683,7 +683,7 @@ public static class DataExtensions
         {
             var age = DescribeHold(heldFor);
             var logger = hub.ServiceProvider.GetService<ILoggerFactory>()
-                ?.CreateLogger(typeof(DataExtensions).FullName!);
+                ?.CreateLogger(typeof(DataExtensions).FullName!).NeverThrowing();
             var messageType = request.Message.GetType().Name;
             switch (cause)
             {
@@ -861,7 +861,7 @@ public static class DataExtensions
         {
             var age = DescribeHold(heldFor);
             var logger = hub.ServiceProvider.GetService<ILoggerFactory>()
-                ?.CreateLogger(typeof(DataExtensions).FullName!);
+                ?.CreateLogger(typeof(DataExtensions).FullName!).NeverThrowing();
             // 🚨 Level is TYPED, deliberately. A StreamEndedEvent to a subscriber whose stream is
             // already gone is a semantic NO-OP — its entire meaning is "nothing more comes", which
             // a departed subscriber knows by definition — and every recycled activity produced one

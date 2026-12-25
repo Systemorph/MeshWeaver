@@ -8,6 +8,7 @@ using System.Text;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Plugin.Packaging;
+using MeshWeaver.Messaging;
 using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.PluginCatalog;
@@ -504,7 +505,7 @@ public sealed class ModuleLandingService : IDisposable
 
     private readonly IoPool pool = new(1);
     private readonly string baseDirectory;
-    private readonly ILogger<ModuleLandingService>? logger;
+    private readonly ILogger? logger;
     private readonly Subject<Unit> activationChanged = new();
 
     // 🚨 Every EMISSION goes through the synchronized façade, never `activationChanged` directly.
@@ -572,7 +573,7 @@ public sealed class ModuleLandingService : IDisposable
         ILogger<ModuleLandingService>? logger = null,
         string? baseDirectory = null)
     {
-        this.logger = logger;
+        this.logger = logger.NeverThrowing();
         this.baseDirectory = baseDirectory ?? AppContext.BaseDirectory;
         announce = Subject.Synchronize(activationChanged);
         announceProposed = Subject.Synchronize(moduleSetProposed);
@@ -1166,8 +1167,13 @@ public sealed class ModuleLandingService : IDisposable
                     logger?.LogWarning("{Message}", msg);
                 },
                 onNotice: msg => logger?.LogWarning("{Message}", msg));
+            // The plan asks for the same few versions many times, and a miss reads the landing records.
+            var versions = new Dictionary<(string Module, string Generation), string?>();
+            string? versionOf(string module, string generation) =>
+                versions.TryGetValue((module, generation), out var known) ? known
+                    : versions[(module, generation)] = VersionOf(landed, index.Proposed, module, generation);
             var plan = ModuleSetPlan.Of(installed ?? [], landed, unmet, index.Proposed, BundleLine.RunningLine(null),
-                (module, generation) => VersionOf(landed, index.Proposed, module, generation), ShippedWithImage, uncleared);
+                versionOf, ShippedWithImage, uncleared);
             var identity = platform();
             // #6192 — the dependents this pass JUDGED: only their holds can be found cleared here. The
             // unchecked proposal (a registry publish) judges none and says nothing about them.
@@ -1182,15 +1188,14 @@ public sealed class ModuleLandingService : IDisposable
             var proposed = ModuleSetStore.ProposePlanned(baseDirectory, index, plan.Generations,
                 plan.RequirementsOf(installed ?? [], landed, index.Proposed),
                 plan.Generations
-                    .Select(kv => (kv.Key, Version: VersionOf(landed, index.Proposed, kv.Key, kv.Value)))
-                    .Where(kv => !string.IsNullOrWhiteSpace(kv.Version))
-                    .ToImmutableSortedDictionary(kv => kv.Key, kv => kv.Version!, StringComparer.OrdinalIgnoreCase),
+                    .SelectMany(kv => versionOf(kv.Key, kv.Value) is { } version && !string.IsNullOrWhiteSpace(version)
+                        ? new[] { (kv.Key, Version: version) } : [])
+                    .ToImmutableSortedDictionary(kv => kv.Key, kv => kv.Version, StringComparer.OrdinalIgnoreCase),
                 Environment.MachineName);
             // After the set it explains, and only from a wave that judged: an unchecked proposal knows of no hold.
             if (!judged.IsEmpty)
                 ModuleHoldStore.Write(baseDirectory,
-                    ModuleHoldStore.Of(plan, installed ?? [], landed, unmet, uncleared,
-                        (module, generation) => VersionOf(landed, index.Proposed, module, generation), DateTimeOffset.UtcNow),
+                    ModuleHoldStore.Of(plan, installed ?? [], landed, unmet, uncleared, versionOf, DateTimeOffset.UtcNow),
                     msg => logger?.LogWarning("[ModuleSet] {Message}", msg));
             if (proposed is not null)
                 logger?.LogInformation(
