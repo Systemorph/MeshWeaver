@@ -45,11 +45,14 @@ public sealed class AnnounceSignInLogonAction : ILogonAction
             return Observable.Return(LogonActionOutcome.Nothing);
 
         var announcement = new UserSignedIn(context.UserPath);
+        // LogonActionRunner is a singleton, so context.Hub is the mesh hub, which is only the router:
+        // the announcement leaves from the off-router issuing hub (#10150).
+        var issuingHub = context.Hub.NodeOperationIssuingHub();
         foreach (var target in targets)
         {
             try
             {
-                context.Hub.Post(announcement, o => o.WithTarget(target));
+                issuingHub.Post(announcement, o => o.WithTarget(target));
             }
             catch (Exception exception)
             {
