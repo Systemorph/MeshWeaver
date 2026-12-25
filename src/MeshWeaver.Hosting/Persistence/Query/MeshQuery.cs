@@ -1099,10 +1099,9 @@ public partial class MeshQuery : IMeshQueryCore
             for (var k = 0; k < providerHits.Length; k++) providerHits[k] = new();
             var initialPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var initialIdentities = new HashSet<T>();
-            // The paths each provider's own Initial carried, and how many of its rows the merged frame
-            // leaves out: they used up places under the provider's limit (QueryResultChange.OmittedRows).
-            var ownPaths = new HashSet<string>?[observables.Count];
-            var omittedRows = 0;
+            // How many rows of each provider's latest Initial the merged frame leaves out: they used up
+            // places under the provider's limit (QueryResultChange.OmittedRows).
+            var omittedRows = new int[observables.Count];
             var initialCount = 0;
             var initialTarget = observables.Count;
             // Per-provider Initial tracking for the completion guard below.
@@ -1191,9 +1190,10 @@ public partial class MeshQuery : IMeshQueryCore
                     // "every provider answered".
                     SilentProviders = silentProviders.Count == 0 ? null : silentProviders.ToArray(),
                     Degradations = degradations.Count == 0 ? null : degradations.ToArray(),
-                    OmittedRows = omittedRows,
+                    OmittedRows = omittedRows.Sum(),
                 });
-                Array.Clear(ownPaths);
+                // A provider may send its Initial again, and the next frame must not count this one's rows.
+                Array.Clear(omittedRows);
                 // The per-provider hits were a buffer for THIS frame (and for deltas folded in before it).
                 // Held for the life of the query they keep every row the providers returned — and the
                 // content objects those carry — reachable from a long-lived subscription, which roots a
@@ -1223,6 +1223,8 @@ public partial class MeshQuery : IMeshQueryCore
                                 // contract: when Scores is non-null it MUST
                                 // have the same length as Items.
                                 var scores = change.Scores;
+                                var own = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                omittedRows[idx] = 0;
                                 for (var j = 0; j < change.Items.Count; j++)
                                 {
                                     var item = change.Items[j];
@@ -1233,14 +1235,13 @@ public partial class MeshQuery : IMeshQueryCore
                                     {
                                         if (!string.IsNullOrEmpty(node.Path))
                                         {
-                                            var own = ownPaths[idx] ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                                             var removed = removedBeforeInitial.Contains(node.Path);
                                             var repeated = !own.Add(node.Path);
                                             if (removed || !initialPaths.Add(node.Path))
                                             {
                                                 // Another provider's copy of the row is no loss.
                                                 if (removed || repeated)
-                                                    omittedRows++;
+                                                    omittedRows[idx]++;
                                                 continue;
                                             }
                                         }

@@ -29,7 +29,7 @@ public class MeshQueryMergeContractTest
     private static readonly JsonSerializerOptions Options = new();
 
     /// <summary>Fake provider returning a canned observable for every query.</summary>
-    private sealed class FakeProvider(string name, Func<IObservable<QueryResultChange<MeshNode>>> factory)
+    internal sealed class FakeProvider(string name, Func<IObservable<QueryResultChange<MeshNode>>> factory)
         : IMeshQueryProvider
     {
         public string Name => name;
@@ -52,14 +52,14 @@ public class MeshQueryMergeContractTest
             => Observable.Return<T?>(default);
     }
 
-    private static QueryResultChange<MeshNode> Initial(params MeshNode[] nodes) => new()
+    internal static QueryResultChange<MeshNode> Initial(params MeshNode[] nodes) => new()
     {
         ChangeType = QueryChangeType.Initial,
         Items = nodes,
         Timestamp = DateTimeOffset.UtcNow,
     };
 
-    private static MeshNode Node(string path) => new(path.Split('/').Last(),
+    internal static MeshNode Node(string path) => new(path.Split('/').Last(),
         path.Contains('/') ? path[..path.LastIndexOf('/')] : null)
     {
         Name = path,
@@ -88,30 +88,6 @@ public class MeshQueryMergeContractTest
         paths.Should().HaveCount(2);
         paths.Should().Contain("a/one");
         paths.Should().Contain("b/two");
-    }
-
-    /// <summary>
-    /// A provider fills its limit with rows the merge then folds: the frame is short although the
-    /// provider's page was full, and only <see cref="QueryResultChange{T}.OmittedRows"/> says so. A row two
-    /// providers both returned is not such a row, because neither page was shortened by it.
-    /// </summary>
-    [Fact(Timeout = 120_000)]
-    public async Task RowsOfOneProviderFoldedByTheMerge_AreCounted_RowsTwoProvidersShareAreNot()
-    {
-        var folding = new FakeProvider("folding",
-            () => Observable.Return(Initial(Node("a/Doc"), Node("a/doc"), Node("a/other"))));
-        var overlapping = new FakeProvider("overlapping", () => Observable.Return(Initial(Node("a/other"))));
-
-        var query = new MeshQuery([folding, overlapping], hub: null!);
-
-        var change = await ((IMeshQueryCore)query)
-            .Query<MeshNode>(new MeshQueryRequest { Query = "nodeType:Markdown", Limit = 3 }, Options)
-            .FirstAsync()
-            .Timeout(TestTimeouts.Convergence)
-            .Await(TestContext.Current.CancellationToken);
-
-        change.Items.Should().HaveCount(2, "two paths that differ only in case are one row of the frame");
-        change.OmittedRows.Should().Be(1);
     }
 
     [Fact(Timeout = 30_000)]
