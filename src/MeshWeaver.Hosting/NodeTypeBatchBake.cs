@@ -565,6 +565,8 @@ internal static class NodeTypeBatchBake
             // together, and nothing here is static (#3704).
             var chunks = new ChunkTiming();
             var silent = ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal);
+            // Rows the merge left out of the frame; they count against the ceiling below.
+            var omitted = 0;
             return Observable
                 // 🚨 .AsSystem() — batch-bake source discovery is framework infrastructure, not a
                 // user-scoped read, and this Defer's subscription does not carry the caller's ambient
@@ -588,6 +590,7 @@ internal static class NodeTypeBatchBake
                 {
                     if (change.SilentProviders is { Count: > 0 } s)
                         silent = silent.Union(s);
+                    omitted += change.OmittedRows;
                 })
                 .Scan(
                     ImmutableDictionary<string, MeshNode>.Empty.WithComparers(StringComparer.OrdinalIgnoreCase),
@@ -601,7 +604,7 @@ internal static class NodeTypeBatchBake
                             $"source discovery query '{bounded}' settled at {nodes.Count} node(s) over a "
                             + $"snapshot provider(s) [{string.Join(", ", silent.Order(StringComparer.Ordinal))}] "
                             + "did not complete, so it is a FLOOR, not a source set"))
-                    : nodes.Count < SourceDiscoveryLimit
+                    : nodes.Count + omitted < SourceDiscoveryLimit
                     ? Observable.Return(nodes)
                     : Observable.Throw<ImmutableDictionary<string, MeshNode>>(
                         new SourceDiscoveryFailedException(
