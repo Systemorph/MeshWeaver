@@ -540,7 +540,9 @@ public static class LayoutExtensions
     /// Opens a remote layout-area stream at <paramref name="address"/> for <paramref name="area"/>
     /// and returns an observable of the controls rendered there.
     /// </summary>
-    /// <param name="hub">The local hub used to open the remote stream.</param>
+    /// <param name="hub">The local hub used to open the remote stream. It becomes the subscriber, so it
+    /// must not be the mesh hub, which is only the router: a caller holding an injected hub passes
+    /// <c>hub.StreamSubscribingHub()</c> (this assembly cannot reach that seam itself).</param>
     /// <param name="address">The remote hub address that owns the layout area.</param>
     /// <param name="area">The area name to subscribe to.</param>
     /// <param name="id">Optional area id qualifier.</param>

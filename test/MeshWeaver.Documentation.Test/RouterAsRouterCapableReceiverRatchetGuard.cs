@@ -367,6 +367,16 @@ public class RouterAsRouterCapableReceiverRatchetGuard(ITestOutputHelper output)
                     hub.Observe<ExecuteScriptResponse>(new ExecuteScriptRequest(), o => o.WithTarget(new Address(path)));
             }
             """);
+        // #10150: a logon action posting straight off the hub its singleton runner handed it.
+        AssertOneViolatingSite(
+            "a logon action posting off context.Hub",
+            """
+            public sealed class AnnounceSignInLogonAction : ILogonAction
+            {
+                public IObservable<LogonActionOutcome> Run(LogonActionContext context) =>
+                    context.Hub.Post(announcement, o => o.WithTarget(target));
+            }
+            """);
         // …and the same post in a class that is NOT a hosted service declares nothing.
         Assert.Empty(SitesIn(
             "not-hosted.cs",
@@ -413,6 +423,50 @@ public class RouterAsRouterCapableReceiverRatchetGuard(ITestOutputHelper output)
             + "one and is excluded by that test alone — if the test stops matching it, that site "
             + "silently becomes a violation and the next reader 'fixes' a line the allow file says "
             + "must not be touched.");
+    }
+
+    /// <summary>
+    /// The SUBSCRIPTION half (#4614, #10103, #10150). A workspace belongs to the hub it was resolved from,
+    /// so <c>hub.GetWorkspace().GetRemoteStream(…)</c> on the mesh hub makes the router the subscriber,
+    /// and no post in the file says so. Every such chain in <c>src/</c> names the seam. The one exception
+    /// is <c>LayoutExtensions.GetControlStream(this IMessageHub, …)</c>, whose assembly sits below the
+    /// seam's: its caller hops, and its parameter doc says so.
+    /// </summary>
+    [Fact]
+    public void NoRemoteStreamIsOpenedOnAHubWithoutTheSubscribingSeam()
+    {
+        var root = RepoPaths.Root;
+        var found = SourceScan.SourceFiles(root, ScannedRoots)
+            .SelectMany(file => SubscriptionsIn(RouterOriginScan.ReadOrEmpty(file))
+                .Select(s => (File: SourceScan.Relative(root, file), s.Line, s.Hub, s.OffRouter)))
+            .ToList();
+
+        Assert.Contains(found, s => s.OffRouter);
+        Assert.Equal(
+            ["src/MeshWeaver.Layout/LayoutExtensions.cs"],
+            found.Where(s => !s.OffRouter).Select(s => s.File));
+
+        // The missing-page check before its fix, the same call through the seam, and prose.
+        const string open = ".GetWorkspace()\n    .GetRemoteStream<JsonElement, LayoutAreaReference>(a, r);";
+        Assert.False(Assert.Single(SubscriptionsIn("var s = hub" + open)).OffRouter);
+        Assert.True(Assert.Single(SubscriptionsIn("var s = hub.StreamSubscribingHub()" + open)).OffRouter);
+        // The other two seams cannot be a subscriber: a read hub has no handlers for the owner's frames.
+        Assert.False(Assert.Single(SubscriptionsIn("var s = hub.ReadIssuingHub()" + open)).OffRouter);
+        Assert.Empty(SubscriptionsIn("/* var s = hub" + open + " */"));
+    }
+
+    private static readonly Regex RemoteStreamOnAHub =
+        new(@"\.\s*GetWorkspace\s*\(\s*\)\s*\.\s*GetRemoteStream\w*\s*[<(]", RegexOptions.Compiled);
+
+    private static IReadOnlyList<(int Line, string Hub, bool OffRouter)> SubscriptionsIn(string text)
+    {
+        if (!text.Contains("GetRemoteStream", StringComparison.Ordinal))
+            return [];
+        var code = SourceScan.MaskCommentsAndStrings(text);
+        return RemoteStreamOnAHub.Matches(code)
+            .Select(m => (Line: RouterOriginScan.LineOf(code, m.Index), Hub: RouterOriginScan.Receiver(code, m.Index)))
+            .Select(s => (s.Line, s.Hub, s.Hub.EndsWith("StreamSubscribingHub()", StringComparison.Ordinal)))
+            .ToList();
     }
 
     /// <summary>
@@ -469,7 +523,7 @@ public class RouterAsRouterCapableReceiverRatchetGuard(ITestOutputHelper output)
     /// calling a seam or by being a hosted service that holds an <c>IMessageHub</c>.
     /// </summary>
     private static bool MayDeclare(string text) =>
-        RouterOriginScan.SeamCall.IsMatch(text) || HostedServiceBase.IsMatch(text);
+        RouterOriginScan.SeamCall.IsMatch(text) || HostedServiceBase.IsMatch(text) || LogonActionBase.IsMatch(text);
 
     /// <summary>
     /// 🚨 <b>The SECOND way a file declares a receiver router-capable — by what it IS rather than by
@@ -485,6 +539,24 @@ public class RouterAsRouterCapableReceiverRatchetGuard(ITestOutputHelper output)
     private static readonly Regex HostedServiceBase =
         new(@"\b(?:class|record)\s+\w+[^{;]*:[^{;]*\b(?:IHostedService|BackgroundService)\b",
             RegexOptions.Compiled);
+
+    /// <summary>
+    /// The THIRD way (<see href="https://github.com/Systemorph/MeshWeaver/issues/10150">#10150</see>): a
+    /// logon action. <c>LogonActionRunner</c> is a singleton and hands every action its own injected hub,
+    /// so <c>context.Hub</c> there is the router. <c>AnnounceSignInLogonAction</c> posted straight off it.
+    /// </summary>
+    private static readonly Regex LogonActionBase =
+        new(@"\b(?:class|record)\s+\w+[^{;]*:[^{;]*\bILogonAction\b", RegexOptions.Compiled);
+
+    /// <summary>The name a <c>LogonActionContext</c> parameter is bound to.</summary>
+    private static readonly Regex LogonContextBinding =
+        new(@"\bLogonActionContext\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?=[,)])", RegexOptions.Compiled);
+
+    /// <summary>The <c>{context}.Hub</c> receivers a logon-action file holds (already-masked code).</summary>
+    private static IEnumerable<string> LogonActionHubs(string code) =>
+        LogonActionBase.IsMatch(code)
+            ? LogonContextBinding.Matches(code).Select(m => m.Groups[1].Value + ".Hub")
+            : [];
 
     /// <summary>Every name an <c>IMessageHub</c> is bound to — a constructor parameter or a field.</summary>
     private static readonly Regex HubBinding =
@@ -511,6 +583,7 @@ public class RouterAsRouterCapableReceiverRatchetGuard(ITestOutputHelper output)
     private static ImmutableHashSet<string> DeclaredInMasked(string code) =>
         RouterOriginScan.ReceiverOfSeamCall(code)
             .Concat(HostedServiceHubs(code))
+            .Concat(LogonActionHubs(code))
             .ToImmutableHashSet(StringComparer.Ordinal);
 
     private static IReadOnlyList<Site> Scan(string root) =>
