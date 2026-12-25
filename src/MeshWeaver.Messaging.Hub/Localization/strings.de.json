@@ -1023,6 +1023,7 @@
   "ui.moduleHeldBack": "Version {0} ist installiert, wird aber zurückgehalten (Tag {1}); die vorherige Version läuft weiter.",
   "ui.moduleHeldByRequirement": "Sie benötigt {0}, das diese Installation noch nicht hat. Sie wird aktiv, sobald eine passende Version von {1} installiert ist.",
   "ui.moduleHeldWithPackage": "Sie benötigt {0}, das selbst zurückgehalten wird. Sie wird zusammen mit {0} aktiv.",
+  "ui.moduleHeldNotCleared": "Diese Installation konnte {0} nicht zur Aktivierung freigeben. Sie wird aktiv, sobald der Grund behoben ist; der Status des Pakets nennt ihn.",
   "ui.moduleHeldForRunning": "{0} benötigt noch {1} und würde mit der neuen Version nicht mehr funktionieren. Sie wird aktiv, sobald {0} aktualisiert oder deinstalliert ist.",
   "ui.moduleHeldAtLanding": "Auf dieser Plattform nicht installiert: es benötigt {0}, diese Plattform stellt {1} bereit. Es wird installiert, sobald diese Installation auf eine Plattform aktualisiert, die es bereitstellt.",
   "ui.moduleHeldAtLandingTypes": "Auf dieser Plattform nicht installiert: es verweist auf {0}, was diese Plattform nicht hat. Es wird installiert, sobald diese Installation aktualisiert wird.",
