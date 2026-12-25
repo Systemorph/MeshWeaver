@@ -134,7 +134,8 @@ the refusal announces itself four ways, all carrying the same sentence:
   `DeliveryFailure` naming the type. Deliberately **not** `CompilationFailed` (which would send an
   author to edit source Roslyn never rejected — #641) and **not** `Unavailable` (which reads as
   "retry" when a verdict was in fact reached).
-- **In the log** — `LogCritical` at the arming site, `LogError` at the cell-surface join, both
+- **In the log** — at the arming site `Critical` on a `Modules:RequirePrebuilt` mesh and `Warning` on
+  one that compiles and so heals itself (#10182); `LogError` at the cell-surface join; both
   naming the type and *both* fingerprints, so the verdict can be checked against the bundle by hand.
 - **On the record** — `BuildProvenance` is on the NodeType's node, readable through
   `GetMeshNodeStream(path)`. (It was also mirrored onto `{type}/_Activity/compile-state`;
