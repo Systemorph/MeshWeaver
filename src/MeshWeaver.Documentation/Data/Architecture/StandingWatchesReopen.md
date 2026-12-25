@@ -140,8 +140,8 @@ back the fixed 1 s / Error-per-re-open body fails both of its tests.
 All readers of a hub's own node share one stream, and a live fault is delivered to them in turn. Rx
 rethrows a fault for a subscriber without an error handler. That throw ended the delivery, so every
 subscriber behind it heard neither the fault nor another state, and a `SubscribeHubWatcher` among them
-never re-opened. The framework has such subscribers itself: the persistence sampler and the compile
-watcher.
+never re-opened. The framework had such subscribers itself: the persistence sampler and the compile
+kickoffs, until #10146 (below).
 
 `GetMeshNodeStream` now keeps the throw with the subscriber that caused it. It logs a
 plain rethrow at Debug, because the stream has already reported the fault, and a failing error handler

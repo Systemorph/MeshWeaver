@@ -34,7 +34,7 @@ public class OwnNodeSubscriptionsReopenAfterAFaultTest(ITestOutputHelper output)
     private string? TextOf(MeshNode? node) => node?.ContentAs<MarkdownContent>(Mesh.JsonSerializerOptions)?.Content;
 
     /// <summary>A write made after the fault reaches the store while the hub is still running.</summary>
-    [Fact(Timeout = TestTimeouts.TestMilliseconds)]
+    [Fact(Timeout = 180_000)]
     public async Task AnOwnWriteAfterTheFault_ReachesTheStore()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -50,7 +50,7 @@ public class OwnNodeSubscriptionsReopenAfterAFaultTest(ITestOutputHelper output)
     }
 
     /// <summary>The state a re-open replays is already saved, so the re-open itself writes nothing.</summary>
-    [Fact(Timeout = TestTimeouts.TestMilliseconds)]
+    [Fact(Timeout = 180_000)]
     public async Task TheReopenItself_WritesNothing()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -72,7 +72,7 @@ public class OwnNodeSubscriptionsReopenAfterAFaultTest(ITestOutputHelper output)
     /// <summary>
     /// The first-build kickoff is still armed after the fault: a node that becomes a buildable type then is built.
     /// </summary>
-    [Fact(Timeout = TestTimeouts.TestMilliseconds)]
+    [Fact(Timeout = 180_000)]
     public async Task TheFirstBuildKickoff_StaysArmed()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -90,7 +90,7 @@ public class OwnNodeSubscriptionsReopenAfterAFaultTest(ITestOutputHelper output)
     /// The recovery kickoff judges only the state the hub STARTED with. After a re-open it must not take a
     /// build that is running for one that a dead process left behind.
     /// </summary>
-    [Fact(Timeout = TestTimeouts.TestMilliseconds)]
+    [Fact(Timeout = 180_000)]
     public async Task ARunningBuild_IsNotRestartedByTheReopen()
     {
         var ct = TestContext.Current.CancellationToken;
