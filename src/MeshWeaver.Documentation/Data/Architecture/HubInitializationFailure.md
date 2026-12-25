@@ -54,6 +54,16 @@ fresh watchers. Any other fault is still re-established on the paced cadence. Un
 watcher of a failed hub re-opened for as long as the activation lived and was reported at Error as "a
 sustained outage of its source", an alarm that named the watcher and not the failure.
 
+### Its virtual data sources stop with it — #8551
+
+A `VirtualDataSource` rebuilds a faulted provider after 1, 2, 4 … seconds and then once a minute, for
+as long as the hub lives. On a hub with a recorded `InitializationError` it **stops** at the next due
+rebuild, with one Warning per collection: the hub's streams have already failed and its requests are
+refused, so no answer of the provider could be served. Until 2026-12-25 one node whose provider was
+refused at the start repeated that refused request once a minute. A fault on a hub that did start is
+still retried without a limit. Stopping does not make the node start; the cause of the failed start
+has to be fixed where it is.
+
 ## A TRANSIENT infrastructure fault retires the activation instead — #4067 / #4068
 
 The FAILED state is the right outcome for a fault that belongs to the activation: a NodeType that

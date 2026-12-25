@@ -149,7 +149,12 @@ public record VirtualDataSource(object Id, IWorkspace Workspace)
                             // builds a fresh one instead of replaying this fault.
                             typeSource.EvictCachedStream();
                             return Observable.Timer(delay, ProviderRetryScheduler);
-                        }))
+                        })
+                        // A hub that recorded an initialization failure stays FAILED for the life of
+                        // this activation, whatever the provider answers from here on (#8551). Asked
+                        // when the rebuild is DUE, not when the provider faults: the fault that fails
+                        // the hub arrives here before the hub has recorded it.
+                        .TakeWhile(_ => !StopsWithFailedHub(typeSource.CollectionName)))
                     .Subscribe(instances =>
                     {
                         // Skip the first emission since it's handled by initialization
@@ -218,6 +223,22 @@ public record VirtualDataSource(object Id, IWorkspace Workspace)
         }
 
         return stream;
+    }
+
+    /// <summary>
+    /// True when this source's own hub failed to initialize, so rebuilding a provider can change
+    /// nothing before the next activation. Says so once, at Warning: the hub has already reported the
+    /// failure with its cause at Error. Every other fault keeps being retried.
+    /// </summary>
+    private bool StopsWithFailedHub(string collection)
+    {
+        if (Workspace.DataContext.InitializationError is null)
+            return false;
+        Logger.LogWarning(
+            "Virtual data source {DataSource}: the provider for collection '{Collection}' is not rebuilt, "
+            + "because hub {Address} failed to initialize and stays FAILED until it is recycled.",
+            Id, collection, Workspace.Hub.Address);
+        return true;
     }
 }
 
