@@ -140,6 +140,21 @@ public class ModuleFetchTransferTest
         Assert.Equal(10, refused.Received);
     }
 
+    [Theory]
+    [InlineData("1.0.0")]   // the bundle is not an archive
+    [InlineData(null)]      // the index is not JSON
+    public async Task TheCommand_ExitsAsARefusedRegistry_WhenThePayloadIsCorrupt(string? version)
+    {
+        await using var registry = new Registry((stream, ct) =>
+            Send(stream, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nnot a load", ct));
+        string[] args = ["Edu", "--registry", registry.Url, "--key", "mwi_probe"];
+
+        var exit = await ModuleFetchCommand.RunAsync(
+            version is null ? args : [.. args, "--version", version], Silence, Ct);
+
+        Assert.Equal(3, exit);
+    }
+
     private static async Task Send(Stream stream, string text, CancellationToken ct)
     {
         await stream.WriteAsync(Encoding.ASCII.GetBytes(text), ct);
