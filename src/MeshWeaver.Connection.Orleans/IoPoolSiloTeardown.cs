@@ -81,12 +81,14 @@ public sealed class IoPoolSiloTeardown(
     internal static readonly TimeSpan StackCaptureBudget = TimeSpan.FromSeconds(20);
 
     /// <summary>
-    /// How long the stop waits for accepted writes WITHOUT any of them moving: no hub disposal settled
-    /// and no write lane started or finished a write (MeshWeaver#9543, #9684). One store write is far
-    /// shorter; past it whatever is left is stuck, and the stop goes on and names it.
+    /// How long the stop waits for accepted writes WITHOUT any of them moving: no hub disposal settled,
+    /// no write lane started or finished a write, and none is executing on the store (MeshWeaver#9543,
+    /// #9684). Past it whatever is left is stuck, and the stop goes on and names it. A write the store is
+    /// executing is not stuck — one statement can take the database longer than this — and is waited for
+    /// up to the cap below.
     ///
     /// <para>🚨 <b>The bound of the whole observer is this plus the join budget — 45 s — and does not
-    /// grow.</b> While writes keep moving the wait may run on, but only into the join's time: up to half
+    /// grow.</b> While writes keep moving, or one is executing, the wait may run on, but only into the join's time: up to half
     /// of it (15 + 15 = 30 s), and the join that follows gets what is left, never less than the other
     /// half. Test seam (<c>InternalsVisibleTo</c>).</para>
     /// </summary>
@@ -215,20 +217,26 @@ public sealed class IoPoolSiloTeardown(
                 if (left.HeldLanes.Count > 0)
                     logger.LogError(
                         "IoPoolSiloTeardown: {Writes} accepted write(s) had not run after {Waited} — the lane "
-                        + "disposal that follows refuses the queued ones and they are NOT saved: {Lanes}. Pools: {Pools}",
+                        + "disposal that follows refuses the queued ones and they are NOT saved, and cancels the "
+                        + "executing ones, which are saved only if the store committed them first: {Lanes}. "
+                        + "Paths: {Paths}. Pools: {Pools}",
                         left.HeldLanes.Sum(lane => Running(lane) + lane.Waiting), left.Waited,
                         string.Join(", ", left.HeldLanes.Take(20).Select(Describe))
                         + (left.HeldLanes.Count > 20 ? ", …" : ""),
+                        // What to look at afterwards: nothing else holds these states (#9684).
+                        left.HeldPaths.Count == 0
+                            ? "(not named by their callers)"
+                            : string.Join(", ", left.HeldPaths.Take(50)) + (left.HeldPaths.Count > 50 ? ", …" : ""),
                         Pools());
 
-                static int Running(SerialWriteLaneReading lane) => lane.InFlight + (lane.AwaitingBudget ? 1 : 0);
+                static int Running(SerialWriteLaneReading lane) => lane.InFlight + lane.WaitingForSlot;
 
                 // WHY a lane still holds writes (MeshWeaver#9543): its write is executing on the store, or
                 // it has its turn but no pool slot — the pools' readings then say which one is full. Lanes
                 // that hold nothing while hubs are still running mean the hubs wait for something else.
                 static string Describe(SerialWriteLaneReading lane) =>
                     $"{lane.Name} ({lane.InFlight} executing{(lane.HeadIsDelete ? " (a delete)" : "")}, "
-                    + $"{(lane.AwaitingBudget ? 1 : 0)} waiting for a pool slot, {lane.Waiting} queued)";
+                    + $"{lane.WaitingForSlot} waiting for a pool slot, {lane.Waiting} queued)";
 
                 string Pools() => string.Join(", ", registry.Snapshot()
                     .Where(pool => pool.InFlight > 0 || pool.Waiting > 0)

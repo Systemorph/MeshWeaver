@@ -58,7 +58,8 @@ public class DisposeFlushBeforeLaneDisposalTest
 
     private static (IoPoolRegistry Registry, Microsoft.Extensions.DependencyInjection.ServiceProvider Provider) NewContainer()
     {
-        var registry = new IoPoolRegistry();
+        // The join budget also caps the wait for a write that executes and never answers.
+        var registry = new IoPoolRegistry(new IoPoolOptions { SiloJoinBudget = TimeSpan.FromSeconds(4) });
         var services = new ServiceCollection();
         services.AddSingleton(registry);
         return (registry, services.BuildServiceProvider());
@@ -170,6 +171,79 @@ public class DisposeFlushBeforeLaneDisposalTest
             "writes the stop gives up on are lost state and must be reported");
         await Observable.Interval(TimeSpan.FromMilliseconds(20)).Where(_ => refused is not null)
             .Should().Within(Budget).Emit("the queued write is answered, not dropped", TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>
+    /// 🚨 #9684, the readings of 2026-12-24 and 25: ONE statement the database did not answer held the lane
+    /// for the whole wait, and the accepted writes of nine other nodes behind it were refused. They have
+    /// nothing to do with it and must reach the store; only the stuck one is given up, by its path.
+    /// </summary>
+    [Fact]
+    public async Task Stop_OneWriteTheStoreDoesNotAnswer_DoesNotCostTheOthersOnItsLane()
+    {
+        var (registry, provider) = NewContainer();
+        await using var _provider = provider;
+        var logger = new CapturingLogger();
+        var observer = (ILifecycleObserver)new IoPoolSiloTeardown(provider, logger)
+        {
+            DisposalBudget = TimeSpan.FromMilliseconds(300),
+        };
+        await observer.OnStart(TestContext.Current.CancellationToken);
+
+        var lane = registry.GetSerialLane("pg:test:one-stuck", registry.Get(IoPoolNames.FileSystem));
+        using var stuck = lane.Run(ct => Task.Delay(Timeout.Infinite, ct).ContinueWith(_ => Unit.Default, TaskScheduler.Default), "triage/issue/stuck")
+            .Subscribe(_ => { }, _ => { });
+        var saved = 0;
+        for (var i = 0; i < 9; i++)
+        {
+            // As a hub's dispose flush: the stop waits for the disposal, which waits for the write.
+            var flushed = new AsyncSubject<Unit>();
+            registry.TrackDisposalBeforeRelease(flushed, $"triage/issue/{i}");
+            lane.Run(_ =>
+            {
+                Interlocked.Increment(ref saved);
+                return Task.FromResult(Unit.Default);
+            }, $"triage/issue/{i}").Subscribe(_ => { }, flushed.OnError, flushed.OnCompleted);
+        }
+
+        await observer.OnStop(TestContext.Current.CancellationToken).WaitAsync(Budget, TestContext.Current.CancellationToken);
+
+        Volatile.Read(ref saved).Should().Be(9, "the stuck write is one node's; the other nine were accepted too");
+        logger.Entries.Where(e => e.Level == LogLevel.Error).Should().ContainSingle()
+            .Which.Message.Should().Contain("1 accepted write(s) had not run").And.Contain("Paths: triage/issue/stuck.");
+    }
+
+    /// <summary>
+    /// 🚨 #9684: a statement that takes the store longer than the standstill limit is still EXECUTING, not
+    /// stuck. The stop used to cancel it at that limit, just before its answer; now it is given the time the
+    /// stop has anyway, and the write queued behind it on the same path runs too.
+    /// </summary>
+    [Fact]
+    public async Task Stop_AWriteThatExecutesLongerThanTheStandstillLimit_IsSaved()
+    {
+        var (registry, provider) = NewContainer();
+        await using var _provider = provider;
+        var logger = new CapturingLogger();
+        var observer = (ILifecycleObserver)new IoPoolSiloTeardown(provider, logger)
+        {
+            DisposalBudget = TimeSpan.FromMilliseconds(200),
+        };
+        await observer.OnStart(TestContext.Current.CancellationToken);
+
+        var lane = registry.GetSerialLane("pg:test:slow", registry.Get(IoPoolNames.FileSystem));
+        var saved = 0;
+        using var slow = lane.Run(async ct =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+            return Interlocked.Increment(ref saved);
+        }, "ops/modules/one").Subscribe(_ => { }, _ => { });
+        using var next = lane.Run(_ => Task.FromResult(Interlocked.Increment(ref saved)), "ops/modules/one")
+            .Subscribe(_ => { }, _ => { });
+
+        await observer.OnStop(TestContext.Current.CancellationToken).WaitAsync(Budget, TestContext.Current.CancellationToken);
+
+        Volatile.Read(ref saved).Should().Be(2);
+        logger.Entries.Should().NotContain(e => e.Level == LogLevel.Error, "nothing was lost");
     }
 
     /// <summary>
