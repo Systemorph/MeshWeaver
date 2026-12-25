@@ -415,20 +415,26 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
         Volatile.Write(ref _laneFor, laneFor);
     }
 
-    private IObservable<T> OnWriteLane<T>(string? path, Func<IObservable<T>> write)
+    // As the PostgreSQL adapter does it: a write of one path says which (a silo's stop may then run it
+    // although an unrelated one is still executing), a batch does not.
+    private IObservable<T> OnWriteLane<T>(string? path, Func<IObservable<T>> write, bool isBatch = false)
         => Observable.Defer(() =>
-            path is null || Volatile.Read(ref _laneFor)?.Invoke(Norm(path)) is not { } lane
-                ? write()
-                // The leaf is the store's round trip: latency, then the commit. It runs on the lane's
-                // budget pool, and the lane is held until it has terminated.
-                : lane.Run(async ct =>
-                {
-                    await Task.Delay(_roundTrip, ct).ConfigureAwait(false);
-                    // Boxed in a tuple, so a T that is itself nullable keeps its own annotation.
-                    var outcome = await write().Select(value => (Value: value, Done: true)).ObserveCompletion(
-                        late => System.Diagnostics.Trace.TraceError($"{Name}: a lane write faulted after it settled: {late}"), ct).ConfigureAwait(false);
-                    return outcome.Value;
-                }));
+        {
+            if (path is null || Volatile.Read(ref _laneFor)?.Invoke(Norm(path)) is not { } lane)
+                return write();
+            return isBatch ? lane.Run(RoundTrip) : lane.Run(RoundTrip, Norm(path));
+
+            // The leaf is the store's round trip: latency, then the commit. It runs on the lane's
+            // budget pool, and the lane is held until it has terminated.
+            async Task<T> RoundTrip(CancellationToken ct)
+            {
+                await Task.Delay(_roundTrip, ct).ConfigureAwait(false);
+                // Boxed in a tuple, so a T that is itself nullable keeps its own annotation.
+                var outcome = await write().Select(value => (Value: value, Done: true)).ObserveCompletion(
+                    late => System.Diagnostics.Trace.TraceError($"{Name}: a lane write faulted after it settled: {late}"), ct).ConfigureAwait(false);
+                return outcome.Value;
+            }
+        });
 
     /// <inheritdoc />
     public IObservable<MeshNode?> Write(MeshNode node, JsonSerializerOptions options)
@@ -481,7 +487,7 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
             return gate.Gate(
                 Observable.Defer(() => _inner.WriteMany(nodes, options)),
                 $"WriteMany [{string.Join(", ", nodes.Select(n => n.Path))}]");
-        });
+        }, isBatch: true);
 
     /// <inheritdoc />
     public IObservable<bool?> WriteIfVersion(MeshNode node, long expectedVersion, JsonSerializerOptions options)

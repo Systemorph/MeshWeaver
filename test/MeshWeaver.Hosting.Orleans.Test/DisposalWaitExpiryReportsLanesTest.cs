@@ -55,7 +55,8 @@ public class DisposalWaitExpiryReportsLanesTest
     /// <summary>Stops a silo whose registry was brought into the given state, and returns its errors.</summary>
     private static async Task<string> ErrorsOfAStop(Action<IoPoolRegistry> arrange)
     {
-        var registry = new IoPoolRegistry();
+        // The join budget also caps the wait for a write that executes and never answers.
+        var registry = new IoPoolRegistry(new IoPoolOptions { SiloJoinBudget = TimeSpan.FromSeconds(4) });
         await using var provider = new ServiceCollection().AddSingleton(registry).BuildServiceProvider();
         var logger = new CapturingLogger();
         var observer = (ILifecycleObserver)new IoPoolSiloTeardown(provider, logger)
