@@ -91,17 +91,30 @@ repos:
         job: modules-floor
         lane: node-repo-module-pack.yml
         grants: {contents: read, actions: read}
+      # Being RAISED to `actions: read` (the lane's lock asks whether a holder's run is over).
       - workflow: ci.yml
         job: publish-bake
         lane: node-repo-publish-bake.yml
         grants: {contents: read, id-token: write}
+        pending: "retiring grant; removed when the lane demands actions: read (MeshWeaver.Reinsurance#435)"
+      - workflow: ci.yml
+        job: publish-bake
+        lane: node-repo-publish-bake.yml
+        grants: {actions: read, contents: read, id-token: write}
+        pending: "arriving grant; lands with this repository's caller change for MeshWeaver.Reinsurance#435"
       # ── The previous compatibility epoch's leg (policy bake-per-live-identity, MeshWeaver#3583) — ARRIVING.
       # A second call of the same lane with `epoch-leg: previous`, granted exactly what `publish-bake` is.
+      # Being RAISED to `actions: read` (the lane's lock asks whether a holder's run is over).
       - workflow: ci.yml
         job: publish-bake-previous-epoch
         lane: node-repo-publish-bake.yml
         grants: {contents: read, id-token: write}
-        pending: lands with Systemorph/MeshWeaver.Plugins#3264, the caller half of bake-per-live-identity (the lane's epoch-leg input merged in MeshWeaver#6375)
+        pending: "retiring grant; removed when the lane demands actions: read (MeshWeaver.Reinsurance#435)"
+      - workflow: ci.yml
+        job: publish-bake-previous-epoch
+        lane: node-repo-publish-bake.yml
+        grants: {actions: read, contents: read, id-token: write}
+        pending: "arriving grant; lands with this repository's caller change for MeshWeaver.Reinsurance#435"
       - workflow: ci.yml
         job: test-repos
         lane: node-repo-gate.yml
@@ -216,10 +229,17 @@ repos:
         job: arm
         lane: auto-arm.yml
         grants: {contents: write, pull-requests: write}
+      # Being RAISED to `actions: read` (the lane's lock asks whether a holder's run is over).
       - workflow: ci.yml
         job: publish-bake
         lane: node-repo-publish-bake.yml
         grants: {contents: read, id-token: write}
+        pending: "retiring grant; removed when the lane demands actions: read (MeshWeaver.Reinsurance#435)"
+      - workflow: ci.yml
+        job: publish-bake
+        lane: node-repo-publish-bake.yml
+        grants: {actions: read, contents: read, id-token: write}
+        pending: "arriving grant; lands with this repository's caller change for MeshWeaver.Reinsurance#435"
       - workflow: ci.yml
         job: supersede
         lane: node-repo-supersede.yml
@@ -312,10 +332,17 @@ repos:
         job: compile-check
         lane: node-repo-compile-check.yml
         grants: inherit
+      # Being RAISED to `actions: read` (the lane's lock asks whether a holder's run is over).
       - workflow: ci.yml
         job: publish-bake
         lane: node-repo-publish-bake.yml
         grants: {contents: read, id-token: write}
+        pending: "retiring grant; removed when the lane demands actions: read (MeshWeaver.Reinsurance#435)"
+      - workflow: ci.yml
+        job: publish-bake
+        lane: node-repo-publish-bake.yml
+        grants: {actions: read, contents: read, id-token: write}
+        pending: "arriving grant; lands with this repository's caller change for MeshWeaver.Reinsurance#435"
       - workflow: ci.yml
         job: supersede
         lane: node-repo-supersede.yml
@@ -397,10 +424,17 @@ repos:
         job: compile-check
         lane: node-repo-compile-check.yml
         grants: inherit
+      # Being RAISED to `actions: read` (the lane's lock asks whether a holder's run is over).
       - workflow: ci.yml
         job: publish-bake
         lane: node-repo-publish-bake.yml
         grants: {contents: read, id-token: write}
+        pending: "retiring grant; removed when the lane demands actions: read (MeshWeaver.Reinsurance#435)"
+      - workflow: ci.yml
+        job: publish-bake
+        lane: node-repo-publish-bake.yml
+        grants: {actions: read, contents: read, id-token: write}
+        pending: "arriving grant; lands with this repository's caller change for MeshWeaver.Reinsurance#435"
       - workflow: ci.yml
         job: supersede
         lane: node-repo-supersede.yml

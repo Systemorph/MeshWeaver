@@ -2267,13 +2267,14 @@ def lease_id_of(holder: str) -> str:
 
 
 def plant_lease(h: "Harness", holder: str, acquired: float | None,
-                leased_by: str | None = None) -> None:
+                leased_by: str | None = None, run: tuple[str, str, str] | None = None) -> None:
     """A lease some OTHER publisher holds — written exactly where the fake backend keeps one.
 
     `holder`/`acquired` is the RECORD on the lock file (None: no record at all); `leased_by` is who
     ACTUALLY holds the lease, when that differs from the record — the hand-off windows Copilot named
     on #6878: a recovered lock re-taken by another waiter, or a fresh holder whose record write has
-    not landed, while the file still carries the previous holder's record.
+    not landed, while the file still carries the previous holder's record. `run` is the
+    (repository, run id, attempt) a holder in CI records about itself.
     """
     lock = h.shelf_root / ACCOUNT / SHARE / LOCK_PATH
     lock.parent.mkdir(parents=True, exist_ok=True)
@@ -2289,7 +2290,10 @@ def plant_lease(h: "Harness", holder: str, acquired: float | None,
         old = time.time() - 2 * 3600
         os.utime(lock, (old, old))
     else:
-        meta.write_text(json.dumps({"holder": holder, "acquired": str(int(acquired))}))
+        record = {"holder": holder, "acquired": str(int(acquired))}
+        if run:
+            record.update(zip(("repository", "runid", "runattempt"), run))
+        meta.write_text(json.dumps(record))
 
 
 def leases_held(h: "Harness") -> list[str]:
@@ -2404,6 +2408,31 @@ def run_lock_cases(h: "Harness", work: Path, expect_defect: bool) -> None:
           and "Systemorph-MeshWeaver-dead-1" in out, f"rc={r.returncode}, {denominator(s)}")
     check("…and the run releases its own lease afterwards", leases_held(h) == [],
           " ".join(leases_held(h)) or "none")
+
+    # ── MeshWeaver.Reinsurance#435: attempt 1 lost its runner and left the lock; attempt 2 could not ask
+    # ── GitHub (403) and waited itself red. An earlier attempt of the SAME run is over by definition. ──
+    print("\na lock left by an earlier attempt of this very run is recovered without asking anyone:")
+    repo = "Systemorph/MeshWeaver.Reinsurance"
+    no_token = {"GH_TOKEN": "", "GITHUB_TOKEN": "", "PUBLISH_BAKE_LOCK_WAIT_SECONDS": "1"}
+    for title, run, ours, recovered in (
+        ("attempt 1's fresh lock is recovered by attempt 2 of the same run", (repo, "435", "1"), "2", True),
+        ("…by attempt 10 of it too: attempts are numbers, not text", (repo, "435", "9"), "10", True),
+        ("the SAME attempt's lock is another job at work: waited for, red", (repo, "435", "2"), "2", False),
+        ("an earlier attempt of ANOTHER run says nothing: waited for, red", (repo, "434", "1"), "2", False),
+        ("…nor does the same run id in another repository", ("Systemorph/Other", "435", "1"), "2", False),
+        ("a holder that recorded no attempt is not judged by it", (repo, "435", ""), "2", False),
+    ):
+        h.reset()
+        plant_lease(h, "holder-435", time.time(), run=run)
+        r = h.publish(push, repo, "435", {**no_token, "GITHUB_RUN_ATTEMPT": ours})
+        out = r.stdout + r.stderr
+        if recovered:
+            check(title, r.returncode == 0 and h.shelf().sealed() and leases_held(h) == []
+                  and "released the abandoned publication lock" in out and "of this very run" in out,
+                  f"rc={r.returncode}")
+        else:
+            check(title, r.returncode != 0 and not h.shelf().sealed() and leases_held(h) != []
+                  and "Publication lock not acquired" in out, f"rc={r.returncode}")
 
     # ── Copilot on #6878: the evidence describes the RECORDED holder, and the lease may have changed
     # ── hands since. Recovery must release THAT holder's lease or nothing — never revoke another. ──
