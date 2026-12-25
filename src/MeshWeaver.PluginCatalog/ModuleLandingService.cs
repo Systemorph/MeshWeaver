@@ -8,6 +8,7 @@ using System.Text;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Plugin.Packaging;
+using MeshWeaver.Messaging;
 using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.PluginCatalog;
@@ -504,7 +505,7 @@ public sealed class ModuleLandingService : IDisposable
 
     private readonly IoPool pool = new(1);
     private readonly string baseDirectory;
-    private readonly ILogger<ModuleLandingService>? logger;
+    private readonly ILogger? logger;
     private readonly Subject<Unit> activationChanged = new();
 
     // 🚨 Every EMISSION goes through the synchronized façade, never `activationChanged` directly.
@@ -572,7 +573,7 @@ public sealed class ModuleLandingService : IDisposable
         ILogger<ModuleLandingService>? logger = null,
         string? baseDirectory = null)
     {
-        this.logger = logger;
+        this.logger = logger.NeverThrowing();
         this.baseDirectory = baseDirectory ?? AppContext.BaseDirectory;
         announce = Subject.Synchronize(activationChanged);
         announceProposed = Subject.Synchronize(moduleSetProposed);
