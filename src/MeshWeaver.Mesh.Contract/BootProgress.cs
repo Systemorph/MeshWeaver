@@ -406,6 +406,10 @@ public sealed class BootProgress : IDisposable
     /// <summary>How long the armed process waits between two readings of its container's memory.</summary>
     internal static readonly TimeSpan MemoryInterval = TimeSpan.FromSeconds(2);
 
+    /// <summary>How long the process stays quiet about its memory limit after it warned. A container hovering at
+    /// the mark crosses it every few readings, and the record follows each crossing without a word.</summary>
+    internal static readonly TimeSpan MemoryWarningInterval = TimeSpan.FromHours(1);
+
     private BootProgressSnapshot state;
     private readonly ISubject<Unit> changed = Subject.Synchronize(new Subject<Unit>());
     private readonly IDisposable persistence;
@@ -417,6 +421,7 @@ public sealed class BootProgress : IDisposable
     private readonly System.Reactive.Disposables.SerialDisposable memoryWatch = new();
     private readonly AsyncSubject<ImmutableList<UncleanEnd>> uncleanEnds = new();
     private volatile bool previousRead;
+    private DateTimeOffset? memoryWarnedAt; // readings come one at a time
 
     /// <summary>The most exception types <see cref="BootProgressSnapshot.UncleanEnds"/> keeps, latest first.</summary>
     public const int MaxUncleanEnds = 8;
@@ -649,15 +654,18 @@ public sealed class BootProgress : IDisposable
                 ex => logger?.LogInformation("[BootProgress] the container's memory is not watched: {Cause}", ex.Message));
     }
 
-    private void MemoryRead(bool atLimit)
+    internal void MemoryRead(bool atLimit)
     {
         if (Current.Run is not { StoppedAt: null, FaultedAt: null } run || run.AtMemoryLimit == atLimit)
             return;
         Update(s => s.Run is { StoppedAt: null, FaultedAt: null } live
             ? s with { Run = live with { AtMemoryLimit = atLimit } }
             : s);
-        if (atLimit)
-            logger?.LogWarning("[BootProgress] the container is at its memory limit; the kernel ends this process without notice when it goes over.");
+        var now = clock.GetUtcNow();
+        if (!atLimit || now - memoryWarnedAt < MemoryWarningInterval)
+            return;
+        memoryWarnedAt = now;
+        logger?.LogWarning("[BootProgress] the container is at its memory limit; the kernel ends this process without notice when it goes over. Said at most once per {Interval}.", MemoryWarningInterval);
     }
 
     /// <summary>
