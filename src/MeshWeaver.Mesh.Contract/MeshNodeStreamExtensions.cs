@@ -1031,14 +1031,17 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
         }
     }
 
-    /// <summary>Records a subscriber that threw on a fault. Debug: the stream itself has already reported the fault.</summary>
-    private void LogUnhandledFault(Exception thrown)
+    /// <summary>
+    /// Records a subscriber that threw on a fault. Debug when it only rethrew the fault (it has no error handler, and
+    /// the stream has reported the fault already); Warning when its own handler failed.
+    /// </summary>
+    private void LogUnhandledFault(Exception fault, Exception thrown)
     {
         try
         {
             _workspace.Hub.ServiceProvider.GetService<ILoggerFactory>()
                 ?.CreateLogger("MeshWeaver.Mesh.MeshNodeStream")
-                .LogDebug(thrown, "A subscriber of the node stream {Path} threw on its fault; the other subscribers are told all the same",
+                .Log(ReferenceEquals(fault, thrown) ? LogLevel.Debug : LogLevel.Warning, thrown, "A subscriber of the node stream {Path} threw on its fault; the other subscribers are told all the same",
                     _path ?? _workspace.Hub.Address.Path);
         }
         catch (ObjectDisposedException)
@@ -1083,14 +1086,16 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     private sealed class TypedContentObserver(
         IObserver<MeshNode> inner, JsonSerializerOptions jsonOptions,
         MeshWeaver.Mesh.Services.IMeshContentTypeRegistry? contentTypeRegistry = null,
-        Action<Exception>? unhandledFault = null)
+        Action<Exception, Exception>? unhandledFault = null)
         : IObserver<MeshNode>, IDisposable
     {
+        private readonly int _subscribingThread = Environment.CurrentManagedThreadId;
         private volatile bool _isLive;
 
         /// <summary>
         /// Set once the subscribe has returned: from then on a fault arrives in the shared stream's
-        /// fan-out. Before that it belongs to the subscribing caller, who is still there to catch it.
+        /// fan-out. Before that, a fault on the subscribing thread belongs to the caller, who is still there
+        /// to catch it; one on any other thread is already the fan-out's.
         /// </summary>
         public bool IsLive { set => _isLive = value; }
 
@@ -1239,9 +1244,9 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             {
                 _out.OnError(error);
             }
-            catch (Exception thrown) when (_isLive)
+            catch (Exception thrown) when (_isLive || Environment.CurrentManagedThreadId != _subscribingThread)
             {
-                unhandledFault?.Invoke(thrown);
+                unhandledFault?.Invoke(error, thrown);
             }
         }
 

@@ -34,6 +34,7 @@ public class AThrowingSubscriberLosesNobodyTheFaultTest(ITestOutputHelper output
             ?? throw new InvalidOperationException("the node's hub is running");
         var workspace = hub.GetWorkspace();
 
+        // No error handler, as the framework's own persistence sampler has none.
         using var throwing = workspace.GetMeshNodeStream().Subscribe(_ => { });
         var fault = new ReplaySubject<Exception>(1);
         using var behind = workspace.GetMeshNodeStream().Subscribe(_ => { }, fault.OnNext);
@@ -65,6 +66,11 @@ public class AThrowingSubscriberLosesNobodyTheFaultTest(ITestOutputHelper output
             ?? throw new InvalidOperationException("a hub without a node");
         await bare.Started.WaitAsync(ct);
 
-        Assert.ThrowsAny<Exception>(() => bare.GetWorkspace().GetMeshNodeStream().Subscribe(_ => { }));
+        Exception? told = null;
+        using var handling = bare.GetWorkspace().GetMeshNodeStream().Subscribe(_ => { }, error => told = error);
+        Assert.NotNull(told);
+
+        var thrown = Assert.ThrowsAny<Exception>(() => bare.GetWorkspace().GetMeshNodeStream().Subscribe(_ => { }));
+        Assert.Equal((told.GetType(), told.Message), (thrown.GetType(), thrown.Message));
     }
 }

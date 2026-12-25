@@ -143,8 +143,9 @@ subscriber behind it heard neither the fault nor another state, and a `Subscribe
 never re-opened. The framework has such subscribers itself: the persistence sampler and the compile
 watcher.
 
-`GetMeshNodeStream` now keeps the throw with the subscriber that caused it and logs it at Debug. The
-stream has already reported the fault. A fault met while a caller is still subscribing throws at that
+`GetMeshNodeStream` now keeps the throw with the subscriber that caused it. It logs a
+plain rethrow at Debug, because the stream has already reported the fault, and a failing error handler
+at Warning. A fault met while a caller is still subscribing throws at that
 caller, as before. `AThrowingSubscriberLosesNobodyTheFaultTest` (`MeshWeaver.Graph.Test`) pins both.
 
 ### The guard
