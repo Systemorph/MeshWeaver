@@ -1267,7 +1267,12 @@ internal static class NodeTypeCompilationHelpers
         // Per-user recompile (Compile button, dirty re-build) stays explicit
         // via InstallReleaseRequestWatcher — that's the "compile is user-
         // triggered" directive that the prod fix established.
-        var firstBuildKickoffSub = ownStream
+        // 🚨 The kickoffs read the own node through a stream that re-opens after a fault (#10146). Only the
+        // source re-opens: a one-shot that has run stays spent, so the replayed state starts no second
+        // build, and one that is still armed stays armed.
+        var kickoffStream = ActivityControlPlaneExtensions.ReopenAfterFault<MeshNode>(
+            hub, () => ownStream, logger, "Compile kickoffs");
+        var firstBuildKickoffSub = kickoffStream
             .Where(node => node?.Content is NodeTypeDefinition def
                 && def.CompilationStatus is null
                 && !HasUsableBuild(node, def, guards)
@@ -1294,7 +1299,7 @@ internal static class NodeTypeCompilationHelpers
             // The same interlock now guards every automatic kickoff — see AfterThisProcessAdoption,
             // which also skips a type this process adopted PROVISIONALLY (stamp held, record unmoved).
             .SelectMany(_ => AfterThisProcessAdoption(
-                hub, adoptionRegistry, hubPath, ownStream, "First-build kickoff", logger))
+                hub, adoptionRegistry, hubPath, kickoffStream, "First-build kickoff", logger))
             .Subscribe(node =>
             {
                 // 🚨 GATED ON TEARDOWN, and it is not defensive padding.
@@ -1355,7 +1360,8 @@ internal static class NodeTypeCompilationHelpers
                 }).Subscribe(_ => { },
                     ex => logger?.LogWarning(ex,
                         "First-build kickoff: Update failed for {HubPath}", hubPath));
-            });
+            },
+                ex => logger?.LogWarning(ex, "First-build kickoff: stopped on a fault for {HubPath}", hubPath));
 
         // 🚨 Recovery kickoff — un-strand a NodeType that comes up persisted as
         // CompilationStatus = Compiling. This is the activity-side wake-up state
@@ -1381,14 +1387,14 @@ internal static class NodeTypeCompilationHelpers
         // Take(1) BEFORE the Where so a normal in-flight compile that legitimately
         // flips Compiling LATER never trips this; the idempotent re-check inside
         // the Update lambda drops the write if the genuine compile settled first.
-        var recoveryKickoffSub = ownStream
+        var recoveryKickoffSub = kickoffStream
             .Take(1)
             .Where(node => node?.Content is NodeTypeDefinition def
                 && def.CompilationStatus == CompilationStatus.Compiling
                 && !IsStaticOnlyNodeType(node, def))
             // An adoption this process has in flight or recorded wins here too (AfterThisProcessAdoption).
             .SelectMany(_ => AfterThisProcessAdoption(
-                hub, adoptionRegistry, hubPath, ownStream, "Compile recovery", logger))
+                hub, adoptionRegistry, hubPath, kickoffStream, "Compile recovery", logger))
             .Subscribe(node =>
             {
                 // Same gate, same reason as the first-build kickoff above: a DI resolve inside a
@@ -1417,7 +1423,8 @@ internal static class NodeTypeCompilationHelpers
                 }).Subscribe(_ => { },
                     ex => logger?.LogWarning(ex,
                         "Compile recovery: re-trigger Update failed for {HubPath}", hubPath));
-            });
+            },
+                ex => logger?.LogWarning(ex, "Compile recovery: stopped on a fault for {HubPath}", hubPath));
 
         // 🚨 Framework-stale kickoff (issue #464, Defect 1) — PROACTIVE, level-triggered.
         //
@@ -1457,7 +1464,7 @@ internal static class NodeTypeCompilationHelpers
         // Unavailable settle on a stale build passes to the failed-verdict re-drive instead of being
         // left to an owner that has unsubscribed.
         var staleBuildKickoffSpent = 0;
-        var frameworkStaleKickoffSub = ownStream
+        var frameworkStaleKickoffSub = kickoffStream
             .Where(node => node?.Content is NodeTypeDefinition def
                 && IsSettledOnAStaleBuild(def, guards)
                 && !IsStaticOnlyNodeType(node, def)
@@ -1472,7 +1479,7 @@ internal static class NodeTypeCompilationHelpers
             // record that later moves past the adoption is still rebuilt, and the spent flag (#6195)
             // is written only by a kickoff that actually acted.
             .Select(_ => AfterThisProcessAdoption(
-                    hub, adoptionRegistry, hubPath, ownStream, "Framework-stale kickoff", logger)
+                    hub, adoptionRegistry, hubPath, kickoffStream, "Framework-stale kickoff", logger)
                 .Where(node => DefinitionOf(hub, node) is { } current
                                && IsSettledOnAStaleBuild(current, guards)
                                && parkRegistry?.IsParked(hubPath) != true))
@@ -1570,7 +1577,8 @@ internal static class NodeTypeCompilationHelpers
                         logger?.LogWarning(ex,
                             "Framework-stale kickoff: Update failed for {HubPath}", hubPath);
                     });
-            });
+            },
+                ex => logger?.LogWarning(ex, "Framework-stale kickoff: stopped on a fault for {HubPath}", hubPath));
 
 
         // 🚨 Failed-verdict re-drive kickoff (issue #1793) — the missing COMPLEMENT of the
@@ -1640,7 +1648,7 @@ internal static class NodeTypeCompilationHelpers
                     Volatile.Read(ref staleBuildKickoffSpent) == 1)
                 || HasFailureFromOlderPlatform(def, livePlatformVersion, hubPath, redriveClosedTypeSet))
             && !IsStaticOnlyNodeType(node, def);
-        var failedVerdictKickoffSub = ownStream
+        var failedVerdictKickoffSub = kickoffStream
             .Where(FailedVerdictWantsRedrive)
             // 🚨 A replica BELOW the package's dependency floor forms no verdict (#6195), so a re-drive
             // it flips would only end at Unavailable ("compile NOT ATTEMPTED") — and each such flip
@@ -1662,7 +1670,7 @@ internal static class NodeTypeCompilationHelpers
             // partition exactly as the framework-stale kickoff did. In order (Concat), re-judged on
             // the current record, so the body never logs a flip the record no longer asks for.
             .Select(_ => AfterThisProcessAdoption(
-                    hub, adoptionRegistry, hubPath, ownStream, "Failed-verdict re-drive", logger)
+                    hub, adoptionRegistry, hubPath, kickoffStream, "Failed-verdict re-drive", logger)
                 .Where(FailedVerdictWantsRedrive))
             .Concat()
             .Subscribe(
@@ -1726,7 +1734,7 @@ internal static class NodeTypeCompilationHelpers
                                 "Failed-verdict re-drive: Update failed for {HubPath}", hubPath));
                 },
                 ex => logger?.LogWarning(ex,
-                    "Failed-verdict re-drive: own-stream subscription faulted for {HubPath} — a "
+                    "Failed-verdict re-drive: stopped on a fault for {HubPath} — a "
                     + "never-compiled failure on this type will not be re-driven until the hub recycles",
                     hubPath));
 
@@ -1737,7 +1745,7 @@ internal static class NodeTypeCompilationHelpers
         // parked types on memex-cloud went unnoticed between the fix that was written for them and
         // the issue that rediscovered them. One line per hub lifetime, naming the type, the error
         // and the remedy.
-        var stuckDiagnosticSub = ownStream
+        var stuckDiagnosticSub = kickoffStream
             .Where(node => node?.Content is NodeTypeDefinition def
                 && def.CompilationStatus is CompilationStatus.Error or CompilationStatus.Unavailable
                 && string.IsNullOrEmpty(def.LatestAssemblyPath)
