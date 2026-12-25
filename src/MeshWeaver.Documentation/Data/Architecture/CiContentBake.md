@@ -1748,7 +1748,7 @@ the bake correctly and then failed the availability assert on an empty argument;
 also written **no release marker**, which is the one thing a reconcile exists to write.
 
 The version is not recomputable, but it is **recorded**: promote's Phase C arms the release as
-`memex-portal-ai:<version>` on the same digest Phase A tagged `<short-sha>` — the tags
+`memex-portal-ai:<version>` on the same digest `promote` tagged `<short-sha>` — the tags
 `SelfUpdateHostedService` rolls from. So `publish-bake` resolves the version ONCE, in a `release`
 step (this run's output, else the promoted image's tag set via `az acr manifest list-metadata`),
 and both the publish and the assert read that step. A sha with no version tag was never armed as
