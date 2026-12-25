@@ -1588,7 +1588,10 @@ public partial class MeshOperations
                 // and the agent under-reports. Composed explicitly via JsonObject —
                 // the hub serializer options drop empty collections, which would strip
                 // the 'results' key from a zero-hit response and break consumers.
-                var truncated = change.Items.Count > limit;
+                // Rows the merge left out of the frame used up places under the store's limit, so they
+                // count here: without them one pair of paths differing only in case made a cut answer say
+                // it was whole, and instance sync deletes on that word.
+                var truncated = change.Items.Count + change.OmittedRows > limit;
                 // The denominator: what the provider says it READ FROM wins (it is post-narrowing);
                 // what the query NAMED is the fallback; a declared fan-out with no report is
                 // explicitly null — unknown, never "all".
