@@ -11,6 +11,7 @@ using MeshWeaver.Hosting.Persistence;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Reactive.Testing;
 using Xunit;
 
@@ -75,6 +76,40 @@ public class StorageChangeFeedRelayTest
         logical.Items.Select(e => e.Version).Should().Equal(8L);
         invalidated.Items.Select(e => e.Version).Should().Equal(new[] { 7L, 8L },
             "the writer's explicit logical publish must invalidate its own process too");
+    }
+
+    /// <summary>A consumer throws and the log line about it fails too: the next commit is relayed all the same
+    /// (MeshWeaver#10149).</summary>
+    [Fact]
+    public void ALogThatFails_DoesNotStopTheRelay()
+    {
+        using var adapter = new ControllableNotificationAdapter(new InMemoryStorageAdapter());
+        var received = new ImmutableSignal<MeshChangeEvent>();
+        var log = new FailingLog();
+        using var relay = new StorageChangeFeedRelay(adapter, change =>
+        {
+            if (change.Path == "a/first")
+                throw new InvalidOperationException("the consumer");
+            received.Add(change);
+        }, log);
+
+        adapter.Announce(DataChangeNotification.Deleted("a/first"));
+        adapter.Announce(DataChangeNotification.Deleted("a/second"));
+
+        log.Writes.Should().Be(1);
+        received.Items.Select(change => change.Path).Should().Equal("a/second");
+    }
+
+    private sealed class FailingLog : ILogger
+    {
+        public int Writes { get; private set; }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            Writes++;
+            throw new System.IO.IOException("the log cannot be written");
+        }
     }
 
     [Fact]

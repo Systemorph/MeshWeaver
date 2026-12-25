@@ -155,10 +155,10 @@ public static class WedgeSignalExtensions
         {
             return hub.ServiceProvider.GetService<WedgeSignals>()?.Report(kind, source, exception) ?? false;
         }
-        catch (ObjectDisposedException)
+        catch (Exception)
         {
-            // A hub that is being disposed has no watchdog to report to; the fault itself is the
-            // caller's to surface.
+            // A hub that is being disposed has no watchdog to report to, and a watchdog that fails must not
+            // replace the fault being reported; that fault is the caller's to surface.
             return false;
         }
     }
