@@ -395,8 +395,9 @@ replica of a roll withheld its proposal, and the next lane that tries came five 
 
 **Where a hold is shown.** Every judged wave records its holds in `modules/sets/held.json` (`ModuleHold`): the
 module, the held and the running version, the package that holds it, the requirement, and since when. The package's
-card in the catalog says it in one sentence with what ends the hold, and so do the activation report and the health
-line (`ModuleActivationReport.Held`). The file is a report only: no boot and no wave reads it to decide anything,
+card in the catalog says it in one sentence with what ends the hold, and so does the activation report
+(`ModuleActivationReport.Held`), whose sentence the health check prints when it is degraded. A hold alone does not
+degrade it: the module runs. The file is a report only: no boot and no wave reads it to decide anything,
 and a row counts only while the newest set still names another build than the one that landed.
 
 🚨 **One package that nobody updates can hold back a major version.** If AI 5 lands and an installed package
