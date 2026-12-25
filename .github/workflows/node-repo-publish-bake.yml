@@ -72,7 +72,7 @@ name: Node repo publish-bake (reusable)
 #       github.event_name == 'repository_dispatch' ||
 #       github.event_name == 'schedule'
 #     needs: [preflight, validate, compile-check, test-repos]
-#     permissions: { contents: read, id-token: write }   # OIDC — must be granted BY the caller
+#     permissions: { actions: read, contents: read, id-token: write }   # OIDC — must be granted BY the caller
 #     uses: Systemorph/MeshWeaver/.github/workflows/node-repo-publish-bake.yml@<40-char platform commit sha>
 #
 # 🔒 PIN THE REF — `@main` is wrong here. The image is pinned by digest so CI is reproducible;
@@ -853,6 +853,7 @@ jobs:
       # inputs empty — the header); EMPTY when the caller pinned, or the event named its image.
       platform-set: ${{ steps.digests.outputs.platform-set }}
     permissions:
+      actions: read       # the publication lock asks whether a lost holder's run is over
       contents: read
       id-token: write     # azure/login OIDC — no long-lived storage secret in any node repo
     steps:
@@ -2588,6 +2589,8 @@ jobs:
           WITHHOLD_PACKAGES: ${{ inputs.withhold-packages }}
           PLATFORM_VERSION: ${{ steps.platform-version.outputs.version }}
           ORIGINAL_SCOPE: ${{ steps.scope.outputs.scope }}
+          # The lock taken here may be a dead run's: without a token it cannot ask, and waits it out.
+          GH_TOKEN: ${{ github.token }}
         run: mw-platform/.github/scripts/rebind-bake-scope.sh
       - name: "Superseded while baking — nothing to publish"
         if: steps.rebind.outputs.publish == 'false'
