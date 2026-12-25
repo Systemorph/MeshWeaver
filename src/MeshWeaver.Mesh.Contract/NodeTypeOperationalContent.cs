@@ -110,6 +110,9 @@ public static class NodeTypeOperationalContent
         "compilationErrorText",
         "compilationDiagnostics",
         "lastCompileStartedAt",
+        // #9425 — when the standing Pending was dispatched. An authored value would make a fresh
+        // dispatch read as abandoned, or hide one that is.
+        "lastCompileDispatchedAt",
         "lastCompileSucceededAt",
         "lastCompiledVersion",
         "lastCompilationActivityPath",

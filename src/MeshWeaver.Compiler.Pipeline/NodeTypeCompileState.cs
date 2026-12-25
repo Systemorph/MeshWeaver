@@ -72,6 +72,9 @@ public record NodeTypeCompileState
     /// <summary>See <see cref="NodeTypeDefinition.LastCompileStartedAt"/>.</summary>
     public DateTimeOffset? LastCompileStartedAt { get; init; }
 
+    /// <summary>See <see cref="NodeTypeDefinition.LastCompileDispatchedAt"/>.</summary>
+    public DateTimeOffset? LastCompileDispatchedAt { get; init; }
+
     /// <summary>See <see cref="NodeTypeDefinition.LastCompileSucceededAt"/>.</summary>
     public DateTimeOffset? LastCompileSucceededAt { get; init; }
 
@@ -246,6 +249,7 @@ public record NodeTypeCompileState
                 CompilationErrorText = definition.CompilationErrorText,
                 CompilationDiagnostics = definition.CompilationDiagnostics,
                 LastCompileStartedAt = definition.LastCompileStartedAt,
+                LastCompileDispatchedAt = definition.LastCompileDispatchedAt,
                 LastCompileSucceededAt = definition.LastCompileSucceededAt,
                 LastCompiledVersion = definition.LastCompiledVersion,
                 LastCompilationActivityPath = definition.LastCompilationActivityPath,
@@ -296,7 +300,8 @@ public record NodeTypeCompileState
     public bool IsEmpty =>
         CompilationStatus is null && CompilationError is null && CompilationErrorText is null
         && CompilationDiagnostics is null
-        && LastCompileStartedAt is null && LastCompileSucceededAt is null
+        && LastCompileStartedAt is null && LastCompileDispatchedAt is null
+        && LastCompileSucceededAt is null
         && LastCompiledVersion is null && LastCompilationActivityPath is null
         && LatestReleasePath is null && RequestedReleasePath is null
         && RequestedReleaseAt is null && !RequestedReleaseForce && RequestedReleaseBy is null
