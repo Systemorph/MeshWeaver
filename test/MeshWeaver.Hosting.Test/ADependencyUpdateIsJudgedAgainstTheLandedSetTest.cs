@@ -198,6 +198,56 @@ public class ADependencyUpdateIsJudgedAgainstTheLandedSetTest(ITestOutputHelper 
     }
 
     /// <summary>
+    /// A CONTENT-ONLY dependency (no module anywhere) below the floor holds the update. Measured on
+    /// 2026-12-25: a package requiring <c>Store@^4.3.0</c> was installed on a mesh that held Store 4.2, and
+    /// the load gate then refused every type of it on every replica. The two gates must agree, so both are
+    /// asked here over the same roots. Controls: a satisfying dependency, and one that is not on this mesh.
+    /// </summary>
+    [Theory(Timeout = 300_000)]
+    [InlineData("4.2", true)]
+    [InlineData("4.3", false)]
+    public async Task AContentOnlyDependency_IsJudgedAsTheLoadGateJudgesIt(string held, bool holds)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var dependency = $"ContentOnlyDep{suffix}";
+        var dependent = $"ContentOnlyUser{suffix}";
+        var requirement = $"{dependency}@^4.3.0";
+        // A module is loaded for something else: a process without any judges no dependency floor at load.
+        loaded.Answer(Ai, AiModule, "1.43.4");
+        await CreateRoot(dependency, new { description = "content only", version = held }, ct);
+        await CreateRoot(dependent, new { description = "requires it", version = "4.3", requires = new[] { requirement } }, ct);
+        var candidate = Chat180 with { Requires = [requirement] };
+
+        var unmet = await Judge(candidate, ct);
+        var atLoad = await new NodeTypeDependencyFloorReader(Mesh, loaded).Unmet($"{dependent}/Thing")
+            .Should().Within(TestTimeouts.Convergence).Emit("the load gate answers exactly once", ct);
+
+        (atLoad is not null).Should().Be(holds, "the load gate's verdict on the same roots");
+        (unmet is not null).Should().Be(holds,
+            "an update is admitted exactly when the mesh can load its types");
+        if (unmet is not null)
+        {
+            var sentence = PackageDependencyFloorGate.HeldSentence(candidate, unmet);
+            sentence.Should().Contain(requirement).And.Contain($"'{dependency}' at {held}");
+            PackageDependencyFloorGate.ClearedByAMetLoadedVerdict(sentence).Should().BeTrue(
+                "the hold ends by itself once the dependency has landed");
+        }
+
+        (await Judge(Chat180 with { Requires = ["NotOnThisMesh@^4.3.0"] }, ct)).Should().BeNull(
+            "a dependency that is not on this mesh is not judged here");
+    }
+
+    private Task<MeshNode> CreateRoot(string id, object content, CancellationToken ct) =>
+        NodeFactory.CreateNode(new MeshNode(id)
+        {
+            NodeType = "Space",
+            Name = id,
+            State = MeshNodeState.Active,
+            Content = System.Text.Json.JsonSerializer.SerializeToElement(content),
+        }).Should().Within(TestTimeouts.Convergence).Emit("the package root is created", ct);
+
+    /// <summary>
     /// A landing record the read cannot take whole DROPS its module from the plain activation read
     /// — and a dropped dependency would read as "not judged". The proposal refuses that partial
     /// read, so the gate holds on it too (review on #7736): with the loaded reading saying the
