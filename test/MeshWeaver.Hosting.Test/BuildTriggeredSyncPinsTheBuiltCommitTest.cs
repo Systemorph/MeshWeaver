@@ -458,7 +458,7 @@ public class BuildTriggeredSyncPinsTheBuiltCommitTest(ITestOutputHelper output)
     /// </summary>
     private sealed class RecordingRepoClient : IGitHubRepoClient
     {
-        private readonly Subject<string> fetched = new();
+        private readonly FetchRecord fetched = new();
 
         /// <summary>Every commitish a fetch asks for, as it happens.</summary>
         public IObservable<string> FetchedRefs => fetched;
@@ -471,7 +471,7 @@ public class BuildTriggeredSyncPinsTheBuiltCommitTest(ITestOutputHelper output)
             // Defer: the fetch is what SUBSCRIBING costs, so it is recorded there.
             => Observable.Defer(() =>
             {
-                fetched.OnNext(commitish);
+                fetched.Add(commitish);
                 // One real page at the requested sha, so the import LANDS and records the commit.
                 return Observable.Return(new RepoSnapshot(commitish, ImmutableList.Create(
                     new RepoFile("Page.md", "---\nNodeType: Markdown\nName: Page\n---\n\nA page.\n"))));
