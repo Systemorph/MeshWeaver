@@ -495,6 +495,7 @@ public static class ModuleSetStore
         {
             Generations = set.Generations.WithComparers(StringComparer.OrdinalIgnoreCase),
             Requirements = set.Requirements?.WithComparers(StringComparer.OrdinalIgnoreCase),
+            Versions = set.Versions?.WithComparers(StringComparer.OrdinalIgnoreCase),
         };
 
     /// <summary>

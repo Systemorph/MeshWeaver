@@ -54,7 +54,7 @@ internal sealed class ClickSession : IDisposable
         Key = key;
         ProgressArea = progressArea;
         this.sequence = sequence;
-        this.logger = logger;
+        this.logger = logger.NeverThrowing();
         this.onSettled = onSettled;
         clicker = host.ViewerAccess?.Context;
     }

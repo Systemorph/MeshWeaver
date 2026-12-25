@@ -933,6 +933,15 @@ public class ConfiguredModuleActivationTest
         Assert.Equal(name + "@g", carried.Directory);
         Assert.Equal(name + "@a", carried.PreviousDirectory);
         Assert.Equal("1.0.0", carried.PreviousVersion);
+
+        // Two builds landed while @g is held: the entry's labels are @d's, so @g states no identity of its
+        // own, and the newest build is the one to fall back to. The module's name may differ in case.
+        var heldLong = ModuleActivationBoot.ProjectOntoMeshSet(Record(name + "@d", name + "@c"),
+                set with { Versions = ImmutableSortedDictionary<string, string>.Empty
+                    .WithComparers(StringComparer.OrdinalIgnoreCase).Add(name.ToUpperInvariant(), "0.9.0") })
+            .Entries.Single();
+        Assert.Equal((name + "@g", "0.9.0", null), (heldLong.Directory, heldLong.Version, heldLong.FrameworkMvid));
+        Assert.Equal(name + "@d", heldLong.PreviousDirectory);
     }
 
     /// <summary>
@@ -954,13 +963,14 @@ public class ConfiguredModuleActivationTest
             : await Shelve(deployment, ModuleBuiltAgainstAFuturePlatform(deployment.Module), "1.0.0", "an-older-build-of-this-major");
         Assert.NotNull(await deployment.Landing.ProposeModuleSet().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken));
         // Later builds land and are not proposed: that is what held back means.
-        var landed = new Dictionary<string, string>();
+        var landed = new List<KeyValuePair<string, string>>();
         for (var build = 1; build <= laterBuilds; build++)
-            landed[await Land(deployment, ModuleBuiltAgainstThisPlatform(deployment.Module, "build" + build), $"1.{build}.0")] = $"1.{build}.0";
+            landed.Add(new(await Land(deployment, ModuleBuiltAgainstThisPlatform(deployment.Module, "build" + build), $"1.{build}.0"), $"1.{build}.0"));
 
         var (services, sets) = Boot(deployment);
 
-        Assert.Equal(held, sets.Proposed!.Generations[deployment.Module]);
+        Assert.NotNull(sets.Proposed);
+        Assert.Equal(held, sets.Proposed.Generations[deployment.Module]);
         Assert.Empty(services.GetServices<IncompatibleModule>());
         var installed = Assert.Single(services.GetServices<InstalledModuleAssembly>(),
             m => string.Equals(m.Assembly.GetName().Name, deployment.Module, StringComparison.Ordinal));
@@ -975,7 +985,8 @@ public class ConfiguredModuleActivationTest
             var fallback = Assert.Single(fallbacks);
             Assert.Equal(held, fallback.Generation);
             Assert.Equal("1.0.0", fallback.Version);
-            Assert.Equal(landed[fallback.PreviousGeneration], fallback.PreviousVersion);
+            // The newest landed build, not one between: it is the likeliest to load on the new platform.
+            Assert.Equal(landed.Last(), KeyValuePair.Create(fallback.PreviousGeneration, fallback.PreviousVersion ?? ""));
             Assert.Contains(FutureType, fallback.Reason, StringComparison.Ordinal);
         }
     }

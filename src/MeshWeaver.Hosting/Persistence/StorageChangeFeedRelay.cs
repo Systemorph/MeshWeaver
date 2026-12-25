@@ -76,7 +76,7 @@ internal sealed class StorageChangeFeedRelay : IDisposable
     {
         this.storage = storage;
         this.publishLocal = publishLocal;
-        this.logger = logger;
+        this.logger = logger.NeverThrowing();
         this.legacyReadTimeout = legacyReadTimeout ?? DefaultLegacyReadTimeout;
         this.scheduler = scheduler ?? Scheduler.Default;
 

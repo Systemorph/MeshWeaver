@@ -3038,8 +3038,16 @@ public static class ModuleActivationBoot
             // ABSENT while a build that may load here lies on the volume. The labels travel too: the boot
             // compares version and framework identity with the image's own copy, and must compare those
             // of the bytes it loads.
+            //
+            // Held while two or more later builds landed, the entry names the set's generation nowhere. Its
+            // framework identity and commit then state nothing (the entry's are the landed build's), and the
+            // newest landed build is the fallback. The entry's own fallback stays only where it is OLDER than
+            // the set's generation: that is the one a landing carried forward.
             var isFallback = string.Equals(entry.PreviousDirectory, generation, StringComparison.Ordinal);
             var recorded = meshSet.Versions?.GetValueOrDefault(entry.Name);
+            var landedIsNext = string.IsNullOrWhiteSpace(entry.PreviousDirectory)
+                || (!string.IsNullOrWhiteSpace(recorded) && !string.IsNullOrWhiteSpace(entry.PreviousVersion)
+                    && NuGetVersionComparer.Instance.Compare(entry.PreviousVersion, recorded) > 0);
             var onSet = isFallback
                 ? entry with
                 {
@@ -3056,10 +3064,12 @@ public static class ModuleActivationBoot
                 {
                     Directory = generation,
                     Version = recorded ?? entry.Version,
-                    PreviousDirectory = string.IsNullOrWhiteSpace(entry.PreviousDirectory) ? entry.Directory : entry.PreviousDirectory,
-                    PreviousVersion = string.IsNullOrWhiteSpace(entry.PreviousDirectory) ? entry.Version : entry.PreviousVersion,
-                    PreviousFrameworkMvid = string.IsNullOrWhiteSpace(entry.PreviousDirectory) ? entry.FrameworkMvid : entry.PreviousFrameworkMvid,
-                    PreviousSourceCommit = string.IsNullOrWhiteSpace(entry.PreviousDirectory) ? entry.SourceCommit : entry.PreviousSourceCommit,
+                    FrameworkMvid = null,
+                    SourceCommit = null,
+                    PreviousDirectory = landedIsNext ? entry.Directory : entry.PreviousDirectory,
+                    PreviousVersion = landedIsNext ? entry.Version : entry.PreviousVersion,
+                    PreviousFrameworkMvid = landedIsNext ? entry.FrameworkMvid : entry.PreviousFrameworkMvid,
+                    PreviousSourceCommit = landedIsNext ? entry.SourceCommit : entry.PreviousSourceCommit,
                 };
             if (landedDllExists is null || landedDllExists(onSet))
             {

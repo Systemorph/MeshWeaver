@@ -374,7 +374,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
 
     private readonly IMessageHub meshHub;
     private readonly IMessageHub cacheHub;
-    private readonly ILogger<MeshNodeStreamCache> logger;
+    private readonly ILogger logger;
 
     // Mesh-wide $type→CLR-Type resolver (see IMeshContentTypeRegistry). The cache hub is
     // domain-type-agnostic, so a dynamic-node content type deserialises here to a bare
@@ -979,7 +979,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         MeshNodeStreamCacheOptions? options = null)
     {
         this.meshHub = meshHub;
-        this.logger = logger;
+        this.logger = logger.NeverThrowing();
         // Resolved while the mesh hub is alive; the bounds below fire later
         // (timeout == error, Doc/Architecture/TimeoutIsError).
         reportTimeout = meshHub.ServiceProvider.TimeoutTerminalReporter();

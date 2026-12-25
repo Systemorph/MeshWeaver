@@ -2473,7 +2473,10 @@ public sealed class MessageHub : IMessageHub
         if (!routerTrafficOriginReported.TryAdd($"{role}:{OriginDedupType(delivery.Message)}", 0))
             return;
 
+        var reportEvent = new EventId(0, RouterTrafficReport.EventNameOf(role, delivery.Message?.GetType(),
+            FailedMessageClrType(delivery.Message)));
         logger.LogError(
+            reportEvent,
             "ROUTER_TRAFFIC ORIGIN: {MessageType} was POSTED with the mesh hub as {Role} (sender: "
             + "{Sender}, target: {Target}). The mesh hub is the ROUTER and must not be an end of a "
             + "work delivery. If the role above includes 'sender', this post LEFT the router: hop "
@@ -2555,6 +2558,19 @@ public sealed class MessageHub : IMessageHub
         null => "(unknown message)",
         RawJson { Content: { } content } => PackagedType(content),
         var typed => typed.GetType().Name,
+    };
+
+    /// <summary>
+    /// The CLR type of the message a NACK is about, or <c>null</c> when <paramref name="message"/> is no
+    /// NACK or the type is not one this hub knows. A packaged message names its type in its payload, which
+    /// is DATA until the registry confirms it, and only a confirmed name may leave the process
+    /// (<see cref="RouterTrafficReport"/>).
+    /// </summary>
+    private Type? FailedMessageClrType(object? message) => (message as DeliveryFailure)?.Delivery?.Message switch
+    {
+        null => null,
+        RawJson { Content: { } content } => TypeRegistry.TryGetType(PackagedType(content), out var known) ? known?.Type : null,
+        var typed => typed.GetType(),
     };
 
     private static string PackagedType(string content)
@@ -2702,7 +2718,9 @@ public sealed class MessageHub : IMessageHub
         // Log BOTH ends of the DELIVERY explicitly — never this hub's own address, which on a routed
         // message is merely the hop the delivery is passing through and sends the reader hunting an
         // innocent hub.
+        var reportEvent = new EventId(0, RouterTrafficReport.EventNameOf(role, delivery.Message?.GetType()));
         logger.LogError(
+            reportEvent,
             "ROUTER_TRAFFIC: {MessageType} has the mesh hub as {Role} (sender: {Sender}, target: {Target}). "
             + "The mesh hub is the ROUTER and must not execute work — it belongs on a hub of its own "
             + "(session portal hub for REST/Blazor/MCP, import hub for bulk imports). Reported once per "
