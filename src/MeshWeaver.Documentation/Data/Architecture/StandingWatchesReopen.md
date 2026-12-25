@@ -135,6 +135,19 @@ stopped control-plane watcher leaves its hub half-alive):
 `HubWatcherPacesItsReEstablishTest` (`MeshWeaver.Hosting.Test`) pins this on virtual time. Putting
 back the fixed 1 s / Error-per-re-open body fails both of its tests.
 
+### A re-open needs the fault to arrive
+
+All readers of a hub's own node share one stream, and a live fault is delivered to them in turn. Rx
+rethrows a fault for a subscriber without an error handler. That throw ended the delivery, so every
+subscriber behind it heard neither the fault nor another state, and a `SubscribeHubWatcher` among them
+never re-opened. The framework has such subscribers itself: the persistence sampler and the compile
+watcher.
+
+`GetMeshNodeStream` now keeps the throw with the subscriber that caused it. It logs a
+plain rethrow at Debug, because the stream has already reported the fault, and a failing error handler
+at Warning. A fault met while a caller is still subscribing throws at that
+caller, as before. `AThrowingSubscriberLosesNobodyTheFaultTest` (`MeshWeaver.Graph.Test`) pins both.
+
 ### The guard
 
 `StandingQueryWatchRatchetGuard` (`MeshWeaver.Documentation.Test`) counts `.Subscribe(` statements
