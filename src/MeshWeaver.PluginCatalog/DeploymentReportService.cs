@@ -689,6 +689,12 @@ public sealed class DeploymentReportService : IHostedService, IDisposable
 
         var url = settings.ReportTo.TrimEnd('/') + InboxRoute;
         var signature = Sign(body, settings.Secret);
+        // 🚨 ONE id per report, on the request every retry of the HTTP pipeline re-sends (#10177). The inbox
+        // stores a verified delivery under it, so an attempt that was stored but answered too late is met by
+        // the next one as "already stored" and answered 2xx. Without it each attempt was a new inbox node: the
+        // sender logged a failure for a report that had landed, and its retries added creates to the very
+        // write stage whose saturation had made the first attempt slow.
+        var deliveryId = Guid.NewGuid().ToString("D");
         return httpPool.Invoke(async ct =>
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, url)
@@ -696,6 +702,7 @@ public sealed class DeploymentReportService : IHostedService, IDisposable
                 Content = new StringContent(body, Encoding.UTF8, "application/json"),
             };
             request.Headers.Add(SignatureHeader, signature);
+            request.Headers.Add(WebhookInbox.GitHubDeliveryHeader, deliveryId);
             using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {

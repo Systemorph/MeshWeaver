@@ -159,7 +159,33 @@ instance showed in the stop that logged 18 refusals (2026-12-23 02:11Z). Three t
 **The bound did not move: 45 s for `IoPoolSiloTeardown`.** The wait may use its own 15 s and at most half
 of the 30 s join budget, so 30 s in all, and the join gets what is left, never less than 15 s. Whatever is
 still queued then is refused and is LOST: nothing else holds it, and the next activation reads the older
-row. The stop says so at Error, naming the hubs and the lanes with their counts.
+row. The stop says so at Error, naming the hubs, the lanes with their counts, and the paths.
+
+🚨 **One slow statement does not decide over the rest (#9684, third cause).** With the wait above live,
+some replica stops still gave up on accepted writes. Each time ONE write was executing and nothing behind
+it moved. The slow-write probe of the PostgreSQL adapter (`[PgWrite] slow WRITE … still in the database after
+10s`) had a reading for the same replica, lane and time in every case: the statement was active on the server,
+blocked by nobody, and waiting on `IO/DataFileRead`. No pool, lock or disposed hub was involved. The database
+was reading from disk, and when the stop gave up those statements were 15 to 26 s old. Two rules made that a
+loss:
+
+- **A write that executes counted as a standstill.** The stop cancelled it after 15 s, although the store
+  had it and was going to answer. Now the 15 s apply only while NO lane has a write on the store. With one
+  executing, the wait runs to its cap (30 s), which is no longer than it could take before.
+- **Writes of unrelated nodes waited for it.** The lane is serial so that one path's writes keep their
+  order; that a whole partition subtree shares it only bounds the load. From the start of the stop's wait
+  a write runs as soon as nothing ahead of it concerns its own path, an ancestor or a descendant
+  (`SerialWriteLane.AllowOvertaking`). It still takes a slot of the write budget. Only a write that names
+  its path can pass or be passed: `Run(io, path)`. A delete and a batch of several paths keep their
+  place, and so does everything behind them.
+
+What this does not change: a statement that needs longer than the cap is cancelled and its state is lost,
+unless the store committed it first. The database's own speed decides how often that happens. Pinned by
+`OneSlowWriteAtASiloStopTest`, `DisposeFlushBeforeLaneDisposalTest` and `SerialWriteLaneLifecycleTest`.
+
+**The bounds around it.** The pod's `terminationGracePeriodSeconds` is 1800 s (`portal.drainSeconds` in the
+Helm chart), most of it for the `preStop` drain. What binds this step is the portal host's
+`HostOptions.ShutdownTimeout`, 90 s, which all stages of the process's stop share.
 
 **What a caller is told.** A local write is acknowledged when it is committed in memory, so its caller has
 already been told yes: that is why losing it matters. A caller on another silo is acknowledged after the

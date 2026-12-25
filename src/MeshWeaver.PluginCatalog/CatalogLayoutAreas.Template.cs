@@ -760,6 +760,25 @@ public static partial class CatalogLayoutAreas
                 NoteStyle = error,
             };
 
+        // #9295 — the landed build is held back; the build that runs stays until the named package moves.
+        if (activation.HoldForPackage(recordPath) is { } hold)
+        {
+            // The day of the hold, not a date: no time zone to get wrong. The first day is day 1.
+            var day = 1 + Math.Max(0, (int)(DateTimeOffset.UtcNow - hold.Since).TotalDays);
+            return card with
+            {
+                Note = "⏸️ " + host.Localize("ui.moduleHeldBack", hold.Version ?? "?", day) + " "
+                    + hold.Kind switch
+                    {
+                        ModuleHoldKind.Requirement => host.Localize("ui.moduleHeldByRequirement", hold.Requirement ?? hold.HeldBy, hold.HeldBy),
+                        ModuleHoldKind.NotCleared => host.Localize("ui.moduleHeldNotCleared", hold.HeldBy),
+                        ModuleHoldKind.RequiresHeldPackage => host.Localize("ui.moduleHeldWithPackage", hold.HeldBy),
+                        _ => host.Localize("ui.moduleHeldForRunning", hold.HeldBy, hold.Requirement ?? "?"),
+                    },
+                NoteStyle = warning,
+            };
+        }
+
         // 🚨 MeshWeaver#4550 — the landed generation was DECLINED for the copy this image ships: the
         // module RUNS, from the image's copy.
         if (activation.DeclineForPackage(recordPath) is { } decline)

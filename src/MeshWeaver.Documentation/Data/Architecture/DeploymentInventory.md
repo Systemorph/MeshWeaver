@@ -146,6 +146,15 @@ should run, GitSynced from the deployments repo), `Hosting/DeploymentStatus` is 
 **observes** (image, replicas), and this report is what the instance **says about itself** — three
 sources, and a disagreement between any two is the finding.
 
+**One report is one delivery, however often it is sent (MeshWeaver#10177).** The HTTP pipeline re-sends a
+report whose answer is late, and the inbox answers only when the row is committed. So the reporter puts one
+GUID per report in `X-GitHub-Delivery`, the header the [webhook inbox](/Doc/Architecture/WebhookInbox) stores
+a verified delivery under. An attempt that was stored but answered too late is then met by the next attempt
+as already stored, and answered 2xx. Without it each attempt was a new inbox row: a report that had landed was
+logged as failed, and the retries added creates to the write stage whose saturation had made the answer late.
+The next report carries its own GUID. This needs a target that verifies signatures, because an unverified
+delivery is never stored under a sender's id.
+
 ## Failure modes, by design
 
 | You see | It means |

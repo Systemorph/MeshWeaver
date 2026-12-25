@@ -149,6 +149,31 @@ public class ImageClosureIngestTest(ITestOutputHelper output) : MonolithMeshTest
     }
 
     /// <summary>
+    /// The CD job repeats its POST when the inbox answers 503, and the write behind that 503 may still have
+    /// landed (#10174). So the same record can arrive twice: both deliveries are consumed, and one record stays.
+    /// </summary>
+    [Fact(Timeout = 120000)]
+    public async Task TheSameRecordDeliveredTwice_LeavesOneRecord_AndAnEmptyInbox()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = Record(DigestA);
+        var first = await Deliver(body, Sign(body, Secret), ct);
+        var second = await Deliver(body, Sign(body, Secret), ct);
+        second.Path.Should().NotBe(first.Path, "a repeat without a delivery GUID is stored under its own path, so the ingest's claim of the first never covers it");
+
+        var firstRecord = await Drain(first, ct);
+        var secondRecord = await Drain(second, ct);
+
+        firstRecord.Should().Be(ImageClosureNodes.PathOf("memex-portal-ai", DigestA));
+        secondRecord.Should().Be(firstRecord, "the digest is the identity, so a repeat writes the same record");
+        var closure = (await ReadPresent(secondRecord!, ct)).ContentAs<ImageClosure>(Mesh.JsonSerializerOptions)!;
+        closure.Tags.Should().Equal("stg-9");
+        closure.FileCount.Should().Be(2, "the record is replaced whole, never merged");
+        (await WaitAbsent(first.Path, ct)).Should().BeTrue("the first delivery is consumed");
+        (await WaitAbsent(second.Path, ct)).Should().BeTrue("the repeat is consumed too");
+    }
+
+    /// <summary>
     /// The delivery as a replica reads it back from the store: content re-typed from its JSON, so
     /// <see cref="WebhookEvent.Headers"/> carries the DEFAULT (case-sensitive) comparer — never the
     /// case-insensitive one <see cref="WebhookInbox.Deliver"/> built in memory.

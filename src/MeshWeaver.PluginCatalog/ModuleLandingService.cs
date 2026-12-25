@@ -1122,6 +1122,15 @@ public sealed class ModuleLandingService : IDisposable
     /// a dependent repository into a CS0419 under <c>-warnaserror</c>.</para>
     /// <returns>The set that was proposed, or null when the wave changed nothing.</returns>
     public IObservable<ModuleSet?> ProposeCheckedModuleSet(IReadOnlyList<PackageManifest> installed)
+        => ProposeHoldingBack(installed, ImmutableHashSet<string>.Empty).Select(answer => answer.Set);
+
+    /// <summary><see cref="ProposeCheckedModuleSet"/> for a caller that may not activate every landed module:
+    /// each of <paramref name="uncleared"/> stays on the build that runs, with everything that requires it,
+    /// and the rest is proposed. Emits the set (null when nothing changed) and what was held back.</summary>
+    /// <param name="installed">The install records the set must meet.</param>
+    /// <param name="uncleared">The modules the caller could not clear.</param>
+    internal IObservable<(ModuleSet? Set, ImmutableSortedSet<string> Held)> ProposeHoldingBack(
+        IReadOnlyList<PackageManifest> installed, IReadOnlySet<string> uncleared)
         => pool.InvokeBlocking(ct =>
         {
             // 🚨 Never from a PARTIAL read (post-merge review of #4427): a module the read dropped,
@@ -1164,13 +1173,13 @@ public sealed class ModuleLandingService : IDisposable
                 versions.TryGetValue((module, generation), out var known) ? known
                     : versions[(module, generation)] = VersionOf(landed, index.Proposed, module, generation);
             var plan = ModuleSetPlan.Of(installed ?? [], landed, unmet, index.Proposed, BundleLine.RunningLine(null),
-                versionOf, ShippedWithImage);
+                versionOf, ShippedWithImage, uncleared);
             var identity = platform();
             // #6192 — the dependents this pass JUDGED: only their holds can be found cleared here. The
             // unchecked proposal (a registry publish) judges none and says nothing about them.
             var judged = (installed ?? []).Select(p => p.Id).Where(id => !string.IsNullOrWhiteSpace(id))
                 .ToImmutableHashSet(StringComparer.Ordinal);
-            ReportHolds(installed ?? [], landed, unmet, plan, identity, judged);
+            ReportHolds(installed ?? [], landed, unmet, uncleared, plan, identity, judged);
             RefuseWhatWouldLoseAModule(plan, index, unreadable, identity, judged);
             // The last boundary: nothing is written until here, so a cancel stops a wave's proposal
             // whole and the mesh stays on the set it runs (the state every caller already handles
@@ -1183,18 +1192,23 @@ public sealed class ModuleLandingService : IDisposable
                         ? new[] { (kv.Key, Version: version) } : [])
                     .ToImmutableSortedDictionary(kv => kv.Key, kv => kv.Version, StringComparer.OrdinalIgnoreCase),
                 Environment.MachineName);
+            // After the set it explains, and only from a wave that judged: an unchecked proposal knows of no hold.
+            if (!judged.IsEmpty)
+                ModuleHoldStore.Write(baseDirectory,
+                    ModuleHoldStore.Of(plan, installed ?? [], landed, unmet, uncleared, versionOf, DateTimeOffset.UtcNow),
+                    msg => logger?.LogWarning("[ModuleSet] {Message}", msg));
             if (proposed is not null)
                 logger?.LogInformation(
                     "[ModuleSet] landing wave complete — the mesh's module set is now {Sequence} "
                     + "('{Id}', {Count} module(s)). Replicas adopt it as they restart.",
                     proposed.Sequence, proposed.Id, proposed.Generations.Count);
-            return proposed;
+            return (Set: proposed, plan.Held);
         })
         // Off the pool work item (cap-1: a subscriber that asked this service to read would queue
         // behind the very item that notified it) — and only for a set that actually moved.
-        .Do(proposed =>
+        .Do(answer =>
         {
-            if (proposed is not null)
+            if (answer.Set is { } proposed)
                 AnnounceModuleSetProposed(proposed);
         });
 
@@ -1230,7 +1244,7 @@ public sealed class ModuleLandingService : IDisposable
     /// </summary>
     private void ReportHolds(
         IReadOnlyList<PackageManifest> installed, ModuleActivationList landed,
-        ImmutableList<UnmetDependencyFloor> unmet, ModuleSetPlan plan, string? identity, ImmutableHashSet<string> judged)
+        ImmutableList<UnmetDependencyFloor> unmet, IReadOnlySet<string> uncleared, ModuleSetPlan plan, string? identity, ImmutableHashSet<string> judged)
     {
         var lines = ImmutableList.CreateBuilder<(string Key, string Dependent, LogLevel Level, string Template, object?[] Args)>();
         void Say(string fact, string dependent, LogLevel level, string template, params object?[] args) =>
@@ -1265,7 +1279,12 @@ public sealed class ModuleLandingService : IDisposable
                 "[ModuleSet] HOLDING BACK module '{Module}' {Version} — '{Dependent}' stays on the build that runs "
                 + "now, and that build requires {Requirement}.",
                 kept.Module, kept.NewVersion, kept.Dependent, kept.Requirement);
+        foreach (var module in plan.Held.Where(uncleared.Contains))
+            Say("uncleared:" + module, module, LogLevel.Warning,
+                "[ModuleSet] HOLDING BACK module '{Module}' — this pass could not clear its package (a gate refusal, "
+                + "an ownership hold, missing parameters or an unreadable install record).", module);
         var said = unmet.Select(u => u.DependentModule).OfType<string>().Concat(plan.ForRunning.Select(k => k.Module))
+            .Concat(uncleared)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var module in plan.Held.Where(m => !said.Contains(m)))
             Say("transitive:" + module,

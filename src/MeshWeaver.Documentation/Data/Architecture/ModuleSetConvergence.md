@@ -387,6 +387,19 @@ What the rules guarantee:
   platform major M and do NOT run on this one`, by name, and the activation report carries the same line.
   `Modules:Required` keeps a new replica unready until the modules it lists run, and the old replicas serve until then.
 
+**The default install follows the same rule.** A package the pass cannot clear (a gate refusal, an ownership hold,
+missing parameters, an unreadable record) holds back its own newly landed module and what requires it, by rules 1
+to 3, and the rest of the selection is proposed. One whose landed build already runs holds back nothing. Before
+#9295 a single such package withheld the whole proposal: measured on one instance on 2026-12-24, every
+replica of a roll withheld its proposal, and the next lane that tries came five hours later.
+
+**Where a hold is shown.** Every judged wave records its holds in `modules/sets/held.json` (`ModuleHold`): the
+module, the held and the running version, the package that holds it, the requirement, and since when. The package's
+card in the catalog says it in one sentence with what ends the hold, and so does the activation report
+(`ModuleActivationReport.Held`), whose sentence the health check prints when it is degraded. A hold alone does not
+degrade it: the module runs. The file is a report only: no boot and no wave reads it to decide anything,
+and a row counts only while the newest set still names another build than the one that landed.
+
 🚨 **One package that nobody updates can hold back a major version.** If AI 5 lands and an installed package
 still requires `AI@^4`, AI stays at 4 and so does everything that requires AI, until that package is updated
 or uninstalled. The log names it. Before #9295 the same case refused the whole wave for a package without a
@@ -485,7 +498,8 @@ place), so an update is only admitted when the next proposal will accept it. Sec
 landed reading that answers nothing, or faults, HOLDS the update: the record's `heldUpdate` says
 the requirement "could not be judged" and why, and the first pass whose readings answer decides
 again. Not changed: a host with no module host at all, a candidate that declares nothing, a
-dependency with no loaded and no landed module here, and a fresh install. The registry MODULE lane
+dependency that is not on this mesh at all, and a fresh install. (A CONTENT-ONLY dependency was in this
+list until 2026-12-25: see the next paragraph.) The registry MODULE lane
 (`RegistryUpdateReconciler.AdoptChecked`) now plans each adopt first (`PluginBundleClient.PlanModuleAdoption`,
 no transfer). Only a plan that LANDS is guarded: a newer version, a first landing, a repair, a
 rebuild or a fallback recovery. The guard is the same dependency verdict plus a binding of the
@@ -501,6 +515,18 @@ Pinned by
 `ADependencyUpdateIsJudgedAgainstTheLandedSetTest`. Which of the two readings let the 03:16 install
 through, an empty or faulted loaded reading or an image copy reading newer than the landed
 entry, was not read from that replica's logs; the change closes both.
+
+🚨 **A content-only dependency is judged on install exactly as on load.** The load of a NodeType judges a
+requirement on a package without a module against the version that package's root declares on this mesh
+(`NodeTypeDependencyFloorReader.JudgeContentOnly`). The installer did not, so the two disagreed. Measured
+2026-12-25: `Governance` was updated from the registry to a version requiring `Store@^4.3.0` while the mesh
+held Store 4.2, whose own update waited for a newer platform. The record said installed, and every replica
+then refused to load any of its types, among them a control plane other instances were waiting on.
+`PackageDependencyFloorGate.Evaluate` now takes the same reading
+(`NodeTypeDependencyFloorReader.FirstUnmetContent`) and holds the update; the installed version keeps
+serving, and the first pass after the dependency has landed applies it. The GitSync import lane
+(`ModuleSyncDecision.DeclineUnmetRequirements`) still judges loaded modules only, so it can still write
+such an update; that half is tracked in Systemorph/MeshWeaver#9390.
 
 🚨 **The per-process limit has a COMPILE half, and it is closed (#6195).** The import and the
 installer judge the floor where SOURCES are written; once one replica that meets the floor has

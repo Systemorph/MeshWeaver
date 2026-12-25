@@ -488,4 +488,98 @@ public class SerialWriteLaneLifecycleTest
         holderWrite?.Dispose();
         nextWrite?.Dispose();
     }
+
+    /// <summary>
+    /// #9684: while one write executes, a write of an unrelated path waits its turn as long as the process
+    /// lives, and runs at once when a silo's stop lets the lane be overtaken. What is related to the
+    /// executing write - its own path, an ancestor, a descendant - keeps waiting, and the lane counts as
+    /// drained only when the head is over too.
+    /// </summary>
+    [Fact]
+    public async Task Overtaking_RunsUnrelatedPathsPastAStuckHead_AndKeepsTheOrderOfRelatedOnes()
+    {
+        using var registry = new IoPoolRegistry();
+        var lane = registry.GetSerialLane("pg:Postgres:overtaken", registry.Get(IoPoolNames.PostgresWriteBudgetPrefix + "Postgres"));
+        var order = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        IObservable<string> Write(string path, string name) => lane.Run(_ =>
+        {
+            order.Enqueue(name);
+            return Task.FromResult(name);
+        }, path);
+        var done = new ReplaySubject<string>();
+        var head = new ReplaySubject<int>();
+        try
+        {
+            lane.Run(ParkedLeaf, "a/b/head").Subscribe(head);
+            Write("a/b/HEAD", "same path").Subscribe(done.OnNext);
+            Write("a/b", "ancestor").Subscribe(done.OnNext);
+            Write("a/b/head/child", "descendant").Subscribe(done.OnNext);
+            Write("a/b/headless", "unrelated 1").Subscribe(done.OnNext);
+            Write("a/c", "unrelated 2").Subscribe(done.OnNext);
+            Write("a/c", "unrelated 3").Subscribe(done.OnNext);
+            await LaneReading(lane, r => r.InFlight == 1 && r.Waiting == 6)
+                .Should().Within(Bound).Emit("one write runs, all others wait: the lane is serial");
+
+            lane.AllowOvertaking();
+            // "a/b/headless" is below "a/b", which waits for the head: it is related to a write ahead of it.
+            await done.Take(2).ToList().Should().Within(Bound).Emit("the writes of a/c do not wait for a/b/head");
+            order.Should().Equal("unrelated 2", "unrelated 3");
+            lane.Read().Waiting.Should().Be(4);
+            lane.HeldPaths().Should().Equal("a/b/head", "a/b", "a/b/head/child", "a/b/headless");
+            lane.CloseForDrain();
+            lane.IsDrained.Should().BeFalse("🚨 writes that ran ahead must not make the lane look drained");
+        }
+        finally
+        {
+            Volatile.Write(ref _release, 1);
+        }
+
+        await done.Take(6).ToList().Should().Within(Bound).Emit("everything runs once the head is over");
+        var related = order.Where(name => name is "same path" or "ancestor" or "descendant");
+        related.Should().Equal("same path", "ancestor", "descendant");
+        order.Count.Should().Be(6, "no write runs twice");
+        await LaneReading(lane, r => lane.IsDrained && r is { InFlight: 0, Waiting: 0, WaitingForSlot: 0 })
+            .Should().Within(Bound).Emit("the lane is drained and its counters are back at zero");
+        lane.HeldPaths().Should().BeEmpty();
+    }
+
+    /// <summary>"/" names no path; taken as an empty one it would be unrelated to its own subtree.</summary>
+    [Theory]
+    [InlineData("/")]
+    [InlineData("")]
+    public void RunForAPath_RefusesAPathThatNamesNothing(string path)
+    {
+        using var registry = new IoPoolRegistry();
+        var lane = registry.GetSerialLane("pg:Postgres:nopath", registry.Get(IoPoolNames.PostgresWriteBudgetPrefix + "Postgres"));
+        Assert.Throws<ArgumentException>(() => lane.Run(_ => Task.FromResult(1), path));
+    }
+
+    /// <summary>A delete, and a write that names no path, are overtaken by nothing.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Overtaking_StopsAtADeleteAndAtAWriteWithoutAPath(bool delete)
+    {
+        using var registry = new IoPoolRegistry();
+        var lane = registry.GetSerialLane("pg:Postgres:barrier", registry.Get(IoPoolNames.PostgresWriteBudgetPrefix + "Postgres"));
+        var ran = new ReplaySubject<string>();
+        try
+        {
+            lane.Run(ParkedLeaf, "a/head").Subscribe(_ => { });
+            lane.Run(_ => Task.FromResult("before"), "a/before").Subscribe(ran.OnNext);
+            (delete
+                ? lane.Run(_ => Task.FromResult("barrier"), "a/barrier", isDelete: true)
+                : lane.Run(_ => Task.FromResult("barrier"))).Subscribe(ran.OnNext);
+            lane.Run(_ => Task.FromResult("behind"), "a/behind").Subscribe(ran.OnNext);
+            lane.AllowOvertaking();
+            (await ran.Should().Within(Bound).Emit("the write ahead of the barrier passes the head")).Should().Be("before");
+            lane.Read().Waiting.Should().Be(2, "the barrier and what is behind it keep their place");
+        }
+        finally
+        {
+            Volatile.Write(ref _release, 1);
+        }
+        (await ran.Take(3).ToList().Should().Within(Bound).Emit("the rest runs in order"))
+            .Should().Equal("before", "barrier", "behind");
+    }
 }

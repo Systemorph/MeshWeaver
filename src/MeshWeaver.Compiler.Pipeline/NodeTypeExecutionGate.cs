@@ -146,6 +146,33 @@ public static class NodeTypeExecutionGate
         + "`Modules:RequirePrebuilt` mesh no local compile is possible: rebake and republish the "
         + "package, then request a release.";
 
+    /// <summary>
+    /// The recovery sentence of the LOG line on a mesh that compiles module content: nothing for an
+    /// operator to do, because the refusal itself asked for the compile (<see cref="RefusalLogLevel"/>).
+    /// </summary>
+    public const string RecoveryHealedHere =
+        "This mesh compiles module content, so the type's owner compiles the live source and the "
+        + "instance re-binds when that build lands. If it does not land, the type's record says why.";
+
+    /// <summary>
+    /// 🚨 The level the first refusal of a type is logged at — decided by whether it heals here, the
+    /// rule <see cref="NodeTypeBuildIdentity.RefusalLogLevel"/> already applies to the sibling refusal.
+    ///
+    /// <para>On a mesh that compiles module content the refusal is the ordinary step of a roll whose
+    /// source moved past the stale-adoption bound: the owner has said it at Error, cleared the build
+    /// and asked for a compile, so an instance that meets it is a <c>Warning</c>. Measured
+    /// (Systemorph/MeshWeaver#10182): refused at 20:33:23Z, this line at Critical at 20:34:34Z, the
+    /// type compiled at 20:34:52Z. On a <c>Modules:RequirePrebuilt</c> mesh nothing on this process
+    /// can replace the build; that stays <c>Critical</c>.</para>
+    /// </summary>
+    /// <param name="canCompileLocally">Whether this mesh compiles module content
+    /// (<see cref="NodeTypeAdoptionRefusalLog.CanCompileLocally"/>).</param>
+    /// <returns>The level for a first sighting; repeats are Information.</returns>
+    public static Microsoft.Extensions.Logging.LogLevel RefusalLogLevel(bool canCompileLocally)
+        => canCompileLocally
+            ? Microsoft.Extensions.Logging.LogLevel.Warning
+            : Microsoft.Extensions.Logging.LogLevel.Critical;
+
     private static string Short(string? fingerprint)
         => fingerprint is { Length: > 12 } f ? f[..12] : fingerprint ?? "(none)";
 }

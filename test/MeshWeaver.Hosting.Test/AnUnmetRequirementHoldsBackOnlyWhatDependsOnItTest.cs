@@ -103,6 +103,103 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
         converged.Generations.ToArray().Should().Equal(Landed().ToArray(), "the requirement is met, so nothing is held any more");
     }
 
+    // ── a long hold is visible ──────────────────────────────────────────────────────────────────
+
+    /// <summary>What is held, by which package, since when, and what ends it, on the activation report that
+    /// the package card, the settings and the health line read. Each kind of hold, over two waves.</summary>
+    [Fact]
+    public async Task EveryHeldModule_IsReportedWithThePackageThatHoldsIt_UntilTheHoldEnds()
+    {
+        using var landing = Service();
+        foreach (var module in new[] { Ai, OpenAi, Chat, Mail })
+            await Land(landing, module, "4.0.0");
+        var notes = Record("Notes", null, "AI@^4.0.0");
+        PackageManifest[] records = [Record("AI", Ai), notes, Record("OpenAI", OpenAi, "AI@>=4.0.0"),
+            Record("Chat", Chat, "Mail@^5.0.0"), Record("Mail", Mail)];
+        await Propose(landing, [.. records.Where(r => r.Id != "Chat")]);
+        foreach (var module in new[] { Ai, OpenAi, Chat })
+            await Land(landing, module, "5.0.0");
+        (await Propose(landing, records)).Should().BeNull("everything that landed is held, and the holds are recorded all the same");
+
+        ModuleActivationReport Report() => new PendingModuleActivations(root).Read(ImmutableHashSet<string>.Empty);
+        var held = Report().Held;
+        held.Select(h => (h.Name, h.Kind, h.HeldBy, h.Requirement, h.Version, h.RunningVersion)).Should().Equal(
+            (Ai, ModuleHoldKind.NeededByRunningPackage, "Notes", "AI@^4.0.0", "5.0.0", "4.0.0"),
+            (Chat, ModuleHoldKind.Requirement, "Mail", "Mail@^5.0.0", "5.0.0", "4.0.0"),
+            (OpenAi, ModuleHoldKind.RequiresHeldPackage, "AI", null, "5.0.0", "4.0.0"));
+        Required(Report().HoldForPackage("Plugins/AI")).Name.Should().Be(Ai);
+        Report().Describe().Should().Contain("'Notes' stays on the build that runs now, which requires AI@^4.0.0");
+
+        await Task.Delay(20, TestContext.Current.CancellationToken);
+        await Propose(landing, records);
+        Report().Held.Should().Equal(held, "the same builds are held, so each hold keeps its start");
+
+        var record = Path.Combine(ModuleSetStore.SetsDirectory(root), "held.json");
+        var text = await File.ReadAllTextAsync(record, TestContext.Current.CancellationToken);
+        await File.WriteAllTextAsync(record, "{ not json", TestContext.Current.CancellationToken);
+        Report().MeshModuleSet.Should().Contain("held modules could not be read", "a broken record is not a mesh without holds");
+        await File.WriteAllTextAsync(record, text, TestContext.Current.CancellationToken);
+
+        // Notes moves to AI 5 and Mail 5 lands: nothing is held any more, and no row is left behind.
+        await Land(landing, Mail, "5.0.0");
+        await Proposed(landing, [.. records.Where(r => r.Id != "Notes"), notes with { Requires = ["AI@^5.0.0"] }]);
+        Report().Held.Should().BeEmpty();
+        Report().HasHeld.Should().BeFalse();
+    }
+
+    // ── a module the default install could not clear ─────────────────────────────────────────────
+
+    [Fact]
+    public async Task AModuleThePassCouldNotClear_StaysWithWhatRequiresIt_AndTheRestIsProposed()
+    {
+        using var landing = Service();
+        PackageManifest[] records = [Record("AI", Ai), Record("Chat", Chat, "AI@>=4.0.0"), Record("Mail", Mail)];
+        foreach (var module in new[] { Ai, Chat, Mail })
+            await Land(landing, module, "4.0.0");
+        var before = await Proposed(landing, records);
+        foreach (var module in new[] { Ai, Chat, Mail })
+            await Land(landing, module, "5.0.0");
+
+        var (set, held) = await Holding(landing, records, Ai);
+
+        held.Should().Equal(Ai, Chat);
+        Assert.NotNull(set);
+        set.Generations[Mail].Should().Be(Landed()[Mail], "Mail is cleared and has nothing to do with AI");
+        set.Generations[Ai].Should().Be(before.Generations[Ai], "nobody cleared the new AI, and the running one stays");
+        set.Generations[Chat].Should().Be(before.Generations[Chat], "Chat requires the package that is held");
+        new PendingModuleActivations(root).Read(ImmutableHashSet<string>.Empty).Held
+            .Select(h => (h.Name, h.Kind, h.HeldBy)).Should().Equal(
+                (Ai, ModuleHoldKind.NotCleared, "AI"), (Chat, ModuleHoldKind.RequiresHeldPackage, "AI"));
+
+        // The case every boot of a synced partition meets: the uncleared module already runs the landed build.
+        await Proposed(landing, records);
+        await Land(landing, Chat, "5.0.1");
+        var (moved, nothing) = await Holding(landing, records, Ai);
+        nothing.Should().BeEmpty("no unapproved build of AI would be activated");
+        Assert.NotNull(moved);
+        moved.Generations[Chat].Should().Be(Landed()[Chat]);
+    }
+
+    [Fact]
+    public async Task AModuleThatIsNotHereAtAll_KeepsWhatRequiresItOutOfTheSet()
+    {
+        using var landing = Service();
+        await Land(landing, Chat, "4.0.0");
+        await Land(landing, Mail, "4.0.0");
+
+        var (set, held) = await Holding(landing,
+            [Record("AI", Ai), Record("Chat", Chat, "AI@>=4.0.0"), Record("Mail", Mail)], Ai);
+
+        held.Should().Equal(Chat);
+        Assert.NotNull(set);
+        set.Generations.Keys.Should().Equal(Mail);
+    }
+
+    private static Task<(ModuleSet? Set, ImmutableSortedSet<string> Held)> Holding(
+        ModuleLandingService landing, PackageManifest[] records, params string[] uncleared) =>
+        landing.ProposeHoldingBack(records, uncleared.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase))
+            .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+
     // ── what keeps running works with what moves ────────────────────────────────────────────────
 
     [Fact]
