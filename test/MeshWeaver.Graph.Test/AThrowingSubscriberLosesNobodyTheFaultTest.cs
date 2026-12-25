@@ -14,7 +14,7 @@ namespace MeshWeaver.Graph.Test;
 /// <summary>
 /// All readers of a hub's own node share one stream. A subscriber without an error handler throws when that
 /// stream faults; the subscribers after it must still be told, or a watcher that reopens on a fault stays
-/// silent for the life of its hub (MeshWeaver.Plugins#8528).
+/// silent for the life of its hub (issue 8528 of the plugins repository).
 /// </summary>
 public class AThrowingSubscriberLosesNobodyTheFaultTest(ITestOutputHelper output) : MonolithMeshTestBase(output)
 {
