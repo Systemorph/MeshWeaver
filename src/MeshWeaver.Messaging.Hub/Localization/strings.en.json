@@ -1020,7 +1020,7 @@
   "ui.moduleDeclaresNewerPlatform": "Declares platform ≥ {0}; this installation runs {1}. Advisory only — whether it loads is measured, not declared.",
   "ui.moduleRunsImageCopy": "Running the copy this deployment's image ships: the installed version {0} was built against a different platform build, so it is not in effect. Neither a restart nor a re-install changes that \u2014 it starts running once a build made against this platform is published.",
   "ui.moduleRunsPreviousVersion": "Running the previous version {0}: version {1} is installed but does not load on this platform. It activates once a build that loads here ships.",
-  "ui.moduleHeldBack": "Version {0} is installed but held back (for {1} days); the version before it keeps running.",
+  "ui.moduleHeldBack": "Version {0} is installed but held back (day {1}); the version before it keeps running.",
   "ui.moduleHeldByRequirement": "It needs {0}, which this installation does not have yet. It starts once a fitting version of {1} is installed.",
   "ui.moduleHeldWithPackage": "It needs {0}, which is held back itself. It starts together with {0}.",
   "ui.moduleHeldForRunning": "{0} still needs {1} and would stop working with the new version. It starts once {0} is updated or uninstalled.",

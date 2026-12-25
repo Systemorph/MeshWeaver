@@ -1020,7 +1020,7 @@
   "ui.moduleRunsImageCopy": "Es l\u00e4uft die Kopie aus dem Image dieser Installation: Die installierte Version {0} wurde gegen einen anderen Plattform-Build erstellt und ist deshalb nicht aktiv. Weder ein Neustart noch eine Neuinstallation \u00e4ndert das \u2014 sie wird aktiv, sobald sie gegen diese Plattform ver\u00f6ffentlicht wird.",
   "ui.moduleRunsPreviousVersion": "Läuft mit der vorherigen Version {0}: Version {1} ist installiert, lädt aber auf dieser Plattform nicht. Sie wird aktiv, sobald ein hier ladbarer Build erscheint.",
   "ui.moduleDeclaresNewerPlatform": "Deklariert Plattform ≥ {0}; diese Installation läuft mit {1}. Nur ein Hinweis — ob es lädt, wird gemessen, nicht deklariert.",
-  "ui.moduleHeldBack": "Version {0} ist installiert, wird aber zurückgehalten (seit {1} Tagen); die vorherige Version läuft weiter.",
+  "ui.moduleHeldBack": "Version {0} ist installiert, wird aber zurückgehalten (Tag {1}); die vorherige Version läuft weiter.",
   "ui.moduleHeldByRequirement": "Sie benötigt {0}, das diese Installation noch nicht hat. Sie wird aktiv, sobald eine passende Version von {1} installiert ist.",
   "ui.moduleHeldWithPackage": "Sie benötigt {0}, das selbst zurückgehalten wird. Sie wird zusammen mit {0} aktiv.",
   "ui.moduleHeldForRunning": "{0} benötigt noch {1} und würde mit der neuen Version nicht mehr funktionieren. Sie wird aktiv, sobald {0} aktualisiert oder deinstalliert ist.",

@@ -1268,6 +1268,8 @@ public sealed class PendingModuleActivations(string moduleRoot)
                 ModulePlatformFloor.RunningVersion, pair.Reason!))
             .ToImmutableList();
 
+        // An unreadable hold record must not read as "nothing is held".
+        var holdNotes = new List<string>();
         return new ModuleActivationReport(
             quarantined.IsEmpty
                 ? notYetLoaded
@@ -1283,7 +1285,7 @@ public sealed class PendingModuleActivations(string moduleRoot)
             Fallbacks = fallbackRows.ToImmutable(),
             FloorAdvisories = floorAdvisories,
             // A row counts while the set still names another generation than the one that landed.
-            Held = [.. ModuleHoldStore.Read(ModuleRootPath).Where(hold =>
+            Held = [.. ModuleHoldStore.Read(ModuleRootPath, holdNotes.Add).Where(hold =>
                 activation.Entries.Any(e => e.Enabled
                     && string.Equals(e.Name, hold.Name, StringComparison.OrdinalIgnoreCase)
                     && string.Equals(e.Directory, hold.Generation, StringComparison.Ordinal))
@@ -1305,7 +1307,7 @@ public sealed class PendingModuleActivations(string moduleRoot)
             // install keeps in step with the registry's answer (the same list boot and /health read).
             TierRefused = activation.TierRefusals,
             MeshModuleSet = ModuleSetStore.Describe(sets)
-                + (setNotes.Count > 0 ? " — " + string.Join("; ", setNotes) : string.Empty),
+                + (setNotes.Count + holdNotes.Count > 0 ? " — " + string.Join("; ", setNotes.Concat(holdNotes)) : string.Empty),
         };
     }
 

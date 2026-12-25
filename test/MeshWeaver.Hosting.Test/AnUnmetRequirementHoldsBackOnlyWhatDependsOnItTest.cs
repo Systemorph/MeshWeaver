@@ -134,6 +134,12 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
         await Propose(landing, records);
         Report().Held.Should().Equal(held, "the same builds are held, so each hold keeps its start");
 
+        var record = Path.Combine(ModuleSetStore.SetsDirectory(root), "held.json");
+        var text = await File.ReadAllTextAsync(record, TestContext.Current.CancellationToken);
+        await File.WriteAllTextAsync(record, "{ not json", TestContext.Current.CancellationToken);
+        Report().MeshModuleSet.Should().Contain("held modules could not be read", "a broken record is not a mesh without holds");
+        await File.WriteAllTextAsync(record, text, TestContext.Current.CancellationToken);
+
         // Notes moves to AI 5 and Mail 5 lands: nothing is held any more, and no row is left behind.
         await Land(landing, Mail, "5.0.0");
         await Proposed(landing, [.. records.Where(r => r.Id != "Notes"), notes with { Requires = ["AI@^5.0.0"] }]);
