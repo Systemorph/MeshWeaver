@@ -3635,53 +3635,21 @@ public sealed class InstanceAutoRegistrationService(
     /// the same answer <c>CatalogLayoutAreas.ProposeMeshModuleSet</c> gives.
     /// </summary>
     /// <param name="selection">The manifests this pass is about to install.</param>
-    /// <param name="blocked">The modules of carriers this pass could not clear — an enabled
-    /// activation entry for any of them blocks the proposal.</param>
+    /// <param name="blocked">The modules of carriers this pass could not clear: held back, with what
+    /// requires them.</param>
     private IObservable<string> ProposeCheckedForTheSelection(
         IReadOnlyList<PackageManifest> selection, IReadOnlySet<string> blocked)
     {
         var landing = hub.ServiceProvider.GetService<ModuleLandingService>();
         if (landing is null)
             return Observable.Return("no module landing service on this host — nothing to propose");
-        return landing.GetActivation().Take(1)
-            .SelectMany(activation =>
-            {
-                var carried = activation.Entries
-                    .Where(e => e.Enabled && blocked.Contains(e.Name))
-                    .Select(e => e.Name)
-                    .ToList();
-                // 🚨 …and an ABSENT blocked module another selected package REQUIRES: the floor check
-                // skips a dependency with no landed entry, so without this a wave whose AI failed to
-                // land while Chat (requiring AI) landed would publish the half set.
-                var blockedIds = selection
-                    .Where(p => !string.IsNullOrWhiteSpace(p.Module) && blocked.Contains(p.Module!))
-                    .Select(p => p.Id)
-                    .ToImmutableHashSet(StringComparer.Ordinal);
-                var requiredButBlocked = selection
-                    .SelectMany(p => p.Requires.Select(PackageDependencyGraph.DependencyId))
-                    .Where(blockedIds.Contains)
-                    .Distinct(StringComparer.Ordinal)
-                    .ToList();
-                string? withheld = carried.Count > 0
-                    ? $"the activation record carries [{string.Join(", ", carried)}] for package(s) this pass "
-                      + "could not clear (a gate refusal, an ownership hold, missing parameters or an unreadable "
-                      + "install record), and a proposal would activate them"
-                    : requiredButBlocked.Count > 0
-                        ? $"package(s) [{string.Join(", ", requiredButBlocked)}] are required by this selection but "
-                          + "their modules could not be cleared this pass; a set without them would load their "
-                          + "dependents alone"
-                        : null;
-                if (withheld is null)
-                    return Propose();
-                var verdict = $"{ModuleSetWithheld}: {withheld}";
-                logger.LogWarning("[DefaultInstall] module phase: proposing NO module set — {Verdict}", verdict);
-                return Observable.Return(verdict);
-            });
-
-        IObservable<string> Propose() => ModuleDependencyFloor.ProposeChecked(hub, landing, selection)
-            .Select(set => set is null
-                ? $"{ModuleSetUnchanged}: nothing new to propose"
-                : $"{ModuleSetProposed}: sequence {set.Sequence} — the landed modules load at the next restart")
+        // A module this pass could not clear stays on the build that runs, with everything that requires it;
+        // the rest of the selection is proposed (#9295). It used to withhold the whole set.
+        return ModuleDependencyFloor.ProposeHoldingBack(hub, landing, selection, blocked)
+            .Select(answer => (answer.Set is { } set
+                    ? $"{ModuleSetProposed}: sequence {set.Sequence} — the landed modules load at the next restart"
+                    : $"{ModuleSetUnchanged}: nothing new to propose")
+                + (answer.Held.IsEmpty ? "" : $"; held back: [{string.Join(", ", answer.Held)}]"))
             .DefaultIfEmpty($"{ModuleSetUnchanged}: nothing new to propose")
             .Do(verdict => logger.LogInformation("[DefaultInstall] module phase: {Verdict}", verdict))
             .Catch((Exception ex) =>
@@ -3699,7 +3667,8 @@ public sealed class InstanceAutoRegistrationService(
     /// <summary>Verdict prefix: the pass proposed, and the set was already current.</summary>
     internal const string ModuleSetUnchanged = "unchanged";
 
-    /// <summary>Verdict prefix: the pass WITHHELD its proposal (an uncleared carrier).</summary>
+    /// <summary>Retired with #9295, no verdict carries it: an uncleared carrier is held back alone. Kept for
+    /// the dependents' tests that accept either behaviour.</summary>
     internal const string ModuleSetWithheld = "withheld";
 
     /// <summary>Verdict prefix: the proposal was refused (a dependency floor, an unreadable record).</summary>
@@ -4662,7 +4631,7 @@ public readonly record struct DefaultInstallSummary(
     /// <summary>
     /// What THIS pass decided about the mesh's module set, once, at its end (policy
     /// <c>default-install-modules-first</c>): <c>proposed: …</c>, <c>unchanged: …</c>,
-    /// <c>withheld: …</c> (a carrier the pass could not clear) or <c>refused: …</c> (a declared floor,
+    /// either with <c>; held back: […]</c> (what it could not clear and what requires that), or <c>refused: …</c> (a declared floor,
     /// an unreadable record). Null when the pass ran no module wave. Other lanes (the reconciler's
     /// wave close) propose on their own; this is this lane's verdict only.
     /// </summary>
