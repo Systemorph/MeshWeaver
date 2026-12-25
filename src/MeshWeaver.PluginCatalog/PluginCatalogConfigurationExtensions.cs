@@ -178,6 +178,9 @@ public static class PluginCatalogConfigurationExtensions
                 // Resolves the effective registry token: configured token, else the stored
                 // auto-registration credential (decrypted), else empty.
                 .AddSingleton<RegistryTokenResolver>()
+                // The same signature on the console line, for a log reader (Telemetry:ErrorReports:PrintSignature,
+                // off by default).
+                .AddErrorSignatureToConsole()
                 // Instance telemetry (Doc/Architecture/InstanceTelemetry): what this instance says
                 // about itself on every token exchange — platform version, commit, home URL and a
                 // package summary memoised off the combo reader — stamped by the registry as the
