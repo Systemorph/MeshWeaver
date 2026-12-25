@@ -340,7 +340,7 @@ requirement is not met by the version of the dependency's module that the set wo
 `ModuleDependencyFloor.Unmet(installed, landed)` pairs every install record's `requires` with the
 dependency's landed, enabled, versioned activation entry (through the dependency's install record's
 `module`, else the entry's `<source>/<package>` path) and keeps every pair outside its range. If
-any remain, `ProposeCheckedModuleSet` logs one Error per pair — *"'Hosting' 1.55.3 requires
+any remain, `ProposeCheckedModuleSet` logs one line per pair, an Error unless it is a known wait — *"'Hosting' 1.55.3 requires
 AI@^1.20.0, but this set loads 'MeshWeaver.AI' (package 'AI') at 1.19.4, which does not satisfy
 it"* — writes NO set record and faults; both callers already answer a fault by leaving the mesh on
 the set it runs. The first wave that lands a satisfying dependency proposes.
@@ -354,6 +354,20 @@ lets the callers log their own line at Debug too. A new dependent, requirement, 
 platform is news again, and so is a refusal that cleared and came back — "cleared" meaning a pass
 that JUDGED that dependent's record no longer finds it (a lane whose record read did not include the
 dependent says nothing about it, and the unchecked registry-publish proposal judges nothing). Hold-backs follow the same rule at Warning. The refusal itself is unchanged.
+
+🚨 **The line says what ends the refusal, and only a proven wait is not an Error (MeshWeaver#10142).**
+Three cases, three message templates, because instance telemetry reports the template and never the
+sentence. The signature alone then says which case an instance nobody can read is in:
+
+| The dependency | Level | Template starts with | What ends it |
+|---|---|---|---|
+| its install record holds a version that meets the requirement and needs a newer platform (`HeldUpdate`) | Warning | `[ModuleSet] WAITING for platform …` | the platform roll |
+| is loaded ABOVE the required range | Error | `[ModuleSet] NOT proposing the landed module set, and no later dependency build can change that` | an update of the dependent |
+| is behind or missing, and no record says why | Error | `[ModuleSet] NOT proposing the landed module set:` | unknown here: the dependency has to land |
+
+A hold that the running platform already satisfies is stale and does not count as a wait. Whatever the
+level, a content-only dependent still keeps the whole wave from being proposed.
+Pinned by `AModuleSetRefusalSaysWhatEndsItTest`.
 
 🚨 **A dependent that lands a module of its own HOLDS ITSELF BACK; it does not refuse the wave
 (2026-11-23).** Measured on the control instance: OpenAI's record required `AI@^4.1.0` while the
