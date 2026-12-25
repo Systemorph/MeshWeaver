@@ -525,7 +525,8 @@ then refused to load any of its types, among them a control plane other instance
 `PackageDependencyFloorGate.Evaluate` now takes the same reading
 (`NodeTypeDependencyFloorReader.FirstUnmetContent`) and holds the update; the installed version keeps
 serving, and the first pass after the dependency has landed applies it. The GitSync import lane
-(`ModuleSyncDecision`) still judges loaded modules only.
+(`ModuleSyncDecision.DeclineUnmetRequirements`) still judges loaded modules only, so it can still write
+such an update; that half is tracked in Systemorph/MeshWeaver#9390.
 
 🚨 **The per-process limit has a COMPILE half, and it is closed (#6195).** The import and the
 installer judge the floor where SOURCES are written; once one replica that meets the floor has
