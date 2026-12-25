@@ -1187,7 +1187,7 @@ public sealed class ModuleLandingService : IDisposable
             if (!judged.IsEmpty)
                 ModuleHoldStore.Write(baseDirectory,
                     ModuleHoldStore.Of(plan, installed ?? [], landed, unmet,
-                        (module, generation) => VersionOf(landed, index.Proposed, module, generation), DateTimeOffset.UtcNow),
+                        versionOf, DateTimeOffset.UtcNow),
                     msg => logger?.LogWarning("[ModuleSet] {Message}", msg));
             if (proposed is not null)
                 logger?.LogInformation(

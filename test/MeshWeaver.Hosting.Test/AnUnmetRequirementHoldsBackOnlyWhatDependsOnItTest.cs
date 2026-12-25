@@ -127,7 +127,7 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
             (Ai, ModuleHoldKind.NeededByRunningPackage, "Notes", "AI@^4.0.0", "5.0.0", "4.0.0"),
             (Chat, ModuleHoldKind.Requirement, "Mail", "Mail@^5.0.0", "5.0.0", "4.0.0"),
             (OpenAi, ModuleHoldKind.RequiresHeldPackage, "AI", null, "5.0.0", "4.0.0"));
-        Report().HoldForPackage("Plugins/AI")!.Name.Should().Be(Ai);
+        Required(Report().HoldForPackage("Plugins/AI")).Name.Should().Be(Ai);
         Report().Describe().Should().Contain("'Notes' stays on the build that runs now, which requires AI@^4.0.0");
 
         await Task.Delay(20, TestContext.Current.CancellationToken);
