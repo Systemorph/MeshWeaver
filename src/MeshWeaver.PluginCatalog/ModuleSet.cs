@@ -64,6 +64,13 @@ public sealed record ModuleSet(
     /// recorded it. Not part of <see cref="Id"/>: it says nothing about which bytes load.
     /// </summary>
     public ImmutableSortedDictionary<string, ImmutableList<string>>? Requirements { get; init; }
+
+    /// <summary>
+    /// Module simple name → the package version of the generation this set names. A module can stay held for
+    /// weeks, and by then the landing record that stated its version may be retired. Null, or without the
+    /// module, where nothing stated it. Not part of <see cref="Id"/>.
+    /// </summary>
+    public ImmutableSortedDictionary<string, string>? Versions { get; init; }
 }
 
 /// <summary>
@@ -180,6 +187,25 @@ public static class ModuleSetStore
         WriteIndented = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
+
+    /// <summary>
+    /// The modules the previous platform MAJOR's newest set names under the same shared root, with that
+    /// major. Each major loads only its own builds from its own tree
+    /// (<see cref="ModuleRoot.ForLine"/>), so after a major roll these are the modules the installation had
+    /// and this process has to land again. Null when no earlier major proposed a set there.
+    /// </summary>
+    /// <param name="configuredRoot">The configured shared root; blank answers null.</param>
+    /// <param name="major">The running platform major.</param>
+    internal static (int Major, ImmutableSortedDictionary<string, string> Generations)? OfEarlierMajor(
+        string? configuredRoot, int? major)
+    {
+        if (string.IsNullOrWhiteSpace(configuredRoot) || major is not { } own)
+            return null;
+        for (var line = own - 1; line >= ModuleRoot.LastSharedRootMajor; line--)
+            if (Read(ModuleRoot.ForLine(configuredRoot.Trim(), line)).Proposed is { Generations.Count: > 0 } set)
+                return (line, set.Generations);
+        return null;
+    }
 
     /// <summary>The set-record directory for a deployment rooted at
     /// <paramref name="baseDirectory"/> — <c>{baseDirectory}/modules/sets</c>.</summary>
@@ -513,7 +539,7 @@ public static class ModuleSetStore
             else
                 generations = generations.Remove(name);
         }
-        return ProposePlanned(baseDirectory, index, generations, requirements: null, proposedBy);
+        return ProposePlanned(baseDirectory, index, generations, requirements: null, versions: null, proposedBy);
     }
 
     /// <summary>Writes <paramref name="generations"/> as the proposal after <paramref name="index"/>'s newest;
@@ -522,12 +548,14 @@ public static class ModuleSetStore
     /// <param name="index">The set index the generations were planned on.</param>
     /// <param name="generations">Module name → generation.</param>
     /// <param name="requirements">What each named generation requires (<see cref="ModuleSet.Requirements"/>).</param>
+    /// <param name="versions">What version each named generation is (<see cref="ModuleSet.Versions"/>).</param>
     /// <param name="proposedBy">Diagnostics — which process completed the wave.</param>
     internal static ModuleSet? ProposePlanned(
         string baseDirectory,
         ModuleSetIndex index,
         ImmutableSortedDictionary<string, string> generations,
         ImmutableSortedDictionary<string, ImmutableList<string>>? requirements,
+        ImmutableSortedDictionary<string, string>? versions,
         string? proposedBy)
     {
         var id = IdOf(generations);
@@ -542,6 +570,7 @@ public static class ModuleSetStore
             proposedBy)
         {
             Requirements = requirements,
+            Versions = versions,
         };
         WriteOnce(PathOf(baseDirectory, set.Sequence, set.Id, ProposedSuffix),
             JsonSerializer.Serialize(set, Json));

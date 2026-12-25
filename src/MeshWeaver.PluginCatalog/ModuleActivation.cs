@@ -2941,7 +2941,8 @@ public static class ModuleActivationBoot
     ///     to pin; deferring it would silently disable it.</item>
     ///   <item>The entry's <see cref="ModuleActivationEntry.PreviousDirectory"/> — the generation
     ///     boot falls back to when the head one does not load here (#3649) — travels with it onto
-    ///     the set's generation, and is dropped only when it names that very generation.</item>
+    ///     the set's generation. Where it names that very generation, or nothing, the entry's own
+    ///     landed generation becomes the fallback (#9295).</item>
     /// </list>
     ///
     /// <para>A null <paramref name="meshSet"/> — a deployment on which no landing wave has ever
@@ -3024,20 +3025,42 @@ public static class ModuleActivationBoot
             }
 
             // 🚨 #3649 — the fallback pointer travels WITH the entry onto the set's generation,
-            // and is dropped only when it names that very generation (the common mid-wave
+            // except when it names that very generation (the common mid-wave
             // shape: the entry moved to D with PreviousDirectory = the set's G, so G is the
-            // head now and needs no fallback to itself). Where it names an OLDER generation
+            // head now and needs no fallback to itself: see below). Where it names an OLDER generation
             // than the set's — a landing that carried its fallback forward because the
             // displaced generation was measured unloadable — that older one is exactly what
             // boot must fall back to if the set's generation does not load here either.
-            var previous = string.Equals(entry.PreviousDirectory, generation, StringComparison.Ordinal)
+            //
+            // 🚨 #9295 — where the set's generation IS the fallback, the module is held back, possibly for
+            // weeks and across platform rolls, so the fallback turns round: if the held generation does
+            // not load on this platform, the landed one is measured next. Without it the module would be
+            // ABSENT while a build that may load here lies on the volume. The labels travel too: the boot
+            // compares version and framework identity with the image's own copy, and must compare those
+            // of the bytes it loads.
+            var isFallback = string.Equals(entry.PreviousDirectory, generation, StringComparison.Ordinal);
+            var recorded = meshSet.Versions?.GetValueOrDefault(entry.Name);
+            var onSet = isFallback
                 ? entry with
                 {
-                    PreviousDirectory = null, PreviousVersion = null,
-                    PreviousFrameworkMvid = null, PreviousSourceCommit = null,
+                    Directory = generation,
+                    Version = entry.PreviousVersion ?? recorded,
+                    FrameworkMvid = entry.PreviousFrameworkMvid,
+                    SourceCommit = entry.PreviousSourceCommit,
+                    PreviousDirectory = entry.Directory,
+                    PreviousVersion = entry.Version,
+                    PreviousFrameworkMvid = entry.FrameworkMvid,
+                    PreviousSourceCommit = entry.SourceCommit,
                 }
-                : entry;
-            var onSet = previous with { Directory = generation };
+                : entry with
+                {
+                    Directory = generation,
+                    Version = recorded ?? entry.Version,
+                    PreviousDirectory = string.IsNullOrWhiteSpace(entry.PreviousDirectory) ? entry.Directory : entry.PreviousDirectory,
+                    PreviousVersion = string.IsNullOrWhiteSpace(entry.PreviousDirectory) ? entry.Version : entry.PreviousVersion,
+                    PreviousFrameworkMvid = string.IsNullOrWhiteSpace(entry.PreviousDirectory) ? entry.FrameworkMvid : entry.PreviousFrameworkMvid,
+                    PreviousSourceCommit = string.IsNullOrWhiteSpace(entry.PreviousDirectory) ? entry.SourceCommit : entry.PreviousSourceCommit,
+                };
             if (landedDllExists is null || landedDllExists(onSet))
             {
                 projected.Add(onSet);

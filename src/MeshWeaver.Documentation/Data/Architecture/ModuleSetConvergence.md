@@ -373,6 +373,20 @@ What the rules guarantee:
   planning again on its own result answers the same set. As before, boots load the newest PROPOSED set, so
   replicas whose images judge a wave differently still run one set.
 
+**A hold can last for weeks**, so three things have to stay true for as long as it does:
+
+- **The clean-up keeps the held build.** The GC counts every generation the newest and the adopted set name as
+  referenced, whatever its age, and deletes nothing when a record is unreadable. The shared store is never swept
+  of module generations. The set also records each version (`ModuleSet.Versions`), because the landing record
+  that stated it is retired while the module is still held.
+- **A platform roll within the major loads it.** Should the new platform refuse the held build all the same, the
+  build that landed meanwhile is measured next, then the image's copy, so the module is not absent while a build
+  that loads lies on the volume.
+- **After a MAJOR roll nothing held comes along.** Every major has its own tree and loads only its own builds, so
+  each module has to land again. Until it does, the boot logs `[ModuleActivation] N module(s) ran here on
+  platform major M and do NOT run on this one`, by name, and the activation report carries the same line.
+  `Modules:Required` keeps a new replica unready until the modules it lists run, and the old replicas serve until then.
+
 🚨 **One package that nobody updates can hold back a major version.** If AI 5 lands and an installed package
 still requires `AI@^4`, AI stays at 4 and so does everything that requires AI, until that package is updated
 or uninstalled. The log names it. Before #9295 the same case refused the whole wave for a package without a

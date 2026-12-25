@@ -200,6 +200,38 @@ public class AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest : IDisposable
             .Should().Equal(before.Generations.Keys.Order(StringComparer.Ordinal).ToArray());
     }
 
+    /// <summary>However long a module stays held, the clean-up keeps the generation it runs and its version stays
+    /// known, although the landing records that stated it are retired; the hold still ends by itself.</summary>
+    [Fact]
+    public async Task AGenerationTheNewestSetNames_OutlivesEveryCleanUp()
+    {
+        using var landing = Service();
+        foreach (var module in new[] { Ai, Chat, Mail })
+            await Land(landing, module, "4.0.0");
+        var held = (await Proposed(landing)).Generations[Chat];
+        PackageManifest[] records = [Record("AI", Ai), Record("Chat", Chat, "AI@^4.9.0"), Record("Mail", Mail)];
+        string Bytes(string generation) => Path.Combine(root, "modules", generation, Chat + ".dll");
+
+        for (var wave = 1; wave <= 4; wave++)
+        {
+            await Land(landing, Chat, $"4.{wave}.0");
+            await Land(landing, Mail, $"4.{wave}.0");
+            var set = await Proposed(landing, records);
+            set.Generations[Chat].Should().Be(held);
+            ModuleSetStore.RecordAdoption(root, set, "replica");
+            ModuleLandingService.CollectGarbage(root, log, TimeSpan.Zero, DateTime.UtcNow.AddYears(wave));
+            File.Exists(Bytes(held)).Should().BeTrue($"the set names it after {wave} year(s) too");
+            set.Versions![Chat].Should().Be("4.0.0");
+        }
+        Directory.GetDirectories(Path.Combine(root, "modules"), Mail + "@*").Length.Should().BeLessThan(5, "control: the clean-up does collect");
+        ModuleActivationSidecar.ReadLandings(root, Chat).Should().NotContain(r => r.Directory == held, "control: its landing record is gone");
+        var activation = await landing.GetActivation().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+        ModuleActivationStatus.RunningVersion(Chat, activation, new Dictionary<string, string> { [Chat] = held }).Should().Be("4.0.0");
+
+        await Land(landing, Ai, "4.9.0");
+        (await Proposed(landing, records)).Generations.ToArray().Should().Equal(Landed().ToArray());
+    }
+
     [Fact]
     public async Task WithoutAnyProposal_AHeldModuleKeepsTheGenerationItsLandingDisplaced()
     {

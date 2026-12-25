@@ -872,8 +872,15 @@ public sealed class ModuleLandingService : IDisposable
     /// written to the caller meanwhile.</para>
     /// </summary>
     public IObservable<ModuleActivationList> GetActivation()
-        => ReadPool.InvokeBlocking(ct => ModuleActivationSidecar.ReadFor(baseDirectory,
-            msg => logger?.LogError("{Message}", msg), platform, ct, logMemo));
+        => ReadPool.InvokeBlocking(ct => ReadBesideTheSet(msg => logger?.LogError("{Message}", msg), ct));
+
+    /// <summary>The activation record with the mesh's set beside it, which alone states the version of a
+    /// module held back over several landings.</summary>
+    private ModuleActivationList ReadBesideTheSet(Action<string> onCorrupt, CancellationToken ct) =>
+        ModuleActivationSidecar.ReadFor(baseDirectory, onCorrupt, platform, ct, logMemo) with
+        {
+            MeshModuleSet = ModuleSetStore.ReadObservingToken(baseDirectory, null, null, ct).Proposed,
+        };
 
     /// <summary>
     /// <see cref="GetActivation"/>, read WHOLE or not at all: a read that reported a corrupt or
@@ -887,11 +894,11 @@ public sealed class ModuleLandingService : IDisposable
         => ReadPool.InvokeBlocking(ct =>
         {
             var faults = ImmutableList<string>.Empty;
-            var list = ModuleActivationSidecar.ReadFor(baseDirectory, msg =>
+            var list = ReadBesideTheSet(msg =>
             {
                 faults = faults.Add(msg);
                 logger?.LogError("{Message}", msg);
-            }, platform, ct, logMemo);
+            }, ct);
             if (!faults.IsEmpty)
                 throw new InvalidOperationException(
                     $"the activation record could not be read whole ({faults.Count} fault(s): "
@@ -1050,8 +1057,7 @@ public sealed class ModuleLandingService : IDisposable
             // reader sharing it sees the cancel) and the finally below releases the slot, so the next
             // served read starts a fresh one.
             var served = new ServedActivation(
-                ModuleActivationSidecar.ReadFor(baseDirectory,
-                    msg => logger?.LogError("{Message}", msg), platform, cancellationToken, logMemo),
+                ReadBesideTheSet(msg => logger?.LogError("{Message}", msg), cancellationToken),
                 ServedActivationClock.GetUtcNow(),
                 refresh.Generation);
             BeforeServedPublish?.Invoke(refresh.Generation);
@@ -1152,7 +1158,7 @@ public sealed class ModuleLandingService : IDisposable
                 },
                 onNotice: msg => logger?.LogWarning("{Message}", msg));
             var plan = ModuleSetPlan.Of(installed ?? [], landed, unmet, index.Proposed, BundleLine.RunningLine(null),
-                (module, generation) => VersionOf(landed, module, generation), ShippedWithImage);
+                (module, generation) => VersionOf(landed, index.Proposed, module, generation), ShippedWithImage);
             var identity = platform();
             // #6192 — the dependents this pass JUDGED: only their holds can be found cleared here. The
             // unchecked proposal (a registry publish) judges none and says nothing about them.
@@ -1165,7 +1171,12 @@ public sealed class ModuleLandingService : IDisposable
             // when a proposal faults). Past this point the proposal is one write and runs to the end.
             ct.ThrowIfCancellationRequested();
             var proposed = ModuleSetStore.ProposePlanned(baseDirectory, index, plan.Generations,
-                plan.RequirementsOf(installed ?? [], landed, index.Proposed), Environment.MachineName);
+                plan.RequirementsOf(installed ?? [], landed, index.Proposed),
+                plan.Generations
+                    .Select(kv => (kv.Key, Version: VersionOf(landed, index.Proposed, kv.Key, kv.Value)))
+                    .Where(kv => !string.IsNullOrWhiteSpace(kv.Version))
+                    .ToImmutableSortedDictionary(kv => kv.Key, kv => kv.Version!, StringComparer.OrdinalIgnoreCase),
+                Environment.MachineName);
             if (proposed is not null)
                 logger?.LogInformation(
                     "[ModuleSet] landing wave complete — the mesh's module set is now {Sequence} "
@@ -1182,8 +1193,9 @@ public sealed class ModuleLandingService : IDisposable
         });
 
     /// <summary>The version of one generation of a module: the entry's own when it names that generation,
-    /// else what the landing recorded for it. Null when nothing states it.</summary>
-    private string? VersionOf(ModuleActivationList landed, string module, string generation)
+    /// else what the landing recorded for it, else what the newest set recorded (a landing record is retired
+    /// while its module may still be held). Null when nothing states it.</summary>
+    private string? VersionOf(ModuleActivationList landed, ModuleSet? newest, string module, string generation)
     {
         var entry = landed.Entries.FirstOrDefault(e => e.Enabled
             && string.Equals(e.Name, module, StringComparison.OrdinalIgnoreCase));
@@ -1195,7 +1207,9 @@ public sealed class ModuleLandingService : IDisposable
         return ModuleActivationSidecar.ReadLandings(baseDirectory, module)
             .Where(r => string.Equals(r.Directory, generation, StringComparison.Ordinal))
             .Select(r => r.Version)
-            .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+            .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))
+            ?? (string.Equals(newest?.Generations.GetValueOrDefault(module), generation, StringComparison.Ordinal)
+                ? newest?.Versions?.GetValueOrDefault(module) : null);
     }
 
     /// <summary>
