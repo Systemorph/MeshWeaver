@@ -1044,9 +1044,10 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                 .Log(ReferenceEquals(fault, thrown) ? LogLevel.Debug : LogLevel.Warning, thrown, "A subscriber of the node stream {Path} threw on its fault; the other subscribers are told all the same",
                     _path ?? _workspace.Hub.Address.Path);
         }
-        catch (ObjectDisposedException)
+        catch (Exception)
         {
-            // The hub's scope is gone: there is nowhere left to write.
+            // This runs inside the delivery to every other subscriber, so nothing may escape: neither a scope that is
+            // gone nor a log provider that fails. The fault itself is not lost, the others are still told (MeshWeaver#10149).
         }
     }
 
