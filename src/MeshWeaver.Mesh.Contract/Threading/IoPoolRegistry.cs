@@ -23,6 +23,8 @@ public sealed class IoPoolRegistry : IDisposable
     private readonly ConcurrentDictionary<string, SerialWriteLane> _lanes = new(StringComparer.Ordinal);
     // Set once DrainAll begins: every lane asked for after that is created CLOSED (GetSerialLane).
     private int _lanesDraining;
+    // Set once a silo's stop waits for the accepted writes: a lane created after that overtakes too.
+    private int _lanesOvertaking;
     private readonly IoPoolOptions _options;
     private readonly ILogger<IoPoolRegistry>? _logger;
     private int _disposing;
@@ -176,6 +178,10 @@ public sealed class IoPoolRegistry : IDisposable
         // write subscribed after the drain began, instead of running outside the drain.
         if (Volatile.Read(ref _lanesDraining) != 0)
             lane.CloseForDrain();
+
+        // Asked for while a silo stop waits for the accepted writes (WhenAcceptedWritesSettled).
+        if (Volatile.Read(ref _lanesOvertaking) != 0)
+            lane.AllowOvertaking();
 
         // Re-check: disposal may have begun between the check above and the add, after its
         // snapshot of _lanes. Pull the lane back out and refuse.
@@ -418,13 +424,20 @@ public sealed class IoPoolRegistry : IDisposable
     /// <paramref name="standstill"/> in which neither happened, and never outlasts
     /// <paramref name="cap"/>.</para>
     ///
+    /// <para>🚨 <b>A write that is EXECUTING is not a standstill</b>, and it holds up nobody it has nothing
+    /// to do with. The store has it and will answer: on the control instance single statements read from
+    /// disk for 15 to 26 s, and a stop that gave up at 15 s cancelled each of them just before its answer
+    /// and refused whatever was queued behind it. So while a lane has a write on the store the wait runs to
+    /// <paramref name="cap"/>, and from its start every lane lets writes of unrelated paths pass
+    /// (<see cref="SerialWriteLane.AllowOvertaking"/>).</para>
+    ///
     /// <para><b>And the lanes themselves are waited for</b>, not only the hubs: the flush of a patch
     /// another process sent is queued on the lane by the post-commit flush, and a hub whose own final
     /// flush finds that claim has nothing left to write and settles while the patch is still queued.
     /// Once the disposals are over the lanes are closed to new writes, so this part of the wait cannot be
     /// fed by traffic that is still arriving.</para>
     /// </summary>
-    /// <param name="standstill">How long to wait without a disposal settling or a lane advancing.</param>
+    /// <param name="standstill">How long to wait without a disposal settling, a lane advancing or a write executing.</param>
     /// <param name="cap">How long to wait at all.</param>
     /// <returns>What was left when the wait ended.</returns>
     public IObservable<StopSettlement> WhenAcceptedWritesSettled(TimeSpan standstill, TimeSpan cap) =>
@@ -434,13 +447,18 @@ public sealed class IoPoolRegistry : IDisposable
             var mark = StopProgress();
             var markedAt = TimeSpan.Zero;
             var lanesClosed = false;
+            // The flag before the snapshot, as in CloseLanesForDrain: GetSerialLane covers the later ones.
+            Volatile.Write(ref _lanesOvertaking, 1);
+            foreach (var lane in _lanes.Values.ToArray())
+                lane.AllowOvertaking();
             return () =>
             {
                 var now = elapsed.Elapsed;
                 var progress = StopProgress();
                 if (progress != mark)
                     (mark, markedAt) = (progress, now);
-                var givingUp = now >= cap || now - markedAt >= standstill;
+                var givingUp = now >= cap
+                    || (now - markedAt >= standstill && !_lanes.Values.Any(lane => lane.Read().InFlight > 0));
 
                 if (!lanesClosed)
                 {
@@ -453,9 +471,12 @@ public sealed class IoPoolRegistry : IDisposable
                     lanesClosed = true;
                 }
 
-                var held = _lanes.Values.Where(lane => !lane.IsDrained).Select(lane => lane.Read()).ToArray();
+                var held = _lanes.Values.Where(lane => !lane.IsDrained).ToArray();
                 return held.Length == 0 || givingUp
-                    ? new StopSettlement(StillRunningOwners(), held, now)
+                    ? new StopSettlement(StillRunningOwners(), held.Select(lane => lane.Read()).ToArray(), now)
+                    {
+                        HeldPaths = held.SelectMany(lane => lane.HeldPaths()).ToArray(),
+                    }
                     : null;
             };
         });
@@ -467,7 +488,11 @@ public sealed class IoPoolRegistry : IDisposable
     /// <param name="HeldLanes">The lanes that still held accepted writes.</param>
     /// <param name="Waited">How long the wait took.</param>
     public sealed record StopSettlement(
-        IReadOnlyList<string> StillRunning, IReadOnlyList<SerialWriteLaneReading> HeldLanes, TimeSpan Waited);
+        IReadOnlyList<string> StillRunning, IReadOnlyList<SerialWriteLaneReading> HeldLanes, TimeSpan Waited)
+    {
+        /// <summary>The paths whose accepted writes were not over, as far as their callers named them.</summary>
+        public IReadOnlyList<string> HeldPaths { get; init; } = [];
+    }
 
     // One look every 20 ms (as WhenDrained), the first at once. `start` runs per subscription and returns
     // the look, which answers null while the wait goes on.
@@ -495,7 +520,7 @@ public sealed class IoPoolRegistry : IDisposable
     // because something new arrived.
     private long StopProgress() =>
         Interlocked.Read(ref _settledDisposals)
-        + _lanes.Values.Sum(lane => lane.DrainProgress.Admitted + lane.DrainProgress.Finished);
+        + _lanes.Values.Sum(lane => lane.DrainProgress.Admitted + lane.DrainProgress.Finished + lane.Overtaken);
 
     private string[] StillRunningOwners() => _pendingDisposals.Values.ToArray();
 
