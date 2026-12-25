@@ -37,6 +37,22 @@ public sealed class NotOwnedServiceDescriptor : ServiceDescriptor
     public static ServiceDescriptor Forwarder(Type serviceType, Func<IServiceProvider, object> factory, ServiceLifetime lifetime) =>
         new NotOwnedServiceDescriptor(serviceType, factory, lifetime);
 
+    /// <summary>
+    /// The module registration this forwarder hands out AS IT IS (no proxy in between), or null. A module
+    /// container reads it to resolve that registration in the generation it belongs to: the forwarder itself
+    /// always asks the CURRENT generation, which is the one being replaced while a live swap builds the next.
+    /// </summary>
+    public (string Module, int Index)? Forwards { get; private init; }
+
+    /// <summary>An unkeyed transient forwarder that hands out registration <paramref name="index"/> of
+    /// <paramref name="module"/> as it is, and says so (<see cref="Forwards"/>).</summary>
+    /// <param name="serviceType">The service type.</param>
+    /// <param name="module">The module's entry-assembly name.</param>
+    /// <param name="index">The registration's index in the module's set.</param>
+    /// <param name="factory">Returns the instance the module's current generation owns.</param>
+    public static ServiceDescriptor ModuleForwarder(Type serviceType, string module, int index, Func<IServiceProvider, object> factory) =>
+        new NotOwnedServiceDescriptor(serviceType, factory, ServiceLifetime.Transient) { Forwards = (module, index) };
+
     /// <summary>A forwarder of <paramref name="serviceType"/> under <paramref name="serviceKey"/>.</summary>
     /// <param name="serviceType">The service type.</param>
     /// <param name="serviceKey">The service key.</param>
