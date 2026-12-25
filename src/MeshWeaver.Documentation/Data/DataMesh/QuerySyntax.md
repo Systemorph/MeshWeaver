@@ -547,6 +547,13 @@ misleading answer that looks complete. Read `truncated: true` against this the w
 read against `coverage.partitions` — see
 [Search Coverage and Refusal](/Doc/Architecture/SearchCoverageAndRefusal).
 
+🚨 **A page shorter than its limit is not the last page.** The store applies the limit, and the merge
+then folds two paths that differ only in case into one row, so a full page can arrive one row short
+with rows behind it. A walk over all rows (`sort:path path:>"cursor"`) ends on an EMPTY page and
+ignores a path it has already seen. A single capped read compares `Items.Count + OmittedRows` with its
+limit (`QueryResultChange.OmittedRows`); `search` does that for `truncated`. Never delete because a
+node is absent from a listing without reading the node itself.
+
 The rule is resolved once, on the contract (`ParsedQuery.EffectiveOrderBy`), and applied at every
 place that takes a window — the per-provider load cap and the merge — because each clips
 independently. The contract and the per-backend halves are in
