@@ -93,7 +93,7 @@ public static class ModuleFetchCommand
                   --key-env <NAME>            read the key from an environment variable instead, so
                                               it never appears in a process listing or a CI log
 
-                Exit codes: 0 fetched · 2 bad usage · 3 the registry refused, stalled or served nothing ·
+                Exit codes: 0 fetched · 2 bad usage · 3 the registry refused, stalled, served nothing or a corrupt payload ·
                             4 the bundle carried no node definitions
                 """);
             return 0;
@@ -181,7 +181,8 @@ public static class ModuleFetchCommand
 
         // BundleReader validates every declared path before returning it — a rooted or
         // parent-traversing entry throws rather than being written next to this tool's output.
-        var (manifest, files) = BundleReader.ReadContent(bytes);
+        var (manifest, files) = Parsed(
+            $"Bundle for {package}@{version}", registry, bytes, BundleReader.ReadContent);
         if (files.Count == 0)
         {
             Console.Error.WriteLine(
@@ -247,10 +248,26 @@ public static class ModuleFetchCommand
         if (!IsSuccess(status))
             return null;
 
-        var index = JsonSerializer.Deserialize<BundleIndex>(body, Json);
+        var index = Parsed("Bundle index", registry, body, bytes => JsonSerializer.Deserialize<BundleIndex>(bytes, Json));
         return index?.Bundles?
             .FirstOrDefault(b => string.Equals(b.Plugin, package, StringComparison.OrdinalIgnoreCase))
             ?.Version;
+    }
+
+    /// <summary>Reads a payload that arrived whole. One that does not parse, or that declares a path
+    /// outside its own tree, is the registry's to fix: refused by name, before anything is written.</summary>
+    private static T Parsed<T>(string transfer, string registry, byte[] body, Func<byte[], T> parse)
+    {
+        try
+        {
+            return parse(body);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException or InvalidOperationException)
+        {
+            throw new ModuleFetchException(
+                ModuleFetchStage.CorruptPayload, body.Length,
+                $"{transfer}: all {body.Length} byte(s) arrived from {registry}, but they are corrupt — {ex.Message}", ex);
+        }
     }
 
     private static bool IsSuccess(HttpStatusCode status) => (int)status is >= 200 and < 300;
@@ -353,6 +370,9 @@ public enum ModuleFetchStage
 
     /// <summary>The body is larger than this tool accepts, declared or measured.</summary>
     OverSize,
+
+    /// <summary>The whole body arrived and does not read as what was asked for.</summary>
+    CorruptPayload,
 }
 
 /// <summary>A registry transfer refused at a named stage; the message carries the numbers.</summary>
