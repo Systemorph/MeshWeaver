@@ -148,6 +148,13 @@ plain rethrow at Debug, because the stream has already reported the fault, and a
 at Warning. A fault met while a caller is still subscribing throws at that
 caller, as before. `AThrowingSubscriberLosesNobodyTheFaultTest` (`MeshWeaver.Graph.Test`) pins both.
 
+The report must not raise a second fault either. `ILogger.Log` throws when a provider fails to write, or
+when the logged exception cannot produce its own text. Where something is still owed after the log line (the
+next subscriber, a re-open, an answer to a caller), write to `logger.NeverThrowing()`. The hub watcher, the
+change feeds, the node stream cache, the data context, the kernel's runs and the module landing do. A logger
+looked up at that moment can also fail in the lookup, so `GetMeshNodeStream` guards the whole report.
+`AFailingLogLosesNoFaultTest` (`MeshWeaver.Hosting.Test`) pins it.
+
 ### The guard
 
 `StandingQueryWatchRatchetGuard` (`MeshWeaver.Documentation.Test`) counts `.Subscribe(` statements

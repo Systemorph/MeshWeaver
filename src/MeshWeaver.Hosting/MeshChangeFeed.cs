@@ -2,6 +2,7 @@ using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using MeshWeaver.Hosting.Persistence;
 using MeshWeaver.Mesh.Services;
+using MeshWeaver.Messaging;
 using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.Hosting;
@@ -54,7 +55,7 @@ public class InProcessMeshChangeFeed : IMeshChangeFeed, IMeshInvalidationFeed, I
         IStorageAdapter storage,
         ILogger<InProcessMeshChangeFeed>? logger = null) : this()
     {
-        this.logger = logger;
+        this.logger = logger.NeverThrowing();
         _storageRelay = new StorageChangeFeedRelay(storage, PublishInvalidation, logger);
         // Plugins#3000: the backend's declared holes reach every process-local cache through the
         // same mesh-scoped feed as its notifications. Logged once here at Warning because a gap is

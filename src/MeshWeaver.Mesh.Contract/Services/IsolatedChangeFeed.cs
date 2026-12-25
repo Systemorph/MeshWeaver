@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Reactive.Disposables;
+using MeshWeaver.Messaging;
 using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.Mesh.Services;
@@ -63,7 +64,7 @@ public sealed class IsolatedChangeFeed : IObservable<DataChangeNotification>, IO
     /// </param>
     public IsolatedChangeFeed(ILogger? logger, string adapter)
     {
-        _logger = logger;
+        _logger = logger.NeverThrowing();
         _adapter = adapter;
     }
 
