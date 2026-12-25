@@ -763,11 +763,11 @@ public static partial class CatalogLayoutAreas
         // #9295 — the landed build is held back; the build that runs stays until the named package moves.
         if (activation.HoldForPackage(recordPath) is { } hold)
         {
-            // Elapsed days, not a date: no time zone to get wrong.
-            var days = Math.Max(0, (int)(DateTimeOffset.UtcNow - hold.Since).TotalDays);
+            // The day of the hold, not a date: no time zone to get wrong. The first day is day 1.
+            var day = 1 + Math.Max(0, (int)(DateTimeOffset.UtcNow - hold.Since).TotalDays);
             return card with
             {
-                Note = "⏸️ " + host.Localize("ui.moduleHeldBack", hold.Version ?? "?", days) + " "
+                Note = "⏸️ " + host.Localize("ui.moduleHeldBack", hold.Version ?? "?", day) + " "
                     + hold.Kind switch
                     {
                         ModuleHoldKind.Requirement => host.Localize("ui.moduleHeldByRequirement", hold.Requirement ?? hold.HeldBy, hold.HeldBy),

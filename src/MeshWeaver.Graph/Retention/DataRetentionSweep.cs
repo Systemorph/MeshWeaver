@@ -244,7 +244,7 @@ public static class DataRetentionSweep
                     .Timeout(QueryBound))
                 .Select(change =>
                 {
-                    if (change.Items.Count >= TypeListLimit)
+                    if (change.Items.Count + change.OmittedRows >= TypeListLimit)
                         logger?.LogWarning(
                             "Data retention: {Partition} holds at least {Limit} NodeType definitions; only the first {Limit} were "
                             + "read for declared history windows, so a type beyond them keeps its history this pass",
