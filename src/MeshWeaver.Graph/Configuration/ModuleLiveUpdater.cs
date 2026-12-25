@@ -4,6 +4,8 @@ using System.Reactive;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Runtime.Loader;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Threading;
@@ -190,7 +192,8 @@ public sealed class ModuleLiveUpdater : IDisposable
     /// activations". Recycling once, after the last commit, is the recycle the landing actually
     /// needs.</para>
     /// </summary>
-    /// <param name="entryLocations">The landed generations' entry DLLs, in the order to commit them.</param>
+    /// <param name="entryLocations">The landed generations' entry DLLs. Committed dependency first,
+    /// whatever order they are listed in; answered in this order.</param>
     /// <param name="reason">Why the swap is asked for — carried into every recycled hub's
     /// <c>[QUIESCE-START]</c>.</param>
     internal IObservable<ImmutableList<ModuleSwapOutcome>> SwapAll(IReadOnlyList<string> entryLocations, string reason) =>
@@ -234,7 +237,66 @@ public sealed class ModuleLiveUpdater : IDisposable
         public string? HandOverFault { get; init; }
     }
 
+    /// <summary>The swap, committed dependency first (<see cref="DependencyOrder"/>) and answered in the
+    /// CALLER's order.</summary>
     private IObservable<ImmutableList<ModuleSwapOutcome>> Run(ImmutableList<string> entryLocations, string reason) =>
+        entryLocations.Count < 2
+            ? RunInOrder(entryLocations, reason)
+            : pool.InvokeBlocking(ct => DependencyOrder(entryLocations, ct))
+                .SelectMany(order => RunInOrder([.. order.Select(i => entryLocations[i])], reason)
+                    .Select(outcomes => order.Zip(outcomes)
+                        .OrderBy(pair => pair.First)
+                        .Select(pair => pair.Second)
+                        .ToImmutableList()));
+
+    /// <summary>
+    /// The positions of <paramref name="entryLocations"/> so that a module comes after every module of the
+    /// same swap it references, and otherwise in the caller's order. A dependent built against its
+    /// dependency's NEW generation only links once that generation is current: asked for first (an
+    /// activation report lists by name, so <c>MeshWeaver.AI.OpenAI</c> precedes <c>MeshWeaver.AI</c>), it
+    /// would be refused for a member its dependency brings moments later. A file whose references cannot
+    /// be read orders nothing; its own preparation says what is wrong with it.
+    /// </summary>
+    private static ImmutableList<int> DependencyOrder(ImmutableList<string> entryLocations, CancellationToken ct)
+    {
+        var names = entryLocations.Select(ModuleName).ToImmutableList();
+        var ordered = ImmutableList.CreateBuilder<int>();
+        var visited = new HashSet<int>();
+        void Visit(int index)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!visited.Add(index))
+                return;
+            var references = ReferencedNames(entryLocations[index]);
+            for (var other = 0; other < names.Count; other++)
+                if (references.Contains(names[other]))
+                    Visit(other);
+            ordered.Add(index);
+        }
+        for (var index = 0; index < entryLocations.Count; index++)
+            Visit(index);
+        return ordered.ToImmutable();
+    }
+
+    private static ImmutableHashSet<string> ReferencedNames(string assemblyPath)
+    {
+        try
+        {
+            using var stream = File.OpenRead(assemblyPath);
+            using var pe = new PEReader(stream);
+            var metadata = pe.GetMetadataReader();
+            return metadata.AssemblyReferences
+                .Select(handle => metadata.GetString(metadata.GetAssemblyReference(handle).Name))
+                .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or BadImageFormatException
+                                      or InvalidOperationException or ArgumentException or NotSupportedException)
+        {
+            return ImmutableHashSet<string>.Empty;
+        }
+    }
+
+    private IObservable<ImmutableList<ModuleSwapOutcome>> RunInOrder(ImmutableList<string> entryLocations, string reason) =>
         // Concat over Defer: module N+1's checks read the registry AFTER module N committed (it may be
         // N's dependent, re-bound by N's commit), exactly as two queued swaps did.
         entryLocations.ToObservable()
