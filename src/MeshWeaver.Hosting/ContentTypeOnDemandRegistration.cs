@@ -24,7 +24,7 @@ namespace MeshWeaver.Hosting;
 /// they are this process's own hosted services, not traffic. So the stream cache's read seams ask
 /// this service before they hand out untyped content, and wait for the answer.</para>
 ///
-/// <para><b>What it does, per type, at most once per process:</b> read the type's NodeType record from the store
+/// <para><b>What it does, per type, once for as long as the type's record stands:</b> read the type's NodeType record from the store
 /// (as system — infrastructure, not a user read) and run
 /// <see cref="DynamicContentTypeRegistrar.RegisterType"/>: the record's own claim of a usable build,
 /// the identity-checked bytes from the assembly store (refetched from the shipped bundle when this
@@ -43,11 +43,13 @@ namespace MeshWeaver.Hosting;
 ///
 /// <para><b>Bounded.</b> One attempt per type, coalesced across every concurrent reader through an
 /// instance <see cref="PromiseCache{TKey,TValue}"/>; the load and the probe run on the
-/// <see cref="IoPoolNames.FileSystem"/> pool inside the registrar. A verdict is kept for the
-/// process — the other two registration routes (activation, the pass) still run for a type this
-/// one could not register — except <see cref="ContentTypeRegistrationStatus.Faulted"/>, which is a
-/// failure of this replica rather than a verdict about the type, so the next read asks again. The
-/// record read carries the same budget as the pass's enumeration
+/// <see cref="IoPoolNames.FileSystem"/> pool inside the registrar. A verdict is kept until the
+/// type's record changes. It was read from that record, so it says nothing about the next one:
+/// "no build" is the ordinary answer while a replica boots on a new framework, and it used to
+/// outlive the bake that built the type (#10280). The mesh's own invalidation feed names the change,
+/// whichever process made it; nothing polls, and the next READ is what asks again.
+/// <see cref="ContentTypeRegistrationStatus.Faulted"/> is not kept at all: it is a failure of this
+/// replica rather than a verdict about the type, so the next read asks again. The record read carries the same budget as the pass's enumeration
 /// (<see cref="RecordReadBudget"/>): a read must never wait on a store that does not answer, and an
 /// expired budget is a named <see cref="ContentTypeRegistrationStatus.Faulted"/> outcome, logged.</para>
 ///
@@ -55,13 +57,45 @@ namespace MeshWeaver.Hosting;
 /// beside the pass. A host without it keeps the old behaviour: the seams degrade and the late
 /// re-type waits for a registration. A mesh-scoped instance singleton, never static.</para>
 /// </summary>
-public sealed class ContentTypeOnDemandRegistration(ILogger<ContentTypeOnDemandRegistration> logger)
+public sealed class ContentTypeOnDemandRegistration : IDisposable
 {
     /// <summary>How long the one NodeType-record read may take before the attempt is Faulted.</summary>
     public static readonly TimeSpan RecordReadBudget = TimeSpan.FromSeconds(30);
 
-    private readonly PromiseCache<string, ContentTypeRegistrationOutcome> attempts =
+    private readonly ILogger<ContentTypeOnDemandRegistration> logger;
+    private readonly IDisposable? recordChanges;
+    private readonly IDisposable? feedGaps;
+
+    // Replaced as a whole when the feed declares a gap; every use works on the instance it read.
+    private volatile PromiseCache<string, ContentTypeRegistrationOutcome> attempts = NewAttempts();
+
+    /// <summary>Creates the service and listens for changes to the records its answers were read from.</summary>
+    /// <param name="logger">Where each attempt's one line goes.</param>
+    /// <param name="invalidations">
+    /// The mesh's invalidation feed, which announces every process's commits. A host without one keeps
+    /// each answer for the process.
+    /// </param>
+    public ContentTypeOnDemandRegistration(
+        ILogger<ContentTypeOnDemandRegistration> logger,
+        IMeshInvalidationFeed? invalidations = null)
+    {
+        this.logger = logger;
+        // An attempt still in flight is forgotten too: it may have read the record before the change.
+        // The readers already waiting on it get its answer; the next read starts a fresh one.
+        recordChanges = invalidations?.Subscribe(change => attempts.Invalidate(change.Path));
+        // Commits of other processes were lost, and which ones is unknown: every kept answer is suspect.
+        feedGaps = invalidations?.Gaps.Subscribe(_ => attempts = NewAttempts());
+    }
+
+    private static PromiseCache<string, ContentTypeRegistrationOutcome> NewAttempts() =>
         new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Mesh teardown: stops listening.</summary>
+    public void Dispose()
+    {
+        recordChanges?.Dispose();
+        feedGaps?.Dispose();
+    }
 
     /// <summary>
     /// The outcome of registering <paramref name="nodeTypePath"/>'s content type on this process —
@@ -80,7 +114,8 @@ public sealed class ContentTypeOnDemandRegistration(ILogger<ContentTypeOnDemandR
 
         // The connection is OWNED by the mesh hub whose services the attempt resolves, so the
         // mesh's disposal releases an attempt still in flight.
-        var attempt = attempts.GetOrAdd(nodeTypePath, path => Attempt(mesh, path)
+        var kept = attempts;
+        var attempt = kept.GetOrAdd(nodeTypePath, path => Attempt(mesh, path)
             .Replay(1)
             .AutoConnectOwnedBy(mesh, nameof(ContentTypeOnDemandRegistration)));
         return attempt.Do(outcome =>
@@ -88,15 +123,15 @@ public sealed class ContentTypeOnDemandRegistration(ILogger<ContentTypeOnDemandR
             // A failure of THIS replica, not a verdict about the type: the next read asks again.
             // Pair-exact, so a fresh attempt another reader already started is never dropped.
             if (outcome.Status is ContentTypeRegistrationStatus.Faulted)
-                attempts.Release(nodeTypePath, attempt);
+                kept.Release(nodeTypePath, attempt);
         });
     }
 
     private IObservable<ContentTypeRegistrationOutcome> Attempt(IMessageHub mesh, string path)
     {
         // 🚨 The record is read from the STORE — the authority — never from a query (eventually
-        // consistent: a stale or incomplete snapshot would be cached here as a NotBaked verdict for
-        // the process) and never through the NodeType's own stream (whose first touch can drive the
+        // consistent: a stale or incomplete snapshot would be cached here as a NotBaked verdict until
+        // the record changes again) and never through the NodeType's own stream (whose first touch can drive the
         // enrichment path, i.e. a compile). Null from the store means the record does not exist,
         // which IS a verdict; a fault or an expired budget is Faulted and released for retry.
         var storage = mesh.ServiceProvider.GetService<IStorageAdapter>();
