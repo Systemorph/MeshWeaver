@@ -13,6 +13,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -37,6 +38,13 @@ def run(script: str, env: dict[str, str], answer: object = None) -> tuple[int, d
                                    "GITHUB_STEP_SUMMARY": str(root / "summary")})
         rows = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines() if "=" in line)
         return proc.returncode, rows, proc.stdout + proc.stderr
+
+
+def support_block(text: str) -> str | None:
+    """The shard's `SUPPORT_ARGS=()` … `fi` lines, de-indented at whatever column they stand; None when
+    they are not there, so a moved block is a named failure and never a traceback."""
+    found = re.search(r"^(?P<pad> *)SUPPORT_ARGS=\(\)\n(?:(?P=pad).*\n|\n)*?(?P=pad)fi$", text, re.M)
+    return re.sub(rf"^{found['pad']}", "", found[0], flags=re.M) + "\n" if found else None
 
 
 def main() -> int:
@@ -78,12 +86,13 @@ def main() -> int:
         check(label, rc == 0 and rows.get("shards") == want, f"rc={rc} {rows} {said}")
 
     # The shard: the list reaches the tester as --support, and a tester that does not know it gates all.
-    start = text.index("          SUPPORT_ARGS=()\n")
-    block = "\n".join(line[10:] for line in text[start:text.index("\n          fi\n", start)].split("\n")) + "\nfi\n"
+    block = support_block(text)
+    check("the shard's SUPPORT_ARGS block is where this test can execute it", block is not None,
+          "no `SUPPORT_ARGS=()` followed by an `if … fi` at its own indentation in node-repo-gate.yml")
     for label, usage, support, want in (("the shard passes --support", "--shard --support", "Store AI", "--support Store,AI"),
                                         ("FALLBACK: a tester without the flag gates everything", "--shard", "Store AI", ""),
                                         ("FALLBACK: a tester that cannot print its usage", "", "Store AI", ""),
-                                        ("no list, no flag", "--shard --support", "", "")):
+                                        ("no list, no flag", "--shard --support", "", "")) if block else ():
         stub = f"set -euo pipefail\nrun_tester() {{ {'echo ' + repr(usage) if usage else 'return 1'}; }}\n"
         rc, _, said = run(stub + block + 'echo "ARGS=${SUPPORT_ARGS[*]}"\n', {"SUPPORT": support})
         check(label, rc == 0 and f"ARGS={want}\n" in said, f"rc={rc} {said}")
