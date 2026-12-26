@@ -603,7 +603,11 @@ CLAIMS its offer (sets it to null, which clears the button and the banner), answ
 own `DisposeRequest`. With no offer it answers `false` and tears nothing down. So a button still on
 screen after the hub became current recycles nothing, and of two overlapping presses exactly one
 recycles. The answer goes out before the dispose, and the caller's follow-up read can only arrive
-after both, so the read is answered by the fresh activation. The `Reason` names the viewer, the page,
+after both, so the read is answered by the fresh activation. A press that meets a hub ALREADY going
+down is refused `ShuttingDown` before any handler runs; it waits for the fresh activation through the
+same recycling-aware read and asks that one, inside its budget, so the person never reads an error for
+an update that is in fact running ([Riding Out a ShuttingDown Address](../RidingOutAShuttingDownAddress)).
+The `Reason` names the viewer, the page,
 *"pressed Update in the top bar"*, the NodeType and both builds. A press does not wait for a step in
 flight, the same as the node menu's Recycle: the viewer asked for it. The node menu's Actions Recycle entry stays
 for the general case, and the banner stays for clients that have no top bar.
@@ -632,7 +636,8 @@ exactly one `true`, and the address then serves N+1 with the entry gone; a furth
 now-current hub answers `false` and the same activation instance keeps serving; and a sibling
 instance of the same type that nobody pressed still serves N. Two mutations each turn it red:
 removing the `$Menu:Update` registration (the positive half), and a handler that answers without
-claiming the offer (both overlapping presses then report `true`, measured twice in a row). `StaleBuildUpdateMenuTest`
+claiming the offer (both overlapping presses then report `true`, measured twice in a row). A second
+case holds the hub in its refusing phase, presses then, and requires the fresh activation's answer. `StaleBuildUpdateMenuTest`
 (`test/MeshWeaver.Graph.Test`) pins the projection: no offer and `ServedBuildIsNotPublished` give
 nothing, `NewerBuildAvailable` gives one Read-level entry. The shell's choice of button is
 `TopBarUpdatePolicy` in MeshWeaver.Plugins, with its own tests.
