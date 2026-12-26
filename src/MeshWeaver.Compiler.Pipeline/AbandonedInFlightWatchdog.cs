@@ -82,7 +82,7 @@ public static class AbandonedInFlightWatchdog
                 .OfType<NodeTypeDefinition>()
                 // A new in-flight episode (or its end) restarts the clock; unrelated writes to the record
                 // (source versions, adoption stamps) do not.
-                .DistinctUntilChanged(def => (def.CompilationStatus, def.LastCompileStartedAt, def.LastReleaseRequestHandledAt))
+                .DistinctUntilChanged(def => (def.CompilationStatus, def.LastCompileDispatchedAt, def.LastCompileStartedAt, def.LastReleaseRequestHandledAt))
                 .Select(def =>
                 {
                     if (def.CompilationStatus is not (CompilationStatus.Pending or CompilationStatus.Compiling))
@@ -207,6 +207,7 @@ public static class AbandonedInFlightWatchdog
     {
         if (curr.ContentAs<NodeTypeDefinition>(options) is not { } cur
             || cur.CompilationStatus != observed.CompilationStatus
+            || cur.LastCompileDispatchedAt != observed.LastCompileDispatchedAt
             || cur.LastCompileStartedAt != observed.LastCompileStartedAt
             || cur.LastReleaseRequestHandledAt != observed.LastReleaseRequestHandledAt
             || StaleSince(cur, now) is null)
