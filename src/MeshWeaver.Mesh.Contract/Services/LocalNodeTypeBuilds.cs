@@ -29,6 +29,7 @@ namespace MeshWeaver.Mesh.Services;
 public sealed class LocalNodeTypeBuilds : IDisposable
 {
     private readonly Subject<string> built = new();
+    private readonly Subject<MeshNode> failed = new();
     private volatile bool disposed;
 
     /// <summary>
@@ -49,6 +50,28 @@ public sealed class LocalNodeTypeBuilds : IDisposable
         built.OnNext(typePath);
     }
 
+    /// <summary>
+    /// 🚨 #10268 — emits the NodeType node as its FAILED stamp leaves it, for every compile that
+    /// settled without a build IN THIS PROCESS. That stamp is held like a success's, so without this
+    /// the bake waits out its whole per-type budget on a compile that has already finished.
+    ///
+    /// <para>The node, not just the path: a failure is classified from the stamped definition (its
+    /// status, error and source snapshot), and this is what the record would have said. A failure
+    /// whose sources moved while it compiled is NOT emitted — it is re-driven, so it is no answer.</para>
+    /// </summary>
+    public IObservable<MeshNode> Failed => failed.AsObservable();
+
+    /// <summary>
+    /// Records one compile that settled without a build, whether or not its stamp was withheld.
+    /// </summary>
+    /// <param name="stamped">The NodeType's node carrying the failure stamp.</param>
+    public void RecordFailedBuild(MeshNode stamped)
+    {
+        if (disposed)
+            return;
+        failed.OnNext(stamped);
+    }
+
     /// <summary>Mesh teardown — later observations are dropped rather than thrown.</summary>
     public void Dispose()
     {
@@ -57,5 +80,7 @@ public sealed class LocalNodeTypeBuilds : IDisposable
         disposed = true;
         built.OnCompleted();
         built.Dispose();
+        failed.OnCompleted();
+        failed.Dispose();
     }
 }
