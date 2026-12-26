@@ -296,6 +296,19 @@ migration rather than a failed login. Anonymous callers run nothing:
 `WellKnownUsers.IsAuthenticated` is the predicate, because "Anonymous" is a perfectly non-empty
 string and running a migration for it would write a `User` node for a visitor.
 
+### Work that searches every partition takes turns
+
+An action that searches every partition must not do so inside its `Run`: a rolling update signs many people in
+again within seconds, and the storage layer admits only a few such searches at once and refuses the rest after
+10 seconds. `RefreshSpacePathsLogonAction` is the one platform action that does this. Its `Run` queues the
+refresh in `SignInRefreshQueue` and answers at once; the queue runs **one refresh at a time per process**.
+
+- A refused or incomplete read is asked again after 15 and 30 seconds, within the same turn.
+- Both lists are written together, and only when both reads are complete. Until then the previous lists stay.
+- A person whose refresh is already waiting is not queued twice.
+- 🚨 A refresh that does not happen is a **Warning** that begins with `Sign-in refresh:`. It says why: no turn
+  within 10 minutes, a failed read, or a process that stopped while refreshes waited.
+
 ---
 
 ## Verifying that it ran

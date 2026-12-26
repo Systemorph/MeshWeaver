@@ -78,6 +78,7 @@ public static class LogonActionNodeType
             .AddSingleton<ILogonAction, AppIconAdoptionLogonAction>()
             // The home's path manifests (User.SpacePaths / SharedPaths): the two mesh-wide reads
             // the home used to run per render, once per logon instead.
+            .AddSingleton<SignInRefreshQueue>()
             .AddSingleton<ILogonAction, RefreshSpacePathsLogonAction>());
         return builder;
     }
