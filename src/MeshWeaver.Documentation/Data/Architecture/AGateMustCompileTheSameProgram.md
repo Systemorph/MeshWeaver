@@ -90,6 +90,20 @@ reproduction.
 gate keeps a line → `(node path, line)` map and prints the authored site. That is the other half of
 the misattribution: a count against a NodeType is not something an owner can act on.
 
+## A `using` line inside a string literal is text
+
+The hoist reads lines. Until #10224 it knew comment blocks but not string literals, so in source that
+carries C# in a string (a test that writes a NodeType, a template) it moved the string's own `using`
+lines to the top of the unit. The string changed without a diagnostic, and the C# inside it failed
+later with a CS0246 for a namespace it does import. A `/*` at the start of a line in a string had the
+opposite effect: every real directive after it stayed behind.
+
+A line that begins inside a string literal is now left alone. The generator asks the C# lexer where
+the literals are; the script has its own small scanner, because it has no Roslyn. `ConcatenatedUnitParityTest`
+compares the two for each literal shape that can hold a whole line. One gap is known: the script scans
+text switched off by `#if`, the lexer skips it, so an unbalanced quote in such text can make them
+disagree.
+
 ## The trap a naive reproduction falls into
 
 `ExtractUsingStatements` tests `trimmed.StartsWith("using ")` and `trimmed.EndsWith(";")` through
