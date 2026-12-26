@@ -60,6 +60,15 @@ namespace MeshWeaver.PluginCatalog;
 /// pass with an unchanged reference asks the route CONDITIONALLY which bytes it serves now
 /// (<see cref="PluginBundleClient.CurrentBytesTag"/>): unchanged bytes are a 304 with nothing sent
 /// and nothing re-judged; changed bytes are downloaded once, kept, and adopted.</para>
+///
+/// <para>🚨 <b>A miss another replica resolved</b> (#9874). The records are shared by every replica and
+/// <see cref="BundleAdoptionLedger"/> belongs to one process. When one replica adopts a bundle the hold
+/// lifts for all, so the other replicas no longer had a held type to retry for and reported their old
+/// miss for the life of the process. A pass therefore also asks once more for a package whose latest
+/// attempt here was partial, or whose bytes did not arrive (#10306), and whose records are settled now
+/// (<see cref="NodeTypeLiveRecordCensus.SettledPartitions"/>). The adoption answers "already served" for
+/// a build the records name and replaces the miss; a genuine miss stays one. At most ONE such attempt
+/// per state of the package's records, decided from memory: a pass with nothing due reads nothing.</para>
 /// </summary>
 public sealed class HeldNodeTypeBundleRetry
 {
@@ -67,6 +76,15 @@ public sealed class HeldNodeTypeBundleRetry
     public static readonly TimeSpan ReattemptAfter = TimeSpan.FromHours(6);
 
     private readonly ConcurrentDictionary<string, Attempt> attempts = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Per package: the state of its records a resolved-elsewhere attempt was made for, and
+    /// whether that attempt judged any bytes (a failed transfer did not, so the next pass asks again).</summary>
+    private readonly ConcurrentDictionary<string, CaughtUp> caughtUp = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>One attempt for a miss whose records settled.</summary>
+    /// <param name="Records">The stamp of the package's records it was made for.</param>
+    /// <param name="Judged">Whether the question was answered for that state.</param>
+    internal sealed record CaughtUp(string Records, bool Judged);
 
     /// <summary>
     /// The bound on ONE package's adoption — the neighbouring module lane's
@@ -229,6 +247,36 @@ public sealed class HeldNodeTypeBundleRetry
            ?? ImmutableArray<string>.Empty;
 
     /// <summary>
+    /// 🚨 THE DECISION for a miss another replica may have resolved, pure (#9874, #10306): the packages
+    /// whose latest attempt against <paramref name="registryUrl"/> adopted only part of the bundle or
+    /// never got its bytes, whose records are all settled now, and that were not asked about in this
+    /// state of the records. An attempt whose transfer failed is asked again. The other kinds of miss
+    /// are the registry's answer about the bundle itself, which a record cannot change.
+    /// </summary>
+    /// <param name="misses">The packages whose latest attempt still misses (<see cref="BundleAdoptionLedger.Misses"/>).</param>
+    /// <param name="registryUrl">The registry this pass asks.</param>
+    /// <param name="settledRecords">Package → stamp of its settled records.</param>
+    /// <param name="last">What was last asked for a package in this lane.</param>
+    internal static ImmutableArray<(string Package, string Records)> PlanCaughtUp(
+        IEnumerable<BundleAdoptionOutcome> misses,
+        string registryUrl,
+        IReadOnlyDictionary<string, string> settledRecords,
+        Func<string, CaughtUp?> last)
+        => misses
+            .Where(m => string.Equals(m.Registry.TrimEnd('/'), registryUrl.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+            .SelectMany(m => settledRecords.TryGetValue(m.PluginId, out var records)
+                             && IsDue(m, records, last(m.PluginId))
+                ? [(m.PluginId, records)]
+                : ImmutableArray<(string, string)>.Empty)
+            .ToImmutableArray();
+
+    private static bool IsDue(BundleAdoptionOutcome miss, string records, CaughtUp? last)
+        => last is { Judged: false }
+           || (miss.Kind is BundleAdoptionKind.FetchFailed or BundleAdoptionKind.NotServed
+               || miss.Kind is BundleAdoptionKind.Adopted && miss.Adopted < miss.Offered)
+              && !string.Equals(last?.Records, records, StringComparison.Ordinal);
+
+    /// <summary>
     /// One pass for one registry: plan from the census and the index, then adopt each planned
     /// package in turn. Emits how many assemblies were adopted. Never faults: an index that cannot
     /// be read and a failed adoption are logged, and the next pass asks again.
@@ -246,6 +294,91 @@ public sealed class HeldNodeTypeBundleRetry
         string registryName,
         IReadOnlyCollection<string> installedPackages,
         ILogger? logger)
+        => RunHeld(hub, bundles, registryUrl, registryName, installedPackages, logger)
+            // After the held types, so a package this pass just adopted in full is no miss any more.
+            .SelectMany(adopted => RunCaughtUp(hub, bundles, registryUrl, registryName, installedPackages, logger)
+                .Select(more => adopted + more));
+
+    /// <summary>The misses another replica may have resolved (<see cref="PlanCaughtUp"/>): one more
+    /// adoption each, through the same gates. Never faults; emits once.</summary>
+    private IObservable<int> RunCaughtUp(
+        IMessageHub hub, PluginBundleClient bundles, string registryUrl, string registryName,
+        IReadOnlyCollection<string> installedPackages, ILogger? logger)
+        => Observable.Defer(() =>
+        {
+            var ledger = hub.ServiceProvider.GetService<BundleAdoptionLedger>();
+            var census = hub.ServiceProvider.GetService<NodeTypeBakeReportRegistry>()?.LiveRecords;
+            var storage = hub.ServiceProvider.GetService<IStorageAdapter>();
+            if (ledger is null || census is null || storage is null)
+                return Observable.Return(0);
+            var served = installedPackages.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
+            var due = PlanCaughtUp(ledger.Misses, registryUrl, census.SettledPartitions,
+                    package => caughtUp.GetValueOrDefault(Key(registryUrl, package)))
+                .Where(x => served.Contains(x.Package))
+                .ToImmutableArray();
+            if (due.IsEmpty)
+                return Observable.Return(0);
+            return bundles.PassIndex()
+                .Take(1)
+                .SelectMany(index => due
+                    .Select(x => CatchUpOne(
+                        hub, bundles, storage, registryUrl, registryName, x.Package, x.Records,
+                        (index.Bundles ?? []).FirstOrDefault(b =>
+                            string.Equals(b?.Plugin, x.Package, StringComparison.OrdinalIgnoreCase)),
+                        logger))
+                    .ToObservable()
+                    .Concat()
+                    .Sum())
+                .Catch((Exception ex) =>
+                {
+                    logger?.LogWarning(ex,
+                        "[RegistryUpdate] {Name}: {Count} package(s) this process adopted only in part could not be "
+                        + "asked for again — the next pass asks.", registryName, due.Length);
+                    return Observable.Return(0);
+                });
+        });
+
+    private IObservable<int> CatchUpOne(
+        IMessageHub hub, PluginBundleClient bundles, IStorageAdapter storage, string registryUrl,
+        string registryName, string package, string records, PluginBundleClient.BundleRef? bundle, ILogger? logger)
+    {
+        var key = Key(registryUrl, package);
+        // The state is the one the PLAN saw: a record that moves while the bytes are judged is a new
+        // state, and the next pass asks for it.
+        if (bundle is null)
+        {
+            caughtUp[key] = new CaughtUp(records, Judged: true);
+            return Observable.Return(0);
+        }
+        // The installed-package boundary, as for a held type (RunHeld). Read once per state of the
+        // records: a transfer that keeps failing costs a request per pass, never a database read.
+        var knownInstalled = caughtUp.TryGetValue(key, out var last)
+                             && last is { Judged: false } && string.Equals(last.Records, records, StringComparison.Ordinal);
+        return (knownInstalled
+                ? Observable.Return(true)
+                : storage.Read($"{PackageInstaller.InstalledPartition}/{package}", hub.JsonSerializerOptions)
+                    .Take(1)
+                    .Select(record => record is not null)
+                    .DefaultIfEmpty(false))
+            .SelectMany(installed =>
+            {
+                if (!installed)
+                {
+                    caughtUp[key] = new CaughtUp(records, Judged: true);
+                    return Observable.Return(0);
+                }
+                var retry = new Retry(package, BundleKeyOf(bundle), [],
+                    "its NodeType records name settled builds since the incomplete adoption here") { Bundle = bundle };
+                return AdoptOne(hub, bundles, registryUrl, registryName, retry, logger)
+                    // Settle records an attempt whose bytes were judged and REMOVES the package's entry when
+                    // the transfer failed, so an earlier judged attempt cannot answer for this one.
+                    .Do(_ => caughtUp[key] = new CaughtUp(records, Judged: attempts.ContainsKey(key)));
+            });
+    }
+
+    private IObservable<int> RunHeld(
+        IMessageHub hub, PluginBundleClient bundles, string registryUrl, string registryName,
+        IReadOnlyCollection<string> installedPackages, ILogger? logger)
         => Observable.Defer(() =>
         {
             var served = installedPackages.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
@@ -413,11 +546,17 @@ public sealed class HeldNodeTypeBundleRetry
             var key = Key(registryUrl, retry.Package);
             var ledger = hub.ServiceProvider.GetService<BundleAdoptionLedger>();
             var before = LastOutcome(ledger, registryUrl, retry.Package);
-            logger?.LogInformation(
-                "[RegistryUpdate] {Name}: {Package} has {Count} NodeType(s) held for a bundle ({Types}) — "
-                + "adopting its advertised bundle {Bundle} again, because {Because}.",
-                registryName, retry.Package, retry.HeldTypes.Length, string.Join(", ", retry.HeldTypes.Take(8)),
-                retry.BundleKey, retry.Because);
+            if (retry.HeldTypes.IsEmpty)
+                logger?.LogInformation(
+                    "[RegistryUpdate] {Name}: {Package} was not adopted in full here — asking for its bundle "
+                    + "{Bundle} once more, because {Because}.",
+                    registryName, retry.Package, retry.BundleKey, retry.Because);
+            else
+                logger?.LogInformation(
+                    "[RegistryUpdate] {Name}: {Package} has {Count} NodeType(s) held for a bundle ({Types}) — "
+                    + "adopting its advertised bundle {Bundle} again, because {Because}.",
+                    registryName, retry.Package, retry.HeldTypes.Length, string.Join(", ", retry.HeldTypes.Take(8)),
+                    retry.BundleKey, retry.Because);
             // Infrastructure adoption: the reconcile pass carries no caller identity, and the seed's
             // NodeType record stamps (the write that lifts a hold) must be authorized — System, as
             // every other adoption the reconciler and the install lane run.
