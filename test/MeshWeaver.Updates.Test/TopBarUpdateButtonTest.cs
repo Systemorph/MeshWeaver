@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reactive.Linq;
+using System.Reactive.Subjects;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Data;
 using MeshWeaver.Fixture;
@@ -101,8 +103,74 @@ public class TopBarUpdateButtonTest(ITestOutputHelper output) : UpdateScenarioBa
         await AssertServes(untouched, "N", "pressing Update on one page must not recycle another");
     }
 
-    private Task<bool> Press(string instancePath)
-        => GetClient(c => c.AddData())
+    /// <summary>Answered only when the test says so: parks one pending callback on its sender.</summary>
+    private record HoldRequest : IRequest<HoldResponse>;
+
+    private record HoldResponse;
+
+    /// <summary>
+    /// A press that arrives while the page's hub is ALREADY going down (another viewer pressed, or the
+    /// platform recycled it). The dying hub refuses the request before any handler sees it, so the person
+    /// used to get an error for an update that was in fact running. The press waits for the fresh
+    /// activation and asks that one.
+    ///
+    /// <para>The overlap is held open, not hoped for: the hub hosts a child with an unanswered callback,
+    /// so its teardown stays in the refusing phase until the test answers it. It answers only once a
+    /// second request, sent after the press by the same client, was itself refused by that hub, so the
+    /// press was refused too.</para>
+    /// </summary>
+    [Fact(Timeout = 240_000)]
+    public async Task APressWhileTheHubIsShuttingDown_IsAnsweredByTheFreshActivation()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (typePath, n) = await CreateType("N");
+        var page = await CreateInstance(typePath, "page");
+        await AssertServes(page, "N", "the instance activates on build N");
+        await EditSource(typePath, Code("N1"));
+        (await Publish(typePath, n)).CompilationStatus.Should().Be(CompilationStatus.Ok);
+
+        var dying = HostedHub(page);
+        var holdEntered = new AsyncSubject<IMessageDelivery>();
+        var holder = Mesh.GetHostedHub(new Address("press-hold", Suffix),
+            c => c.WithTypes(typeof(HoldRequest), typeof(HoldResponse))
+                .WithHandler<HoldRequest>((_, d) =>
+                {
+                    holdEntered.OnNext(d);
+                    holdEntered.OnCompleted();
+                    return d.Processed();
+                }));
+        using var held = dying.GetHostedHub(new Address($"{page}/_hold"),
+                c => c.WithTypes(typeof(HoldRequest), typeof(HoldResponse))
+                    .WithQuiesceTimeout(TimeSpan.FromMinutes(5)))
+            .Observe<HoldResponse>(new HoldRequest(), o => o.WithTarget(holder.Address))
+            .Subscribe(_ => { }, ex => Output.WriteLine($"hold released: {ex.GetType().Name}"));
+        var hold = await holdEntered.Should().Within(Step).Emit("the teardown is held before it starts", cancellationToken: ct);
+
+        dying.Dispose();
+        SpinWait.SpinUntil(() => dying.RunLevel >= MessageHubRunLevel.DisposeHostedHubs, Step);
+        dying.RunLevel.Should().Be(MessageHubRunLevel.DisposeHostedHubs,
+            "the premise: the press meets a hub that refuses new work and is still registered");
+
+        var client = GetClient(c => c.AddData());
+        var press = Press(page, client);
+        var refusal = await client.Observe(new UpdateToNewestBuildRequest("Updates suite: asked after the press"),
+                o => o.WithTarget(new Address(page)))
+            .Select(_ => (Exception?)null)
+            .Catch((Exception ex) => Observable.Return<Exception?>(ex))
+            .Should().Within(Step).Emit("the dying hub answers, with a refusal", cancellationToken: ct);
+        refusal.Should().BeOfType<DeliveryFailureException>()
+            .Which.Failure!.ErrorType.Should().Be(ErrorType.ShuttingDown, "the press before it was refused as well");
+        press.IsCompleted.Should().BeFalse("a refused press waits; it neither fails nor claims an answer");
+        holder.Post(new HoldResponse(), o => o.ResponseFor(hold));
+
+        (await press).Should().BeFalse(
+            "the fresh activation answers the press: it is already on the newest build, so nothing more is recycled");
+        dying.RunLevel.Should().Be(MessageHubRunLevel.Dead, "the answer came from the next activation, not this one");
+        await AssertServes(page, "N1", "the person who pressed gets the newest build");
+    }
+
+    private Task<bool> Press(string instancePath, IMessageHub? client = null)
+        => (client ?? GetClient(c => c.AddData()))
             .UpdateToNewestBuild(instancePath, "Updates suite: the top bar's Update was pressed", Step)
             .Should().Within(Step + Step).Emit("the press must be answered",
                 cancellationToken: TestContext.Current.CancellationToken);
