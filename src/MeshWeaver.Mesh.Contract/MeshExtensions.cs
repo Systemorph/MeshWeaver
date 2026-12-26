@@ -1238,8 +1238,9 @@ public static class MeshExtensions
                                 Verdict = PendingWriteVerdict.Dropped,
                                 Detail = $"the first attempt had been stored, but a post-creation step failed: {ex.Message} {outcome}",
                             }))
-                        // Never disconnected: giving up the WAIT must not cut a slow step off half-way.
-                        .Replay(1).AutoConnect();
+                        // Released with the hub, not with the subscriber: giving up the WAIT must not cut
+                        // a slow step off half-way.
+                        .Replay(1).AutoConnectOwnedBy(hub, nameof(CompleteStoredCreate));
                     return budgetElapsed
                         .Select(_ => refused with
                         {
