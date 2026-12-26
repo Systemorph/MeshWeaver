@@ -143,6 +143,57 @@ public class PrebuiltBundleRetentionLeaseTerminalTest
         outcome.Error.Should().BeOfType<OperationCanceledException>();
     }
 
+    [Fact]
+    public void ALeaseThatEndsMidPass_IsReportedAsAFault_NotATeardown()
+    {
+        var live = new Subject<PrebuiltBundleRetentionLeaseState?>();
+        var pass = new Subject<int>();
+        var faults = 0;
+        var cancellations = 0;
+
+        PrebuiltBundleRetentionHostedService.GuardedPass(
+                PrebuiltBundleRetentionLease.Fenced(live, OurClaim, OurGeneration, pass),
+                _ => { }, _ => faults++, _ => cancellations++)
+            .Subscribe(_ => { }, _ => { });
+
+        live.OnNext(Ours);
+        pass.OnNext(1);
+        live.OnCompleted();
+
+        faults.Should().Be(1, "a lost lease is a pass-level end recorded on the pass status and logged at Warning");
+        cancellations.Should().Be(0, "only an I/O pool teardown is reported as a cancellation");
+    }
+
+    [Fact]
+    public void APassEndedException_LeavesTheLeaseToLapse()
+    {
+        var release = new CountingRelease();
+        var outcome = new Outcome<int>();
+        outcome.Observe(PrebuiltBundleRetentionLease.ReleasedAtTerminal(
+            Observable.Throw<int>(new PrebuiltBundleRetentionPassEndedException("pass deadline reached")),
+            release.Release, _ => { }));
+
+        release.Subscriptions.Should().Be(0,
+            "a pass-level end leaves the lease to lapse like a teardown so no other replica sweeps beside its winding-down leaf");
+        outcome.Error.Should().BeOfType<PrebuiltBundleRetentionPassEndedException>();
+    }
+
+    [Fact]
+    public void APassEndedException_IsReportedAsAFault_NotATeardown()
+    {
+        var ended = new PrebuiltBundleRetentionPassEndedException("the pass deadline was reached");
+        var faults = ImmutableList<Exception>.Empty;
+        var cancellations = 0;
+
+        PrebuiltBundleRetentionHostedService.GuardedPass(
+                Observable.Throw<int>(ended), _ => { }, ex => faults = faults.Add(ex), _ => cancellations++)
+            .Subscribe(_ => { }, _ => { });
+
+        faults.Should().ContainSingle().Which.Should().BeSameAs(ended,
+            "a pass-level end is recorded on the pass status and logged at Warning, not reported as a normal teardown");
+        cancellations.Should().Be(0);
+    }
+
     // ── Lost: when the holder must stop (review of #7515) ─────────────────────────────────────────────
 
     private static readonly DateTimeOffset ClaimedAt = new(2508, 1, 1, 0, 0, 0, TimeSpan.Zero);
@@ -304,7 +355,7 @@ public class PrebuiltBundleRetentionLeaseTerminalTest
 
         live.OnCompleted();
         pass.Subscriptions.Should().Be(0);
-        outcome.Error.Should().BeOfType<OperationCanceledException>(
+        outcome.Error.Should().BeOfType<PrebuiltBundleRetentionPassEndedException>(
             "a lease that can no longer be followed stops the holder before it starts, and leaves the lease to lapse");
     }
 
@@ -323,7 +374,7 @@ public class PrebuiltBundleRetentionLeaseTerminalTest
         outcome.Values.Should().Equal(1);
 
         live.OnNext(Claimed(ClaimedAt, 9, OurGeneration - 1));
-        outcome.Error.Should().BeOfType<OperationCanceledException>("once seen, any state without the claim is a loss");
+        outcome.Error.Should().BeOfType<PrebuiltBundleRetentionPassEndedException>("once seen, any state without the claim is a loss");
     }
 
     [Fact]
@@ -359,8 +410,8 @@ public class PrebuiltBundleRetentionLeaseTerminalTest
         live.OnError(fault);
 
         pass.Subscriptions.Should().Be(0);
-        outcome.Error.Should().BeOfType<OperationCanceledException>(
-            "never an ordinary fault, which would release the lease").Which.InnerException.Should().BeSameAs(fault);
+        outcome.Error.Should().BeOfType<PrebuiltBundleRetentionPassEndedException>(
+            "a pass-level end, reported on the status instead of vanishing as a teardown").Which.InnerException.Should().BeSameAs(fault);
     }
 
     /// <summary>

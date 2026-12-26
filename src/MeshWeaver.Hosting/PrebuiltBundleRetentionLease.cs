@@ -14,6 +14,22 @@ using Microsoft.Extensions.DependencyInjection;
 namespace MeshWeaver.Hosting;
 
 /// <summary>
+/// A prebuilt-bundle retention pass that ended at the pass level rather than because the host is
+/// shutting down: acquisition spent the whole half-hold, the pass deadline was reached, or the lease
+/// was lost. Unlike an <see cref="OperationCanceledException"/> from the I/O pool's teardown, this
+/// is reported on <see cref="PrebuiltBundleRetentionStatus"/> and logged at Warning, so a sweep that
+/// never completes does not look like one that was simply not due.
+/// </summary>
+public sealed class PrebuiltBundleRetentionPassEndedException : Exception
+{
+    /// <summary>Creates the exception with a message that names the pass-level end.</summary>
+    public PrebuiltBundleRetentionPassEndedException(string message) : base(message) { }
+
+    /// <summary>Creates the exception with a message and the underlying cause.</summary>
+    public PrebuiltBundleRetentionPassEndedException(string message, Exception innerException) : base(message, innerException) { }
+}
+
+/// <summary>
 /// The content of the prebuilt-bundle retention pass lease (<see cref="PrebuiltBundleRetentionLease.LeasePath"/>).
 ///
 /// <para>🚨 <b>The decision is ONE number, on purpose.</b> A remote <c>Update</c> reaches the lease
@@ -568,7 +584,8 @@ public static class PrebuiltBundleRetentionLease
                     if (deadline <= TimeSpan.Zero)
                         // Acquisition used the whole half-hold: the pass does not start, and the lease is
                         // left to lapse like a cut pass's — say so; this pass is skipped, not cut.
-                        return Observable.Throw<TResult>(new OperationCanceledException(
+                        // A pass-level end, not a host shutdown: recorded on the status and logged at Warning.
+                        return Observable.Throw<TResult>(new PrebuiltBundleRetentionPassEndedException(
                             $"taking the prebuilt-bundle retention lease outlasted half its hold ({PassDeadline(hold)}), "
                             + "so the pass did not start — its sweep could have overlapped the next holder's; "
                             + "the lease is left to lapse and the next pass re-plans"));
@@ -576,7 +593,7 @@ public static class PrebuiltBundleRetentionLease
                         WhileHeld(hub, verdict.Lease!.Claim, verdict.Lease.Generation, Observable.Defer(pass))
                             // Unsubscribing cancels the pool leaf, so a pass past its deadline stops at
                             // its next step boundary — with the other half of the hold to reach it.
-                            .Timeout(deadline, Observable.Throw<TResult>(new OperationCanceledException(
+                            .Timeout(deadline, Observable.Throw<TResult>(new PrebuiltBundleRetentionPassEndedException(
                                 $"the prebuilt-bundle retention pass outlived half its lease hold ({deadline}) "
                                 + "and was stopped, so no other replica's pass can overlap it; the lease is left "
                                 + "to lapse and the next pass re-plans what this one did not reach"))),
@@ -610,7 +627,7 @@ public static class PrebuiltBundleRetentionLease
             .LastOrDefaultAsync();
         return pass
             .ToList()
-            .Catch<IList<TResult>, Exception>(ex => ex is OperationCanceledException
+            .Catch<IList<TResult>, Exception>(ex => ex is OperationCanceledException or PrebuiltBundleRetentionPassEndedException
                 ? Observable.Throw<IList<TResult>>(ex)
                 : released.SelectMany(_ => Observable.Throw<IList<TResult>>(ex)))
             .SelectMany(results => released.SelectMany(_ => results));
@@ -657,7 +674,9 @@ public static class PrebuiltBundleRetentionLease
         => Watch(live, stampedClaim, generation).Publish(watch =>
         {
             var started = watch.Where(stop => stop is null).Take(1).SelectMany(_ => pass);
-            var cancelled = watch.Where(stop => stop is not null).Take(1).SelectMany(stop => Observable.Throw<TResult>(stop!));
+            var cancelled = watch.Where(stop => stop is not null).Take(1).SelectMany(stop =>
+                Observable.Throw<TResult>(new PrebuiltBundleRetentionPassEndedException(
+                    stop!.Message, stop.InnerException ?? stop)));
             return started.Publish(running => running.MergeInline(cancelled.TakeUntil(running.LastOrDefaultAsync())));
         });
 

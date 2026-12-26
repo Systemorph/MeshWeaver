@@ -467,7 +467,7 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
                 .FirstAsync()
                 .Timeout(TestTimeouts.Convergence)
                 .Await(ct);
-            refused.Exception.Should().BeOfType<OperationCanceledException>("acquisition used the whole half-hold");
+            refused.Exception.Should().BeOfType<PrebuiltBundleRetentionPassEndedException>("acquisition used the whole half-hold");
             late.Entries.Should().Be(0, "a pass with no deadline left must not touch the store");
             // The skipped pass leaves its lease to lapse; free it here so the other tests' epochs are not held.
             var left = await Sees(hub, lease => lease.Replica == "silo-late", ct);
@@ -538,7 +538,7 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
                 .FirstAsync()
                 .Timeout(TestTimeouts.Convergence)
                 .Await(ct);
-            ended.Exception.Should().BeOfType<OperationCanceledException>(
+            ended.Exception.Should().BeOfType<PrebuiltBundleRetentionPassEndedException>(
                 "a holder whose claim is gone must stop — two replicas sweeping one store is what the lease exists to prevent");
             await holder.Ended.Timeout(TestTimeouts.Convergence).Await(ct);
             holder.Entries.Should().Be(1);

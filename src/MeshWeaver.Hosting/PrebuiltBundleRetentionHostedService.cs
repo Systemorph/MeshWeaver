@@ -120,7 +120,9 @@ public sealed class PrebuiltBundleRetentionHostedService(
             {
                 status.RecordFault(ex);
                 PassLedger.ReportTerminal(PrebuiltBundleStore.PassName, logger, ex,
-                    ": the pass over {Root} faulted — nothing was collected; the next pass plans it again",
+                    ex is PrebuiltBundleRetentionPassEndedException
+                        ? ": the pass over {Root} ended before completing; the next pass plans the rest"
+                        : ": the pass over {Root} faulted — nothing was collected; the next pass plans it again",
                     root);
             }, cancelled =>
                 // Not a fault and not "nothing was collected": the pool ended the pass (teardown).
