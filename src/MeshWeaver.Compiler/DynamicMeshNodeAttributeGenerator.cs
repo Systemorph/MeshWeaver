@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using MeshWeaver.ContentCollections;
 using MeshWeaver.Mesh;
+using Microsoft.CodeAnalysis.CSharp;
 
 namespace MeshWeaver.Compiler;
 
@@ -358,6 +359,11 @@ internal class DynamicMeshNodeAttributeGenerator
     /// <summary>
     /// Extracts using statements from user code and returns them separately.
     /// Using statements must be at the top of the generated file.
+    ///
+    /// <para>🚨 A line that begins inside a string literal is the literal's text, whatever it looks
+    /// like, and stays where it is (#10224): see <see cref="LinesInsideLiterals"/>.
+    /// <c>.github/scripts/compile-check.py</c> mirrors this fold, and
+    /// <c>ConcatenatedUnitParityTest</c> compares the two.</para>
     /// </summary>
     private static (List<string> Usings, string CodeWithoutUsings) ExtractUsingStatements(string? code)
     {
@@ -369,11 +375,19 @@ internal class DynamicMeshNodeAttributeGenerator
         var lines = code.Split('\n');
         var codeLines = new List<string>();
         var inCommentBlock = false;
+        var insideLiteral = LinesInsideLiterals(code, lines);
 
-        foreach (var rawLine in lines)
+        for (var i = 0; i < lines.Length; i++)
         {
-            var line = rawLine.TrimEnd('\r');
+            var line = lines[i].TrimEnd('\r');
             var trimmed = line.Trim();
+
+            // Before the comment tracking: a `/*` in a literal opens no comment either.
+            if (insideLiteral.Contains(i))
+            {
+                codeLines.Add(line);
+                continue;
+            }
 
             // Track multi-line comments
             if (trimmed.StartsWith("/*"))
@@ -411,6 +425,41 @@ internal class DynamicMeshNodeAttributeGenerator
         }
 
         return (usings, string.Join("\n", codeLines));
+    }
+
+    /// <summary>
+    /// The indexes of the lines that begin inside a string literal. The C# lexer decides, not the
+    /// parser: the concatenated text has directives after declarations, which a parse only recovers
+    /// from. <c>SyntaxFactory.ParseTokens</c> yields every literal as one token, an interpolated string
+    /// too (<c>InterpolatedStringToken</c>, holes included; only a parse splits it up). Comments and
+    /// text switched off by <c>#if</c> are trivia, not tokens, so only a literal can span lines here.
+    /// </summary>
+    /// <param name="code">The combined source text.</param>
+    /// <param name="lines"><paramref name="code"/> split on the line feed.</param>
+    private static HashSet<int> LinesInsideLiterals(string code, string[] lines)
+    {
+        var inside = new HashSet<int>();
+
+        // Only a raw or a verbatim literal can hold a line of its own; most sources have neither.
+        if (!code.Contains("\"\"\"", StringComparison.Ordinal)
+            && !code.Contains("@\"", StringComparison.Ordinal)
+            && !code.Contains("@$\"", StringComparison.Ordinal))
+            return inside;
+
+        var line = 0;
+        var lineStart = 0;
+        foreach (var token in SyntaxFactory.ParseTokens(code, options: EmitPipeline.CreateParseOptions()))
+        {
+            while (line < lines.Length && lineStart <= token.SpanStart)
+                lineStart += lines[line++].Length + 1;
+            while (line < lines.Length && lineStart < token.Span.End)
+            {
+                inside.Add(line);
+                lineStart += lines[line++].Length + 1;
+            }
+        }
+
+        return inside;
     }
 
     /// <summary>

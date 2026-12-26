@@ -1314,13 +1314,131 @@ def collation_key(text: str) -> str:
     return "".join(c for c in text if unicodedata.category(c) != "Cf")
 
 
+def _literal_end(code, quote, dollars, verbatim):
+    """The index just past the C# string literal whose opening quote is at `quote`."""
+    n = len(code)
+    fence = 1
+    while quote + fence < n and code[quote + fence] == '"':
+        fence += 1
+    raw = fence >= 3 and not verbatim
+    if fence == 2 and not verbatim:
+        return quote + 2                                     # the empty string
+    i = quote + (fence if raw else 1)
+    while i < n:
+        c = code[i]
+        if c == '"':
+            run = 1
+            while i + run < n and code[i + run] == '"':
+                run += 1
+            if raw:
+                if run >= fence:
+                    return i + run
+                i += run
+            elif verbatim and run >= 2:
+                i += 2                                       # `""` is an escaped quote
+            else:
+                return i + 1
+        elif c == "\\" and not raw and not verbatim:
+            i += 2
+        elif c == "\n" and not raw and not verbatim:
+            return i                                         # unterminated: it ends with its line
+        elif c == "{" and dollars:
+            run = 1
+            while i + run < n and code[i + run] == "{":
+                run += 1
+            i += run
+            # A raw literal opens a hole with as many braces as it has dollars; in the others two
+            # braces are an escaped one.
+            if (run >= dollars) if raw else run % 2:
+                i = _skip_code(code, i, in_hole=True)
+        else:
+            i += 1
+    return n
+
+
+_LITERAL_OPENER = re.compile(r'(\$*)(@?)(\$*)"')
+
+
+def _skip_code(code, i, in_hole=False, literals=None):
+    """Walk C# code from `i`, stepping over comments, characters, strings and preprocessor lines.
+
+    Returns the index of the `}` that closes an interpolation hole (`in_hole`), else the end of the
+    text. Every string literal's (start, end) is appended to `literals` when a list is given."""
+    n = len(code)
+    depth = 0
+    at_line_start = True
+    while i < n:
+        c = code[i]
+        if c == "\n":
+            at_line_start = True
+            i += 1
+            continue
+        if c.isspace() or c == "\ufeff":
+            i += 1
+            continue
+        first, at_line_start = at_line_start, False
+        if (c == "#" and first and not in_hole) or code.startswith("//", i):
+            end = code.find("\n", i)
+            i = n if end < 0 else end
+        elif code.startswith("/*", i):
+            end = code.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        elif c == "'":
+            i += 1
+            while i < n and code[i] not in "'\n":
+                i += 2 if code[i] == "\\" else 1
+            i += 1 if i < n and code[i] == "'" else 0
+        elif c in '"@$' and (opener := _LITERAL_OPENER.match(code, i)):
+            dollars = len(opener[1]) + len(opener[3])
+            end = _literal_end(code, opener.end() - 1, dollars, bool(opener[2]))
+            if literals is not None:
+                literals.append((i, end))
+            i = end
+        elif in_hole and c in "([{":
+            depth += 1
+            i += 1
+        elif in_hole and c in ")]}":
+            if c == "}" and depth == 0:
+                return i
+            depth -= 1
+            i += 1
+        else:
+            i += 1
+    return n
+
+
+def lines_inside_literals(lines):
+    """The indexes of the lines that begin inside a string literal: the mesh's
+    `LinesInsideLiterals`, which asks the C# lexer. A `using` line there is the literal's text, not
+    a directive (#10224).
+
+    One known gap: text switched off by `#if` is scanned like code here, while the lexer skips it.
+    It takes an unbalanced quote in such text to make the two disagree."""
+    code = "\n".join(text for text, _ in lines)
+    # Only a raw or a verbatim literal can hold a line of its own; most sources have neither.
+    if not any(opener in code for opener in ('"' * 3, '@"', '@$"')):
+        return frozenset()
+    literals = []
+    _skip_code(code, 0, literals=literals)
+    inside, line, start = set(), 0, 0
+    for begin, end in literals:
+        while line < len(lines) and start <= begin:
+            start += len(lines[line][0]) + 1
+            line += 1
+        while line < len(lines) and start < end:
+            inside.add(line)
+            start += len(lines[line][0]) + 1
+            line += 1
+    return inside
+
+
 def extract_using_statements(lines):
     """`DynamicMeshNodeAttributeGenerator.ExtractUsingStatements`, line for line.
 
     Takes the provenance-carrying lines and returns (the using LINES as written, the remaining code
     lines with their provenance). The rules are the mesh's, including the ones that look odd: the
     block-comment flag runs over the WHOLE concatenation, a `using var` is a statement and stays,
-    and a directive containing `(` stays. Reproducing them rather than writing a better parser is
+    a directive containing `(` stays, and a line inside a string literal is never a directive. Reproducing them rather than writing a better parser is
     the point — a better parser would disagree with what ships.
 
     The prefix/suffix tests run on the `collation_key`, because the mesh's run on a linguistic
@@ -1328,8 +1446,13 @@ def extract_using_statements(lines):
     split wrong in either direction invents a diagnostic or hides one."""
     usings, code = [], []
     in_comment_block = False
-    for pair in lines:
+    inside_literal = lines_inside_literals(lines)
+    for index, pair in enumerate(lines):
         text = pair[0]
+        # Before the comment tracking: a `/*` in a literal opens no comment either.
+        if index in inside_literal:
+            code.append(pair)
+            continue
         trimmed = text.strip()
         key = collation_key(trimmed)
         if key.startswith("/*"):
