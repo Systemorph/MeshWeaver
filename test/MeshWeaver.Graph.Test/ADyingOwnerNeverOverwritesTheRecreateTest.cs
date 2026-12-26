@@ -246,13 +246,6 @@ public class ADyingOwnerNeverOverwritesTheRecreateTest(ITestOutputHelper output)
 
         owner.Post(new SaveMeshNodeRequest(held));
         await StaysRecreated(storage, owner, held, ct);
-
-        await owner.GetWorkspace().GetMeshNodeStream().Update(n => n with { Name = "edited" }).Take(1)
-            .Should().Within(TestTimeouts.Convergence).Emit("the recreate is edited by its owner", cancellationToken: ct);
-        await Observable.Interval(TimeSpan.FromMilliseconds(50)).StartWith(0L)
-            .SelectMany(_ => storage.Read(held.Path, Mesh.JsonSerializerOptions).Take(1))
-            .Where(n => n?.Name == "edited")
-            .Should().Within(TestTimeouts.Convergence).Emit("control: a save of the live node still lands", cancellationToken: ct);
     }
 
     private async Task<(IMessageHub Owner, MeshNode Held)> OwnedNode(string prefix, CancellationToken ct)
@@ -271,11 +264,11 @@ public class ADyingOwnerNeverOverwritesTheRecreateTest(ITestOutputHelper output)
         return (owner!, held);
     }
 
-    private async Task Recreate(IStorageAdapter storage, MeshNode held, CancellationToken ct)
+    private async Task Recreate(IStorageAdapter storage, MeshNode held, CancellationToken ct, long version = 1)
     {
         await storage.Delete(held.Path)
             .Should().Within(TestTimeouts.Convergence).Emit("the row is deleted", cancellationToken: ct);
-        await storage.Write(held with { Name = "recreated", Version = 1, CreatedDate = held.CreatedDate.AddSeconds(1) },
+        await storage.Write(held with { Name = "recreated", Version = version, CreatedDate = held.CreatedDate.AddSeconds(1) },
                 Mesh.JsonSerializerOptions)
             .Should().Within(TestTimeouts.Convergence).Emit("the path is created again", cancellationToken: ct);
     }
@@ -294,5 +287,34 @@ public class ADyingOwnerNeverOverwritesTheRecreateTest(ITestOutputHelper output)
             .SelectMany(_ => storage.Read(held.Path, Mesh.JsonSerializerOptions).Take(1))
             .Where(n => n?.Name != "recreated")
             .Should().NotEmit(3.Seconds(), "the deleted node must never be written back over the recreate");
+        await ALaterEditIsSaved(storage, owner, held.Path, ct);
+    }
+
+    /// <summary>Control: the owner took the recreate over, and its later change goes through the same save queue.</summary>
+    private async Task ALaterEditIsSaved(IStorageAdapter storage, IMessageHub owner, string path, CancellationToken ct)
+    {
+        await owner.GetWorkspace().GetMeshNodeStream().Where(n => n?.Name == "recreated")
+            .Should().Within(TestTimeouts.Convergence).Emit("the owner adopts the recreate", cancellationToken: ct);
+        await owner.GetWorkspace().GetMeshNodeStream().Update(n => n with { Name = "edited" }).Take(1)
+            .Should().Within(TestTimeouts.Convergence).Emit("the recreate is edited by its owner", cancellationToken: ct);
+        await Observable.Interval(TimeSpan.FromMilliseconds(50)).StartWith(0L)
+            .SelectMany(_ => storage.Read(path, Mesh.JsonSerializerOptions).Take(1))
+            .Where(n => n?.Name == "edited")
+            .Should().Within(TestTimeouts.Convergence).Emit("control: a save of the live node still lands", cancellationToken: ct);
+    }
+
+    /// <summary>
+    /// A recreate at the very version the owner wrote last is no echo of that write: after a delete it is
+    /// adopted, and the owner saves again. Taken for the echo, the owner kept serving the deleted node and
+    /// its deletion flag, so no later change was ever stored.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task ARecreateAtTheOwnersLastVersion_IsAdopted_AndLaterEditsAreSaved()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var storage = Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>();
+        var (owner, held) = await OwnedNode("same-version", ct);
+        await Recreate(storage, held, ct, held.Version);
+        await ALaterEditIsSaved(storage, owner, held.Path, ct);
     }
 }
