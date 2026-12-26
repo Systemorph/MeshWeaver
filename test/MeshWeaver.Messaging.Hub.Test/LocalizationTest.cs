@@ -414,6 +414,9 @@ public class LocalizationTest
     [Theory]
     [InlineData("files.collectionUnavailable", 1)]
     [InlineData("files.collectionLoadFailed", 2)]
+    [InlineData("files.collectionLoadFailedPlain", 1)]
+    [InlineData("files.renameFailedPlain", 1)]
+    [InlineData("files.renameCopiedOnly", 1)]
     public void FileBrowserCollectionMessages_ExistInBothLanguagesWithPlaceholders(string key, int placeholders)
     {
         var args = new object?[] { "Pictures", "boom" }.Take(placeholders).ToArray();
