@@ -90,11 +90,14 @@ public class OneReadOneAnswerTest : MonolithMeshTestBase
         var owner = Mesh.GetHostedHub(new Address(NodePath), HostedHubCreation.Never)
             ?? throw new InvalidOperationException(
                 "the node hub that answered the read is the one that would keep listening, and it is not hosted");
-        var fence = owner.GetWorkspace().GetNullableStream(new MeshNodeReference())!
+        var ownNode = owner.GetWorkspace().GetNullableStream(new MeshNodeReference())
+            ?? throw new InvalidOperationException("the owner has no stream for its own node, so nothing could post the fence");
+        var fence = ownNode
             .Where(change => change.Value?.Name == $"v{Changes}")
             .Take(1)
-            .Select(_ => owner.Post(new GetDataResponse(null, 0),
-                o => o.ResponseFor(first).WithTarget(reader.Address))!.Id)
+            .Select(_ => (owner.Post(new GetDataResponse(null, 0),
+                    o => o.ResponseFor(first).WithTarget(reader.Address))
+                ?? throw new InvalidOperationException("the owner refused to post the fence")).Id)
             .Replay(1);
         using var fenceSubscription = fence.Connect();
 
