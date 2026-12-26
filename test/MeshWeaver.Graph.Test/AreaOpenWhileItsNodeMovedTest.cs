@@ -2,6 +2,7 @@ using System;
 using System.Reactive.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
+using Json.Pointer;
 using MeshWeaver.Data;
 using MeshWeaver.Fixture;
 using MeshWeaver.Graph.Configuration;
@@ -65,13 +66,15 @@ public class AreaOpenWhileItsNodeMovedTest(ITestOutputHelper output) : MonolithM
     /// </summary>
     private IObservable<(UiControl Control, string Frame)> Open(string path, string area = FormArea) => Observable.Defer(() =>
         {
-            var stream = GetClient().GetWorkspace()
-                .GetRemoteStream<JsonElement, LayoutAreaReference>(new Address(path), new LayoutAreaReference(area));
-            return stream.GetControlStream(area)
-                .CombineLatest(stream, (control, change) => (Control: control as UiControl, Frame: change.Value.GetRawText()));
+            var client = GetClient();
+            var pointer = JsonPointer.Parse(LayoutAreaReference.GetControlPointer(area));
+            return client.GetWorkspace()
+                .GetRemoteStream<JsonElement, LayoutAreaReference>(new Address(path), new LayoutAreaReference(area))
+                // Both halves come from ONE frame, so the text always belongs to the control beside it.
+                .SelectMany(change => pointer.Evaluate(change.Value)?.Deserialize<UiControl>(client.JsonSerializerOptions) is { } control
+                    ? Observable.Return((Control: control, Frame: change.Value.GetRawText()))
+                    : Observable.Empty<(UiControl Control, string Frame)>());
         })
-        .Where(shown => shown.Control is not null)
-        .Select(shown => (shown.Control!, shown.Frame))
         .RetryWhen(errors => errors.SelectMany(error =>
             AreaErrorClassifier.IsNodeGoneNotFound(error) || AreaErrorClassifier.ShouldRetryArea(error)
                 ? Observable.Timer(TimeSpan.FromMilliseconds(200))
@@ -139,9 +142,11 @@ public class AreaOpenWhileItsNodeMovedTest(ITestOutputHelper output) : MonolithM
         await ShowsTheMovedPage(Open($"{TestPartition}/{a}"), $"{TestPartition}/{b}", ct);
     }
 
-    /// <summary>The first control the area shows, whatever it is.</summary>
+    /// <summary>The first SETTLED answer of the area: a mount, the tombstone's own page, or the not-found
+    /// frame. Anything else (a progress control) is still on its way to one of them.</summary>
     private Task<(UiControl Control, string Frame)> First(string path, System.Threading.CancellationToken ct) =>
-        Open(path).Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
+        Open(path).Where(s => s.Control is LayoutAreaControl or StackControl || AreaFrameClassifier.IsAreaNotFound(s.Control))
+            .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
 
     /// <summary>The tombstone's own page: a container naming where the content went, never a mount. The page
     /// fills in steps, so this waits for the name, or for a control that is not that page.</summary>
