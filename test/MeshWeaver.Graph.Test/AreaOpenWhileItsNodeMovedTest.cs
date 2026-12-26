@@ -56,7 +56,7 @@ public class AreaOpenWhileItsNodeMovedTest(ITestOutputHelper output) : MonolithM
     };
 
     private Task<MeshNode> Create(MeshNode node) =>
-        NodeFactory.CreateNode(node).Should().Within(30.Seconds())
+        NodeFactory.CreateNode(node).Should().Within(TestTimeouts.WriteConvergence)
             .Emit(cancellationToken: TestContext.Current.CancellationToken);
 
     /// <summary>
@@ -85,14 +85,14 @@ public class AreaOpenWhileItsNodeMovedTest(ITestOutputHelper output) : MonolithM
         var frames = Open($"{TestPartition}/{from}").Replay();
         using var open = frames.Connect();
         await frames.Where(f => f.Contains(FormText, StringComparison.Ordinal))
-            .Should().Within(30.Seconds()).Emit(cancellationToken: ct);
+            .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
 
         await Create(Form(to));
-        await NodeFactory.DeleteNode($"{TestPartition}/{from}").Should().Within(30.Seconds()).Emit(cancellationToken: ct);
+        await NodeFactory.DeleteNode($"{TestPartition}/{from}").Should().Within(TestTimeouts.WriteConvergence).Emit(cancellationToken: ct);
         await Create(Tombstone(from, $"{TestPartition}/{to}"));
 
         var settled = await frames.Where(f => Mounts(f, $"{TestPartition}/{to}") || f.Contains(NotFound, StringComparison.Ordinal))
-            .Should().Within(60.Seconds()).Emit(cancellationToken: ct);
+            .Should().Within(TestTimeouts.WriteConvergence).Emit(cancellationToken: ct);
         settled.Should().NotContain(NotFound);
         settled.Should().Contain(FormArea, "the target's SAME area is mounted, not its landing page");
     }
@@ -144,7 +144,7 @@ public class AreaOpenWhileItsNodeMovedTest(ITestOutputHelper output) : MonolithM
             .Where(f => f.Contains(nameof(LayoutAreaControl), StringComparison.Ordinal)
                         || f.Contains("has moved", StringComparison.Ordinal)
                         || f.Contains(NotFound, StringComparison.Ordinal))
-            .Should().Within(30.Seconds()).Emit(cancellationToken: ct);
+            .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
         frame.Should().NotContain(NotFound);
         return frame;
     }
@@ -159,7 +159,7 @@ public class AreaOpenWhileItsNodeMovedTest(ITestOutputHelper output) : MonolithM
         await Create(Tombstone(from, $"{TestPartition}/{to}"));
         var frame = await Open($"{TestPartition}/{from}", MeshNodeLayoutAreas.OverviewArea)
             .Where(f => f.Contains($"{TestPartition}/{to}", StringComparison.Ordinal))
-            .Should().Within(30.Seconds()).Emit(cancellationToken: ct);
+            .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
         frame.Should().NotContain(nameof(LayoutAreaControl));
     }
 }
