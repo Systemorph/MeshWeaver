@@ -509,6 +509,89 @@ public class PluginGateRunnerTest(ITestOutputHelper output)
         }
     }
 
+    private const string BulkWriteTestsArea =
+        """
+        using System;
+        using System.Linq;
+        using System.Reactive.Linq;
+        using MeshWeaver.Layout;
+        using MeshWeaver.Layout.Composition;
+        using MeshWeaver.Mesh;
+        using MeshWeaver.Mesh.Security;
+        using MeshWeaver.Mesh.Services;
+        using MeshWeaver.Messaging;
+        using Microsoft.Extensions.DependencyInjection;
+
+        public static class ThingTestsArea
+        {
+            private const int Rows = 2000;
+
+            public static IObservable<UiControl?> Tests(LayoutAreaHost host, RenderingContext _)
+            {
+                var services = host.Hub.ServiceProvider;
+                var access = services.GetRequiredService<AccessService>();
+                var mesh = services.GetRequiredService<IMeshService>();
+                var storage = services.GetRequiredService<IStorageAdapter>();
+                var space = "Bulk" + Guid.NewGuid().ToString("N")[..8];
+                var rows = Enumerable.Range(0, Rows)
+                    .Select(i => new MeshNode($"row{i}", $"{space}/Part{i % 20}") { Name = $"row {i}", NodeType = "Markdown", Content = "bulk" })
+                    .ToList();
+                var watch = new System.Diagnostics.Stopwatch();
+                return access.RunAsSystem(() => mesh.CreateNode(new MeshNode(space) { Name = space, NodeType = "Space", State = MeshNodeState.Active }))
+                    .Take(1)
+                    .SelectMany(_ => access.RunAsSystem(() => mesh.CreateNode(new MeshNode("page", space) { Name = "Page", NodeType = "Markdown", Content = "page" })).Take(1))
+                    .SelectMany(_ => access.RunAsSystem(() => mesh.CreateOrUpdateNode(new MeshNode("bulk-user_Access", $"{space}/_Access")
+                    {
+                        Name = "bulk-user Access",
+                        NodeType = "AccessAssignment",
+                        MainNode = space,
+                        Content = new AccessAssignment { AccessObject = "bulk-user", DisplayName = "bulk-user", Roles = [new RoleAssignment { Role = "Admin" }] },
+                    })).Take(1))
+                    .Do(_ => watch.Start())
+                    .SelectMany(_ => access.RunAsSystem(() => storage.WriteMany(rows, host.Hub.JsonSerializerOptions)).Take(1))
+                    .Select(written => written.Count == Rows
+                        ? $"✅ pass ({written.Count} rows, {watch.ElapsedMilliseconds} ms)"
+                        : $"❌ {written.Count} of {Rows} rows")
+                    .Timeout(TimeSpan.FromSeconds(45))
+                    .Catch((Exception ex) => Observable.Return($"❌ {ex.GetType().Name}: {ex.Message}"))
+                    .Select(result => (UiControl?)Controls.Markdown(
+                        $"### Bulk tests\n\n| Test | Result |\n|---|---|\n| WriteMany into a fresh space | {result} |\n"));
+            }
+        }
+        """;
+
+    /// <summary>
+    /// A bulk <c>IStorageAdapter.WriteMany</c> as System into a space created a moment earlier, issued
+    /// from a live Tests area on the gate's own mesh, completes (MeshWeaver.Plugins#8750: the live
+    /// DeleteSpace probe once stalled in exactly this step). 2,000 rows, the size first reported.
+    /// </summary>
+    [Fact(Timeout = 300_000)]
+    public async Task ABulkWriteFromALiveTestsArea_CompletesOnTheGateMesh()
+    {
+        var repo = CreateRepo(root =>
+        {
+            WriteFile(root, "Widget/index.json", WidgetIndexJson);
+            WriteFile(root, "Widget/Thing.json", ThingNodeTypeJson);
+            WriteFile(root, "Widget/Thing/Source/Thing.cs", ThingSource);
+            WriteFile(root, "Widget/Thing/Test/ThingTestsArea.cs", BulkWriteTestsArea);
+        });
+        try
+        {
+            var (report, log) = await RunGate(repo, TestContext.Current.CancellationToken);
+
+            report.FatalError.Should().BeNull();
+            var thing = report.Packages.Single(p => p.Id == "Widget").NodeTypes.Single();
+            thing.Compile.Should().Be(CheckOutcome.Passed, $"detail: {thing.CompileDetail}; log:\n{log}");
+            output.WriteLine($"bulk write: {thing.TestsDetail}");
+            thing.Tests.Should().Be(CheckOutcome.Passed,
+                $"the bulk write must complete on the gate mesh; detail: {thing.TestsDetail}");
+        }
+        finally
+        {
+            TryDelete(repo);
+        }
+    }
+
     private async Task<(GateReport Report, string Log)> RunGate(string repo, CancellationToken cancellationToken)
     {
         var log = new StringWriter();
