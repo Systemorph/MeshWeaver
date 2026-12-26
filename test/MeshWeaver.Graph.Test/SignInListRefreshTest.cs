@@ -122,6 +122,23 @@ public class SignInListRefreshTest(ITestOutputHelper output) : MonolithMeshTestB
         (await ProfileAsync(user, u => !u.SharedPaths.SequenceEqual(["Earlier"]), ct)).SharedPaths.Should().Equal("Acme");
     }
 
+    /// <summary>A refusal is asked again; a fault that asking again cannot change is not, so the line moves on.</summary>
+    [Fact]
+    public async Task AFaultThatCannotChange_IsNotAskedAgain()
+    {
+        async Task<int> Asked(Exception fault)
+        {
+            var asked = 0;
+            await RefreshSpacePathsLogonAction.Complete(() => { asked++; return Observable.Throw<Unit>(fault); }, [TimeSpan.Zero, TimeSpan.Zero])
+                .Materialize().LastAsync().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+            return asked;
+        }
+
+        (await Asked(new InvalidOperationException("no slot"))).Should().Be(3);
+        (await Asked(new UnauthorizedAccessException())).Should().Be(1);
+        (await Asked(new ArgumentException("a malformed query"))).Should().Be(1);
+    }
+
     /// <summary>The turns themselves, on a virtual clock.</summary>
     [Fact]
     public void ARefreshThatGetsNoTurn_IsAWarning_AndTheOthersGoOn()

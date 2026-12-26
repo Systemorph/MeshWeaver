@@ -100,11 +100,18 @@ public sealed class RefreshSpacePathsLogonAction : ILogonAction
             .SelectMany(outcome => runner.CommitLater(this, outcome, context));
     }
 
-    /// <summary>Asks again, after each delay in turn, until there is an answer; then the last fault stands.</summary>
+    /// <summary>
+    /// Asks again, after each delay in turn, until there is an answer; then the last fault stands. A fault that asking
+    /// again cannot change ends the turn at once, so nobody behind it waits for it. The storage layer's refusal has a
+    /// type this assembly does not know, so what is named here is the certain kind, and everything else is asked again.
+    /// </summary>
     internal static IObservable<T> Complete<T>(Func<IObservable<T>> read, IReadOnlyList<TimeSpan> delays, int asked = 0) =>
-        Observable.Defer(read).Catch<T, Exception>(ex => asked >= delays.Count
+        Observable.Defer(read).Catch<T, Exception>(ex => asked >= delays.Count || IsCertain(ex)
             ? Observable.Throw<T>(ex)
             : Observable.Timer(delays[asked]).SelectMany(_ => Complete(read, delays, asked + 1)));
+
+    private static bool IsCertain(Exception fault) =>
+        fault is ArgumentException or FormatException or NotSupportedException or UnauthorizedAccessException;
 
     private static IObservable<IReadOnlyCollection<MeshNode>> Initial(IMeshService mesh, string query) =>
         mesh.Query<MeshNode>(MeshQueryRequest.FromQuery(query))

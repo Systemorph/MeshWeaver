@@ -97,9 +97,11 @@ public sealed class SignInRefreshQueue : IDisposable
                 ex =>
                 {
                     // The type only: the text of a refused or stalled query names the person it was asked for.
+                    // The whole fault is on the Debug line.
                     _logger?.LogWarning(
                         "Sign-in refresh: the home page lists of {User} were not refreshed ({Fault}); the previous lists stay until the next sign-in",
                         entry.User, ex.GetType().Name);
+                    _logger?.LogDebug(ex, "Sign-in refresh: the fault behind the warning for {User}", entry.User);
                     Done();
                 },
                 Done);
