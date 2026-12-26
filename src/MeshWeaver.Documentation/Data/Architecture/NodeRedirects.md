@@ -51,6 +51,7 @@ This is the design decision that matters most, and it is deliberately **not** un
 | GUI navigation (browser URL → page) | **Yes** | The whole point. Implemented in `IPathResolver.ResolveNavigationPath`, alongside the legacy `/User/{id}` home rewrite that already lives there. |
 | Agent navigation (`navigate_to`) | **Yes** | It goes through the same `ResolveNavigationPath`, so it inherits the behaviour rather than reimplementing it. |
 | Markdown links, search-result clicks, menus | **Yes, transitively** | They all produce a URL, and the URL is what navigates. No search-specific or link-specific code exists — nor should it. |
+| A view already open on the old address (an embed, a dialog) | **Yes, by its area** | It never navigates. The tombstone answers any area it does not serve itself with the same area of the target, mounted by the viewer under their own rights. See below. |
 | Message routing (`ResolvePath` / `ResolveRoute`) | **No** | See below. |
 | Node reads (`GetMeshNodeStream`, `IMeshService.Query`) | **No** | See below. |
 | Writes, `MoveNodeRequest`, `DeleteNodeRequest` | **No** | A write must land where the caller addressed it, full stop. |
@@ -59,6 +60,8 @@ This is the design decision that matters most, and it is deliberately **not** un
 **Why routing and reads stay literal.** `RoutingServiceBase.RouteMessage` carries a large banner forbidding any fallback from a requested address to an ancestor, because every "small" exception has caused silent data corruption: copy operations that skip writes thinking the target exists, reads that hand back ancestor data as if it were the requested node. A redirect that fired on reads would be exactly that bug with a nicer name — `GetMeshNodeStream("Old/X")` would answer with `New/X`, and a caller that then wrote through the same handle would write to a node it never named. Browsing is the one surface where "take me where this went" is unambiguously what the caller meant, so it is the one surface that follows.
 
 The practical consequence is worth stating plainly: an **agent** or an **MCP client** that `get`s the old path gets an honest "not found" plus the tombstone node itself, whose content names the destination. It does not silently receive different content than it asked for.
+
+**Views that were open while the node moved.** A chat reply that embeds a node's area stays bound to the old address; when the node moves, the hub there restarts as the tombstone. The tombstone serves only its own page, so the open view used to read *"This section could not be displayed"*, for a move that had succeeded. The tombstone now renders `LayoutAreaControl(target, same area)` for every area it has no view for. The control is mounted by the viewer's own client, so the target's access rules decide what they see. It names the END of the redirect chain, so tombstones never mount each other; a chain that loops or is too long shows the "this moved" page instead. A target that does not exist yet is mounted at its own address, because it may be written after the tombstone. While an address holds no node, a view shows that nothing is there, and the web portal's view opens again when a node is created at it. That also covers the moment between the move and the tombstone, in which the old address is empty.
 
 ## Chains, loops and the hop cap
 

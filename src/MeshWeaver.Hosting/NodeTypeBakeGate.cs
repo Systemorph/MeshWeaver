@@ -390,6 +390,12 @@ public sealed class NodeTypeBakeGateState : IMeshAdmissionAuthority
     /// </returns>
     public bool MarkOutcome(PreWarmOutcome outcome)
     {
+        // Within one sweep a type is measured once, so an entry already standing for it was made by an
+        // attempt a store fault cut short (#7066) and this outcome replaces it. A regression is not in
+        // this list: it holds readiness, so only a usable build takes it back (just below).
+        foreach (var earlier in new[] { errored, withoutBaseline, unevaluated, contentBroken, retired })
+            earlier.TryRemove(outcome.TypePath, out _);
+
         if (outcome.ReachedUsableBuild)
         {
             // 🚨 #7066 review — a LATER measurement of the same type on the same image. Within one

@@ -21,6 +21,12 @@ src/MeshWeaver.Blazor/wwwroot/ and owed 14 portal-host suites, four 22-minute Bl
     that project's compiled closure: only the owner itself, its sibling `<owner>.Test`, and an
     entry that LINKS it or DECLARES it as an input. A caller without that helper keeps the plain
     closure rule (the loud direction).
+
+A LINKED FILE IS NOT ITS WHOLE PROJECT (MeshWeaver.Plugins#8811). `<Compile Include="../X/F.cs"/>`
+reads one file, which is matched below as a linked read; the caller's `graph_of` also turns it into an
+edge to all of X, because its versions need that. A caller whose project-closure.py has a
+`selection_graph` answers the closure without the link edges that match already covers. It may only
+REMOVE edges from `graph_of`: a missing, failing or differently shaped answer keeps `graph_of`.
 """
 import argparse
 import importlib.util
@@ -83,6 +89,21 @@ def linked_pattern(root, project, raw):
     return (base.rstrip("/") + "/" if base not in ("", ".") else "") + rest
 
 
+def selection_graph(projects, root, graph):
+    """The caller's narrower graph for choosing suites, or `graph` whenever it is not plainly that."""
+    hook = getattr(projects, "selection_graph", None)
+    if not callable(hook):
+        return graph
+    try:
+        got = hook(root)
+        if (isinstance(got, dict) and set(got) == set(graph)
+                and all(isinstance(refs, (set, frozenset)) and refs <= set(graph[p]) for p, refs in got.items())):
+            return got
+    except Exception:  # noqa: BLE001 — the fallback IS the handling
+        pass
+    return graph
+
+
 def select(root, policy, files):
     if not isinstance(policy, list) or not policy:
         raise ValueError("project policy must be a nonempty list")
@@ -107,7 +128,7 @@ def select(root, policy, files):
     try:
         scope = load(Path(__file__).with_name("node-repo-scope.py"), "node_scope")
         projects = load(root / scope.PROJECTS, "caller_projects")
-        graph = projects.graph_of(root)
+        graph = selection_graph(projects, root, projects.graph_of(root))
     except (OSError, AttributeError, ValueError, ImportError, SyntaxError):
         return answer(policy, "project graph unavailable — full validation")
     shipped_of = getattr(projects, "platform_shipped", None)
@@ -290,6 +311,23 @@ def forward(seed, graph): return {seed} | graph.get(seed, set())
             assert got["count"] == 2, (failing, got)  # a failing / malformed hook ⇒ full
         (root / scope.PROJECTS).write_text(graph_src + "def msbuild_scope(root, path):\n    return set()\n")
         assert select(root, policy, [cluster])["count"] == 2  # an EMPTY answer is not a narrowing
+        # The caller's `selection_graph` (MeshWeaver.Plugins#8811): Alpha links one file of Shared.
+        # NEGATIVE CONTROL: without the hook the whole of Shared reaches Alpha.
+        (root / scope.PROJECTS).write_text(graph_src)
+        project.write_text('<Project><Compile Include="../Acme.Shared/Thing.cs" /></Project>')
+        assert select(root, policy, ["src/Acme.Shared/Other.cs"])["build"] == [a["project"]]
+        narrow = "{'src/Acme.Alpha': set(), 'src/Acme.Shared': set(), 'src/Acme.Beta': set()}"
+        (root / scope.PROJECTS).write_text(graph_src + f"def selection_graph(root): return {narrow}\n")
+        assert select(root, policy, ["src/Acme.Shared/Other.cs"])["count"] == 0
+        assert select(root, policy, ["src/Acme.Shared/Thing.cs"])["build"] == [a["project"]]  # the linked file itself
+        assert select(root, policy, ["src/Directory.Build.props"])["count"] == 2  # full stays full
+        for failing in ("raise RuntimeError('x')", "return None", "return {}", "return {'src/Acme.Alpha': set()}",
+                        "return {'src/Acme.Alpha': [], 'src/Acme.Shared': set(), 'src/Acme.Beta': set()}",
+                        "return {'src/Acme.Alpha': {'src/Acme.Beta'}, 'src/Acme.Shared': set(), 'src/Acme.Beta': set()}",
+                        "return {'src/Acme.Alpha': None, 'src/Acme.Shared': set(), 'src/Acme.Beta': set()}"):
+            (root / scope.PROJECTS).write_text(graph_src + f"def selection_graph(root):\n    {failing}\n")
+            got = select(root, policy, ["src/Acme.Shared/Other.cs"])  # must RETURN, with `graph_of`'s answer
+            assert got["build"] == [a["project"]], (failing, got)
         (root / scope.PROJECTS).write_text(graph_src)
         project.write_text('<Project><Content Include="../../Alpha/**" /></Project>')
         for bad in [[], [a, a], [{**a, "project": "src/Missing/Missing.csproj"}]]:
@@ -309,7 +347,7 @@ def forward(seed, graph): return {seed} | graph.get(seed, set())
         assert fallback.select(root, policy, ["Alpha/Lesson.md"])["count"] == 2
         (isolated / "node-repo-scope.py").write_text("this is invalid Python !")
         assert fallback.select(root, policy, ["Alpha/Lesson.md"])["count"] == 2
-    print("compiled project scope: 45 assertions passed")
+    print("compiled project scope: 56 assertions passed")
 
 
 def main():

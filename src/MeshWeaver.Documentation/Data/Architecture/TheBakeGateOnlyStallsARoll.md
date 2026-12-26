@@ -299,6 +299,8 @@ Warning that says the fault is not final. A re-run puts a strict pod back to `Ru
 still not ready, and now names its progress again. A pod whose fault already granted readiness
 stays in rotation through the re-run: an image that has served here, or `AllowUnprovenBake`. A
 completed re-run supersedes the fault, so the gate lands on `Complete` and readiness follows.
+What the re-run measures about a type also replaces what the faulted attempt said about it, so the
+health detail never names a type the re-run has built.
 The served-build witness is offered again on each re-run, because the first offer was discarded
 when the fault refused the pod. The bake barrier that boot flows sequence on (#1114) is held while
 a timed re-run is pending, and released once only the signal can trigger one.

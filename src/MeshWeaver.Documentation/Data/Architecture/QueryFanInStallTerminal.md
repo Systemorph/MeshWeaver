@@ -559,8 +559,9 @@ the 15 s Initial bound:
 - `StorageAdapterMeshQueryProvider` on `namespace:Admin scope:descendants nodeType:Thread
   sort:LastModified-desc limit:500 select:…`.
 
-Routing (`PathResolutionService`) gates on every provider's Initial, so a stall here is also a
-routing stall.
+Routing (`PathResolutionService`) waits for every provider that may hold a deeper node than the ones
+already found, so a stall here can also be a routing stall
+([Partition Storage Routing](/Doc/Architecture/PartitionStorageRouting) says which providers that is).
 
 The second query is the thread supervisor's sweep (MeshWeaver.Plugins `ThreadSupervisor.Scan`): it
 reads the newest threads mesh-wide with `partitions:all`, and separately under `Admin`, which
