@@ -65,8 +65,8 @@ create.
 
 ### A store lost MID-BATCH is the same ghost, and it is rolled back too (#9910)
 
-"Phase 6 is ONE ordered `WriteMany`" is one call, not one transaction. PostgreSQL commits a batch per
-subtree lane and per table, so a connection lost in a later part leaves the earlier rows durable. No
+"Phase 6 is ONE ordered `WriteMany`" is one call, not one transaction (see the end of the next section),
+so a connection lost in a later part leaves the earlier rows durable. No
 handler has run for **any** of them, and the caller's natural next step made that permanent: the
 retry skips every path that already exists, answers success, and their handlers never run.
 
@@ -77,10 +77,53 @@ nothing remains, the answer is `Unavailable`: the same request can be retried. I
 for a person to check, it is `Unknown`, because a retry would skip that row. A batch the storage only
 partly accepted is rolled back the same way and stays `Unknown`: declining is not an outage.
 
-**What it cannot do.** If the store is still away when the probe runs, nothing can be read or removed.
-The answer then stays *"an UNKNOWN subset may already be durable"*, and rows that did land keep their
-missing handlers until somebody deletes and re-creates them. Writes are also never retried
-automatically: only reads are, because a write whose answer was lost may have been applied.
+### A write whose answer was lost is settled, not guessed (#9926)
+
+When the connection drops while the store is writing, nobody knows whether that write was stored. A
+read-back that finds the row proves it was. A read-back that finds nothing proves **nothing**: the store
+may still commit the statement. A row that lands after the caller was answered was the ghost again: its
+handlers never ran, and every retry skipped it as "already exists".
+
+The caller is therefore told that there is no result yet (`Unavailable`), and every node the batch
+attempted is recorded in the `PendingWriteLedger`
+([Store Unreachable Is Not a Refusal](../StoreUnreachableIsNotARefusal)). Each record also carries the
+creation stamp of the lost attempt. When the store answers again, the recovery settles the nodes one after
+the other, in caller order:
+
+| The re-issued create finds | It means | Verdict |
+|---|---|---|
+| no row | the write was never stored | `Landed`: created now, handlers included |
+| a row with this attempt's stamp | the write WAS stored | `Completed`: its handlers run now, on the row as it is |
+| any other row | another writer created it | `AlreadyPresent`: left alone |
+
+- **The re-issue comes before the read.** It is an insert, so PostgreSQL lets it wait for an earlier insert
+  of the same key and decides it after that one has committed or gone. A read could look too early.
+- **The answer waits for the records.** The caller is answered once every node is in the ledger, and in the
+  journal when one is configured, so an immediate retry finds all of them.
+- **No step is waited for without end.** Post-creation steps that do not finish within the request budget
+  are reported as `Dropped` and keep running; the row is kept.
+- **The caller may send the same request again at once.** The new request first waits for a settlement
+  that is already running for one of its paths. It then takes the open records over (`Superseded`) and gives
+  back those it does not write, so a node's handlers run once, whoever settles it. The node ids are the
+  same, so nothing is duplicated.
+- **The log answers the question.** After `STORE UNREACHABLE`, one line
+  `[PendingWrite] SETTLED a batch of N` says how many nodes were created, completed, already present or
+  dropped.
+
+**What it cannot do.**
+
+- A record lives for the process unless `Mesh:PendingWrites:JournalDirectory` is set. A replica that stops
+  before the store answers loses it.
+- A creation date the caller carried (an import) is the same on every attempt. Such a row cannot be
+  recognised as this attempt's, and is reported as `AlreadyPresent`.
+- A second refusal is reported as `Dropped` and is not tried again.
+- A retry that reaches another replica does not see the record. If it overlaps with the settlement, a
+  node's handlers can run twice, as with any two bulk creates of the same path.
+
+**A batch is still many transactions.** `WriteMany` reaches PostgreSQL node by node, because
+`MonotonicWriteGuardStorageAdapter` and `VersionWritingStorageAdapter` do not override it and the
+interface's default writes one node after the other. So at most ONE node of a batch has an unknown
+outcome: the ones before it are durable, and the ones after it were never sent.
 
 ## The stop is a FAULT, not a `Take(1)` — measured
 
