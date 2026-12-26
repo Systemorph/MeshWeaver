@@ -209,6 +209,22 @@ Five properties keep the lane honest:
 Pinned by `HeldNodeTypeBundleRetryTest` and
 `RegistryUpdateReconcilerTest.ABroadcastForAModulelessPackage_RetriesItsHeldNodeTypes`.
 
+**A miss another replica resolved is asked about once more** (2026-12-26, #9874). The NodeType
+records are shared by every replica, but `bundle_adoption` reports a ledger that belongs to one
+process. When one replica adopts a bundle, the hold lifts for all of them, so the others had no held
+type left to retry for and kept naming their old miss until they restarted. Each pass therefore also
+looks at the packages this process adopted only in part, or whose bytes never arrived here (a failed
+download or a 404 at boot, #10306). If all NodeType records of such a package are
+settled (`NodeTypeLiveRecordCensus.SettledPartitions`: none held, none keyed to another framework,
+none untyped), it runs the same adoption once more. For a build the records already name, the adoption
+answers "already served" and writes nothing, and the miss is replaced. A type the bundle really does
+not cover stays a miss.
+
+The retry is bounded to one per state of the package's records: it runs again only when one of them
+names another build, or when the transfer failed (one request per pass, no further database read). The decision reads only the census and the ledger,
+both in memory, so a pass with nothing due reads neither the database nor the index. Pinned by
+`AMissAnotherReplicaResolvedTest`.
+
 **A held type asks for the SEALED bake first** (2026-11-30). On the registry's own framework
 identity, the ordinary bundle route serves the registry's OWN build of each NodeType: no source
 fingerprint, labelled with the module version the registry built it at. A `StaleAdopted` hold lifts
