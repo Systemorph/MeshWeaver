@@ -1323,12 +1323,14 @@ public static class MeshExtensions
                     if (judged is null)
                         return Observable.Return(refused with
                         {
+                            Verdict = PendingWriteVerdict.Dropped,
                             Detail = $"{refused.Detail} The first attempt had been stored; it is kept, and its "
                                      + "post-creation steps did not run.",
                         });
                     if (judged is true)
                         return Observable.Return(refused with
                         {
+                            Verdict = PendingWriteVerdict.Dropped,
                             Detail = $"{refused.Detail} The first attempt had been stored; its post-creation steps did not run. {Keep(null)}",
                         });
                     // Who decides about the row: 0 nobody yet, 1 the steps, 2 the elapsed budget. The two
