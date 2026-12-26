@@ -311,6 +311,41 @@ public class StoreRecoveryRerunTest
         gate.ReadinessGranted.Should().BeTrue();
     }
 
+    /// <summary>
+    /// The health detail names each type by its LATEST measurement on this pod. The lists that hold no
+    /// readiness were only ever added to, so a type the faulted attempt filed there stayed named after
+    /// the re-run had built it, and stood in two lists after the re-run had judged it differently.
+    /// </summary>
+    /// <param name="first">What the faulted attempt said about the type.</param>
+    /// <param name="hadABuild">Whether the type had a working build to regress from.</param>
+    [Theory]
+    [InlineData(PreWarmStatus.CompileError, true)]
+    [InlineData(PreWarmStatus.CompileError, false)]
+    [InlineData(PreWarmStatus.TimedOut, true)]
+    [InlineData(PreWarmStatus.NoSources, true)]
+    [InlineData(PreWarmStatus.Retired, true)]
+    public void AReRunsOutcome_ReplacesWhatTheFaultedAttemptSaidOfTheSameType(PreWarmStatus first, bool hadABuild)
+    {
+        var gate = new NodeTypeBakeGateState { GatesReadiness = true, PackageFailuresRefuseReadiness = false };
+        gate.MarkRunning("enumerating dynamic NodeTypes");
+        foreach (var type in new[] { "Crm/Rebuilt", "Crm/StillBroken" })
+            gate.MarkOutcome(new PreWarmOutcome(type, first, "the first attempt") { HasRegressionBaseline = hadABuild });
+        gate.MarkFaulted("transient store fault — re-runs when the store answers again");
+        gate.Detail.Should().Contain("Crm/Rebuilt", "precondition — the faulted attempt named it");
+        gate.MarkRerunning("re-running the NodeType sweep (re-run 1)");
+
+        gate.MarkOutcome(new PreWarmOutcome("Crm/Rebuilt", PreWarmStatus.Compiled));
+        gate.MarkOutcome(new PreWarmOutcome("Crm/StillBroken", PreWarmStatus.CompileError, "the re-run"));
+        gate.MarkComplete("baked");
+
+        gate.Detail.Should().NotContain("Crm/Rebuilt", "the re-run built it on this pod");
+        gate.Detail.Split("Crm/StillBroken").Length.Should().Be(2,
+            $"the re-run's verdict stands alone, once, and is not dropped: {gate.Detail}");
+        gate.Errored["Crm/StillBroken"].Should().Contain("the re-run");
+        gate.ErrorTypes.Keys.Should().Equal("Crm/StillBroken");
+        gate.ReadinessGranted.Should().BeTrue();
+    }
+
     /// <summary>A Watch arriving after Dispose starts nothing that could outlive the service.</summary>
     [Fact]
     public void AWatchAfterDispose_StartsNothing()
