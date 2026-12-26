@@ -188,4 +188,133 @@ public class ADyingOwnerNeverOverwritesTheRecreateTest(ITestOutputHelper output)
             "the adoption was asked for before the delete; the node it adopted is the deleted one, so "
             + "landing it must never clear the deletion mark");
     }
+
+    /// <summary>
+    /// 🚨 <b>A save already in the owner's inbox when the node is deleted never lands on the recreate.</b>
+    /// The persistence sampler posts the owner's state to the owner itself. When the delete and a recreate
+    /// both commit before that post is handled, the delete has dropped the "already durable" mark and the
+    /// recreate has superseded the tombstone, so neither stopped the save: it wrote the deleted node back,
+    /// at its higher version. Seen as
+    /// <c>ADownloadHeldAcrossUninstallAndReinstall_DoesNotLandOnTheNewInstall</c>: the re-installed record
+    /// became the uninstalled one again, and a download planned against the old install landed on it.
+    /// Deterministic: the owner's turn is parked while the save, the delete and the recreate are issued.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task ASaveQueuedBeforeTheDelete_NeverOverwritesTheRecreate()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var storage = Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>();
+        var (owner, held) = await OwnedNode("queued-save", ct);
+
+        owner.InvokeAsync(() =>
+        {
+            Volatile.Write(ref ownerParked, 1);
+            SpinWait.SpinUntil(() => Volatile.Read(ref releaseOwner) == 1, TestTimeouts.Convergence);
+        });
+        try
+        {
+            await Observable.Interval(TimeSpan.FromMilliseconds(10)).StartWith(0L)
+                .Where(_ => Volatile.Read(ref ownerParked) == 1)
+                .Should().Within(TestTimeouts.Convergence).Emit("the owner's turn is parked", cancellationToken: ct);
+            owner.Post(new SaveMeshNodeRequest(held)).Should().NotBeNull("the sampler's own post, queued behind the parked turn");
+            await Recreate(storage, held, ct);
+        }
+        finally
+        {
+            Volatile.Write(ref releaseOwner, 1);
+        }
+
+        await StaysRecreated(storage, owner, held, ct);
+    }
+
+    /// <summary>
+    /// The same save handled only after the owner ADOPTED the recreate: the deletion flag is cleared by then,
+    /// and the state is still the deleted node's. Control: the owner's own later change of the recreate is saved.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task ASaveOfTheDeletedNode_HandledAfterTheRecreateIsAdopted_IsDropped()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var storage = Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>();
+        var (owner, held) = await OwnedNode("late-save", ct);
+        await Recreate(storage, held, ct);
+        await owner.GetWorkspace().GetMeshNodeStream().Where(n => n?.Name == "recreated")
+            .Should().Within(TestTimeouts.Convergence).Emit("the owner adopts the recreate", cancellationToken: ct);
+        var cache = owner.ServiceProvider.GetRequiredService<MeshDataSourceExtensions.OwnNodeCache>();
+        await Observable.Interval(TimeSpan.FromMilliseconds(10)).StartWith(0L).Where(_ => !cache.IsDeleted)
+            .Should().Within(TestTimeouts.Convergence).Emit("the premise: the deletion flag is cleared", cancellationToken: ct);
+
+        owner.Post(new SaveMeshNodeRequest(held));
+        await StaysRecreated(storage, owner, held, ct);
+    }
+
+    private async Task<(IMessageHub Owner, MeshNode Held)> OwnedNode(string prefix, CancellationToken ct)
+    {
+        var id = $"{prefix}-{Guid.NewGuid().ToString("N")[..8]}";
+        var path = $"{TestPartition}/{id}";
+        await NodeFactory.CreateNode(new MeshNode(id, TestPartition) { Name = "original", NodeType = "Markdown" })
+            .Should().Within(TestTimeouts.Convergence).Emit("the node exists first", cancellationToken: ct);
+        await Mesh.GetWorkspace().GetMeshNodeStream(path).Update(n => n with { Name = "revised" }).Take(1)
+            .Should().Within(TestTimeouts.Convergence).Emit("a revision puts the node above version 1", cancellationToken: ct);
+        var owner = Mesh.GetHostedHub(new Address(path), HostedHubCreation.Never);
+        owner.Should().NotBeNull("writing the node activated its owner");
+        var held = await owner!.GetWorkspace().GetMeshNodeStream().Where(n => n?.Name == "revised")
+            .Should().Within(TestTimeouts.Convergence).Emit("the owner holds the revision", cancellationToken: ct);
+        held.Version.Should().BeGreaterThan(1, "the premise: the version guard alone would let this save over a recreate");
+        return (owner!, held);
+    }
+
+    private async Task Recreate(IStorageAdapter storage, MeshNode held, CancellationToken ct, long version = 1)
+    {
+        await storage.Delete(held.Path)
+            .Should().Within(TestTimeouts.Convergence).Emit("the row is deleted", cancellationToken: ct);
+        await storage.Write(held with { Name = "recreated", Version = version, CreatedDate = held.CreatedDate.AddSeconds(1) },
+                Mesh.JsonSerializerOptions)
+            .Should().Within(TestTimeouts.Convergence).Emit("the path is created again", cancellationToken: ct);
+    }
+
+    private async Task StaysRecreated(IStorageAdapter storage, IMessageHub owner, MeshNode held, CancellationToken ct)
+    {
+        // A turn queued behind the save: once it ran, the save was handled; its write is then in the queue.
+        var handled = new AsyncSubject<Unit>();
+        owner.InvokeAsync(() =>
+        {
+            handled.OnNext(Unit.Default);
+            handled.OnCompleted();
+        });
+        await handled.Should().Within(TestTimeouts.Convergence).Emit("the save was handled", cancellationToken: ct);
+        await Observable.Interval(TimeSpan.FromMilliseconds(50))
+            .SelectMany(_ => storage.Read(held.Path, Mesh.JsonSerializerOptions).Take(1))
+            .Where(n => n?.Name != "recreated")
+            .Should().NotEmit(3.Seconds(), "the deleted node must never be written back over the recreate");
+        await ALaterEditIsSaved(storage, owner, held.Path, ct);
+    }
+
+    /// <summary>Control: the owner took the recreate over, and its later change goes through the same save queue.</summary>
+    private async Task ALaterEditIsSaved(IStorageAdapter storage, IMessageHub owner, string path, CancellationToken ct)
+    {
+        await owner.GetWorkspace().GetMeshNodeStream().Where(n => n?.Name == "recreated")
+            .Should().Within(TestTimeouts.Convergence).Emit("the owner adopts the recreate", cancellationToken: ct);
+        await owner.GetWorkspace().GetMeshNodeStream().Update(n => n with { Name = "edited" }).Take(1)
+            .Should().Within(TestTimeouts.Convergence).Emit("the recreate is edited by its owner", cancellationToken: ct);
+        await Observable.Interval(TimeSpan.FromMilliseconds(50)).StartWith(0L)
+            .SelectMany(_ => storage.Read(path, Mesh.JsonSerializerOptions).Take(1))
+            .Where(n => n?.Name == "edited")
+            .Should().Within(TestTimeouts.Convergence).Emit("control: a save of the live node still lands", cancellationToken: ct);
+    }
+
+    /// <summary>
+    /// A recreate at the very version the owner wrote last is no echo of that write: after a delete it is
+    /// adopted, and the owner saves again. Taken for the echo, the owner kept serving the deleted node and
+    /// its deletion flag, so no later change was ever stored.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task ARecreateAtTheOwnersLastVersion_IsAdopted_AndLaterEditsAreSaved()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var storage = Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>();
+        var (owner, held) = await OwnedNode("same-version", ct);
+        await Recreate(storage, held, ct, held.Version);
+        await ALaterEditIsSaved(storage, owner, held.Path, ct);
+    }
 }
