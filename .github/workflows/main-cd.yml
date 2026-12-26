@@ -1005,7 +1005,7 @@ jobs:
         if: steps.target.outputs.reason == 'push' && vars.CD_BATCH_WINDOW_MINUTES != ''
         run: |
           set -uo pipefail
-          newest=$(az acr repository show-tags -n meshweaver --repository memex-portal-ai \
+          newest=$(python3 .github/scripts/az_read.py acr repository show-tags -n meshweaver --repository memex-portal-ai \
             --orderby time_desc --detail --top 20 \
             --query "[?name && contains(name, 'ci.')] | [0].lastUpdateTime" -o tsv || true)
           # Fail-open must survive EVERY failure shape, including a timestamp `date -d` cannot
@@ -1282,7 +1282,7 @@ jobs:
           found=""
           unreadable=""
           for repo in memex-portal-ai memex-migration mw-plugin-test; do
-            if tags=$(az acr repository show-tags -n meshweaver --repository "$repo" \
+            if tags=$(python3 .github/scripts/az_read.py acr repository show-tags -n meshweaver --repository "$repo" \
                         --query "[?starts_with(@, 'staging-$SHORT-')]" -o tsv); then
               if printf '%s' "$tags" | grep -q .; then
                 found="$found $repo:$(printf '%s' "$tags" | tr '\n' ' ')"
@@ -1336,7 +1336,7 @@ jobs:
         run: |
           set -euo pipefail
           row=""
-          if rows=$(az acr manifest list-metadata --registry meshweaver --name mw-plugin-test --top 100 --orderby time_desc -o json --only-show-errors); then
+          if rows=$(python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name mw-plugin-test --top 100 --orderby time_desc -o json --only-show-errors); then
             row=$(printf '%s' "$rows" | jq -c --arg label "$LABEL" '[.[] | select(.tags != null) | select(.tags | index($label))] | .[0] // empty')
           else
             echo "reason=ACR manifest metadata for mw-plugin-test could not be read" >> "$GITHUB_OUTPUT"
@@ -1809,7 +1809,7 @@ jobs:
           # portal: under policy `one-promotion-gate` the portal's version tag is the
           # ARMING write, which `arm` makes only once the platform verdict is green — so a promoted but
           # not-yet-armed set would read "no version" here and stop a bake that is owed regardless.
-          tags=$(az acr manifest list-metadata --registry meshweaver --name memex-migration \
+          tags=$(python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name memex-migration \
                    --query "[?tags && contains(tags, '${SHORT_SHA}')].tags[]" -o tsv)
           version=$(grep -E '^[0-9]+\.[0-9]+\.[0-9]+' <<<"$tags" | grep -vx "$SHORT_SHA" | head -1 || true)
           if [ -z "$version" ]; then
@@ -2713,7 +2713,7 @@ jobs:
           # 🚨 THE WHOLE LISTING, no `--top`: the CLI follows every page, so a line without a tag here has
           # none. Every line shares this repository, and a line that is quiet for two weeks drops out of
           # any window: 3.1.16834 was refused because `main` had written the newest 1000 tags (#10112).
-          tags=$(az acr repository show-tags -n meshweaver --repository memex-control --orderby time_desc -o tsv)
+          tags=$(python3 .github/scripts/az_read.py acr repository show-tags -n meshweaver --repository memex-control --orderby time_desc -o tsv)
           versions=$(printf '%s\n' "$tags" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || true)
           # 🚨 N−1 IS OF THIS BUILD'S OWN LINE (its MAJOR; policy `major-lines-run-separately`).
           # `memex-control` holds the versions of EVERY line, newest first; the newest of ANY line
@@ -2897,7 +2897,7 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "${V_CONTROL:-}" ] || { echo "::error::control-image produced no version — refusing to tag memex-control with nothing"; exit 1; }
-          az acr manifest list-metadata --registry meshweaver --name memex-control --top 300 --orderby time_desc \
+          python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name memex-control --top 300 --orderby time_desc \
             -o json --only-show-errors > "$RUNNER_TEMP/control-manifests.json"
           python3 .github/scripts/arm-promoted-set.py control-first \
             --control-manifests "$RUNNER_TEMP/control-manifests.json" --version "$V_CONTROL"
@@ -3173,8 +3173,8 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "${V_PORTAL:-}" ] && [ -n "${FIRST_IMAGE:-}" ] || { echo "::error::no portal version or no first-instance repository — refusing to tag nothing"; exit 1; }
-          if az acr repository show --name meshweaver --repository "$FIRST_IMAGE" -o none --only-show-errors 2> "$RUNNER_TEMP/repo-show.err"; then
-            az acr manifest list-metadata --registry meshweaver --name "$FIRST_IMAGE" --top 300 --orderby time_desc \
+          if python3 .github/scripts/az_read.py acr repository show --name meshweaver --repository "$FIRST_IMAGE" -o none --only-show-errors 2> "$RUNNER_TEMP/repo-show.err"; then
+            python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name "$FIRST_IMAGE" --top 300 --orderby time_desc \
               -o json --only-show-errors > "$RUNNER_TEMP/first-manifests.json"
           elif grep -qi 'not found\|NAME_UNKNOWN\|RepositoryNotFound' "$RUNNER_TEMP/repo-show.err"; then
             echo "::notice::$FIRST_IMAGE has no image yet — this is its first build"
@@ -3708,7 +3708,7 @@ jobs:
           # one above, unchanged.
           n_self=$(python3 .github/scripts/platform-version.py ordinal "$V_PLUGIN") \
             || { echo "::error::V_PLUGIN '$V_PLUGIN' carries no run ordinal (neither <line>-ci.<n> nor <major>.<minor>.<n>) — cannot decide whether a newer set already holds $LABEL/latest"; exit 1; }
-          tags=$(az acr repository show-tags -n meshweaver --repository mw-plugin-test --orderby time_desc --top 200 -o tsv) \
+          tags=$(python3 .github/scripts/az_read.py acr repository show-tags -n meshweaver --repository mw-plugin-test --orderby time_desc --top 200 -o tsv) \
             || { echo "::error::could not list mw-plugin-test tags — cannot decide whether a newer set already holds $LABEL/latest; refusing to move them blind"; exit 1; }
           foreign="${RUNNER_TEMP:-/tmp}/foreign-line-runs.txt"
           : > "$foreign"
@@ -3795,7 +3795,7 @@ jobs:
           parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$CORE_SHA" --jq '.parents[0].sha')
           [[ "$parent" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot read the first parent of $CORE_SHA ('$parent')"; exit 1; }
           base="$parent"; kind=unresolved; why=""
-          if az acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
+          if python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
                -o json --only-show-errors > "$RUNNER_TEMP/portal-manifests.json" \
              && armed=$(python3 .github/scripts/arm-promoted-set.py armed-base --major "$MAJOR" --manifests "$RUNNER_TEMP/portal-manifests.json"); then
             a_short=$(printf '%s' "$armed" | jq -r '.armed_short'); a_version=$(printf '%s' "$armed" | jq -r '.armed_version')
@@ -3972,7 +3972,7 @@ jobs:
         id: armed
         run: |
           set -euo pipefail
-          az acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
+          python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
             -o json --only-show-errors > "$RUNNER_TEMP/portal-manifests.json"
           [ -n "$MAJOR" ] && [ -n "$DELIVERY_LINE" ] || { echo "::error::gate produced no line/major — refusing to read a cursor across lines"; exit 1; }
           python3 .github/scripts/arm-promoted-set.py armed-state --major "$MAJOR" --manifests "$RUNNER_TEMP/portal-manifests.json"
@@ -4159,7 +4159,7 @@ jobs:
             || { echo "::error::V_PORTAL '$V_PORTAL' carries no run ordinal — refusing to move the line pointers on no evidence"; exit 1; }
           # FAIL CLOSED: a failed listing, or one with no run ordinal at all (phase C has just written
           # $V_PORTAL, so even this run's own tag would be missing), is no evidence this set is newest.
-          portal_tags=$(az acr repository show-tags -n meshweaver --repository memex-portal-ai --orderby time_desc --top 200 -o tsv) \
+          portal_tags=$(python3 .github/scripts/az_read.py acr repository show-tags -n meshweaver --repository memex-portal-ai --orderby time_desc --top 200 -o tsv) \
             || { echo "::error::could not list memex-portal-ai tags — refusing to move the line pointers on no evidence"; exit 1; }
           # Within THIS LINE'S MAJOR only: the lines share one run counter, so another major's newer
           # set must never hold `<major>-latest` back (its pointers are its own — `4-latest`, not `3-latest`).
@@ -4973,7 +4973,7 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$MAJOR" ] || { echo "::error::gate produced no platform major — refusing to compare across majors"; exit 1; }
-          az acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
+          python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
             -o json --only-show-errors > "$RUNNER_TEMP/portal-manifests.json"
           st=$(python3 .github/scripts/arm-promoted-set.py armed-state --major "$MAJOR" --manifests "$RUNNER_TEMP/portal-manifests.json")
           newest=$(printf '%s' "$st" | jq -r '.version')
@@ -6051,6 +6051,16 @@ jobs:
           if [ -n "${OVERTAKEN_BY:-}" ]; then
             echo "🔢 \`$SHORT\` was not published under this run's number: run $OVERTAKEN_BY chose its commit first, and a fresh run has been dispatched (MeshWeaver#9936)."
             exit 0
+          fi
+
+          # 🚨 A GATE THAT DID NOT FINISH ESTABLISHED NOTHING (#10285). It names its commit first and
+          # looks for the images later, so a gate ended in between left `reason`, `sha` and `green`
+          # behind and no answer about the images. Read as an answer, that said "INCOMPLETE image set …
+          # Delivery is stuck" of a commit whose complete set another run had just published, and on a
+          # push it ended green. RED on every path, and it claims only what is known.
+          if [ "$GATE_RESULT" != "success" ]; then
+            echo "::error::the delivery gate ended '$GATE_RESULT' for $LINE \`$SHORT\` before it could say whether that commit is delivered. This run published nothing and does NOT establish whether its image set exists. Read the step the gate was ended in: a registry or network read that did not answer is the usual cause. The next run asks again."
+            exit 1
           fi
 
           # A reconcile that declined because a newer set is already out is not stuck either (#10114): the
