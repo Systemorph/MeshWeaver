@@ -131,9 +131,23 @@ this wait answers. A deadlock by construction: the control instance's 9260 pod f
 when its batched source discovery failed, and every one of its 107 pending types logged
 `→ TimedOut — 300.0 s`. 107 × 5 minutes outlasts the three-hour startup probe, so the pod was killed
 and restarted into the same sweep five times. `WarmOne` now merges `LocalNodeTypeBuilds` exactly as
-the recovery watch does. What it still cannot hear locally is a compile that ran on ANOTHER silo
-(the type's grain placed on a serving replica) or a local FAILURE (only successes are published
-locally) — those still time out as *unevaluated*, never as a verdict.
+the recovery watch does.
+
+🚨 **A FAILED compile answers the wait too** (#10268). Its `Error` stamp is held exactly like a
+success's, and for a while only successes were published locally, so every type that does not compile
+cost each gated pod the full five-minute budget on every roll and restart, and was then reported as
+*unevaluated* instead of as an error. `LocalNodeTypeBuilds.Failed` now carries the node as its
+failure stamp leaves it; the sweep classifies it exactly as it would the record. `WarmOne` and the
+store-miss rebuild (`RebuildMissingBytes`, which heard neither signal) both listen.
+
+- It is final for the wait. A compile error parks the type after one attempt, and every automatic
+  re-drive reads the shared record, which a held stamp has not moved.
+- It is a verdict, so it follows the declared policy: with `PreWarm:PackageFailuresRefuseReadiness`
+  off (the default) the type is listed as an error and the pod becomes ready; with it on, a type
+  that built on the previous image refuses the roll, where the timeout used to let it through.
+- A failure whose sources moved while it compiled is not announced: it is re-driven (#4280), so it
+  is no answer. Neither is a compile that ran on ANOTHER silo (the type's grain placed on a serving
+  replica). Those two still time out as *unevaluated*.
 
 🚨 **"Compiled, its stamp is held" is announced BEFORE the stamp is held** (#6050). The witness fires
 first, synchronously on the compile thread, and the stamp is offered to `MeshPublicationGate` a
