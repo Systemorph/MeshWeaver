@@ -24,20 +24,21 @@ covers what happens when they do not.
 This page is about what "riding it out" actually costs to implement correctly — because the obvious
 implementation has a failure mode that looks, from the outside, exactly like a slow read.
 
-## The two riders
+## The riders
 
-Two places in the platform ride out a `ShuttingDown` address, and they are the whole population:
+These places in the platform ride out a `ShuttingDown` address, and they are the whole population:
 
 | Rider | Where | Shape |
 |---|---|---|
 | The **point read** | `MeshNodeStreamExtensions.GetMeshNodeOutcome` | one immediate re-probe, then paced re-probes inside the caller's budget |
 | The **sync stream** | `JsonSynchronizationStream`'s recycle re-arm latch | one re-ask per rejection, gated on the rejecting hub's teardown |
 | The **cross-hub write** | `MeshNodeStreamHandle.UpdateRemote` | the same bounded never-applied re-enqueue as `OwnerDisposing`, gated on the rejecting hub's teardown (see *Node writes*, below) |
+| The **Update press** | `UpdateToNewestBuildExtensions.UpdateToNewestBuild` | joins through the point read, then asks the fresh activation, inside the caller's budget |
 
 Everything else treats the classification as *information* rather than as something to recover from:
 `MeshNodeStreamCache.IsTransientOwnerFailure` refuses to poison its negative cache with it,
 `AreaErrorClassifier` renders a "coming back" state instead of an error, `PackageInstaller` retries
-its install step. Those are one-line policies. The two riders above are the ones that must actually
+its install step. Those are one-line policies. The riders above are the ones that must actually
 *converge*, and they are where the design work is.
 
 ## Why a re-ask needs a JOIN, not a retry
