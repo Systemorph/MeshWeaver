@@ -37,9 +37,16 @@ namespace MeshWeaver.Hosting.AspNetCore.Portal;
 ///
 /// <para>SSR / prerender / middleware scopes have no circuit, so
 /// <see cref="ICircuitContextAccessor.CircuitId"/> is <see langword="null"/>; those fall
-/// back to the user-identity address <c>portal/{userId}</c> (or <c>portal/anonymous</c>
-/// before the user is resolved) so the short-lived render passes still share one portal
-/// instead of minting a per-request hub. These SSR portals never submit chat.</para>
+/// back to the user's identity ON THIS REPLICA, <c>portal/{userId}-{meshId}</c> (or
+/// <c>portal/anonymous-{meshId}</c> before the user is resolved), so the short-lived render passes
+/// still share one portal per process instead of minting a per-request hub. These SSR portals never
+/// submit chat.</para>
+///
+/// <para>🚨 <b>The mesh id is what makes the answer come back</b> (#10200). An address names ONE hub
+/// in the cluster. Without the id every replica hosted a hub called <c>portal/{userId}</c>, and the
+/// answer to a request went to the replica that hosted the TARGET, whose own hub of that name had
+/// asked nothing — the asker timed out after 60 s although the handler had run. The same convention
+/// as <c>portal/nodeops-{meshId}</c> and <c>portal/reads-{meshId}</c>.</para>
 /// </summary>
 public class PortalApplication : IDisposable
 {
@@ -69,7 +76,8 @@ public class PortalApplication : IDisposable
         // instance written once on circuit open, so every PortalApplication in that circuit
         // reads the identical id. When there is no circuit (SSR / prerender / middleware
         // scopes) CircuitId is null and we fall back to the user's stable identity, finally
-        // to "anonymous" before the user is resolved.
+        // to "anonymous" before the user is resolved — always qualified by THIS process's mesh id,
+        // because every replica has such scopes and an address may name only one hub (#10200).
         var circuitId = circuitContextAccessor.CircuitId;
         string portalId;
         if (!string.IsNullOrEmpty(circuitId))
@@ -79,9 +87,10 @@ public class PortalApplication : IDisposable
         else
         {
             var accessService = hub.ServiceProvider.GetService<AccessService>();
-            portalId = accessService?.Context?.ObjectId
-                       ?? accessService?.CircuitContext?.ObjectId
-                       ?? "anonymous";
+            var viewer = accessService?.Context?.ObjectId
+                         ?? accessService?.CircuitContext?.ObjectId
+                         ?? "anonymous";
+            portalId = $"{viewer}-{hub.GetMeshHub().Address.Id}";
         }
 
         // The per-circuit user. The portal hub posts layout/agent/model SubscribeRequests on

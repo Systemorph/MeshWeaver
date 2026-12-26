@@ -492,6 +492,27 @@ predating the field)` for the pod.
 > per refused delivery, so a refusal burst costs one line per refusal. Never raise a level in code to
 > investigate; the configuration entry is the place, with its cost stated.
 
+## #10200: two replicas must never host the same address
+
+Everything above assumes that one process hosts an address. The portal's off-circuit hub broke that
+assumption: HTTP middleware, server-side render and API controllers issued their requests from
+`portal/{userId}` or `portal/anonymous`, and **every** replica hosted a hub of that name.
+
+A reply is routed by address. The routing service looks in its own process first, so the replica that
+hosted the target handed the answer to its own hub of the same name. Nobody was waiting there. The
+asker, on another replica, reported a timeout after 60 s, and its trail ended at
+`ROUTED onTarget=False state=Forwarded` because the trail only records its own process: the handler
+had run and answered. Nothing was refused either, so the refused-reply report (#7842) could not help.
+It failed for as long as the target stayed on the other replica, and stopped by itself when the target
+moved.
+
+The address now carries the process: `portal/{userId}-{meshId}`, as `portal/nodeops-{meshId}` and
+`portal/reads-{meshId}` already did. Within one replica the scopes of one viewer still share one hub.
+`AnOffCircuitPortalHubIsReachedOnItsOwnReplicaTest` sends the same request from both replicas; without
+the mesh id the second one times out with exactly the reported trail.
+
+**The rule:** an address whose hub every replica creates must contain something only that process has.
+
 ## #8891: a mapping lost AFTER the membership change's re-assertion
 
 The membership-change trigger assumes the re-assertion it runs is the last word. On the public instance
