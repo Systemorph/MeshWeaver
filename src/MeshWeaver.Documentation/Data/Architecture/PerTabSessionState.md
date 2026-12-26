@@ -129,7 +129,7 @@ Two independent client hubs stand in for two circuits: each has its own address,
 
 - `MeshWeaver.Plugins/src/MeshWeaver.AI/Connect/ConnectSessionManager.cs` — sessions keyed `{ownerPath}|{provider}`; `StartConnect` cancels the existing slot before overwriting it, so a provider sign-in started in tab B **kills tab A's live CLI session**.
 - `MeshWeaver.Blazor.Portal/Resize/DimensionManager.cs` — a process-wide singleton holding the *current* viewport, written from every circuit. Currently latent (nothing subscribes), which is the only reason it has not surfaced.
-- `MeshWeaver.Hosting.AspNetCore/Portal/PortalApplication.cs` — the off-circuit fallback address `portal/{userId}`. Correct for SSR/prerender by design, but it does mean every non-circuit scope of one account shares a hub.
+- `MeshWeaver.Hosting.AspNetCore/Portal/PortalApplication.cs` — the off-circuit fallback address `portal/{userId}-{meshId}`. Correct for SSR/prerender by design, but it does mean every non-circuit scope of one account shares a hub within one replica. The mesh id keeps two replicas apart; see [The Pod-Hub Claim](../PodHubClaimReassertion) (#10200).
 
 ## And the second rule: find the render site before you call it a defect
 

@@ -47,6 +47,10 @@ public class BindFeedFaultTest : HubTestBase
     private const string LateFaultManyData = "lateFaultManyData";
     private const string ImmediateFaultData = "immediateFaultData";
     private const string HealthyData = "healthyData";
+    private const string RecoveringBind = nameof(RecoveringBind);
+    private const string RecoveringData = "recoveringData";
+    private const string RecoveringBindMany = nameof(RecoveringBindMany);
+    private const string RecoveringManyData = "recoveringManyData";
 
     private const string StallMessage = "query provider stalled — QueryProviderStalledException shape";
     private const string ImmediateMessage = "the feed faulted while it was being subscribed";
@@ -58,6 +62,10 @@ public class BindFeedFaultTest : HubTestBase
     private readonly BehaviorSubject<IEnumerable<FeedRow>> lateManyFeed =
         new([new FeedRow("a"), new FeedRow("b")]);
     private readonly BehaviorSubject<FeedRow> hostFeed = new(new FeedRow("host"));
+    // A source that is asked again on every render, as a query is: each render subscribes the subject
+    // current at that moment. The control bound to it is built ONCE, with the layout.
+    private BehaviorSubject<FeedRow> recoveringFeed = new(new FeedRow("good"));
+    private BehaviorSubject<IEnumerable<FeedRow>> recoveringManyFeed = new([new FeedRow("good")]);
     private readonly FeedFaultCapture capture = new();
 
     public BindFeedFaultTest(ITestOutputHelper output) : base(output)
@@ -92,6 +100,12 @@ public class BindFeedFaultTest : HubTestBase
                             .Select<FeedRow, FeedRow>(_ => throw new InvalidOperationException(ImmediateMessage)));
                     return Observable.Return<UiControl?>(Controls.Html("never shown"));
                 })
+                .WithView(RecoveringBind, Controls.Stack
+                    .WithView(Observable.Defer(() => recoveringFeed)
+                        .Bind(r => Controls.Text(r.Name), RecoveringData), Bound))
+                .WithView(RecoveringBindMany, Controls.Stack
+                    .WithView(Observable.Defer(() => recoveringManyFeed)
+                        .BindMany(RecoveringManyData, r => Controls.Text(r.Name)), Bound))
                 .WithView(HealthyBind, Controls.Stack
                     .WithView(Observable.Return(new FeedRow("healthy"))
                         .Bind(r => Controls.Text(r.Name), HealthyData), Bound)));
@@ -231,6 +245,80 @@ public class BindFeedFaultTest : HubTestBase
 
         capture.Records.Should().NotContain(r => r.DataId == HealthyData);
     }
+
+    /// <summary>
+    /// #10207: after the error frame, a good value must still arrive. The feed faults, the viewer
+    /// opens the area again, and the source — healthy again — answers with the SAME value it had
+    /// before the fault, which is what a re-asked query does. The template must be back AND its data.
+    /// </summary>
+    [HubFact]
+    public async Task AfterAFault_TheReopenedAreaShowsTheTemplateAndItsValue()
+    {
+        var boundArea = $"{RecoveringBind}/{Bound}";
+        using (var first = Subscribe(RecoveringBind))
+        {
+            await Value(first, RecoveringData).Should().Within(10.Seconds())
+                .Match(x => x.ValueKind == JsonValueKind.Object);
+            recoveringFeed.OnError(new InvalidOperationException(StallMessage));
+            await first.GetControlStream(boundArea)
+                .Should().Within(10.Seconds()).Match(x => x is MarkdownControl);
+        }
+
+        recoveringFeed = new(new FeedRow("good"));
+        using var second = Subscribe(RecoveringBind);
+        await second.GetControlStream(boundArea)
+            .Should().Within(10.Seconds()).Match(x => x is not null and not MarkdownControl);
+        var value = await Value(second, RecoveringData).Should().Within(10.Seconds())
+            .Match(x => x.ValueKind == JsonValueKind.Object);
+        value.GetProperty("name").GetString().Should().Be("good");
+
+        // … and the re-opened area is live: the next value arrives too.
+        recoveringFeed.OnNext(new FeedRow("later"));
+        await Value(second, RecoveringData).Should().Within(10.Seconds())
+            .Match(x => x.ValueKind == JsonValueKind.Object && x.GetProperty("name").GetString() == "later");
+    }
+
+    /// <summary>The same contract for <c>BindMany</c>.</summary>
+    [HubFact]
+    public async Task AfterAFault_TheReopenedAreaShowsTheBindManyRows()
+    {
+        var boundArea = $"{RecoveringBindMany}/{Bound}";
+        var rows = recoveringManyFeed.Value;
+        using (var first = Subscribe(RecoveringBindMany))
+        {
+            await Value(first, RecoveringManyData).Should().Within(10.Seconds())
+                .Match(x => x.ValueKind == JsonValueKind.Array);
+            recoveringManyFeed.OnError(new InvalidOperationException(StallMessage));
+            await first.GetControlStream(boundArea)
+                .Should().Within(10.Seconds()).Match(x => x is MarkdownControl);
+        }
+
+        recoveringManyFeed = new(rows);
+        using var second = Subscribe(RecoveringBindMany);
+        await second.GetControlStream(boundArea)
+            .Should().Within(10.Seconds()).Match(x => x is ItemTemplateControl);
+        await Value(second, RecoveringManyData).Should().Within(10.Seconds())
+            .Match(x => x.ValueKind == JsonValueKind.Array && x.GetArrayLength() == 1);
+    }
+
+    /// <summary>
+    /// The same loss without any fault: two viewers of one area. A control declared with the layout is
+    /// shared by every render of it, so what one render has already written says nothing about another.
+    /// </summary>
+    [HubFact]
+    public async Task ASecondViewerOfTheSameArea_GetsTheBoundValueToo()
+    {
+        using var first = Subscribe(RecoveringBind);
+        await Value(first, RecoveringData).Should().Within(10.Seconds())
+            .Match(x => x.ValueKind == JsonValueKind.Object);
+        using var second = Subscribe(RecoveringBind);
+        var value = await Value(second, RecoveringData).Should().Within(10.Seconds())
+            .Match(x => x.ValueKind == JsonValueKind.Object);
+        value.GetProperty("name").GetString().Should().Be("good");
+    }
+
+    private static IObservable<JsonElement> Value(ISynchronizationStream<JsonElement> stream, string dataId)
+        => stream.GetDataStream<JsonElement>(new JsonPointerReference(LayoutAreaReference.GetDataPointer(dataId)));
 
     private ISynchronizationStream<JsonElement> Subscribe(string area)
         => GetClient().GetWorkspace().GetRemoteStream<JsonElement, LayoutAreaReference>(

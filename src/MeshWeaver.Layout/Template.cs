@@ -1,6 +1,7 @@
 ﻿using System.Linq.Expressions;
 using System.Reactive.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using MeshWeaver.Data;
 using MeshWeaver.Layout.Composition;
 using MeshWeaver.Layout.DataBinding;
@@ -66,14 +67,13 @@ public static class Template
         if (view == null)
             throw new ArgumentException("Data template was not specified.");
 
-        object? current = null;
+        var lastFed = new LastFedValue();
 
         return new ItemTemplateControl(view, new JsonPointerReference("")) { DataContext = LayoutAreaReference.GetDataPointer(id) }
             .WithBuildup((host, context, store) => BindFeed(host, context, store, stream, id, val =>
             {
-                if (Equals(val, current))
+                if (!lastFed.Changes(host, val))
                     return;
-                current = val;
                 host.Stream.SetData(id, val, host.Stream.StreamId);
             }));
 
@@ -88,16 +88,42 @@ public static class Template
         string? id)
         where TView : UiControl
     {
-        object? current = null;
+        var lastFed = new LastFedValue();
         id ??= Guid.NewGuid().AsString();
         return (TView)GetTemplateControl(id!, dataTemplate)
             .WithBuildup((host, context, store) => BindFeed(host, context, store, stream, id!, val =>
             {
-                if (Equals(val, current))
+                if (!lastFed.Changes(host, val))
                     return;
-                current = val;
                 host.Stream.SetData(id!, val, host.Stream.StreamId);
             }));
+    }
+
+    /// <summary>
+    /// The value a bound control last wrote, PER HOST — what keeps a feed that repeats itself from
+    /// writing the same value again (and from undoing a viewer's edit when the area is re-rendered in
+    /// its host, whose data survives the re-render).
+    ///
+    /// <para>🚨 Per host, because one control instance is rendered by MANY hosts: a control declared
+    /// with the layout is built once and rendered for every viewer. The value used to be remembered on
+    /// the control alone, so the second viewer of an area — or the same viewer opening it again after a
+    /// fault — got the template with NO data whenever the feed answered with the value the first render
+    /// had already seen (#10207).</para>
+    /// </summary>
+    private sealed class LastFedValue
+    {
+        // Weak on the host: a closed area is not kept alive by the control it once rendered.
+        private readonly ConditionalWeakTable<LayoutAreaHost, StrongBox<object?>> byHost = new();
+
+        /// <summary>Records <paramref name="value"/>; false when it is what this host already has.</summary>
+        internal bool Changes(LayoutAreaHost host, object? value)
+        {
+            var last = byHost.GetValue(host, _ => new StrongBox<object?>());
+            if (Equals(value, last.Value))
+                return false;
+            last.Value = value;
+            return true;
+        }
     }
 
     /// <summary>
