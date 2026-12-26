@@ -290,6 +290,26 @@ twice over — its initial `stream.Take(1)` read had *neither* an error nor a co
 initial read NACKs `OwnerDisposing` with `the patch was NOT applied` (there the write provably never
 ran).
 
+## "Nothing to change" is not a success after a store refusal (#10282)
+
+When the store refuses a write, the writer hears the refusal, but the owner keeps the refused state in
+memory and every mirror carries it. A writer that then repeated the same change found nothing to change
+and was told **Success**, although no store had ever taken the write. The two places that decide
+"nothing to change" are the writer's own no-write exits (`UpdateRemote`) and the owner's
+`PATCH_MERGE_NOCHANGE`.
+
+`PostCommitFlushRegistry.NoteRefused` now marks the path, at the owner when its flush faults and at the
+writer when the owner answers `Unknown`. While the mark stands, neither place takes its shortcut: the
+patch is committed and flushed like any other, and the store's answer is the writer's answer. The next
+write the store takes removes the mark.
+
+**One gap is known.** The writer's mark lives in the writer's process. A writer in another process that
+never heard a refusal itself, and whose change is already in its mirror because someone else's refused
+write put it there, still finds nothing to change.
+
+`AStoreRefusalOfAnUpdateIsAnsweredTest` pins both places, and
+`AStoreRefusalOfAnUpdateIsAnsweredAcrossSilosTest` pins two processes writing the same node at once.
+
 ## A tool's "landed" is the verdict, never a read-back (#6635)
 
 The MCP `patch` and `update` verbs (`MeshOperations`) answer `Patched:` / `Updated:` on the owner's
