@@ -430,8 +430,9 @@ internal class DynamicMeshNodeAttributeGenerator
     /// <summary>
     /// The indexes of the lines that begin inside a string literal. The C# lexer decides, not the
     /// parser: the concatenated text has directives after declarations, which a parse only recovers
-    /// from, while the lexer yields every literal as one token, interpolated ones with their holes
-    /// included. Of all tokens only a literal can span lines.
+    /// from. <c>SyntaxFactory.ParseTokens</c> yields every literal as one token, an interpolated string
+    /// too (<c>InterpolatedStringToken</c>, holes included; only a parse splits it up). Comments and
+    /// text switched off by <c>#if</c> are trivia, not tokens, so only a literal can span lines here.
     /// </summary>
     /// <param name="code">The combined source text.</param>
     /// <param name="lines"><paramref name="code"/> split on the line feed.</param>

@@ -333,6 +333,44 @@ public class ConcatenatedUnitParityTest : IDisposable
         scriptCode.Should().Be(meshCode);
     }
 
+    /// <summary>
+    /// Only a literal keeps a line in place. A comment that spans lines is trivia to the lexer, not a
+    /// token, so it still goes through the comment tracking and a directive after it is hoisted; the
+    /// same holds for a directive in text switched off by <c>#if</c>. The verbatim string is there so
+    /// the literal scan runs at all.
+    /// </summary>
+    [Fact]
+    public void ACommentOrSwitchedOffText_IsNotMistakenForALiteral()
+    {
+        var source = WriteSource("Comments.cs", string.Join('\n',
+            "class V { string v = @\"",
+            "using In.String;",
+            "\"; }",
+            "/*",
+            "using In.Comment;",
+            "*/",
+            "using After.Comment;",
+            "#if NEVER",
+            "using In.SwitchedOff;",
+            "#endif",
+            "class W { string w = $@\"{F(",
+            "using In.Hole;",
+            ")}\"; }",
+            "using Last.One;",
+            ""));
+
+        var (meshImports, meshCode) = GeneratorShaping([source]);
+
+        meshImports.Skip(DynamicMeshNodeAttributeGenerator.StandardUsings.Length).Should().Equal(
+            ["using After.Comment;", "using In.SwitchedOff;", "using Last.One;"]);
+        meshCode.Should().Contain("using In.Comment;");
+        meshCode.Should().Contain("using In.Hole;", "an interpolated string is one token, holes included");
+
+        var (scriptImports, scriptCode) = ScriptShaping([source]);
+        scriptImports.Should().Equal(meshImports);
+        scriptCode.Should().Be(meshCode);
+    }
+
     [Fact]
     public void TheShapingsAgreeOnASingleSourceToo()
     {
