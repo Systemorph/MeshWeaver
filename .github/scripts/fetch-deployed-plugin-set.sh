@@ -160,6 +160,8 @@ candidates_of() {
     total=$(jq --argjson seen "$seen" '.total_count // $seen' <<<"$listing")
     if [ "$live" -eq 0 ] || [ "$seen" -ge "$total" ]; then break; fi
   done
+  # The listing can shift between two page requests, so a run may sit on both: keep its first row.
+  rows=$(awk 'NF && !have[$2]++' <<<"$rows")
   echo "  $1: $seen of $total artifact(s) read, $(sed '/^$/d' <<<"$rows" | wc -l | tr -d ' ') unexpired from line '$2'" >&2
   [ -z "$rows" ] || printf '%s\n' "$rows"
 }
