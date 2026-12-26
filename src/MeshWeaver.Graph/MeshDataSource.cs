@@ -659,7 +659,8 @@ public static class MeshDataSourceExtensions
         // is skipped (PendingOwnSave.Enqueue — MeshWeaver#9034).
         // 🚨 Asked when the write's turn COMES, not when the save was handled: the node can be deleted and
         // created again while the save waits in the inbox or behind an earlier write, and this state would
-        // then put the deleted node back over the recreate.
+        // then put the deleted node back over the recreate. Subscribing the write admits it at the store in
+        // the same call (SubtreeDeletionGuardStorageAdapter), and a delete that opens after that waits for it.
         var current = Observable.Defer(() =>
         {
             if (ownCache?.IsOfDeletedNode(node) != true)
@@ -1037,7 +1038,8 @@ public static class MeshDataSourceExtensions
         internal void ClearDeletionIfUnchanged(long mark)
             => System.Threading.Interlocked.CompareExchange(ref deletion, mark & ~1L, mark);
 
-        // UtcTicks of the creation date of the durable state adopted last; 0 while none was adopted.
+        // UtcTicks of the creation date of the durable state adopted last; 0 while none was adopted, or
+        // when that row carries no date: no incarnation is known then, and only the flag decides.
         private long adoptedIncarnation;
 
         /// <summary>Records which incarnation this hub holds, BEFORE the deletion flag is cleared for it.</summary>

@@ -268,7 +268,7 @@ public class ADyingOwnerNeverOverwritesTheRecreateTest(ITestOutputHelper output)
         var held = await owner!.GetWorkspace().GetMeshNodeStream().Where(n => n?.Name == "revised")
             .Should().Within(TestTimeouts.Convergence).Emit("the owner holds the revision", cancellationToken: ct);
         held.Version.Should().BeGreaterThan(1, "the premise: the version guard alone would let this save over a recreate");
-        return (owner, held);
+        return (owner!, held);
     }
 
     private async Task Recreate(IStorageAdapter storage, MeshNode held, CancellationToken ct)
@@ -290,7 +290,7 @@ public class ADyingOwnerNeverOverwritesTheRecreateTest(ITestOutputHelper output)
             handled.OnCompleted();
         });
         await handled.Should().Within(TestTimeouts.Convergence).Emit("the save was handled", cancellationToken: ct);
-        await Observable.Interval(TimeSpan.FromMilliseconds(50)).Take(40)
+        await Observable.Interval(TimeSpan.FromMilliseconds(50))
             .SelectMany(_ => storage.Read(held.Path, Mesh.JsonSerializerOptions).Take(1))
             .Where(n => n?.Name != "recreated")
             .Should().NotEmit(3.Seconds(), "the deleted node must never be written back over the recreate");
