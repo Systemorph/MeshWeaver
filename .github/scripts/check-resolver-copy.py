@@ -278,7 +278,35 @@ def main():
 
 
 def self_test() -> int:
+    """The cases, plus one over their output: a GREEN self-test prints no workflow command.
+
+    Its fixtures are repositories that must red, and their findings printed as `::error::` became
+    annotations on the calling repository's pull request — the self-test's `devtools/`, `Pkg/tools/`
+    and `def (:` fixtures were read there as real vendored copies and a real failed fetch (#10229)."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = self_test_cases()
+    # Printed neutralised when it leaked, so a tripped check does not itself annotate anything.
+    leaked = [line for line in out.getvalue().splitlines() if line.lstrip().startswith("::")]
+    print(out.getvalue().replace("::", ": :") if rc == 0 and leaked else out.getvalue(), end="")
+    if rc == 0 and leaked:
+        print(f"::error::the green self-test printed {len(leaked)} workflow command(s); a fixture's "
+              "finding must not annotate the calling repository's pull request")
+        return 1
+    return rc
+
+
+def self_test_cases() -> int:
     failures: list[str] = []
+
+    def quiet(*args) -> int:
+        """`run` over a fixture, with its findings neutralised: readable in the log, no annotation."""
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = run(*args)
+        for line in buf.getvalue().splitlines():
+            print("      | " + line.replace("::", ": :"))
+        return rc
 
     def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  {'ok  ' if cond else 'FAIL'} {name}{(' — ' + detail) if detail and not cond else ''}")
@@ -300,19 +328,19 @@ def self_test() -> int:
                 (r / COPY_PATH).write_text(copy, encoding="utf-8")
             return r
 
-        check("no copy passes with a notice", run(repo("none", None), canonical, flip, after) == 0)
+        check("no copy passes with a notice", quiet(repo("none", None), canonical, flip, after) == 0)
         check("no copy + an ABSENT canonical is RED (the shortcut does not bypass the subject check)",
-              run(repo("none-absent", None), tmp / "not-there.py", flip, after) == 1)
-        check("an identical copy passes", run(repo("same", CANON), canonical, flip, after) == 0)
+              quiet(repo("none-absent", None), tmp / "not-there.py", flip, after) == 1)
+        check("an identical copy passes", quiet(repo("same", CANON), canonical, flip, after) == 0)
         prose = CANON.replace('"""pick the newest sealed run"""', '"""pick the newest SEALED run, differently worded"""') \
                      .replace("# a comment", "# a different comment\n\n")
         check("a copy differing only in docstrings/comments/blank lines passes (not drift)",
-              run(repo("prose", prose), canonical, flip, after) == 0)
+              quiet(repo("prose", prose), canonical, flip, after) == 0)
         code = CANON.replace('if r.get("sealed"):', 'if r.get("sealed") and r.get("green"):')
         check("a code difference before the flip is advisory (rc 0)",
-              run(repo("early", code), canonical, flip, before) == 0)
+              quiet(repo("early", code), canonical, flip, before) == 0)
         check("the same code difference from the flip is RED (rc 1)",
-              run(repo("late", code), canonical, flip, after) == 1)
+              quiet(repo("late", code), canonical, flip, after) == 1)
         changed, notes = compare(code, CANON)
         check("the report names the function that differs", "choose differs" in notes, str(notes))
         added = CANON + "\ndef ceiling_for(x):\n    return x\n"
@@ -320,13 +348,13 @@ def self_test() -> int:
         check("an added function is reported as ADDS", "copy ADDS ceiling_for" in compare(added, CANON)[1])
         check("a missing function is reported as LACKS", "copy LACKS main" in compare(lacking, CANON)[1])
         check("an unparsable canonical is RED whatever the date",
-              run(repo("x", CANON), tmp / "missing.py", flip, before) == 1)
+              quiet(repo("x", CANON), tmp / "missing.py", flip, before) == 1)
         broken = tmp / "broken.py"
         broken.write_text("def (:\n", encoding="utf-8")
-        check("a canonical that does not parse is RED", run(repo("y", CANON), broken, flip, before) == 1)
+        check("a canonical that does not parse is RED", quiet(repo("y", CANON), broken, flip, before) == 1)
         check("no copy + an UNPARSABLE canonical is RED",
-              run(repo("none-broken", None), broken, flip, before) == 1)
-        check("an unparsable copy is RED", run(repo("z", "def (:\n"), canonical, flip, before) == 1)
+              quiet(repo("none-broken", None), broken, flip, before) == 1)
+        check("an unparsable copy is RED", quiet(repo("z", "def (:\n"), canonical, flip, before) == 1)
         check("RED_FROM parses as an instant", flip.tzinfo is not None)
 
         # ── the second subject: gen-manifests, advisory by declaration ─────────────────────

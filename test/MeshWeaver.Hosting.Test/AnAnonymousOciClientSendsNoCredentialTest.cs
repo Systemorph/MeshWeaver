@@ -96,6 +96,29 @@ public class AnAnonymousOciClientSendsNoCredentialTest(ITestOutputHelper output)
         Assert.Equal(0, registry.TokenRequestsWithAuthorization);
     }
 
+    /// <summary>
+    /// 🚨 A realm that accepts the key and issues a bearer, and a registry that then answers 401, is
+    /// a licence that does not cover the repository (or a repository that does not exist): the token
+    /// carries no pull right for it. It read "the credential was revoked", which sent its reader to
+    /// a credential that works (#10228).
+    /// </summary>
+    [Fact]
+    public async Task AnIssuedBearerWithoutPullRight_IsNamedNotGranted_NeverARevokedCredential()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        registry.IssueBearersWithoutPullRight = true;
+
+        var fault = await Assert.ThrowsAsync<RegistryRefusedException>(() =>
+            new OciRegistryClient(Mesh, Host, Observable.Return("mwi_a-valid-key"))
+                .ListTags(Repository).FirstAsync().Timeout(Budget).Await(ct));
+
+        Assert.Equal(1, registry.TokenRequestsWithAuthorization);
+        Assert.Contains(Repository, fault.Message);
+        Assert.Contains("not granted", fault.Message);
+        Assert.DoesNotContain("revoked", fault.Message);
+        Assert.DoesNotContain("mwi_", fault.Message);
+    }
+
     /// <summary>GHCR's public pull surface, in process.</summary>
     private sealed class FakePublicRegistry : HttpMessageHandler
     {
@@ -108,6 +131,8 @@ public class AnAnonymousOciClientSendsNoCredentialTest(ITestOutputHelper output)
         private int pagesServed;
 
         public bool RefuseAnonymous { get; set; }
+        /// <summary>The realm accepts the caller, but its bearer carries no right on the repository.</summary>
+        public bool IssueBearersWithoutPullRight { get; set; }
         public ImmutableList<string> AuthorizationsSeen => authorizationsSeen;
         public int TokenRequests => tokenRequests;
         public int TokenRequestsWithAuthorization => tokenRequestsWithAuthorization;
@@ -136,7 +161,8 @@ public class AnAnonymousOciClientSendsNoCredentialTest(ITestOutputHelper output)
                     : Json($$"""{"token":"{{AnonymousBearer}}"}"""));
             }
 
-            if (request.Headers.Authorization is not { Scheme: "Bearer", Parameter: AnonymousBearer })
+            if (IssueBearersWithoutPullRight
+                || request.Headers.Authorization is not { Scheme: "Bearer", Parameter: AnonymousBearer })
             {
                 var challenge = new HttpResponseMessage(HttpStatusCode.Unauthorized);
                 challenge.Headers.WwwAuthenticate.Add(new AuthenticationHeaderValue("Bearer",
