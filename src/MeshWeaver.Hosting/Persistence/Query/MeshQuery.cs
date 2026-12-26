@@ -887,7 +887,7 @@ public partial class MeshQuery : IMeshQueryCore
     /// A bare partition name is asked of every member too: the storage providers' rules exclude a static
     /// partition by that name, yet its root may be stored (a definition-only type definition).
     /// </summary>
-    private static IReadOnlyList<IMeshQueryProvider> MayHold(IReadOnlyList<IMeshQueryProvider> members, string? path)
+    private IReadOnlyList<IMeshQueryProvider> MayHold(IReadOnlyList<IMeshQueryProvider> members, string? path)
     {
         if (string.IsNullOrEmpty(path))
             return members;
@@ -903,8 +903,12 @@ public partial class MeshQuery : IMeshQueryCore
             {
                 return member.Matches(prefixes);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                Logger?.LogWarning(ex,
+                    "Path resolution: the Matches rule of query provider {Provider} threw, so the provider is "
+                    + "asked anyway and can delay the lookup. Fix the rule.",
+                    member.Name);
                 return true;
             }
         }).ToList();
