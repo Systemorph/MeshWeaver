@@ -3915,6 +3915,13 @@ jobs:
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/test-gate-shard-plan.py
 
+    # The fold that proves the slices cover every package had a self-test no workflow executed. It
+    # holds the seeded shape too (#10270): upstream packages take no slice, a package lost beside
+    # them is still refused, and so is one that a shard hides by calling it upstream.
+    - name: "The shard fold refuses a fan-out that does not cover every package (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/gate-shard-merge.py --self-test
+
     # The gate's affected-closure step narrowed `pull_request` only; a main push the caller hands a
     # `push-base` (its newest green main run) now gates the closure of `<push-base>..HEAD`. The
     # step is extracted by `id:` and executed: the narrowing, every malformed/unreachable/empty/CI
