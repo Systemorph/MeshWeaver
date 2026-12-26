@@ -3638,7 +3638,8 @@ jobs:
       # commit has a complete set". Everything a promotion owes (the versions, the line's pointers, GHCR,
       # the promotion record `arm` reads) is therefore behind us here: a death anywhere above leaves no
       # commit tag, the probe answers "incomplete", and the next reconcile publishes the set again. A
-      # rebuild that dies above leaves the commit's earlier complete set untouched, on every repository.
+      # rebuild that dies above leaves the commit's earlier complete set untouched, on every ACR repository
+      # (not on the fleet registry: its commit tags already moved in phase A; the probe never reads them).
       # The portal comes last: the probe's last missing answer is written by the last command of the job.
       - name: "The commit's tags — the set is complete"
         id: commit_tags
