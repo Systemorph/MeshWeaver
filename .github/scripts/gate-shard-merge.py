@@ -22,7 +22,12 @@ file is where the invariant that makes that honest is enforced.
 Every shard prints, BEFORE it installs anything, a line built by `GateShardPlan.Describe`:
 
     shard 2/4: gating 15 of 59 discovered package(s) — A, B, …; installing 3 support package(s)
-    gated on another shard: Store, AI, Maps
+    gated on another shard: Store, AI, Maps[; installing 2 upstream package(s) gated by the repo that
+    owns them: Edu, Publish]
+
+The total counts the packages this repository OWNS. A package seeded from an upstream publication is
+installed and judged by no shard, so it belongs in no slice and not in the total; it is named apart
+(MeshWeaver#10270). A tester that still counts it in the total is refused below, as before.
 
 That line is the shard's RECEIPT. Reading all N of them answers the one question no single shard
 can: was every discovered package gated, exactly once? Three ways that can fail, each of which
@@ -32,7 +37,9 @@ otherwise renders as a green wall:
                                         same shape as "nothing to check";
   * two shards claim the same package → one of them double-judged it (and its verdict is then a
                                         coin toss between two meshes);
-  * the union is SHORT of the total   → a package fell between the slices.
+  * the union is SHORT of the total   → a package fell between the slices;
+  * one shard GATES what another calls upstream → they disagree about what this repository owns, and
+                                        the total can no longer be trusted.
 
 A shard that discovered a DIFFERENT total is its own failure: the shards ran against one commit, so
 disagreeing about how many packages exist means one of them read a different tree.
@@ -59,7 +66,8 @@ VERDICT_RE = re.compile(r"^(ALL GREEN\.|GREEN — |GATE FAILED)")
 # `GateShardPlan.Describe`.
 PLAN_RE = re.compile(
     r"^shard (?P<index>\d+)/(?P<total>\d+): gating (?P<gated>\d+) of (?P<discovered>\d+) "
-    r"discovered package\(s\) — (?P<names>.*?); installing \d+ support package\(s\)")
+    r"discovered package\(s\) — (?P<names>.*?); installing \d+ support package\(s\)"
+    r"(?:.*?; installing \d+ upstream package\(s\) gated by the repo that owns them: (?P<upstream>.*))?")
 
 # The platform receipt `node-repo-gate.yml` writes as the FIRST line of every shard's log:
 #     gate platform: set 4.0.14446 (re-resolved: the set this run resolved was overtaken …)
@@ -180,6 +188,7 @@ def fold(logs: dict[int, str], shards: int) -> tuple[str, list[str]]:
     if shards > 1:
         discovered: set[int] = set()
         claimed: dict[str, list[int]] = {}
+        upstream: set[str] = set()
         for index, shard in sorted(parsed.items()):
             if shard.plan is None:
                 problems.append(
@@ -195,6 +204,7 @@ def fold(logs: dict[int, str], shards: int) -> tuple[str, list[str]]:
                     f"disagree about which slice this is.")
                 continue
             discovered.add(int(shard.plan["discovered"]))
+            upstream.update(p.strip() for p in (shard.plan["upstream"] or "").split(",") if p.strip())
             for pid in shard.gated_ids:
                 claimed.setdefault(pid, []).append(index)
 
@@ -210,6 +220,12 @@ def fold(logs: dict[int, str], shards: int) -> tuple[str, list[str]]:
                 problems.append(
                     f"{len(duplicated)} package(s) were gated by MORE THAN ONE shard "
                     f"({', '.join(duplicated)}) — a verdict must belong to exactly one shard.")
+            contradicted = sorted(upstream & claimed.keys())
+            if contradicted:
+                problems.append(
+                    f"{len(contradicted)} package(s) were gated by one shard and called UPSTREAM by "
+                    f"another ({', '.join(contradicted)}) — the shards disagree about which packages "
+                    f"this repository owns, so the total they were counted against means nothing.")
             if len(claimed) != total:
                 missing = total - len(claimed)
                 problems.append(
@@ -340,6 +356,23 @@ def _log(index: int, total: int, discovered: int, gated: list[str],
     return "\n".join(lines) + "\n"
 
 
+# GateShardPlan.Describe, verbatim: GateShardPlanTest pins the same text on the writer's side.
+RECEIPT_WITH_UPSTREAM = (
+    "shard 2/2: gating 1 of 2 discovered package(s) — Leaf; installing 1 support package(s) "
+    "gated on another shard: Sibling; installing 1 upstream package(s) gated by the repo that owns them: Base")
+
+
+def _seeded(index: int, total: int, discovered: int, gated: list[str], upstream: list[str]) -> str:
+    """A shard log of a run with an upstream seed: the receipt names the upstreams apart and the
+    summary carries each as `[upstream: …]`, as GateReport writes it."""
+    head, tail = _log(index, total, discovered, gated).split("\n", 1)
+    head += (f"; installing {len(upstream)} upstream package(s) gated by the repo that owns them: "
+             f"{', '.join(upstream)}")
+    lines = "".join(f"[PASS] {pid} (3 node(s), 0 type(s)) [upstream: installed, not gated here]\n"
+                    for pid in upstream)
+    return f"{head}\n{tail}".replace("ALL GREEN.", lines + "ALL GREEN.")
+
+
 def self_test() -> int:
     failures: list[str] = []
 
@@ -390,6 +423,32 @@ def self_test() -> int:
     _, problems = fold({1: _log(1, 2, 2, ["A"]), 2: unknown}, 2)
     check("an unrecognised trailer is refused by name",
           any("does not recognise" in p and "[something new]" in p for p in problems), str(problems))
+
+    # 🚨 MeshWeaver#10270: a run with an upstream seed. 17 packages of the repo over four shards, 38
+    # upstreams installed beside them: every package of the repo is judged once, so it folds green.
+    receipt = PLAN_RE.match(RECEIPT_WITH_UPSTREAM)
+    check("the tester's receipt with upstreams parses",
+          receipt is not None and (receipt["discovered"], receipt["names"], receipt["upstream"])
+          == ("2", "Leaf", "Base"), str(receipt and receipt.groupdict()))
+    own = [f"P{i:02}" for i in range(17)]
+    ups = [f"U{i:02}" for i in range(38)]
+    merged, problems = fold({i: _seeded(i, 4, 17, own[i - 1::4], ups) for i in range(1, 5)}, 4)
+    summary = merged.split(SUMMARY_HEADER)[-1]
+    check("a seeded fan-out folds clean", not problems, str(problems))
+    check("…judging every package of the repo once and listing every upstream once",
+          all(summary.count(f"[PASS] {p} (") == 1 for p in own + ups), summary[-400:])
+    # The refusal stays: a seeded run that really lost a package is still short…
+    _, problems = fold({i: _seeded(i, 4, 17, own[i - 1:16:4], ups) for i in range(1, 5)}, 4)
+    check("a package lost beside upstreams is refused",
+          any("gated 16" in p and "1 fell between the slices" in p for p in problems), str(problems))
+    # …a tester that still slices the upstreams (the total counts them) is refused, as it was…
+    _, problems = fold({i: _seeded(i, 4, 55, own[i - 1::4], ups) for i in range(1, 5)}, 4)
+    check("a total that counts upstreams is refused",
+          any("38 fell between the slices" in p for p in problems), str(problems))
+    # …and a package of the repo cannot be hidden by calling it upstream on another shard.
+    _, problems = fold({1: _seeded(1, 2, 2, ["A"], ["B"]), 2: _seeded(2, 2, 2, ["B"], ["U"])}, 2)
+    check("a package both gated and called upstream is refused",
+          any("called UPSTREAM" in p and "(B)" in p for p in problems), str(problems))
 
     # A missing shard is the finding, not a shorter merge.
     _, problems = fold({1: _log(1, 2, 4, ["A", "C"], ["B"])}, 2)
