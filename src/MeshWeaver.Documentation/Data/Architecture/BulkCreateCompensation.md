@@ -95,7 +95,7 @@ the other, in caller order:
 | no row | the write was never stored | `Landed`: created now, handlers included |
 | a row with this attempt's stamp | the write WAS stored | `Completed`: its handlers run now, on the row as it is |
 | any other row | another writer created it | `AlreadyPresent`: left alone |
-| a check or a permission that now refuses it, and a row with this attempt's stamp | the write landed late, but the create is no longer allowed | `Dropped`: no handler runs, and the unfinished row is removed while it is unedited |
+| a check or a permission that now refuses it, and a row with this attempt's stamp | the write landed late, but the create is no longer allowed | `Dropped`: no handler runs; the row stays and is reported |
 
 - **The re-issue comes before the read.** It is an insert, so PostgreSQL lets it wait for an earlier insert
   of the same key and decides it after that one has committed or gone. A read could look too early.
@@ -104,8 +104,12 @@ the other, in caller order:
 - **No step is waited for without end.** Post-creation steps that do not finish within the request budget
   are reported as `Dropped` and keep running; the row is kept. If such a step fails later, that is logged
   and the row still stays: it was reported as kept.
-- **A step that fails in time removes the row again,** as in any create, but only while it is unedited: it
-  still has the version the batch wrote (1, or the version the caller carried).
+- 🚨 **A late row is never removed.** Unlike in a create that is still running, a step that fails leaves the
+  row in place. It is reported as `Dropped` and named at Error: read it, and if it is incomplete, delete it
+  and create it again. Another writer or replica may have finished the node meanwhile, and the row does not
+  show that reliably: a batch retry elsewhere can upsert it, which keeps the creation stamp and writes
+  version 1 again. A read before the delete does not exclude it either, because the upsert can come between
+  the two.
 - **Without a record there is no promise.** When a node could not be recorded (no ledger on the host, or
   a journal that cannot be written), the caller is told that nothing settles it and to read the nodes
   first. The reason is then `Unknown`, not `Unavailable`, because a retry would skip a late row.
@@ -125,7 +129,8 @@ the other, in caller order:
   recognised as this attempt's, and is reported as `AlreadyPresent`.
 - A second refusal is reported as `Dropped` and is not tried again.
 - A retry that reaches another replica does not see the record. If it overlaps with the settlement, a
-  node's handlers can run twice, as with any two bulk creates of the same path.
+  node's handlers can run twice, as with any two bulk creates of the same path. The settlement never removes
+  a node that was finished that way.
 
 **A batch is still many transactions.** `WriteMany` reaches PostgreSQL node by node, because
 `MonotonicWriteGuardStorageAdapter` and `VersionWritingStorageAdapter` do not override it and the
