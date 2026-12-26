@@ -270,13 +270,14 @@ public static class EditLayoutArea
     /// Plain free-text string properties span the full row (<c>Xs(12)</c> at every breakpoint) so long values
     /// stay readable without entering edit mode; structured values (numbers, dates, booleans, enums,
     /// dimension / mesh-node references, fixed option lists — all short labels) keep the compact responsive
-    /// cells (<c>Xs(12).Md(6).Lg(4)</c>, up to three per row on large screens).
+    /// cells (<c>Xs(12).Md(6).Lg(4)</c>, up to three per row on large screens). A list of records takes the
+    /// full row too: each element is a row of fields.
     /// </summary>
     /// <param name="skin">The grid item skin to configure.</param>
     /// <param name="property">The property rendered in this grid cell.</param>
     /// <returns>A new <see cref="LayoutGridItemSkin"/> with the sizing appropriate for the property.</returns>
     public static LayoutGridItemSkin WithPropertyCellSizing(this LayoutGridItemSkin skin, PropertyInfo property)
-        => IsFreeTextProperty(property)
+        => IsFreeTextProperty(property) || EditorExtensions.RecordListMembers(property) is not null
             ? skin.WithXs(12)
             : skin.WithXs(12).WithMd(6).WithLg(4);
 

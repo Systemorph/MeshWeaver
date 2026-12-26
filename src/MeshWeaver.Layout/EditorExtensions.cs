@@ -1194,6 +1194,10 @@ public static class EditorExtensions
             return BuildCollectionSection(host, property, dataId, isEditable, boundDataContext: boundDataContext);
         }
 
+        // A list of records on a node: one row of fields per element, bound into the node's array.
+        if (isEditable && BuildRecordListSection(host, property, dataId, boundDataContext) is { } recordList)
+            return recordList;
+
         // Handle markdown properties - full width with Done button
         var uiControlAttr = property.GetCustomAttribute<UiControlAttribute>();
         if (IsMarkdownProperty(property))
@@ -1718,7 +1722,8 @@ public static class EditorExtensions
             // it Immediate, so a single keystroke overwrites the whole list with a string and corrupts
             // the node's content (the node then fails to deserialize and the form degrades to editing
             // JsonElement internals). Render the value read-only — the same LabelControl the display
-            // path uses — until a real collection editor exists, so an edit can never destroy the list.
+            // path uses — so an edit can never destroy the list. A list of records bound to a node
+            // never gets here: it has a real editor (BuildRecordListSection, #9585).
             editCtrl = new LabelControl(jsonPointer);
         }
         else if (IsObjectValued(propType))
@@ -2247,6 +2252,131 @@ public static class EditorExtensions
             items.Add(newItem);
             return true;
         });
+    }
+
+    /// <summary>
+    /// The editor of a list of records that is bound to a NODE (MeshWeaver#9585): a row of fields per
+    /// element, a remove button in every row and an add button below. The row is declared once and the
+    /// client repeats it over the node's own array, so every field reads from and writes to the node;
+    /// adding and removing go through the node stream. Nothing is copied into <c>/data</c>.
+    ///
+    /// <para>Null — the caller then shows the value read-only, as before — when the form is not bound
+    /// to a node, when the hub has no mesh to write to, or when an element has a member no row field
+    /// can edit (see <see cref="RecordListMembers"/>): a row that silently left a member out would
+    /// look complete.</para>
+    /// </summary>
+    private static UiControl? BuildRecordListSection(
+        LayoutAreaHost host, PropertyInfo property, string dataId, string? boundDataContext)
+    {
+        if (LayoutAreaReference.TryParseMeshNodeDataContext(boundDataContext) is not { } node
+            || property.GetCustomAttribute<UiControlAttribute>() is { EditControlType: not null } or { DisplayControlType: not null }
+            || RecordListMembers(property) is not { } members
+            || host.Hub.ServiceProvider.GetService<INodeBoundListWriter>() is not { } writer)
+            return null;
+
+        var propName = property.Name.ToCamelCase()!;
+        var listContext = LayoutAreaReference.GetMeshNodeDataContext(node.NodePath, node.BindContent,
+            string.IsNullOrEmpty(node.SubPath) ? propName : $"{node.SubPath}/{propName}");
+        var rowDataId = $"{dataId}_{propName}";
+
+        var row = Controls.Stack
+            .WithOrientation(Orientation.Horizontal)
+            .WithWidth("100%")
+            .WithStyle("flex-wrap: wrap; gap: 8px; align-items: flex-end;");
+        foreach (var member in members.Members)
+        {
+            var label = GetToggleableDisplayName(member, host);
+            var field = IsReadOnlyMember(member)
+                ? new LabelControl(new JsonPointerReference(member.Name.ToCamelCase()!))
+                // The row's context comes from the client, which appends the row's index to the list's.
+                : BuildEditControl(host, member, rowDataId, $"editState_{rowDataId}_{member.Name}", isToggleable: false)
+                    with { DataContext = null };
+            row = row.WithView(field is IFormControl form ? (UiControl)form.WithLabel(label) : field);
+        }
+
+        row = row.WithView(Controls.Button(host.Localize("common.remove"))
+            .WithAppearance(Appearance.Lightweight)
+            .WithReactiveClickAction(ctx => ctx.Row is { } clicked
+                ? writer.Remove(ctx.Hub, listContext, clicked)
+                : Observable.Throw<Unit>(new InvalidOperationException("The click does not say which row it came from."))));
+
+        return Controls.Stack
+            .WithWidth("100%")
+            .WithStyle("padding: 4px 0; gap: 8px;")
+            .WithView(Controls.Label(GetToggleableDisplayName(property, host))
+                .WithStyle("font-weight: 600; color: var(--neutral-foreground-hint); font-size: 0.875rem;"))
+            .WithView(new ItemTemplateControl(row, new JsonPointerReference("")) { DataContext = listContext })
+            .WithView(Controls.Button(host.Localize("ui.plusAdd"))
+                .WithAppearance(Appearance.Lightweight)
+                .WithStyle("align-self: flex-start;")
+                .WithReactiveClickAction(ctx => writer.Add(
+                    ctx.Hub, listContext, NewRecord(members.ElementType, ctx.Hub.JsonSerializerOptions))));
+    }
+
+    /// <summary>
+    /// The element type and the members a row of <paramref name="property"/>'s list shows, or null when
+    /// the property is not a list of records whose every member a single field can hold.
+    /// </summary>
+    internal static (Type ElementType, IReadOnlyList<PropertyInfo> Members)? RecordListMembers(PropertyInfo property)
+    {
+        if (property.PropertyType == typeof(string) || property.HasAttribute<MeshNodeCollectionAttribute>())
+            return null;
+        var element = property.PropertyType.GetInterfaces().Append(property.PropertyType)
+            .Where(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IReadOnlyList<>))
+            .Select(i => i.GetGenericArguments()[0])
+            .FirstOrDefault();
+        if (element is null || element.IsAbstract || !IsObjectValued(element)
+            || element.IsDefined(typeof(System.Text.Json.Serialization.JsonPolymorphicAttribute), inherit: false))
+            return null;
+        var members = element.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(p => p.GetIndexParameters().Length == 0
+                        && p.GetCustomAttribute<BrowsableAttribute>()?.Browsable != false
+                        && p.GetCustomAttribute<System.Text.Json.Serialization.JsonIgnoreAttribute>() is not
+                            { Condition: System.Text.Json.Serialization.JsonIgnoreCondition.Always })
+            .ToArray();
+        return members.Length > 0 && members.All(IsRowMember) ? (element, members) : null;
+    }
+
+    /// <summary>A member one field of a row can show and write.</summary>
+    private static bool IsRowMember(PropertyInfo member)
+    {
+        var type = member.PropertyType;
+        // The Browse button of a [ContentItem] writes to the form's own /data entry, not to the row.
+        if (member.HasAttribute<ContentItemAttribute>())
+            return false;
+        return type == typeof(string) || type.IsIntegerType() || type.IsRealType()
+               || type == typeof(bool) || type == typeof(bool?)
+               || type == typeof(DateTime) || type == typeof(DateTime?)
+               || PickableEnumType(type) is not null;
+    }
+
+    private static bool IsReadOnlyMember(PropertyInfo member)
+        => !member.CanWrite || member.HasAttribute<KeyAttribute>()
+           || member.GetCustomAttribute<EditableAttribute>()?.AllowEdit == false;
+
+    /// <summary>
+    /// A new, empty element as JSON. A <c>required</c> member gets the empty value of its type, because
+    /// the node's content could not be read back without it.
+    /// </summary>
+    private static System.Text.Json.Nodes.JsonObject NewRecord(Type elementType, JsonSerializerOptions options)
+    {
+        var canCreate = elementType.IsValueType || elementType.GetConstructor(Type.EmptyTypes) is not null;
+        var json = (canCreate
+                       ? JsonSerializer.SerializeToNode(Activator.CreateInstance(elementType), elementType, options)
+                       : null) as System.Text.Json.Nodes.JsonObject
+                   ?? new System.Text.Json.Nodes.JsonObject();
+        foreach (var member in elementType.GetProperties().Where(p => p.HasAttribute<RequiredMemberAttribute>()))
+        {
+            var name = member.GetCustomAttribute<System.Text.Json.Serialization.JsonPropertyNameAttribute>()?.Name
+                       ?? options.PropertyNamingPolicy?.ConvertName(member.Name) ?? member.Name;
+            json[name] ??= member.PropertyType == typeof(string)
+                ? ""
+                : member.PropertyType.IsValueType
+                    ? JsonSerializer.SerializeToNode(Activator.CreateInstance(member.PropertyType), member.PropertyType, options)
+                    : null;
+        }
+
+        return json;
     }
 
     /// <summary>
