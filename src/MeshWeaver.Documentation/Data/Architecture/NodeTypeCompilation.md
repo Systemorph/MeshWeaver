@@ -719,6 +719,12 @@ overlay drops "please correct the code" for the retry copy (#641),
 — which `NodeTypeBakeGateState` files under *not evaluated* rather than as a regression. A real
 Roslyn error on an established set is untouched: `Error` → `CompileError` → it still gates.
 
+**The page is in the viewer's language; the reply is not.** Every activation error page takes its
+heading, reason, summary and guidance from the text catalog when it renders
+(`NodeTypeEnrichmentHelpers.WithCauseOverlay`, #10231). Compiler output, loader messages and
+recorded text without a key are shown as recorded, and the reply to a typed request
+(`UnhandledMessageNack`) stays English because callers and logs read it.
+
 ---
 
 ## Activations behind an in-flight compile show LIVE progress — never a silent park

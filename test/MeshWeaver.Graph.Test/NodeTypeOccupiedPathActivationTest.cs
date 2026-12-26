@@ -60,7 +60,7 @@ public class NodeTypeOccupiedPathActivationTest(ITestOutputHelper output) : HubT
     /// <c>ProbeCollision</c> does not cover. It counts its calls so the test can prove the probe
     /// really ran; a test that accidentally skipped it would pass vacuously.
     /// </summary>
-    private sealed class NeverAnsweringQueryCore : IMeshQueryCore
+    internal sealed class NeverAnsweringQueryCore : IMeshQueryCore
     {
         private int calls;
         public int Calls => System.Threading.Volatile.Read(ref calls);
@@ -74,7 +74,7 @@ public class NodeTypeOccupiedPathActivationTest(ITestOutputHelper output) : HubT
     }
 
     /// <summary>The healthy shape: the lookup answers with the occupant, so the probe convicts it.</summary>
-    private sealed class AnsweringQueryCore(MeshNode occupant) : IMeshQueryCore
+    internal sealed class AnsweringQueryCore(MeshNode occupant) : IMeshQueryCore
     {
         public IObservable<QueryResultChange<T>> Query<T>(
             MeshQueryRequest request, JsonSerializerOptions options)
@@ -86,7 +86,7 @@ public class NodeTypeOccupiedPathActivationTest(ITestOutputHelper output) : HubT
     }
 
     /// <summary>Serves the occupant as the NodeType path's stream — what the slow path binds to.</summary>
-    private sealed class TypeNodeStreamCache(IObservable<MeshNode> typeNodeStream) : IMeshNodeStreamCache
+    internal sealed class TypeNodeStreamCache(IObservable<MeshNode> typeNodeStream) : IMeshNodeStreamCache
     {
         public IObservable<MeshNode> GetStream(string path) => typeNodeStream;
         public IObservable<MeshNode> GetStream(string path, JsonSerializerOptions options)
@@ -212,8 +212,27 @@ public class NodeTypeOccupiedPathActivationTest(ITestOutputHelper output) : HubT
             .Take(1)
             .Should().Within(25.Seconds()).Emit("both routes end on the refusal",
                 cancellationToken: TestContext.Current.CancellationToken);
+        var markdown = await RenderPage(Mesh, enriched, locale);
+        Output.WriteLine(markdown);
+
+        var expected = locale == "de"
+            ? new[] { "Diese Seite kann nicht angezeigt werden", "ist nicht registriert", "keine Typdeklaration" }
+            : ["This page can't be displayed", "is not registered", "not a type declaration"];
+        foreach (var text in expected)
+            markdown.Should().Contain(text);
+        foreach (var identifier in new[] { NodeTypePath, "Markdown", InstancePath })
+            markdown.Should().Contain(identifier, "the page names both sides of the collision");
+        markdown.Should().NotContain("Please correct the code", "nothing failed to compile");
+        if (locale == "de")
+            foreach (var english in new[] { "is not registered", "can't be displayed", "Activation cannot proceed" })
+                markdown.Should().NotContain(english, "a German viewer must not be shown the English sentence");
+    }
+
+    /// <summary>The markdown a viewer with <paramref name="locale"/> reads on the overlay page of an enriched instance.</summary>
+    internal static async Task<string> RenderPage(IMessageHub mesh, MeshNode enriched, string locale)
+    {
         // Only the layout: the self-heal watcher the enrichment also arms is not under test here.
-        var instance = Mesh.GetHostedHub(new Address("occupiedinstance", "1"),
+        var instance = mesh.GetHostedHub(new Address("occupiedinstance", "1"),
             c => enriched.HubConfiguration!(c.AddData()));
 
         var access = instance.ServiceProvider.GetRequiredService<AccessService>();
@@ -225,20 +244,7 @@ public class NodeTypeOccupiedPathActivationTest(ITestOutputHelper output) : HubT
         var body = ((StackControl)card!).Areas.Should().ContainSingle().Subject.Area!.ToString()!;
         var control = await page.GetControlStream(body)
             .Should().Within(10.Seconds()).Match(c => c is MarkdownControl);
-        var markdown = ((MarkdownControl)control!).Markdown!.ToString()!;
-        Output.WriteLine(markdown);
-
-        var expected = locale == "de"
-            ? new[] { "Diese Seite kann nicht angezeigt werden", "ist nicht registriert", "keine Typdeklaration" }
-            : ["This page can’t be displayed", "is not registered", "not a type declaration"];
-        foreach (var text in expected)
-            markdown.Should().Contain(text);
-        foreach (var identifier in new[] { NodeTypePath, "Markdown", InstancePath })
-            markdown.Should().Contain(identifier, "the page names both sides of the collision");
-        markdown.Should().NotContain("Please correct the code", "nothing failed to compile");
-        if (locale == "de")
-            foreach (var english in new[] { "is not registered", "can't be displayed", "Activation cannot proceed" })
-                markdown.Should().NotContain(english, "a German viewer must not be shown the English sentence");
+        return ((MarkdownControl)control!).Markdown!.ToString()!;
     }
 
     /// <summary>Every string the page supplies comes from the catalog and exists in every shipped language.</summary>
