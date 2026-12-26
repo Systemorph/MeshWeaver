@@ -74,6 +74,8 @@ public class DisposalStallNamesThePumpTest : HubTestBase
                 "the wedge under test is a STARTED hub whose pump stops turning — not a hub that "
                 + "never finished starting");
 
+            await PumpIsIdle(victim);
+
             // From here the scheduler accepts tasks and runs none. Dispose() posts its
             // ShutdownRequest, the turn loop latches `draining` and schedules exactly one DrainOne
             // onto this scheduler — which holds it. Queue depth 1, drain latched, nothing dequeued,
@@ -194,6 +196,7 @@ public class DisposalStallNamesThePumpTest : HubTestBase
 
             // The child holds a drain BEFORE its parent is disposed — the state the counter-only
             // wait returned early on.
+            await PumpIsIdle(child);
             childScheduler.Pause();
             child.Post(new Ping(), o => o.WithTarget(child.Address));
             var childLine = $"Hub {child.Address} ";
@@ -205,6 +208,7 @@ public class DisposalStallNamesThePumpTest : HubTestBase
 
             // The parent owes itself a reply the frozen responder cannot give yet, so its Quiescing
             // phase waits on that callback instead of passing in a millisecond.
+            await PumpIsIdle(responder);
             responderScheduler.Pause();
             heldRequest = parent.Observe(new Ping(), o => o.WithTarget(responder.Address))
                 .Subscribe(_ => { }, _ => { });
@@ -306,6 +310,7 @@ public class DisposalStallNamesThePumpTest : HubTestBase
 
         // Every schedule from here throws. The post latches `draining`, the schedule fails, and the
         // latch must come back off — otherwise nothing this hub is ever sent can be processed again.
+        await PumpIsIdle(victim);
         scheduler.Refuse();
         victim.Post(new Ping(), o => o.WithTarget(victim.Address));
 
@@ -372,6 +377,22 @@ public class DisposalStallNamesThePumpTest : HubTestBase
 
         protected override IEnumerable<Task> GetScheduledTasks() => [];
     }
+
+    /// <summary>
+    /// Waits until the hub's pump has released its drain latch, the precondition of every
+    /// <see cref="PausableTaskScheduler.Pause"/> and <see cref="RefusingTaskScheduler.Refuse"/>
+    /// here. Both withhold the NEXT drain; they do not stop one that is running, and a running drain
+    /// takes further turns without going back to its scheduler. The bring-up reply reaches the test from inside such a drain, so a pause straight
+    /// after it can leave that drain to take the turn the test means to freeze — for a disposal, the
+    /// <c>ShutdownRequest</c>: the hub then tears down normally and there is no stall to name.
+    /// </summary>
+    private static async Task PumpIsIdle(MessageHub hub) =>
+        await Observable.Interval(TimeSpan.FromMilliseconds(10)).StartWith(0L)
+            .Select(_ => hub.GetDisposalDiagnostics())
+            .Should().Within(TestTimeouts.Convergence)
+            .Match(s => s.Contains("draining=False", StringComparison.Ordinal),
+                "PRECONDITION: the bring-up drain must have ended before its scheduler is paused",
+                TestContext.Current.CancellationToken);
 
     private async Task<string> FirstVerdict(TimeSpan within) =>
         await Observable.Interval(TimeSpan.FromMilliseconds(100)).StartWith(0L)
