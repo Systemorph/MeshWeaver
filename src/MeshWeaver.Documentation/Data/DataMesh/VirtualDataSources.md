@@ -101,6 +101,15 @@ Understanding what happens under the hood makes it easier to reason about timing
 
 The framework wraps the observable in `Replay(1).RefCount()`, so multiple consumers within the hub share a single underlying subscription and the latest emission is always immediately available to a new subscriber.
 
+### When the provider faults
+
+A fault (a read that timed out, a refused request) is logged as an error, and the provider is **rebuilt**: the stream provider function is called again after 1 s, 2 s, 4 s … up to once a minute, for as long as the hub lives. Until a rebuild answers, the collection keeps its last rows.
+
+Two rules follow for the function you pass to `WithVirtualType`:
+
+- **Return a stream that asks its source again.** A stream you keep in a field with `Replay(1).RefCount()`, for example to share one poll between several collections, hands its first error to every later subscriber at once. Every rebuild then ends with the old fault, and only a recycle of the hub helps. Forget the kept stream when it faults, before its subscribers learn of it, so that the next call opens a new one. The sign in the log is several collections of one data source faulting together at every attempt, with the attempts spaced by exactly the pauses above and no time spent waiting for an answer.
+- **Do not start a rebuilt stream with an empty list.** An empty first value lets the hub start without waiting for the network, but after a rebuild it is written like any other value and empties the collection. Start with the rows you published last.
+
 ---
 
 ## Reading from a virtual collection
