@@ -229,7 +229,9 @@ public abstract class ABrokenPackageTypeOnANewImage(ITestOutputHelper output) : 
                     if (Materialise(configured, sp) is { } host)
                         configuration.AddConfiguration(host);
                     var own = ImmutableDictionary<string, string?>.Empty
-                        .Add(DynamicTypePreWarmerHostedService.EnabledConfigKey, "true");
+                        .Add(DynamicTypePreWarmerHostedService.EnabledConfigKey, "true")
+                        // The per-type wait of #10268, not the batch bake that normally precedes it.
+                        .Add(DynamicTypePreWarmerHostedService.BatchBakeConfigKey, "false");
                     if (RefuseReadiness is { } declared)
                         own = own.Add(NodeTypeBakeGateExtensions.PackageFailuresRefuseReadinessConfigKey, declared);
                     return configuration.AddInMemoryCollection(own).Build();

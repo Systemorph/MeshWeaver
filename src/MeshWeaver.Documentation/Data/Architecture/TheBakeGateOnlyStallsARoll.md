@@ -327,14 +327,20 @@ refused by the [publication gate](../MeshAdmission), so it wrote none of those o
 kept showing the earlier replicas' `Ok`, the only trace was a pod log whose readiness line repeated
 on every probe, and no compiler diagnostic was visible anywhere.
 
+**Why it is on this line.** Until #10268 the sweep on a gated pod could not hear a compile that failed
+on its own process: it waited five minutes for the held stamp and then filed the type as *not
+evaluated*, which never gates. It now hears the failure at once and reports the compile error, and a
+compile error does gate. The setting was ported in the same change, so a type that built on the
+previous image and fails on this one is listed as an error and the pod becomes ready, instead of a
+five-minute delay turning into a refused roll.
+
 **The declared policy.** `PreWarm:PackageFailuresRefuseReadiness` (default **off**) decides what
 a failing package type does to readiness:
 
 | Failure | Default | With `PackageFailuresRefuseReadiness=true` |
 |---|---|---|
 | A package type fails: compile error, upstream failed, faulted activation, untracked module with no bundle for this framework, "not seeded" | Recorded in `NodeTypeBakeGateState.Errored`. The pod goes Ready and is admitted. | `Regressed` (the old contract): the roll stalls. |
-| Adopt-only boot ("bake at build"): a type no CI-built bundle covers on this image | Named in the gate detail and in `Errored`; the pod goes Ready. The type compiles on first access, and the compile watcher stamps its own Error if it cannot build. No adoption stamp is published for a bundle that was never adopted. | `Faulted` (unproven). |
-| The sweep or adoption could not run at all (the enumeration threw, the store could not be read, the build coordination node was unreachable) | `Faulted`: readiness is still refused. | Same. |
+| The sweep could not run at all (the enumeration threw, the store could not be read, the build coordination node was unreachable) | `Faulted`: readiness is still refused. | Same. |
 | The host cannot boot, or a static core type does not load | The process does not come up; this gate never sees it. | Same. |
 
 **What the type record says.** With the pod admitted, the compile's own stamp is no longer withheld:
@@ -351,18 +357,18 @@ types at Error (`DynamicTypePreWarmer: N NodeType(s) are at Error on this pod an
 Nothing repeats: the refusal line that used to print on every readiness probe is gone because the
 probe is now healthy.
 
-**Bake at build still holds.** CI bundles stay the primary path; this changes only what an uncovered
-or failing type costs the platform. Find the failing types with
+An adopt-only boot (`PreWarm:DynamicTypes` off) has no readiness verdict on this line, so the setting
+changes nothing there. Find the failing types with
 `search 'nodeType:NodeType content.compilationStatus:Error partitions:all'` and fix them in their
 package. A type whose bundle is missing needs the package rebuilt for this framework identity.
 
 The class default of `NodeTypeBakeGateState.PackageFailuresRefuseReadiness` stays strict, so a unit
 test that builds the state directly keeps pinning the old rule; the host registration
 (`AddNodeTypeBakeGate`) declares the policy from configuration. Pinned by
-`APackageFailureIsAnErrorNotARefusalTest` (a real untracked-module type: the pod is Ready, admitted,
-and the shared record reads `Error` with the named refusal; a sweep that could not run still refuses;
-a held Error stamp is released on admission and withheld under the strict option) and, for the strict
-option, `ARegistryOnlyInstallationAdoptsBeforeTheSweepJudgesTest`.
+`APackageFailureIsAnErrorNotARefusalTest` (the hosted warm-up over a type that built on the previous
+image and does not compile now, with the setting absent: the pod is ready, admitted, and the shared
+record reads `Error` with the compiler's text; a sweep that could not run still refuses) and its
+strict control `APackageFailureRefusesTheRollWhenDeclaredTest`.
 
 ## What this does not cover
 
