@@ -215,6 +215,13 @@ with these settings:
 > negative controls over options without the rule). Options built OUTSIDE the hub (a bare
 > `new JsonSerializerOptions` with `WhenWritingDefault`) do not get the rule.
 >
+> **The same loss duplicated list rows.** The owner merges a rewritten array by comparing whole
+> elements with the writer's base (`MeshNodePatchMerge.MergeArray`). While a stored `0` was dropped,
+> the writer read the row back with the member's initializer (`-1`) and the owner's JSON lacked the
+> member: two spellings of one row, so the replaced row was not recognised and stayed beside the new
+> one (MeshWeaver#10213). Guard: `AListWrittenTwiceHoldsNoDuplicateRowsTest`, red on both symptoms
+> when its row type is taken out of the rule.
+>
 > `WriteIndented` and `PropertyNameCaseInsensitive` are **not** set on the hub's options —
 > they keep the `System.Text.Json` defaults (`false`). Indented output is opt-in per adapter:
 > `FileSystemStorageAdapterFactory` supplies a `writeOptionsModifier` that copies the options

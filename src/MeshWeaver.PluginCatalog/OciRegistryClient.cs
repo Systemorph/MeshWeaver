@@ -31,7 +31,7 @@ namespace MeshWeaver.PluginCatalog;
 /// <c>WWW-Authenticate: Bearer realm="…",service="…"</c> → <c>GET {realm}?service=…&amp;scope=…</c>
 /// with the Basic credential → the bearer the realm answers, cached per pull scope for the life of
 /// this client and sent on every later request. A bearer the registry refuses is dropped and
-/// exchanged once more; a second refusal is reported as the revocation it is.</para>
+/// exchanged once more; a second refusal is reported as a repository not granted.</para>
 ///
 /// <para><b>Or no credential at all — for a registry DECLARED public</b>
 /// (<see cref="Anonymous"/>, MeshWeaver.Deploy#65). A public registry (<c>ghcr.io</c> for a public
@@ -433,8 +433,9 @@ public sealed class OciRegistryClient
         if (response.StatusCode != HttpStatusCode.Unauthorized)
             return response;
 
-        // A bearer we held and the registry refused is gone — exchanged once more below; a second
-        // refusal is the revocation ReadTagPage/the callers report.
+        // A bearer we held and the registry refused is gone — exchanged once more below. A second
+        // refusal is NOT a bad credential: the realm has just accepted it. Its token carries no pull
+        // right for this repository, which the registry answers with the same 401 (#10228).
         if (bearer is not null)
             bearers.TryRemove(scope, out _);
 
@@ -448,8 +449,9 @@ public sealed class OciRegistryClient
         {
             retried.Dispose();
             throw new RegistryRefusedException(
-                $"{registry} refused the bearer it had just issued for {repository} — the credential "
-                + "was revoked between the exchange and the request.");
+                $"{registry} accepted the credential and issued a bearer, then answered 401 for {repository} — "
+                + "the repository is not granted to this credential, or it does not exist. The credential "
+                + "itself is accepted; what is missing is a licence that covers the repository.");
         }
         return retried;
     }
