@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reactive.Linq;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
@@ -8,7 +9,9 @@ using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace MeshWeaver.Graph.Test;
@@ -112,6 +115,89 @@ public class ExecuteTimeInterlockTest(ITestOutputHelper output) : MonolithMeshTe
         (nack?.ErrorType).Should().NotBe(ErrorType.ExecutionRefused,
             $"{provenance} is not PROVEN stale, so the execute-time interlock must not fire — "
             + "this is the assertion that stops the gate being tightened into an outage");
+    }
+
+    /// <summary>
+    /// MeshWeaver#10097 — the refusal is the TYPE's. The first instance says it at Critical; the next
+    /// instance of the same type is refused just the same and says it at Information, still named. A
+    /// moved source is a new fact and is Critical again. This is the mesh that takes prebuilt bundles
+    /// only, where nothing on the process can replace the build.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ARefusedType_IsCriticalOnce_AndEveryInstanceIsStillRefused()
+    {
+        Mesh.ServiceProvider.GetRequiredService<IConfiguration>()[PrebuiltAssemblySeeder.RequirePrebuiltConfigKey] = "true";
+        var log = new RecordingLogger();
+        var refused = Adopted(BuildProvenance.AdoptionRefused);
+        Task Activate(string instance, NodeTypeDefinition definition) =>
+            ActivateRefused("T/RefusedOnce", instance, definition, log, TestContext.Current.CancellationToken);
+
+        await Activate("first", refused);
+        await Activate("second", refused);
+        log.Refusals.Should().HaveCount(2);
+        log.Refusals[0].Level.Should().Be(LogLevel.Critical);
+        log.Refusals[1].Level.Should().Be(LogLevel.Information, "the same refusal of the same type is not a new fact");
+        log.Refusals[1].Text.Should().Contain("second", "each refused instance is still named");
+
+        await Activate("third", refused with { CurrentSourceFingerprint = "movedfingerprint3" });
+        log.Refusals[2].Level.Should().Be(LogLevel.Critical, "the source moved: a new refusal");
+    }
+
+    /// <summary>
+    /// MeshWeaver#10182 — on a mesh that compiles module content the refusal has already asked for the
+    /// compile that ends it, so an instance meeting it is a Warning that promises the re-bind, not a
+    /// Critical that sends an operator to recompile by hand. Whatever the record's status reads: during
+    /// a roll the other platform generation can stamp it Unavailable. The instance is refused all the
+    /// same. Switched to prebuilt bundles only, the same refusal is Critical.
+    /// </summary>
+    [Theory(Timeout = 60_000)]
+    [InlineData(CompilationStatus.Ok)]
+    [InlineData(CompilationStatus.Pending)]
+    [InlineData(CompilationStatus.Unavailable)]
+    public async Task ARefusalThisMeshHeals_IsAWarning_AndCriticalOnceItCannot(CompilationStatus status)
+    {
+        var typePath = $"T/RefusedHealing{status}";
+        var log = new RecordingLogger();
+        var refused = Adopted(BuildProvenance.AdoptionRefused) with { CompilationStatus = status };
+
+        await ActivateRefused(typePath, "healing", refused, log, TestContext.Current.CancellationToken);
+        log.Refusals.Should().ContainSingle().Which.Level.Should().Be(LogLevel.Warning);
+        log.Refusals[0].Text.Should().Contain("re-binds when that build lands")
+            .And.NotContain("Recompile this type", "there is nothing for an operator to do");
+
+        Mesh.ServiceProvider.GetRequiredService<IConfiguration>()[PrebuiltAssemblySeeder.RequirePrebuiltConfigKey] = "true";
+        await ActivateRefused(typePath, "stuck", refused, log, TestContext.Current.CancellationToken);
+        log.Refusals[1].Level.Should().Be(LogLevel.Critical, "nothing on this process can replace the build now");
+        log.Refusals[1].Text.Should().Contain("rebake and republish");
+    }
+
+    private async Task ActivateRefused(
+        string typePath, string instance, NodeTypeDefinition definition, ILogger log, CancellationToken cancellationToken)
+    {
+        var verdict = await NodeTypeEnrichmentHelpers
+            .ApplyStreamResult(
+                MeshNode.FromPath(typePath) with { NodeType = MeshNode.NodeTypePath, Content = definition },
+                new MeshNode(instance, TestPartition) { NodeType = typePath },
+                typePath, EmptyMeshConfiguration(), compilationService: null, Mesh, log)
+            .Take(1)
+            .Should().Within(EnrichBudget).Emit("a refusal is a verdict", cancellationToken: cancellationToken);
+        (verdict.HubConfiguration?.Invoke(new MessageHubConfiguration(null, new Address("probe", instance)))
+            .Get<UnhandledMessageNack>()?.ErrorType).Should().Be(ErrorType.ExecutionRefused);
+    }
+
+    private sealed class RecordingLogger : ILogger
+    {
+        private readonly List<(LogLevel Level, string Text)> refusals = [];
+        public IReadOnlyList<(LogLevel Level, string Text)> Refusals => refusals;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            var text = formatter(state, exception);
+            if (text.Contains("is NOT being armed", StringComparison.Ordinal))
+                refusals.Add((logLevel, text));
+        }
     }
 
     /// <summary>

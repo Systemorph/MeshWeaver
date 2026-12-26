@@ -86,14 +86,18 @@ public static class ModuleActivationStatus
             || !loadedGenerations.TryGetValue(module.Trim(), out var leaf))
             return null;
         var entry = activation.Entries.FirstOrDefault(e => string.Equals(e.Name, module.Trim(), StringComparison.OrdinalIgnoreCase));
-        if (entry is null)
-            return null;
-        if (string.Equals(entry.Directory, leaf, StringComparison.Ordinal))
-            return Blank(entry.Version);
-        if (string.Equals(entry.PreviousDirectory, leaf, StringComparison.Ordinal))
-            return Blank(entry.PreviousVersion);
-        return null;
+        return entry is null ? null : VersionOf(entry, leaf, activation.MeshModuleSet);
     }
+
+    /// <summary>The version of one generation of <paramref name="entry"/>'s module: the head's, the previous
+    /// one's, or what the mesh's set recorded. A module held back (#9295) runs a generation the entry stops
+    /// naming once two later ones have landed.</summary>
+    internal static string? VersionOf(ModuleActivationEntry entry, string leaf, ModuleSet? meshSet) =>
+        string.Equals(entry.Directory, leaf, StringComparison.Ordinal) ? Blank(entry.Version)
+        : string.Equals(entry.PreviousDirectory, leaf, StringComparison.Ordinal) ? Blank(entry.PreviousVersion)
+        : string.Equals(meshSet?.Generations.GetValueOrDefault(entry.Name), leaf, StringComparison.Ordinal)
+            ? Blank(meshSet?.Versions?.GetValueOrDefault(entry.Name))
+        : null;
 
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 

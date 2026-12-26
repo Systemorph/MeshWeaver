@@ -24,7 +24,7 @@
 #
 # 🚨 ADDING AN IMAGE TO THE SET touches THREE places, all in main-cd.yml plus this file:
 #   1. its own build job (push ONLY the staging tag),
-#   2. the `promote` job (identity tags in phase A, pointers in phase B),
+#   2. the `promote` job (version tag in phase A, pointers in phase B, the commit tag in its last step),
 #   3. the `REPOS` list below — otherwise nothing ever asserts it shipped. That list IS the count;
 #      every assertion in this file iterates it. `mw-core-tests` (core's built test assemblies, the
 #      set's fifth digest — Doc/Architecture/DeployTestSwitchLatest, D3) is its newest member.
@@ -45,10 +45,15 @@
 # later phase legitimately has not written, exactly like the portal's `<version>` (below).
 #
 # 🚨 `--pointers <version>` IS OPT-IN, AND THE OPT-IN IS AN ORDERING FACT, NOT A PREFERENCE.
-# `promote` writes tags in three phases: A = `<short-sha>` on all three plus the tester's and the
-# migration's `<version>`; B = `main` on all three and `mw-plugin-test:latest`; C = the portal's
-# `<version>`, LAST and alone, because that single PUT is what arms the self-updater. So the pointer
-# set is only whole after phase C, and ONLY a caller that runs after `promote` may pass the flag:
+# `promote` writes A = `<version>` on every repository but the portal; B = the line's label on all of
+# them and `mw-plugin-test:latest`; and, as its LAST step, `<short-sha>` on all of them. Phase C — the
+# portal's `<version>`, alone, because that single PUT is what arms the self-updater — is `arm`'s. So
+# ONLY a caller that runs after `promote` may pass the flag:
+#
+# 🚨 AND THAT ORDER IS WHAT MAKES THE SHA TAGS AN ANSWER (MeshWeaver#10186). The probe without
+# `--pointers` may read "commit tags on every repository" as "this set was promoted" only because
+# nothing `promote` owes is written after them. While phase A wrote them first, a promotion that died
+# in phase B read as complete and was never repaired. `test-cd-steps.py` runs the job and holds it.
 #
 #   * `verify-images` (`needs: promote`) passes it — it asserts what the run shipped.
 #   * `release.yml` passes it — it promotes an already-promoted set, so phase C is long past.

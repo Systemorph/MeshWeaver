@@ -371,6 +371,8 @@ meshService.CreateNode(satelliteCell)
 
 > *Fire-and-forget callsite detected: 'MeshNodeStreamHandle.Update(path='…')' returned a cold IObservable that was never subscribed — the side effect did NOT run. Add .Subscribe(_ => { }, ex => logger.LogWarning(ex, ...)) at the callsite.*
 
+Every write verb of `IMeshService` — `CreateNode`, `CreateNodes`, `UpdateNode`, `CreateOrUpdateNode`, `DeleteNode`, `CopyNode` — returns through the same guard and is named in the warning with its path (#10195). The guard is about calls nobody subscribed. A call that was subscribed and never answered ends in the hub's `RequestTimeout` with a named `TimeoutException`.
+
 Treat that warning as a hard failure. Search the log channel `MeshWeaver.Mesh.RequireSubscribe` after every test or CI run.
 
 ### Compile-time signal

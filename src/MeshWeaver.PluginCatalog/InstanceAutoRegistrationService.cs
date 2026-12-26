@@ -1953,6 +1953,47 @@ public sealed class InstanceAutoRegistrationService(
         + "(2) no package of that id exists under source {Source}; (3) the listing failed.";
 
     /// <summary>
+    /// The stable template of the Error a named entry raises when its source DOES list the package but an
+    /// earlier source lists the same id, and the catalog keeps the first (MeshWeaver#9182).
+    /// </summary>
+    internal const string NamedEntryShadowedTemplate =
+        "[DefaultInstall] PluginCatalog:InstallByDefault names {Entry} exactly, and the default install "
+        + "selects NOTHING for it: source {Winner} lists the same id first, and the first source wins. "
+        + "Name the package from that source, or change the order of the sources.";
+
+    /// <summary>
+    /// The stable template of the Error a named entry raises when the earlier row that took its id is itself
+    /// REFUSED by plan tier (MeshWeaver#10071): naming the package from that source would only reach the refusal.
+    /// </summary>
+    internal const string NamedEntryShadowedByRefusedTemplate =
+        "[DefaultInstall] PluginCatalog:InstallByDefault names {Entry} exactly, and the default install "
+        + "selects NOTHING for it: source {Winner} lists the same id first, the first source wins, and the "
+        + "registry REFUSES that one by plan tier: it needs plan tier {RequiredTier}, this instance is on "
+        + "{Plan}. Put source {Source} first; naming the package from the earlier source works only on that plan.";
+
+    /// <summary>
+    /// The stable template of the Error a named entry raises when its own source's row is refused by plan tier
+    /// while an earlier source's row, which the registry does offer, holds the id (MeshWeaver#10071). Raising the
+    /// plan alone would not select the entry; naming the package from the earlier source does.
+    /// </summary>
+    internal const string NamedEntryRefusedButOfferedElsewhereTemplate =
+        "[DefaultInstall] PluginCatalog:InstallByDefault names {Entry} exactly, and the registry REFUSES it by "
+        + "plan tier: it needs plan tier {RequiredTier}, this instance is on {Plan}. Source {Winner} lists the "
+        + "same id first, and the registry offers that one: name the package from there. Raising the plan alone "
+        + "does not select the named one, because the first source wins.";
+
+    /// <summary>
+    /// The stable template of the Error a named entry raises when its source answered and listed no package
+    /// of its own (MeshWeaver#9182): the finding is about the source, not about one package.
+    /// </summary>
+    internal const string NamedEntrySourceListsNothingTemplate =
+        "[DefaultInstall] PluginCatalog:InstallByDefault names {Entry} exactly, and the default install "
+        + "selects NOTHING for it: its source {Source} answered, and listed no package at all to this "
+        + "instance (plan {Plan}). Likely causes, in order: (1) the instance's grant on the registry does not "
+        + "reach that source, or its plan covers nothing in it (Settings > Instance grants); (2) the "
+        + "registry serves that source under another name.";
+
+    /// <summary>
     /// The stable template of the Error a package NAMED EXACTLY in
     /// <see cref="PluginCatalogOptions.InstallByDefault"/> raises when the registry lists it as
     /// refused by the instance's plan tier (#4097). Error, not the Warning the default set's
@@ -1994,8 +2035,14 @@ public sealed class InstanceAutoRegistrationService(
     /// <c>enterprise</c>), the registry left Hosting out of its listing, and the only line was a
     /// Warning that fired only when NO pattern matched — so the fleet heartbeat never installed for
     /// 13 days and nobody was told.</item>
-    /// <item>The same entry whose package the listing carries as REFUSED by plan tier →
-    /// <see cref="LogLevel.Error"/> (<see cref="NamedEntryRefusedByPlanTemplate"/>).</item>
+    /// <item>The same entry, when an earlier source lists the same id
+    /// (<see cref="NamedEntryShadowedTemplate"/>, or <see cref="NamedEntryShadowedByRefusedTemplate"/> when
+    /// that earlier row is refused by plan tier) or its source listed nothing at all
+    /// (<see cref="NamedEntrySourceListsNothingTemplate"/>) → <see cref="LogLevel.Error"/> naming that.</item>
+    /// <item>The same entry whose package its own source lists as REFUSED by plan tier, also when an
+    /// earlier source's row took the id →
+    /// <see cref="LogLevel.Error"/> (<see cref="NamedEntryRefusedByPlanTemplate"/>, or
+    /// <see cref="NamedEntryRefusedButOfferedElsewhereTemplate"/> when that earlier row is offered).</item>
     /// <item>Every other entry of <paramref name="wanted"/> — the whole-source <c>Source/*</c>
     /// patterns, and exact choices that are the instance's own rather than the record's — keeps
     /// today's Warning when none of them matched anything.</item>
@@ -2016,6 +2063,9 @@ public sealed class InstanceAutoRegistrationService(
     /// pass. An entry naming one of them is reported at Warning
     /// (<see cref="NamedEntrySourceNotListedTemplate"/>), never at Error: the pass has no answer to
     /// judge it by. Null when the caller does not know which source failed.</param>
+    /// <param name="listed">Every row every source listed, BEFORE the catalog keeps one per id. It tells an
+    /// entry another source shadows, and a source that listed nothing, from a missing package. Null when the
+    /// caller has only the catalog; every such entry then reads as missing.</param>
     /// <returns>The named entries reported at Error, in configuration order.</returns>
     internal static IReadOnlyList<PluginGrantEntry> ReportUnselectedOperatorEntries(
         ILogger logger,
@@ -2025,7 +2075,8 @@ public sealed class InstanceAutoRegistrationService(
         IReadOnlyCollection<string> sourceNames,
         int selectedCount,
         bool listingComplete,
-        IReadOnlyCollection<string>? failedSources = null)
+        IReadOnlyCollection<string>? failedSources = null,
+        IReadOnlyList<PackageManifest>? listed = null)
     {
         bool SourceFailed(PluginGrantEntry e) =>
             failedSources?.Any(n => string.Equals(n, e.Source, StringComparison.OrdinalIgnoreCase)) == true;
@@ -2034,7 +2085,7 @@ public sealed class InstanceAutoRegistrationService(
             sourceNames.Any(n => string.Equals(n, e.Source, StringComparison.OrdinalIgnoreCase));
         // The plan the registry decided at, as its own refusals state it — the same words the
         // plan-tier refusal line uses ("this instance is on free").
-        var plan = catalog.Select(p => p.Refusal?.InstancePlan)
+        var plan = (listed ?? catalog).Select(p => p.Refusal?.InstancePlan)
             .FirstOrDefault(p => !string.IsNullOrWhiteSpace(p)) ?? PlanUnknown;
 
         // 🚨 A bare pre-install id is qualified against EVERY mount by the deployment renderer
@@ -2052,22 +2103,47 @@ public sealed class InstanceAutoRegistrationService(
         var reported = new List<PluginGrantEntry>();
         foreach (var entry in named.Where(IsExact).Where(SourceConfigured).Distinct())
         {
-            var listed = catalog.Where(p => entry.Matches(p.Source ?? "", p.Id)).ToList();
-            if (listed.Count == 0 || listed.All(p => p.IsRefused))
+            bool IsNamedRow(PackageManifest p) => entry.Matches(p.Source ?? "", p.Id);
+            var rows = catalog.Where(IsNamedRow).ToList();
+            // What the entry's OWN source said about the package, whichever row the catalog kept.
+            var own = rows.Count > 0 ? rows : listed?.Where(IsNamedRow).ToList() ?? [];
+            // The row the catalog kept for the id, whichever source it came from.
+            var holder = catalog.FirstOrDefault(p => string.Equals(p.Id, entry.PackageId, StringComparison.Ordinal));
+            if (rows.Count == 0 || rows.All(p => p.IsRefused))
                 if (listedElsewhere.Contains(entry.PackageId))
                     continue;
-            if (listed.Count == 0 && SourceFailed(entry))
+            if (rows.Count == 0 && SourceFailed(entry))
                 logger.LogWarning(NamedEntrySourceNotListedTemplate, entry.ToString(), entry.Source);
-            else if (listed.Count == 0)
+            else if (own.Count > 0 && own.All(p => p.IsRefused) && own[0].Refusal is { } refusal)
+            {
+                if (holder is { IsRefused: false })
+                    logger.LogError(NamedEntryRefusedButOfferedElsewhereTemplate, entry.ToString(),
+                        refusal.RequiredTier, refusal.InstancePlan, holder.Source ?? "(unnamed)");
+                else
+                    logger.LogError(NamedEntryRefusedByPlanTemplate,
+                        entry.ToString(), refusal.PackageId, refusal.RequiredTier, refusal.InstancePlan);
+                reported.Add(entry);
+            }
+            else if (rows.Count == 0 && own.Count > 0 && holder is { } winner)
+            {
+                var winnerSource = winner.Source ?? "(unnamed)";
+                if (winner.Refusal is { } winnerRefusal)
+                    logger.LogError(NamedEntryShadowedByRefusedTemplate, entry.ToString(), winnerSource,
+                        winnerRefusal.RequiredTier, winnerRefusal.InstancePlan, entry.Source);
+                else
+                    logger.LogError(NamedEntryShadowedTemplate, entry.ToString(), winnerSource);
+                reported.Add(entry);
+            }
+            else if (rows.Count == 0
+                     && listed?.Any(p => string.Equals(p.Source, entry.Source, StringComparison.OrdinalIgnoreCase)) == false)
+            {
+                logger.LogError(NamedEntrySourceListsNothingTemplate, entry.ToString(), entry.Source, plan);
+                reported.Add(entry);
+            }
+            else if (rows.Count == 0)
             {
                 logger.LogError(NamedEntryNotListedTemplate,
                     entry.ToString(), plan, listingComplete, entry.Source);
-                reported.Add(entry);
-            }
-            else if (listed.All(p => p.IsRefused) && listed[0].Refusal is { } refusal)
-            {
-                logger.LogError(NamedEntryRefusedByPlanTemplate,
-                    entry.ToString(), refusal.PackageId, refusal.RequiredTier, refusal.InstancePlan);
                 reported.Add(entry);
             }
         }
@@ -2281,7 +2357,8 @@ public sealed class InstanceAutoRegistrationService(
                     logger, named, wanted, catalog.Select(c => c.Package).ToList(),
                     sources.Select(s => s.Name).ToList(), matched.Count, listingComplete: !listingIncomplete,
                     failedSources: sources.Zip(answers, (s, a) => (s.Name, a.Failed))
-                        .Where(x => x.Failed).Select(x => x.Name).ToList());
+                        .Where(x => x.Failed).Select(x => x.Name).ToList(),
+                    listed: perSource.SelectMany(list => list).Select(c => c.Package).ToList());
 
                 // 🚨 THE DEPLOYMENT CONFIGURATION AUTHORIZES WHAT IT NAMES — policy
                 // `deployment-config-authorizes-named-commercial`. A package named EXACTLY in
@@ -3558,53 +3635,21 @@ public sealed class InstanceAutoRegistrationService(
     /// the same answer <c>CatalogLayoutAreas.ProposeMeshModuleSet</c> gives.
     /// </summary>
     /// <param name="selection">The manifests this pass is about to install.</param>
-    /// <param name="blocked">The modules of carriers this pass could not clear — an enabled
-    /// activation entry for any of them blocks the proposal.</param>
+    /// <param name="blocked">The modules of carriers this pass could not clear: held back, with what
+    /// requires them.</param>
     private IObservable<string> ProposeCheckedForTheSelection(
         IReadOnlyList<PackageManifest> selection, IReadOnlySet<string> blocked)
     {
         var landing = hub.ServiceProvider.GetService<ModuleLandingService>();
         if (landing is null)
             return Observable.Return("no module landing service on this host — nothing to propose");
-        return landing.GetActivation().Take(1)
-            .SelectMany(activation =>
-            {
-                var carried = activation.Entries
-                    .Where(e => e.Enabled && blocked.Contains(e.Name))
-                    .Select(e => e.Name)
-                    .ToList();
-                // 🚨 …and an ABSENT blocked module another selected package REQUIRES: the floor check
-                // skips a dependency with no landed entry, so without this a wave whose AI failed to
-                // land while Chat (requiring AI) landed would publish the half set.
-                var blockedIds = selection
-                    .Where(p => !string.IsNullOrWhiteSpace(p.Module) && blocked.Contains(p.Module!))
-                    .Select(p => p.Id)
-                    .ToImmutableHashSet(StringComparer.Ordinal);
-                var requiredButBlocked = selection
-                    .SelectMany(p => p.Requires.Select(PackageDependencyGraph.DependencyId))
-                    .Where(blockedIds.Contains)
-                    .Distinct(StringComparer.Ordinal)
-                    .ToList();
-                string? withheld = carried.Count > 0
-                    ? $"the activation record carries [{string.Join(", ", carried)}] for package(s) this pass "
-                      + "could not clear (a gate refusal, an ownership hold, missing parameters or an unreadable "
-                      + "install record), and a proposal would activate them"
-                    : requiredButBlocked.Count > 0
-                        ? $"package(s) [{string.Join(", ", requiredButBlocked)}] are required by this selection but "
-                          + "their modules could not be cleared this pass; a set without them would load their "
-                          + "dependents alone"
-                        : null;
-                if (withheld is null)
-                    return Propose();
-                var verdict = $"{ModuleSetWithheld}: {withheld}";
-                logger.LogWarning("[DefaultInstall] module phase: proposing NO module set — {Verdict}", verdict);
-                return Observable.Return(verdict);
-            });
-
-        IObservable<string> Propose() => ModuleDependencyFloor.ProposeChecked(hub, landing, selection)
-            .Select(set => set is null
-                ? $"{ModuleSetUnchanged}: nothing new to propose"
-                : $"{ModuleSetProposed}: sequence {set.Sequence} — the landed modules load at the next restart")
+        // A module this pass could not clear stays on the build that runs, with everything that requires it;
+        // the rest of the selection is proposed (#9295). It used to withhold the whole set.
+        return ModuleDependencyFloor.ProposeHoldingBack(hub, landing, selection, blocked)
+            .Select(answer => (answer.Set is { } set
+                    ? $"{ModuleSetProposed}: sequence {set.Sequence} — the landed modules load at the next restart"
+                    : $"{ModuleSetUnchanged}: nothing new to propose")
+                + (answer.Held.IsEmpty ? "" : $"; held back: [{string.Join(", ", answer.Held)}]"))
             .DefaultIfEmpty($"{ModuleSetUnchanged}: nothing new to propose")
             .Do(verdict => logger.LogInformation("[DefaultInstall] module phase: {Verdict}", verdict))
             .Catch((Exception ex) =>
@@ -3622,7 +3667,8 @@ public sealed class InstanceAutoRegistrationService(
     /// <summary>Verdict prefix: the pass proposed, and the set was already current.</summary>
     internal const string ModuleSetUnchanged = "unchanged";
 
-    /// <summary>Verdict prefix: the pass WITHHELD its proposal (an uncleared carrier).</summary>
+    /// <summary>Retired with #9295, no verdict carries it: an uncleared carrier is held back alone. Kept for
+    /// the dependents' tests that accept either behaviour.</summary>
     internal const string ModuleSetWithheld = "withheld";
 
     /// <summary>Verdict prefix: the proposal was refused (a dependency floor, an unreadable record).</summary>
@@ -4585,7 +4631,7 @@ public readonly record struct DefaultInstallSummary(
     /// <summary>
     /// What THIS pass decided about the mesh's module set, once, at its end (policy
     /// <c>default-install-modules-first</c>): <c>proposed: …</c>, <c>unchanged: …</c>,
-    /// <c>withheld: …</c> (a carrier the pass could not clear) or <c>refused: …</c> (a declared floor,
+    /// either with <c>; held back: […]</c> (what it could not clear and what requires that), or <c>refused: …</c> (a declared floor,
     /// an unreadable record). Null when the pass ran no module wave. Other lanes (the reconciler's
     /// wave close) propose on their own; this is this lane's verdict only.
     /// </summary>

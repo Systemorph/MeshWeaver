@@ -139,7 +139,9 @@ class FakeGitHub:
                 fake.auth[path] = self.headers.get("Authorization") or ""
                 # A route may name the `name=` filter of an artifact listing; otherwise path only.
                 name = next((q[5:] for q in query.split("&") if q.startswith("name=")), None)
-                status, headers, body = fake.routes.get(f"{path}?name={name}", None) or \
+                page = next((q[5:] for q in query.split("&") if q.startswith("page=")), "1")
+                status, headers, body = fake.routes.get(f"{path}?name={name}&page={page}", None) or \
+                    fake.routes.get(f"{path}?name={name}", None) or \
                     fake.routes.get(path, not_found())
                 is_bytes = isinstance(body, bytes)
                 payload = body if is_bytes else (b"" if body is None else json.dumps(body).encode("utf-8"))
@@ -482,6 +484,126 @@ class FetchDeployedPluginSetTest(unittest.TestCase):
                 {"name": "Promote: the set", "conclusion": "failure"}]})}))
         self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
         self.assertIn("the deployed plugin set is not available", proc.stdout + proc.stderr)
+
+    # ── #10227: "not available" must say, per run it looked at, what ruled that run out ──
+    def _rejected(self, routes, **kw):
+        proc, _, _ = run_fetch(routes, **kw)
+        self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+        self.assertIn("the deployed plugin set is not available", proc.stdout + proc.stderr)
+        return proc.stdout + proc.stderr
+
+    def test_not_available_names_the_reason_for_every_rejected_run(self):
+        run = f"/repos/{REPO}/actions/runs"
+        out = self._rejected(routes_for(101, 102, 103, 104, 105, 106, 107, overrides={
+            f"{run}/101/jobs": ok({"jobs": [{"name": "Promote: the set", "conclusion": "failure"}]}),
+            f"{run}/102/jobs": ok({"total_count": 140, "jobs": [{"name": "Build", "conclusion": "success"}]}),
+            f"{run}/103": run_json(103, path=".github/workflows/other.yml"),
+            f"{run}/104/artifacts": ok({"artifacts": []}),
+            f"{run}/105": not_found(),
+            f"{run}/106/artifacts": not_found(),
+            f"{run}/107/jobs": not_found()}))
+        for line in ("run 101 rejected: its 'Promote:' job concluded 'failure', not 'success'",
+                     "run 102 rejected: no 'Promote:' job with a conclusion among the 1 of 140 job(s) listed",
+                     "run 103 rejected: it is '.github/workflows/other.yml completed', not a completed main-cd run",
+                     f"run 104 rejected: no unexpired {FULL_SET} among the 0 of 0 artifact(s) listed",
+                     "run 105 rejected: GitHub answered 404 for the run",
+                     "run 106 rejected: GitHub answered 404 for its artifact listing",
+                     "run 107 rejected: GitHub answered 404 for its job listing"):
+            self.assertIn(line, out)
+
+    def test_a_rejected_legacy_run_names_the_missing_bundles(self):
+        routes = routes_for(101, full=False)
+        routes[f"/repos/{REPO}/actions/runs/101/artifacts"] = ok({"artifacts": [
+            {"id": 1, "name": f"module-bundle-{MODULES[0]}", "expired": False}]})
+        out = self._rejected(routes)
+        self.assertIn("run 101 rejected: no unexpired " + " ".join(f"module-bundle-{m}" for m in MODULES[1:]), out)
+
+    def test_an_empty_listing_says_what_each_listing_held(self):
+        out = self._rejected(self._main3_expired(), extra_env={"GITHUB_BASE_REF": "main3"})
+        self.assertIn(f"{FULL_SET}: 1 of 1 artifact(s) read, 0 unexpired from line 'main3'", out)
+        self.assertIn("ladder-input-main3: 0 of 0 artifact(s) read, 0 unexpired from line 'main'", out)
+
+    def test_a_chosen_run_still_says_why_a_newer_one_was_passed_over(self):
+        proc, _, _ = run_fetch(routes_for(101, 102, overrides={
+            f"/repos/{REPO}/actions/runs/102/jobs": ok({"jobs": [
+                {"name": "Promote: the set", "conclusion": "cancelled"}]})}))
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("deployed plugin set: main-cd run 101", proc.stdout)
+        self.assertIn("run 102 rejected: its 'Promote:' job concluded 'cancelled'", proc.stdout + proc.stderr)
+
+    def _own_set_on_page_two(self):
+        # `main` publishes so often that its artifacts fill page 1 of the listing every line shares.
+        routes = routes_for(101, 102)
+        base = f"/repos/{REPO}/actions/artifacts?name={FULL_SET}"
+        for page, rid, branch in ((1, 102, "main"), (2, 101, "main3")):
+            _, _, body = listing(rid, branches={rid: branch})
+            routes[f"{base}&page={page}"] = ok({**body, "total_count": 2})
+        return routes
+
+    def test_a_lines_own_set_past_the_first_listing_page_is_found(self):
+        proc, _, _ = run_fetch(self._own_set_on_page_two(), extra_env={"GITHUB_BASE_REF": "main3"})
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("deployed plugin set: main-cd run 101 on line main3", proc.stdout)
+
+    def test_a_rate_limited_second_listing_page_is_no_verdict(self):
+        routes = self._own_set_on_page_two()
+        routes[f"/repos/{REPO}/actions/artifacts?name={FULL_SET}&page=2"] = RATE_LIMITED
+        proc, _, _ = run_fetch(routes, extra_env={"GITHUB_BASE_REF": "main3"})
+        self.assertEqual(proc.returncode, 3, proc.stderr + proc.stdout)
+        self.assertNotIn("the deployed plugin set is not available", proc.stdout + proc.stderr)
+
+    def test_an_older_promoted_run_on_a_later_page_is_found_when_the_newest_is_rejected(self):
+        # Page 1 holds a candidate of the line, but its promote failed; the set to link is on page 2.
+        routes = routes_for(101, 102, overrides={f"/repos/{REPO}/actions/runs/102/jobs": ok({"jobs": [
+            {"name": "Promote: the set", "conclusion": "failure"}]})})
+        for page, rid in ((1, 102), (2, 101)):
+            routes[f"/repos/{REPO}/actions/artifacts?name={FULL_SET}&page={page}"] = ok(
+                {**listing(rid)[2], "total_count": 2})
+        proc, _, _ = run_fetch(routes)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("run 102 rejected", proc.stdout)
+        self.assertIn("deployed plugin set: main-cd run 101", proc.stdout)
+
+    def test_a_run_listed_on_two_pages_is_read_and_counted_once(self):
+        # #10244: an artifact uploaded between two page requests pushes the last row of one page onto
+        # the next.
+        routes = routes_for(101, 102, overrides={f"/repos/{REPO}/actions/runs/{rid}/jobs": ok({"jobs": [
+            {"name": "Promote: the set", "conclusion": "failure"}]}) for rid in (101, 102)})
+        for page, rids in ((1, (102, 101)), (2, (101,))):
+            routes[f"/repos/{REPO}/actions/artifacts?name={FULL_SET}&page={page}"] = ok(
+                {**listing(*rids)[2], "total_count": 3})
+        out = self._rejected(routes)
+        self.assertEqual(out.count("run 101 rejected"), 1, out)
+        self.assertIn(f"{FULL_SET}: 3 of 3 artifact(s) read, 2 unexpired from line 'main'", out)
+
+    def test_a_404_listing_is_an_empty_answer_not_no_verdict(self):
+        # #10244: 404 is the one refusal that means "absent"; every other one still stops red.
+        routes = routes_for(101)
+        for name in (FULL_SET, refresh_set("main"), f"module-bundle-{MODULES[0]}"):
+            routes[f"/repos/{REPO}/actions/artifacts?name={name}"] = not_found()
+        out = self._rejected(routes)
+        self.assertIn(f"{FULL_SET}: GitHub answered 404 for the listing (page 1)", out)
+        self.assertNotIn("NO VERDICT", out)
+
+    def test_a_404_on_a_later_page_keeps_the_rows_already_read(self):
+        routes = routes_for(101)
+        base = f"/repos/{REPO}/actions/artifacts?name={FULL_SET}"
+        routes[f"{base}&page=1"] = ok({**listing(101)[2], "total_count": 500})
+        routes[f"{base}&page=2"] = not_found()
+        proc, _, _ = run_fetch(routes)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("deployed plugin set: main-cd run 101", proc.stdout)
+
+    def test_a_page_with_nothing_unexpired_ends_the_read(self):
+        # Newest first, so everything after such a page has expired too.
+        routes = routes_for(101)
+        base = f"/repos/{REPO}/actions/artifacts?name={FULL_SET}"
+        gone = {"expired": True, "created_at": created(1), "workflow_run": {"id": 1, "head_branch": "main"}}
+        routes[f"{base}&page=1"] = ok({**listing(101)[2], "total_count": 500})
+        routes[f"{base}&page=2"] = ok({"artifacts": [gone], "total_count": 500})
+        routes[f"{base}&page=3"] = RATE_LIMITED
+        proc, _, _ = run_fetch(routes)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
 
 
 if __name__ == "__main__":

@@ -419,6 +419,8 @@ A timeout is an error, never a pace: a test that passes only by sitting out a re
 
 `MeshWeaver.Fixture.ManualTimeProvider` is the clock. **Arm first, then advance**: a timer is relative to the clock's time when it is created, so wait for `clock.WhenArmed(dueIn)` — and for every precondition the deadline must FOLLOW (the request received, the gate opened, the re-probe delivered) — and only then `clock.Advance(dueIn)`. Bound the wait for the outcome, and assert it carries the framework's own message, so a deadline that did not fire fails by name instead of wedging. Putting every bound of a nested ladder on the same clock keeps their ORDER under test: advancing by the inner bound fires the outer one too whenever the outer is not strictly larger.
 
+**Make every time input virtual, not only the clock.** `DisposalWatchdogRegistry` counts running time: it takes a scheduler and the process's total garbage-collection pause. A test that gave it a `TestScheduler` and left the pause at its default (`GC.GetTotalPauseDuration`) was red whenever a real collection landed between arming and the tick: a pause of 1 ms moved the deadline 1 ms past the virtual tick. Give both (`() => TimeSpan.Zero`, or the pause the test is about).
+
 ---
 
 ### ❌ A "never through" assertion made on one sample
@@ -1073,6 +1075,19 @@ Use `FullyQualifiedName~` — it is the only `--filter` property this repo uses 
 - A test that reads the source tree finds the repository root through **`RepoPaths.Root`** (`test/MeshWeaver.Fixture/RepoPaths.cs`) — or `RepoPaths.TryFindRoot()` when it skips outside a checkout. It anchors on `MeshWeaver.slnx`, which is the same kind of entry in a primary checkout, a worktree and a CI clone; a `.git` anchor is not (in a worktree `.git` is a file). Never write a private walk up from the binary: `RepoPathsTest.NoTestCarriesItsOwnRepoRootWalk` fails on one. A project that must stay free of the fixture's framework dependencies compiles the file in with `<Compile Include="..\MeshWeaver.Fixture\RepoPaths.cs" Link="RepoPaths.cs" />`.
 
 ---
+
+## An allocation budget is read as the lowest of several runs
+
+`GC.GetAllocatedBytesForCurrentThread()` around one call is not that call's own allocation. The runtime
+charges its one-off allocations to whichever thread triggers them, and a warm-up call does not prevent
+them. The measured case: generic virtual methods (`JsonValue.TryGetValue<T>` is one) resolve through a
+process-wide cache that is flushed when a collectible load context unloads. The next lookup reallocates
+the whole table, 393,288 bytes at its full size. A test that normally reads 24,832 bytes read exactly
+24,832 + 393,288 in one CI run and 24,832 + 2 × 393,288 in another.
+
+Take the lowest of several runs on one thread, and prepare the input outside the measured window. What
+the code under test allocates, it allocates in every run, so a real regression still shows. Never raise
+the limit to absorb a one-off. Example: `LowestAllocation` in `DegradedContentLogsShapeNotValuesTest`.
 
 ## References
 

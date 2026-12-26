@@ -924,6 +924,15 @@ jobs:
         set -euo pipefail
         python3 .github/scripts/check-pinned-closure.py --self-test
         python3 .github/scripts/check-pinned-closure.py tools/MeshWeaver.PluginTester/bin/Release/*/mw-plugin-test.deps.json
+    # The local node-test harness runs a case in the scheduler state the mesh's Tests area runs it in. Proven by
+    # EXECUTING the runner, so it needs this job's SDK and build; the textual half is in `workflow-shell`.
+    - name: "The local node-test harness reds a case that depends on what ToObservable() queued (self-test)"
+      run: |
+        set -euo pipefail
+        shopt -s nullglob   # without a match the pattern itself would count as the one folder
+        built=(tools/MeshWeaver.PluginTester/bin/Release/*/)
+        [ "${#built[@]}" -eq 1 ] || { echo "::error::expected one tester build, found ${#built[@]}: ${built[*]}"; exit 1; }
+        python3 .github/scripts/run-node-tests.py --self-test-trampoline "${built[0]}"
     - name: "Every test project is in the solution"
       # 🚨 shard-assign.sh globs `find test -name '*.csproj'`, but the build builds
       # MeshWeaver.slnx. A test project missing from the solution is therefore ASSIGNED to a
@@ -2814,11 +2823,20 @@ jobs:
 
     # main-cd's push path delivers in BUILD-COMPLETION order, not commit order, so a parent can be
     # handed to delivery after its child already published (CD #10796 → 6b9944c after #10795 →
-    # 04d56c7, 2026-10-14) and mint a higher version for older code. Proven both ways here: strictly
-    # behind ⇒ declined; ahead, same commit, diverged, identical, no set, unreadable compare ⇒ publish.
-    - name: "CD never publishes a commit older than the newest published set (self-test)"
+    # 04d56c7, 2026-10-14) and mint a higher version for older code. Proven both ways here: behind or
+    # diverged (#10114) ⇒ declined; ahead, same commit, identical, no set, unreadable compare ⇒ publish.
+    # Asked again before tagging, where an unreadable answer ⇒ refused.
+    - name: "CD never publishes a commit that lacks the newest published set (self-test)"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
-      run: python3 .github/scripts/cd-superseded.py --self-test
+      run: |
+        python3 .github/scripts/az_read.py --self-test
+        python3 .github/scripts/cd-superseded.py --self-test
+
+    # What a reconcile delivers (#10114): the newest FIRST-parent commit of the line whose required check
+    # is green. A merged branch's own head is reachable from main and green, and was never main.
+    - name: "A reconcile delivers a state its line really had, never a merged branch's head (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/cd-target.py --self-test
 
     # The other half of the same rule (#9936): a run's number is fixed when it is created and its
     # commit when its gate starts, so a run that waited can put NEWER code under a LOWER number.
@@ -2965,6 +2983,12 @@ jobs:
     - name: "The gate lane carries a pinned caller's set name to the volume lookup"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/test-gate-lane-forwards-the-callers-set.py
+
+    # The packages a pull request does not reach are installed, not gated (MeshWeaver.Plugins#8811); every
+    # doubt about that list gates everything. EXECUTES the lane's plan steps with a stub selector.
+    - name: "The gate lane gates everything when it is unsure what a pull request reaches"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/test-gate-lane-support.py
 
     # The platform resolver the node-repo gate and publish-bake lanes run when a caller pins no
     # digest (2026-09-12: "for compile always find latest package of platform and plugins") —
@@ -3898,6 +3922,13 @@ jobs:
     - name: "Execute the node-repo gate's shard plan (the fan-out never exceeds the work)"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/test-gate-shard-plan.py
+
+    # The fold that proves the slices cover every package had a self-test no workflow executed. It
+    # holds the seeded shape too (#10270): upstream packages take no slice, a package lost beside
+    # them is still refused, and so is one that a shard hides by calling it upstream.
+    - name: "The shard fold refuses a fan-out that does not cover every package (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/gate-shard-merge.py --self-test
 
     # The gate's affected-closure step narrowed `pull_request` only; a main push the caller hands a
     # `push-base` (its newest green main run) now gates the closure of `<push-base>..HEAD`. The

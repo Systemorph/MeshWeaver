@@ -743,7 +743,7 @@ jobs:
       (github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == github.ref_name)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     # Job-level permissions REPLACE the workflow-level map, so EVERY one this job needs is here —
     # an omission surfaces as a 403 at runtime, on main, in the job that decides whether anything
     # ships at all:
@@ -780,6 +780,11 @@ jobs:
       overtaken_by: ${{ steps.number.outputs.overtaken_by }}
       sha: ${{ steps.target.outputs.sha }}
       short_sha: ${{ steps.target.outputs.short_sha }}
+      # Minutes the line has had no vouched state newer than `sha` (reconcile only; 0 = the tip is it).
+      held_minutes: ${{ steps.target.outputs.held_minutes }}
+      # Why a declined reconcile is NOT a stuck delivery although `sha` has no image set: a newer set is
+      # already out (`relevance`, #10114). Empty = no such reason, and `delivery-verdict` alarms.
+      stand_down: ${{ steps.relevance.outputs.stand_down }}
       staging_tag: ${{ steps.target.outputs.staging_tag }}
       reason: ${{ steps.target.outputs.reason }}
       # The three facts the delivery verdict below judges. Exposed as outputs so the check is a
@@ -812,7 +817,7 @@ jobs:
       #
       # A publishing run reads its own staging tag, which exists only because this run pushed it.
       # A bake-only RECONCILE builds nothing, so that tag never exists; what it must read is the
-      # already-PROMOTED short-SHA tag, which `promote`'s phase A pushed for every repo when the
+      # already-PROMOTED short-SHA tag, which `promote`'s last step pushed for every repo when the
       # commit was first delivered.
       #
       # This is one output rather than a conditional at each reference because the conditional
@@ -878,69 +883,30 @@ jobs:
             # called "main" in its own repo; it can never be the tip of THIS repo's main. The tip of
             # THIS RUN'S LINE (`main`, `main3`): a push to a non-default line enters here too, because
             # Build-and-Test has not vouched for the pushed commit yet (see `on.push`).
-            tip=$(gh api "repos/${{ github.repository }}/commits/$LINE" --jq '.sha')
             reason="reconcile"
 
-            # 🚨 SHIP THE NEWEST COMMIT CI HAS VOUCHED FOR — NOT NECESSARILY THE TIP (#3077).
+            # 🚨 SHIP THE NEWEST STATE OF THE LINE CI HAS VOUCHED FOR — NOT NECESSARILY THE TIP (#3077),
+            # AND NEVER A COMMIT THE LINE NEVER WAS (#10114). Under sustained merging the tip is always
+            # minutes old with no required check yet: targeting it unconditionally shipped nothing for
+            # 4h46m on 2026-09-02 while every dashboard stayed green. So the walk goes back to the
+            # newest commit whose check is green, along FIRST parents only. The listing it used before
+            # (`commits?sha=<line>`) also returns merged branches' own heads, and 13 of 55 sets in two
+            # days were built from such a tree.
             #
-            # The reconcile used to target the tip unconditionally. Under sustained merging the tip
-            # is always seconds old with no required check yet, so the gate declined on every tick —
-            # correctly, by its own contract, which deliberately separates "no check YET" from "no
-            # check EVER". Meanwhile the push path's runs were being evicted from the single pending
-            # concurrency slot. BOTH delivery paths starved together, and neither reported a
-            # failure: the reconcile went green having published nothing, and the evicted push runs
-            # reported `cancelled`, which nothing alerts on.
-            #
-            # Measured 2026-09-02: nothing promoted between 03:33:50 and 08:19:44 — 4h46m — while
-            # every dashboard stayed green. At 07:32 the gate logged
-            # `Required check … → absent/none (commit is 0 min old)` and skipped every publishing
-            # job, then annotated "main <sha> does NOT have a complete image set" and reported
-            # SUCCESS. A correct decision on a badly chosen target.
-            #
-            # The healing mechanism was being defeated by the very condition it exists to heal, and
-            # it got WORSE the busier the repo was. So the reconcile now walks back from the tip to
-            # the newest commit whose required check is COMPLETED/SUCCESS. Shipping a slightly older
-            # green commit strictly beats shipping nothing: the next tick ships newer, and the
-            # image-set probe below makes a re-target idempotent (a complete set means bake-only).
-            #
-            # 🚨 Bounded, and it FALLS BACK TO THE TIP. If no commit in the window is green, `sha`
-            # stays the tip and the existing age/absent logic reports it unchanged — which is how
-            # "CI has never run on main" (AGENTS.md trap #1) keeps being said out loud instead of
-            # being silently re-targeted onto some older commit that happens to be green.
-            # 🚨 `while read`, never `for x in $list`. Word-splitting a newline-separated list
-            # depends on IFS and on the shell: the same loop written with `for` silently treats the
-            # whole list as ONE value under zsh, which does not word-split at all. Actions runs
-            # bash, so it would have worked here — and that is precisely the kind of difference
-            # that makes a shell bug survive review and surface somewhere else. Reading line by
-            # line is unambiguous in every shell.
-            # 🚨 `check_name=` — ASK THE API FOR THE CHECK, never filter a page of them in jq.
-            # `commits/<sha>/check-runs` pages at 100 and this repository puts FAR more than 100
-            # check-runs on a main commit (every workflow, every matrix leg, both probes, the
-            # combo verdict). Measured 2026-09-17 on `be8f452` (main's tip, 278 check-runs): page 1
-            # holds ZERO `Consolidate test results` and page 3 holds its two — so the unfiltered
-            # read answered `absent/none` for a commit whose required check had been green since
-            # 22:41Z, the walk skipped the tip, and every reconcile for six hours targeted its
-            # PARENT instead. That parent then spent its 3 heal attempts and delivery stopped with
-            # main green (#4526). The failure grows with the repository's own check volume, which
-            # is why it appeared now and why a bigger `per_page` is not the fix. `check_name`
-            # filters SERVER-side, so the answer cannot be truncated away.
-            sha="$tip"
-            while IFS= read -r candidate; do
-              [ -n "$candidate" ] || continue
-              read -r c_status c_concl < <(gh api \
-                "repos/${{ github.repository }}/commits/$candidate/check-runs?per_page=100&check_name=Consolidate%20test%20results" \
-                --jq '[.check_runs[] | select(.name=="Consolidate test results")]
-                      | sort_by(.started_at) | last // {}
-                      | "\(.status // "absent") \(.conclusion // "none")"')
-              echo "  candidate ${candidate:0:7} → $c_status/$c_concl"
-              if [ "$c_status" = "completed" ] && [ "$c_concl" = "success" ]; then
-                sha="$candidate"
-                break
-              fi
-            done < <(gh api "repos/${{ github.repository }}/commits?sha=$LINE&per_page=10" --jq '.[].sha')
-            if [ "$sha" != "$tip" ]; then
-              echo "::notice::$LINE's tip ${tip:0:7} has no completed required check yet; targeting ${sha:0:7}, the newest commit CI has vouched for. The tip ships on a later tick."
+            # When nothing in the window is green, `sha` is the tip: the age/absent logic below declines
+            # it, and `held_minutes` makes the wait visible (`delivery-verdict` → "held").
+            # The rule, its bound and its failure answers: `.github/scripts/cd-target.py`.
+            answer=$(python3 .github/scripts/cd-target.py --line "$LINE") || { printf '%s\n' "$answer"; exit 1; }
+            printf '%s\n' "$answer"
+            sha=$(sed -n 's/^sha=//p' <<<"$answer")
+            tip=$(sed -n 's/^tip=//p' <<<"$answer")
+            held=$(sed -n 's/^held_minutes=//p' <<<"$answer")
+            [ -n "$sha" ] && [ -n "$tip" ] && [ -n "$held" ] || { echo "::error::cd-target.py named no commit to deliver"; exit 1; }
+            if [ "$held" -gt 0 ]; then
+              echo "### ⏳ Line \`$LINE\`: the newest vouched state is behind the tip \`${tip:0:7}\`, which waits for its required check (the oldest waiting commit: $held min)" >> "$GITHUB_STEP_SUMMARY"
             fi
+            echo "tip=$tip"           >> "$GITHUB_OUTPUT"
+            echo "held_minutes=$held" >> "$GITHUB_OUTPUT"
           fi
           # 🚨 The ONE definition of the short SHA — every job, and the image-set check, use this
           # output. `git rev-parse --short` uses core.abbrev=auto, which can hand out 8 characters
@@ -1039,7 +1005,7 @@ jobs:
         if: steps.target.outputs.reason == 'push' && vars.CD_BATCH_WINDOW_MINUTES != ''
         run: |
           set -uo pipefail
-          newest=$(az acr repository show-tags -n meshweaver --repository memex-portal-ai \
+          newest=$(python3 .github/scripts/az_read.py acr repository show-tags -n meshweaver --repository memex-portal-ai \
             --orderby time_desc --detail --top 20 \
             --query "[?name && contains(name, 'ci.')] | [0].lastUpdateTime" -o tsv || true)
           # Fail-open must survive EVERY failure shape, including a timestamp `date -d` cannot
@@ -1120,6 +1086,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.target.outputs.sha }}
+          TIP: ${{ steps.target.outputs.tip }}
+          MAJOR: ${{ needs.line.outputs.major }}
         run: |
           set -uo pipefail
           # Policy `image-rebuild-own-inputs`: an image is rebuilt only when one of ITS inputs
@@ -1135,14 +1103,14 @@ jobs:
           # into a build every tick.
           relevant=true
           superseded=false
-          # `--detail` is load-bearing: WITHOUT it show-tags returns an array of plain STRINGS,
-          # so `[].name` matches nothing and newest_short is ALWAYS empty. Every gate log has read
-          # `Newest published set: <none>` for as long as this step has existed. It fails open
-          # (relevant stays true), so it never turned CD red — it only meant the image-irrelevant
-          # skip below could never fire. The batching probe above already passes --detail.
-          newest_short=$(az acr repository show-tags -n meshweaver --repository memex-portal-ai \
-            --orderby time_desc --detail --top 60 --query "[].name" -o tsv \
-            | grep -E '^[0-9a-f]{7}$' | head -1 || true)
+          stand_down=""
+          # 🚨 The newest set of THIS LINE, by set number — every consumer takes the highest one. Every
+          # line writes the same repositories, so the newest commit tag can be another line's, and a
+          # compare against that says `diverged` about every commit (#10114). Fails OPEN here, with the
+          # script's error on the log: `promote` asks again before it tags anything, and fails closed.
+          newest=$(python3 .github/scripts/cd-superseded.py --newest-set --repository mw-plugin-test --major "$MAJOR") || newest=""
+          newest_short=$(sed -n 's/^newest_short=//p' <<<"$newest")
+          printf '%s\n' "$newest"
           if [ -n "$newest_short" ] && [ "$newest_short" != "$(printf '%s' "$SHA" | cut -c1-7)" ]; then
             base=$(gh api "repos/$GITHUB_REPOSITORY/commits/$newest_short" --jq .sha || true)
             if [ -n "$base" ]; then
@@ -1159,8 +1127,8 @@ jobs:
                   relevant=false
                 fi
               fi
-              # 🚨 NEVER PUBLISH A COMMIT OLDER THAN THE NEWEST PUBLISHED SET. The same compare
-              # says whether this target is strictly BEHIND that set; the Decide step declines
+              # 🚨 NEVER PUBLISH A COMMIT THAT DOES NOT CONTAIN THE NEWEST PUBLISHED SET. The same compare
+              # says whether this target is BEHIND that set or has DIVERGED from it; the Decide step declines
               # it, because the version is this RUN's number and every consumer takes the
               # highest one. Measured 2026-10-14: CD #10796 published 6b9944c (the parent) as
               # 3.1.10796 right after #10795 had published 04d56c7, and every
@@ -1170,11 +1138,18 @@ jobs:
               printf '%s\n' "$sverdict"
               if [ "$(printf '%s\n' "$sverdict" | tail -1)" = "superseded=true" ]; then
                 superseded=true
+                # `behind`: the newest set carries this commit. `diverged`: the line's tip carries both, so
+                # the wait ends when the tip is vouched for — unless this IS the tip, and then nothing
+                # that is coming contains the published set: no reason to stand down, so it alarms.
+                case "$(printf '%s\n' "$sverdict" | sed -n 's/^relation=//p')" in
+                  behind) stand_down="the newest published set $newest_short already carries every change in it" ;;
+                  diverged) [ "$SHA" = "${TIP:-$SHA}" ] || stand_down="it lacks a change of the newest published set $newest_short; the tip ${TIP:0:7} contains both and is delivered once its required check is green" ;;
+                esac
               fi
             fi
           fi
           echo "Newest published set: ${newest_short:-<none>}; image-relevant changes since: $relevant; target superseded by it: $superseded"
-          { echo "relevant=$relevant"; echo "superseded=$superseded"; echo "newest_short=${newest_short:-}"; } >> "$GITHUB_OUTPUT"
+          { echo "relevant=$relevant"; echo "superseded=$superseded"; echo "newest_short=${newest_short:-}"; echo "stand_down=$stand_down"; } >> "$GITHUB_OUTPUT"
       # 🚨 NOT asked when `relevance` has POSITIVELY found that nothing since the newest published set
       # is an image input (MeshWeaver#8066). Such a commit is never built, so it has no set of its
       # own by construction, and asking printed one `::error::<repo>:<sha> could not be verified`
@@ -1307,13 +1282,14 @@ jobs:
           found=""
           unreadable=""
           for repo in memex-portal-ai memex-migration mw-plugin-test; do
-            if tags=$(az acr repository show-tags -n meshweaver --repository "$repo" \
+            if tags=$(python3 .github/scripts/az_read.py acr repository show-tags -n meshweaver --repository "$repo" \
                         --query "[?starts_with(@, 'staging-$SHORT-')]" -o tsv); then
               if printf '%s' "$tags" | grep -q .; then
                 found="$found $repo:$(printf '%s' "$tags" | tr '\n' ' ')"
               fi
             else
               unreadable="$unreadable $repo"
+              break   # the answer is `true` whatever the others say; each lost read costs minutes
             fi
           done
           if [ -n "$unreadable" ]; then
@@ -1361,7 +1337,7 @@ jobs:
         run: |
           set -euo pipefail
           row=""
-          if rows=$(az acr manifest list-metadata --registry meshweaver --name mw-plugin-test --top 100 --orderby time_desc -o json --only-show-errors); then
+          if rows=$(python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name mw-plugin-test --top 100 --orderby time_desc -o json --only-show-errors); then
             row=$(printf '%s' "$rows" | jq -c --arg label "$LABEL" '[.[] | select(.tags != null) | select(.tags | index($label))] | .[0] // empty')
           else
             echo "reason=ACR manifest metadata for mw-plugin-test could not be read" >> "$GITHUB_OUTPUT"
@@ -1400,6 +1376,7 @@ jobs:
           DELIVERED_BY: ${{ steps.delivered_by.outputs.delivered_by }}
           SUPERSEDED: ${{ steps.relevance.outputs.superseded }}
           NEWEST_SHORT: ${{ steps.relevance.outputs.newest_short }}
+          STAND_DOWN: ${{ steps.relevance.outputs.stand_down }}
           SHORT: ${{ steps.target.outputs.short_sha }}
           REASON: ${{ steps.target.outputs.reason }}
           GREEN: ${{ steps.required.outputs.green }}
@@ -1437,7 +1414,7 @@ jobs:
           # and the hourly reconcile (#7846) both passed this step, because "is the set complete?"
           # was asked while the first build was still in flight — not complete YET, so the second
           # built too. Two `dotnet publish`es of one commit are two different digests: each got
-          # its own `<version>-ci.<n>` tag, phase A's `<short-sha>` tag moved to the later one, the
+          # its own `<version>-ci.<n>` tag, the `<short-sha>` tag moved to the later one, the
           # earlier one's tag was orphaned, and the 25-minute build plus a bake were paid twice.
           # The batching window cannot see this either — it compares against the newest PUBLISHED
           # set, and neither had published.
@@ -1492,17 +1469,19 @@ jobs:
             exit 0
           fi
 
-          # ── NEVER BEHIND THE NEWEST PUBLISHED SET ─────────────────────────────────────────────
-          # Both paths, before every other verdict: a target strictly behind the newest published
-          # set would be published under THIS run's higher number, and every consumer — each
+          # ── NEVER WITHOUT THE NEWEST PUBLISHED SET ───────────────────────────────────────────
+          # Both paths, before every other verdict: a target that does not CONTAIN the newest published
+          # set (older than it, or diverged from it — #10114) would be published under THIS run's higher
+          # number, and every consumer — each
           # install's self-updater and every satellite lane resolving "the newest sealed platform"
           # — would roll onto older code. `workflow_run` delivers in BUILD-COMPLETION order, which
           # is not commit order: on 2026-10-14 CD #10796 published 6b9944c, the parent of the set
           # #10795 had just published, and MeshWeaver.Plugins main resolved the older code
           # (NU1109 on every portal-hosts unit) until a later set superseded it. Nothing is lost by
-          # declining: the newer set already contains every change of this commit.
+          # declining: the newer set already contains every change of this commit, or a commit of the
+          # line that contains both follows.
           if [ "${SUPERSEDED:-false}" = "true" ]; then
-            decision false "⏭️ \`$SHORT\` is OLDER than the newest published set \`${NEWEST_SHORT}\` (an ancestor of it) — not publishing: this run's number is higher, so every consumer would roll back onto older code. The newer set already carries every change in \`$SHORT\`."
+            decision false "⏭️ \`$SHORT\` does not contain the newest published set \`${NEWEST_SHORT}\` — not publishing: this run's number is higher, so every consumer would lose a change that already shipped. ${STAND_DOWN:+Nothing is lost: ${STAND_DOWN}.}"
             exit 0
           fi
 
@@ -1795,7 +1774,7 @@ jobs:
       # not reached at all.
       #
       # The version is not recomputable (it carries the ORIGINAL run's number), but it is RECORDED:
-      # promote's Phase A tags `memex-migration:<version>` on the same digest it tagged
+      # promote tags `memex-migration:<version>` (phase A) on the same digest it tags
       # `<short-sha>` (the portal's `<version>` is `arm`'s arming write since policy
       # `one-promotion-gate`, and may legitimately not exist yet). No version tag on that digest
       # means the set was never promoted, and a bake cannot make available what was never
@@ -1826,12 +1805,12 @@ jobs:
           # An error that names a HEALTHY component as the culprit is worse than a silent failure;
           # it is a silent failure with directions attached. Let az fail the step with its own
           # message, so the next reader debugs the query and not promote.
-          # 🚨 Read off MEMEX-MIGRATION, which promote's phase A tags `<version>` + `<short-sha>` on
+          # 🚨 Read off MEMEX-MIGRATION, which promote tags `<version>` (phase A) + `<short-sha>` (last) on
           # one digest (CdImageVersionsShareOneSourceGuard: every leg's version is the same). NOT the
           # portal: under policy `one-promotion-gate` the portal's version tag is the
           # ARMING write, which `arm` makes only once the platform verdict is green — so a promoted but
           # not-yet-armed set would read "no version" here and stop a bake that is owed regardless.
-          tags=$(az acr manifest list-metadata --registry meshweaver --name memex-migration \
+          tags=$(python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name memex-migration \
                    --query "[?tags && contains(tags, '${SHORT_SHA}')].tags[]" -o tsv)
           version=$(grep -E '^[0-9]+\.[0-9]+\.[0-9]+' <<<"$tags" | grep -vx "$SHORT_SHA" | head -1 || true)
           if [ -z "$version" ]; then
@@ -2372,7 +2351,7 @@ jobs:
     needs: [preflight, gate, portal-image]
     if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25   # seven POSTs of at most 60 s and 10.5 min of waiting between them, with room to spare
     permissions:
       contents: read
       id-token: write   # the incoming gate checks the caller's GitHub OIDC token (gate-oidc.py)
@@ -2380,7 +2359,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
-          sparse-checkout: .github/scripts/gate-oidc.py
+          sparse-checkout: |
+            .github/scripts/gate-oidc.py
+            .github/scripts/post-signed-inbox.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/download-artifact@v8
@@ -2388,6 +2369,7 @@ jobs:
           name: image-closure
           path: ${{ runner.temp }}/image-closure
       - name: "POST the signed closure record; require ACCEPTED + VERIFIED"
+        id: closure_post   # executed by test-cd-steps.py against a stub curl
         env:
           CONTROL_URL: ${{ vars.CONTROL_WEBHOOK_URL }}
           SECRET: ${{ secrets.CONTROL_WEBHOOK_SECRET }}
@@ -2400,13 +2382,15 @@ jobs:
           URL="${CONTROL_URL%/api/hooks/*}/api/hooks/Admin/ImageClosures"
           BODY_FILE="$RUNNER_TEMP/image-closure/image-closure.json"
           [ -s "$BODY_FILE" ] || { echo "::error::the image-closure artifact is empty — portal-image recorded nothing"; exit 1; }
-          SIG=$(openssl dgst -sha256 -hmac "$SECRET" -hex < "$BODY_FILE" | sed 's/^.*= /sha256=/')
-          # the job's OIDC token for the incoming gate, from a 0600 file (empty when none can be minted)
-          python3 .github/scripts/gate-oidc.py header-file "$URL" "$RUNNER_TEMP/gate.h"
-          code=$(curl -sS -o "$RUNNER_TEMP/closure-resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
-            -X POST "$URL" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: $SIG" -H "@$RUNNER_TEMP/gate.h" \
-            --data-binary "@$BODY_FILE") || code=000
-          echo "POST $URL -> $code"; cat "$RUNNER_TEMP/closure-resp" || true; echo
+          # 🚨 A "NOT NOW" IS ASKED AGAIN (MeshWeaver#10174): post-signed-inbox.sh. ONE 503 of a busy store used to
+          # leave the image without a record for good: the reconciler re-attempts IMAGES, so no later run delivers
+          # this one (#9824, #9848, #10160, #10174). Repeating is safe: the record is keyed by the image's digest and
+          # ImageClosureIngest replaces it whole, so a second copy of these bytes writes the same node. No delivery
+          # GUID on purpose: the ingest claims a delivery's path once per process, so a repeat under the same id
+          # would lie undrained in the inbox.
+          URL="$URL" BODY_FILE="$BODY_FILE" RESP="$RUNNER_TEMP/closure-resp" CODE_FILE="$RUNNER_TEMP/closure-code" \
+            RETRY_SECONDS="${CLOSURE_RETRY_SECONDS:-15 30 60 120 180 225}" bash .github/scripts/post-signed-inbox.sh
+          code=$(cat "$RUNNER_TEMP/closure-code")
           verdict=$(tr -d '\n' < "$RUNNER_TEMP/closure-resp" 2>/dev/null | sed -n 's/.*"signature"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
           case "$code" in
             2*)
@@ -2416,7 +2400,8 @@ jobs:
               fi
               echo "- closure record for \`memex-portal-ai\` ACCEPTED, signature verified, at \`${URL%/api/hooks/*}\` — ingested as \`Admin/ImageClosures/memex-portal-ai-<digest>\`" >> "$GITHUB_STEP_SUMMARY"
               ;;
-            000) echo "::error::could not reach the control instance at all (DNS/TLS/connection) — the closure record was NOT delivered; the image itself is unaffected"; exit 1 ;;
+            000) echo "::error::the control instance gave no complete, verified answer in any attempt (see the attempts above) — nothing proves the closure record was delivered; the image itself is unaffected. No later run delivers it: re-run this job"; exit 1 ;;
+            502|503|504) echo "::error::the control instance could not store the closure record in any attempt (last answer HTTP $code) — the image itself is unaffected. No later run delivers it: re-run this job once that instance's store answers again"; exit 1 ;;
             401) echo "::error::the control instance REFUSED the signature (401): secrets.CONTROL_WEBHOOK_SECRET and that instance's Hosting:PlatformWebhookSecret are not byte-identical"; exit 1 ;;
             404) echo "::error::the control instance does not allowlist the inbox target Admin/ImageClosures (404). Add a WebhookInbox slot to the control record: target 'Admin/ImageClosures', secretConfigKey 'Hosting:PlatformWebhookSecret' (renders WebhookInbox__Targets__N and __SecretConfigKey), then Reconcile — and the control image must carry ImageClosureIngest (#4066)."; exit 1 ;;
             413) echo "::error::the closure record exceeds the inbox cap (413) — image-closure-record.py should have refused it first; read its size"; exit 1 ;;
@@ -2726,8 +2711,10 @@ jobs:
           set -euo pipefail
           # Version-shaped tags only (3.0.0-…); staging-<sha>-<run> and the sha/main pointers are not
           # releases. The listing failing is RED — "could not read" must never become "first run".
-          tags=$(az acr repository show-tags -n meshweaver --repository memex-control --orderby time_desc --top 1000 -o tsv)
-          ntags=$(printf '%s\n' "$tags" | grep -c . || true)
+          # 🚨 THE WHOLE LISTING, no `--top`: the CLI follows every page, so a line without a tag here has
+          # none. Every line shares this repository, and a line that is quiet for two weeks drops out of
+          # any window: 3.1.16834 was refused because `main` had written the newest 1000 tags (#10112).
+          tags=$(python3 .github/scripts/az_read.py acr repository show-tags -n meshweaver --repository memex-control --orderby time_desc -o tsv)
           versions=$(printf '%s\n' "$tags" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || true)
           # 🚨 N−1 IS OF THIS BUILD'S OWN LINE (its MAJOR; policy `major-lines-run-separately`).
           # `memex-control` holds the versions of EVERY line, newest first; the newest of ANY line
@@ -2749,12 +2736,6 @@ jobs:
             echo "::error::memex-control carries only this run's own version ($V_CONTROL) in its line — a partial promotion of this version, not a first run. Refusing to skip leg (c); the next commit's run will judge against $V_CONTROL."
             exit 1
           else
-            # A listing that hit the window cannot prove the line's absence: that is "could not see",
-            # never "first run" — fail closed (the listing is newest-first, --top 1000).
-            if [ "$ntags" -ge 1000 ]; then
-              echo "::error::memex-control listing hit the 1000-tag window without a tag of this build's line ($V_CONTROL) — cannot establish that this is the first image of the line. Refusing to skip leg (c); page the listing or prune the repository."
-              exit 1
-            fi
             others=$(printf '%s\n' "$versions" | grep -v '^$' | head -n 3 | tr '\n' ' ' || true)
             [ -n "$others" ] && others=" (${others% })" || others=""
             echo "::notice::memex-control carries no version tag of this build's line ($V_CONTROL) yet — this is the FIRST control image of the line, so leg (c) (previous image against this run's migrated database) is not applicable. Other lines' images${others} are never an N−1 for it. Every later run of the line resolves a previous version and must pass it."
@@ -2811,6 +2792,15 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      # Control is handed this build without waiting for `promote`, so it asks the same question itself,
+      # against the sets control was given. Fail-closed, as there (#10114).
+      - name: "This commit contains every newer change control was already given"
+        id: admit_control
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.gate.outputs.sha }}
+          MAJOR: ${{ needs.gate.outputs.major }}
+        run: python3 .github/scripts/cd-superseded.py --admit --repository memex-control --major "$MAJOR" --target "$TARGET" --run-number "$GITHUB_RUN_NUMBER"
       - name: ACR login
         run: bash .github/scripts/acr-login.sh
       - name: Log in to the fleet registry (publisher)
@@ -2908,7 +2898,7 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "${V_CONTROL:-}" ] || { echo "::error::control-image produced no version — refusing to tag memex-control with nothing"; exit 1; }
-          az acr manifest list-metadata --registry meshweaver --name memex-control --top 300 --orderby time_desc \
+          python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name memex-control --top 300 --orderby time_desc \
             -o json --only-show-errors > "$RUNNER_TEMP/control-manifests.json"
           python3 .github/scripts/arm-promoted-set.py control-first \
             --control-manifests "$RUNNER_TEMP/control-manifests.json" --version "$V_CONTROL"
@@ -2942,6 +2932,7 @@ jobs:
           REGISTRY_PASSWORD: ${{ secrets.MW_REGISTRY_PUBLISHER_PASSWORD }}
         run: bash .github/scripts/registry-login.sh "${{ env.REGISTRY }}" "${{ env.REGISTRY_PUBLISHER }}"
       - name: "Tag memex-control:<version> (+ the line pointers) — the fleet registry first, ACR's version tag LAST"
+        id: tag_control
         if: steps.control_tags.outputs.action == 'tag'
         env:
           CONTROL_WEBHOOK_SECRET: ${{ secrets.CONTROL_WEBHOOK_SECRET }}   # MeshWeaver#7530: the mirror is admitted on control (registry-maintenance lease) before it writes the fleet registry
@@ -3020,10 +3011,14 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
+          TAGGED: ${{ steps.tag_control.outcome == 'success' || steps.control_tags.outputs.action == 'done' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          body="control-first failed on main: [run ${GITHUB_RUN_ID}](${RUN_URL}) — memex-control was not tagged \`${V_CONTROL:-unknown}\`, so the control instance is NOT being given this platform build and the fleet will not be offered it (control first). Read the failed step; a re-run of this job re-decides idempotently."
+          # Say which half is missing: a build that IS tagged but was not handed over is a different fault.
+          missing="memex-control was not tagged"
+          if [ "$TAGGED" = true ]; then missing="memex-control is tagged, but this job did not confirm the hand-over of"; fi
+          body="control-first failed on main: [run ${GITHUB_RUN_ID}](${RUN_URL}) — ${missing} \`${V_CONTROL:-unknown}\`, so nothing proves the control instance is given this platform build, and the fleet is offered it only once control runs it (control first). Read the failed step; a re-run of this job re-decides idempotently."
           existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --label control-image --state open --limit 1 --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
@@ -3179,8 +3174,8 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "${V_PORTAL:-}" ] && [ -n "${FIRST_IMAGE:-}" ] || { echo "::error::no portal version or no first-instance repository — refusing to tag nothing"; exit 1; }
-          if az acr repository show --name meshweaver --repository "$FIRST_IMAGE" -o none --only-show-errors 2> "$RUNNER_TEMP/repo-show.err"; then
-            az acr manifest list-metadata --registry meshweaver --name "$FIRST_IMAGE" --top 300 --orderby time_desc \
+          if python3 .github/scripts/az_read.py acr repository show --name meshweaver --repository "$FIRST_IMAGE" -o none --only-show-errors 2> "$RUNNER_TEMP/repo-show.err"; then
+            python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name "$FIRST_IMAGE" --top 300 --orderby time_desc \
               -o json --only-show-errors > "$RUNNER_TEMP/first-manifests.json"
           elif grep -qi 'not found\|NAME_UNKNOWN\|RepositoryNotFound' "$RUNNER_TEMP/repo-show.err"; then
             echo "::notice::$FIRST_IMAGE has no image yet — this is its first build"
@@ -3264,10 +3259,14 @@ jobs:
           R_ACCEPT: ${{ needs.control-acceptance.result }}
           R_PROMOTE: ${{ needs.control-promote.result }}
           VERSION: ${{ needs.control-image.outputs.version }}
+          LINE: ${{ needs.gate.outputs.line }}
         run: |
           set -euo pipefail
+          # 🚨 ONE ISSUE PER LINE, by title: a promotion of `main` says nothing about main3's control
+          # image, and it used to close main3's alert (#10112).
+          title="Control image lane failed on $LINE: run"
           existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --label control-image --state open \
-            --limit 1 --json number --jq '.[0].number // empty')
+            --limit 100 --json number,title --jq "[.[] | select(.title | startswith(\"$title \"))] | .[0].number // empty")
           if [ "$R_PROMOTE" = success ]; then
             if [ -n "$existing" ]; then
               gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "✅ [run ${GITHUB_RUN_ID}](${RUN_URL}) built, accepted and promoted \`memex-control:${VERSION}\` (commit \`${HEAD_SHA}\`). Closing."
@@ -3284,14 +3283,14 @@ jobs:
           gh label create control-image --repo "$GITHUB_REPOSITORY" \
             --description "The control-instance image lane (main-cd control-*) failed" \
             --color D93F0B --force || echo "::warning::could not ensure the control-image label (continuing)"
-          body="The control image lane failed on main: [run ${GITHUB_RUN_ID}](${RUN_URL}), commit \`${HEAD_SHA}\` — control-image=\`${R_IMAGE}\`, control-acceptance=\`${R_ACCEPT}\`, control-promote=\`${R_PROMOTE}\`.
+          body="The control image lane failed on \`${LINE}\`: [run ${GITHUB_RUN_ID}](${RUN_URL}), commit \`${HEAD_SHA}\` — control-image=\`${R_IMAGE}\`, control-acceptance=\`${R_ACCEPT}\`, control-promote=\`${R_PROMOTE}\`.
 
-          No new \`memex-control\` version was promoted. The fleet's own delivery (memex-portal-ai) is NOT affected — this lane is outside it by design. A red \`control-acceptance\` names its leg and carries the pod's /health body and log tail: (a) empty DB, (b) broken NodeType row, (c) the previous control version on this run's migrated DB. This issue closes itself when a run promotes a control image."
+          No new \`memex-control\` version was promoted. The fleet's own delivery (memex-portal-ai) is NOT affected — this lane is outside it by design. A red \`control-acceptance\` names its leg and carries the pod's /health body and log tail: (a) empty DB, (b) broken NodeType row, (c) the previous control version on this run's migrated DB. This issue closes itself when a run of \`${LINE}\` promotes a control image."
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
           else
             url=$(gh issue create --repo "$GITHUB_REPOSITORY" \
-              --title "Control image lane failed on main: run ${GITHUB_RUN_ID}" \
+              --title "$title ${GITHUB_RUN_ID}" \
               --label control-image --body "$body")
             # 🏷️ TYPE + SEVERITY (Doc/Architecture/IssueTaxonomy): a bug; sev:M — no new control image,
             # the fleet's delivery unaffected. Non-fatal by this file's label rule (see control-first above).
@@ -3615,6 +3614,16 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      # 🚨 THE LAST WORD BEFORE ANYTHING IS TAGGED (#10114). The gate compared with the newest set about
+      # twenty minutes ago; a run in another lane may have published since. Fail-closed: a refusal or
+      # an unreadable registry tags nothing, and the next run delivers.
+      - name: "This commit contains every newer change the line already published"
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.gate.outputs.sha }}
+          MAJOR: ${{ needs.gate.outputs.major }}
+        run: python3 .github/scripts/cd-superseded.py --admit --repository mw-plugin-test --major "$MAJOR" --target "$TARGET" --run-number "$GITHUB_RUN_NUMBER"
       # buildx reads registry credentials from ~/.docker/config.json, which is what both of these
       # logins write — one store, both registries.
       - name: ACR login
@@ -3629,45 +3638,40 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       # 🚨 THE FLEET REGISTRY IS A THIRD AUDIENCE OF EVERY PHASE BELOW (Doc/Architecture/
       # ContainerRegistryInMemex). Each image leg mirrored its staging tag to cr; every
-      # consumer-visible tag a phase writes on ACR is written on cr in the same phase, from the
-      # same staging source, through mirror-image-to-registry.sh — which reads the digest back off
+      # consumer-visible tag a phase writes on ACR is written on cr in the same phase (the commit tags
+      # excepted: cr's in phase A, ACR's at the very end), from the same staging source, through mirror-image-to-registry.sh — which reads the digest back off
       # cr and fails RED when it is not ACR's. A self-updater on a cr-consuming installation lists
       # cr's `memex-portal-ai` tags, so the arming write of phase C is an arming write there too.
       - name: Log in to the fleet registry (publisher)
         env:
           REGISTRY_PASSWORD: ${{ secrets.MW_REGISTRY_PUBLISHER_PASSWORD }}
         run: bash .github/scripts/registry-login.sh "${{ env.REGISTRY }}" "${{ env.REGISTRY_PUBLISHER }}"
-      - name: "Phase A — identity tags (everything except the portal's version)"
+      # 🚨 NO COMMIT TAG ON ACR YET (MeshWeaver#10186). ACR's `<short-sha>` on the four repositories is what
+      # the reconcile probe reads as "this commit has a complete set", so it is written LAST, by the step
+      # "The commit's tags" at the end of this job. Written here, a death in phase B left a set that read
+      # complete: it was never promoted again, and without its promotion record it was never armed. The
+      # fleet registry gets its commit tags here, in the copy it needs anyway: the probe never reads it.
+      - name: "Phase A — version tags (everything except the portal's)"
         env:
           CONTROL_WEBHOOK_SECRET: ${{ secrets.CONTROL_WEBHOOK_SECRET }}   # MeshWeaver#7530: the mirror is admitted on control (registry-maintenance lease) before it writes the fleet registry
         run: |
           set -euo pipefail
-          promote() { # promote <repo> <tag>...   — ACR, then the same tags on cr (digest verified)
-            local repo="$1"; shift
-            local args=() mirror=()
-            for t in "$@"; do args+=(--tag "${{ env.ACR }}/$repo:$t"); mirror+=("${{ env.REGISTRY }}/$repo:$t"); done
-            echo "→ $repo: $*"
-            docker buildx imagetools create "${args[@]}" "${{ env.ACR }}/$repo:$STAGING"
-            .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/$repo:$STAGING" "${mirror[@]}"
+          promote() { # promote <repo> <version>   — ACR's version tag; on cr the version and the commit
+            local repo="$1" version="$2"
+            echo "→ $repo: $version"
+            docker buildx imagetools create --tag "${{ env.ACR }}/$repo:$version" "${{ env.ACR }}/$repo:$STAGING"
+            .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/$repo:$STAGING" "${{ env.REGISTRY }}/$repo:$version" "${{ env.REGISTRY }}/$repo:$SHA"
           }
-          promote memex-migration   "$V_MIGRATION" "$SHA"
-          promote mw-plugin-test    "$V_PLUGIN"    "$SHA"
+          promote memex-migration   "$V_MIGRATION"
+          promote mw-plugin-test    "$V_PLUGIN"
           # The set's fifth digest (D3). Same version computation as the tester, so one version
           # names the whole set; a difference is a set that does not agree with itself.
           [ "$V_CORE_TESTS" = "$V_PLUGIN" ] \
             || { echo "::error::mw-core-tests carries version '$V_CORE_TESTS' but mw-plugin-test '$V_PLUGIN' — refusing to promote a set whose images disagree on its version"; exit 1; }
-          promote mw-core-tests     "$V_CORE_TESTS" "$SHA"
-          # 🚨 NO PAIR TAG (policy `platform-module-deploy-separate`). The portal used to carry
-          # `<core7>-p<plugins7>` as well (MeshWeaver#2622), naming the MeshWeaver.Plugins commit its
-          # HOST was built from. No delivery decision joins on that any more, and the one thing it
-          # still did — give `arm` a tag that names THIS build after a rebuild of the same core moves
-          # the bare `<core7>` tag — is done by the build's own staging tag `staging-<core7>-<run id>`,
-          # which is unique per run and already in the promotion record. The host commit stays in the
-          # record (`plugins_sha`) as provenance.
-          #
-          # The portal's SHA tag, but NOT its version tag — that is the ARMING write, `arm`'s
-          # phase C, made only for a set whose platform verdict is green (policy `one-promotion-gate`).
-          promote memex-portal-ai   "$SHA"
+          promote mw-core-tests     "$V_CORE_TESTS"
+          # The portal's version tag is NOT written, on either registry — that is the ARMING write,
+          # `arm`'s phase C, made only for a set whose platform verdict is green (policy `one-promotion-gate`).
+          .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/memex-portal-ai:$STAGING" "${{ env.REGISTRY }}/memex-portal-ai:$SHA"
       - name: "Phase B — moving pointers (the line's label, latest, GHCR mirror)"
         # Executed by test-cd-steps.py (stubbed registries): which pointers each LINE moves — a line
         # that does not move `latest` (main3) writes `latest` nowhere.
@@ -3705,7 +3709,7 @@ jobs:
           # one above, unchanged.
           n_self=$(python3 .github/scripts/platform-version.py ordinal "$V_PLUGIN") \
             || { echo "::error::V_PLUGIN '$V_PLUGIN' carries no run ordinal (neither <line>-ci.<n> nor <major>.<minor>.<n>) — cannot decide whether a newer set already holds $LABEL/latest"; exit 1; }
-          tags=$(az acr repository show-tags -n meshweaver --repository mw-plugin-test --orderby time_desc --top 200 -o tsv) \
+          tags=$(python3 .github/scripts/az_read.py acr repository show-tags -n meshweaver --repository mw-plugin-test --orderby time_desc --top 200 -o tsv) \
             || { echo "::error::could not list mw-plugin-test tags — cannot decide whether a newer set already holds $LABEL/latest; refusing to move them blind"; exit 1; }
           foreign="${RUNNER_TEMP:-/tmp}/foreign-line-runs.txt"
           : > "$foreign"
@@ -3792,7 +3796,7 @@ jobs:
           parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$CORE_SHA" --jq '.parents[0].sha')
           [[ "$parent" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot read the first parent of $CORE_SHA ('$parent')"; exit 1; }
           base="$parent"; kind=unresolved; why=""
-          if az acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
+          if python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
                -o json --only-show-errors > "$RUNNER_TEMP/portal-manifests.json" \
              && armed=$(python3 .github/scripts/arm-promoted-set.py armed-base --major "$MAJOR" --manifests "$RUNNER_TEMP/portal-manifests.json"); then
             a_short=$(printf '%s' "$armed" | jq -r '.armed_short'); a_version=$(printf '%s' "$armed" | jq -r '.armed_version')
@@ -3831,6 +3835,33 @@ jobs:
           path: ${{ runner.temp }}/promotion-record/promotion-record.json
           if-no-files-found: error
           retention-days: 30
+      # 🚨 THE LAST WRITES OF THE JOB, AND THEY MUST STAY LAST (MeshWeaver#10186). `<short-sha>` on all
+      # four repositories is the ONE thing `check-image-set.sh` — the reconcile probe — reads as "this
+      # commit has a complete set". Everything a promotion owes (the versions, the line's pointers, GHCR,
+      # the promotion record `arm` reads) is therefore behind us here: a death anywhere above leaves no
+      # commit tag, the probe answers "incomplete", and the next reconcile publishes the set again. A
+      # rebuild that dies above leaves the commit's earlier complete set untouched, on every repository.
+      # The portal comes last: the probe's last missing answer is written by the last command of the job.
+      - name: "The commit's tags — the set is complete"
+        id: commit_tags
+        run: |
+          set -euo pipefail
+          promote() { # promote <repo> <tag>
+            local repo="$1" tag="$2"
+            echo "→ $repo: $tag"
+            docker buildx imagetools create --tag "${{ env.ACR }}/$repo:$tag" "${{ env.ACR }}/$repo:$STAGING"
+          }
+          promote memex-migration   "$SHA"
+          promote mw-plugin-test    "$SHA"
+          promote mw-core-tests     "$SHA"
+          # 🚨 NO PAIR TAG (policy `platform-module-deploy-separate`). The portal used to carry
+          # `<core7>-p<plugins7>` as well (MeshWeaver#2622), naming the MeshWeaver.Plugins commit its
+          # HOST was built from. No delivery decision joins on that any more, and the one thing it
+          # still did — give `arm` a tag that names THIS build after a rebuild of the same core moves
+          # the bare `<core7>` tag — is done by the build's own staging tag `staging-<core7>-<run id>`,
+          # which is unique per run and already in the promotion record. The host commit stays in the
+          # record (`plugins_sha`) as provenance.
+          promote memex-portal-ai   "$SHA"
 
   # ────────── ARM THE FLEET: ONE PROMOTION GATE, ON THE PLATFORM VERDICT ──────────
   # Policies `dependents-verify-on-their-side` (no PR-side wait on a dependent), `build-latest-green`, `one-promotion-gate`,
@@ -3942,7 +3973,7 @@ jobs:
         id: armed
         run: |
           set -euo pipefail
-          az acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
+          python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
             -o json --only-show-errors > "$RUNNER_TEMP/portal-manifests.json"
           [ -n "$MAJOR" ] && [ -n "$DELIVERY_LINE" ] || { echo "::error::gate produced no line/major — refusing to read a cursor across lines"; exit 1; }
           python3 .github/scripts/arm-promoted-set.py armed-state --major "$MAJOR" --manifests "$RUNNER_TEMP/portal-manifests.json"
@@ -4129,7 +4160,7 @@ jobs:
             || { echo "::error::V_PORTAL '$V_PORTAL' carries no run ordinal — refusing to move the line pointers on no evidence"; exit 1; }
           # FAIL CLOSED: a failed listing, or one with no run ordinal at all (phase C has just written
           # $V_PORTAL, so even this run's own tag would be missing), is no evidence this set is newest.
-          portal_tags=$(az acr repository show-tags -n meshweaver --repository memex-portal-ai --orderby time_desc --top 200 -o tsv) \
+          portal_tags=$(python3 .github/scripts/az_read.py acr repository show-tags -n meshweaver --repository memex-portal-ai --orderby time_desc --top 200 -o tsv) \
             || { echo "::error::could not list memex-portal-ai tags — refusing to move the line pointers on no evidence"; exit 1; }
           # Within THIS LINE'S MAJOR only: the lines share one run counter, so another major's newer
           # set must never hold `<major>-latest` back (its pointers are its own — `4-latest`, not `3-latest`).
@@ -4658,7 +4689,7 @@ jobs:
       # exists to heal — "release X may be rolled to" — was the one thing it could not do.
       #
       # The version is not recomputable (it carries the ORIGINAL run's number), but it is RECORDED:
-      # promote's Phase A tags `memex-migration:<version>` on the same digest it tagged
+      # promote tags `memex-migration:<version>` (phase A) on the same digest it tags
       # `<short-sha>`, so a reconcile reads the version back off the promoted set (gate's
       # `bake_version`). No version tag on that digest means the set was never promoted, and a bake
       # cannot make available what was never promoted: that is a loud stop, never a fallback to
@@ -4912,7 +4943,7 @@ jobs:
     # actually ARMED something. Never "notify if the secret happens to be set".
     if: always() && needs.preflight.result == 'success' && needs.arm.outputs.armed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20   # the POST alone may take five attempts of 60 s and 3 min 15 s of waiting
     steps:
       # 🚨 The retried ACR login is a SCRIPT (.github/scripts/acr-login.sh, #2857), and a script
       # needs a working tree — this job had none, so the first publishing run after #2857 failed
@@ -4943,7 +4974,7 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$MAJOR" ] || { echo "::error::gate produced no platform major — refusing to compare across majors"; exit 1; }
-          az acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
+          python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
             -o json --only-show-errors > "$RUNNER_TEMP/portal-manifests.json"
           st=$(python3 .github/scripts/arm-promoted-set.py armed-state --major "$MAJOR" --manifests "$RUNNER_TEMP/portal-manifests.json")
           newest=$(printf '%s' "$st" | jq -r '.version')
@@ -4962,6 +4993,7 @@ jobs:
             echo "superseded=false" >> "$GITHUB_OUTPUT"
           fi
       - name: "Sign and POST the build fact"
+        id: build_fact_post   # executed by test-cd-steps.py against a stub curl
         if: steps.current.outputs.superseded == 'false'
         env:
           URL: ${{ vars.PLATFORM_WEBHOOK_URL }}
@@ -5001,15 +5033,15 @@ jobs:
           # `coreSha` / `pluginsSha` (the PAIR, full commits) make "does image X contain commit Y"
           # answerable from the mesh by ancestry, without a registry read (Doc/Architecture/OnePromotionGate).
           BODY=$(printf '{"event":"platform-build","repo":"%s","sha":"%s","version":"%s","image":"meshweaver.azurecr.io/mw-plugin-test","digest":"%s","portalImage":"meshweaver.azurecr.io/memex-portal-ai","portalDigest":"%s","migrationImage":"meshweaver.azurecr.io/memex-migration","migrationDigest":"%s","coreSha":"%s","pluginsSha":"%s"}' "$GITHUB_REPOSITORY" "$SHA" "$V_PLUGIN" "$DIGEST" "$PORTAL_DIGEST" "$MIGRATION_DIGEST" "$CORE_SHA" "$PLUGINS_SHA")
-          SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.*= /sha256=/')
-          # `|| code=000` is not defensive noise: `run:` is `bash -e`, so a curl that fails at the
-          # TRANSPORT level (DNS, TLS, connection refused) would kill the step before the verdict
-          # below — failing closed, but with a bare curl error instead of the sentence naming what
-          # is wrong. The timeouts stop an unreachable instance from burning the job timeout.
-          code=$(curl -sS -o /tmp/resp -w '%{http_code}' --connect-timeout 10 --max-time 60 \
-            -X POST "$URL" -H 'Content-Type: application/json' \
-            -H "X-Hub-Signature-256: $SIG" --data "$BODY") || code=000
-          echo "POST $URL -> $code"; cat /tmp/resp || true
+          # 🚨 A "NOT NOW" IS ASKED AGAIN (post-signed-inbox.sh, MeshWeaver#10174): ONE 503 of a busy store used to
+          # lose the event. A repeat is tolerated: by default the control instance verifies and consumes a build fact
+          # and starts nothing; with its release wave switched on (a MAJOR bump) the pin pull requests are keyed by
+          # the commit, and at worst a node repo is told twice and a follow-up thread opened twice. Under four minutes of waiting, because the "still
+          # the newest armed set?" answer above ages. No complete, verified answer is code=000, never a pass.
+          printf '%s' "$BODY" > "$RUNNER_TEMP/build-fact.json"
+          BODY_FILE="$RUNNER_TEMP/build-fact.json" RESP=/tmp/resp CODE_FILE="$RUNNER_TEMP/build-fact-code" \
+            RETRY_SECONDS="${NOTIFY_RETRY_SECONDS:-15 30 60 90}" bash .github/scripts/post-signed-inbox.sh
+          code=$(cat "$RUNNER_TEMP/build-fact-code")
           case "$code" in
             2*)
               echo "### 📣 Release event for $SHA ($DIGEST) accepted by the inbox (HTTP $code)" >> "$GITHUB_STEP_SUMMARY"
@@ -5022,7 +5054,7 @@ jobs:
               echo "- signature: **${verdict:-(the answer carried no verdict)}** — judged in the next step." >> "$GITHUB_STEP_SUMMARY"
               ;;
             000)
-              echo "::error::could not reach the platform-update inbox at all (DNS/TLS/connection refused). No release event was delivered, so no satellite will re-bake against $SHA until its next schedule poll."
+              echo "::error::the platform-update inbox gave no complete, verified answer in any attempt (see the attempts above). Nothing proves the release event was delivered, so no satellite will re-bake against $SHA until its next schedule poll."
               exit 1
               ;;
             404)
@@ -5980,6 +6012,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           WORKFLOW_NAME: ${{ github.workflow }}
           OVERTAKEN_BY: ${{ needs.gate.outputs.overtaken_by }}
+          STAND_DOWN: ${{ needs.gate.outputs.stand_down }}
         run: |
           set -euo pipefail
           echo "gate=$GATE_RESULT reason=$REASON publish=$PUBLISH complete=$COMPLETE delivered=${DELIVERED:-} delivered_by=${DELIVERED_BY:-} green=$GREEN sha=$SHORT"
@@ -6018,6 +6051,25 @@ jobs:
           # not, and then this step never runs). That is a delivery handed on, not a stuck one.
           if [ -n "${OVERTAKEN_BY:-}" ]; then
             echo "🔢 \`$SHORT\` was not published under this run's number: run $OVERTAKEN_BY chose its commit first, and a fresh run has been dispatched (MeshWeaver#9936)."
+            exit 0
+          fi
+
+          # 🚨 A GATE THAT DID NOT FINISH ESTABLISHED NOTHING (#10285). It names its commit first and
+          # looks for the images later, so a gate ended in between left `reason`, `sha` and `green`
+          # behind and no answer about the images. Read as an answer, that said "INCOMPLETE image set …
+          # Delivery is stuck" of a commit whose complete set another run had just published, and on a
+          # push it ended green. RED, and it claims only what is known. Not reached by an overtaken
+          # delivery (above): there the fresh run is already dispatched, whatever the gate did next.
+          if [ "$GATE_RESULT" != "success" ]; then
+            echo "::error::the delivery gate ended '$GATE_RESULT' for $LINE \`$SHORT\` before it could say whether that commit is delivered. This run published nothing and does NOT establish whether its image set exists. Read the step the gate was ended in: a registry or network read that did not answer is the usual cause. The next run asks again."
+            exit 1
+          fi
+
+          # A reconcile that declined because a newer set is already out is not stuck either (#10114): the
+          # gate states the reason only when that set carries this commit, or a newer tip carries both.
+          # A line whose tip is never vouched for is caught by the "held" step below.
+          if [ "$REASON" = "reconcile" ] && [ "$PUBLISH" != "true" ] && [ -n "${STAND_DOWN:-}" ]; then
+            echo "⏭️ \`$SHORT\` was not published: $STAND_DOWN."
             exit 0
           fi
 
@@ -6238,6 +6290,23 @@ jobs:
             exit 1
           fi
           echo "every platform leg this reconcile owed ran and succeeded: $BAKE_LEGS"
+
+      # 🚨 DELIVERING LATER MUST BE SAID (#10114). The reconcile delivers only states the line really had,
+      # so while none of the newer ones gets a green required check, nothing newer ships. The check
+      # takes about 15 minutes; two hours without one is a standstill, and a green run would hide it.
+      - name: A line with no vouched state for two hours is a standstill
+        id: held
+        if: ${{ !cancelled() && needs.gate.outputs.publish != 'true' && needs.gate.outputs.overtaken_by == '' }}
+        env:
+          LINE: ${{ needs.gate.outputs.line }}
+          HELD_MINUTES: ${{ needs.gate.outputs.held_minutes }}
+        run: |
+          set -euo pipefail
+          if [ "${HELD_MINUTES:-0}" -ge 120 ]; then
+            echo "::error::delivery is held on $LINE: its commits have had no green 'Consolidate test results' for $HELD_MINUTES minutes, so nothing newer than what is published can ship. Get the check green on the tip of $LINE (re-run or fix Build and Test); the next reconcile then delivers it. No branch head is delivered in its place."
+            exit 1
+          fi
+          echo "not held: the oldest commit of the line waiting for its required check waits ${HELD_MINUTES:-0} min"
 
       # Make the outcome unmissable on the run page. A 3-second success and a 20-minute delivery
       # are otherwise identical at a glance, which is how a merged fix sat unshipped.
@@ -6570,7 +6639,7 @@ jobs:
           * an IMAGE job / promote / verify-images: no complete image set was published. Publication is all-or-nothing, so every self-updating install stays on the PREVIOUS image until a CD run promotes the full set.
           * arm: the FLEET is frozen on control (policy control-first-never-silent) when its ::error reads 'FLEET DELIVERY FROZEN ON CONTROL' - every image is published, but control has run none of the builds it was given for longer than the platformLagBoundMinutes bound, so control-first offers the fleet nothing. The error names control's running commit, the first build it missed and control's OWN self-update verdict (its /health self_update line); the open control-lag issue carries the same reading. The remedy is control's roll, never an arm override.
           * preflight / notify-platform-update: the images may be fine, but the release EVENT did not reach the control instance, so no node repo re-bakes against this commit until its own schedule poll (#2235). Read the job's ::error:: line - it names what to provision or what refused the delivery.
-          * image-closure-record: every image IS published - what failed is recording portal-ai's closure as mesh data on the control instance (#4066, Doc/Architecture/ImageClosureAsMeshData). Read the job's ::error:: line: a 404 means the control record does not yet allowlist the inbox target Admin/ImageClosures with secretConfigKey Hosting:PlatformWebhookSecret; a 401 a secret mismatch; an unverified 2xx a target declared without a secret key. No image and no publication is missing.
+          * image-closure-record: every image IS published - what failed is recording portal-ai's closure as mesh data on the control instance (#4066, Doc/Architecture/ImageClosureAsMeshData). Read the job's ::error:: line: a 404 means the control record does not yet allowlist the inbox target Admin/ImageClosures with secretConfigKey Hosting:PlatformWebhookSecret; a 401 a secret mismatch; an unverified 2xx a target declared without a secret key; no answer or a 503 means every one of the job's repeated attempts failed. No image and no publication is missing, but NO later run delivers this record and the automatic close below does not prove it exists: re-run the failed job (its artifact is kept 30 days) and read Admin/ImageClosures/memex-portal-ai-<digest> on the control instance.
           * satellite-compat (a matrix leg) / satellite-compat-image: the set IS published and the release event WAS sent - what failed is the per-build measurement that a satellite's NodeTypes still compile against it (the counterweight to the daily rebuild, 2026-09-12). A red leg means THIS BUILD BROKE that satellite: its types compiled against the set the fleet is on and do not against this one (a satellite that was already broken, or an unestablished baseline, is an advisory on the run page, never a red). The lines under Compatibility below name the types. No image and no publication is missing.
 
           The hourly reconciler will re-attempt main's HEAD on its own (bounded at 3 attempts per commit, logged here); you do NOT need to force a merge to trigger delivery. This issue CLOSES ITSELF when a CD run reports a successful heal (#3176). While it is open, a later red with the SAME failing job and ::error signature is commented here; a different cause files its own issue, and an arm freeze is commented on the open control-lag / fleet-unarmed issue instead.${compat}"

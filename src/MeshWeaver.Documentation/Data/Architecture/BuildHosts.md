@@ -1114,6 +1114,14 @@ checkout, followed by `check-tests-area-verdicts.py` on each tree exactly as CI'
   `$MW_BUILD_ARTIFACTS/testResults-shard<i>/`, which the host hands over as H9 receipts. Only THEN does
   it run `check-untyped-content.sh` over `collected-logs/`, so the logs a red is decided on survive
   the red. The scripts are the checkout's own (`--repo .`, a parity marker).
+- **A red shard names its failing tests.** After each red unit the runner calls
+  `name-failing-tests.py --build-events`, which reads the unit's trx and prints one
+  `::mw-event::` `test-finished` line per failed test with the first line of its error, at most 20
+  per unit and then how many more there are. Each becomes a stage-log line and a check-run
+  annotation. Before (#10047) a red shard said only `TESTFAIL (1 failing test(s) recorded in trx)`:
+  xUnit colours its `<test> [FAIL]` console line, the escape sequence keeps the host's pattern from
+  matching it, and the 60-line tail held no name. Only failures are reported, so the check run's
+  count reads `0 passed, N failed`; the full counts are in the trx.
 - **The test hosts' temp is OUTSIDE the checkout.** Each invocation gives its hosts a fresh
   `$TMPDIR` under the temp directory the stage inherited (the sandbox's scratch), removed once its
   traces are collected — never under `--work`, which defaults INTO the checkout. Tests build

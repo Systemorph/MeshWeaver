@@ -23,6 +23,8 @@ public sealed class IoPoolRegistry : IDisposable
     private readonly ConcurrentDictionary<string, SerialWriteLane> _lanes = new(StringComparer.Ordinal);
     // Set once DrainAll begins: every lane asked for after that is created CLOSED (GetSerialLane).
     private int _lanesDraining;
+    // Set once a silo's stop waits for the accepted writes: a lane created after that overtakes too.
+    private int _lanesOvertaking;
     private readonly IoPoolOptions _options;
     private readonly ILogger<IoPoolRegistry>? _logger;
     private int _disposing;
@@ -40,9 +42,10 @@ public sealed class IoPoolRegistry : IDisposable
     // (TrackDisposalBeforeRelease, MeshWeaver#9543): an Orleans deactivation starts its hub's
     // dispose and returns at once, so the dispose flush is still queued when the catalog reports
     // every grain deactivated. Keyed by ticket; an entry removes itself when its disposal settles.
-    private readonly ConcurrentDictionary<long, PendingDisposal> _pendingDisposals = new();
+    private readonly ConcurrentDictionary<long, string> _pendingDisposals = new();
     private long _nextDisposalTicket;
-    // Set by WhenTrackedDisposalsSettled once a pass found nothing left to wait for: from then on a
+    private long _settledDisposals;
+    // Set once the stop's wait found nothing left to wait for, or gave up: from then on a
     // registration can no longer be waited for, so it is refused and COUNTED (LateDisposalRegistrations)
     // instead of recorded in a set nobody reads again.
     private int _disposalWaitClosed;
@@ -175,6 +178,10 @@ public sealed class IoPoolRegistry : IDisposable
         // write subscribed after the drain began, instead of running outside the drain.
         if (Volatile.Read(ref _lanesDraining) != 0)
             lane.CloseForDrain();
+
+        // Asked for while a silo stop waits for the accepted writes (WhenAcceptedWritesSettled).
+        if (Volatile.Read(ref _lanesOvertaking) != 0)
+            lane.AllowOvertaking();
 
         // Re-check: disposal may have begun between the check above and the add, after its
         // snapshot of _lanes. Pull the lane back out and refuse.
@@ -337,8 +344,7 @@ public sealed class IoPoolRegistry : IDisposable
             return;
         }
         var ticket = Interlocked.Increment(ref _nextDisposalTicket);
-        var settled = new System.Reactive.Subjects.AsyncSubject<Unit>();
-        _pendingDisposals[ticket] = new PendingDisposal(owner, settled);
+        _pendingDisposals[ticket] = owner;
 
         // 🚨 Insert, THEN re-read the close flag, with a full fence between — the waiter closes, THEN
         // re-reads the dictionary. Either the waiter sees this entry and keeps waiting for it, or this
@@ -348,8 +354,6 @@ public sealed class IoPoolRegistry : IDisposable
         if (Volatile.Read(ref _disposalWaitClosed) != 0 && _pendingDisposals.TryRemove(ticket, out _))
         {
             Interlocked.Increment(ref _lateDisposalRegistrations);
-            settled.OnNext(Unit.Default);
-            settled.OnCompleted();
             return;
         }
 
@@ -359,10 +363,20 @@ public sealed class IoPoolRegistry : IDisposable
             .Catch<Unit, Exception>(_ => Observable.Empty<Unit>())
             .Subscribe(_ => { }, () =>
             {
-                _pendingDisposals.TryRemove(ticket, out _);
-                settled.OnNext(Unit.Default);
-                settled.OnCompleted();
+                if (_pendingDisposals.TryRemove(ticket, out _))
+                    Interlocked.Increment(ref _settledDisposals);
             });
+    }
+
+    // Closes every lane to writes subscribed from now on; those already queued keep running in turn. The
+    // flag comes BEFORE the snapshot: a lane created from here on is closed by GetSerialLane.
+    private SerialWriteLane[] CloseLanesForDrain()
+    {
+        Volatile.Write(ref _lanesDraining, 1);
+        var lanes = _lanes.Values.ToArray();
+        foreach (var lane in lanes)
+            lane.CloseForDrain();
+        return lanes;
     }
 
     /// <summary>How many tracked hub disposals are still running (<see cref="TrackDisposalBeforeRelease"/>).</summary>
@@ -388,41 +402,127 @@ public sealed class IoPoolRegistry : IDisposable
     /// </summary>
     /// <param name="budget">How long to wait for the tracked disposals, across every pass.</param>
     public IObservable<IReadOnlyList<string>> WhenTrackedDisposalsSettled(TimeSpan budget) =>
-        Observable.Defer(() => SettlePass(System.Diagnostics.Stopwatch.StartNew(), budget));
-
-    private IObservable<IReadOnlyList<string>> SettlePass(System.Diagnostics.Stopwatch elapsed, TimeSpan budget)
-    {
-        var pending = _pendingDisposals.Values.ToArray();
-        if (pending.Length == 0)
+        PollStop<IReadOnlyList<string>>(() =>
         {
-            // Close, then look again (see TrackDisposalBeforeRelease for the other half).
-            Interlocked.Exchange(ref _disposalWaitClosed, 1);
-            if (_pendingDisposals.IsEmpty)
-                return Observable.Return<IReadOnlyList<string>>([]);
-            return Observable.Defer(() => SettlePass(elapsed, budget));
-        }
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            return () => AllDisposalsSettled() || elapsed.Elapsed >= budget ? StillRunningOwners() : null;
+        });
 
-        var remaining = budget - elapsed.Elapsed;
-        if (remaining <= TimeSpan.Zero)
-            return Observable.Return<IReadOnlyList<string>>(StillRunningOwners());
+    /// <summary>
+    /// The silo stop's wait (MeshWeaver#9543, #9684): emits once every write this process ACCEPTED has had
+    /// its turn — every tracked hub disposal has settled (<see cref="TrackDisposalBeforeRelease"/>), and
+    /// then every write already queued on a serial lane has run — or once it gives up, naming what is
+    /// left. It has nothing to fault on: a look only reads counters and snapshots of the two dictionaries
+    /// (#10030). A subscriber's own fault is the subscriber's to handle. Call it once, right before
+    /// <see cref="Dispose"/>, which refuses whatever is still queued.
+    ///
+    /// <para>🚨 <b>It gives up on a STANDSTILL, not on a clock.</b> The hubs of one partition flush
+    /// through one lane, one write at a time, so the time a stop needs is the length of that queue times
+    /// the store's latency. The flat 15 s this replaces refused every write still queued when it ran out,
+    /// while the lane was working through them: acknowledged state that nothing else held. Now the wait
+    /// goes on while a disposal settles or a lane starts or finishes a write, ends after
+    /// <paramref name="standstill"/> in which neither happened, and never outlasts
+    /// <paramref name="cap"/>.</para>
+    ///
+    /// <para>🚨 <b>A write that is EXECUTING is not a standstill</b>, and it holds up nobody it has nothing
+    /// to do with. The store has it and will answer: on the control instance single statements read from
+    /// disk for 15 to 26 s, and a stop that gave up at 15 s cancelled each of them just before its answer
+    /// and refused whatever was queued behind it. So while a lane has a write on the store the wait runs to
+    /// <paramref name="cap"/>, and from its start every lane lets writes of unrelated paths pass
+    /// (<see cref="SerialWriteLane.AllowOvertaking"/>).</para>
+    ///
+    /// <para><b>And the lanes themselves are waited for</b>, not only the hubs: the flush of a patch
+    /// another process sent is queued on the lane by the post-commit flush, and a hub whose own final
+    /// flush finds that claim has nothing left to write and settles while the patch is still queued.
+    /// Once the disposals are over the lanes are closed to new writes, so this part of the wait cannot be
+    /// fed by traffic that is still arriving.</para>
+    /// </summary>
+    /// <param name="standstill">How long to wait without a disposal settling, a lane advancing or a write executing.</param>
+    /// <param name="cap">How long to wait at all.</param>
+    /// <returns>What was left when the wait ended.</returns>
+    public IObservable<StopSettlement> WhenAcceptedWritesSettled(TimeSpan standstill, TimeSpan cap) =>
+        PollStop<StopSettlement>(() =>
+        {
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            var mark = StopProgress();
+            var markedAt = TimeSpan.Zero;
+            var lanesClosed = false;
+            // The flag before the snapshot, as in CloseLanesForDrain: GetSerialLane covers the later ones.
+            Volatile.Write(ref _lanesOvertaking, 1);
+            foreach (var lane in _lanes.Values.ToArray())
+                lane.AllowOvertaking();
+            return () =>
+            {
+                var now = elapsed.Elapsed;
+                var progress = StopProgress();
+                if (progress != mark)
+                    (mark, markedAt) = (progress, now);
+                var givingUp = now >= cap
+                    || (now - markedAt >= standstill && !_lanes.Values.Any(lane => lane.Read().InFlight > 0));
 
-        return pending
-            .Select(p => p.Settled)
-            .MergeInline()
-            // One signal: every pending disposal settled (the merge completed). The next pass looks again.
-            .IgnoreElements()
-            .Concat(Observable.Return(Unit.Default))
-            .Timeout(remaining)
-            .Take(1)
-            .SelectMany(_ => SettlePass(elapsed, budget))
-            .Catch<IReadOnlyList<string>, TimeoutException>(_ =>
-                Observable.Return<IReadOnlyList<string>>(StillRunningOwners()));
+                if (!lanesClosed)
+                {
+                    if (!AllDisposalsSettled() && !givingUp)
+                        return null;
+                    // From here on nothing new is waited for: a disposal that registers now is counted
+                    // as late, and a write that arrives now is refused at its turn.
+                    Interlocked.Exchange(ref _disposalWaitClosed, 1);
+                    CloseLanesForDrain();
+                    lanesClosed = true;
+                }
+
+                var held = _lanes.Values.Where(lane => !lane.IsDrained).ToArray();
+                return held.Length == 0 || givingUp
+                    ? new StopSettlement(StillRunningOwners(), held.Select(lane => lane.Read()).ToArray(), now)
+                    {
+                        HeldPaths = held.SelectMany(lane => lane.HeldPaths()).ToArray(),
+                    }
+                    : null;
+            };
+        });
+
+    /// <summary>
+    /// How a silo stop's wait for accepted writes ended (<see cref="WhenAcceptedWritesSettled"/>).
+    /// </summary>
+    /// <param name="StillRunning">The hubs whose disposal had not settled.</param>
+    /// <param name="HeldLanes">The lanes that still held accepted writes.</param>
+    /// <param name="Waited">How long the wait took.</param>
+    public sealed record StopSettlement(
+        IReadOnlyList<string> StillRunning, IReadOnlyList<SerialWriteLaneReading> HeldLanes, TimeSpan Waited)
+    {
+        /// <summary>The paths whose accepted writes were not over, as far as their callers named them.</summary>
+        public IReadOnlyList<string> HeldPaths { get; init; } = [];
     }
 
-    private string[] StillRunningOwners() => _pendingDisposals.Values.Select(p => p.Owner).ToArray();
+    // One look every 20 ms (as WhenDrained), the first at once. `start` runs per subscription and returns
+    // the look, which answers null while the wait goes on.
+    private static IObservable<T> PollStop<T>(Func<Func<T?>> start) where T : class =>
+        Observable.Defer(() =>
+        {
+            var look = start();
+            return Observable.Interval(TimeSpan.FromMilliseconds(20))
+                .StartWithInline(-1L)
+                .SelectMany(_ => look() is { } result ? Observable.Return(result) : Observable.Empty<T>())
+                .Take(1);
+        });
 
-    /// <summary>One hub disposal the silo's stop waits for.</summary>
-    private sealed record PendingDisposal(string Owner, IObservable<Unit> Settled);
+    // Close, then look again (see TrackDisposalBeforeRelease for the other half): an entry that landed
+    // before the close is still waited for, one that lands after it withdraws itself as late.
+    private bool AllDisposalsSettled()
+    {
+        if (!_pendingDisposals.IsEmpty)
+            return false;
+        Interlocked.Exchange(ref _disposalWaitClosed, 1);
+        return _pendingDisposals.IsEmpty;
+    }
+
+    // Grows exactly when a tracked disposal settles or a lane starts or ends a write's turn — never
+    // because something new arrived.
+    private long StopProgress() =>
+        Interlocked.Read(ref _settledDisposals)
+        + _lanes.Values.Sum(lane => lane.DrainProgress.Admitted + lane.DrainProgress.Finished + lane.Overtaken);
+
+    private string[] StillRunningOwners() => _pendingDisposals.Values.ToArray();
 
     /// <summary>How many subscriptions are owned until the drain right now (<see cref="OwnUntilDrain"/>).</summary>
     public int OwnedUntilDrainCount => _ownedUntilDrain.Count;
@@ -542,11 +642,7 @@ public sealed class IoPoolRegistry : IDisposable
         // to new writes at once, and then all of them are watched TOGETHER under ONE stall bound: the
         // wait goes on while any lane's writes advance and ends after one DrainGrace in which none
         // did — never a fresh grace per lane, which would multiply the bound by the lane count.
-        // Published BEFORE the snapshot: a lane created from here on is closed by GetSerialLane.
-        Volatile.Write(ref _lanesDraining, 1);
-        var lanes = _lanes.Values.ToArray();
-        foreach (var lane in lanes)
-            lane.CloseForDrain();
+        var lanes = CloseLanesForDrain();
         while (lanes.Where(lane => !lane.IsDrained).ToArray() is { Length: > 0 } pending)
         {
             // Only lanes that still hold pre-drain work are watched: a drained lane's late refusals

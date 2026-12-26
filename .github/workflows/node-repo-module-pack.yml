@@ -594,6 +594,15 @@ on:
         type: string
         required: false
         default: '*'
+      test-skip-gate:
+        description: >
+          Path, in the caller's checkout, of the script that judges a module suite's SKIPPED tests. It
+          is run after each suite that passed as `--item <suite dir> --trx <run.trx> --summary <file>`;
+          a non-zero exit fails the module with the line it prints. Empty (the default): a suite that
+          skips tests still passes, and the lane does not judge skips.
+        type: string
+        required: false
+        default: ''
       superseded-image-assemblies:
         description: >
           Comma- or whitespace-separated IMAGE assembly names whose copy in the pinned platform
@@ -2227,7 +2236,7 @@ jobs:
             img="$(cat "$RUNNER_TEMP/platform-image/image-id.txt")"
           fi
           version=$(docker image inspect "$img" --format '{{range .Config.Env}}{{println .}}{{end}}' \
-                    | sed -n 's/^MESHWEAVER_PLATFORM_VERSION=//p' | head -1 | tr -d '[:space:]')
+                    | sed -n 's/^MESHWEAVER_PLATFORM_VERSION=//p' | sed -n 1p | tr -d '[:space:]')
           if [ -z "$version" ]; then
             echo "::error::the platform image ${IMAGE}@${DIGEST} carries no MESHWEAVER_PLATFORM_VERSION in its config, so no module's declared minMeshVersion floor can be checked against it. That variable is what a running portal identifies itself by, and what ModulePlatformFloor compares at landing time — an image without it also breaks the self-updater. Fix the image (main-cd's 'The published image must identify itself as this run's version' step asserts it), never this check."
             exit 1
@@ -2913,9 +2922,9 @@ jobs:
             [ -n "$key" ] || continue
             phase=workspace
             evidence="$RUNNER_TEMP/failure-$module.txt"
-            if [ ! -f "$out/$module/$module.dll" ] && [ -f "$log" ] && grep -F "$(dirname "$project")/" "$log" | grep -q 'error CS'; then
+            if [ ! -f "$out/$module/$module.dll" ] && [ -f "$log" ] && [ -n "$(grep -F "$(dirname "$project")/" "$log" | sed -n '/error CS/p')" ]; then
               phase=compile
-              grep -F "$(dirname "$project")/" "$log" | grep 'error CS' | head -50 > "$evidence"
+              grep -F "$(dirname "$project")/" "$log" | grep 'error CS' | sed -n 1,50p > "$evidence"
             else
               { echo "the one-workspace build failed before this module's verdict; log tail:"; tail -40 "$log" 2>/dev/null; } > "$evidence"
             fi
@@ -3236,7 +3245,7 @@ jobs:
                 # (a line satisfies floors that no published build of it does), but it is honest and it
                 # is never a skip: a source lane still cannot declare a floor above its own line.
                 props="$GITHUB_WORKSPACE/meshweaver/Directory.Build.props"
-                platform=$(sed -n 's:.*<PlatformVersion[^>]*>\([^<]*\)</PlatformVersion>.*:\1:p' "$props" | head -1)
+                platform=$(sed -n 's:.*<PlatformVersion[^>]*>\([^<]*\)</PlatformVersion>.*:\1:p' "$props" | sed -n 1p)
                 if [ -z "$platform" ]; then
                   echo "::error::no platform image is pinned AND \$(PlatformVersion) could not be read from $props, so $PACKAGE's declared floor '$floor' cannot be checked against anything. A floor that cannot be checked is precisely the silence #3554 is about — pin platform-image + platform-image-digest on the caller, or restore the property."
                   exit 1
@@ -3450,7 +3459,7 @@ jobs:
               echo "platform mount: $set exists but its .complete marker is absent or names another digest — a refresh in flight; falling through to the run artifact"
               continue
             fi
-            portal="$(sed -n 's/.*"portal-image-digest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$set/platform.json" 2>/dev/null | head -1)"
+            portal="$(sed -n 's/.*"portal-image-digest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$set/platform.json" 2>/dev/null | sed -n 1p)"
             if [ "$portal" != "$DIGEST" ]; then
               echo "platform mount: $set pairs portal ${portal:-<none recorded>}, not the pinned $DIGEST — falling through to the run artifact"
               continue
@@ -3839,7 +3848,9 @@ jobs:
                   # 🚨 THE BINDING IDENTITY, CHECKED (MeshWeaver#143): the expected value is the one
                   # the global builder read out of the image, so it cannot drift from what the portals
                   # run. The global build log carries it once for the whole workspace.
-                  platform_version="$(sed -n 's/.*platform AssemblyVersion \([0-9][0-9.]*\).*/\1/p' "$log" | head -1)"
+                  # 🚨 `sed -n 1p`, never `head -1`: `head` leaves after one line, and under `pipefail` the
+                  # writer's Broken pipe fails a leg whose build was fine (Plugins run 51379526662).
+                  platform_version="$(sed -n 's/.*platform AssemblyVersion \([0-9][0-9.]*\).*/\1/p' "$log" | sed -n 1p)"
                   if [ -z "$platform_version" ]; then
                     echo "::error::could not read 'platform AssemblyVersion' out of the global build log ($log). The binding-identity check cannot run, and a check that quietly does not run reads exactly like one that passed."
                     exit 1
@@ -3935,7 +3946,7 @@ jobs:
                 fi
               fi
               if [ ! -f "$bundle" ]; then
-                found=$(find "$RUNNER_TEMP/bundles/$MODULE" -name '*.module.nupkg' | head -1)
+                found=$(find "$RUNNER_TEMP/bundles/$MODULE" -name '*.module.nupkg' | sed -n 1p)
                 echo "::error::run $ART_RUN's artifact $ART_NAME carries no MeshWeaver.Plugin.$PACKAGE.$VERSION.module.nupkg (found: ${found:-nothing}) — the ledger record and this checkout's manifest.lock disagree about the version; the key should have differed. Not reusing."
                 exit 1
               fi
@@ -4663,6 +4674,7 @@ jobs:
           # = this job's `timeout-minutes: 45`, in seconds (the cap must stay a literal — check-workflow-timeouts.py).
           JOB_CAP_SECONDS: "2700"
           EVIDENCE_RESERVE_SECONDS: "420"
+          TEST_SKIP_GATE: ${{ inputs.test-skip-gate }}
           MESHWEAVER_TEST_FILE_LOGS: "1"
           DOTNET_DbgEnableMiniDump: "1"
           DOTNET_DbgMiniDumpType: "2"
@@ -4756,6 +4768,13 @@ jobs:
             )
             rc=$?
             set -e
+            # 🚨 A SKIPPED TEST IS NOT A PASS: the exit code is 0 either way, so the caller's own gate reads the .trx.
+            if [ "$rc" -eq 0 ] && [ -n "$TEST_SKIP_GATE" ] && [ -d "$(dirname "$PROJECT").Test" ]; then
+              if ! skips="$(python3 "$TEST_SKIP_GATE" --item "$(dirname "$PROJECT").Test" --trx "$RUNNER_TEMP/trx/$MODULE/ledger.trx" --summary "$GITHUB_STEP_SUMMARY")"; then
+                bk fail --module "$MODULE" --phase test --reason "${skips:-the skip gate $TEST_SKIP_GATE gave no verdict on the suite (its output is above)}"
+                continue
+              fi
+            fi
             if [ "$rc" -eq 0 ]; then
               bk set --module "$MODULE" tested=true
             else
@@ -4779,7 +4798,7 @@ jobs:
                 cp /tmp/coredumps/*.dmp "$out/" || true
                 dotnet --list-runtimes > "$out/_runtimes.txt" 2>/dev/null || true
               fi
-              echo "kept $(ls "$out" | wc -l | tr -d ' ') file(s) of evidence for $MODULE:"; ls -la "$out" | head -40
+              echo "kept $(ls "$out" | wc -l | tr -d ' ') file(s) of evidence for $MODULE:"; ls -la "$out" | sed -n 1,40p
               evidence=true
             fi
           done
@@ -5856,6 +5875,7 @@ jobs:
           # = this job's `timeout-minutes: 45`, in seconds (the cap must stay a literal — check-workflow-timeouts.py).
           JOB_CAP_SECONDS: "2700"
           EVIDENCE_RESERVE_SECONDS: "420"
+          TEST_SKIP_GATE: ${{ inputs.test-skip-gate }}
           MESHWEAVER_TEST_FILE_LOGS: "1"
           DOTNET_DbgEnableMiniDump: "1"
           DOTNET_DbgMiniDumpType: "2"
@@ -5982,6 +6002,13 @@ jobs:
                 echo "$MODULE: $total test(s) executed per $trx"
               fi
             fi
+            # 🚨 A SKIPPED TEST IS NOT A PASS: the exit code is 0 either way, so the caller's own gate reads the .trx.
+            if [ "$rc" -eq 0 ] && [ -n "$TEST_SKIP_GATE" ] && [ -d "$(dirname "$PROJECT").Test" ]; then
+              if ! skips="$(python3 "$TEST_SKIP_GATE" --item "$(dirname "$PROJECT").Test" --trx "$RUNNER_TEMP/trx/$MODULE/ledger.trx" --summary "$GITHUB_STEP_SUMMARY")"; then
+                bk fail --module "$MODULE" --phase test --reason "${skips:-the skip gate $TEST_SKIP_GATE gave no verdict on the suite (its output is above)}"
+                continue
+              fi
+            fi
             if [ "$rc" -eq 0 ]; then
               bk set --module "$MODULE" tested=true
             else
@@ -6002,7 +6029,7 @@ jobs:
                 cp /tmp/coredumps/*.dmp "$out/" || true
                 dotnet --list-runtimes > "$out/_runtimes.txt" 2>/dev/null || true
               fi
-              echo "kept $(ls "$out" | wc -l | tr -d ' ') file(s) of evidence for $MODULE:"; ls -la "$out" | head -40
+              echo "kept $(ls "$out" | wc -l | tr -d ' ') file(s) of evidence for $MODULE:"; ls -la "$out" | sed -n 1,40p
               evidence=true
             fi
           done

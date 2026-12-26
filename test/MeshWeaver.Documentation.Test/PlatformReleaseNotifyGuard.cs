@@ -114,9 +114,13 @@ public class PlatformReleaseNotifyGuard
         Assert.Equal(CountOf(post, "::error"), CountOf(post, "exit 1"));
 
         // A curl that dies at the TRANSPORT level must reach the verdict rather than killing the
-        // step under `set -e` with a bare curl error — the `|| code=000` branch is that guarantee.
-        Assert.Contains("code=000", post, StringComparison.Ordinal);
-        Assert.Contains("--max-time", post, StringComparison.Ordinal);
+        // step under `set -e` with a bare curl error — `code=000` is that guarantee, and it lives in
+        // the one transport this step sends through (EXECUTED by .github/scripts/test-cd-steps.py).
+        Assert.Contains("bash .github/scripts/post-signed-inbox.sh", post, StringComparison.Ordinal);
+        var transport = File.ReadAllText(Path.Combine(
+            RepoPaths.Root, ".github", "scripts", "post-signed-inbox.sh"));
+        Assert.Contains("code=000", transport, StringComparison.Ordinal);
+        Assert.Contains("--max-time", transport, StringComparison.Ordinal);
     }
 
     /// <summary>

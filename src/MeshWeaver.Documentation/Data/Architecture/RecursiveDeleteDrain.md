@@ -326,16 +326,19 @@ whole project in one process (macOS arm64, Release) it failed four runs out of f
 three of the twelve accepted holders, was served after 3 × 600 ms, and the watchdog was never
 involved. The same reading is reproduced with no load at all by parking nine holder prologues before
 the gate (`IoPool.OnLeafPrologueStarting`): `11 waiting, 1 in flight` with `before the gate 9, behind
-the cap 2`, and the delete returns in 1.9 s. So the test now reads the load where the order is decided
-(`BehindCap`), keeps the queue at depth until the delete's leaf asks for its slot, and compares
-the budget with the leaf's own wait, measured by the store it queued in — never with a wall clock
-started at the request, which also charges the watchdog for every stage before the commit. A
-replacement holder is itself only ACCEPTED until it has had a thread, so the queue ahead of the leaf
-is pinned rather than hoped for: the instant the leaf asks — before the pool has heard of it — the
-test counts the holders at the gate (all ahead of the leaf by construction) and stops the lane
-draining, and it lets the lane move again only when nothing accepted is still before the gate, which
-is the leaf having joined the queue behind exactly the holders that were counted. The
-product was not at fault here, and the credit's own rule is unaffected: a lane whose work is still
+the cap 2`, and the delete returns in 1.9 s. So the test reads the load where the order is decided
+(`BehindCap`) and compares the budget with the leaf's own wait, measured by the store it queued in —
+never with a wall clock started at the request, which also charges the watchdog for every stage before
+the commit. Every step waits for a state: the lane stands still from the start, the delete begins once
+every other holder is in the queue, and the lane moves only when the leaf has joined it behind them.
+
+🚨 **`BehindCap` is counted once a leaf HAS its place in the queue, never just before (#10074).** Until
+then the pool counted a leaf at the gate right before it called `SemaphoreSlim.WaitAsync`, whose queue
+lock is taken inside the call. A leaf preempted in between was counted without a place, and one that
+asked later was served first: under CPU load 15 leaves were counted with 1 queued, and the test failed
+once with a wait of 1.2 s behind "15" holders. The lane itself was right: with 15 leaves truly queued,
+a later one was never served early in 8,907 rounds under the same load. In neither
+case was the lane at fault, and the credit's own rule is unaffected: a lane whose work is still
 before the gate reads as busy-and-not-advancing, which denies credit — the conservative direction.
 
 🚨 **Raising the budget is not a fix for either half** — the question is never "how much headroom

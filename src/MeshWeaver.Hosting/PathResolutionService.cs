@@ -768,6 +768,8 @@ internal class PathResolutionService : IPathResolver, IDisposable
         var request = MeshQueryRequest.FromQuery(prefixQuery) with
         {
             UserId = WellKnownUsers.System,
+            // Only a provider that may hold one of these prefixes can change the answer.
+            ResolvesPath = string.Join("/", segments),
         };
 
         // RunAsSystem opens the ImpersonateAsSystem scope on Subscribe — so the query is ISSUED

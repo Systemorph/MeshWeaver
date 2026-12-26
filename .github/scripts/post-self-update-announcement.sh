@@ -7,7 +7,7 @@
 # build with it, `first-instance-first` hands a line's declared first instance its build. One copy,
 # so the two handovers can never disagree about what a 200 proves.
 #
-# Environment (never argv — the secret must not land in `ps` output):
+# Environment, exported (never argv — the secret must not land in `ps` output):
 #   BODY     the compact JSON the caller composed; the bytes signed are the bytes sent
 #   URL      vars.CONTROL_WEBHOOK_URL — https://<control plane>/api/hooks/Hosting/PlatformBuilds
 #   SECRET   secrets.CONTROL_WEBHOOK_SECRET — the HMAC the inbox verifies X-Hub-Signature-256 against
@@ -25,20 +25,13 @@ case "$URL" in
   *) echo "::error::vars.CONTROL_WEBHOOK_URL is not an https URL of a Hosting/PlatformBuilds inbox — refusing to sign anything to it"; exit 1 ;;
 esac
 resp="${RUNNER_TEMP:-/tmp}/announce-resp-$$"
-: > "$resp"
-# The HMAC is keyed from the ENVIRONMENT inside python3, never `openssl -hmac "$SECRET"`: an argv is
-# readable by every process on the runner (/proc/<pid>/cmdline) for the life of the call, which is
-# exactly the exposure this script's contract rules out (review on MeshWeaver#8372).
-SIG=$(BODY="$BODY" SECRET="$SECRET" python3 -c 'import hashlib, hmac, os; print("sha256=" + hmac.new(os.environ["SECRET"].encode(), os.environ["BODY"].encode(), hashlib.sha256).hexdigest())')
-# The job's GitHub OIDC token for the incoming gate (gate-oidc.py), from a 0600 FILE — never an argv. Empty when
-# the URL is not behind the gate or the job cannot mint one; the HMAC above stays the receiver's own check.
-gate_hdr="${RUNNER_TEMP:-/tmp}/announce-gate-$$"
-trap 'rm -f "$gate_hdr" "$resp"' EXIT   # the ONE exit trap (traps do not stack)
-python3 "$(dirname "$0")/gate-oidc.py" header-file "$URL" "$gate_hdr"
-code=$(curl -sS -o "$resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
-  -X POST "$URL" -H 'Content-Type: application/json' \
-  -H "X-Hub-Signature-256: $SIG" -H "@$gate_hdr" --data "$BODY") || code=000
-echo "POST $URL -> $code"; cat "$resp"
+trap 'rm -f "$resp" "$resp.code" "$resp.body"' EXIT   # the ONE exit trap (traps do not stack)
+printf '%s' "$BODY" > "$resp.body"
+# Signed, sent and asked again on "not now" by the ONE transport (post-signed-inbox.sh); the receiver dedupes the same bytes.
+wait_s="${ANNOUNCE_RETRY_SECONDS:-20}" tries=4
+BODY_FILE="$resp.body" RESP="$resp" CODE_FILE="$resp.code" RETRY_SECONDS="$wait_s $wait_s $wait_s" \
+  bash "$(dirname "$0")/post-signed-inbox.sh"
+code=$(cat "$resp.code")
 verdict=$(tr -d '\n' < "$resp" | sed -n 's/.*"signature"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
 case "$code" in
   2*)
@@ -62,7 +55,7 @@ case "$code" in
       echo "- $WHO handed \`$VERSION\`: \`self-update-available\` for \`$WHO\` STORED and signature-verified at \`${URL%/api/hooks/*}\` (HTTP $code). That is not yet a roll: the plane opens one only if it holds the \`$WHO\` record — \`arm\` reads whether $WHO actually runs this build" >> "$GITHUB_STEP_SUMMARY"
     fi
     ;;
-  000) echo "::error::could not reach the control plane's inbox at all (DNS/TLS/connection refused) — $WHO was NOT handed $VERSION"; exit 1 ;;
+  000) echo "::error::the control plane's inbox gave no complete, verified answer in $tries attempts (see the curl errors above) — nothing proves $WHO was handed $VERSION"; exit 1 ;;
   401) echo "::error::the control plane's inbox REFUSED the signature (HTTP 401): secrets.CONTROL_WEBHOOK_SECRET and that instance's Hosting:PlatformWebhookSecret are not byte-identical — $WHO was NOT handed $VERSION"; exit 1 ;;
   404) echo "::error::the control plane's inbox answered 404 (an unlisted target or a wrong URL) — check vars.CONTROL_WEBHOOK_URL; $WHO was NOT handed $VERSION"; exit 1 ;;
   *)   echo "::error::the control plane's inbox refused the announcement (HTTP $code) — $WHO was NOT handed $VERSION"; exit 1 ;;

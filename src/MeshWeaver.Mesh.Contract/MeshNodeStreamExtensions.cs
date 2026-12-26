@@ -981,7 +981,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                 return Disposable.Empty;
             }
 
-            var typedObserver = new TypedContentObserver(observer, _jsonOptions, _contentTypeRegistry);
+            var typedObserver = new TypedContentObserver(observer, _jsonOptions, _contentTypeRegistry, LogUnhandledFault);
             // 🚨 Cross-hub reads route through IMeshNodeStreamCache (when one is
             // registered): one shared process-wide upstream subscription per
             // path. The cache holds the upstream alive; ad-hoc GetRemoteStream
@@ -989,13 +989,15 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             // making writes invisible to readers of the cached stream. See
             // Doc/GUI/ItemTemplateMeshNodeStreamBinding.
             if (_cache is not null && !IsOwn && _path is not null)
-                return new CompositeDisposable(
-                    _cache.GetStream(_path, _jsonOptions)
-                        .Where(n => n is not null)
-                        .Subscribe(typedObserver),
-                    // The observer holds the late-retype wait (see TypedContentObserver); it must
-                    // die with the subscription, not with the last emission.
-                    typedObserver);
+            {
+                var shared = _cache.GetStream(_path, _jsonOptions)
+                    .Where(n => n is not null)
+                    .Subscribe(typedObserver);
+                typedObserver.IsLive = true;
+                // The observer holds the late-retype wait (see TypedContentObserver); it must
+                // die with the subscription, not with the last emission.
+                return new CompositeDisposable(shared, typedObserver);
+            }
 
             // 🚨 The lease lives exactly as long as this subscription. The shared mesh-node
             // cache's hydration comes through here, so its entry IS the declared holder of the
@@ -1011,6 +1013,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                     .Where(change => change.Value != null)
                     .Select(change => change.Value!)
                     .Subscribe(typedObserver);
+                typedObserver.IsLive = true;
                 return new CompositeDisposable(subscription, lease, typedObserver);
             }
             catch
@@ -1025,6 +1028,26 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
         {
             observer.OnError(ex);
             return Disposable.Empty;
+        }
+    }
+
+    /// <summary>
+    /// Records a subscriber that threw on a fault. Debug when it only rethrew the fault (it has no error handler, and
+    /// the stream has reported the fault already); Warning when its own handler failed.
+    /// </summary>
+    private void LogUnhandledFault(Exception fault, Exception thrown)
+    {
+        try
+        {
+            _workspace.Hub.ServiceProvider.GetService<ILoggerFactory>()
+                ?.CreateLogger("MeshWeaver.Mesh.MeshNodeStream")
+                .Log(ReferenceEquals(fault, thrown) ? LogLevel.Debug : LogLevel.Warning, thrown, "A subscriber of the node stream {Path} threw on its fault; the other subscribers are told all the same",
+                    _path ?? _workspace.Hub.Address.Path);
+        }
+        catch (Exception)
+        {
+            // This runs inside the delivery to every other subscriber, so nothing may escape: neither a scope that is
+            // gone nor a log provider that fails. The fault itself is not lost, the others are still told (MeshWeaver#10149).
         }
     }
 
@@ -1063,9 +1086,20 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     /// </remarks>
     private sealed class TypedContentObserver(
         IObserver<MeshNode> inner, JsonSerializerOptions jsonOptions,
-        MeshWeaver.Mesh.Services.IMeshContentTypeRegistry? contentTypeRegistry = null)
+        MeshWeaver.Mesh.Services.IMeshContentTypeRegistry? contentTypeRegistry = null,
+        Action<Exception, Exception>? unhandledFault = null)
         : IObserver<MeshNode>, IDisposable
     {
+        private readonly int _subscribingThread = Environment.CurrentManagedThreadId;
+        private volatile bool _isLive;
+
+        /// <summary>
+        /// Set once the subscribe has returned: from then on a fault arrives in the shared stream's
+        /// fan-out. Before that, a fault on the subscribing thread belongs to the caller, who is still there
+        /// to catch it; one on any other thread is already the fan-out's.
+        /// </summary>
+        public bool IsLive { set => _isLive = value; }
+
         // 🚨 A late re-type is delivered off the registering thread (the registry's documented
         // contract), so it can race a stream emission. Rx's own gate serialises the two — the
         // IObserver grammar is not optional, and hand-rolling the lock here would be one more
@@ -1198,10 +1232,23 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             return retyped.Content is JsonElement ? null : retyped;
         }
 
+        /// <remarks>
+        /// 🚨 A live fault is delivered to every subscriber of ONE shared subject, in turn. Rx rethrows
+        /// for a subscriber without an error handler, and that throw ended the fan-out: every
+        /// subscriber after it saw neither the fault nor another node, so a watcher that reopens on a
+        /// fault never did (Plugins#8528). The throw stays with the subscriber that caused it.
+        /// </remarks>
         public void OnError(Exception error)
         {
             _lateRetype.Disposable = Disposable.Empty;
-            _out.OnError(error);
+            try
+            {
+                _out.OnError(error);
+            }
+            catch (Exception thrown) when (_isLive || Environment.CurrentManagedThreadId != _subscribingThread)
+            {
+                unhandledFault?.Invoke(error, thrown);
+            }
         }
 
         public void OnCompleted()
@@ -1722,7 +1769,15 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     /// <returns>A cold observable — the adoption runs on Subscribe — emitting the state the
     /// node holds afterwards (the adopted node, or the unchanged live node when it is already
     /// at or past the durable version).</returns>
-    public IObservable<MeshNode> AdoptPersisted(MeshNode persisted)
+    public IObservable<MeshNode> AdoptPersisted(MeshNode persisted) => AdoptPersisted(persisted, liveNodeDeleted: false);
+
+    /// <summary><see cref="AdoptPersisted(MeshNode)"/> for an owner that knows whether the node it holds
+    /// was deleted. If so, and that node has no creation date, a dated row is the node created in its
+    /// place and is adopted whatever its version (#10267).</summary>
+    /// <param name="persisted">The node exactly as persisted, carrying its durable version.</param>
+    /// <param name="liveNodeDeleted">Whether the node the hub holds is known to be deleted.</param>
+    /// <returns>As <see cref="AdoptPersisted(MeshNode)"/>.</returns>
+    internal IObservable<MeshNode> AdoptPersisted(MeshNode persisted, bool liveNodeDeleted)
     {
         ArgumentNullException.ThrowIfNull(persisted);
         if (!IsOwn)
@@ -1731,7 +1786,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                 + $"hub '{_workspace.Hub.Address}'. Only the owning hub observes its own node's "
                 + "storage change feed; a cross-hub caller has no durable-version authority.");
         return new RequireSubscribeObservable<MeshNode>(
-            UpdateOwn(_ => persisted, adoptPersisted: true)
+            UpdateOwn(_ => persisted, adoptPersisted: true, liveNodeDeleted: liveNodeDeleted)
                 // Same clamp as Update — see the comment there.
                 .CarryAccessContext(_workspace.Hub.ServiceProvider, restoreNullCapture: true)
                 .Select(n => EnsureTypedContent(n, _jsonOptions, _contentTypeRegistry)),
@@ -1741,9 +1796,10 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
 
     /// <summary>True when <paramref name="persisted"/> is a LATER incarnation of the path than
     /// <paramref name="live"/> — created after it (microsecond precision, the precision every store
-    /// keeps). A node with no creation date has no known incarnation and is never "later".</summary>
-    private static bool IsLaterIncarnation(MeshNode persisted, MeshNode live)
-        => persisted.CreatedDate != default && live.CreatedDate != default
+    /// keeps). A row with no creation date is never "later"; over a live node without one, a dated row is
+    /// later only when that live node is known to be deleted.</summary>
+    private static bool IsLaterIncarnation(MeshNode persisted, MeshNode live, bool liveNodeDeleted)
+        => persisted.CreatedDate != default && (live.CreatedDate != default || liveNodeDeleted)
            && StorageIncarnation.Normalize(persisted.CreatedDate) > StorageIncarnation.Normalize(live.CreatedDate);
 
     /// <summary>True when <paramref name="persisted"/> is an EARLIER incarnation than <paramref name="live"/>
@@ -1764,12 +1820,14 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     }
 
     /// <param name="update">The value transform.</param>
-    /// <param name="adoptPersisted">True for <see cref="AdoptPersisted"/>: an observation of
+    /// <param name="adoptPersisted">True for <see cref="AdoptPersisted(MeshNode)"/>: an observation of
     /// durable state — neither minted nor stamped.</param>
     /// <param name="auditContext">The caller's authenticated context, captured on the caller's
     /// thread; it attributes the write through <see cref="ApplyAuditStamp"/>.</param>
+    /// <param name="liveNodeDeleted">For an adoption: whether the node the hub holds is known to be deleted.</param>
     private IObservable<MeshNode> UpdateOwn(
-        Func<MeshNode, MeshNode> update, bool adoptPersisted = false, AccessContext? auditContext = null)
+        Func<MeshNode, MeshNode> update, bool adoptPersisted = false, AccessContext? auditContext = null,
+        bool liveNodeDeleted = false)
         => Observable.Create<MeshNode>(observer =>
         {
             var refStream = _workspace.GetStream(new MeshNodeReference())
@@ -1946,7 +2004,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // a lagged echo, and an EARLIER incarnation never replaces a later one.
                             if (IsEarlierIncarnation(updated, current)
                                 || (updated.Version <= current.Version
-                                    && !IsLaterIncarnation(updated, current)))
+                                    && !IsLaterIncarnation(updated, current, liveNodeDeleted)))
                             {
                                 EmitOnce(current);
                                 return null;
@@ -2300,6 +2358,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             // the floor is the one in force when this attempt started. 0 ⇒ no claim ⇒ the read
             // below is exactly what it was before. See Workspace.OnOwnerNodeChanged and RebaseSource.
             var announcedVersion = Workspace.AnnouncedVersionFor(remoteStream);
+            var writeOutcomes = _workspace.Hub.ServiceProvider.GetService<PostCommitFlushRegistry>();
 
             // Wait for the per-node hub's initial SubscribeResponse before
             // running the user lambda — the lambda needs a non-null current
@@ -2397,7 +2456,13 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // 🚨 Gate ONE of two. The other is `patch.Count == 0` below. Both are
                             // spelled through the helpers PostsNothing composes, so the phantom
                             // guard above and this decision cannot drift apart again (#3477).
-                            if (IsRecordNoOp(current, updated))
+                            // 🚨 #10282: `current` already holding this change proves nothing when the
+                            // owner answered the last write of this path with a store refusal — the
+                            // mirror carries the owner's memory, not the store. Both no-write exits
+                            // below would then report "saved" for a write no store ever took, so
+                            // neither is taken: the write is posted and the owner's store decides.
+                            var lastWriteRefused = writeOutcomes?.WasRefused(_path) == true;
+                            if (!lastWriteRefused && IsRecordNoOp(current, updated))
                             {
                                 // A lambda that returns the node unchanged is a legitimate
                                 // no-op (an identical upsert, a guard `return node`, a
@@ -2452,7 +2517,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // MeshNode.ContentEquals refuses outright. PostsNothing now covers both
                             // gates, so a re-attempt whose owner said the write never applied can no
                             // longer exit here against a phantom base (#3477).
-                            if (patch.Count == 0)
+                            if (!lastWriteRefused && patch.Count == 0)
                             {
                                 diagLogger?.LogDebug(
                                     "[UpdateRemote] NO-OP hub={Hub} target={Path} — diff empty after serialisation",
@@ -2639,6 +2704,14 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                 }
                             }
 
+                            // The owner answers a fault of its durable flush as Unknown (every refusal
+                            // that is not the store's has a code of its own) — see lastWriteRefused.
+                            void NoteStoreRefusal(MeshNodeError error)
+                            {
+                                if (error.Code == MeshNodeErrorCode.Unknown)
+                                    writeOutcomes?.NoteRefused(_path);
+                            }
+
                             void FailTerminal(Exception error)
                             {
                                 if (ClaimTerminal()) RaiseError(error);
@@ -2788,6 +2861,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                         _workspace.Hub.Address, _path, corr);
                                     // The owner COMMITTED. That — not the elapsed bound — is what
                                     // "saved" means, so this is the caller's success terminal.
+                                    writeOutcomes?.ClearRefused(_path);
                                     EmitTerminal(resp.CommittedVersion);
                                     return;
                                 }
@@ -2889,6 +2963,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                     diagLogger?.LogWarning(
                                         "[UpdateRemote] LATE_NACK_TERMINAL hub={Hub} target={Path} code={Code} attempt={Attempt} msg={Msg} — the write did NOT apply and is not auto-retryable; faulting the caller",
                                         _workspace.Hub.Address, _path, lateErr.Code, attempt, lateErr.Message);
+                                    NoteStoreRefusal(lateErr);
                                     FailTerminal(new MeshNodeStreamException(lateErr));
                                 }
                             },
@@ -3093,6 +3168,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                             diagLogger?.LogWarning(
                                                 "[UpdateRemote] OWNER_REJECTED hub={Hub} target={Path} code={Code} msg={Msg}",
                                                 _workspace.Hub.Address, _path, err.Code, err.Message);
+                                            NoteStoreRefusal(err);
                                             FailTerminal(new MeshNodeStreamException(err));
                                         }
                                         else
@@ -3125,6 +3201,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                             // the successor waits on the hand-off, which is issued
                                             // right here, on the ack.
                                             onLocalState?.Invoke(updated);
+                                            writeOutcomes?.ClearRefused(_path);
                                             EmitTerminal(CommittedVersionOf(d.Message, _jsonOptions, diagLogger));
                                         }
                                     },

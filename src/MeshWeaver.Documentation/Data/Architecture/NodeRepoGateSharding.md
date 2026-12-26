@@ -104,6 +104,23 @@ therefore installs **its slice plus the forward dependency closure of that slice
 the slice — reusing the installed-but-not-gated shape an upstream package already has
 (`PackageResult.Upstream`), for the same reason: **a verdict belongs to exactly one place.**
 
+🚨 **Only the repository's own packages are sliced (#10270).** With `upstream-seed`, the run also
+installs packages from the upstream's sealed publication. No shard judges those, so they take no
+place in a slice and do not count in the receipt's total; a shard installs the ones its slice
+reaches and names them apart. Until 2026-12-26 they were sliced like the rest: a satellite with 17
+packages and 38 seeded ones was planned as 55, and the fold refused every such fan-out with "38 fell
+between the slices". The fold was right; the plan was wrong.
+
+**Mounted is not reached** (2026-12-26, MeshWeaver.Plugins#8811). A narrowed pull request also mounts
+packages its diff does not reach, because something it does reach needs them installed. The caller's
+selector names them (`support` in the `affected-modules.py --json` answer); `plan` hands the list on and
+the shard passes it as `--support`. The tester installs them where a gated package needs them, judges
+them on no shard and leaves them out of the receipt's total; the bake still compiles them. Measured on
+one pull request with 36 packages mounted and 16 not reached: 99 of 622 seconds of tester time went into
+judging those 16. **Every doubt gates the whole mount**: a full run, any event but a pull request, a
+selector without the field, a malformed list, a name that is not mounted, a list leaving nothing to
+gate, or a tester older than the option. `test-gate-lane-support.py` executes the lane's steps for each.
+
 That closure is computed by `GateShardPlan` from `LocalNodeRepo.DependencyMap` — the *same* map the
 install order is sorted by, deliberately not a second reader of those three edge kinds. A second
 reader is exactly how an edge silently disappears: MeshWeaver.Plugins' `scripts/affected-modules.py`
@@ -163,13 +180,17 @@ shard 2/4: gating 15 of 59 discovered package(s) — A, B, …; installing 3 sup
 gated on another shard: Store, AI, Maps
 ```
 
+With an upstream seed the line ends in `; installing 2 upstream package(s) gated by the repo that owns
+them: Edu, Publish`.
+
 That is the shard's receipt, and `.github/scripts/gate-shard-merge.py` folds all N of them to answer
 the one question no single shard can: **was every discovered package gated, exactly once?** It
 refuses a run where a shard's log is missing, two shards claim the same package, the union is short
 of the discovered total, the shards disagree about that total, a shard printed no plan line at all
-(it ran without `--shard`, so it judged the whole set), or a shard's summary is truncated. Each of
+(it ran without `--shard`, so it judged the whole set), a shard gates what another calls upstream, or
+a shard's summary is truncated. Each of
 those otherwise renders as a green wall — GitHub paints a skipped matrix leg exactly like a passed
-one. The script self-tests all seven cases (`--self-test`).
+one. The script self-tests all of these cases (`--self-test`).
 
 ## 🚨 Why the shard logs are FOLDED and never concatenated
 

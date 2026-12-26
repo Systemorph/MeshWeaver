@@ -44,6 +44,26 @@ A hub whose initialization throws must:
    must not deactivate the grain, and a `DeliveryFailure` must never beget another (storm). This is
    the same bypass set `MessageService` applies at the gate.
 
+### The hub's own watchers stop with it — #10118
+
+A `DataContext` that fails hands its recorded `InitializationError` to every stream it holds, and
+those streams replay it to each new subscriber. A watcher the hub owns
+(`ActivityControlPlaneExtensions.SubscribeHubWatcher`) recognises that exact instance and **stops**,
+with one Warning: nothing it could re-open will read again before the next activation, which installs
+fresh watchers. Any other fault is still re-established on the paced cadence. Until 2026-12-24 every
+watcher of a failed hub re-opened for as long as the activation lived and was reported at Error as "a
+sustained outage of its source", an alarm that named the watcher and not the failure.
+
+### Its virtual data sources stop with it — #8551
+
+A `VirtualDataSource` rebuilds a faulted provider after 1, 2, 4 … seconds and then once a minute, for
+as long as the hub lives. On a hub with a recorded `InitializationError` it **stops** at the next due
+rebuild, with one Warning per collection: the hub's streams have already failed and its requests are
+refused, so no answer of the provider could be served. Until 2026-12-25 one node whose provider was
+refused at the start repeated that refused request once a minute. A fault on a hub that did start is
+still retried without a limit. Stopping does not make the node start; the cause of the failed start
+has to be fixed where it is.
+
 ## A TRANSIENT infrastructure fault retires the activation instead — #4067 / #4068
 
 The FAILED state is the right outcome for a fault that belongs to the activation: a NodeType that

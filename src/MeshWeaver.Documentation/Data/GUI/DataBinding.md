@@ -578,7 +578,9 @@ producer's thread and, off the thread pool, kills the process (the #5650 crash s
   frame a faulting view renders); siblings keep rendering;
 - the area recovers by being rendered again (a parent re-emission or the client's resubscribe), which
   re-subscribes the feed. There is no automatic retry — re-subscribing a stream that just stalled is
-  the storm shape.
+  the storm shape. The re-opened area gets the feed's value even when it is the SAME value as before
+  the fault: what has already been written is remembered per open area, never on the control, which
+  every viewer of the area shares (#10207).
 
 So do not wrap a fed stream in `.Catch(...)` to "protect" the view, and do not subscribe a feed by
 hand with `stream.Subscribe(x => host.UpdateData(id, x))`: that bare `Subscribe` is exactly the

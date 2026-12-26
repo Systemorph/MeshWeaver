@@ -14,6 +14,7 @@ using System.Text.Json.Schema;
 using MeshWeaver.ContentCollections;
 using MeshWeaver.ContentCollections.Indexing;
 using MeshWeaver.Data;
+using MeshWeaver.Hosting;
 using MeshWeaver.Hosting.Persistence.Parsers;
 using MeshWeaver.Markdown;
 using MeshWeaver.Layout;
@@ -1470,7 +1471,8 @@ public partial class MeshOperations
     /// </summary>
     /// <param name="query">The GitHub-style query string (e.g. <c>nodeType:Agent name:*sales*</c>).</param>
     /// <param name="basePath">Optional path to search UNDER; <c>null</c> means the query must anchor or declare itself.</param>
-    /// <param name="limit">Maximum number of results, clamped to 1..200 (default 50).</param>
+    /// <param name="limit">Maximum number of results, clamped to 1..200 (default 50). A smaller
+    /// <c>limit:N</c> in <paramref name="query"/> applies instead (MeshWeaver.Plugins#8497).</param>
     /// <returns>A cold observable emitting the JSON results envelope or an <c>"Error: …"</c> string.</returns>
     public IObservable<string> Search(string query, string? basePath = null, int limit = 50)
     {
@@ -1565,6 +1567,8 @@ public partial class MeshOperations
                 + $"{ParsedQuery.CrossPartitionQualifier}) if spanning every readable partition is what this read means.");
         }
 
+        limit = SmallerLimit(parsed, limit);
+
         // Snapshot semantics: Take(1) on Query gives us the Initial change
         // containing every match for this query in one batch — no async enumeration,
         // no FromAsync bridge. ONE row past the limit is asked for, so `truncated` is a
@@ -1584,7 +1588,10 @@ public partial class MeshOperations
                 // and the agent under-reports. Composed explicitly via JsonObject —
                 // the hub serializer options drop empty collections, which would strip
                 // the 'results' key from a zero-hit response and break consumers.
-                var truncated = change.Items.Count > limit;
+                // Rows the merge left out of the frame used up places under the store's limit, so they
+                // count here: without them one pair of paths differing only in case made a cut answer say
+                // it was whole, and instance sync deletes on that word.
+                var truncated = change.Items.Count + change.OmittedRows > limit;
                 // The denominator: what the provider says it READ FROM wins (it is post-narrowing);
                 // what the query NAMED is the fallback; a declared fan-out with no report is
                 // explicitly null — unknown, never "all".
@@ -1611,7 +1618,7 @@ public partial class MeshOperations
                 };
                 if (truncated)
                     payload["hint"] =
-                        "Result set hit the limit — there may be more matches. Narrow the query (namespace:/nodeType:/name:) or raise 'limit' (max 200).";
+                        "Result set hit the limit — there may be more matches. Narrow the query (namespace:/nodeType:/name:) or raise the limit (max 200): the smaller of the 'limit' parameter and a limit:N in the query applies.";
                 if (change.Degradations is { Count: > 0 })
                     payload["degradedHint"] =
                         "Every match is counted, but found by a weaker method (coverage.degraded) — e.g. word "
@@ -1637,6 +1644,15 @@ public partial class MeshOperations
                 return Observable.Return($"Error: {ex.Message}");
             });
     }
+
+    /// <summary>
+    /// The smaller of the limit written in the query text and the operation's own parameter. The
+    /// request's Limit overrides a <c>limit:N</c> in the text, so the text's limit has to be applied
+    /// before the request is built or it is dropped without a word (MeshWeaver.Plugins#8497).
+    /// <c>limit:all</c> and anything that is not a positive number bound nothing.
+    /// </summary>
+    private static int SmallerLimit(ParsedQuery query, int parameter)
+        => query.Limit is { } stated and > 0 ? Math.Min(stated, parameter) : parameter;
 
     /// <summary>
     /// The search tool's answer when the query fan-in gave up waiting for a store provider's Initial
@@ -1891,7 +1907,8 @@ public partial class MeshOperations
     /// yields the Initial batch, exactly like <see cref="Search"/>.
     /// </summary>
     /// <param name="query">Mesh query string (same syntax as <see cref="Search"/>).</param>
-    /// <param name="limit">Maximum rows (clamped 1–200).</param>
+    /// <param name="limit">Maximum rows (clamped 1–200). A smaller <c>limit:N</c> in
+    /// <paramref name="query"/> applies instead, as in <see cref="Search"/>.</param>
     /// <returns>A cold observable emitting <c>{"count":N,"results":[MeshNode…]}</c> or an
     /// <c>"Error: …"</c> sentinel.</returns>
     public IObservable<string> QueryNodes(string query, int limit = 50)
@@ -1900,7 +1917,7 @@ public partial class MeshOperations
         // the notification bell) — Information would ship a line per keystroke to Loki.
         logger.LogDebug("QueryNodes called with query={Query}, limit={Limit}", query, limit);
 
-        limit = Math.Clamp(limit, 1, 200);
+        limit = SmallerLimit(new QueryParser().Parse(query), Math.Clamp(limit, 1, 200));
 
         return mesh.Query<MeshNode>(new MeshQueryRequest { Query = query, Limit = limit })
             .Take(1)
@@ -1992,6 +2009,9 @@ public partial class MeshOperations
     {
         logger.LogInformation("Create called");
 
+        // The link check below runs after the write, on the thread that delivered its verdict; whose
+        // links they are is decided now (MeshWeaver#6570).
+        var caller = CaptureCaller();
         return Observable.Defer(() =>
         {
             MeshNode? meshNode;
@@ -2068,8 +2088,9 @@ public partial class MeshOperations
                         NodeType = created.NodeType,
                         NodeName = created.Name
                     });
-                    return $"Created: {created.Path}";
+                    return created;
                 })
+                .SelectMany(created => WithDeadLinks($"Created: {created.Path}", created, before: null, caller))
                 .Catch((Exception ex) =>
                 {
                     logger.LogWarning(ex, "Error creating node");
@@ -2287,8 +2308,9 @@ public partial class MeshOperations
                                                 NodeType = after.NodeType,
                                                 NodeName = after.Name
                                             });
-                                            return $"Updated: {after.Path}";
+                                            return after;
                                         }))
+                                    .SelectMany(after => WithDeadLinks($"Updated: {after.Path}", after, before: null, caller))
                                     .Catch((Exception ex) =>
                                         Observable.Return($"Error: updating {currentPath}: {ex.Message}")))));
                 }
@@ -2408,27 +2430,6 @@ public partial class MeshOperations
                         "patch", jsonObj, nodeType => StringContentContract(nodeType ?? existing.NodeType)) is { } stringified)
                     return Observable.Return(stringified);
 
-                // 🚨 Deep-merge content (RFC 7396), never wholesale-replace it. A bare
-                // `jsonObj["content"]` carries ONLY the keys the caller sent, so
-                // deserialising it straight into MeshNode.Content would DROP every
-                // existing content field the caller omitted — the 2026-06-13 logo patch
-                // ({"content":{"logo":…}}) clobbered name/description/body exactly this
-                // way. Merge the delta onto the existing content, serialised via the FULL
-                // node so the polymorphic `$type` discriminator is present, so omitted
-                // keys are preserved and only the provided keys change. A null member
-                // deletes that key; arrays/scalars replace wholesale (RFC 7396).
-                // 🚨 Snapshot the CALLER'S OWN keys BEFORE the content merge below overwrites
-                // jsonObj["content"] with the full merged blob: the unknown-member refusal further
-                // down judges exactly the keys the caller named, never the merged snapshot.
-                var callerDelta = jsonObj.DeepClone().AsObject();
-
-                if (jsonObj["content"] is JsonObject contentPatch)
-                {
-                    var existingNodeJson = JsonSerializer.SerializeToNode(existing, hub.JsonSerializerOptions) as JsonObject;
-                    if (existingNodeJson?["content"] is JsonObject existingContent)
-                        jsonObj["content"] = MergePatch(existingContent, contentPatch);
-                }
-
                 // 🚨 REFUSE what we cannot apply — never report success for a field that was
                 // dropped. The merge below reads a FIXED set of keys off the payload; anything else
                 // the caller sent was parsed into `partial` and then silently discarded while the
@@ -2448,23 +2449,9 @@ public partial class MeshOperations
                         + "Identity and audit fields (id, path, namespace, version, created*, lastModified*) are "
                         + "owned by the mesh; to change a node's shape beyond these, use Update with the full node.");
 
-                var partial = jsonObj.Deserialize<MeshNode>(hub.JsonSerializerOptions)
-                    ?? new MeshNode(existing.Id, existing.Namespace);
-
-                var merged = existing with
-                {
-                    Name = jsonObj.ContainsKey("name") ? partial.Name : existing.Name,
-                    Description = jsonObj.ContainsKey("description") ? partial.Description : existing.Description,
-                    Icon = jsonObj.ContainsKey("icon") ? partial.Icon : existing.Icon,
-                    Category = jsonObj.ContainsKey("category") ? partial.Category : existing.Category,
-                    Order = jsonObj.ContainsKey("order") ? partial.Order : existing.Order,
-                    Content = jsonObj.ContainsKey("content") ? partial.Content : existing.Content,
-                    PreRenderedHtml = jsonObj.ContainsKey("preRenderedHtml") ? partial.PreRenderedHtml : existing.PreRenderedHtml,
-                    // MainNode is the SCOPE of a grant, not decoration: AccessAssignmentGuard reads
-                    // it to decide what an _Access node actually confers, and the write boundary
-                    // re-validates it, so a bad value is refused rather than stored.
-                    MainNode = jsonObj.ContainsKey("mainNode") ? partial.MainNode : existing.MainNode,
-                };
+                // What the patch makes of the node as READ: judged by the checks below. What is WRITTEN is the
+                // same delta applied to the LIVE node, inside the write (see the UpdateWithValidation call).
+                var merged = ApplyDelta(existing, jsonObj);
 
                 // 🚨 REFUSE content members the bound type does not declare. The merged content was
                 // deserialised into the TYPE this portal has bound for the NodeType, and System.Text.Json
@@ -2473,8 +2460,8 @@ public partial class MeshOperations
                 // nothing of what the caller asked. Measured on a Crm/Counterparty node whose NodeType had just gained
                 // aliases/domains/matchCaseSensitive: "Patched" twice, version unchanged, keys absent on
                 // read-back — because the running type was the one compiled BEFORE the fields existed.
-                if (callerDelta["content"] is JsonObject callerContent
-                    && partial.Content is { } typedContent
+                if (jsonObj["content"] is JsonObject callerContent
+                    && merged.Content is { } typedContent
                     && UnknownContentMembers(callerContent, typedContent, hub.JsonSerializerOptions, honourRoundTripBuffer: false)
                         is { Count: > 0 } unknownMembers)
                     return Observable.Return(UnknownContentMembersMessage(
@@ -2514,7 +2501,19 @@ public partial class MeshOperations
                     .SelectMany(validationError =>
                     validationError != null
                         ? Observable.Return(validationError)
-                        : mesh.UpdateNode(merged)
+                        // 🚨 THE DELTA IS APPLIED TO THE LIVE NODE, INSIDE THE WRITE. `merged` was composed
+                        // from a read that is older than the write by a schema check and the validators.
+                        // Written as a full node it put that older state back: a member (or a name) another
+                        // writer had added meanwhile was deleted, and both callers were told "Patched"
+                        // (Plugins#6864: two verifiers, one verdict left). Only the caller's keys are the
+                        // caller's to write.
+                        : Observable.Defer(() => NodeUpdatePipeline.UpdateWithValidation(hub, merged, live =>
+                                string.Equals(live.NodeType, existing.NodeType, StringComparison.Ordinal)
+                                    ? ApplyDelta(live, jsonObj)
+                                    : throw new InvalidOperationException(
+                                        $"the node's type changed from '{existing.NodeType}' to '{live.NodeType}' while the patch was "
+                                        + "checked, so the check no longer covers it. Nothing was written; read the node and retry.")))
+                            .CarryAccessContext(hub.ServiceProvider)
                             // 🚨 The success string is gated on the OWNER'S COMMIT VERDICT, which
                             // is what UpdateNode emits (#2661) — a late Conflict/AccessDenied NACK
                             // faults it and lands in the Catch below. Never on re-reading the
@@ -2538,8 +2537,9 @@ public partial class MeshOperations
                                     var versionText = after.Version > versionBefore
                                         ? $" (v{versionBefore} → v{after.Version})"
                                         : "";
-                                    return $"Patched: {after.Path}{versionText}";
+                                    return (Answer: $"Patched: {after.Path}{versionText}", After: after);
                                 }))
+                            .SelectMany(patched => WithDeadLinks(patched.Answer, patched.After, existing, caller))
                             .Catch((Exception ex) =>
                                 Observable.Return($"Error: patching {merged.Path}: {ex.Message}")));
             })
@@ -2645,12 +2645,12 @@ public partial class MeshOperations
                     // text is read per emission (Func) so a Conflict re-enqueue's re-run —
                     // which rewrites expectedText — is picked up by the live predicate.
                     .SelectMany(_ => WaitForEditApplied(resolvedPath, oldText, newText, () => expectedText))
-                    .Select(after =>
+                    .SelectMany(after =>
                     {
                         if (after is null)
-                            return $"Error: the edit did not land on {resolvedPath} — a concurrent " +
+                            return Observable.Return($"Error: the edit did not land on {resolvedPath} — a concurrent " +
                                    "change conflicted with it. Get the node to see its current " +
-                                   "content and retry with a fresh oldText.";
+                                   "content and retry with a fresh oldText.");
                         OnNodeChange?.Invoke(new NodeChangeEntry
                         {
                             Path = after.Path,
@@ -2661,7 +2661,8 @@ public partial class MeshOperations
                             NodeName = after.Name
                         });
                         var plural = appliedCount == 1 ? "" : "s";
-                        return $"Edited: {after.Path} ({appliedCount} replacement{plural})";
+                        return WithDeadLinks(
+                            $"Edited: {after.Path} ({appliedCount} replacement{plural})", after, existing, caller);
                     })
                     .Catch((Exception ex) =>
                         Observable.Return(TranslateAnchoredEditError(ex, resolvedPath)));
@@ -2993,6 +2994,42 @@ public partial class MeshOperations
         // WithNamespace, not `with { Namespace = … }`: MainNode is a STORED default and would keep
         // the un-normalised "@/ACME/Projects/x" while Path became "ACME/Projects/x" (#2939).
         return normalized == ns ? node : node.WithNamespace(normalized);
+    }
+
+    /// <summary>
+    /// <paramref name="target"/> with the caller's <paramref name="delta"/> applied: only the keys the delta names
+    /// change. Pure — it runs again on the live node inside the write.
+    ///
+    /// <para>🚨 Content is deep-merged (RFC 7396), never replaced wholesale. The delta's <c>content</c> carries ONLY
+    /// the keys the caller sent, so deserialising it straight into <see cref="MeshNode.Content"/> would DROP every
+    /// field the caller omitted — the 2026-06-13 logo patch (<c>{"content":{"logo":…}}</c>) clobbered
+    /// name/description/body exactly this way. The target's content is serialised via the FULL node so the
+    /// polymorphic <c>$type</c> discriminator is present. A null member deletes that key; arrays and scalars
+    /// replace wholesale.</para>
+    /// </summary>
+    private MeshNode ApplyDelta(MeshNode target, JsonObject delta)
+    {
+        var fields = delta.DeepClone().AsObject();
+        if (fields["content"] is JsonObject contentPatch
+            && (JsonSerializer.SerializeToNode(target, hub.JsonSerializerOptions) as JsonObject)?["content"] is JsonObject current)
+            fields["content"] = MergePatch(current, contentPatch);
+
+        var partial = fields.Deserialize<MeshNode>(hub.JsonSerializerOptions)
+            ?? new MeshNode(target.Id, target.Namespace);
+        return target with
+        {
+            Name = fields.ContainsKey("name") ? partial.Name : target.Name,
+            Description = fields.ContainsKey("description") ? partial.Description : target.Description,
+            Icon = fields.ContainsKey("icon") ? partial.Icon : target.Icon,
+            Category = fields.ContainsKey("category") ? partial.Category : target.Category,
+            Order = fields.ContainsKey("order") ? partial.Order : target.Order,
+            Content = fields.ContainsKey("content") ? partial.Content : target.Content,
+            PreRenderedHtml = fields.ContainsKey("preRenderedHtml") ? partial.PreRenderedHtml : target.PreRenderedHtml,
+            // MainNode is the SCOPE of a grant, not decoration: AccessAssignmentGuard reads
+            // it to decide what an _Access node actually confers, and the write boundary
+            // re-validates it, so a bad value is refused rather than stored.
+            MainNode = fields.ContainsKey("mainNode") ? partial.MainNode : target.MainNode,
+        };
     }
 
     /// <summary>
@@ -3465,36 +3502,12 @@ public partial class MeshOperations
             if (dirParts.Any(p => p is "." or ".." || p.Contains('\\') || p.Contains("..")))
                 return Observable.Return("Error: the directory path must not contain '.', '..', or backslash segments.");
             var dir = string.Join("/", dirParts);
-            var targetAddress = (Address)resolution.Prefix;
             var qualifiedCollectionName = $"{resolution.Prefix}/{collectionName}";
 
-            // Same collection-config lookup the static GET endpoint + Upload use — .Timeout is
-            // mandatory (a node hub without AddContentCollections never answers this).
-            // 🚨 ISSUED OFF THE ROUTER (#1140) — see ReadHub.
-            return ReadHub.Observe(
-                new GetDataRequest(new ContentCollectionReference([collectionName])),
-                o => o.WithTarget(targetAddress).WithAccessContext(caller))
-                .Take(1)
-                .Timeout(TimeSpan.FromSeconds(30))
-                .Select(collectionResponse =>
-                {
-                    IReadOnlyCollection<ContentCollectionConfig>? configs = collectionResponse?.Message switch
-                    {
-                        GetDataResponse { Data: JsonElement je } =>
-                            JsonSerializer.Deserialize<ContentCollectionConfig[]>(je, hub.JsonSerializerOptions),
-                        GetDataResponse { Data: IReadOnlyCollection<ContentCollectionConfig> direct } => direct,
-                        _ => null
-                    };
-                    var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
-                    if (sourceConfig == null) return (Config: (ContentCollectionConfig?)null, Owner: resolution.Prefix);
-                    // The node the collection BELONGS to — an inherited Space collection reports the
-                    // Space, whose folders the listing paths are relative to (MeshWeaver#9602).
-                    return (Config: sourceConfig.Borrowed(qualifiedCollectionName, targetAddress),
-                        Owner: sourceConfig.Address?.ToString() ?? resolution.Prefix);
-                })
+            return CollectionConfigOf(resolution.Prefix, collectionName, caller)
                 .SelectMany(resolved =>
                 {
-                    var (collectionConfig, collectionOwner) = resolved;
+                    var (_, collectionConfig, collectionOwner) = resolved;
                     if (collectionConfig == null)
                         return Observable.Return($"Error: collection '{collectionName}' not found on '{resolution.Prefix}'.");
 
@@ -3561,6 +3574,39 @@ public partial class MeshOperations
             return Observable.Return($"Error: {message}");
         });
     }
+
+    /// <summary>
+    /// The configuration of <paramref name="nodePath"/>'s collection <paramref name="collectionName"/>, as that
+    /// node answers it, named for use from here (<c>{node}/{collection}</c>). <c>Answered</c> tells "the node has
+    /// no such collection" (true, no config) from a reply that settles nothing.
+    /// </summary>
+    private IObservable<(bool Answered, ContentCollectionConfig? Config, string Owner)> CollectionConfigOf(
+        string nodePath, string collectionName, AccessContext caller) =>
+        // Same collection-config lookup the static GET endpoint + Upload use — .Timeout is
+        // mandatory (a node hub without AddContentCollections never answers this).
+        // 🚨 ISSUED OFF THE ROUTER (#1140) — see ReadHub.
+        ReadHub.Observe(
+            new GetDataRequest(new ContentCollectionReference([collectionName])),
+            o => o.WithTarget((Address)nodePath).WithAccessContext(caller))
+            .Take(1)
+            .Timeout(TimeSpan.FromSeconds(30))
+            .Select(collectionResponse =>
+            {
+                IReadOnlyCollection<ContentCollectionConfig>? configs = collectionResponse?.Message switch
+                {
+                    GetDataResponse { Data: JsonElement je } =>
+                        JsonSerializer.Deserialize<ContentCollectionConfig[]>(je, hub.JsonSerializerOptions),
+                    GetDataResponse { Data: IReadOnlyCollection<ContentCollectionConfig> direct } => direct,
+                    _ => null
+                };
+                var sourceConfig = configs?.FirstOrDefault(c => c.Name == collectionName);
+                // The node the collection BELONGS to — an inherited Space collection reports the
+                // Space, whose folders the listing paths are relative to (MeshWeaver#9602).
+                return (
+                    Answered: configs is not null,
+                    Config: sourceConfig?.Borrowed($"{nodePath}/{collectionName}", (Address)nodePath),
+                    Owner: sourceConfig?.Address?.ToString() ?? nodePath);
+            });
 
     /// <summary>
     /// Deletes one or more nodes (and their descendants) given a JSON array of path strings.
@@ -6214,8 +6260,8 @@ public partial class MeshOperations
         || string.Equals(node.NodeType, MeshNode.NodeTypePath, StringComparison.Ordinal);
 
     /// <summary>
-    /// The top-level keys <see cref="Patch"/> actually applies. This list and the <c>merged</c>
-    /// record copy in Patch are ONE fact expressed twice — adding a field to the copy without
+    /// The top-level keys <see cref="Patch"/> actually applies. This list and the record copy
+    /// in <see cref="ApplyDelta"/> are ONE fact expressed twice — adding a field to the copy without
     /// adding it here makes Patch reject a field it now supports, and the reverse makes it claim
     /// success for a field it silently drops. Change both, and the pinned test will tell you.
     /// </summary>

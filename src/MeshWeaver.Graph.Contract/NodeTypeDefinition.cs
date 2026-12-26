@@ -452,6 +452,14 @@ public record NodeTypeDefinition : IDeclaresSourceGenerators
     public DateTimeOffset? LastCompileStartedAt { get; init; }
 
     /// <summary>
+    /// UTC timestamp of the dispatch that last flipped <see cref="CompilationStatus"/> to
+    /// <see cref="Mesh.Services.CompilationStatus.Pending"/>, written with the flip by the one Pending
+    /// door (MeshWeaver#9425). It is the age of a standing Pending, and means nothing at any other
+    /// status. Null on a record dispatched before this member existed.
+    /// </summary>
+    public DateTimeOffset? LastCompileDispatchedAt { get; init; }
+
+    /// <summary>
     /// UTC timestamp of the last compile that completed successfully. Non-null only when
     /// <see cref="CompilationStatus"/> is <see cref="Mesh.Services.CompilationStatus.Ok"/>;
     /// cleared on invalidation so the state correctly reflects "never compiled since reset".
@@ -904,6 +912,26 @@ public record NodeTypeDefinition : IDeclaresSourceGenerators
     /// pointing at the old ones, so the pair reads as UNKNOWN rather than as a wrong version.
     /// </summary>
     public string? BuiltModuleVersionMvid { get; init; }
+
+    /// <summary>
+    /// 🚨 MeshWeaver#9409 — the fingerprint of the source the bytes named by
+    /// <see cref="LatestAssemblyMvid"/> were built from, recorded in the same write that names those
+    /// bytes: a local compile's measurement of its own input, or the producer's statement an adoption
+    /// carried. Valid only while <see cref="BuiltSourceFingerprintMvid"/> equals
+    /// <see cref="LatestAssemblyMvid"/>.
+    ///
+    /// <para><see cref="CurrentSourceFingerprint"/> cannot say it: it follows the live source, not
+    /// the bytes. Without this a registry that compiled a type itself served its build with no
+    /// fingerprint, and every consumer holding a fingerprinted build refused it. Read through
+    /// <c>PrebuiltAssemblySeeder.SourceFingerprintOfBuild</c>.</para>
+    /// </summary>
+    public string? BuiltSourceFingerprint { get; init; }
+
+    /// <summary>
+    /// The <see cref="LatestAssemblyMvid"/> <see cref="BuiltSourceFingerprint"/> was measured for
+    /// (MeshWeaver#9409). Any writer that names other bytes leaves the pair reading as UNKNOWN.
+    /// </summary>
+    public string? BuiltSourceFingerprintMvid { get; init; }
 
     /// <summary>
     /// 🚨 WHY this record is in a delivery hold (<see cref="Mesh.Services.BuildProvenance.StaleAdopted"/>,

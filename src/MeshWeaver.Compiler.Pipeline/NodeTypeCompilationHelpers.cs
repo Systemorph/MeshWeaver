@@ -1267,7 +1267,12 @@ internal static class NodeTypeCompilationHelpers
         // Per-user recompile (Compile button, dirty re-build) stays explicit
         // via InstallReleaseRequestWatcher — that's the "compile is user-
         // triggered" directive that the prod fix established.
-        var firstBuildKickoffSub = ownStream
+        // 🚨 The kickoffs read the own node through a stream that re-opens after a fault (#10146). Only the
+        // source re-opens: a one-shot that has run stays spent, so the replayed state starts no second
+        // build, and one that is still armed stays armed.
+        var kickoffStream = ActivityControlPlaneExtensions.ReopenAfterFault<MeshNode>(
+            hub, () => ownStream, logger, "Compile kickoffs");
+        var firstBuildKickoffSub = kickoffStream
             .Where(node => node?.Content is NodeTypeDefinition def
                 && def.CompilationStatus is null
                 && !HasUsableBuild(node, def, guards)
@@ -1294,7 +1299,7 @@ internal static class NodeTypeCompilationHelpers
             // The same interlock now guards every automatic kickoff — see AfterThisProcessAdoption,
             // which also skips a type this process adopted PROVISIONALLY (stamp held, record unmoved).
             .SelectMany(_ => AfterThisProcessAdoption(
-                hub, adoptionRegistry, hubPath, ownStream, "First-build kickoff", logger))
+                hub, adoptionRegistry, hubPath, kickoffStream, "First-build kickoff", logger))
             .Subscribe(node =>
             {
                 // 🚨 GATED ON TEARDOWN, and it is not defensive padding.
@@ -1355,7 +1360,8 @@ internal static class NodeTypeCompilationHelpers
                 }).Subscribe(_ => { },
                     ex => logger?.LogWarning(ex,
                         "First-build kickoff: Update failed for {HubPath}", hubPath));
-            });
+            },
+                ex => logger?.LogWarning(ex, "First-build kickoff: stopped on a fault for {HubPath}", hubPath));
 
         // 🚨 Recovery kickoff — un-strand a NodeType that comes up persisted as
         // CompilationStatus = Compiling. This is the activity-side wake-up state
@@ -1381,14 +1387,14 @@ internal static class NodeTypeCompilationHelpers
         // Take(1) BEFORE the Where so a normal in-flight compile that legitimately
         // flips Compiling LATER never trips this; the idempotent re-check inside
         // the Update lambda drops the write if the genuine compile settled first.
-        var recoveryKickoffSub = ownStream
+        var recoveryKickoffSub = kickoffStream
             .Take(1)
             .Where(node => node?.Content is NodeTypeDefinition def
                 && def.CompilationStatus == CompilationStatus.Compiling
                 && !IsStaticOnlyNodeType(node, def))
             // An adoption this process has in flight or recorded wins here too (AfterThisProcessAdoption).
             .SelectMany(_ => AfterThisProcessAdoption(
-                hub, adoptionRegistry, hubPath, ownStream, "Compile recovery", logger))
+                hub, adoptionRegistry, hubPath, kickoffStream, "Compile recovery", logger))
             .Subscribe(node =>
             {
                 // Same gate, same reason as the first-build kickoff above: a DI resolve inside a
@@ -1417,7 +1423,8 @@ internal static class NodeTypeCompilationHelpers
                 }).Subscribe(_ => { },
                     ex => logger?.LogWarning(ex,
                         "Compile recovery: re-trigger Update failed for {HubPath}", hubPath));
-            });
+            },
+                ex => logger?.LogWarning(ex, "Compile recovery: stopped on a fault for {HubPath}", hubPath));
 
         // 🚨 Framework-stale kickoff (issue #464, Defect 1) — PROACTIVE, level-triggered.
         //
@@ -1457,7 +1464,7 @@ internal static class NodeTypeCompilationHelpers
         // Unavailable settle on a stale build passes to the failed-verdict re-drive instead of being
         // left to an owner that has unsubscribed.
         var staleBuildKickoffSpent = 0;
-        var frameworkStaleKickoffSub = ownStream
+        var frameworkStaleKickoffSub = kickoffStream
             .Where(node => node?.Content is NodeTypeDefinition def
                 && IsSettledOnAStaleBuild(def, guards)
                 && !IsStaticOnlyNodeType(node, def)
@@ -1472,7 +1479,7 @@ internal static class NodeTypeCompilationHelpers
             // record that later moves past the adoption is still rebuilt, and the spent flag (#6195)
             // is written only by a kickoff that actually acted.
             .Select(_ => AfterThisProcessAdoption(
-                    hub, adoptionRegistry, hubPath, ownStream, "Framework-stale kickoff", logger)
+                    hub, adoptionRegistry, hubPath, kickoffStream, "Framework-stale kickoff", logger)
                 .Where(node => DefinitionOf(hub, node) is { } current
                                && IsSettledOnAStaleBuild(current, guards)
                                && parkRegistry?.IsParked(hubPath) != true))
@@ -1570,7 +1577,8 @@ internal static class NodeTypeCompilationHelpers
                         logger?.LogWarning(ex,
                             "Framework-stale kickoff: Update failed for {HubPath}", hubPath);
                     });
-            });
+            },
+                ex => logger?.LogWarning(ex, "Framework-stale kickoff: stopped on a fault for {HubPath}", hubPath));
 
 
         // 🚨 Failed-verdict re-drive kickoff (issue #1793) — the missing COMPLEMENT of the
@@ -1640,7 +1648,7 @@ internal static class NodeTypeCompilationHelpers
                     Volatile.Read(ref staleBuildKickoffSpent) == 1)
                 || HasFailureFromOlderPlatform(def, livePlatformVersion, hubPath, redriveClosedTypeSet))
             && !IsStaticOnlyNodeType(node, def);
-        var failedVerdictKickoffSub = ownStream
+        var failedVerdictKickoffSub = kickoffStream
             .Where(FailedVerdictWantsRedrive)
             // 🚨 A replica BELOW the package's dependency floor forms no verdict (#6195), so a re-drive
             // it flips would only end at Unavailable ("compile NOT ATTEMPTED") — and each such flip
@@ -1662,7 +1670,7 @@ internal static class NodeTypeCompilationHelpers
             // partition exactly as the framework-stale kickoff did. In order (Concat), re-judged on
             // the current record, so the body never logs a flip the record no longer asks for.
             .Select(_ => AfterThisProcessAdoption(
-                    hub, adoptionRegistry, hubPath, ownStream, "Failed-verdict re-drive", logger)
+                    hub, adoptionRegistry, hubPath, kickoffStream, "Failed-verdict re-drive", logger)
                 .Where(FailedVerdictWantsRedrive))
             .Concat()
             .Subscribe(
@@ -1726,7 +1734,7 @@ internal static class NodeTypeCompilationHelpers
                                 "Failed-verdict re-drive: Update failed for {HubPath}", hubPath));
                 },
                 ex => logger?.LogWarning(ex,
-                    "Failed-verdict re-drive: own-stream subscription faulted for {HubPath} — a "
+                    "Failed-verdict re-drive: stopped on a fault for {HubPath} — a "
                     + "never-compiled failure on this type will not be re-driven until the hub recycles",
                     hubPath));
 
@@ -1737,7 +1745,7 @@ internal static class NodeTypeCompilationHelpers
         // parked types on memex-cloud went unnoticed between the fix that was written for them and
         // the issue that rediscovered them. One line per hub lifetime, naming the type, the error
         // and the remedy.
-        var stuckDiagnosticSub = ownStream
+        var stuckDiagnosticSub = kickoffStream
             .Where(node => node?.Content is NodeTypeDefinition def
                 && def.CompilationStatus is CompilationStatus.Error or CompilationStatus.Unavailable
                 && string.IsNullOrEmpty(def.LatestAssemblyPath)
@@ -2529,8 +2537,15 @@ internal static class NodeTypeCompilationHelpers
         if (StaleAdoptionBound.Exceeds(def.AdoptedModuleVersion, def.CurrentModuleVersion, bound))
         {
             // Memex#668 — refused on the BOUND, not on a MAJOR bump: said as such, at Error, with
-            // both versions, the distance and the configured bound.
-            logger?.LogError(
+            // both versions, the distance and the configured bound. ONCE per hold, as at the compile
+            // watcher's gate: a record that already carries this very refusal is re-said at
+            // Information (BuildDeliveryHold.IsUnchangedHold), and so is a re-run of this fold on a
+            // contended write, which judges the same record a second time (the ledger).
+            var newRefusal = !BuildDeliveryHold.IsUnchangedHold(def, result)
+                && (hub.ServiceProvider.GetService<NodeTypeAdoptionRefusalLog>()
+                    ?.FirstRefusedBuild("AdoptedSourceStamp", hubPath, result) ?? true);
+            logger?.Log(
+                newRefusal ? LogLevel.Error : LogLevel.Information,
                 "ADOPTION REFUSED for {HubPath} (Memex#668): the adopted build is module version "
                 + "{AdoptedVersion} and the current source is {CurrentVersion} — {Distance}, past the "
                 + "stale-adoption {Bound}. The build is not run: {Next}",
@@ -5142,14 +5157,21 @@ internal static class NodeTypeCompilationHelpers
     /// When the in-flight status (<c>Pending</c>/<c>Compiling</c>) of <paramref name="def"/> began, if
     /// it is older than <see cref="InFlightStaleAfter"/> at the time of the request
     /// <paramref name="requestAt"/>; otherwise <c>null</c> (not stale, or no start can be known).
-    /// Compiling began at <c>LastCompileStartedAt</c>; a Pending began no earlier than the later of
-    /// that and the last handled request (the flip stamps the handled mark in the same commit).
+    /// Compiling began at <c>LastCompileStartedAt</c>; a Pending began at
+    /// <c>LastCompileDispatchedAt</c>, which the one Pending door stamps with the flip.
+    ///
+    /// <para>🚨 Never at the last handled request (MeshWeaver#9425): only the release watcher moves that
+    /// mark when it dispatches. The adoption stamp, the sources watcher and the kickoffs do not, so a
+    /// Pending they dispatched seconds ago read as old as the type's previous release, and the next
+    /// request settled a live dispatch as abandoned "since" weeks ago. The older marks are read only for
+    /// a Pending written before the dispatch time was recorded.</para>
     /// </summary>
     internal static DateTimeOffset? InFlightCompileIsStale(NodeTypeDefinition def, DateTimeOffset requestAt)
     {
         DateTimeOffset? since = def.CompilationStatus switch
         {
             CompilationStatus.Compiling => def.LastCompileStartedAt,
+            CompilationStatus.Pending when def.LastCompileDispatchedAt is { } dispatchedAt => dispatchedAt,
             CompilationStatus.Pending => def.LastCompileStartedAt is { } c
                 ? (def.LastReleaseRequestHandledAt is { } h && h > c ? h : c)
                 : def.LastReleaseRequestHandledAt,
@@ -5182,8 +5204,12 @@ internal static class NodeTypeCompilationHelpers
                         InFlightStaleAfter, observed.LastCompilationActivityPath);
                     return Observable.Empty<MeshNode>();
                 }
+                // The lambda may be re-run by the write path (#9725), so it only records what its LAST run
+                // did; the Warning is written once, for the write that landed.
+                string? settledBecause = null;
                 return workspace.GetMeshNodeStream().Update(curr =>
                 {
+                    Volatile.Write(ref settledBecause, null);
                     // Re-verify inside the owner's write: only the very status observed, still in flight.
                     if (curr.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions) is not { } def
                         || def.CompilationStatus != observed.CompilationStatus
@@ -5192,7 +5218,7 @@ internal static class NodeTypeCompilationHelpers
                     var reason = $"A compile left this type {def.CompilationStatus} since {since:u} and no "
                         + $"live compile owns it (activity {def.LastCompilationActivityPath ?? "none"}); the "
                         + $"release request of {triggerAt:u} cleared that abandoned state and re-dispatches.";
-                    logger?.LogWarning("[ReleaseRequestWatcher] {HubPath}: {Reason}", hubPath, reason);
+                    Volatile.Write(ref settledBecause, reason);
                     return curr with
                     {
                         Content = def with
@@ -5204,6 +5230,12 @@ internal static class NodeTypeCompilationHelpers
                             DispatchedBuildInputs = null,
                         }
                     };
+                })
+                .Take(1)
+                .Do(_ =>
+                {
+                    if (Volatile.Read(ref settledBecause) is { } reason)
+                        logger?.LogWarning("[ReleaseRequestWatcher] {HubPath}: {Reason}", hubPath, reason);
                 });
             })
             .Subscribe(
@@ -5330,6 +5362,11 @@ internal static class NodeTypeCompilationHelpers
         {
             CompilationStatus = CompilationStatus.Pending,
             DispatchedBuildInputs = BuildInputsToken(modulesHash, sources),
+            // #9425 — the age of THIS Pending. One that already stands keeps its own (absent on a record
+            // older than the member): asking again takes up nothing, so it must not look younger.
+            LastCompileDispatchedAt = def.CompilationStatus is CompilationStatus.Pending
+                ? def.LastCompileDispatchedAt
+                : DateTimeOffset.UtcNow,
         };
 
     /// <summary>The Pending door for a caller that holds a hub rather than a resolved
@@ -6136,6 +6173,15 @@ internal static class NodeTypeCompilationHelpers
             // moved during the compile; otherwise the bytes' version is unknown.
             BuiltModuleVersion = BuiltModuleVersionOfCompile(def, compiledInput, result.CompiledSources, assemblyMvid),
             BuiltModuleVersionMvid = assemblyMvid ?? def.BuiltModuleVersionMvid,
+            // 🚨 #9409 — and the fingerprint of the source they were built from, measured by the
+            // compile over its own input. A result that states none keeps the standing pair, whose
+            // MVID still decides: new bytes make it read as unknown, the same bytes keep it true.
+            BuiltSourceFingerprint = assemblyMvid is null || result.SourceFingerprint is null
+                ? def.BuiltSourceFingerprint
+                : result.SourceFingerprint,
+            BuiltSourceFingerprintMvid = assemblyMvid is null || result.SourceFingerprint is null
+                ? def.BuiltSourceFingerprintMvid
+                : assemblyMvid,
             // The framework the assembly bound against — HasUsableBuild compares this to the
             // live FrameworkVersion so a MeshWeaver redeploy forces a recompile instead of
             // loading an ABI-stale DLL.
@@ -7134,6 +7180,36 @@ internal static class NodeTypeCompilationHelpers
                         hub is { IsDisposing: false, RunLevel: <= MessageHubRunLevel.Started }
                             ? workspace.GetMeshNodeStream()
                             : SettleHub().GetMeshNodeStream(hubPath);
+                    // The failure stamp over a given definition, and whether it is FINAL: one formed
+                    // under a source set the live one has moved past is re-driven (#4280, below).
+                    NodeTypeDefinition Failed(NodeTypeDefinition def, string? modulesHash) =>
+                        ApplyCompileFailure(def, outcome.Result, outcome.Error, resolvedActivityPath,
+                            modulesHash, hubPath, importRefusals);
+                    bool FailureIsSuperseded(NodeTypeDefinition def) =>
+                        !IsAvailabilityNonVerdict(outcome.Error)
+                        && NodeTypeCompileParkRegistry.SourcesMovedSince(
+                            outcome.Result?.CompiledSources, def.CurrentSourceVersions);
+                    // 🚨 #10268 — the process-local half for a FAILURE, for the reason given at
+                    // RecordUsableBuild above: the stamp below may be held until the bake passes, and
+                    // the bake is waiting for this very answer. So it cannot come out of the stamp's
+                    // own update: it is classified over the live record as it stands NOW. Sources that
+                    // move after this are the ordinary "changed after the verdict", exactly as they
+                    // are after a written Error; the held stamp re-reads them when it is released.
+                    if (!ok && SettleHub().ServiceProvider.GetService<LocalNodeTypeBuilds>() is { } localBuilds)
+                        StampTarget().Take(1).Subscribe(
+                            live =>
+                            {
+                                if (live?.ContentAs<NodeTypeDefinition>(SettleHub().JsonSerializerOptions, logger) is { } def
+                                    && !FailureIsSuperseded(def))
+                                    localBuilds.RecordFailedBuild(live with
+                                    {
+                                        Content = Failed(def,
+                                            SettleHub().ServiceProvider.GetService<InstalledModulesFingerprint>()?.Hash),
+                                    });
+                            },
+                            ex => logger?.LogWarning(ex,
+                                "Compile: could not announce the failure of {HubPath} on this process; a bake "
+                                + "waiting for it hears it from the record, or times out", hubPath));
                     IObservable<MeshNode> StampCompileState() =>
                     StampTarget().Update(curr =>
                     {
@@ -7183,9 +7259,7 @@ internal static class NodeTypeCompilationHelpers
                             "Compile failure for {HubPath}: {Error}", hubPath,
                             SummarizeCompileError(outcome.Result, outcome.Error));
                         var modulesHashNow = SettleHub().ServiceProvider.GetService<InstalledModulesFingerprint>()?.Hash;
-                        var failed = ApplyCompileFailure(
-                            def, outcome.Result, outcome.Error, resolvedActivityPath,
-                            modulesHashNow, hubPath, importRefusals);
+                        var failed = Failed(def, modulesHashNow);
 
                         // 🚨 #4280 — A VERDICT ABOUT A SOURCE SET THAT NO LONGER EXISTS IS NOT A
                         // VERDICT. `def` here is the node as it is being committed against, so
@@ -7209,9 +7283,7 @@ internal static class NodeTypeCompilationHelpers
                         // Bounded by construction: every re-drive needs a live set that differs
                         // from the one just consumed, so a type whose sources have stopped moving
                         // parks on its next failure exactly as before.
-                        if (!IsAvailabilityNonVerdict(outcome.Error)
-                            && NodeTypeCompileParkRegistry.SourcesMovedSince(
-                                outcome.Result?.CompiledSources, def.CurrentSourceVersions))
+                        if (FailureIsSuperseded(def))
                         {
                             var consumedCount = outcome.Result!.CompiledSources!.Count;
                             var liveCount = def.CurrentSourceVersions!.Count;

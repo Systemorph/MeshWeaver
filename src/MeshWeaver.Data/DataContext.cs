@@ -43,7 +43,7 @@ public sealed record DataContext : IDisposable
     public DataContext(IWorkspace workspace)
     {
         Hub = workspace.Hub;
-        logger = Hub.ServiceProvider.GetRequiredService<ILogger<DataContext>>();
+        logger = Hub.ServiceProvider.GetRequiredService<ILogger<DataContext>>().NeverThrowing();
         Workspace = workspace;
         ReduceManager = Hub.CreateReduceManager();
 
@@ -54,7 +54,7 @@ public sealed record DataContext : IDisposable
         TypeRegistry = Hub.ServiceProvider.GetRequiredService<ITypeRegistry>();
     }
 
-    private readonly ILogger<DataContext> logger;
+    private readonly ILogger logger;
 
     /// <summary>
     /// When set, the DataContext is in a failed state and all future SubscribeRequests

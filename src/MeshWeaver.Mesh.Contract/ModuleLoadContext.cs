@@ -77,6 +77,11 @@ public sealed class ModuleLoadContext : AssemblyLoadContext, IPlatformLoadContex
     /// <summary>The module's entry-assembly simple name.</summary>
     public string ModuleName { get; }
 
+    /// <summary>Whether this context is the generation its registry serves NOW: what another module
+    /// binds (<see cref="ModuleContexts.ResolveForDependent"/>). False for a staged generation, and for a
+    /// superseded one that is still in the process because a reader has not let go of it.</summary>
+    internal bool IsCurrentGeneration => ReferenceEquals(owner.Current(ModuleName)?.Context, this);
+
     /// <summary>The generation directory this context loads the module's private closure from.</summary>
     public string Directory { get; }
 

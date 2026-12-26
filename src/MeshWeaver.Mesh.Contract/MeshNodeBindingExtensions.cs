@@ -435,27 +435,7 @@ public static class MeshNodeBindingExtensions
     /// </summary>
     internal static IObservable<MeshNode> UpdateBound(
         IMessageHub hub, string nodePath, bool bindContent, Action<JsonObject, Type?> change)
-    {
-        var options = hub.JsonSerializerOptions;
-        return hub.GetMeshNodeStream(nodePath)
-            .Update(node =>
-            {
-                if (bindContent)
-                {
-                    var content = ToJsonObject(node.Content, options) ?? new JsonObject();
-                    change(content, ContentRootType(hub, node));
-                    return node with { Content = JsonSerializer.Deserialize<object>(content.ToJsonString(), options) };
-                }
-
-                // Whole-node mode: top-level node fields (Name/Description/Icon/Category/Order) plus
-                // an optional nested content/… path. Round-trip the node through JSON, patch the
-                // field, deserialize back — so an arbitrary form pointer maps onto the node's own
-                // JSON shape without the editor hand-mapping every property.
-                var nodeObj = JsonSerializer.SerializeToNode(node, options) as JsonObject ?? new JsonObject();
-                change(nodeObj, typeof(MeshNode));
-                return JsonSerializer.Deserialize<MeshNode>(nodeObj.ToJsonString(), options) ?? node;
-            });
-    }
+        => hub.GetMeshNodeStream(nodePath).Update(node => WithBound(hub, node, bindContent, change));
 
     /// <summary>The value at <paramref name="pointer"/> under <paramref name="root"/> as a live JSON node, or null.</summary>
     internal static JsonNode? Navigate(JsonObject root, string pointer)
@@ -464,6 +444,51 @@ public static class MeshNodeBindingExtensions
         foreach (var segment in SplitPointer(pointer))
             node = Descend(node, segment);
         return node;
+    }
+
+    /// <summary>
+    /// Changes the field at <paramref name="reference"/> from the value the node holds when the write is
+    /// applied, so an edit of a list (add one, remove one) never puts back what somebody else changed
+    /// meanwhile. <paramref name="change"/> returning null leaves the node as it is. Cold; a refusal is
+    /// the observable's error.
+    /// </summary>
+    internal static IObservable<MeshNode> Update(
+        IMessageHub hub, string nodePath, bool bindContent, string? subPath,
+        JsonPointerReference reference, Func<JsonElement?, JsonNode?> change)
+    {
+        var pointer = Combine(subPath, reference.Pointer);
+        return hub.GetMeshNodeStream(nodePath).Update(node =>
+            change(EvaluateField(BindingRoot(node, bindContent, hub.JsonSerializerOptions), pointer)) is { } value
+                ? WithField(hub, node, bindContent, pointer, value)
+                : node);
+    }
+
+    /// <summary><paramref name="node"/> with the field at <paramref name="pointer"/> set, everything else preserved.</summary>
+    private static MeshNode WithField(
+        IMessageHub hub, MeshNode node, bool bindContent, string pointer, JsonNode? value)
+        => WithBound(hub, node, bindContent, (root, rootType) =>
+            SetField(root, pointer, value, hub.JsonSerializerOptions.PropertyNamingPolicy, rootType));
+
+    /// <summary><paramref name="node"/> with its bound root (Content, or the whole node) edited in place by
+    /// <paramref name="change"/>, which also receives the root's CLR type (null for untyped content).</summary>
+    private static MeshNode WithBound(
+        IMessageHub hub, MeshNode node, bool bindContent, Action<JsonObject, Type?> change)
+    {
+        var options = hub.JsonSerializerOptions;
+        if (bindContent)
+        {
+            var content = ToJsonObject(node.Content, options) ?? new JsonObject();
+            change(content, ContentRootType(hub, node));
+            return node with { Content = JsonSerializer.Deserialize<object>(content.ToJsonString(), options) };
+        }
+
+        // Whole-node mode: top-level node fields (Name/Description/Icon/Category/Order) plus
+        // an optional nested content/… path. Round-trip the node through JSON, patch the
+        // field, deserialize back — so an arbitrary form pointer maps onto the node's own
+        // JSON shape without the editor hand-mapping every property.
+        var nodeObj = JsonSerializer.SerializeToNode(node, options) as JsonObject ?? new JsonObject();
+        change(nodeObj, typeof(MeshNode));
+        return JsonSerializer.Deserialize<MeshNode>(nodeObj.ToJsonString(), options) ?? node;
     }
 
     /// <summary>

@@ -238,6 +238,59 @@ public class ModuleUpdateLadderSyncTest(ITestOutputHelper output) : MonolithMesh
             "no import manifest records the runtime node, so a push import must never prune it");
     }
 
+    /// <summary>
+    /// 🚨 <b>Row F4 through a PERSON's "Update to latest" — the same prune rule as the push path</b>
+    /// (<c>git_hub_sync op=update</c>). A manual update once deleted runtime records which the
+    /// unattended imports kept (MeshWeaver.Plugins#8753); the rule is one since
+    /// <c>prune-requires-provenance</c>, and this pins it at the manual entry point, forced and not:
+    /// a force discards edits of what the repository owns, it does not widen what it owns.
+    /// </summary>
+    [Theory(Timeout = 300_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARuntimeNode_SurvivesAManualUpdate_WhileARetiredSourceNodeIsPruned(bool force)
+    {
+        const string branch = "main";
+        var ct = TestContext.Current.CancellationToken;
+        var space = await Arrange("Manual", ct);
+        var retired = $"{space}/Retired";
+        var runtime = $"{space}/Babysitter";
+
+        repoClient.Trees = repoClient.Trees
+            .SetItem(PushedSha, [Page("Kept"), Page("Retired")])
+            .SetItem(branch, [Page("Kept")]);
+
+        (await Anonymously(() => Webhooks.Process("push", PushPayload(PushedSha)), ct)).Should().Be(1);
+        await SourceAt(space, PushedSha, ct);
+        await Children(space, paths => paths.Contains(retired, StringComparer.OrdinalIgnoreCase), ct);
+
+        // Written as SYSTEM with no SyncBehavior claim: nothing but the import's own rule keeps it.
+        IObservable<MeshNode> write;
+        using (Access.ImpersonateAsSystem())
+            write = MeshService.CreateNode(new MeshNode("Babysitter", space)
+            {
+                Name = "Babysitter",
+                NodeType = "Markdown",
+                State = MeshNodeState.Active,
+                Content = new MarkdownContent { Content = "# runtime state" },
+            });
+        await write.FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
+
+        Task<string> update;
+        using (Access.SwitchAccessContext(new AccessContext { ObjectId = UserId, Name = TestUsers.Admin.Name }))
+            update = Mesh.UpdateToLatestFromGitHub(space, UserId, force: force)
+                .FirstAsync().Timeout(TestTimeouts.Convergence * 4).Await(ct);
+        await update;
+        await SourceAt(space, branch, ct);
+
+        var after = await Children(space,
+            paths => !paths.Contains(retired, StringComparer.OrdinalIgnoreCase), ct);
+        after.Should().NotContain(retired,
+            "the POSITIVE control: the repository put Retired there and then deleted it");
+        after.Should().Contain(runtime,
+            "no import manifest records the runtime node, so a manual update must never prune it");
+    }
+
     // ── arrangement ──────────────────────────────────────────────────────────
 
     private static RepoFile Page(string id) =>
@@ -362,7 +415,7 @@ public class ModuleUpdateLadderSyncTest(ITestOutputHelper output) : MonolithMesh
     /// </summary>
     private sealed class TreeRepoClient : IGitHubRepoClient
     {
-        private readonly Subject<string> fetched = new();
+        private readonly FetchRecord fetched = new();
         private ImmutableDictionary<string, ImmutableList<RepoFile>> trees =
             ImmutableDictionary<string, ImmutableList<RepoFile>>.Empty;
 
@@ -377,7 +430,7 @@ public class ModuleUpdateLadderSyncTest(ITestOutputHelper output) : MonolithMesh
         public IObservable<RepoSnapshot> Fetch(string repositoryUrl, string commitish, string? subdirectory, string accessToken)
             => Observable.Defer(() =>
             {
-                fetched.OnNext(commitish);
+                fetched.Add(commitish);
                 return Trees.TryGetValue(commitish, out var files)
                     ? Observable.Return(new RepoSnapshot(commitish, files))
                     : Observable.Throw<RepoSnapshot>(new InvalidOperationException(
@@ -391,6 +444,11 @@ public class ModuleUpdateLadderSyncTest(ITestOutputHelper output) : MonolithMesh
                 ? Observable.Return(PushedSha)
                 : Observable.Throw<string>(new InvalidOperationException(
                     $"the test repository resolves only the configured branch 'main', not '{commitish}'"));
+
+        /// <summary>Every push in these tests extends what the source holds.</summary>
+        public IObservable<bool> IsAncestor(
+            string repositoryUrl, string ancestorSha, string descendantRef, string accessToken)
+            => Observable.Return(true);
 
         public IObservable<GitHubPushResult> Push(GitHubPushRequest request) => NotUsed<GitHubPushResult>();
         public IObservable<GitHubBranchResult> CreateBranch(GitHubCreateBranchRequest request) => NotUsed<GitHubBranchResult>();

@@ -64,6 +64,7 @@ public partial record MeshBuilder
             });
             // The layout client re-reads held modules' views from their current generations.
             services.TryAddSingleton<MeshWeaver.Layout.Client.IViewContributionSource>(sp => sp.GetRequiredService<ModuleContexts>());
+            services.TryAddSingleton<MeshWeaver.Layout.INodeBoundFields, NodeBoundFields>();
             // 🚨 The installed-module set is ONE registry the mesh owns (MeshWeaver#6557), and the
             // enumerable every consumer resolves IS that registry — an explicit IEnumerable<T>
             // registration, which the standard provider and MeshServiceProvider alike answer ahead of the per-descriptor collection.
@@ -391,6 +392,12 @@ public partial record MeshBuilder
                 if (retry.Loaded is not null)
                 {
                     pending.Add(retry.Loaded);
+                    // 🚨 What the modules AFTER this one bind is the copy that just loaded, not the
+                    // refused generation whose file the surface read first (#10217): a dependent
+                    // calling a member only the refused one has passed the probe and threw
+                    // MissingMethodException at its first call. Read again, the loaded copy wins the
+                    // lookup, so such a dependent falls back with its dependency or is refused by name.
+                    surface = SurfaceIncluding(probeDirectories, previous);
                     // The row names the file that is RUNNING, which is the previous generation
                     // unless the load context already held this identity elsewhere — then it is
                     // that copy, and saying "previous" would name a generation nothing is running.
@@ -426,6 +433,9 @@ public partial record MeshBuilder
                 if (image.Loaded is not null)
                 {
                     pending.Add(image.Loaded);
+                    // As after a previous generation, above. The path only adds a directory of files:
+                    // the copy that is running, LoadedFrom's included, wins over any file of its name.
+                    surface = SurfaceIncluding(probeDirectories, baseline);
                     fallbacks.Add(ReportFallback(new FallbackModule(
                         newest.Refused.Name, module.Location, image.LoadedFrom ?? baseline, reason)
                     {

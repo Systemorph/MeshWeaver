@@ -420,18 +420,16 @@ reads it the same way. A read that faults holds the source — an unobserved sea
 and a mesh that has a published root but no pool registry keeps the configured ref and says so,
 rather than running untracked I/O.
 
-**Out-of-order builds can move a Space backwards.** Two green builds of one branch can finish out of
-order, so a later webhook may name an earlier commit — and it is imported, not skipped: GitHub's
-compare answers `behind` when the recorded base is not an ancestor, `GetChangedPaths` returns `null`
-for anything that is not `ahead`/`identical`, and a null diff means *full import* (never a silent
-under-import). So the Space really does step back to the older tree.
+**A late trigger does not move a Space backwards.** A build no longer imports, and a push, the
+trigger that replaced it, is ordered against the commit each source already holds before anything is
+imported: an older one is skipped, and one that cannot be ordered is replaced by the branch's current
+head ([Sources Sync on Push](../SourcesSyncOnPush), "A late delivery never takes a Space back").
 
-That is stated rather than claimed away, and it is the price of the guarantee. What lands is still a
-tree CI proved; the next green build brings the Space forward; and it is exactly the property the
-package path has always had (`PluginUpdateWatcher` → `BuildCompletion.HeadSha`), so pinning the ref
-makes the two agree rather than introducing a new risk. Resolving the branch instead trades a
-recoverable step backwards for landing a tree *no build ever proved* — which is what five hours of
-dark Store looked like.
+Until that check existed, a trigger naming an earlier commit was imported in full, and the Space
+stepped back to the older tree: GitHub's compare answers `behind` when the recorded base is not an
+ancestor, `GetChangedPaths` returns `null` for anything that is not `ahead`/`identical`, and a null
+diff means *full import* (never a silent under-import). That last rule still holds for the import
+itself, so the order has to be settled before it starts.
 
 ## The human exception, withdrawn (MeshWeaver#3845 hole 3)
 

@@ -260,7 +260,8 @@ the process does not hold can only arrive with a restart. What was missing was t
 
 **A landing recycles each owner address ONCE.** `ModuleLiveActivation` hands every pending module of a
 pass to `ModuleLiveUpdater.SwapAll` as ONE swap. Each module is still loaded, refused or committed on
-its own, in order, with exactly the checks a single swap applies. What they share is the recycle: every
+its own, a dependency before the modules that reference it (whatever order the pass lists them in, since a
+dependent built against the new generation only links once that one is current), with exactly the checks a single swap applies. What they share is the recycle: every
 hub bound to any committed generation is torn down once, after the last commit, and every old
 generation is retired after those hubs are dead.
 
@@ -319,6 +320,13 @@ the first listed copy won (the suspected cause of the following, not yet observe
 `MeshWeaver.Reactive.ParallelReadExtensions`, a type the running `MeshWeaver.Messaging.Hub` defines, and the
 retry minutes later passed. A refusal for a missing type now also carries an advisory naming the copy it
 read (path, load context, mvid, type count). Tests: `ModuleLinkProbePlatformStaticClassTest`.
+
+**Among a module's own generations it reads the CURRENT one (2026-12-24).** A superseded generation stays
+in the process until its last reader lets go, and the list named it first: `MeshWeaver.AI` went live, and
+`MeshWeaver.Mcp`, built against that build, was refused in the same wave for a type only AI's boot
+generation lacked. It kept running its old build, and every later pass refused it again until a restart. The probe now ranks
+the default context first, then every live copy, then staged and superseded generations
+(`ModuleLoadContext.IsCurrentGeneration`). Tests: `ADependentLandingWithItsDependencyGoesLiveTest`.
 
 ### A hub with a step in flight is recycled when the step ends (MeshWeaver#7324)
 
@@ -577,6 +585,29 @@ is built only when a built one takes it. A delegate-activated singleton names no
 built. `AModuleWithCircuitBoundServicesLoadsAtBootTest` and
 `ModuleRootServicesSwapTest.AnUpdateWithCircuitBoundServices_SwapsLive` carry the Radzen shape, against
 a root-scoped stand-in that throws exactly as `RemoteNavigationManager` does.
+
+### A staged generation resolves its own registrations (MeshWeaver.Plugins#8524)
+
+A module can register a **platform class**: one whose assembly the image binds, so every generation shares its
+type. Such a registration is held in the module's container under its index key. An unkeyed resolve inside the
+module therefore falls back to the root, whose forwarder answers from the **current** generation.
+
+At boot that is the module itself. During a live swap it was not. Generation N+1 is built before it is made
+current, so its singletons captured **N's** instance. N was then retired and disposed it, and N+1 went on
+serving the disposed instance. Nothing repaired that by itself. Recycling a hub did not
+help, every further swap repeated it, and only a restart of the process ended it.
+
+The effect on a portal: after a live update of the content-indexing module, every upload, delete and bulk write
+on that process was dropped with "Content indexing observer is disposed".
+
+The root's forwarder now names the registration it hands out (`NotOwnedServiceDescriptor.Forwards`). A module
+container resolves that registration in the generation it belongs to: its own, or that of a module staged in the
+same swap. `AStagedGenerationHoldsItsOwnPlatformServiceTest` swaps a real module twice; without the change it
+fails on the first swap.
+
+**Not covered.** A consumer OUTSIDE the swapped modules that keeps an instance of a module's platform class (a
+root singleton, or a module that does not depend on it) still holds the retired generation's. Register an
+interface for such a consumer: its proxy follows the swap.
 
 ### A module's scoped service is the caller's (MeshWeaver#6584)
 

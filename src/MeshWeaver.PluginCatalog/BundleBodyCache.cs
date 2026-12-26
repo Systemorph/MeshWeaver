@@ -44,15 +44,15 @@ internal sealed class BundleBodyCache(string directory, long maxBytes)
         }
     }
 
-    /// <summary>The held body for <paramref name="url"/>, or null if it cannot be read.</summary>
-    public async Task<byte[]?> ReadBody(string url, CancellationToken ct)
+    /// <summary>The held body for <paramref name="url"/>, open on disk, or null if it cannot be read. A
+    /// body replaced or pruned while it is open stays readable: replacing renames a new file in.</summary>
+    public SpooledBundle? OpenBody(string url)
     {
         try
         {
             var path = BodyPath(url);
-            var bytes = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
             File.SetLastWriteTimeUtc(path, DateTime.UtcNow); // recency for the prune
-            return bytes;
+            return SpooledBundle.OpenKept(path);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -61,14 +61,16 @@ internal sealed class BundleBodyCache(string directory, long maxBytes)
     }
 
     /// <summary>Keeps <paramref name="body"/> under <paramref name="etag"/>; a fault only loses the saving.</summary>
-    public async Task Keep(string url, string etag, byte[] body, CancellationToken ct)
+    public async Task Keep(string url, string etag, Stream body, CancellationToken ct)
     {
         string? temp = null;
         try
         {
             Directory.CreateDirectory(directory);
             temp = Path.Combine(directory, $"{Key(url)}.{Guid.NewGuid():N}.tmp");
-            await File.WriteAllBytesAsync(temp, body, ct).ConfigureAwait(false);
+            await using (var kept = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                             bufferSize: 81920, FileOptions.Asynchronous))
+                await body.CopyToAsync(kept, ct).ConfigureAwait(false);
             File.Delete(TagPath(url));
             File.Move(temp, BodyPath(url), overwrite: true);
             temp = null;

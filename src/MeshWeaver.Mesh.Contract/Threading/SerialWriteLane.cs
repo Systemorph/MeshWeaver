@@ -25,6 +25,14 @@ namespace MeshWeaver.Mesh.Threading;
 /// parked on a database lock is cancelled at the server), but the lane runs the next write only
 /// after the budget leaf has terminated — otherwise the next write could overlap, or commit before,
 /// a write that is still executing.</para>
+///
+/// <para>🚨 <b>At a silo's stop, writes of UNRELATED paths no longer wait for each other</b>
+/// (<see cref="AllowOvertaking"/>, MeshWeaver#9684). The lane is serial so that one path's writes stay
+/// in order; that several paths share it only bounds what one partition asks of the store. While the
+/// process lives, waiting costs time. At its stop it costs the write: one statement the database took
+/// 15 s to answer left nine other nodes' accepted states queued behind it, and they were lost. A write
+/// says which path it is for (<see cref="Run{T}(Func{CancellationToken, Task{T}}, string, bool)"/>);
+/// one that does not say, and a delete, keep their place and everything behind them keeps its own.</para>
 /// </summary>
 public sealed class SerialWriteLane : IDisposable
 {
@@ -50,13 +58,21 @@ public sealed class SerialWriteLane : IDisposable
     private long _admitted;
     private int _waiting;
     private int _waitingDeletes;
+    // Writes executing on the store. At most one, except while overtaking (AllowOvertaking).
     private int _inFlight;
     // The write whose turn it is but which is still WAITING for a budget slot — not yet executing.
     // Kept apart from _inFlight so a saturated budget never makes a waiting delete read as an
     // executing delete that stood still (which denies the delete watchdog its queue credit).
     private int _awaitingBudget;
     private int _awaitingDelete;
-    private int _headIsDelete;
+    private int _executingDeletes;
+    // Every write published and not yet over, in ticket order. Guarded by _publish. It is what a stop
+    // chooses from, and what it names when it gives up.
+    private readonly LinkedList<PendingWrite> _open = new();
+    private bool _overtaking;
+    // Writes that ran ahead of their turn and are over. _finished only moves in ticket order, so without
+    // this a stop would read them as "nothing moves".
+    private long _overtaken;
 
     /// <param name="name">The lane's name, as its readings report it.</param>
     /// <param name="budget">The bounded pool every write of this lane takes a slot of.</param>
@@ -94,6 +110,29 @@ public sealed class SerialWriteLane : IDisposable
     /// </param>
     /// <returns>The write's result, or its fault.</returns>
     public IObservable<T> Run<T>(Func<CancellationToken, Task<T>> io, bool isDelete = false)
+        => RunCore(io, null, isDelete);
+
+    /// <summary>
+    /// As <see cref="Run{T}(Func{CancellationToken, Task{T}}, bool)"/>, for a write of ONE path. The order
+    /// on the lane is the same; what the path adds is that a silo's stop can run this write although an
+    /// unrelated one ahead of it is still executing (<see cref="AllowOvertaking"/>), and can name it when
+    /// it could not be saved.
+    /// </summary>
+    /// <typeparam name="T">The write's result.</typeparam>
+    /// <param name="io">The round-trip.</param>
+    /// <param name="path">The one path the round-trip writes. A round-trip that writes several must not
+    /// use this overload: its order against the others would be decided by the wrong path.</param>
+    /// <param name="isDelete">Whether this write is a DELETE; a delete is never overtaken.</param>
+    /// <returns>The write's result, or its fault.</returns>
+    public IObservable<T> Run<T>(Func<CancellationToken, Task<T>> io, string path, bool isDelete = false)
+    {
+        // Trimmed first: "/" names no path, and as an empty one it would count as unrelated to its own subtree.
+        var onePath = path?.Trim('/');
+        ArgumentException.ThrowIfNullOrWhiteSpace(onePath, nameof(path));
+        return RunCore(io, onePath, isDelete);
+    }
+
+    private IObservable<T> RunCore<T>(Func<CancellationToken, Task<T>> io, string? path, bool isDelete)
         => Observable.Create<T>(observer =>
         {
             // 🚨 THE CALLER'S IDENTITY, captured HERE. A queued write is started by Concat from the
@@ -106,30 +145,38 @@ public sealed class SerialWriteLane : IDisposable
             // deadline passed while the write still waited here can withdraw it with a TRUE
             // "nothing was written" (MeshWeaver#7464).
             var turn = StoreWriteTurn.Current is { } ambient && ambient.TryEnterQueue() ? ambient : null;
-            var pending = new PendingWrite(isDelete);
+            var pending = new PendingWrite(isDelete, path);
             var cancel = new CancellationTokenSource();
             Interlocked.Increment(ref _waiting);
             if (isDelete)
                 Interlocked.Increment(ref _waitingDeletes);
 
-            var item = Observable.Create<Unit>(laneObserver =>
+            pending.Turn = Observable.Create<Unit>(laneObserver =>
             {
                 IDisposable started = Disposable.Empty;
                 RunIn(context, () => started = Start(io, observer, pending, cancel, context, turn).Subscribe(laneObserver));
                 return started;
             });
+            bool overtaking;
             lock (_publish)
             {
                 pending.Ticket = Interlocked.Increment(ref _enqueued);
-                _queue.OnNext(item);
+                _open.AddLast(pending);
+                overtaking = _overtaking;
+                _queue.OnNext(InTurn(pending));
             }
+            if (overtaking)
+                Overtake();
 
             return Disposable.Create(() =>
             {
                 // Given up while QUEUED: leave the live counters now, exactly once, so a queue reading
                 // never reports a write that will not run (the dequeue takes the same transition).
                 if (pending.TryLeaveQueue())
+                {
+                    pending.MarkGivenUp();
                     LeaveQueue(isDelete);
+                }
                 // Given up while its turn WAITS FOR A BUDGET SLOT: abandoned at once — it leaves the
                 // readings (no queue credit for a write nobody waits for), its budget wait is
                 // withdrawn, its delegate is never invoked, and the lane moves on.
@@ -159,6 +206,110 @@ public sealed class SerialWriteLane : IDisposable
         });
 
     /// <summary>
+    /// The write as the drain sees it: run at its turn, or, when it ran ahead of it
+    /// (<see cref="Overtake"/>), waited for. Either way the turn ends in ticket order, which is what
+    /// <see cref="IsDrained"/> counts on.
+    /// </summary>
+    private IObservable<Unit> InTurn(PendingWrite pending)
+        => Observable.Defer(() => pending.Claim() ? pending.Turn : pending.Over)
+            .Do(_ => { }, () =>
+            {
+                // Before the completion is forwarded: Concat starts the next write from inside it.
+                Leave(pending);
+                Finish(pending.Ticket);
+            });
+
+    /// <summary>
+    /// From now on a queued write runs as soon as nothing ahead of it is RELATED to it, instead of at its
+    /// turn (MeshWeaver#9684). For a silo's stop: what is still queued when the stop ends is lost, so one
+    /// slow statement must not decide over the other nodes that share its lane.
+    ///
+    /// <para><b>What keeps its order.</b> Writes of one path, and of a path and its ancestors or
+    /// descendants. A delete and a write that names no path are overtaken by nothing. Each write still
+    /// takes a slot of the budget, so a stop asks no more of the store than the budget allows.</para>
+    /// Idempotent.
+    /// </summary>
+    internal void AllowOvertaking()
+    {
+        lock (_publish)
+            _overtaking = true;
+        Overtake();
+    }
+
+    private void Overtake()
+    {
+        var ready = new List<PendingWrite>();
+        lock (_publish)
+        {
+            var ahead = new List<string>();
+            foreach (var write in _open)
+            {
+                if (write.Path is not { } path || write.IsDelete)
+                    break;
+                if (!write.IsClaimed && !ahead.Exists(other => Related(other, path)) && write.Claim())
+                    ready.Add(write);
+                ahead.Add(path);
+            }
+        }
+        // Outside the lock: a write that is refused or skipped ends inside its own subscribe.
+        foreach (var write in ready)
+            write.Turn.Subscribe(
+                _ => { },
+                ex =>
+                {
+                    _logger?.LogError(ex, "[SerialWriteLane] a write that ran ahead of its turn on lane {Lane} faulted the lane", Name);
+                    // Over all the same: its turn waits for it, and with it everything behind.
+                    Ended(write);
+                },
+                () => Ended(write));
+
+        void Ended(PendingWrite write)
+        {
+            if (write.Ticket <= Interlocked.Read(ref _closedAfter))
+                Interlocked.Increment(ref _overtaken);
+            Leave(write);
+            write.End();
+        }
+    }
+
+    private static bool Related(string a, string b)
+        => a.Length == b.Length
+            ? string.Equals(a, b, StringComparison.OrdinalIgnoreCase)
+            : a.Length < b.Length ? IsAncestor(a, b) : IsAncestor(b, a);
+
+    private static bool IsAncestor(string ancestor, string path)
+        => path[ancestor.Length] == '/' && path.StartsWith(ancestor, StringComparison.OrdinalIgnoreCase);
+
+    // The write is over: what it held back may run now.
+    private void Leave(PendingWrite pending)
+    {
+        bool overtaking;
+        lock (_publish)
+        {
+            // Twice for a write that ran ahead of its turn: when it ended, and at the turn.
+            if (!_open.Remove(pending))
+                return;
+            overtaking = _overtaking;
+        }
+        if (overtaking)
+            Overtake();
+    }
+
+    /// <summary>
+    /// The paths of the writes that are not over yet, in ticket order; a write that names none is not
+    /// listed. For the report of a stop that gives up on them.
+    /// </summary>
+    internal IReadOnlyList<string> HeldPaths()
+    {
+        lock (_publish)
+            return _open.Where(write => write.Path is not null && !write.IsGivenUp)
+                .Select(write => write.Path!).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    /// <summary>How many writes ran ahead of their turn and are over. Progress a stop must see.</summary>
+    internal long Overtaken => Interlocked.Read(ref _overtaken);
+
+    /// <summary>
     /// The write at its turn: skipped when given up or when the lane is disposed (the caller is
     /// told), otherwise run on a slot of the budget with the caller's cancellation linked in, its
     /// outcome delivered to its caller, and the lane released only once the leaf has terminated.
@@ -169,18 +320,18 @@ public sealed class SerialWriteLane : IDisposable
     {
         // Given up while queued: it already left the counters, nothing runs, the lane moves on.
         if (!pending.TryLeaveQueue())
-            return Observable.Empty<Unit>().Do(_ => { }, () => Finish(pending.Ticket));
+            return Observable.Empty<Unit>();
         LeaveQueue(pending.IsDelete);
 
         // The lane was disposed (its mesh is tearing down) before this write's turn: the write never
         // runs, and its caller is TOLD so instead of waiting for a verdict nobody sends.
         if (Volatile.Read(ref _disposed) != 0)
-            return Refuse(observer, context, pending.Ticket, new ObjectDisposedException(Name,
+            return Refuse(observer, context, new ObjectDisposedException(Name,
                 $"Write lane '{Name}' was disposed before this write's turn; the write did not run."));
         // Subscribed after a drain began (mesh teardown): refused like any call a draining pool
         // will not admit; the writes queued BEFORE the drain still run (CloseForDrain).
         if (pending.Ticket > Interlocked.Read(ref _closedAfter))
-            return Refuse(observer, context, pending.Ticket, new OperationCanceledException(
+            return Refuse(observer, context, new OperationCanceledException(
                 $"Write lane '{Name}' is draining; a write subscribed after the drain began does not run."));
 
         Interlocked.Increment(ref _admitted);
@@ -189,6 +340,9 @@ public sealed class SerialWriteLane : IDisposable
             CancellationTokenSource? linked = null;
             var budgetWait = new SingleAssignmentDisposable();
             var ended = 0;
+            // Whether this write counts as executing (it had its slot) or still as waiting for one. Several
+            // writes can be under way while overtaking, so each gives back exactly what it took.
+            var executing = false;
             // Diagnostics only (StoreWriteTurn): whether the turn started this entry's leaf, and
             // whether its return has been noted - each at most once.
             var leafStarted = 0;
@@ -202,16 +356,20 @@ public sealed class SerialWriteLane : IDisposable
                 if (Interlocked.Exchange(ref ended, 1) != 0)
                     return;
                 linked?.Dispose();
-                Volatile.Write(ref _inFlight, 0);
-                Volatile.Write(ref _headIsDelete, 0);
-                Volatile.Write(ref _awaitingBudget, 0);
-                Volatile.Write(ref _awaitingDelete, 0);
-                Finish(pending.Ticket);
+                if (Volatile.Read(ref executing))
+                {
+                    Interlocked.Decrement(ref _inFlight);
+                    if (pending.IsDelete)
+                        Interlocked.Decrement(ref _executingDeletes);
+                }
+                else
+                    LeaveBudgetWait(pending.IsDelete);
                 item.OnCompleted();
             }
 
-            Volatile.Write(ref _awaitingDelete, pending.IsDelete ? 1 : 0);
-            Volatile.Write(ref _awaitingBudget, 1);
+            if (pending.IsDelete)
+                Interlocked.Increment(ref _awaitingDelete);
+            Interlocked.Increment(ref _awaitingBudget);
             pending.Await(() =>
             {
                 // Abandoned before a slot was granted: withdraw the budget wait (IoPool's acquisition
@@ -238,10 +396,11 @@ public sealed class SerialWriteLane : IDisposable
                     // as one that returned.
                     if (turn is not null)
                         Volatile.Write(ref leafStarted, 1);
-                    Volatile.Write(ref _headIsDelete, pending.IsDelete ? 1 : 0);
-                    Volatile.Write(ref _inFlight, 1);
-                    Volatile.Write(ref _awaitingBudget, 0);
-                    Volatile.Write(ref _awaitingDelete, 0);
+                    if (pending.IsDelete)
+                        Interlocked.Increment(ref _executingDeletes);
+                    Interlocked.Increment(ref _inFlight);
+                    Volatile.Write(ref executing, true);
+                    LeaveBudgetWait(pending.IsDelete);
                     // The caller's cancellation linked into the leaf, disposed when the turn ends —
                     // no awaited helper outside the pool.
                     linked = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token, budgetCt);
@@ -277,12 +436,10 @@ public sealed class SerialWriteLane : IDisposable
     /// teardown on its hub turn — the boundary <c>IoPool</c> keeps for its own refusals. The item
     /// completes after the delivery, so the lane moves on normally.
     /// </summary>
-    private IObservable<Unit> Refuse<T>(IObserver<T> observer, ExecutionContext? context, long ticket, Exception refusal)
+    private IObservable<Unit> Refuse<T>(IObserver<T> observer, ExecutionContext? context, Exception refusal)
         => Observable.Start(
                 () => Deliver(System.Reactive.Notification.CreateOnError<T>(refusal), observer, context),
-                TaskPoolScheduler.Default)
-            // Before the completion is forwarded — see Start.
-            .Do(_ => { }, () => Finish(ticket));
+                TaskPoolScheduler.Default);
 
     // Monotonic: turns end in ticket order, and this keeps the mark from ever moving backwards.
     private void Finish(long ticket)
@@ -335,6 +492,13 @@ public sealed class SerialWriteLane : IDisposable
             Interlocked.Decrement(ref _waitingDeletes);
     }
 
+    private void LeaveBudgetWait(bool isDelete)
+    {
+        Interlocked.Decrement(ref _awaitingBudget);
+        if (isDelete)
+            Interlocked.Decrement(ref _awaitingDelete);
+    }
+
     private static void RunIn(ExecutionContext? context, Action action)
     {
         if (context is null)
@@ -344,8 +508,29 @@ public sealed class SerialWriteLane : IDisposable
     }
 
     /// <summary>One write's single transition out of the queue — by its turn or by its caller giving up.</summary>
-    private sealed class PendingWrite(bool isDelete)
+    private sealed class PendingWrite(bool isDelete, string? path)
     {
+        private readonly AsyncSubject<Unit> _over = new();
+        private int _claimed;
+
+        /// <summary>The one path it writes, or null when its caller named none.</summary>
+        public string? Path { get; } = path;
+
+        /// <summary>Runs the write; cold, and subscribed only by whoever <see cref="Claim"/>ed it.</summary>
+        public IObservable<Unit> Turn { get; set; } = Observable.Empty<Unit>();
+
+        /// <summary><c>true</c> exactly once: the write is run by its turn or ahead of it, never by both.</summary>
+        public bool Claim() => Interlocked.Exchange(ref _claimed, 1) == 0;
+
+        /// <summary>Whether somebody runs the write already.</summary>
+        public bool IsClaimed => Volatile.Read(ref _claimed) != 0;
+
+        /// <summary>Completes when a write that ran ahead of its turn is over.</summary>
+        public IObservable<Unit> Over => _over;
+
+        /// <summary>A write that ran ahead of its turn is over.</summary>
+        public void End() => _over.OnCompleted();
+
         private int _left;
         // 0 = not yet at its turn, 1 = waiting for a budget slot, 2 = executing, 3 = abandoned while
         // waiting. Execution and abandonment race for the same CAS out of 1, so exactly one wins.
@@ -363,6 +548,9 @@ public sealed class SerialWriteLane : IDisposable
         }
 
         private int _givenUp;
+
+        /// <summary>Whether the caller gave the write up, queued or later.</summary>
+        public bool IsGivenUp => Volatile.Read(ref _givenUp) != 0;
 
         /// <summary>Records that the caller gave the write up after its dequeue.</summary>
         public void MarkGivenUp() => Interlocked.Exchange(ref _givenUp, 1);
@@ -418,9 +606,12 @@ public sealed class SerialWriteLane : IDisposable
         Volatile.Read(ref _inFlight),
         Math.Max(0, Volatile.Read(ref _waiting)),
         Math.Max(0, Volatile.Read(ref _waitingDeletes)),
-        Volatile.Read(ref _headIsDelete) == 1,
-        Volatile.Read(ref _awaitingBudget) == 1,
-        Volatile.Read(ref _awaitingDelete) == 1);
+        Volatile.Read(ref _executingDeletes) > 0,
+        Volatile.Read(ref _awaitingBudget) > 0,
+        Volatile.Read(ref _awaitingDelete) > 0)
+    {
+        WaitingForSlot = Math.Max(0, Volatile.Read(ref _awaitingBudget)),
+    };
 
     /// <summary>
     /// Disposes the lane: every write that has not started yet — queued now or subscribed later —
@@ -442,7 +633,7 @@ public sealed class SerialWriteLane : IDisposable
 /// </summary>
 /// <param name="Name">The lane's name.</param>
 /// <param name="Admitted">Writes the lane has started so far (monotonic).</param>
-/// <param name="InFlight">1 while a write is running, else 0.</param>
+/// <param name="InFlight">Writes running: at most 1, except while a silo stops (<see cref="SerialWriteLane"/>).</param>
 /// <param name="Waiting">Writes queued behind it.</param>
 /// <param name="WaitingDeletes">How many of the queued writes are deletes.</param>
 /// <param name="HeadIsDelete">Whether the write in flight (executing) is a delete.</param>
@@ -450,4 +641,8 @@ public sealed class SerialWriteLane : IDisposable
 /// <param name="AwaitingDelete">Whether that write, waiting for a budget slot, is a delete.</param>
 public readonly record struct SerialWriteLaneReading(
     string Name, long Admitted, int InFlight, int Waiting, int WaitingDeletes, bool HeadIsDelete,
-    bool AwaitingBudget = false, bool AwaitingDelete = false);
+    bool AwaitingBudget = false, bool AwaitingDelete = false)
+{
+    /// <summary>How many writes have been started and still wait for a budget slot.</summary>
+    public int WaitingForSlot { get; init; }
+}

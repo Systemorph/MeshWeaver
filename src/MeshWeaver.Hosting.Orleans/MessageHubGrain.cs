@@ -379,7 +379,7 @@ public class MessageHubGrain(ILogger<MessageHubGrain> logger, IMessageHub meshHu
                             runBoundTicks == 0 ? MaxLongRunningOperationDuration : TimeSpan.FromTicks(runBoundTicks),
                             Volatile.Read(ref _activeOperations));
                         // Request deactivation NOW rather than waiting out the last DelayDeactivation
-                        // window + CollectionAgeLimit. On deactivation OnDeactivateAsync disposes the hub,
+                        // window + CollectionAge. On deactivation OnDeactivateAsync disposes the hub,
                         // RegisterForDisposal fires executionCts.Cancel(), and the hung AI call is torn down.
                         TryDeactivateOnIdle();
                     }

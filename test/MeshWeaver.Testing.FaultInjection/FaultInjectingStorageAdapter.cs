@@ -8,8 +8,11 @@ using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
+using MeshWeaver.Mesh.Threading;
+using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Testing.FaultInjection;
 
@@ -66,7 +69,9 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
     private readonly ConcurrentDictionary<string, FaultSwitch> _deleteManyFaults = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, FaultSwitch> _deleteFaults = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, FaultSwitch> _unreachableWrites = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, FaultSwitch> _lostAnswers = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, FaultSwitch> _judgedWrites = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, int> _lostConditionalWrites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ReplaySubject<bool>> _conditionalDeleteResults = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ReplaySubject<MeshNode>> _heldWrites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ReplaySubject<string>> _enumerations = new(StringComparer.OrdinalIgnoreCase);
@@ -156,6 +161,26 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
         var key = Norm(path);
         return _unreachableWrites.GetOrAdd(key, k => new FaultSwitch($"{Name}: store unreachable for writes of {k}",
             s => _unreachableWrites.TryRemove(new KeyValuePair<string, FaultSwitch>(k, s))));
+    }
+
+    /// <summary>
+    /// From now on, a write of <paramref name="path"/> (<c>Write</c>, <c>WriteIfVersion</c>, or a <c>WriteMany</c> naming it)
+    /// LOSES ITS ANSWER: the caller gets the connection failure of <see cref="RefuseWritesAsUnreachable"/>
+    /// at once, while the store still holds the statement and commits it when the switch is released
+    /// (MeshWeaver#9926). Until then a read-back finds nothing, which is why "nothing there" does not
+    /// prove that nothing was stored. A conditional write (<c>WriteIfVersion</c>, which is a create's
+    /// insert) loses its answer only while fewer than <paramref name="conditionalWrites"/> answers were
+    /// lost; the next one reaches the store, as after a reconnect. Each lost answer is an arrival on the
+    /// switch.
+    /// </summary>
+    /// <param name="path">The node path whose write loses its answer.</param>
+    /// <param name="conditionalWrites">How many answers are lost before a conditional write goes through.</param>
+    public FaultSwitch LoseWriteAnswer(string path, int conditionalWrites = 1)
+    {
+        var key = Norm(path);
+        _lostConditionalWrites[key] = conditionalWrites;
+        return _lostAnswers.GetOrAdd(key, k => new FaultSwitch($"{Name}: lose the answer of a write of {k}",
+            s => _lostAnswers.TryRemove(new KeyValuePair<string, FaultSwitch>(k, s))));
     }
 
     /// <summary>
@@ -394,9 +419,49 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
                 : DelayedBatchRead(visible, WithFallbacks(visible, _inner.ReadMany(visible, options)));
         });
 
+    private Func<string, SerialWriteLane?>? _laneFor;
+    private TimeSpan _roundTrip;
+
+    /// <summary>
+    /// From now on this store's writes go through a <see cref="SerialWriteLane"/>, as the PostgreSQL
+    /// backend's do and the in-memory store's do not: one write at a time per lane, each taking
+    /// <paramref name="roundTrip"/> before it commits, and a write whose lane was disposed before its
+    /// turn is refused instead of run. Every other fault of this adapter applies INSIDE the lane, so a
+    /// held write keeps the lane exactly as a statement parked on a database lock does.
+    /// </summary>
+    /// <param name="laneFor">The lane of a written path, or null to write without one.</param>
+    /// <param name="roundTrip">How long each write occupies its lane — the database's latency.</param>
+    public void WriteThroughLanes(Func<string, SerialWriteLane?> laneFor, TimeSpan roundTrip)
+    {
+        _roundTrip = roundTrip;
+        Volatile.Write(ref _laneFor, laneFor);
+    }
+
+    // As the PostgreSQL adapter does it: a write of one path says which (a silo's stop may then run it
+    // although an unrelated one is still executing), a batch does not.
+    private IObservable<T> OnWriteLane<T>(string? path, Func<IObservable<T>> write, bool isBatch = false)
+        => Observable.Defer(() =>
+        {
+            if (path is null || Volatile.Read(ref _laneFor)?.Invoke(Norm(path)) is not { } lane)
+                return write();
+            return isBatch ? lane.Run(RoundTrip) : lane.Run(RoundTrip, Norm(path));
+
+            // The leaf is the store's round trip: latency, then the commit. It runs on the lane's
+            // budget pool, and the lane is held until it has terminated.
+            async Task<T> RoundTrip(CancellationToken ct)
+            {
+                await Task.Delay(_roundTrip, ct).ConfigureAwait(false);
+                // Boxed in a tuple, so a T that is itself nullable keeps its own annotation.
+                var outcome = await write().Select(value => (Value: value, Done: true)).ObserveCompletion(
+                    late => System.Diagnostics.Trace.TraceError($"{Name}: a lane write faulted after it settled: {late}"), ct).ConfigureAwait(false);
+                return outcome.Value;
+            }
+        });
+
     /// <inheritdoc />
     public IObservable<MeshNode?> Write(MeshNode node, JsonSerializerOptions options)
-        => Observable.Defer(() => Unreachable<MeshNode?>(node.Path, $"Write {node.Path}")
+        => OnWriteLane(node.Path, () => Unreachable<MeshNode?>(node.Path, $"Write {node.Path}")
+            ?? AnswerLost(node.Path, $"Write {node.Path}", () => _inner.Write(node, options))
             ?? Injected<MeshNode?>(StorageLegs.Write, node.Path, $"Write {node.Path}")
             ?? HeldWrite(node, () => _inner.Write(node, options)));
 
@@ -418,6 +483,20 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
             $"{Name}: injected fault — failed to connect to the store for {path}"));
     }
 
+    /// <summary>The fault a closed <see cref="LoseWriteAnswer"/> answers while the store keeps
+    /// <paramref name="write"/> until the release, or <c>null</c> when the answer arrives.</summary>
+    private IObservable<T>? AnswerLost<T>(string path, string what, Func<IObservable<T>> write)
+    {
+        if (!_lostAnswers.TryGetValue(Norm(path), out var lost) || !lost.IsClosed)
+            return null;
+        // The statement outlives its caller, so it is subscribed here and commits on release.
+        lost.Gate(Observable.Defer(write), what).Subscribe(
+            _ => { },
+            late => System.Diagnostics.Trace.TraceError($"{Name}: a write whose answer was lost faulted: {late}"));
+        return Observable.Throw<T>(new UnreachableStoreException(
+            $"{Name}: injected fault — the connection was lost while waiting for the answer to the write of {path}"));
+    }
+
     /// <summary>A driver connection failure (SQLSTATE 08006, <c>connection_failure</c>).</summary>
     private sealed class UnreachableStoreException(string message) : System.Data.Common.DbException(message)
     {
@@ -426,7 +505,7 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
 
     /// <inheritdoc />
     public IObservable<IReadOnlyList<MeshNode>> WriteMany(IReadOnlyCollection<MeshNode> nodes, JsonSerializerOptions options)
-        => Observable.Defer(() =>
+        => OnWriteLane(nodes.FirstOrDefault()?.Path, () =>
         {
             // One held node holds the batch: the batch is one flush, and it lands or waits as one.
             // Capture each switch ONCE: a release between two lookups would otherwise hand the
@@ -434,6 +513,9 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
             if (nodes.Select(n => Unreachable<IReadOnlyList<MeshNode>>(n.Path, $"WriteMany {n.Path}"))
                     .FirstOrDefault(r => r is not null) is { } refused)
                 return refused;
+            if (nodes.Select(n => AnswerLost(n.Path, $"WriteMany {n.Path}", () => _inner.WriteMany(nodes, options)))
+                    .FirstOrDefault(r => r is not null) is { } lost)
+                return lost;
             if (InjectedAny<IReadOnlyList<MeshNode>>(StorageLegs.Write, nodes.Select(n => n.Path), "WriteMany") is { } faulted)
                 return faulted;
             var held = nodes.Select(n => (Node: n, Hold: WriteHold(n.Path)))
@@ -445,15 +527,20 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
             return gate.Gate(
                 Observable.Defer(() => _inner.WriteMany(nodes, options)),
                 $"WriteMany [{string.Join(", ", nodes.Select(n => n.Path))}]");
-        });
+        }, isBatch: true);
 
     /// <inheritdoc />
     public IObservable<bool?> WriteIfVersion(MeshNode node, long expectedVersion, JsonSerializerOptions options)
-        => Observable.Defer(() =>
+        => OnWriteLane(node.Path, () =>
         {
             if ((Unreachable<bool?>(node.Path, $"WriteIfVersion {node.Path}")
                  ?? Injected<bool?>(StorageLegs.Write, node.Path, $"WriteIfVersion {node.Path}")) is { } refused)
                 return refused;
+            if (_lostAnswers.TryGetValue(Norm(node.Path), out var lost)
+                && lost.ArrivalCount < _lostConditionalWrites.GetValueOrDefault(Norm(node.Path))
+                && AnswerLost(node.Path, $"WriteIfVersion {node.Path}",
+                    () => _inner.WriteIfVersion(node, expectedVersion, options)) is { } unanswered)
+                return unanswered;
             if (_conditionalWriteFaults.TryGetValue(Norm(node.Path), out var fault) && fault.IsClosed)
             {
                 fault.NoteArrival($"WriteIfVersion {node.Path} v{node.Version}");

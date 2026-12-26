@@ -43,7 +43,7 @@ public interface IDeckSlidesCache
 
 /// <summary>
 /// Default <see cref="IDeckSlidesCache"/>: per-parent
-/// <c>Replay(1).RefCount()</c> over the sibling-slide pipeline
+/// <see cref="SharedLatestExtensions.ShareLatest{T}"/> over the sibling-slide pipeline
 /// (query → Scan into a path-keyed map → CombineLatest with the parent node's
 /// manifest stream → <see cref="OrderSlides"/>).
 /// Registered as a mesh-level singleton in
@@ -51,7 +51,7 @@ public interface IDeckSlidesCache
 /// <see cref="PartitionRegistry"/>); dependencies resolve lazily off the mesh
 /// hub so construction never races DI wiring.
 ///
-/// <para><b>Plain <c>RefCount()</c>, deliberately NO disconnect delay.</b> A
+/// <para><b>Released with the last reader, deliberately NO disconnect delay.</b> A
 /// time-delayed <c>RefCount(TimeSpan)</c> keeps the shared query connected past
 /// the last unsubscribe by arming a <see cref="System.Threading.Timer"/> in the
 /// PROCESS-GLOBAL TimerQueue — and that timer roots the whole replayed chain,
@@ -125,8 +125,7 @@ public sealed class DeckSlidesCache : IDeckSlidesCache
         var viewer = ViewerOf(access?.Context ?? access?.CircuitContext);
         return cache.GetOrAdd((viewer?.ObjectId ?? "", parentPath), key =>
             BuildOrderedSlides(meshService(), parentNodes(key.Parent), key.Parent, serializerOptions(), access, viewer)
-                .Replay(1)
-                .RefCount());
+                .ShareLatest());
     }
 
     // A viewer is a real principal. A context without an id, a hub credential or a platform

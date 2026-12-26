@@ -22,6 +22,11 @@ namespace MeshWeaver.Mesh.Security;
 ///
 /// <para>Wire shape (JSON, camelCase): <c>{ "v":1, "kid":"…", "epk":"base64 SPKI of the ephemeral public
 /// key", "salt":"base64(16)", "nonce":"base64(12)", "ct":"base64", "tag":"base64(16)" }</c>.</para>
+///
+/// <para><b>Version 2 is the post-quantum hybrid</b>: the same ECDH P-256 exchange PLUS an ML-KEM-768 (FIPS 203)
+/// encapsulation, carried in <c>kem</c>. The AES key is derived from BOTH shared secrets, so a recorded envelope
+/// stays closed unless both are broken. Version 1 is still written to a recipient that publishes no ML-KEM key, and
+/// by a sender whose operating system has no ML-KEM (<see cref="HybridSupported"/>).</para>
 /// </summary>
 public sealed record SecretEnvelope(
     [property: JsonPropertyName("v")] int Version,
@@ -32,11 +37,32 @@ public sealed record SecretEnvelope(
     [property: JsonPropertyName("ct")] string Ciphertext,
     [property: JsonPropertyName("tag")] string Tag)
 {
-    /// <summary>The envelope version this build writes and reads.</summary>
+    /// <summary>
+    /// The classical envelope version. 🚨 It stays 1: installations in the field accept a published sealing key only
+    /// when it names exactly this version, so the hybrid is offered by an ADDITIONAL key
+    /// (<see cref="SealKeyPayloads.Response.MlKemPublicKey"/>), never by raising this number.
+    /// </summary>
     public const int CurrentVersion = 1;
+
+    /// <summary>The hybrid envelope version: ECDH P-256 and ML-KEM-768 together.</summary>
+    public const int HybridVersion = 2;
+
+    /// <summary>The ML-KEM-768 ciphertext, base64; present exactly when <see cref="Version"/> is <see cref="HybridVersion"/>.</summary>
+    [JsonPropertyName("kem")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MlKemCiphertext { get; init; }
+
+    /// <summary>
+    /// Whether this process can seal and open hybrid envelopes: ML-KEM comes from the operating system's
+    /// cryptography (OpenSSL 3.5 or later on Linux), and .NET offers none on macOS.
+    /// </summary>
+    public static bool HybridSupported => MLKem.IsSupported;
+
+    private static readonly MLKemAlgorithm Kem = MLKemAlgorithm.MLKem768;
 
     /// <summary>The HKDF <c>info</c> string: domain separation from any other use of the shared secret.</summary>
     private const string KdfInfo = "mw-secret-envelope v1";
+    private const string HybridKdfInfo = "mw-secret-envelope v2";
 
     /// <summary>The largest plaintext sealed: a secret is a key or a password, never a document.</summary>
     public const int MaxPlaintextBytes = 8192;
@@ -51,6 +77,8 @@ public sealed record SecretEnvelope(
     private const int MaxKeyIdChars = 64;
     private const int MaxEphemeralKeyChars = 256;
     private const int MaxCiphertextChars = (MaxPlaintextBytes + 2) / 3 * 4;
+    // The base64 of an ML-KEM-768 ciphertext, which is always 1,088 bytes.
+    private const int MlKemCiphertextChars = (1088 + 2) / 3 * 4;
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -65,10 +93,34 @@ public sealed record SecretEnvelope(
     }
 
     /// <summary>
+    /// A new ML-KEM-768 key pair for a recipient: the raw encapsulation key and the 64-byte private seed. Requires
+    /// <see cref="HybridSupported"/>.
+    /// </summary>
+    public static (byte[] PublicKey, byte[] PrivateSeed) GenerateMlKemKeyPair()
+    {
+        using var key = MLKem.GenerateKey(Kem);
+        return (key.ExportEncapsulationKey(), key.ExportPrivateSeed());
+    }
+
+    /// <summary>
     /// Seals <paramref name="plaintext"/> to <paramref name="recipientPublicKey"/> (SPKI) under key id
-    /// <paramref name="keyId"/>, bound to <paramref name="context"/>. A fresh ephemeral key per call.
+    /// <paramref name="keyId"/>, bound to <paramref name="context"/>. A fresh ephemeral key per call. Classical
+    /// (version 1); prefer the overload that also takes the recipient's ML-KEM key.
     /// </summary>
     public static SecretEnvelope Seal(string plaintext, byte[] recipientPublicKey, string keyId, string context)
+        => Seal(plaintext, recipientPublicKey, null, keyId, context);
+
+    /// <summary>
+    /// Seals <paramref name="plaintext"/> to both of the recipient's public keys: a hybrid (version 2) envelope when
+    /// <paramref name="recipientMlKemPublicKey"/> is given and this process has ML-KEM, a classical (version 1) one
+    /// otherwise. A key that is given but is not an ML-KEM-768 key throws; it never downgrades the envelope.
+    /// </summary>
+    /// <param name="plaintext">The secret.</param>
+    /// <param name="recipientPublicKey">The recipient's P-256 public key, SPKI bytes.</param>
+    /// <param name="recipientMlKemPublicKey">The recipient's raw ML-KEM-768 encapsulation key, or null when it publishes none.</param>
+    /// <param name="keyId">The id naming the recipient's key pair.</param>
+    /// <param name="context">What the value is for; authenticated.</param>
+    public static SecretEnvelope Seal(string plaintext, byte[] recipientPublicKey, byte[]? recipientMlKemPublicKey, string keyId, string context)
     {
         var data = Encoding.UTF8.GetBytes(plaintext);
         if (data.Length is 0 or > MaxPlaintextBytes)
@@ -82,16 +134,32 @@ public sealed record SecretEnvelope(
         var salt = RandomNumberGenerator.GetBytes(16);
         var nonce = RandomNumberGenerator.GetBytes(12);
         var ephemeralPublicKey = ephemeral.ExportSubjectPublicKeyInfo();
-        var key = DeriveKey(ephemeral.DeriveRawSecretAgreement(recipient.PublicKey), salt);
+        byte[]? kemCiphertext = null, kemSecret = null;
+        if (recipientMlKemPublicKey is not null)
+        {
+            if (recipientMlKemPublicKey.Length != Kem.EncapsulationKeySizeInBytes)
+                throw new ArgumentException($"an ML-KEM-768 public key is {Kem.EncapsulationKeySizeInBytes} bytes", nameof(recipientMlKemPublicKey));
+            if (HybridSupported)
+            {
+                using var kem = MLKem.ImportEncapsulationKey(Kem, recipientMlKemPublicKey);
+                kem.Encapsulate(out kemCiphertext, out kemSecret);
+            }
+        }
+        var version = kemCiphertext is null ? CurrentVersion : HybridVersion;
+        var aad = Aad(version, keyId, context, ephemeralPublicKey, kemCiphertext);
+        var key = DeriveKey(ephemeral.DeriveRawSecretAgreement(recipient.PublicKey), kemSecret, salt, aad);
         var ciphertext = new byte[data.Length];
         var tag = new byte[16];
         using (var aes = new AesGcm(key, 16))
-            aes.Encrypt(nonce, data, ciphertext, tag, Aad(CurrentVersion, keyId, context, ephemeralPublicKey));
+            aes.Encrypt(nonce, data, ciphertext, tag, aad);
         CryptographicOperations.ZeroMemory(key);
-        return new SecretEnvelope(CurrentVersion, keyId,
+        return new SecretEnvelope(version, keyId,
             Convert.ToBase64String(ephemeralPublicKey),
             Convert.ToBase64String(salt), Convert.ToBase64String(nonce),
-            Convert.ToBase64String(ciphertext), Convert.ToBase64String(tag));
+            Convert.ToBase64String(ciphertext), Convert.ToBase64String(tag))
+        {
+            MlKemCiphertext = kemCiphertext is null ? null : Convert.ToBase64String(kemCiphertext),
+        };
     }
 
     /// <summary>
@@ -99,11 +167,20 @@ public sealed record SecretEnvelope(
     /// was sealed for. Returns null for ANY failure (wrong key, wrong context, tampering, unknown version),
     /// never an exception that could say which: a caller must not be able to probe.
     /// </summary>
-    public string? Unseal(byte[] recipientPrivateKey, string context)
+    public string? Unseal(byte[] recipientPrivateKey, string context) => Unseal(recipientPrivateKey, null, context);
+
+    /// <summary>
+    /// Opens a classical or a hybrid envelope. A hybrid one needs BOTH private keys: without
+    /// <paramref name="recipientMlKemPrivateSeed"/> it answers null, like every other failure.
+    /// </summary>
+    /// <param name="recipientPrivateKey">The recipient's P-256 private key, PKCS#8.</param>
+    /// <param name="recipientMlKemPrivateSeed">The recipient's ML-KEM-768 private seed, or null when it has none.</param>
+    /// <param name="context">The context the value was sealed for.</param>
+    public string? Unseal(byte[] recipientPrivateKey, byte[]? recipientMlKemPrivateSeed, string context)
     {
         try
         {
-            if (Version != CurrentVersion || !WithinBounds()) return null;
+            if (Version is not (CurrentVersion or HybridVersion) || !WithinBounds()) return null;
             var ciphertext = Convert.FromBase64String(Ciphertext);
             var salt = Convert.FromBase64String(Salt);
             var nonce = Convert.FromBase64String(Nonce);
@@ -116,10 +193,20 @@ public sealed record SecretEnvelope(
             using var sender = ECDiffieHellman.Create();
             sender.ImportSubjectPublicKeyInfo(ephemeralPublicKey, out _);
             if (sender.KeySize != 256) return null;
-            var key = DeriveKey(recipient.DeriveRawSecretAgreement(sender.PublicKey), salt);
+            byte[]? kemCiphertext = null, kemSecret = null;
+            if (Version == HybridVersion)
+            {
+                if (recipientMlKemPrivateSeed is null || !HybridSupported) return null;
+                kemCiphertext = Convert.FromBase64String(MlKemCiphertext!);
+                using var kem = MLKem.ImportPrivateSeed(Kem, recipientMlKemPrivateSeed);
+                // A wrong or altered ciphertext yields an unrelated secret (implicit rejection), so the tag fails below.
+                kemSecret = kem.Decapsulate(kemCiphertext);
+            }
+            var aad = Aad(Version, KeyId, context, ephemeralPublicKey, kemCiphertext);
+            var key = DeriveKey(recipient.DeriveRawSecretAgreement(sender.PublicKey), kemSecret, salt, aad);
             var plain = new byte[ciphertext.Length];
             using (var aes = new AesGcm(key, 16))
-                aes.Decrypt(nonce, ciphertext, tag, plain, Aad(Version, KeyId, context, ephemeralPublicKey));
+                aes.Decrypt(nonce, ciphertext, tag, plain, aad);
             CryptographicOperations.ZeroMemory(key);
             return Encoding.UTF8.GetString(plain);
         }
@@ -161,12 +248,26 @@ public sealed record SecretEnvelope(
            && Salt is { Length: 24 }
            && Nonce is { Length: 16 }
            && Tag is { Length: 24 }
-           && Ciphertext is { Length: > 0 and <= MaxCiphertextChars };
+           && Ciphertext is { Length: > 0 and <= MaxCiphertextChars }
+           && (Version == HybridVersion ? MlKemCiphertext is { Length: MlKemCiphertextChars } : MlKemCiphertext is null);
 
-    private static byte[] DeriveKey(byte[] sharedSecret, byte[] salt)
+    // Classical: HKDF over the ECDH secret. Hybrid: HKDF over the ECDH secret followed by the ML-KEM secret (both are
+    // always 32 bytes, so the concatenation is unambiguous), with the hash of everything authenticated in the info, so
+    // the key itself depends on both transmitted public values and not only on the two secrets.
+    private static byte[] DeriveKey(byte[] ecdhSecret, byte[]? kemSecret, byte[] salt, byte[] aad)
     {
-        var key = HKDF.DeriveKey(HashAlgorithmName.SHA256, sharedSecret, 32, salt, Encoding.UTF8.GetBytes(KdfInfo));
-        CryptographicOperations.ZeroMemory(sharedSecret);
+        if (kemSecret is null)
+        {
+            var classical = HKDF.DeriveKey(HashAlgorithmName.SHA256, ecdhSecret, 32, salt, Encoding.UTF8.GetBytes(KdfInfo));
+            CryptographicOperations.ZeroMemory(ecdhSecret);
+            return classical;
+        }
+        byte[] secret = [.. ecdhSecret, .. kemSecret];
+        byte[] info = [.. Encoding.UTF8.GetBytes(HybridKdfInfo), .. SHA256.HashData(aad)];
+        var key = HKDF.DeriveKey(HashAlgorithmName.SHA256, secret, 32, salt, info);
+        CryptographicOperations.ZeroMemory(secret);
+        CryptographicOperations.ZeroMemory(ecdhSecret);
+        CryptographicOperations.ZeroMemory(kemSecret);
         return key;
     }
 
@@ -174,19 +275,22 @@ public sealed record SecretEnvelope(
     // encoding is injective: ("k1|a", "b") and ("k1", "a|b") are different associated data. A separator alone
     // would let a caller move it between the key id and the context and still authenticate. The ephemeral public
     // key's SPKI bytes are the last field: ECDH authenticates only the shared x-coordinate, which the negated point
-    // shares, so the transmitted key itself must be authenticated.
-    private static byte[] Aad(int version, string keyId, string context, byte[] ephemeralPublicKey)
+    // shares, so the transmitted key itself must be authenticated. A hybrid envelope appends the ML-KEM ciphertext as
+    // one more field; a classical one appends nothing, so its bytes are exactly what version 1 always authenticated.
+    private static byte[] Aad(int version, string keyId, string context, byte[] ephemeralPublicKey, byte[]? kemCiphertext)
     {
         var prefix = Encoding.UTF8.GetBytes($"mw-secret-envelope v{version}");
         var kid = Encoding.UTF8.GetBytes(keyId);
         var ctx = Encoding.UTF8.GetBytes(context);
-        var aad = new byte[prefix.Length + 4 + kid.Length + 4 + ctx.Length + 4 + ephemeralPublicKey.Length];
+        var aad = new byte[prefix.Length + 4 + kid.Length + 4 + ctx.Length + 4 + ephemeralPublicKey.Length
+                           + (kemCiphertext is null ? 0 : 4 + kemCiphertext.Length)];
         var span = aad.AsSpan();
         prefix.CopyTo(span);
         span = span[prefix.Length..];
         span = WriteField(span, kid);
         span = WriteField(span, ctx);
-        WriteField(span, ephemeralPublicKey);
+        span = WriteField(span, ephemeralPublicKey);
+        if (kemCiphertext is not null) WriteField(span, kemCiphertext);
         return aad;
     }
 
@@ -213,6 +317,12 @@ public record SecretSealingKey
 
     /// <summary>The current private key (PKCS#8, base64), protected by the platform key protector.</summary>
     public string ProtectedCurrentPrivateKey { get; init; } = "";
+
+    /// <summary>The current ML-KEM-768 encapsulation key, base64; empty on a key minted before hybrid envelopes.</summary>
+    public string CurrentMlKemPublicKey { get; init; } = "";
+
+    /// <summary>The current ML-KEM-768 private seed (base64), protected by the platform key protector; empty when there is none.</summary>
+    public string ProtectedCurrentMlKemPrivateKey { get; init; } = "";
 
     /// <summary>When the current key was minted.</summary>
     public DateTimeOffset CurrentIssuedAt { get; init; }
@@ -245,10 +355,20 @@ public record SecretSealingKey
     /// still here to decide after its key material is gone.</para>
     /// </summary>
     public string? ProtectedPrivateKeyFor(string keyId, DateTimeOffset now)
-        => keyId == CurrentId ? ProtectedCurrentPrivateKey
-            : (Retired ?? []).Where(r => r.Id == keyId).MinBy(r => r.ValidUntil) is { } retired && retired.StillValid(now)
-                ? retired.ProtectedPrivateKey
-                : null;
+        => keyId == CurrentId ? ProtectedCurrentPrivateKey : RetiredFor(keyId, now)?.ProtectedPrivateKey;
+
+    /// <summary>
+    /// The protected ML-KEM private seed belonging to <paramref name="keyId"/>, under exactly the rule of
+    /// <see cref="ProtectedPrivateKeyFor"/>; null when that key has none.
+    /// </summary>
+    public string? ProtectedMlKemPrivateKeyFor(string keyId, DateTimeOffset now)
+        => (keyId == CurrentId ? ProtectedCurrentMlKemPrivateKey : RetiredFor(keyId, now)?.ProtectedMlKemPrivateKey)
+            is { Length: > 0 } stored ? stored : null;
+
+    private RetiredSealingKey? RetiredFor(string keyId, DateTimeOffset now)
+        => (Retired ?? []).Where(r => r.Id == keyId).MinBy(r => r.ValidUntil) is { } retired && retired.StillValid(now)
+            ? retired
+            : null;
 
     /// <summary>
     /// This key retired in favour of <paramref name="next"/> at <paramref name="now"/>: the outgoing current key
@@ -267,7 +387,10 @@ public record SecretSealingKey
         => next with
         {
             Retired = (Retired ?? [])
-                .Append(new RetiredSealingKey(CurrentId, ProtectedCurrentPrivateKey, now.Add(grace)))
+                .Append(new RetiredSealingKey(CurrentId, ProtectedCurrentPrivateKey, now.Add(grace))
+                {
+                    ProtectedMlKemPrivateKey = ProtectedCurrentMlKemPrivateKey,
+                })
                 .GroupBy(r => r.Id)
                 .Select(sameKey => sameKey.MinBy(r => r.ValidUntil)!)
                 .Select(first => first.StillValid(now) ? first : first.Tombstone())
@@ -281,11 +404,14 @@ public record SecretSealingKey
 /// <param name="ValidUntil">The instant it stops opening.</param>
 public sealed record RetiredSealingKey(string Id, string ProtectedPrivateKey, DateTimeOffset ValidUntil)
 {
+    /// <summary>Its ML-KEM-768 private seed (base64), protected likewise; empty when the key had none.</summary>
+    public string ProtectedMlKemPrivateKey { get; init; } = "";
+
     /// <summary>Whether it is still accepted at <paramref name="now"/>.</summary>
     public bool StillValid(DateTimeOffset now) => !string.IsNullOrWhiteSpace(ProtectedPrivateKey) && now < ValidUntil;
 
     /// <summary>The same retirement without its key material: it opens nothing, and its deadline still decides.</summary>
-    public RetiredSealingKey Tombstone() => this with { ProtectedPrivateKey = "" };
+    public RetiredSealingKey Tombstone() => this with { ProtectedPrivateKey = "", ProtectedMlKemPrivateKey = "" };
 }
 
 /// <summary>Where the sealing key lives and how it rotates.</summary>
@@ -328,5 +454,13 @@ public static class SealKeyPayloads
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     /// <summary>The answer: key id, base64 SPKI public key, algorithm and envelope version.</summary>
-    public sealed record Response(string KeyId, string PublicKey, string Algorithm, int Version);
+    public sealed record Response(string KeyId, string PublicKey, string Algorithm, int Version)
+    {
+        /// <summary>
+        /// The ML-KEM-768 encapsulation key, base64, when the control instance opens hybrid envelopes. 🚨 Optional and
+        /// additive: an installation that predates it ignores it and keeps sealing version 1, which still opens.
+        /// </summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? MlKemPublicKey { get; init; }
+    }
 }

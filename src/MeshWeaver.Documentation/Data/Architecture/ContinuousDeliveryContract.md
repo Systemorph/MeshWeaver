@@ -151,11 +151,23 @@ plus the release event, in whichever later run finds the set's MeshWeaver.Plugin
 
 | Phase | Job | What it writes | If it fails here |
 |---|---|---|---|
-| **A** | `promote` | identity tags (`<version>`, `<sha>`) on every repo **except** `memex-portal-ai:<version>` | no consumer-visible release; the residue is inert tags nothing resolves |
+| **A** | `promote` | the version tag (`<version>`) on every repo **except** `memex-portal-ai` | no consumer-visible release; the residue is inert tags nothing resolves |
 | **B** | `promote` | CI pointers — `main` everywhere, `latest` on `mw-plugin-test`, the GHCR mirror | still nothing an INSTALL selects; CI resolves the set from here on |
+| **commit tags** | `promote`, its LAST step | `<sha>` on every repo of the set in ACR, the portal last | the reconciler reads the set as INCOMPLETE and publishes it again (below) |
 | **C** | `arm` | **`memex-portal-ai:<version>`** — one manifest PUT | a single PUT either happened or did not; there is no half-armed image |
 | **D** | `arm` | the line pointers `<major>-latest` / `<major.minor>-latest` / `<patch>-latest` | the set is armed but the pointers lag — the arming is INCOMPLETE and is resumed (below) |
 | event | `notify-platform-update` | the signed release event, then the marker `memex-portal-ai:arm-complete-<version>` | the set is armed but unannounced — INCOMPLETE, resumed |
+
+🚨 **The commit tags are written last because they are what "complete" means**
+([MeshWeaver#10186](https://github.com/Systemorph/MeshWeaver/issues/10186)). The reconciler asks one
+question — does `<sha>` resolve on every repository of the set? — so everything a promotion owes (the
+versions, the pointers, the GHCR mirror, the promotion record `arm` reads) has to be behind that
+answer. Phase A used to write them first. A promotion that died in phase B then read as a complete
+set: the reconciler took the bake-only path, nothing promoted the commit again, and because no record
+had been uploaded `arm` never offered it to an instance. A rebuild that dies half-way leaves the
+commit's earlier complete set in place on every ACR repository. `test-cd-steps.py` runs the job's
+tag-writing steps in order against a stub registry, fails one write at a time, and asks the real probe
+what it reads. **Never add a write to `promote` after that step.**
 
 Phase C is the **arming write** and nothing else is, because `SelfUpdateHostedService` lists tags for
 `memex-portal-ai` **only**, picks the newest `^\d+\.\d+\.\d+` one, and patches the portal Deployment
@@ -579,6 +591,19 @@ cut is per **job**, from that job's own start), a merge time read from a commit'
 and a status read twenty minutes stale and asserted as current. The cure is never a wait: it is to
 **re-read at the moment of the claim, and to state the claim only as far as the reading reaches.**
 
+### A gate that was ended half-way established nothing
+
+The gate names its commit first and looks for the images later. When it is ended in between, `reason`,
+`sha` and `green` exist and the answer about the images does not. The verdict is then red, unless a
+fresh run was already dispatched to deliver instead, and says only that: *the delivery gate ended 'cancelled' … does NOT establish whether its image set
+exists*. Until 2026-12-26 a reconcile read the missing answer as "INCOMPLETE" and reported stuck delivery
+for a commit whose complete set another run had just published (#10285), and a push ended green.
+
+The usual reason for such an end is a read that never returns: the Azure CLI waits 300 s for a
+connection and retries by itself. Every registry listing of `main-cd.yml` therefore goes through
+`.github/scripts/az_read.py`, which ends an attempt after 180 s and asks again once (a
+healthy full listing takes 48 to 112 s). No answer stays no answer; the caller decides what it means.
+
 ## The standing trap — verify the IMAGE, never the tick
 
 CD's `workflow_run` trigger reacts to a **real push**, and — more exactly — to one that
@@ -809,8 +834,9 @@ strictly **behind** the newest published set (GitHub's compare `newest...target`
 `status: behind`, `ahead_by: 0`)? If so, it declines with `⏭️ … is OLDER than the newest published
 set`. Nothing is lost, because the newer set already carries every change of the older commit. The
 rule and its self-test live in `.github/scripts/cd-superseded.py`; the PR lane runs the self-test.
-An unreadable compare, a diverged history or no published set is **not** superseded, so in those
-cases the decision is the one it was before this check existed.
+An unreadable compare or no published set is **not** superseded, so in those cases the decision is the
+one it was before this check existed. A target that has **diverged** from the newest set is declined too
+since [MeshWeaver#10114](https://github.com/Systemorph/MeshWeaver/issues/10114): it lacks a change that already shipped.
 
 That check compares with the newest **published** set. The other half of the rule, a run that waited
 and would put newer code under a **lower** number, is
@@ -888,7 +914,7 @@ Adding a sixth image touches **three** places, and missing any one of them recre
 this contract closes:
 
 1. its own build job, pushing **only** the staging tag;
-2. the `promote` job — identity tags in phase A, CI pointers in phase B; an image an INSTALL selects
+2. the `promote` job — version tags in phase A, CI pointers in phase B, the commit tags in its last step; an image an INSTALL selects
    by is additionally written by `arm` (phases C/D), never by `promote`;
 3. `check-image-set.sh` — otherwise nothing ever asserts it shipped.
 

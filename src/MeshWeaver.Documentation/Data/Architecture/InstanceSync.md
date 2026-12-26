@@ -85,11 +85,43 @@ IMeshChangeFeed ──► InstanceSyncCoordinator (IHostedService, one per proce
 Applying a pulled change locally fires the local change feed, which would re-enter the manifest
 and push the change straight back — an infinite ping-pong. Two independent layers stop it:
 
-1. **Consume-once suppression** — the pull-apply registers the local path in an instance-scoped
-   registry *before* writing; the very next feed event for that path is swallowed exactly once.
+1. **Recognising the echo by content** — before it writes, the pull-apply registers a fingerprint
+   of what it is about to write. The next feed event for that path uses the registration up, and is
+   dropped only while the node still holds exactly that content. Any other event is recorded, and so
+   is one whose node cannot be read. A deletion is always recorded: an apply never deletes.
 2. **Value-equality convergence guard** — every push and pull first compares content
    (name/type/state + canonical JSON) and drops value-equal writes. Any echo that slips past
    layer 1 terminates after one hop instead of oscillating.
+
+Layer 1 used to swallow the next event for the path, whatever it was. The mesh skips a write that
+changes nothing and raises no event for it, so a registration could stay behind and swallow the next
+real edit. For the same reason the sweep compares a remote node as it would be written here, with
+`MainNode` mapped to the local space: compared raw, every node of a space with another id on the
+remote looks changed.
+
+## No edit is lost in silence
+
+- **An edit during a pull** — the pull-apply names the local version it decided on. When the node was
+  edited since, the write is refused and the next sweep decides again.
+- **A change during a drain** — the drain removes exactly the manifest entries it read, so a change
+  recorded meanwhile stays pending.
+- **An edit that was never recorded**, for example because the process stopped in between. When the
+  sweep of a `Bidirectional` source finds a local node that is newer than the remote copy, differs from
+  it and is not pending, it records the edit and logs a warning naming the node. The push reads the
+  remote again, so a newer remote edit still wins.
+- **What the sweep cannot find** — a node created here and never recorded. The remote does not have it,
+  which looks the same as a node deleted there. Editing the node records it. A `PushOnly` source has no
+  sweep, so there a change that could not be recorded is only logged.
+
+## Links in synced text: write them relative
+
+Sync maps a node's path and its `MainNode` to the remote space. It never changes the text of a page. An
+absolute link (`@/MySpace/Page`) therefore keeps naming the space it was written in, and in a copy under
+another space id it points at whatever that id means on the remote, or at nothing.
+
+Inside a synced space, link relative to the page: `[Details](Details)` for a child, `[Prices](../Prices)`
+for a sibling. The link then works in both copies, whatever the space is called. Use an absolute link
+only for a page outside the space.
 
 ## Conflict resolution (newest-writer-wins, symmetric → the two instances converge)
 
@@ -118,7 +150,9 @@ same node still resolve to the newer whole node (the older side's field edit is 
   merge; the newer whole node wins. A field-level (RFC 7396) merge is the follow-up if both edits
   must survive.
 - **Delete-vs-edit** — a local delete pushes unconditionally, so a delete supersedes a concurrent
-  remote edit (delete-wins), regardless of stamps.
+  remote edit (delete-wins), regardless of stamps. While the remote has not taken it, the entry stays
+  pending and a pull does not bring the page back. When it finally runs, the page is read again first:
+  one that exists locally by then is pushed, not deleted.
 - **Remote deletes don't propagate on pull** — only local deletes push. In a symmetric setup
   (a registration on each side) deletes propagate both ways via each side's push.
 - **Clock skew** between instances shifts newest-writer-wins fairness; stamps come from each

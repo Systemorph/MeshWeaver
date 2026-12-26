@@ -90,7 +90,7 @@ public sealed class NodeTypeDependencyFloorReader(
                 ? Observable.Return<string?>(null)
                 // RunAsSystem (never Observable.Using, #1790): the package root is read as
                 // infrastructure, exactly as the compile that asks reads its sources.
-                : access.RunAsSystem(() => ReadRoot(root))
+                : access.RunAsSystem(() => ReadRoot(hub, root))
                     .Take(1)
                     .SelectMany(node => Judge(root, node, loaded, hub.JsonSerializerOptions, running) is { } unmet
                         ? Observable.Return<string?>(unmet)
@@ -122,19 +122,38 @@ public sealed class NodeTypeDependencyFloorReader(
         AccessService access, string root, MeshNode? rootNode,
         IReadOnlyDictionary<string, LoadedPackageModule> loaded)
     {
-        var contentOnly = RequiresOf(rootNode, hub.JsonSerializerOptions)
+        return FirstUnmetContent(hub, access, RequiresOf(rootNode, hub.JsonSerializerOptions), loaded)
+            .Select(unmet => DescribeContentOnly(root, unmet));
+    }
+
+    /// <summary>
+    /// The first of <paramref name="requires"/> on a package with no loaded module here that the
+    /// version declared by that package's own root on this mesh does not meet, or null. The one
+    /// reading behind both halves of the floor: the load of a NodeType and the installer's
+    /// <see cref="PackageDependencyFloorGate.Evaluate"/>, so an update the installer admits is one
+    /// this mesh can load. Cold; emits once, unless a root read stays silent (the caller bounds it).
+    /// </summary>
+    /// <param name="hub">The hub the roots are resolved through.</param>
+    /// <param name="access">Runs the reads as infrastructure.</param>
+    /// <param name="requires">Requirement entries (<c>Store@^4.3.0</c>).</param>
+    /// <param name="loaded">Package id → the module this process has loaded for it.</param>
+    internal static IObservable<UnmetPackageDependency?> FirstUnmetContent(
+        IMessageHub hub, AccessService access, IEnumerable<string> requires,
+        IReadOnlyDictionary<string, LoadedPackageModule> loaded)
+    {
+        var contentOnly = requires
             .Where(r => PackageRequirement.DependencyId(r) is { Length: > 0 } id
                         && !loaded.Keys.Any(k => string.Equals(k, id, StringComparison.OrdinalIgnoreCase)))
             .ToImmutableList();
         if (contentOnly.IsEmpty)
-            return Observable.Return<string?>(null);
+            return Observable.Return<UnmetPackageDependency?>(null);
         // One read per distinct dependency, however many requirements name it.
         var dependencies = contentOnly
             .Select(PackageRequirement.DependencyId)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToImmutableList();
         return dependencies.ToObservable()
-            .SelectMany(id => access.RunAsSystem(() => ReadRoot(id))
+            .SelectMany(id => access.RunAsSystem(() => ReadRoot(hub, id))
                 .Take(1)
                 .DefaultIfEmpty(null)
                 .Select(dependencyRoot => (id, dependencyRoot)))
@@ -142,7 +161,7 @@ public sealed class NodeTypeDependencyFloorReader(
             .Select(read =>
             {
                 var roots = read.ToImmutableDictionary(p => p.id, p => p.dependencyRoot, StringComparer.OrdinalIgnoreCase);
-                return JudgeContentOnly(root, [.. contentOnly.Select(r =>
+                return FirstUnmetContentOnly([.. contentOnly.Select(r =>
                     (r, roots.GetValueOrDefault(PackageRequirement.DependencyId(r))))], hub.JsonSerializerOptions);
             });
     }
@@ -174,7 +193,16 @@ public sealed class NodeTypeDependencyFloorReader(
     /// <param name="options">The reading hub's serializer options.</param>
     public static string? JudgeContentOnly(
         string root, IReadOnlyList<(string Requirement, MeshNode? DependencyRoot)> requirements,
-        JsonSerializerOptions options)
+        JsonSerializerOptions options) =>
+        DescribeContentOnly(root, FirstUnmetContentOnly(requirements, options));
+
+    /// <summary>The verdict behind <see cref="JudgeContentOnly"/>: the first requirement the
+    /// dependency's root does not meet, or null. Pure.</summary>
+    /// <param name="requirements">Each content-only requirement with its dependency's root as read
+    /// (null when it could not be read or does not exist).</param>
+    /// <param name="options">The reading hub's serializer options.</param>
+    internal static UnmetPackageDependency? FirstUnmetContentOnly(
+        IReadOnlyList<(string Requirement, MeshNode? DependencyRoot)> requirements, JsonSerializerOptions options)
     {
         ArgumentNullException.ThrowIfNull(requirements);
         foreach (var (requirement, dependencyRoot) in requirements)
@@ -191,12 +219,21 @@ public sealed class NodeTypeDependencyFloorReader(
                 satisfied = null;
             }
             if (satisfied == false)
-                return $"package '{root}' requires {requirement.Trim()}, but this mesh holds package "
-                       + $"'{PackageRequirement.DependencyId(requirement)}' at {version} (content only — no module), "
-                       + "which does not satisfy it";
+                return new UnmetPackageDependency(
+                    requirement.Trim(), PackageRequirement.DependencyId(requirement), Module: "", version)
+                {
+                    ContentOnly = true,
+                };
         }
         return null;
     }
+
+    private static string? DescribeContentOnly(string root, UnmetPackageDependency? unmet) =>
+        unmet is null
+            ? null
+            : $"package '{root}' requires {unmet.Requirement}, but this mesh holds package "
+              + $"'{unmet.Dependency}' at {unmet.LoadedVersion} (content only — no module), "
+              + "which does not satisfy it";
 
     /// <summary>Whether <paramref name="version"/> is a numeric <c>MAJOR.MINOR[.PATCH]</c>, optionally
     /// with a pre-release or build suffix — the only shape this rule orders. Pure.</summary>
@@ -266,8 +303,9 @@ public sealed class NodeTypeDependencyFloorReader(
     /// floor was silently not judged. Emits the node, or null when the path names no node of its
     /// own (an ancestor match, a partition-root virtual match, or nothing).
     /// </summary>
+    /// <param name="hub">The hub the path is resolved through.</param>
     /// <param name="root">The package root's path.</param>
-    private IObservable<MeshNode?> ReadRoot(string root) =>
+    private static IObservable<MeshNode?> ReadRoot(IMessageHub hub, string root) =>
         hub.ServiceProvider.GetRequiredService<IPathResolver>().ResolvePath(root)
             .Take(1)
             .Select(resolution => resolution is { Node: { } node }

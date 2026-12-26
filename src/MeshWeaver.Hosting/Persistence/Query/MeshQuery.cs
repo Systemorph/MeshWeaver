@@ -836,7 +836,7 @@ public partial class MeshQuery : IMeshQueryCore
         // cancel+joins the subscribe before the scope disposes.
         return QueryPool.SubscribeThroughPool(WithMembers(matched =>
             MergeProviderObservables(
-                matched.Select(p => (isSystem
+                MayHold(matched, request.ResolvesPath).Select(p => (isSystem
                     ? (p is IMeshQueryCore core
                         ? core.Query<T>(coreRequest, options)
                         : p.Query<T>(coreRequest, options))
@@ -852,8 +852,8 @@ public partial class MeshQuery : IMeshQueryCore
     /// <see cref="IMeshQueryCore"/> surface, <see cref="Autocomplete"/>,
     /// <see cref="Select{T}"/>) MUST go through this. It always fans out to every
     /// provider: each self-filters by its owned-namespaces / partition cache and
-    /// returns empty for queries outside its scope (the legacy
-    /// <c>IMeshQueryProvider.Matches</c> pre-filter is gone).
+    /// returns empty for queries outside its scope. Path resolution alone narrows
+    /// the members by <c>IMeshQueryProvider.Matches</c> (<see cref="MayHold"/>).
     /// </summary>
     /// <remarks>
     /// <para>🚨 <b>A module's provider is a member only when it can be LEASED, and the member IS that lease</b>
@@ -877,6 +877,43 @@ public partial class MeshQuery : IMeshQueryCore
         => Observable.Using(
             () => new QueryMembers(platformOnly ? providers.Where(p => p is not ModuleQueryProvider).ToList() : providers),
             members => fanOut(members.Providers));
+
+    /// <summary>
+    /// The members that may hold <paramref name="path"/> or an ancestor of it — all of them when no path is
+    /// being resolved (<see cref="MeshQueryRequest.ResolvesPath"/>). A provider may own a folder rather than
+    /// a partition (<c>{owner}/_Mailbox/gmail</c>), so its rule is given every prefix of the path. A rule
+    /// that throws excludes nothing, and when no rule claims the path its partition is unknown and every
+    /// member is asked: leaving out the holder would turn a node into its ancestor, or into nothing.
+    /// A bare partition name is asked of every member too: the storage providers' rules exclude a static
+    /// partition by that name, yet its root may be stored (a definition-only type definition).
+    /// </summary>
+    private IReadOnlyList<IMeshQueryProvider> MayHold(IReadOnlyList<IMeshQueryProvider> members, string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+            return members;
+        var segments = path.Split('/');
+        if (segments.Length == 1)
+            return members;
+        var prefixes = Enumerable.Range(1, segments.Length)
+            .Select(depth => string.Join('/', segments.Take(depth)))
+            .ToArray();
+        var holders = members.Where(member =>
+        {
+            try
+            {
+                return member.Matches(prefixes);
+            }
+            catch (Exception ex)
+            {
+                Logger?.LogWarning(ex,
+                    "Path resolution: the Matches rule of query provider {Provider} threw, so the provider is "
+                    + "asked anyway and can delay the lookup. Fix the rule.",
+                    member.Name);
+                return true;
+            }
+        }).ToList();
+        return holders.Count == 0 ? members : holders;
+    }
 
     private IObservable<QueryResultChange<T>> MergeProviderObservables<T>(
         List<(IObservable<QueryResultChange<T>> Stream, string Provider)> observables,
@@ -1099,6 +1136,9 @@ public partial class MeshQuery : IMeshQueryCore
             for (var k = 0; k < providerHits.Length; k++) providerHits[k] = new();
             var initialPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var initialIdentities = new HashSet<T>();
+            // How many rows of each provider's latest Initial the merged frame leaves out: they used up
+            // places under the provider's limit (QueryResultChange.OmittedRows).
+            var omittedRows = new int[observables.Count];
             var initialCount = 0;
             var initialTarget = observables.Count;
             // Per-provider Initial tracking for the completion guard below.
@@ -1165,7 +1205,12 @@ public partial class MeshQuery : IMeshQueryCore
             {
                 if (terminated)
                     return;
-                if (initialCount != initialTarget)
+                // Nothing can be deeper than the full path being resolved (MeshQueryRequest.ResolvesPath),
+                // so a row there is the answer without the providers still outstanding.
+                var resolved = request.ResolvesPath is { } full
+                    && providerHits.Any(hits => hits.Any(hit =>
+                        hit.Item is MeshNode node && string.Equals(node.Path, full, StringComparison.Ordinal)));
+                if (initialCount != initialTarget && !resolved)
                     return;
                 foreach (var path in initialPaths)
                     liveItems.Add(path);
@@ -1187,7 +1232,15 @@ public partial class MeshQuery : IMeshQueryCore
                     // "every provider answered".
                     SilentProviders = silentProviders.Count == 0 ? null : silentProviders.ToArray(),
                     Degradations = degradations.Count == 0 ? null : degradations.ToArray(),
+                    OmittedRows = omittedRows.Sum(),
                 });
+                if (request.ResolvesPath is not null)
+                {
+                    terminated = true;
+                    emitter.OnCompleted();
+                }
+                // A provider may send its Initial again, and the next frame must not count this one's rows.
+                Array.Clear(omittedRows);
                 // The per-provider hits were a buffer for THIS frame (and for deltas folded in before it).
                 // Held for the life of the query they keep every row the providers returned — and the
                 // content objects those carry — reachable from a long-lived subscription, which roots a
@@ -1202,6 +1255,10 @@ public partial class MeshQuery : IMeshQueryCore
 
             for (var i = 0; i < observables.Count; i++)
             {
+                // Already answered by a provider that answers at once: the rest are not asked.
+                lock (gate)
+                    if (terminated)
+                        break;
                 var (obs, providerName) = observables[i];
                 var idx = i;
                 var sub = obs.Subscribe(
@@ -1217,6 +1274,8 @@ public partial class MeshQuery : IMeshQueryCore
                                 // contract: when Scores is non-null it MUST
                                 // have the same length as Items.
                                 var scores = change.Scores;
+                                var own = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                omittedRows[idx] = 0;
                                 for (var j = 0; j < change.Items.Count; j++)
                                 {
                                     var item = change.Items[j];
@@ -1225,10 +1284,18 @@ public partial class MeshQuery : IMeshQueryCore
                                         : 0.0;
                                     if (item is MeshNode node)
                                     {
-                                        if (!string.IsNullOrEmpty(node.Path)
-                                            && (removedBeforeInitial.Contains(node.Path)
-                                                || !initialPaths.Add(node.Path)))
-                                            continue;
+                                        if (!string.IsNullOrEmpty(node.Path))
+                                        {
+                                            var removed = removedBeforeInitial.Contains(node.Path);
+                                            var repeated = !own.Add(node.Path);
+                                            if (removed || !initialPaths.Add(node.Path))
+                                            {
+                                                // Another provider's copy of the row is no loss.
+                                                if (removed || repeated)
+                                                    omittedRows[idx]++;
+                                                continue;
+                                            }
+                                        }
                                         providerHits[idx].Add((item, score));
                                     }
                                     else if (initialIdentities.Add(item))
@@ -1622,6 +1689,7 @@ public partial class MeshQuery : IMeshQueryCore
                 SilentProviders = change.SilentProviders,
                 SnapshotIncomplete = change.SnapshotIncomplete,
                 Degradations = change.Degradations,
+                OmittedRows = change.OmittedRows,
                 Query = change.Query!,
                 Version = change.Version,
                 Timestamp = change.Timestamp,

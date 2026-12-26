@@ -64,6 +64,8 @@ name: node-repo module publish
 #       github.event_name == 'repository_dispatch' || github.event_name == 'schedule'
 #     needs: [preflight, validate, repo-gates, compile-check, test-repos, tests-ratchet,
 #             portal-hosts-gate, modules-floor, modules-rest]
+#     # This lane runs with exactly this grant; check-callers refuses a wider one, or none.
+#     permissions: { contents: read, actions: read }
 #     uses: Systemorph/MeshWeaver/.github/workflows/node-repo-module-publish.yml@<pin>
 #     with:
 #       verdicts: ${{ toJSON(needs) }}
@@ -220,6 +222,17 @@ on:
         required: false
         type: boolean
         default: false
+      publication-scope-artifact:
+        description: >
+          With `publish-newest-only`, the name of the artifact in which each of the caller's runs states
+          which packages it publishes: `<name>.json`, holding `publishes`, a list of package ids. The
+          caller uploads it once its publication scope is decided, an empty list included. A module
+          then stands down only when the trunk tip's running run lists its package; a tip that
+          withholds the package, or has not stated its scope yet, leaves the hand-over to this run
+          (MeshWeaver.Plugins#8727). Empty, the default, stands down for any running tip run.
+        required: false
+        type: string
+        default: ''
       module-libraries-project:
         description: With `publish-newest-only`, the pack call's `module-libraries-project`, verbatim.
         required: false
@@ -255,8 +268,12 @@ jobs:
     # 🚨 NO `if:` HERE, deliberately. The caller's job carries the trunk-only condition; this job
     # must run whenever that one does, so that a caller who weakened its own gate is CAUGHT by the
     # verdict step rather than quietly skipped past it.
-    permissions:
-      contents: read
+    # 🚨 NO `permissions:` HERE EITHER: the job runs with what its caller grants. The newest-only check
+    # reads the trunk tip's run, which needs `actions: read`. Written here, that would be a DEMAND, and a
+    # caller that does not grant it ends as `startup_failure` with zero jobs (#3933). `contents: read` is
+    # enough to publish; a caller that also grants `actions: read` gets a stand-down that can decide.
+    # A caller cannot hand over more than those two, or its repository's default: `module-publication.py
+    # check-callers` refuses that before merge.
     steps:
       - name: Resolve and bind the artifact store
         id: store
@@ -410,6 +427,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           CALLER_WORKFLOW_REF: ${{ github.workflow_ref }}
+          SCOPE_ARTIFACT: ${{ inputs.publication-scope-artifact }}
+          ARTIFACT_STORE: ${{ steps.store.outputs.store }}
+          ARTIFACT_STORE_ID: ${{ steps.store.outputs.store-id }}
         run: |
           set -euo pipefail
           [ -n "${TRUNK:-}" ] || { echo "::error::the event carries no default branch, so the trunk tip cannot be read — and 'cannot tell' must never publish as 'nothing newer'."; exit 1; }
@@ -432,6 +452,15 @@ jobs:
               echo "the tip run's state could not be read ($(head -c 300 "$RUNNER_TEMP/tip-runs.err" | tr '\n' ' ')) — reading it as unreadable, which publishes"
             fi
             echo "trunk tip $tip: its run of $workflow_path is $tip_run"
+          fi
+          # A RUNNING tip run may still withhold the package: ask what it publishes, when the caller says where.
+          tip_scope=()
+          if [ -n "${SCOPE_ARTIFACT:-}" ] && [ "$tip_run" = in_progress ]; then
+            python3 meshweaver/.github/scripts/module-publication.py tip-scope --runs "@$RUNNER_TEMP/tip-runs.json" \
+              --workflow-path "$workflow_path" --repo "$REPO" --name "$SCOPE_ARTIFACT" \
+              --artifact-store "${ARTIFACT_STORE:-}" --expect-store-id "${ARTIFACT_STORE_ID:-}" \
+              --out "$RUNNER_TEMP/tip-scope.json"
+            tip_scope=(--tip-scope "@$RUNNER_TEMP/tip-scope.json")
           fi
           changed=""
           if [ "$tip" != "$mine" ]; then
@@ -457,7 +486,7 @@ jobs:
           printf '%s' "$DECLARED" > "$RUNNER_TEMP/declared-newer.json"
           python3 meshweaver/.github/scripts/module-publication.py superseded \
             --staged "$RUNNER_TEMP/staged" --lane "$LANE" --declared "@$RUNNER_TEMP/declared-newer.json" \
-            --root newest --mine "$mine" --tip "$tip" --tip-run "$tip_run" --changed-list "$changed" \
+            --root newest --mine "$mine" --tip "$tip" --tip-run "$tip_run" ${tip_scope[@]+"${tip_scope[@]}"} --changed-list "$changed" \
             --scope-script meshweaver/.github/scripts/node-repo-scope.py ${scope[@]+"${scope[@]}"} \
             --out "$RUNNER_TEMP/superseded.json"
 

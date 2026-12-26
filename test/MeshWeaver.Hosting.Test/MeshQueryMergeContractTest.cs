@@ -29,7 +29,7 @@ public class MeshQueryMergeContractTest
     private static readonly JsonSerializerOptions Options = new();
 
     /// <summary>Fake provider returning a canned observable for every query.</summary>
-    private sealed class FakeProvider(string name, Func<IObservable<QueryResultChange<MeshNode>>> factory)
+    internal sealed class FakeProvider(string name, Func<IObservable<QueryResultChange<MeshNode>>> factory)
         : IMeshQueryProvider
     {
         public string Name => name;
@@ -52,14 +52,14 @@ public class MeshQueryMergeContractTest
             => Observable.Return<T?>(default);
     }
 
-    private static QueryResultChange<MeshNode> Initial(params MeshNode[] nodes) => new()
+    internal static QueryResultChange<MeshNode> Initial(params MeshNode[] nodes) => new()
     {
         ChangeType = QueryChangeType.Initial,
         Items = nodes,
         Timestamp = DateTimeOffset.UtcNow,
     };
 
-    private static MeshNode Node(string path) => new(path.Split('/').Last(),
+    internal static MeshNode Node(string path) => new(path.Split('/').Last(),
         path.Contains('/') ? path[..path.LastIndexOf('/')] : null)
     {
         Name = path,

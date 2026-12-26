@@ -140,13 +140,34 @@ the change lived only in RAM, and a recycle reloaded the older row.
 **The shape now.** A failed sampled write logs `[SaveMeshNode] the store write of … FAILED — the state
 is not durable` at **Error**, and un-marks its own save (`PendingOwnSave.MarkWriteFailed`, matched by
 reference, so a newer save that superseded it is left alone). The state reads as unsaved again and
-is re-attempted by the next sampled save or, at the latest, by the dispose flush — which first waits
-for the hub's last store write to **settle**, so a write that fails after teardown began is still
-seen. This is not a retry loop: one re-attempt per later save or teardown, and a failure of the
-dispose flush's attempt surfaces as a `[DISPOSE-ACTION] … faulted` warning on the hub. Pinned by
+is re-attempted by the next sampled save, by a paced retry (below) or, at the latest, by the dispose
+flush — which first waits for the hub's last store write to **settle**, so a write that fails after
+teardown began is still seen. A failure of the dispose flush's attempt surfaces as a `[DISPOSE-ACTION] … faulted` warning on the hub. Pinned by
 `AFailedOwnSaveSurvivesARecycleTest` (MeshWeaver.Graph.Test): the store fails the own save once, the hub
 is recycled, and the fresh activation must serve the change from the durable row — with a healthy
 store as the negative control.
+
+**A quiet node is retried too (#9040).** "The next save or the dispose flush" covers a node that keeps
+changing or whose hub goes away. A node that just reached its LAST state has no next save, and while
+anything keeps addressing its hub there is no dispose. Measured 2026-12-24: one database read timeout
+failed the save of a queue job's `Succeeded`; the live job was finished, the row still said `Running`,
+and the queue's passes — which read their jobs through a query — tried to wake and then to reclaim the
+finished job every few seconds for over ten minutes. Each attempt was refused by the queue's own
+guard, so nothing ran twice, but the state existed only in RAM.
+
+A store fault therefore schedules its own retry: `PendingOwnSave.ScheduleFailedSaveRetry` nudges the
+sampler after 5 s, doubling to at most 5 min, 10 times per state (about 25 min). It is a nudge without
+a snapshot, so the sampler stays the one poster, reads the newest state at its tick, and writes nothing
+when a newer save went first. The Error line says which case it is: `retried in N s`, or `GAVE UP after
+10 retries` — then only the next save or the dispose flush is left, and the store needs a person. A
+deletion seal's refusal is not paced; it still waits for the seal's lift.
+
+A shutdown neither waits for a pause nor loses the state with it. When the hub starts shutting down, a
+pending retry is due at once (`PendingOwnSave.RetryFailedSaveNow`). The dispose flush alone would be too
+late for a hub that is still waiting for an answer: a silo stop can dispose the write lanes before that
+hub has finished quiescing. Pinned by
+`AFailedOwnSave_OfANodeThatNeverChangesAgain_StillReachesTheStore`, `AFailedOwnSaveIsRetriedPacedTest` and
+`APendingRetryAtASiloStopTest`.
 
 **A refusal by an in-flight deletion is not a store fault, and is logged at Information.** When the
 write fails with `SubtreeDeletionInFlightException`, the node or a subtree containing it is being
@@ -268,6 +289,26 @@ twice over — its initial `stream.Take(1)` read had *neither* an error nor a co
 `Skip(1).Take(1)` echo watcher had no completion arm — and is closed by the same two seams. An empty
 initial read NACKs `OwnerDisposing` with `the patch was NOT applied` (there the write provably never
 ran).
+
+## "Nothing to change" is not a success after a store refusal (#10282)
+
+When the store refuses a write, the writer hears the refusal, but the owner keeps the refused state in
+memory and every mirror carries it. A writer that then repeated the same change found nothing to change
+and was told **Success**, although no store had ever taken the write. The two places that decide
+"nothing to change" are the writer's own no-write exits (`UpdateRemote`) and the owner's
+`PATCH_MERGE_NOCHANGE`.
+
+`PostCommitFlushRegistry.NoteRefused` now marks the path, at the owner when its flush faults and at the
+writer when the owner answers `Unknown`. While the mark stands, neither place takes its shortcut: the
+patch is committed and flushed like any other, and the store's answer is the writer's answer. The next
+write the store takes removes the mark.
+
+**One gap is known.** The writer's mark lives in the writer's process. A writer in another process that
+never heard a refusal itself, and whose change is already in its mirror because someone else's refused
+write put it there, still finds nothing to change.
+
+`AStoreRefusalOfAnUpdateIsAnsweredTest` pins both places, and
+`AStoreRefusalOfAnUpdateIsAnsweredAcrossSilosTest` pins two processes writing the same node at once.
 
 ## A tool's "landed" is the verdict, never a read-back (#6635)
 

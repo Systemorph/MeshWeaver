@@ -274,6 +274,12 @@ public static class ActivityControlPlaneExtensions
     ///     single RoutingGrain in 14 min, starving unrelated subscriptions). That is the
     ///     exact "resubscribe to recover from a state that shouldn't happen" pattern the
     ///     deleted 2026-06-08 watchdog was. STOP; the orphaned hub idle-disposes.</description></item>
+    ///   <item><description><b>Own hub failed to initialize</b> — the fault IS the failure this
+    ///     watcher's own hub recorded (<see cref="IsOwnHubFailed"/>, hub-owned watchers only). The hub
+    ///     stays FAILED for this activation and its streams replay the failure, so a re-open can only
+    ///     meet it again: once a minute, or once a second where the stream still replays a value
+    ///     before it. STOP, at Warning; the hub has said why at Error
+    ///     (MeshWeaver#10118).</description></item>
     ///   <item><description><b>Everything else</b> — a genuinely transient fault (hub
     ///     hiccup, cross-hub delivery blip, a stalled query provider) where the source must not
     ///     be left unobserved: re-establish with a fresh subscription on a PACED cadence
@@ -427,6 +433,27 @@ public static class ActivityControlPlaneExtensions
             onTransientFault, Delayless(scheduleReEstablish), onPoisonedContent, hub, scheduler: null);
     }
 
+    /// <summary>
+    /// <paramref name="source"/> as a stream that outlives its faults: <see cref="SubscribeHubWatcher{T}"/>
+    /// for a pipeline that keeps STATE behind the source. A fault re-opens only the source, on the same
+    /// cadence and with the same terminal cases; the operators behind it never see the fault. So a
+    /// <c>Take(1)</c> stays spent, a <c>DistinctUntilChanged</c> still knows the state a re-open replays,
+    /// and a pending sample window or retry survives (MeshWeaver#10146). After a terminal case it stays silent.
+    /// </summary>
+    /// <typeparam name="T">Element type produced by the source.</typeparam>
+    /// <param name="hub">The hub that owns the subscription.</param>
+    /// <param name="source">Factory that (re-)opens the source.</param>
+    /// <param name="logger">Optional logger for the fault lines.</param>
+    /// <param name="faultLogContext">Short human-readable name of the subscriber, for fault logs.</param>
+    /// <param name="throughShutdown">True keeps delivering while the hub shuts down, until the subscription
+    /// is disposed. For a subscriber that must see the writes a quiescing hub still accepts.</param>
+    internal static IObservable<T> ReopenAfterFault<T>(
+        IMessageHub hub, Func<IObservable<T>> source, ILogger? logger, string faultLogContext,
+        bool throughShutdown = false)
+        => System.Reactive.Linq.Observable.Create<T>(observer => SubscribeWithReEstablishCore(
+            source, observer.OnNext, hub.Address, logger, faultLogContext,
+            onTransientFault: null, schedule: null, onPoisonedContent: null, hub, scheduler: null, throughShutdown));
+
     private static IDisposable SubscribeWithReEstablishCore<T>(
         Func<IObservable<T>> source,
         Action<T> onNext,
@@ -437,8 +464,11 @@ public static class ActivityControlPlaneExtensions
         Func<TimeSpan, Action, IDisposable>? schedule,
         Action<Exception>? onPoisonedContent,
         IMessageHub? hub,
-        System.Reactive.Concurrency.IScheduler? scheduler)
+        System.Reactive.Concurrency.IScheduler? scheduler,
+        bool throughShutdown = false)
     {
+        // The re-open stands behind the log line that reports the fault.
+        logger = logger.NeverThrowing();
         var serial = new System.Reactive.Disposables.SerialDisposable();
         // 🚨 #991 — the PENDING re-establish must be cancellable, and cancelled by teardown.
         // `Observable.Timer` parks its entry on the process-wide `TimerQueue`, which is a
@@ -481,7 +511,7 @@ public static class ActivityControlPlaneExtensions
         // dispatched on another thread can still arrive; a hub that is shutting down must not run
         // watcher work (a cross-hub read, an own-node write) for it. Dropping it is correct: the
         // fresh activation installs a fresh watcher and observes the current state anew.
-        Action<T> deliver = hub is null
+        Action<T> deliver = hub is null || throughShutdown
             ? onNext
             : x =>
             {
@@ -580,6 +610,19 @@ public static class ActivityControlPlaneExtensions
                             faultLogContext, address);
                         return;
                     }
+                    if (IsOwnHubFailed(ex, hub))
+                    {
+                        // Terminal: our own hub's data context failed to initialize and stays FAILED
+                        // for this activation (Doc/Architecture/HubInitializationFailure). Its streams
+                        // replay that failure to every new subscriber, so a re-open can only meet it
+                        // again. The hub has reported the failure at Error, with its cause.
+                        logger?.LogWarning(
+                            "{Context}: own hub {Address} FAILED to initialize — the watch stops with it, no "
+                            + "re-establish. The next activation installs a fresh watcher; recycle the node "
+                            + "once the cause the hub reported is fixed.",
+                            faultLogContext, address);
+                        return;
+                    }
                     consecutive++;
                     var delay = ReEstablishBackoff(consecutive);
                     if (consecutive >= SustainedOutageReEstablish && !escalated)
@@ -612,7 +655,7 @@ public static class ActivityControlPlaneExtensions
         // 🚨 #3026 — the watcher's lifetime is the hub's TEARDOWN STATE, not its ShutDown phase.
         // ShuttingDown replays, so a hub that is already shutting down stops the watcher right
         // here, before Establish() ever subscribes: installing on a disposing hub is inert.
-        var teardown = hub is null
+        var teardown = hub is null || throughShutdown
             ? System.Reactive.Disposables.Disposable.Empty
             : hub.ShuttingDown.Take(1).Subscribe(
                 _ =>
@@ -656,6 +699,21 @@ public static class ActivityControlPlaneExtensions
     /// <param name="address">The watcher's own hub/node address.</param>
     public static bool IsOwnHubDisposing(Exception? ex, Address address) =>
         FaultClassifier.IsHubDisposalOf(ex, address);
+
+    /// <summary>
+    /// True when <paramref name="ex"/> IS (or wraps) the failure <paramref name="hub"/>'s own data
+    /// context recorded when its initialization failed (<c>DataContext.InitializationError</c>).
+    ///
+    /// <para>By INSTANCE, never by type or text: a failed hub hands that one exception to every stream
+    /// it holds, so any other fault, including another hub's initialization failure, is some other
+    /// source's and may recover. A hub that retires instead of latching (a transient fault, a timed-out
+    /// start of an on-demand hub) records nothing and is recognised by its disposal.</para>
+    /// </summary>
+    /// <param name="ex">The fault to classify.</param>
+    /// <param name="hub">The hub that owns the watcher, or null for a watcher without one.</param>
+    internal static bool IsOwnHubFailed(Exception ex, IMessageHub? hub)
+        => hub?.ServiceProvider.GetService<IWorkspace>()?.DataContext.InitializationError is { } failure
+           && ExceptionChain.Contains(ex, e => ReferenceEquals(e, failure));
 
     /// <summary>
     /// True when <paramref name="ex"/> (or an inner exception) is a

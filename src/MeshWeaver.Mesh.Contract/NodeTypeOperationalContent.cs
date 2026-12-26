@@ -110,6 +110,9 @@ public static class NodeTypeOperationalContent
         "compilationErrorText",
         "compilationDiagnostics",
         "lastCompileStartedAt",
+        // #9425 — when the standing Pending was dispatched. An authored value would make a fresh
+        // dispatch read as abandoned, or hide one that is.
+        "lastCompileDispatchedAt",
         "lastCompileSucceededAt",
         "lastCompiledVersion",
         "lastCompilationActivityPath",
@@ -190,6 +193,10 @@ public static class NodeTypeOperationalContent
         // registry advertises its served bytes at.
         "builtModuleVersion",
         "builtModuleVersionMvid",
+        // #9409 — the source fingerprint of the bytes this mesh compiled, keyed to their MVID.
+        // Operational for the same reason: an authored value would forge the claim consumers adopt on.
+        "builtSourceFingerprint",
+        "builtSourceFingerprintMvid",
         // #6832 — WHY the record is in a delivery hold (the gate's named reason). Operational for
         // the same reason compilationError is: an authored value would claim a hold this mesh
         // never measured, and an authored null would erase the one readable trace of why a

@@ -81,10 +81,16 @@ public sealed class IoPoolSiloTeardown(
     internal static readonly TimeSpan StackCaptureBudget = TimeSpan.FromSeconds(20);
 
     /// <summary>
-    /// How long the stop lets the hub disposals the grains started finish — their dispose flushes
-    /// write through the lanes this stop disposes (MeshWeaver#9543). A flush is one store write, so
-    /// this is far above what an orderly one needs; past it the stop goes on and names the hubs.
-    /// Test seam (<c>InternalsVisibleTo</c>).
+    /// How long the stop waits for accepted writes WITHOUT any of them moving: no hub disposal settled,
+    /// no write lane started or finished a write, and none is executing on the store (MeshWeaver#9543,
+    /// #9684). Past it whatever is left is stuck, and the stop goes on and names it. A write the store is
+    /// executing is not stuck — one statement can take the database longer than this — and is waited for
+    /// up to the cap below.
+    ///
+    /// <para>🚨 <b>The bound of the whole observer is this plus the join budget — 45 s — and does not
+    /// grow.</b> While writes keep moving, or one is executing, the wait may run on, but only into the join's time: up to half
+    /// of it (15 + 15 = 30 s), and the join that follows gets what is left, never less than the other
+    /// half. Test seam (<c>InternalsVisibleTo</c>).</para>
     /// </summary>
     internal TimeSpan DisposalBudget { private get; init; } = TimeSpan.FromSeconds(15);
 
@@ -191,30 +197,88 @@ public sealed class IoPoolSiloTeardown(
         // before this write's turn") and the pending state was lost — about 33,000 refusals a day on
         // the control instance, one burst per pod stop. Let the tracked disposals settle, bounded,
         // while the lanes and pools are still alive; only then cancel and join.
-        return registry.WhenTrackedDisposalsSettled(DisposalBudget)
-            .Do(stillRunning =>
+        //
+        // 🚨 AND THE LANES' OWN QUEUES (MeshWeaver#9684), for as long as they MOVE: one partition's hubs
+        // flush one at a time through one lane, so a flat bound refused the tail of a long queue while the
+        // store was still taking it.
+        var stopping = System.Diagnostics.Stopwatch.StartNew();
+        var total = DisposalBudget + budget;
+        return registry.WhenAcceptedWritesSettled(DisposalBudget, DisposalBudget + budget / 2)
+            .Do(left =>
             {
-                if (stillRunning.Count > 0)
+                if (left.StillRunning.Count > 0)
                     logger.LogError(
-                        "IoPoolSiloTeardown: {Count} hub disposal(s) did not finish within {Budget} — their "
+                        "IoPoolSiloTeardown: {Count} hub disposal(s) did not finish within {Waited} — their "
                         + "dispose flush is refused by the lane disposal that follows and its pending state is "
-                        + "NOT saved: {Owners}",
-                        stillRunning.Count, DisposalBudget,
-                        string.Join(", ", stillRunning.Take(20)) + (stillRunning.Count > 20 ? ", …" : ""));
+                        + "NOT saved: {Owners}. Lanes holding writes: {LaneCount}. Pools: {Pools}",
+                        left.StillRunning.Count, left.Waited,
+                        string.Join(", ", left.StillRunning.Take(20)) + (left.StillRunning.Count > 20 ? ", …" : ""),
+                        left.HeldLanes.Count, Pools());
+                if (left.HeldLanes.Count > 0)
+                    logger.LogError(
+                        "IoPoolSiloTeardown: {Writes} accepted write(s) had not run after {Waited} — the lane "
+                        + "disposal that follows refuses the queued ones and they are NOT saved, and cancels the "
+                        + "executing ones, which are saved only if the store committed them first: {Lanes}. "
+                        + "Paths: {Paths}. Pools: {Pools}",
+                        left.HeldLanes.Sum(lane => Running(lane) + lane.Waiting), left.Waited,
+                        string.Join(", ", left.HeldLanes.Take(20).Select(Describe))
+                        + (left.HeldLanes.Count > 20 ? ", …" : ""),
+                        // What to look at afterwards: nothing else holds these states (#9684).
+                        left.HeldPaths.Count == 0
+                            ? "(not named by their callers)"
+                            : string.Join(", ", left.HeldPaths.Take(50)) + (left.HeldPaths.Count > 50 ? ", …" : ""),
+                        Pools());
+
+                static int Running(SerialWriteLaneReading lane) => lane.InFlight + lane.WaitingForSlot;
+
+                // WHY a lane still holds writes (MeshWeaver#9543): its write is executing on the store, or
+                // it has its turn but no pool slot — the pools' readings then say which one is full. Lanes
+                // that hold nothing while hubs are still running mean the hubs wait for something else.
+                static string Describe(SerialWriteLaneReading lane) =>
+                    $"{lane.Name} ({lane.InFlight} executing{(lane.HeadIsDelete ? " (a delete)" : "")}, "
+                    + $"{lane.WaitingForSlot} waiting for a pool slot, {lane.Waiting} queued)";
+
+                string Pools() => string.Join(", ", registry.Snapshot()
+                    .Where(pool => pool.InFlight > 0 || pool.Waiting > 0)
+                    .Select(pool => $"{pool.Name} ({pool.InFlight} of {pool.MaxConcurrency} in use, {pool.Waiting} waiting)")
+                    .DefaultIfEmpty("all idle"));
+            })
+            // 🚨 Whatever went wrong above, the disposal below still runs (MeshWeaver#10030): a fault here
+            // used to skip it, leaving every lane and pool live under a released silo. The wait itself only
+            // reads counters; what can throw is the REPORT — an ILogger rethrows its providers' failures.
+            .Catch<IoPoolRegistry.StopSettlement, Exception>(ex =>
+            {
+                try
+                {
+                    logger.LogError(ex,
+                        "IoPoolSiloTeardown: waiting for the accepted writes, or reporting what was left of them, "
+                        + "failed — writes may have been given up without being named; the stop goes on");
+                }
+                catch (Exception logFailure)
+                {
+                    // The logger is what failed. The container's own output is the last channel left.
+                    Console.Error.WriteLine(
+                        $"IoPoolSiloTeardown: the stop goes on after {ex}; logging that failed too: {logFailure}");
+                }
+                return Observable.Return(new IoPoolRegistry.StopSettlement([], [], stopping.Elapsed));
             })
             .SelectMany(_ =>
             {
+                // What the wait above took beyond its own budget comes off the join, so the two together
+                // stay inside the bound they always had.
+                var remaining = total - stopping.Elapsed;
+                var join = remaining < budget ? remaining : budget;
                 // Dispose CANCELS every leaf and RETURNS — a live change-feed leaf never completes on
                 // its own, so a wait-without-cancel would burn the budget and then release over live
                 // work. It does not join; Disposed is what completes once the last leaf has unwound.
                 registry.Dispose();
                 return registry.Disposed
-                    .Timeout(budget)
+                    .Timeout(join)
                     // A timeout means a leaf never unwound. Report it as a failed join rather than
                     // faulting: shutdown must continue, and the log below is the only attribution a
                     // later SIGSEGV gets.
-                    .Select(_ => true)
-                    .Catch<bool, Exception>(_ => Observable.Return(false));
+                    .Select(_ => (Joined: true, Join: join))
+                    .Catch<(bool Joined, TimeSpan Join), Exception>(_ => Observable.Return((Joined: false, Join: join)));
             })
             .Do(_ =>
             {
@@ -227,7 +291,7 @@ public sealed class IoPoolSiloTeardown(
                         + "closed — nothing waited for their dispose flush, which may have been refused",
                         late);
             })
-            .SelectMany(joined => Report(joined, registry, budget))
+            .SelectMany(end => Report(end.Joined, registry, end.Join))
             .FirstAsync()
             .ObserveCompletion(
                 ex => logger.LogError(ex,

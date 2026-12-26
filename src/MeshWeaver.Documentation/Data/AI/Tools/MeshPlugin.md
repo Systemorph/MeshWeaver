@@ -277,6 +277,18 @@ The node's `path` is derived as `{namespace}/{id}`, or simply `{id}` for root-le
   - **Copy a real node as a form template.** Before creating instances of a type you have not written before, `Get` one existing node of that type and mirror its `content` structure — exact field names, reference-field shapes, and any `$type` — rather than guessing from the schema alone.
   - **Read back after a batch.** After creating a batch, `Get` one node per type and confirm the `$type`, the reference fields, and the value fields actually persisted. (Do **not** verify through `Search` immediately — the index is eventually consistent and can return zero right after a write; `Get` the exact path instead.)
 
+### Links on a Markdown page are checked
+
+`Create`, `Update`, `Patch` and `EditContent` look at every mesh link a Markdown page gains and name those that lead nowhere the writer can open: a node, content file or area that is not there.
+
+```
+Created: ACME/Sources
+Warning: 1 link on this page leads nowhere you can open:
+- @/ACME/content/_Documents/Contract.pdf (/ACME/content/_Documents/Contract.pdf)
+```
+
+The page **is saved**; the answer still starts with `Created:`, `Updated:`, `Patched:` or `Edited:`. Replace the link with a path that a tool returned and that `Get` resolves, never with one composed from a file name. A link to a page you are about to create is reported too: create it. A check that reaches no verdict in time reports nothing, and links that were already on the page are not reported again by `Patch` and `EditContent`.
+
 ### Discovering the content schema
 
 Before creating a node, check what `content` fields the target type expects:

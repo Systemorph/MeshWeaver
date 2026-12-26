@@ -683,7 +683,7 @@ public static class DataExtensions
         {
             var age = DescribeHold(heldFor);
             var logger = hub.ServiceProvider.GetService<ILoggerFactory>()
-                ?.CreateLogger(typeof(DataExtensions).FullName!);
+                ?.CreateLogger(typeof(DataExtensions).FullName!).NeverThrowing();
             var messageType = request.Message.GetType().Name;
             switch (cause)
             {
@@ -861,7 +861,7 @@ public static class DataExtensions
         {
             var age = DescribeHold(heldFor);
             var logger = hub.ServiceProvider.GetService<ILoggerFactory>()
-                ?.CreateLogger(typeof(DataExtensions).FullName!);
+                ?.CreateLogger(typeof(DataExtensions).FullName!).NeverThrowing();
             // 🚨 Level is TYPED, deliberately. A StreamEndedEvent to a subscriber whose stream is
             // already gone is a semantic NO-OP — its entire meaning is "nothing more comes", which
             // a departed subscriber knows by definition — and every recycled activity produced one
@@ -2854,6 +2854,7 @@ public static class DataExtensions
         // The writes on this store that are waiting for it to load, in arrival order (#6594).
         // Resolved on the handler's turn for the same reason as the two services above.
         var coldLane = hub.ServiceProvider.GetRequiredService<ColdStoreWriteLanes>().For(primary);
+        var postCommitFlush = hub.ServiceProvider.GetService<IPostCommitFlush>();
         // The stream reads of this node are answered from (HandleGetDataRequest). Resolved on the
         // handler's turn like the services above; null when the reference is not typed for T.
         ISynchronizationStream<T>? readStream = null;
@@ -3300,7 +3301,11 @@ public static class DataExtensions
                     // 🚨 #648 invariant: a merge that REFUSED keys and changed nothing must NOT
                     // ack Success — the caller's write provably did not land. NACK with Conflict
                     // so the caller re-reads and re-applies instead of believing the lie.
-                    if (System.Text.Json.Nodes.JsonNode.DeepEquals(preMergeNode, currentNode))
+                    // 🚨 #10282: nor may it ack Success while the store REFUSED the live state — memory
+                    // already holds what the writer asks for, the store does not. Such a patch commits
+                    // like any other, so its flush asks the store again and the writer hears the answer.
+                    if (System.Text.Json.Nodes.JsonNode.DeepEquals(preMergeNode, currentNode)
+                        && (refusedKeys > 0 || postCommitFlush?.WasRefused(liveEntity) != true))
                     {
                         hub.NoteRequestStage(request.Id, $"PATCH_MERGE_NOCHANGE refused={refusedKeys}");
                         // Nothing commits, so nothing is flushed for a deletion to wait on.

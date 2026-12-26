@@ -45,7 +45,7 @@ every instance leaves, not a second inventory.
   addresses, bearer/basic credentials, JWTs, known token prefixes, query-string and `key=value`
   secrets and URL user info — on the sender before it leaves, and again on the registry.
 - **No log lines.** A signature is a logger category, an event id, the message TEMPLATE (the
-  `{OriginalFormat}` of the structured log call — placeholders, no values), the exception TYPE and the
+  `{OriginalFormat}` of the structured log call — placeholders, no values; two exceptions below), the exception TYPE and the
   first application FRAME (`Type.Method`, no arguments, no file, no line), with a count and first/last
   seen. There is no field for a formatted message, a stack trace or a sample, so a digest cannot leak
   what a line might carry. A record logged WITHOUT a template (`LogError($"…")`, a pre-formatted
@@ -64,6 +64,33 @@ every instance leaves, not a second inventory.
   filters it again and files it on the submission: in the message's Exception line as
   ``(SQLSTATE `53200`)`` and in its context as `exceptionCode=53200`. A submission without a code reads
   as before.
+- **A router-traffic report names its message type and role, and nothing else of itself.** In the two
+  `ROUTER_TRAFFIC` templates ([Router Traffic Detection](/Doc/Architecture/RouterTrafficDetection)) the
+  `{MessageType}` and `{Role}` placeholders are replaced by those two NAMES, for example
+  `ROUTER_TRAFFIC ORIGIN: SubscribeRequest was POSTED with the mesh hub as sender (sender: {Sender}, …`,
+  so two call sites that post different types are two signatures (MeshWeaver#10150). The names do not come
+  from the logged values: a NACK's `{MessageType}` value holds two addresses and a failure reason. The
+  detector states them in the record's event name (`RouterTrafficReport`), built from CLR types, and the
+  sender accepts only a known role and plain type identifiers. A NACK reads
+  `DeliveryFailure/<failed type>`; the failed type of a packaged message is named only when the hub's type
+  registry knows it. No address, id, path or payload has a form that passes. Every template not named in this list
+  keeps its placeholders and the signature it always had.
+  🚨 **An instance on a build with this change reports router traffic under NEW signatures.** An issue or
+  submission filed before it carries the old shared signature, which goes silent on that instance when it
+  updates, whether or not anything was fixed. Read the new signatures, by message type and role, before
+  closing one.
+- **A resilience record names its pipeline, and nothing else of itself.** Polly logs every caller of the
+  process under one category and one template, and a timeout event carries no exception and no frame, so the
+  digest said that *a* pipeline had timed out and not which (MeshWeaver#8990). In a record of category
+  `Polly` the `{EventName}`, `{PipelineName}`, `{PipelineInstance}` and `{StrategyName}` placeholders are
+  replaced by their values, for example
+  `Resilience event occurred. EventName: 'OnTimeout', Source: '-standard/deployment-report/Standard-TotalRequestTimeout', …`.
+  These are identifiers fixed in code: the instance is the name the HTTP client was registered under. A value
+  is accepted only as letters, digits, `-` and `_`, starting with a letter, at most 80 long; a host, an
+  address, a path, an e-mail, a GUID or a sentence stays a placeholder (`ResilienceReport`). 🚨 So never build an HTTP
+  client's name from data: a bare word passes that shape. The operation key and the result are never read.
+  Each pipeline and strategy is a signature of its own, and a signature filed before this change goes silent
+  when the instance updates, whether or not anything was fixed.
 - **No package names** in the summary — a count and a digest.
 - **Nothing from an instance that opted out** (below), and nothing from an instance that is not
   registered: an unregistered mesh has no key, so it has no channel.
@@ -99,6 +126,14 @@ every instance leaves, not a second inventory.
   template, would fold every such alarm into one item that names neither. The line still reaches the
   log pipeline, and every other Error of that category is still collected.
 
+**The signature on the log line.** `Telemetry:ErrorReports:PrintSignature=true` (off by default) ends the first line
+of every collected record's console message with its signature: `… failed [sig 0123456789abcdef]`. A log watch
+that reads the line then holds the same key as the registry, and one fault reported by both can end in one issue. The
+line and the digest compute it in one place (`ErrorRecordIdentity`), so they agree for every record. The host's `simple`
+console formatter keeps its name and layout; a record the digest skips is printed unchanged, and other formatters are not
+touched. Turn it on only after the log watcher and the portal that files its incidents know the suffix: an older reader
+takes it for message text, and its fingerprints change.
+
 Both are presented with the same credential the instance pulls bundles with, so the registry files
 everything under the instance it **authenticated**, never one the body claims — exactly as the
 consumer inventory does.
@@ -121,6 +156,17 @@ The report is one `Critical` signature per exception type, *"A process of this i
 clean shutdown (build …)"*, with the exception type when the process could still write it, the build that
 died, the count, and the first and last time. It carries no message, stack, log line or dump, and no dump
 is opened. When no exception was recorded, the time is the start of the next process: an upper bound.
+
+**An end at the memory limit says so** ([#10025](https://github.com/Systemorph/MeshWeaver/issues/10025)). The
+kernel kills a container that goes over its limit without telling the process, and the container that replaces
+it has a new control group, so nothing inside can read afterwards that it happened. An armed process therefore
+reads its container's own accounting every two seconds and records when it is at the limit (90 % or more, not
+counting file cache the kernel takes back by itself) and when it no longer is. An end without an exception
+whose last reading was at the limit is reported as *"A process of this instance ended without a clean shutdown,
+while its container was at its memory limit (build …)"*, a signature of its own. The report states that fact and
+no size. It is a strong sign, not proof: the proof is the container's last termination reason, which the
+control instance reads (`NodeEvents`). A process that goes from below the mark to over the limit between two
+readings keeps the plain text. Off Linux, or without a limit, nothing is read.
 
 **A crash loop is one signature with a count.** The count lives in the record, not in the process, and is
 carried from boot to boot until a registry accepts it. The build is in the text but not in the signature,

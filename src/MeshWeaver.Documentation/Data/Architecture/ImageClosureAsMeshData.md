@@ -40,6 +40,22 @@ create-if-missing race).
 `image-closure-record`: a control-side outage can never stop an image from shipping. It is still red,
 by name, whenever the record was not accepted verified — never green-by-skip.
 
+**A busy receiver is asked again; a refusal is not.** The inbox answers 503 while the control
+instance's store is busy, and the write it gave up on may still land. The job used to take that single
+answer as final. Of the first five such reds (2026-12-21 to 2026-12-25), the four 503s left their image
+without a record, because no later run delivers it: the CD reconciler re-attempts images, not records,
+and the next build has another digest. The job therefore repeats the POST on 502, 503, 504 and on a
+connection that gave no complete, verified answer: seven attempts, waiting 15 s to 225 s between them,
+10.5 minutes in all. Repeating is safe because the record is keyed by the digest and the ingest replaces
+it whole. A 401, 404, 413 or 500 is red at the first answer. The step is executed against a stub `curl`
+by `.github/scripts/test-cd-steps.py`.
+
+**When the job is still red, re-run it.** `gh run rerun <run> --failed` posts the same artifact, which is
+kept for 30 days. The `ci-failure` issue closes itself when a later run publishes images, and that does
+**not** prove this record exists: read `Admin/ImageClosures/memex-portal-ai-<digest>`. A missing record
+matters to [Fleet Registry Retention](../FleetRegistryRetention): a record is one of the references that
+keep an image from being a cleanup candidate.
+
 **Armed only where it can verify.** The ingest is registered on every portal
 (`MemexConfiguration` → `AddImageClosures()`) and arms only where `WebhookInbox:Targets` lists
 `Admin/ImageClosures` **with** a `SecretConfigKey`. A target allowlisted without one is refused at

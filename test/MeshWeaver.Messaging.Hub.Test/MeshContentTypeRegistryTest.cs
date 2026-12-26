@@ -191,7 +191,9 @@ public class MeshContentTypeRegistryTest
     }
 
     /// <summary>The collision is reported once, naming both declarations — the only place it is
-    /// visible, and what an operator needs in order to rename one of the two records.</summary>
+    /// visible. The line must not send the reader off to rename a record: a node's content resolves by
+    /// its NodeType (<see cref="TryRecoverForNodeType_ResolvesBothClaimantsOfAContestedName"/>), and a
+    /// rename would orphan every stored node that carries the old name.</summary>
     [Fact(Timeout = 30000)]
     public void TheCollisionIsReportedOnce_NamingBothDeclarations()
     {
@@ -205,7 +207,9 @@ public class MeshContentTypeRegistryTest
         logger.Warnings.Should().ContainSingle().Which
             .Should().Contain("Currency")
             .And.Contain("Ifrs17_Currency")
-            .And.Contain("ClaimsDeepfield_Currency");
+            .And.Contain("ClaimsDeepfield_Currency")
+            .And.Contain("nothing has to be renamed")
+            .And.NotContain("Rename one");
     }
 
     /// <summary>

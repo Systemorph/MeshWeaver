@@ -127,8 +127,8 @@ public record VirtualDataSource(object Id, IWorkspace Workspace)
                 // 🚨 #3155 — Defer, so every re-subscribe re-ASKS the type source for its chain
                 // rather than re-attaching to the one that faulted. Paired with the eviction in the
                 // fault arm below, that is what makes the rebuild real: the cached chain is
-                // Replay(1).RefCount(), whose subject latches OnError, so a re-subscribe without
-                // the eviction replays the same fault for ever.
+                // shared with ShareLatest, which latches OnError, so a re-subscribe without the
+                // eviction replays the same fault for ever.
                 Observable.Defer(typeSource.GetStreamUpdates)
                     .RetryWhen(faults => faults
                         .Select((error, i) => (Error: error, Attempt: i + 1))
@@ -149,7 +149,12 @@ public record VirtualDataSource(object Id, IWorkspace Workspace)
                             // builds a fresh one instead of replaying this fault.
                             typeSource.EvictCachedStream();
                             return Observable.Timer(delay, ProviderRetryScheduler);
-                        }))
+                        })
+                        // A hub that recorded an initialization failure stays FAILED for the life of
+                        // this activation, whatever the provider answers from here on (#8551). Asked
+                        // when the rebuild is DUE, not when the provider faults: the fault that fails
+                        // the hub arrives here before the hub has recorded it.
+                        .TakeWhile(_ => !StopsWithFailedHub(typeSource.CollectionName)))
                     .Subscribe(instances =>
                     {
                         // Skip the first emission since it's handled by initialization
@@ -219,6 +224,22 @@ public record VirtualDataSource(object Id, IWorkspace Workspace)
 
         return stream;
     }
+
+    /// <summary>
+    /// True when this source's own hub failed to initialize, so rebuilding a provider can change
+    /// nothing before the next activation. Says so once, at Warning: the hub has already reported the
+    /// failure with its cause at Error. Every other fault keeps being retried.
+    /// </summary>
+    private bool StopsWithFailedHub(string collection)
+    {
+        if (Workspace.DataContext.InitializationError is null)
+            return false;
+        Logger.LogWarning(
+            "Virtual data source {DataSource}: the provider for collection '{Collection}' is not rebuilt, "
+            + "because hub {Address} failed to initialize and stays FAILED until it is recycled.",
+            Id, collection, Workspace.Hub.Address);
+        return true;
+    }
 }
 
 /// <summary>
@@ -242,7 +263,7 @@ public abstract record VirtualTypeSource : TypeSource<VirtualTypeSource>
     /// the configured provider.
     ///
     /// <para>🚨 <b>Without this a retry is inert — issue #3155.</b> The cached chain is
-    /// <c>Replay(1).RefCount()</c>, and a <c>ReplaySubject</c> that has seen <c>OnError</c> LATCHES
+    /// shared with <c>ShareLatest</c>, and a shared stream that has seen <c>OnError</c> LATCHES
     /// it: every later subscriber gets the same fault replayed immediately, for the lifetime of the
     /// object. So re-subscribing to a faulted provider is recovery inside the failed component —
     /// it would spin at whatever rate the retry allows and never recover. The corpse has to be
@@ -281,10 +302,18 @@ public record VirtualTypeSource<T>(
     /// <returns>A hot, replay-1 observable of the typed instances.</returns>
     public IObservable<IEnumerable<T>> StreamUpdates()
     {
-        return cachedStream ??= StreamProvider(Workspace)
+        if (Volatile.Read(ref cachedStream) is { } existing)
+            return existing;
+        // ShareLatest, not Replay(1).RefCount(): at a start the initialization takes one value and can
+        // leave just as the data source attaches for good (MeshWeaver#10223).
+        var shared = StreamProvider(Workspace)
             .DistinctUntilChanged()
-            .Replay(1)
-            .RefCount();
+            .ShareLatest();
+        // The hub's initialization and the data source ask at the same time: both get ONE chain. The
+        // call to StreamProvider above runs without a lock, because it is foreign code; if two callers
+        // each build a chain, the one that lost is dropped without ever being subscribed. ShareLatest
+        // subscribes to the provider's stream and releases it outside its lock too.
+        return Interlocked.CompareExchange(ref cachedStream, shared, null) ?? shared;
     }
 
     /// <summary>Returns <see cref="StreamUpdates"/> projected to untyped objects for the base contract.</summary>
@@ -295,7 +324,7 @@ public record VirtualTypeSource<T>(
     }
 
     /// <inheritdoc />
-    public override void EvictCachedStream() => cachedStream = null;
+    public override void EvictCachedStream() => Volatile.Write(ref cachedStream, null);
 
     /// <summary>
     /// Pure observable composition over the type's stream provider — no <c>await</c>,

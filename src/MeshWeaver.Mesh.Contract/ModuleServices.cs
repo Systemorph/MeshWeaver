@@ -508,7 +508,8 @@ public sealed class ModuleServices : IDisposable
                 services, root,
                 type => context is not null && IsOwned(type, context),
                 Prefix.Where(d => d.ServiceType.IsGenericTypeDefinition),
-                type => contexts is null ? NoneElsewhere : ElsewhereSeenFrom(contexts, name, type, null, stage));
+                type => contexts is null ? NoneElsewhere : ElsewhereSeenFrom(contexts, name, type, null, stage),
+                contexts is null ? null : (module, index, caller) => contexts.ResolveModuleServiceSeenFrom(module, index, stage, caller));
         }
     }
 

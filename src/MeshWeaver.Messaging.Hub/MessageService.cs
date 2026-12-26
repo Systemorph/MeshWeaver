@@ -1836,6 +1836,7 @@ public class MessageService : IMessageService
         }
         finally
         {
+            HubTurn.Leave();
             tracked?.Dispose();
             Interlocked.Decrement(ref drainsInFlight);
         }
@@ -1931,6 +1932,8 @@ public class MessageService : IMessageService
                 queued = mainQueue.Dequeue();
             }
             var turn = queued.Run;
+            // Work this turn starts can name its message; see HubTurn. The next turn overwrites it.
+            HubTurn.Enter(queued.Delivery);
             // The DEQUEUE stamp. Incremented here rather than at handler completion so a turn that
             // never reaches a handler still moves it — that gap is what makes a pump that never
             // started indistinguishable from one wedged in a handler when only turnsCompleted is
@@ -2120,13 +2123,26 @@ public class MessageService : IMessageService
 
         if (isOnTarget)
         {
+            // 🚨 A delivery the routing above has already TAKEN is finished on this hub
+            // (MeshWeaver#10132). A route may take a delivery addressed to the hub itself: a data
+            // hub hands every stream frame to the `sync/{id}` sub-hub of its mirror and returns
+            // Forwarded. The gate parked a copy of it here as well. The copy had no work left to
+            // do, but it counted against MaxDeferredMessages and armed its own deadline, so a
+            // starting hub with enough inbound frames logged GATE-STUCK and refused real requests.
+            var takenByRoute = delivery.State != MessageDeliveryState.Submitted;
+            if (takenByRoute && !gates.IsEmpty)
+                return Observable.Return(ReportRoutingFailure(delivery, fate));
+
             // Check if we need to defer this message - must check inside lock to avoid race with OpenGate
-            bool shouldDefer = !gates.IsEmpty;
-            // Set by the two bypasses below. Those deliveries are exempt from gate ORDERING by
+            bool shouldDefer = !takenByRoute && !gates.IsEmpty;
+            // Set for a delivery a route has taken, and by the two bypasses below. The bypassed
+            // deliveries are exempt from gate ORDERING by
             // design (deferring them deadlocks the hub), so the arrival-order barrier at the end
             // of this block must exempt them too — re-queueing a ShutdownRequest behind a backlog
             // would reintroduce exactly the teardown hang the bypass exists to prevent.
-            bool bypassesGate = false;
+            // A delivery a route has taken is exempt too: the barrier re-enters NotifyAsync with
+            // the delivery as received, which would route it a second time.
+            bool bypassesGate = takenByRoute;
             MessageTrace.Write($"hub={Address} msg={name} id={delivery.Id} onTarget gates.IsEmpty={gates.IsEmpty} shouldDefer={shouldDefer}");
             if (shouldDefer)
             {
@@ -2244,12 +2260,19 @@ public class MessageService : IMessageService
                             if (deferredDepth >= MaxDeferredMessages)
                             {
                                 if (Interlocked.Exchange(ref _deferralOverflowLogged, 1) == 0)
+                                {
                                     logger.LogError(
                                         "GATE-STUCK in hub {Address}: {Depth} messages deferred behind gates [{Gates}] past "
                                         + "the {Cap} cap — the gate is not opening (a dependency's [Initialize] never fired, "
                                         + "e.g. a client sync/cache hub). Dropping overflow deferrals to bound memory and keep "
                                         + "the action block draining. Find and fix why the gate never opens.",
                                         Address, deferredDepth, string.Join(",", gates.Keys), MaxDeferredMessages);
+                                    // WHAT is parked, once per episode (MeshWeaver#10132): the line
+                                    // above names the hub and its gates, never the traffic.
+                                    logger.LogWarning(
+                                        "Deferred backlog of hub {Address} by message type and sender type: {Backlog}",
+                                        Address, DescribeDeferredBacklog());
+                                }
                                 MessageTrace.Write($"hub={Address} msg={name} id={delivery.Id} DROPPED_GATE_STUCK depth={deferredDepth}");
                                 fate?.Add($"DROPPED_GATE_STUCK depth={deferredDepth}", Address);
                                 // 🚨 ANSWER A SENDER THAT IS WAITING (MeshWeaver#1174). Bounding
@@ -2480,6 +2503,22 @@ public class MessageService : IMessageService
             + "restored by an initialization gate opening mid-turn",
             delivery.Message?.GetType().Name, delivery.Id, Address, position);
         return true;
+    }
+
+    /// <summary>
+    /// The deferred backlog counted by message type and sender address type, largest group first.
+    /// Address types only, never full addresses or payloads.
+    /// </summary>
+    private string DescribeDeferredBacklog()
+    {
+        IMessageDelivery[] parked;
+        lock (turnGate)
+            parked = deferredQueue.Select(turn => turn.Delivery).ToArray();
+        return string.Join(", ", parked
+            .GroupBy(delivery => (Message: GetMessageType(delivery), Sender: delivery.Sender?.Type ?? "unknown"))
+            .OrderByDescending(group => group.Count())
+            .Take(10)
+            .Select(group => $"{group.Count()}x {group.Key.Message} from {group.Key.Sender}"));
     }
 
     /// <summary>

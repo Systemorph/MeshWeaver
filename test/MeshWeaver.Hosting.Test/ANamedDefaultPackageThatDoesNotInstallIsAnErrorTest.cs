@@ -222,6 +222,94 @@ public class ANamedDefaultPackageThatDoesNotInstallIsAnErrorTest
             .Should().Be(1, "the refusal is still said for the source that lists it");
     }
 
+    /// <summary>
+    /// MeshWeaver#9182: the catalog keeps ONE listing per id, the first source's. An entry naming the same id
+    /// from a later source is carried by its registry, so "the listing does not carry that package" was a false
+    /// cause. The error names the source that won, which is what the person has to change.
+    /// </summary>
+    [Fact]
+    public void AnEntryShadowedByAnEarlierSource_IsAnErrorNamingThatSource_NotAMissingPackage()
+    {
+        var logger = new RecordingLogger();
+        var second = new PluginGrantEntry { Source = "Second", PackageId = "Hosting" };
+        var catalog = new[] { Listed("Hosting") };
+
+        var reported = InstanceAutoRegistrationService.ReportUnselectedOperatorEntries(
+            logger, [second], [second], catalog, [Source, "Second"], selectedCount: 0, listingComplete: true,
+            listed: [.. catalog, Listed("Hosting") with { Source = "Second" }]);
+
+        reported.Should().Equal([second]);
+        var error = logger.Entries.Single(e => e.Level == LogLevel.Error);
+        error.Template.Should().Be(InstanceAutoRegistrationService.NamedEntryShadowedTemplate);
+        error.Message.Should().Contain("Second/Hosting").And.Contain("source Plugins lists the same id first");
+    }
+
+    /// <summary>
+    /// MeshWeaver#10071: the entry's own source lists the package as REFUSED while an earlier source's row won
+    /// the id. The registry did answer for the named package, so the error is the refusal, not "not listed".
+    /// </summary>
+    [Fact]
+    public void AnEntryItsOwnSourceRefuses_WhileAnEarlierSourceWinsTheId_IsTheRefusalError()
+    {
+        var logger = new RecordingLogger();
+        var second = new PluginGrantEntry { Source = "Second", PackageId = "Hosting" };
+        var catalog = new[] { Listed("Hosting") };
+
+        var reported = InstanceAutoRegistrationService.ReportUnselectedOperatorEntries(
+            logger, [second], [second], catalog, [Source, "Second"], selectedCount: 0, listingComplete: true,
+            listed: [.. catalog, Refused("Hosting", "enterprise", "free") with { Source = "Second" }]);
+
+        reported.Should().Equal([second]);
+        var error = logger.Entries.Single(e => e.Level == LogLevel.Error);
+        error.Template.Should().Be(InstanceAutoRegistrationService.NamedEntryRefusedButOfferedElsewhereTemplate);
+        error.Message.Should().Contain("Second/Hosting").And.Contain("needs plan tier enterprise")
+            .And.Contain("Source Plugins lists the same id first");
+    }
+
+    /// <summary>
+    /// MeshWeaver#10071: the row that won the id is itself REFUSED. "Name the package from that source" would
+    /// send the person into the refusal, so the error names the refusal and the order of the sources instead.
+    /// </summary>
+    [Fact]
+    public void AnEntryShadowedByARefusedRow_IsAnErrorNamingThatRefusal_NotTheAdviceToNameIt()
+    {
+        var logger = new RecordingLogger();
+        var second = new PluginGrantEntry { Source = "Second", PackageId = "Hosting" };
+        var catalog = new[] { Refused("Hosting", "enterprise", "free") };
+
+        var reported = InstanceAutoRegistrationService.ReportUnselectedOperatorEntries(
+            logger, [second], [second], catalog, [Source, "Second"], selectedCount: 0, listingComplete: true,
+            listed: [.. catalog, Listed("Hosting") with { Source = "Second" }]);
+
+        reported.Should().Equal([second]);
+        var error = logger.Entries.Single(e => e.Level == LogLevel.Error);
+        error.Message.Should().Contain("Second/Hosting").And.Contain("source Plugins lists the same id first")
+            .And.Contain("needs plan tier enterprise").And.Contain("on free");
+        error.Message.Should().NotContain("Name the package from that source");
+    }
+
+    /// <summary>
+    /// MeshWeaver#9182: a source that answered and listed NOTHING of its own says something about the grant, not
+    /// about one package. It has its own template, because telemetry carries the template and masks the values.
+    /// </summary>
+    [Fact]
+    public void AnEntryWhoseSourceAnsweredWithNothing_IsAnErrorNamingTheGrant()
+    {
+        var logger = new RecordingLogger();
+        var other = new PluginGrantEntry { Source = "Second", PackageId = "Billing" };
+        var catalog = new[] { Listed("Store") };
+
+        InstanceAutoRegistrationService.ReportUnselectedOperatorEntries(
+            logger, [other, Entry("Hosting")], [other, Entry("Hosting")], catalog, [Source, "Second"],
+            selectedCount: 1, listingComplete: true, listed: catalog);
+
+        var errors = logger.Entries.Where(e => e.Level == LogLevel.Error).ToList();
+        errors.Select(e => e.Template).Should().Equal(
+            [InstanceAutoRegistrationService.NamedEntrySourceListsNothingTemplate, InstanceAutoRegistrationService.NamedEntryNotListedTemplate],
+            "a source that lists other packages keeps the missing-package error");
+        errors[0].Message.Should().Contain("Second/Billing");
+    }
+
     /// <summary>Captures each record's level, formatted text and structured TEMPLATE — the
     /// template is what the error digest carries to triage, so it is asserted too.</summary>
     private sealed class RecordingLogger : ILogger

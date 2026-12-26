@@ -308,8 +308,8 @@ it, which is the whole shelf contract.
 
 All three propose on the landing service's cap-1 IO pool, so a proposal never observes a landing
 halfway through. The two CONSUMER lanes propose through `ModuleDependencyFloor.ProposeChecked` →
-`ModuleLandingService.ProposeCheckedModuleSet(installed)`, which refuses a set whose declared
-dependency floors are not met (next section); the registry's publish endpoint keeps the unchecked
+`ModuleLandingService.ProposeCheckedModuleSet(installed)`, which holds back what an unmet
+dependency floor concerns (next section); the registry's publish endpoint keeps the unchecked
 `ProposeModuleSet()`, because its shelf is a warehouse filled one CI upload at a time, in no
 dependency order, and the bytes it carries are judged by each consumer's own wave. Idempotent: a wave that landed nothing derives
 the set that is already proposed and writes nothing — which matters because the reconcile runs at
@@ -335,50 +335,121 @@ inconsistent. (The AI entry there was also mislabelled `1.20.1`, which is the ot
 and is fixed where the label is made: [Modules](/Doc/Architecture/Modules) → "A module's bytes
 carry ONE version label".)
 
-**The rule: a consumer's wave does not propose a set in which an installed package's declared
-requirement is not met by the version of the dependency's module that the set would load.**
-`ModuleDependencyFloor.Unmet(installed, landed)` pairs every install record's `requires` with the
-dependency's landed, enabled, versioned activation entry (through the dependency's install record's
-`module`, else the entry's `<source>/<package>` path) and keeps every pair outside its range. If
-any remain, `ProposeCheckedModuleSet` logs one Error per pair — *"'Hosting' 1.55.3 requires
-AI@^1.20.0, but this set loads 'MeshWeaver.AI' (package 'AI') at 1.19.4, which does not satisfy
-it"* — writes NO set record and faults; both callers already answer a fault by leaving the mesh on
-the set it runs. The first wave that lands a satisfying dependency proposes.
+**The rule (#9295): a package whose requirement is not met holds back itself and what depends on it.
+Everything unrelated in the wave is proposed.** `ModuleDependencyFloor.Unmet(installed, landed)` pairs
+every install record's `requires` with the dependency's landed, enabled, versioned activation entry
+(through the dependency's install record's `module`, else the entry's `<source>/<package>` path) and
+keeps every pair outside its range. `ModuleSetPlan` then decides what stays, by three rules applied
+until nothing changes any more:
 
-🚨 **A standing refusal is logged ONCE per change (MeshWeaver#6192, 2026-12-19).** A replica held on
-an older platform refuses every wave until it rolls, and the Error on every wave was at least 2,700
-lines a day on one instance's three pods. The landing service remembers each refusal by its sentence
-and the platform identity (`ModuleSetRefusalLogMemo`): the first sighting is logged at Error, the
-same fact on later waves at Debug, and the fault it throws (`ModuleSetRefusedException.Repeat`)
-lets the callers log their own line at Debug too. A new dependent, requirement, loaded build or
-platform is news again, and so is a refusal that cleared and came back — "cleared" meaning a pass
+| | What stays on the generation the mesh runs |
+|---|---|
+| 1 | A module whose own package has an unmet requirement. |
+| 2 | Every module that requires a held package, also through a package without a module. |
+| 3 | Every dependency whose new version does not work with something that keeps running, when the running version does. |
+
+Rule 3 is about versions that stay. A held module keeps its CURRENT build, and that build has
+requirements of its own; a package without a module is live already. If either works with the dependency
+that runs and not with the one that would replace it, the dependency stays too, and rule 2 then applies to
+whatever requires it. A requirement that the running set does not meet either holds no dependency back:
+moving makes nothing worse there.
+
+What a running build requires is read from the set that proposed it (`ModuleSet.Requirements`), because the
+install record describes the newer build by then. A set written before that field existed does not say.
+There the versions that run together count as working together, and a later build of the same major
+serves them.
+
+What the rules guarantee:
+
+- **The set is consistent in itself.** Nothing that moves requires something held back, and what stays works
+  with what moves wherever it did before.
+- **A boot never loses a module it had.** A held module keeps the generation the newest proposal names. A
+  module that no proposal names was not in any boot from the set, and is left out until its requirement is met. Where no
+  set was ever proposed, a held module keeps the generation its landing displaced. Two cases remain in which the running
+  generation cannot be named: a set record that cannot be read, and a first proposal that would leave out a
+  module running in this process. Then nothing is proposed, and an Error says so
+  (`[ModuleSet] NOT proposing a module set, a running module would be lost`).
+- **Replicas agree.** The plan is computed from records all replicas share, in no particular order, and
+  planning again on its own result answers the same set. As before, boots load the newest PROPOSED set, so
+  replicas whose images judge a wave differently still run one set.
+
+**A hold can last for weeks**, so three things have to stay true for as long as it does:
+
+- **The clean-up keeps the held build.** The GC counts every generation the newest and the adopted set name as
+  referenced, whatever its age, and deletes nothing when a record is unreadable. The shared store is never swept
+  of module generations. The set also records each version (`ModuleSet.Versions`), because the landing record
+  that stated it is retired while the module is still held.
+- **A platform roll within the major loads it.** Should the new platform refuse the held build all the same, the
+  build that landed meanwhile is measured next, then the image's copy, so the module is not absent while a build
+  that loads lies on the volume.
+- **After a MAJOR roll nothing held comes along.** Every major has its own tree and loads only its own builds, so
+  each module has to land again. Until it does, the boot logs `[ModuleActivation] N module(s) ran here on
+  platform major M and do NOT run on this one`, by name, and the activation report carries the same line.
+  `Modules:Required` keeps a new replica unready until the modules it lists run, and the old replicas serve until then.
+
+**The default install follows the same rule.** A package the pass cannot clear (a gate refusal, an ownership hold,
+missing parameters, an unreadable record) holds back its own newly landed module and what requires it, by rules 1
+to 3, and the rest of the selection is proposed. One whose landed build already runs holds back nothing. Before
+#9295 a single such package withheld the whole proposal: measured on one instance on 2026-12-24, every
+replica of a roll withheld its proposal, and the next lane that tries came five hours later.
+
+**Where a hold is shown.** Every judged wave records its holds in `modules/sets/held.json` (`ModuleHold`): the
+module, the held and the running version, the package that holds it, the requirement, and since when. The package's
+card in the catalog says it in one sentence with what ends the hold, and so does the activation report
+(`ModuleActivationReport.Held`), whose sentence the health check prints when it is degraded. A hold alone does not
+degrade it: the module runs. The file is a report only: no boot and no wave reads it to decide anything,
+and a row counts only while the newest set still names another build than the one that landed.
+
+🚨 **One package that nobody updates can hold back a major version.** If AI 5 lands and an installed package
+still requires `AI@^4`, AI stays at 4 and so does everything that requires AI, until that package is updated
+or uninstalled. The log names it. Before #9295 the same case refused the whole wave for a package without a
+module, and moved AI under a module that does not work with it.
+
+**Why.** On 2026-11-23, OpenAI's record on the control instance required `AI@^4.1.0` while the landed AI was
+4.0.13, and every proposal for two hours was refused, so unrelated providers stayed off the mesh. Since then
+a package with a module held only itself back. A package WITHOUT one still refused the whole set, for as long as
+its requirement stood, and nothing checked whether the build that was kept works with the rest of the wave.
+
+🚨 **A standing hold is logged ONCE per change (MeshWeaver#6192, 2026-12-19).** A replica on
+an older platform meets the same unmet requirement on every wave until it rolls, and an Error on every wave was at least 2,700
+lines a day on one instance's three pods. The landing service remembers each fact by its sentence
+and the platform identity (`ModuleSetRefusalLogMemo`): the first sighting is logged at its level, the
+same fact on later waves at Debug. A new dependent, requirement, loaded build or
+platform is news again, and so is a hold that cleared and came back. "Cleared" means a pass
 that JUDGED that dependent's record no longer finds it (a lane whose record read did not include the
-dependent says nothing about it, and the unchecked registry-publish proposal judges nothing). Hold-backs follow the same rule at Warning. The refusal itself is unchanged.
+dependent says nothing about it, and the unchecked registry-publish proposal judges nothing).
 
-🚨 **A dependent that lands a module of its own HOLDS ITSELF BACK; it does not refuse the wave
-(2026-11-23).** Measured on the control instance: OpenAI's record required `AI@^4.1.0` while the
-landed AI was 4.0.13 (AI 4.1.0 was published after it), and every proposal for two hours was
-refused — so the providers that landed beside OpenAI in the same waves, unrelated to it, stayed off
-the mesh until AI 4.1.0 itself landed. `UnmetDependencyFloor.DependentModule` now names the module
-the unmet floor belongs to, and `ProposeCheckedModuleSet` proposes the wave with that module HELD
-BACK (`ModuleSetStore.Propose(..., holdBack)`): it keeps the generation the newest proposal already
-names — the one the mesh runs — or is left out when none does, a Warning names it
-(`[ModuleSet] HOLDING BACK module …`), and the wave that lands the dependency proposes both. A floor
-whose dependent has NO module to hold back (a content-only package) still refuses the whole set,
-exactly as above. Pinned by `ADependentWhoseFloorIsUnmetHoldsItselfBackNotTheWaveTest`.
+🚨 **The line says what ends the hold, and only a proven wait is not an Error (MeshWeaver#10142).**
+Each case has its own message template, because instance telemetry reports the template of an Error and never the
+sentence. The signature alone then says which case an instance nobody can read is in:
+
+| Case | Level | Template starts with | What ends it |
+|---|---|---|---|
+| A module is held for its own requirement | Warning | `[ModuleSet] HOLDING BACK module … its floor is not met` | the dependency lands |
+| A module is held because it requires a held package | Warning | `[ModuleSet] HOLDING BACK module … too` | the other hold ends |
+| A dependency is held for something that keeps running | Warning | `[ModuleSet] HOLDING BACK module … stays on the build that runs now` | that package moves |
+| A package without a module; the dependency's install record holds a version that meets the requirement and needs a newer platform (`HeldUpdate`) | Warning | `[ModuleSet] WAITING for platform …` | the platform roll |
+| A package without a module; the dependency is ABOVE the required range | Error | `[ModuleSet] an installed package has to be UPDATED` | an update of that package |
+| A package without a module; the dependency is behind, and no record says why | Error | `[ModuleSet] an installed package's requirement is NOT met` | unknown here: the dependency has to land |
+
+A platform hold that the running platform already satisfies is stale and does not count as a wait.
+
+Pinned by `AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest` (each guarantee, and all of them over generated
+package graphs), `ADependentWhoseFloorIsUnmetHoldsItselfBackNotTheWaveTest`, `AModuleSetRefusalSaysWhatEndsItTest`
+and `AStandingModuleSetRefusalIsLoggedOncePerChangeTest`.
 
 **The same holds when the dependency is not here at all.** A version check has nothing to compare then,
 so a dependent whose required package was installed, but whose module never landed, used to be proposed
 without it and failed to link at the next boot. `ModuleDependencyFloor.MissingOnLine` reports it, and the
 dependent stays on the generation the mesh runs until its whole dependency set is there: *"package 'X' is
 MISSING its module: no copy of 'Y' is landed here"*. A module the image ships, a content-only package and
-a package without an install record are not reported, and a content-only dependent never holds anything.
+a package without an install record are not reported, and neither is a dependent without a module.
 **The way past a hold:** land the named package (install or update it), or uninstall the dependent. The
-mesh keeps running its present set meanwhile, and no other module waits.
+mesh keeps running the held modules as they are meanwhile, and nothing unrelated waits.
 
 **Why the proposal, and not boot or the per-module landing.** The proposal is the one step that
 moves what the mesh runs (the rule at the top of this page), so it is the one place a set can be
-refused as a whole. A per-module landing would judge a half-landed wave — a dependent landing a
+judged as a whole. A per-module landing would judge a half-landed wave — a dependent landing a
 moment before its dependency is the normal shape of a wave, not a fault. Boot would need the
 install records, which live in the mesh it has not started yet, and could only refuse to start.
 🚨 **The proposal is not the only gate, and it was not enough on its own.** On 2026-10-04 a package's
@@ -427,7 +498,8 @@ place), so an update is only admitted when the next proposal will accept it. Sec
 landed reading that answers nothing, or faults, HOLDS the update: the record's `heldUpdate` says
 the requirement "could not be judged" and why, and the first pass whose readings answer decides
 again. Not changed: a host with no module host at all, a candidate that declares nothing, a
-dependency with no loaded and no landed module here, and a fresh install. The registry MODULE lane
+dependency that is not on this mesh at all, and a fresh install. (A CONTENT-ONLY dependency was in this
+list until 2026-12-25: see the next paragraph.) The registry MODULE lane
 (`RegistryUpdateReconciler.AdoptChecked`) now plans each adopt first (`PluginBundleClient.PlanModuleAdoption`,
 no transfer). Only a plan that LANDS is guarded: a newer version, a first landing, a repair, a
 rebuild or a fallback recovery. The guard is the same dependency verdict plus a binding of the
@@ -443,6 +515,18 @@ Pinned by
 `ADependencyUpdateIsJudgedAgainstTheLandedSetTest`. Which of the two readings let the 03:16 install
 through, an empty or faulted loaded reading or an image copy reading newer than the landed
 entry, was not read from that replica's logs; the change closes both.
+
+🚨 **A content-only dependency is judged on install exactly as on load.** The load of a NodeType judges a
+requirement on a package without a module against the version that package's root declares on this mesh
+(`NodeTypeDependencyFloorReader.JudgeContentOnly`). The installer did not, so the two disagreed. Measured
+2026-12-25: `Governance` was updated from the registry to a version requiring `Store@^4.3.0` while the mesh
+held Store 4.2, whose own update waited for a newer platform. The record said installed, and every replica
+then refused to load any of its types, among them a control plane other instances were waiting on.
+`PackageDependencyFloorGate.Evaluate` now takes the same reading
+(`NodeTypeDependencyFloorReader.FirstUnmetContent`) and holds the update; the installed version keeps
+serving, and the first pass after the dependency has landed applies it. The GitSync import lane
+(`ModuleSyncDecision.DeclineUnmetRequirements`) still judges loaded modules only, so it can still write
+such an update; that half is tracked in Systemorph/MeshWeaver#9390.
 
 🚨 **The per-process limit has a COMPILE half, and it is closed (#6195).** The import and the
 installer judge the floor where SOURCES are written; once one replica that meets the floor has

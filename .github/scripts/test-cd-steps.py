@@ -812,6 +812,13 @@ def run_attempted_cases(root, case) -> None:
          rc == 0 and "attempted=true" in outputs, f"rc={rc} out={outputs!r} log={log}")
     case("...and says so as a warning naming the repository it could not read",
          "::warning::" in log and "memex-migration" in log, f"log={log}")
+    # ...and the loop ends there (#10288): the answer is `true` whatever the others say, and every read
+    # that gets no answer costs minutes. Two cannot be read; only the first is asked, so only it is named.
+    rc, log, outputs = run_step(body, {**env, "AZ_TAGS_FAIL": "memex-portal-ai,mw-plugin-test"}, None)
+    warned = [line for line in log.splitlines() if line.startswith("::warning::")]
+    case("the repositories after the first unreadable one are not asked, and the answer is the same",
+         rc == 0 and "attempted=true" in outputs and len(warned) == 1 and "memex-portal-ai" in warned[0]
+         and "mw-plugin-test" not in log, f"rc={rc} out={outputs!r} log={log}")
 
 
 # ── the VERDICT step: the one that told main it was broken when it was not ───────────────────
@@ -903,6 +910,18 @@ def run_verdict_cases(root, case) -> None:
     rc, log, outputs = run_step(body, shape, None, runs=[me, done, wf_run(34068000000, "completed", "x")])
     case("a COMPLETED run on the same sha does not count as in flight",
          rc != 0 and "Delivery is stuck" in log, f"rc={rc} log={log}")
+
+    # ── A GATE THAT WAS ENDED HALF-WAY (#10285) ──────────────────────────────────────────────
+    # Run 51915014516: a registry read held the gate until its 15 minutes were over. The commit was
+    # named and `green`, the image probe never ran, and the step said "INCOMPLETE … stuck" of a set
+    # another run had published 15 minutes earlier.
+    ended = {**shape, "GATE_RESULT": "cancelled", "PUBLISH": "", "COMPLETE": "", "DELIVERED": ""}
+    for reason in ("reconcile", "push"):
+        for result in ("cancelled", "failure"):
+            rc, log, outputs = run_step(body, {**ended, "REASON": reason, "GATE_RESULT": result}, None, runs=[me, twin])
+            case(f"a gate that ended '{result}' on a {reason} is RED and claims nothing about the images",
+                 rc != 0 and f"ended '{result}'" in log and "Delivery is stuck" not in log
+                 and "INCOMPLETE" not in log and "deferred_to=" not in outputs, f"rc={rc} log={log}")
 
     # ── ARM 2: THE 7963 / 7965 SHAPE ─────────────────────────────────────────────────────────
     rc, log, outputs = run_step(body, shape, None, runs=[me, twin, done])
@@ -1141,6 +1160,132 @@ def run_overtaken_cases(root, case) -> None:
                               runs=[me], checks=green, calls_out=calls)
         case(f"handoff, overtaken_by={by!r}: an overtaken run is dispatched once, by `renumber` only",
              rc == 0 and any("workflow run" in c for c in calls) == (not by), f"rc={rc} calls={calls} log={log}")
+
+
+def own_line_problems(workflow_text: str) -> list[str]:
+    """MeshWeaver#10114, the wiring: nothing is tagged before `--admit` has run in the same job, and the
+    gate lists no commits by reachability."""
+    import yaml
+    jobs = yaml.safe_load(workflow_text)["jobs"]
+    problems = []
+    for name, repository in (("promote", "mw-plugin-test"), ("control-promote", "memex-control")):
+        steps = jobs[name]["steps"]
+        admits = [i for i, s in enumerate(steps) if f"cd-superseded.py --admit --repository {repository}" in str(s.get("run", ""))]
+        writes = [i for i, s in enumerate(steps) if "imagetools create" in str(s.get("run", ""))]
+        if len(admits) != 1 or not writes or admits[0] > writes[0]:
+            problems.append(f"{name} tags images before it asked whether the commit contains the published sets")
+        elif {"if", "continue-on-error"} & set(steps[admits[0]]):
+            problems.append(f"{name}'s containment check can be skipped or ignored")
+    code = "\n".join(line for s in jobs["gate"]["steps"] for line in str(s.get("run", "")).splitlines()
+                     if not line.lstrip().startswith("#"))
+    if "commits?sha=" in code:
+        problems.append("the gate lists commits by reachability; only first parents are states of the line")
+    return problems
+
+
+def run_own_line_cases(root, case) -> None:
+    """MeshWeaver#10114: a set is a state its line really had, and contains the sets before it. The two
+    scripts' self-tests prove the rules; these cases prove that the steps act on the answers."""
+    def scripted(td: str, name: str, body: str) -> None:
+        path = Path(td) / ".github/scripts" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+
+    try:
+        target = workflow_yaml.step_run(root / WORKFLOW, "target", job_name="gate", expressions={
+            "github.event_name": "schedule", "github.event.workflow_run.head_sha": ""})
+    except workflow_yaml.WorkflowYamlError as e:
+        die(str(e))
+    sha, tip = "e" * 40, "c" * 40
+    for held in ("0", "1", "290"):
+        with tempfile.TemporaryDirectory() as td:
+            scripted(td, "cd-target.py", f"print('a reason\\nsha={sha}\\ntip={tip}\\nheld_minutes={held}')")
+            rc, log, out = run_step(target, {"GITHUB_RUN_ID": "7"}, None, cwd=td)
+        case(f"target: the gate takes the script's commit and relays the wait ({held} min)",
+             rc == 0 and f"sha={sha}\n" in out and f"tip={tip}\n" in out and f"held_minutes={held}\n" in out
+             and "staging_tag=staging-eeeeeee-7\n" in out and ("### ⏳" in log) == (held != "0"), f"rc={rc} out={out} log={log}")
+    for answer in ("import sys; print('::error::unreadable'); sys.exit(1)", "print('no commit')"):
+        with tempfile.TemporaryDirectory() as td:
+            scripted(td, "cd-target.py", answer)
+            rc, log, out = run_step(target, {"GITHUB_RUN_ID": "7"}, None, cwd=td)
+        case("target: no answer is RED and names no commit", rc != 0 and "::error::" in log and "sha=" not in out, f"rc={rc} out={out}")
+
+    relevance = extract_step(root, "relevance")
+    published, target_sha, tip_sha = "bef7788", "e4e19a3" + "0" * 33, "cd6303a" + "0" * 33
+    fake = ("import sys\nif '--newest-set' in sys.argv: print('newest_short=%s'); sys.exit(0)\n"
+            "print('relation=%s'); print('superseded=%s')")
+    for relation, at_tip, stands_down in (("behind", False, True), ("diverged", False, True), ("diverged", True, False), ("ahead", False, False)):
+        superseded = "false" if relation == "ahead" else "true"
+        with tempfile.TemporaryDirectory() as td:
+            scripted(td, "cd-superseded.py", fake % (published, relation, superseded))
+            scripted(td, "core-image-relevance.py", "print('relevant=true')")
+            gh = Path(td) / "gh"
+            gh.write_text("#!/usr/bin/env bash\ncase \"$*\" in *compare/*) echo '{\"files\": []}';; *) echo " + published + ";; esac\n")
+            gh.chmod(0o755)
+            rc, log, out = run_step(f'PATH="{td}:$PATH"\n' + relevance, {
+                "SHA": target_sha, "TIP": target_sha if at_tip else tip_sha, "MAJOR": "4"}, None, cwd=td)
+        case(f"relevance: {relation}{' at the tip' if at_tip else ''} → superseded={superseded}, "
+             f"{'stands down with a reason' if stands_down else 'no reason to stand down'}",
+             rc == 0 and f"superseded={superseded}\n" in out and f"newest_short={published}\n" in out
+             and ("stand_down=\n" not in out) == stands_down, f"rc={rc} out={out} log={log}")
+    with tempfile.TemporaryDirectory() as td:
+        scripted(td, "cd-superseded.py", "import sys; sys.exit(1)")
+        rc, log, out = run_step(relevance, {"SHA": target_sha, "TIP": tip_sha, "MAJOR": "4"}, None, cwd=td)
+    case("relevance: an unreadable registry leaves the decision to `promote` (which fails closed)",
+         rc == 0 and "relevant=true\n" in out and "superseded=false\n" in out, f"rc={rc} out={out} log={log}")
+
+    stuck = {"REASON": "reconcile", "PUBLISH": "false", "COMPLETE": "false", "GREEN": "true",
+             "CONCLUSION": "completed/success", "SHA": target_sha, "SHORT": "e4e19a3", "GATE_RESULT": "success",
+             "UPSTREAM_EVENT": "", "UPSTREAM_BRANCH": "", "GITHUB_EVENT_NAME": "schedule", "GH_TOKEN": ""}
+    me = [wf_run(1000, "in_progress", "2026-12-23T07:40:00Z")]
+    for why in ("the newest published set bef7788 already carries every change in it", ""):
+        rc, log, _ = run_step(extract_step(root, VERDICT_STEP_ID), {**stuck, "STAND_DOWN": why}, None, runs=me)
+        case(f"verdict: a declined reconcile {'with' if why else 'without'} a reason to stand down is {'green' if why else 'RED'}",
+             (rc == 0) == bool(why) and (not why or why in log), f"rc={rc} log={log}")
+    for minutes, red in (("", False), ("0", False), ("119", False), ("120", True)):
+        rc, log, _ = run_step(extract_step(root, "held"), {"HELD_MINUTES": minutes}, None)
+        case(f"held: {minutes or 'no'} minutes without a vouched state is {'RED' if red else 'green'}",
+             (rc != 0) == red and ("::error::" in log) == red, f"rc={rc} log={log}")
+
+    text = (root / WORKFLOW).read_text(encoding="utf-8")
+    case("nothing is tagged before the containment check, on either lane", not own_line_problems(text), f"{own_line_problems(text)}")
+    for what, broken in (
+            ("a promote that does not ask", text.replace("--admit --repository mw-plugin-test", "--help --repository mw-plugin-test", 1)),
+            ("a control lane that does not ask", text.replace("--admit --repository memex-control", "--help --repository memex-control", 1)),
+            ("a check that may be ignored", text.replace("        id: admit\n", "        id: admit\n        continue-on-error: true\n", 1)),
+            ("a gate that lists reachable commits", text.replace("cd-target.py --line", "x 'commits?sha=y' --line", 1))):
+        case(f"MUTATION CONTROL: {what} is caught", broken != text and bool(own_line_problems(broken)))
+
+    # #10112: the control image of a quiet line, whose newest tag is older than any window.
+    previous = workflow_yaml.step_run(root / WORKFLOW, "previous", job_name="control-acceptance", expressions={"env.ACR": LP_ACR})
+    many = [f"4.0.{n}" for n in range(16833, 15000, -1)]
+    asked = {"V_CONTROL": "3.1.16834", "AZ_TAGS": "memex-control=" + ",".join(many + ["3.1.15100", "3.1.15090"])}
+    with tempfile.TemporaryDirectory() as td:
+        for name in ("platform-version.py", "az_read.py"):
+            scripted(td, name, (root / ".github/scripts" / name).read_text())
+        rc, log, out = run_step(previous, asked, None, cwd=td)
+        case("previous: a line quiet for more than 1000 tags still finds its own previous control image",
+             rc == 0 and out == f"args=--previous {LP_ACR}/memex-control:3.1.15100\n", f"rc={rc} out={out} log={log}")
+        rc, log, out = run_step(previous, {**asked, "AZ_TAGS": "memex-control=" + ",".join(many)}, None, cwd=td)
+        case("previous: a line with no tag in the whole listing is a first run", rc == 0 and out == "args=--first-run\n", f"rc={rc} out={out}")
+        rc, log, out = run_step(previous, {**asked, "AZ_TAGS_FAIL": "memex-control"}, None, cwd=td)
+        case("previous: an unreadable listing is RED, never a first run", rc != 0 and not out, f"rc={rc} out={out}")
+    case("previous: the listing has no window", "--top" not in re.sub(r"(?m)^\s*#.*$", "", previous), previous)
+
+    # One control-lane alert per line.
+    report = next(st["run"] for st in __import__("yaml").safe_load(text)["jobs"]["control-lane-report"]["steps"] if "R_PROMOTE" in st["run"])
+    issues = [{"number": 7, "title": "Control image lane failed on main3: run 1"}]
+    for line, closes in (("main", False), ("main3", True)):
+        with tempfile.TemporaryDirectory() as td:
+            gh = Path(td) / "gh"
+            gh.write_text('#!/usr/bin/env bash\necho "$*" >> calls\ncase "$*" in *"issue list"*) while [ "$1" != --jq ]; do shift; done; '
+                          "jq -r \"$2\" <<<'" + json.dumps(issues) + "';; esac\n")
+            gh.chmod(0o755)
+            rc, log, _ = run_step(f'PATH="{td}:$PATH"\n' + report, {
+                "LINE": line, "R_IMAGE": "success", "R_ACCEPT": "success", "R_PROMOTE": "success", "VERSION": "1", "HEAD_SHA": "a",
+                "RUN_URL": "u", "GITHUB_RUN_ID": "1"}, None, cwd=td)
+            closed = "issue close 7" in (Path(td) / "calls").read_text()
+        case(f"control lane: a promotion of {line} {'closes' if closes else 'leaves'} main3's alert", rc == 0 and closed == closes, f"rc={rc} log={log}")
 
 
 def run_handoff_cases(root, case) -> None:
@@ -1414,6 +1559,97 @@ def run_handoff_cases(root, case) -> None:
          rc == 0 and not dispatched, f"rc={rc} dispatched={dispatched} log={log}")
 
 
+CLOSURE_POST_STEP_ID = "closure_post"
+BUILD_FACT_POST_STEP_ID = "build_fact_post"
+
+
+def run_inbox_post_cases(root, case) -> None:
+    """main-cd's two signed deliveries, EXECUTED against a stub curl through the real post-signed-inbox.sh
+    (MeshWeaver#10174): the inbox's "not now" is asked again, a refusal is red at once, and an outage that lasts
+    stays red."""
+    accepted = '{"status":"accepted","signature":"verified","sender":null}'
+    busy = '{"error":"The inbox could not store the delivery just now — the store was busy; retry shortly."}'
+    record = '{"event":"image-closure","digest":"sha256:00"}'
+    digest = "sha256:" + "0" * 64
+
+    def post(step: str, *answers: tuple[int, str, str], waits: str = "0 0 0") -> tuple[int, str, int]:
+        """Each answer is (curl exit code, HTTP code, body); the last repeats. -> (rc, output, POSTs sent)"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            for no, (rc, http, text) in enumerate(answers, 1):
+                (tmp / f"a{no}").write_text(text)
+                (tmp / f"c{no}").write_text(f"{rc} {http}\n")
+            scripts = tmp / ".github" / "scripts"
+            scripts.mkdir(parents=True)
+            for name in ("post-signed-inbox.sh", "gate-oidc.py"):
+                shutil.copy(root / ".github/scripts" / name, scripts / name)
+            (scripts / "acr-login.sh").write_text("exit 0\n")
+            (tmp / "bin").mkdir()
+            stubs = {"curl": f"""#!/usr/bin/env bash
+n=$(( $(cat {tmp}/n 2>/dev/null || echo 0) + 1 )); echo $n > {tmp}/n
+[ $n -le {len(answers)} ] || n={len(answers)}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) cp {tmp}/a$n "$2" ;;
+    --data-binary) cat "${{2#@}}" >> {tmp}/sent; echo >> {tmp}/sent ;;
+    X-Hub-Signature-256:*) echo "${{1#*: }}" >> {tmp}/signatures ;;
+  esac; shift
+done
+read -r rc http < {tmp}/c$n
+printf %s "$http"; exit "$rc"
+""", "docker": f"#!/usr/bin/env bash\necho '\"{digest}\"'\n"}
+            for name, text in stubs.items():
+                (tmp / "bin" / name).write_text(text)
+                (tmp / "bin" / name).chmod(0o755)
+            (tmp / "image-closure").mkdir()
+            (tmp / "image-closure" / "image-closure.json").write_text(record)
+            # The build-fact step hands its answer to the next step in /tmp/resp; a case must not touch the shared /tmp.
+            body = extract_step(root, step).replace("/tmp/resp", f"{tmp}/resp")
+            url = "https://control.example/api/hooks/Hosting/PlatformBuilds"
+            env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp), "SECRET": "x",
+                   "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "GITHUB_REPOSITORY": "Systemorph/MeshWeaver",
+                   "CLOSURE_RETRY_SECONDS": waits, "NOTIFY_RETRY_SECONDS": waits, "CONTROL_URL": url, "URL": url,
+                   "SHA": "abc1234", "V_PLUGIN": "4.0.1", "CORE_SHA": "c" * 40, "PLUGINS_SHA": "d" * 40}
+            done = subprocess.run(["bash", "-c", body], capture_output=True, text=True, cwd=tmp, env=env)
+            sent = (tmp / "sent").read_text().splitlines() if (tmp / "sent").exists() else []
+            signed = (tmp / "signatures").read_text().splitlines() if sent else []
+            if sent and (len(set(sent)) != 1 or signed != ["sha256=" + hmac.new(b"x", b.encode(), hashlib.sha256).hexdigest() for b in sent]):
+                die(f"{step}: the attempts did not send one body, each correctly signed: {sent} {signed}")
+            if sent and (sent[0] != record if step == CLOSURE_POST_STEP_ID else json.loads(sent[0])["portalDigest"] != digest):
+                die(f"{step}: sent something else than its fact: {sent[0]}")
+            return done.returncode, done.stdout + done.stderr, len(sent)
+
+    for step, what in ((CLOSURE_POST_STEP_ID, "closure record"), (BUILD_FACT_POST_STEP_ID, "build fact")):
+        got = post(step, (0, "200", accepted))
+        case(f"{what}: a plain verified answer passes with ONE POST", got[0] == 0 and got[2] == 1, str(got))
+        for label, first in (("a busy store (503, the #10174 answer)", (0, "503", busy)), ("a gateway 502", (0, "502", "")),
+                             ("a gateway 504", (0, "504", "")), ("no connection", (7, "000", "")),
+                             ("a cut answer", (28, "200", accepted[:30]))):
+            got = post(step, first, (0, "200", accepted))
+            case(f"{what}: {label} is asked again, and the next answer decides", got[0] == 0 and got[2] == 2, str(got))
+        got = post(step, (28, "200", accepted))
+        case(f"{what}: a complete verified answer whose connection hangs passes with ONE POST", got[0] == 0 and got[2] == 1, str(got))
+        got = post(step, (0, "503", busy))
+        case(f"{what}: a store that stays busy is RED after the bounded attempts",
+             got[0] == 1 and got[2] == 4 and "::error::" in got[1] and "HTTP 503" in got[1], str(got))
+        got = post(step, (7, "000", ""))
+        case(f"{what}: an unreachable instance is RED after the bounded attempts",
+             got[0] == 1 and got[2] == 4 and "::error::" in got[1], str(got))
+        for http, text in (("401", ""), ("404", ""), ("413", ""), ("500", ""), ("500", "<html>fault</html>"), ("422", "{}")):
+            got = post(step, (0, http, text), (0, "200", accepted))
+            case(f"{what}: a refusal is RED at once, never repeated: HTTP {http} {'with' if text else 'without'} a body",
+                 got[0] == 1 and got[2] == 1, str(got))
+        got = post(step, (0, "503", busy), (0, "401", ""))
+        case(f"{what}: a refusal after a busy answer is still RED", got[0] == 1 and got[2] == 2, str(got))
+        got = post(step, (0, "200", accepted), waits="15 soon")
+        case(f"{what}: a malformed list of waits is RED before anything is sent, and named",
+             got[0] == 1 and got[2] == 0 and "RETRY_SECONDS" in got[1], str(got))
+    got = post(CLOSURE_POST_STEP_ID, (0, "503", busy))
+    case("closure record: the red of a busy store says the job has to be re-run", "re-run this job" in got[1], str(got))
+    got = post(CLOSURE_POST_STEP_ID, (0, "503", busy), (0, "200", accepted.replace("verified", "not-required")))
+    case("closure record: a stored but unverified answer is RED", got[0] == 1 and got[2] == 2, str(got))
+
+
 def run_heal_cases(root, case) -> None:
     """
     🚨 <b>MeshWeaver#3176 — an alert that cannot be resolved stops being an alert.</b>
@@ -1500,8 +1736,8 @@ def run_heal_cases(root, case) -> None:
 
 def run_bake_version_cases(root, case) -> None:
     body = extract_step(root, BAKE_VERSION_STEP_ID)
-    if "az acr manifest list-metadata" not in body:
-        die(f"step `{BAKE_VERSION_STEP_ID}` no longer calls `az acr manifest list-metadata` — the "
+    if "az_read.py acr manifest list-metadata" not in body:
+        die(f"step `{BAKE_VERSION_STEP_ID}` no longer calls `az_read.py acr manifest list-metadata` — the "
             "stub these cases rely on is no longer the seam under test, so every case below would "
             "pass vacuously. Update the harness with the step.")
 
@@ -1822,6 +2058,7 @@ def run_line_pointer_step(root: Path, body: str, portal_tags: list[str],
         tmp = Path(td)
         scripts = tmp / "tree" / ".github" / "scripts"
         scripts.mkdir(parents=True)
+        (scripts / "az_read.py").write_text((root / ".github/scripts/az_read.py").read_text())
         (scripts / "platform-version.py").write_text(
             platform_version if platform_version is not None
             else (root / ".github/scripts/platform-version.py").read_text())
@@ -1920,7 +2157,7 @@ def run_pointers_b_step(root: Path, body: str, tester_tags: list[str], line: str
         tree = tmp / "tree"
         scripts = tree / ".github" / "scripts"
         scripts.mkdir(parents=True)
-        for name in ("platform-version.py", "cd-line.py"):
+        for name in ("platform-version.py", "cd-line.py", "az_read.py"):
             (scripts / name).write_text((root / ".github/scripts" / name).read_text())
         (tree / ".github" / "delivery-lines.json").write_text((root / ".github/delivery-lines.json").read_text())
         (scripts / "mirror-image-to-registry.sh").write_text(RECORDING_MIRROR)
@@ -2003,6 +2240,132 @@ def run_pointers_b_cases(root, case) -> None:
     rc, log, docker, mirror = run_pointers_b_step(root, body, own, "main3", "main3", "")
     case("an empty MOVES_LATEST moves NOTHING (never a guess whether the line moves `latest`)",
          rc != 0 and not docker and not mirror, f"rc={rc}")
+
+
+# ── promote as a WHOLE: a death between two phases must read as an INCOMPLETE set (#10186) ─────────
+# The reconcile probe (`check-image-set.sh <short-sha>`) reads commit tags and nothing else. While phase
+# A wrote them first, a death in phase B — or before the promotion record — left a set the probe called
+# complete: nothing re-promoted it, and `arm`, which reads records, never offered it to an instance.
+# So every tag-writing step of the real job is run IN ORDER against a stub registry that remembers its
+# tags, one write is made to fail, and the real probe reads what is left.
+PROMOTE_DOCKER = r"""#!/usr/bin/env bash
+# `imagetools create --tag T… SRC`: writes every tag onto SRC's build, or nothing when $DIES_AT matches.
+[ "$1 $2 $3" = "buildx imagetools create" ] || { echo "stub docker: unexpected call $*" >&2; exit 97; }
+if [ -n "${DIES_AT:-}" ] && [[ "$*" =~ $DIES_AT ]]; then echo "ERROR: connect: connection refused" >&2; exit 1; fi
+src="${!#}"; build="${src##*:}"
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--tag" ]; then printf '%s %s\n' "$2" "$build" >> "$REGISTRY_TAGS"; shift; fi
+  shift
+done
+"""
+PROMOTE_MIRROR = r"""#!/usr/bin/env bash
+if [ -n "${MIRROR_DIES_AT:-}" ] && [[ "$*" =~ $MIRROR_DIES_AT ]]; then echo "ERROR: 502" >&2; exit 1; fi
+src="$1"; shift
+for t in "$@"; do printf '%s %s\n' "$t" "${src##*:}" >> "$REGISTRY_TAGS"; done
+"""
+PROMOTE_AZ = r"""#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+tags = {}
+for line in open(os.environ["REGISTRY_TAGS"], encoding="utf-8"):
+    ref, build = line.split()
+    tags[ref] = build
+host = "meshweaver.azurecr.io/"
+if argv[:3] == ["acr", "repository", "show-tags"]:
+    repo = argv[argv.index("--repository") + 1]
+    print("\n".join(r.split(":", 1)[1] for r in tags if r.startswith(f"{host}{repo}:")))
+elif argv[:3] == ["acr", "manifest", "show"]:
+    if host + argv[argv.index("--name") + 1] not in tags:
+        sys.exit("ERROR: MANIFEST_UNKNOWN")
+    print(json.dumps({"manifests": [{"platform": {"os": "linux", "architecture": a}} for a in ("amd64", "arm64")]}))
+else:
+    sys.exit(f"stub az: unmodelled invocation {argv!r}")
+"""
+PROMOTE_SET = ("memex-portal-ai", "memex-migration", "mw-plugin-test", "mw-core-tests")
+PROMOTE_RECORD = "promotion-record"
+
+
+def promote_steps(root: Path) -> list[tuple[str, str]]:
+    """(name, run) of every step of `promote` that writes a tag, in job order; the upload of the
+    promotion record is in the list under PROMOTE_RECORD, because `arm` reads nothing without it."""
+    found = []
+    for st in workflow_yaml.job(workflow_yaml.load(root / WORKFLOW), "promote").get("steps") or []:
+        if "upload-artifact" in str(st.get("uses", "")) and (st.get("with") or {}).get("name") == PROMOTE_RECORD:
+            found.append((PROMOTE_RECORD, ""))
+        elif "imagetools create" in str(st.get("run", "")):
+            try:
+                found.append((str(st.get("name")), workflow_yaml.fill_expressions(st["run"], {
+                    "env.ACR": LP_ACR, "env.REGISTRY": LP_REGISTRY, "github.repository_owner": "Systemorph"},
+                    str(st.get("name")))))
+            except workflow_yaml.WorkflowYamlError as e:
+                die(str(e))
+    if PROMOTE_RECORD not in [n for n, _ in found] or len(found) < 3:
+        die(f"`promote` no longer has its tag-writing steps and its record upload: {[n for n, _ in found]}")
+    return found
+
+
+def run_promote(root: Path, steps: list[tuple[str, str]], dies_at: str = "", mirror_dies_at: str = "",
+                dies_at_record: bool = False, before: dict[str, str] | None = None) -> tuple[bool, bool, dict[str, str], str]:
+    """(job finished, the reconcile probe calls the set complete, tags left behind, log)."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        scripts = tmp / "tree" / ".github" / "scripts"
+        scripts.mkdir(parents=True)
+        for name in ("platform-version.py", "cd-line.py", "check-image-set.sh", "az_read.py"):
+            (scripts / name).write_text((root / ".github/scripts" / name).read_text())
+        (scripts.parent / "delivery-lines.json").write_text((root / ".github/delivery-lines.json").read_text())
+        (tmp / "bin").mkdir()
+        for path, text in ((scripts / "mirror-image-to-registry.sh", PROMOTE_MIRROR), (tmp / "bin/docker", PROMOTE_DOCKER),
+                           (tmp / "bin/az", PROMOTE_AZ), (tmp / "bin/gh", PB_GH_STUB)):
+            path.write_text(text)
+            path.chmod(0o755)
+        registry = tmp / "tags"
+        registry.write_text("".join(f"{ref} {build}\n" for ref, build in (before or {}).items()))
+        env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "REGISTRY_TAGS": str(registry),
+               "GH_CALLS": str(tmp / "gh"), "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "RUNNER_TEMP": str(tmp),
+               "GITHUB_REPOSITORY": "Systemorph/MeshWeaver", "GH_TOKEN": "", "DIES_AT": dies_at,
+               "MIRROR_DIES_AT": mirror_dies_at, "V_MIGRATION": LP_VERSION, "V_PLUGIN": LP_VERSION,
+               "V_CORE_TESTS": LP_VERSION, "V_PORTAL": LP_VERSION, "STAGING": PB_STAGING, "SHA": "abc1234",
+               "PLUGINS_SHORT": "def5678", "LINE": "main", "LABEL": "main", "MOVES_LATEST": "true"}
+        finished, log = True, ""
+        for name, body in steps:
+            if name == PROMOTE_RECORD:
+                finished = not dies_at_record
+            else:
+                p = subprocess.run(["bash", "-c", body], env=env, cwd=tmp / "tree", capture_output=True, text=True)
+                log += p.stdout + p.stderr
+                finished = p.returncode == 0
+            if not finished:
+                break
+        probe = subprocess.run(["bash", ".github/scripts/check-image-set.sh", "abc1234"], env=env,
+                               cwd=tmp / "tree", capture_output=True, text=True)
+        tags = dict(line.split() for line in registry.read_text().splitlines())
+        return finished, probe.returncode == 0, tags, log + probe.stdout
+
+
+def run_torn_promote_cases(root, case) -> None:
+    steps = promote_steps(root)
+    finished, complete, tags, log = run_promote(root, steps)
+    case("promote: a job that finishes leaves a set the reconcile probe calls complete, in ACR and in the fleet registry",
+         finished and complete and all(tags.get(f"{host}/{repo}:abc1234") == PB_STAGING
+                                       for host in (LP_ACR, LP_REGISTRY) for repo in PROMOTE_SET), log)
+    for what, knobs in (
+            ("phase A", {"dies_at": rf"mw-core-tests:{re.escape(LP_VERSION)}"}),
+            ("the first pointer of phase B (run 35600739589, #10186)", {"dies_at": r"memex-migration:main "}),
+            ("the last write of phase B (the GHCR mirror)", {"dies_at": r"ghcr\.io/"}),
+            ("the fleet registry's half of phase B", {"mirror_dies_at": r":main( |$)"}),
+            ("the promotion record, without which `arm` never offers the set", {"dies_at_record": True}),
+            ("the last commit tag in the fleet registry", {"mirror_dies_at": r"memex-portal-ai:abc1234"})):
+        finished, complete, tags, log = run_promote(root, steps, **knobs)
+        case(f"promote dies at {what}: the reconcile probe reads the set as INCOMPLETE",
+             not finished and not complete, f"finished={finished} complete={complete} tags={sorted(tags)} {log[-600:]}")
+    # A REBUILD of a commit that already has a complete set, dying in phase B: the commit tags still name
+    # the EARLIER build everywhere, so the version read off `memex-migration:<sha>` is one that shipped.
+    earlier = {f"{LP_ACR}/{repo}:{tag}": "staging-abc1234-111" for repo in PROMOTE_SET for tag in ("abc1234", "3.1.10300")}
+    finished, complete, tags, log = run_promote(root, steps, dies_at=r"memex-migration:main ", before=earlier)
+    case("a rebuild that dies in phase B leaves the commit's earlier complete set whole, never half of each",
+         not finished and complete and {tags[f"{LP_ACR}/{repo}:abc1234"] for repo in PROMOTE_SET} == {"staging-abc1234-111"},
+         f"finished={finished} complete={complete} tags={tags}")
 
 
 def run_line_pointer_cases(root, case) -> None:
@@ -2563,6 +2926,7 @@ def run_release_pointer_step(root: Path, body: str, ci_version: str, portal_tags
         tmp = Path(td)
         scripts = tmp / "tree" / ".github" / "scripts"
         scripts.mkdir(parents=True)
+        (scripts / "az_read.py").write_text((root / ".github/scripts/az_read.py").read_text())
         (scripts / "platform-version.py").write_text(
             platform_version if platform_version is not None
             else (root / ".github/scripts/platform-version.py").read_text())
@@ -2659,6 +3023,13 @@ def main() -> int:
             "back into this step (re-point BAKE_VERSION_STEP_ID) or the wiring broke."
         )
 
+    os.environ["AZ_READ_WAIT"] = "0"        # a refused read is asked again at once here
+    # A bare `az acr` listing has no bound: one connection the registry does not answer held two
+    # deliveries for minutes (#10283, #10285). Every listing goes through the one bounded reader.
+    unbounded = [line.strip() for line in (root / WORKFLOW).read_text().splitlines()
+                 if re.search(r"(?<![\w`])az acr (repository|manifest) (show|list)", line)
+                 and not line.lstrip().startswith("#")]
+
     failures: list[str] = []
 
     def case(name: str, ok: bool, detail: str = ""):
@@ -2667,6 +3038,7 @@ def main() -> int:
             print(f"        {detail}")
             failures.append(name)
 
+    case("every registry listing of the workflow is bounded (az_read.py)", not unbounded, str(unbounded))
     workflow_text = (root / WORKFLOW).read_text()
     # The URL behavior is executed by run_control_webhook_cases below. These mutation cases
     # prove that dropping its production wiring or changing the reporter's host goes red.
@@ -2904,18 +3276,96 @@ def main() -> int:
     # every process on the runner (review on MeshWeaver#8372). Executed, not grepped: the script's
     # own signing line must sign exactly as `openssl -hmac` would, with the secret in no argv.
     announce = (root / ".github/scripts/post-self-update-announcement.sh").read_text()
-    sig_line = next((ln.strip() for ln in announce.splitlines() if ln.strip().startswith("SIG=")), "")
-    case("post-self-update-announcement.sh puts the HMAC secret on no command line",
-         sig_line != "" and "-hmac" not in "\n".join(ln for ln in announce.splitlines() if not ln.lstrip().startswith("#")),
+    transport = (root / ".github/scripts/post-signed-inbox.sh").read_text()
+    sig_line = next((ln.strip() for ln in transport.splitlines() if ln.strip().startswith("SIG=")), "")
+    case("post-signed-inbox.sh puts the HMAC secret on no command line",
+         sig_line != "" and "-hmac" not in "\n".join(ln for ln in transport.splitlines() if not ln.lstrip().startswith("#")),
          sig_line or "no SIG= line")
+    case("post-self-update-announcement.sh signs and sends through post-signed-inbox.sh, with no copy of its own",
+         "/post-signed-inbox.sh" in announce and "curl -" not in announce and "SIG=" not in announce, "a second transport")
     with tempfile.TemporaryDirectory() as sig_tmp:
         sig_body, sig_secret = '{"event":"self-update-available","deployment":"memex"}', "s3cr3t"
+        (Path(sig_tmp) / "body").write_text(sig_body)
         proc = subprocess.run(["bash", "-c", f"set -euo pipefail\n{sig_line}\nprintf '%s' \"$SIG\""],
                               capture_output=True, text=True, cwd=sig_tmp,
-                              env={**os.environ, "BODY": sig_body, "SECRET": sig_secret})
+                              env={**os.environ, "BODY_FILE": "body", "SECRET": sig_secret})
         want = "sha256=" + hmac.new(sig_secret.encode(), sig_body.encode(), hashlib.sha256).hexdigest()
         case("...and that line signs exactly the X-Hub-Signature-256 the inbox verifies",
              proc.returncode == 0 and proc.stdout == want, f"rc={proc.returncode} got={proc.stdout!r} want={want!r} {proc.stderr}")
+    # EXECUTED against a stub curl: what the script reads out of an answer (MeshWeaver#10052).
+    accepted = '{"status":"accepted","signature":"verified","sender":null}'
+
+    def announce_run(*answers: tuple[int, str, str]) -> tuple[int, str, int]:
+        """Each answer is (curl exit code, HTTP code, body); the last repeats. -> (rc, output, POSTs sent)"""
+        with tempfile.TemporaryDirectory() as tmp:
+            for no, (rc, http, text) in enumerate(answers, 1):
+                (Path(tmp) / f"a{no}").write_text(text)
+                (Path(tmp) / f"c{no}").write_text(f"{rc} {http}")
+            stub = Path(tmp) / "curl"
+            stub.write_text(f"""#!/usr/bin/env bash
+n=$(( $(cat {tmp}/n 2>/dev/null || echo 0) + 1 )); echo $n > {tmp}/n
+[ $n -le {len(answers)} ] || n={len(answers)}
+while [ $# -gt 0 ]; do [ "$1" != -o ] || cp {tmp}/a$n "$2"; shift; done
+read -r rc http < <(cat {tmp}/c$n; echo)
+printf %s "$http"; exit "$rc"
+""")
+            stub.chmod(0o755)
+            done = subprocess.run(["bash", str(root / ".github/scripts/post-self-update-announcement.sh")],
+                                  capture_output=True, text=True, cwd=tmp,
+                                  env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "RUNNER_TEMP": tmp,
+                                       "GITHUB_STEP_SUMMARY": str(Path(tmp) / "summary"), "ANNOUNCE_RETRY_SECONDS": "0",
+                                       "URL": "https://control.example/api/hooks/Hosting/PlatformBuilds",
+                                       "BODY": "{}", "SECRET": "x", "WHO": "control", "VERSION": "1.2.3"})
+            return done.returncode, done.stdout + done.stderr, int((Path(tmp) / "n").read_text())
+
+    got = announce_run((0, "200", accepted))
+    case("announcement: a plain verified answer passes with ONE POST", got[0] == 0 and got[2] == 1, str(got))
+    got = announce_run((28, "200", accepted))
+    case("announcement: a complete verified answer whose connection hangs IS a hand-over, not 'could not reach'",
+         got[0] == 0 and got[2] == 1 and "::warning::" in got[1], str(got))
+    got = announce_run((28, "200", accepted.replace("verified", "unverified")))
+    case("...while a hung answer that did NOT verify the signature stays red", got[0] == 1, str(got))
+    for label, first in (("cut", (28, "200", accepted[:30])), ("missing", (7, "000", "")), ("503", (0, "503", ""))):
+        got = announce_run(first, (0, "200", accepted))
+        case(f"announcement: a {label} answer is asked again, and the next one decides", got[0] == 0 and got[2] == 2, str(got))
+    got = announce_run((28, "200", accepted[:30]))
+    case("...but never read as a hand-over: red after four attempts", got[0] == 1 and got[2] == 4, str(got))
+    got = announce_run((0, "401", ""))
+    case("announcement: a refused signature is red at once, never retried", got[0] == 1 and got[2] == 1, str(got))
+    hung_answers = {
+        "whole": accepted, "cut": accepted[:-1], "empty": "", "missing": None, "null": accepted.replace('"verified"', "null"),
+        "blank": accepted.replace("verified", ""), "not-required": accepted.replace("verified", "not-required"),
+        "cut after the signature": '{"status":"accepted","signature":"verified","sender":{}', "a list": "[1]",
+        "unrelated, nested": '{"error":{"signature":"verified"}}', "a page quoting it": f"<html>{accepted}</html>"}
+    for label, text in hung_answers.items():
+        if label in ("whole", "missing"):
+            continue
+        got = announce_run((28, "200", text))
+        case(f"announcement: a hung connection with this answer is red: {label}", got[0] == 1, str(got))
+    # The lanes that POST to an inbox INLINE keep a complete answer too: it turned a green main run red (MeshWeaver#10052).
+    case("main-cd.yml: no inline signed POST is left — every delivery goes through post-signed-inbox.sh",
+         "X-Hub-Signature-256: $SIG" not in workflow_text and workflow_text.count("bash .github/scripts/post-signed-inbox.sh") == 2,
+         str(workflow_text.count("bash .github/scripts/post-signed-inbox.sh")))
+    for lane, expected in (("node-repo-ci-failure.yml", 1), ("node-repo-publish-bake.yml", 1)):
+        lane_text = (root / ".github/workflows" / lane).read_text()
+        posts = re.findall(r'curl -sS -o (\S+) -w [^\n]*\\\n(?:[^\n]*\\\n)*[^\n]*X-Hub-Signature-256(?:[^\n]*\\\n)*[^\n]*\) (\|\| [^#\n]*)', lane_text)
+        case(f"{lane}: every inline signed POST is found", len(posts) == expected, str(posts))
+        # …and what the lane DECIDES on a hung connection: the fallback, then the lane's own verdict reading. Without
+        # a verified top-level signature in a whole JSON answer it is red — three lanes only warn on a MISSING verdict,
+        # so the fallback is what refuses (MeshWeaver#10055).
+        for target, fallback in posts:
+            kept = {}
+            for label, text in hung_answers.items():
+                with tempfile.TemporaryDirectory() as tmp:
+                    if text is not None:
+                        (Path(tmp) / "answer").write_text(text)
+                    ran = subprocess.run(["bash", "-euo", "pipefail", "-c", f"code=200; false {fallback.replace(target, 'answer')}; echo $code"],
+                                         capture_output=True, text=True, cwd=tmp)
+                    kept[label] = ran.stdout.strip()
+            case(f"{lane}: on a hung connection ONLY a whole answer whose signature is `verified` counts",
+                 kept == {label: "200" if label == "whole" else "000" for label in hung_answers}, str(kept))
+            case(f"{lane}: …by the same check as post-signed-inbox.sh, not a second pattern",
+                 fallback.split("||")[1].replace(target, '"$RESP"').strip(" {") in transport, fallback)
     case("...and the shipped control-first hands the build over (no handover problem on main-cd.yml)",
          not any("hands the build" in p or "handover" in p for p in separation_problems(workflow_text)),
          str(separation_problems(workflow_text)))
@@ -3048,10 +3498,13 @@ def main() -> int:
     print()
     print(f"── steps `{NUMBER_STEP_ID}` and `{RENUMBER_STEP_ID}` ──")
     run_overtaken_cases(root, case)
+    print("\n── a set is a state of its line, and contains the sets before it (#10114, #10112) ──")
+    run_own_line_cases(root, case)
 
     print()
     print(f"── step `{HEAL_STEP_ID}` ──")
     run_heal_cases(root, case)
+    run_inbox_post_cases(root, case)
 
     print()
     print("── control webhook preflight guard ──")
@@ -3071,6 +3524,10 @@ def main() -> int:
     print()
     print(f"── step `{POINTERS_B_STEP_ID}` (promote, Phase B: the line's label, `latest` per line) ──")
     run_pointers_b_cases(root, case)
+
+    print()
+    print("── job `promote`, every tag-writing step in order: a torn promotion is never complete (#10186) ──")
+    run_torn_promote_cases(root, case)
 
     print()
     print(f"── step `{LINE_POINTERS_STEP_ID}` (arm, Phase D: line pointers + `latest`) ──")

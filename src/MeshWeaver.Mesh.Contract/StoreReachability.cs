@@ -88,17 +88,22 @@ public static class StoreReachability
     /// <para>🚨 Why this is a separate sentence rather than a nuance in the one above.
     /// "Nothing was written" is a claim ABOUT THE DATA, and it is only true when the failure
     /// preceded the write. Saying it after a partial landing tells a caller the store is in a state
-    /// it is not — and the natural next step, retrying the whole batch, then double-writes whatever
-    /// did land. A wrong claim about durability is worse than an vague one, so when we do not know,
-    /// we say we do not know.</para>
+    /// it is not. When we do not know, we say so, and say who finds out: each node is recorded in the
+    /// <see cref="PendingWriteLedger"/> and settled once (#9926). This text is for a bulk create only
+    /// (<see cref="BulkCreationMayHavePartiallyLanded"/>); a single create says it in its own words
+    /// (<see cref="NodeCreationSettledLater"/>), and no other verb may promise it.</para>
     /// </summary>
     /// <param name="operation">The operation, as a sentence subject.</param>
     /// <returns>A message safe to hand to a caller, a log line and an activity alike.</returns>
-    public static string DescribeMayHavePartiallyLanded(string operation)
-        => $"{operation} failed part-way: the data store became unreachable after the write had "
-           + "started, so an UNKNOWN subset may already be durable. This is an availability failure, "
-           + "not a refusal — but read the current state before retrying, because re-sending the "
-           + "whole request could duplicate whatever landed.";
+    private static string DescribeMayHavePartiallyLanded(string operation)
+        => $"{operation} has no result yet: the data store became unreachable after the write had "
+           + $"started, so whether anything was stored is not known yet. {SettledLater}";
+
+    /// <summary>What happens to a write whose answer was lost (#9926), and what the caller may do.</summary>
+    internal const string SettledLater =
+        "The platform settles this once the store answers again: it creates each missing node and "
+        + "completes each stored one. A node it cannot settle is named in the log. Sending the same request "
+        + "again is safe: the node ids are the same, so nothing is duplicated.";
 
     // ── What a caller DOES with "retrying is meaningful" (#7072) ─────────────────────────────────
     //
@@ -365,6 +370,40 @@ public static class StoreReachability
             DescribeNotAttempted($"Node creation at '{path}'"),
             NodeCreationNotAttemptedKey, ("path", path));
 
+    /// <summary>The catalog key for <see cref="NodeCreationSettledLater"/>.</summary>
+    public const string NodeCreationSettledLaterKey = "activity.node.create.storeSettledLater";
+
+    /// <summary>The catalog key for <see cref="NodeCreationOutcomeUnknown"/>.</summary>
+    public const string NodeCreationOutcomeUnknownKey = "activity.node.create.storeOutcomeUnknown";
+
+    /// <summary>
+    /// The verdict for a SINGULAR create that lost the store after its write had started, when the
+    /// platform recorded it and will settle it (#9926).
+    /// </summary>
+    /// <param name="path">The path the create targeted.</param>
+    /// <returns>The keyed verdict.</returns>
+    public static LocalizableText NodeCreationSettledLater(string path)
+        => LocalizableText.Keyed(
+            $"Node creation at '{path}' has no result yet: the data store became unreachable after the write had "
+            + "started, so whether the node was stored is not known yet. The platform settles this once the store "
+            + "answers again: it creates the node if it is missing and completes it if it was stored. If it cannot, "
+            + "the log names the node. Sending the same request again is safe: the node id is the same, so nothing "
+            + "is duplicated.",
+            NodeCreationSettledLaterKey, ("path", path));
+
+    /// <summary>
+    /// The verdict for a SINGULAR create that lost the store after its write had started, when nothing
+    /// could tell later that a stored node is this write's. It promises nothing.
+    /// </summary>
+    /// <param name="path">The path the create targeted.</param>
+    /// <returns>The keyed verdict.</returns>
+    public static LocalizableText NodeCreationOutcomeUnknown(string path)
+        => LocalizableText.Keyed(
+            $"Node creation at '{path}' has no known result: the data store became unreachable after the write had "
+            + "started, and the platform cannot tell later whether this write was stored. Read the node before "
+            + "sending the request again: if it is there, its post-creation steps may not have run.",
+            NodeCreationOutcomeUnknownKey, ("path", path));
+
     /// <summary>
     /// <see cref="DescribeNotAttempted"/> for a BULK create, carried with its catalog key.
     /// </summary>
@@ -376,8 +415,26 @@ public static class StoreReachability
             DescribeNotAttempted($"Bulk creation of {count} node(s)"),
             BulkCreationNotAttemptedKey, ("count", count));
 
+    /// <summary>The catalog key for <see cref="BulkCreationOutcomeUnknown"/>.</summary>
+    public const string BulkCreationOutcomeUnknownKey = "activity.node.bulkCreate.storeOutcomeUnknown";
+
     /// <summary>
-    /// <see cref="DescribeMayHavePartiallyLanded"/> for a BULK create, carried with its catalog key.
+    /// The verdict for a BULK create that lost the store after its write had started, when nothing will
+    /// settle it: a node could not be recorded in the <see cref="PendingWriteLedger"/>. It promises
+    /// nothing, and does not call a retry safe (#10252).
+    /// </summary>
+    /// <param name="count">How many nodes the request carried.</param>
+    /// <returns>The keyed verdict.</returns>
+    public static LocalizableText BulkCreationOutcomeUnknown(int count)
+        => LocalizableText.Keyed(
+            $"Bulk creation of {count} node(s) has no known result: the data store became unreachable after the "
+            + "write had started, and the platform could not record the nodes to settle them later. Read the "
+            + "nodes before sending the request again: one that was stored is skipped by a retry, and its "
+            + "post-creation steps have not run.",
+            BulkCreationOutcomeUnknownKey, ("count", count));
+
+    /// <summary>
+    /// The verdict for a BULK create whose write had already started, carried with its catalog key.
     /// </summary>
     /// <param name="count">How many nodes the request carried.</param>
     /// <returns>The keyed verdict.</returns>

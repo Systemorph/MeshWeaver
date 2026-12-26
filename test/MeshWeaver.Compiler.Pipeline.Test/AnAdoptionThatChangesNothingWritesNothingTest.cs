@@ -61,11 +61,12 @@ public class AnAdoptionThatChangesNothingWritesNothingTest(ITestOutputHelper out
             .Emit("the NodeType must exist", cancellationToken: TestContext.Current.CancellationToken);
     }
 
-    private IObservable<PrebuiltAssemblySeeder.SeedOutcome> Seed(string typePath, byte[] bytes) =>
+    private IObservable<PrebuiltAssemblySeeder.SeedOutcome> Seed(
+        string typePath, byte[] bytes, string? sourceFingerprint = null) =>
         PrebuiltAssemblySeeder.SeedDetailed(
             Mesh, typePath, bytes, pdbBytes: null,
             frameworkMvid: PrebuiltAssemblySeeder.LiveFrameworkMvid, logger: null,
-            dependencies: null, sourceFingerprint: null, moduleVersion: "1.2.0",
+            dependencies: null, sourceFingerprint: sourceFingerprint, moduleVersion: "1.2.0",
             sourcePaths: null, sourceIncludes: null, producerPlatformVersion: null, platformCeiling: null);
 
     /// <summary>Waits until the record carries <paramref name="mvid"/> AND the owner has fulfilled
@@ -77,6 +78,29 @@ public class AnAdoptionThatChangesNothingWritesNothingTest(ITestOutputHelper out
                         && string.Equals(d.LatestAssemblyMvid, mvid, StringComparison.Ordinal)
                         && d.RequestedSourceStampAt is null,
                 "the adoption lands and the owner settles its source stamp");
+
+    /// <summary>MeshWeaver#9409 (review of #10121): the producer's fingerprint is recorded keyed to the
+    /// adopted bytes, whatever the owner then concludes about the live source.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AnAdoption_KeysItsProducersFingerprintToTheBytes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var typePath = $"{TestPartition}/Keyed{Guid.NewGuid().ToString("N")[..8]}";
+        await CreateTypeAsync(typePath);
+        var bytes = EmitAssembly("Keyed" + Guid.NewGuid().ToString("N")[..6]);
+        var mvid = ServedBuildIdentity.OfBytes(bytes)!;
+
+        (await Seed(typePath, bytes, "the-producers-fingerprint")
+                .Should().Within(TestTimeouts.Convergence).Emit("a seed always answers", ct))
+            .Should().Be(PrebuiltAssemblySeeder.SeedOutcome.Adopted);
+
+        var record = await Mesh.GetMeshNodeStream(typePath).Should().Within(TestTimeouts.CrossSilo)
+            .Match(n => n.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)?.LatestAssemblyMvid == mvid,
+                "the adoption lands", cancellationToken: ct);
+        var def = record.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)!;
+        def.BuiltSourceFingerprintMvid.Should().Be(mvid);
+        PrebuiltAssemblySeeder.SourceFingerprintOfBuild(def).Should().Be("the-producers-fingerprint");
+    }
 
     [Fact(Timeout = 120_000)]
     public async Task ReSeedingTheSameBytes_WritesNothing_AndDifferentBytesAreStillAdopted()

@@ -210,6 +210,56 @@ public sealed record ModuleActivationReport(
     public bool IsQuarantinedForPackage(string? packagePath) =>
         !IsUndetermined && ModuleActivationStatus.IsPendingForPackage(Quarantined, packagePath);
 
+    /// <summary>
+    /// The modules whose newest landed build is held back while the mesh stays on the build it runs (#9295).
+    /// Not <see cref="Pending"/>: a restart loads the set, and the set names the build that runs. Init-only,
+    /// for the same binary-compatibility reason as the rows above.
+    /// </summary>
+    public ImmutableList<ModuleHold> Held { get; init; } = [];
+
+    /// <summary>True when the state is KNOWN and a landed build is held back.</summary>
+    public bool HasHeld => !IsUndetermined && !Held.IsEmpty;
+
+    /// <summary>The hold on the module the install record at <paramref name="packagePath"/> landed, or null.
+    /// Blank matches nothing.</summary>
+    /// <param name="packagePath">The install record's mesh path.</param>
+    /// <returns>The hold, or null.</returns>
+    public ModuleHold? HoldForPackage(string? packagePath) =>
+        IsUndetermined || string.IsNullOrWhiteSpace(packagePath)
+            ? null
+            : Held.FirstOrDefault(h => string.Equals(
+                h.PackagePath?.Trim('/'), packagePath.Trim('/'), StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>One line naming every held module, by which package, and what ends it.</summary>
+    /// <param name="held">The holds.</param>
+    /// <param name="maxNamed">How many are named before the line truncates.</param>
+    /// <returns>The sentence.</returns>
+    public static string DescribeHeld(IReadOnlyCollection<ModuleHold> held, int maxNamed = 10)
+    {
+        ArgumentNullException.ThrowIfNull(held);
+        return $"{held.Count} module build(s) are held back, the build that runs stays and no restart changes that: "
+            + string.Join("; ", held.OrderBy(h => h.Name, StringComparer.OrdinalIgnoreCase)
+                .Take(Math.Max(1, maxNamed)).Select(h => $"{h.Name} {h.Describe()}"))
+            + (held.Count > maxNamed ? $"; …(+{held.Count - maxNamed})" : string.Empty);
+    }
+
+    /// <summary>
+    /// The modules the previous platform major ran on this installation that do not run here yet, with that
+    /// major. A major never loads another major's builds, so each one is back when a build for this major has
+    /// landed and its set names it. Empty on an installation that never rolled from one major to the next.
+    /// </summary>
+    public ImmutableSortedSet<string> NotCarriedOver { get; init; } = [];
+
+    /// <summary>The major <see cref="NotCarriedOver"/> compares with, or null.</summary>
+    public int? EarlierMajor { get; init; }
+
+    /// <summary>The one line for <see cref="NotCarriedOver"/>, or null when nothing is missing.</summary>
+    /// <returns>The sentence, or null.</returns>
+    public string? DescribeNotCarriedOver() => NotCarriedOver.IsEmpty ? null
+        : $"{NotCarriedOver.Count} module(s) ran here on platform major {EarlierMajor} and do NOT run on this one: "
+          + $"{string.Join(", ", NotCarriedOver)}. A major loads only its own builds; each module returns when a "
+          + "build for this major has landed and the proposed set names it, unless its package was retired";
+
     /// <summary>One line naming which module set the mesh is on and whether a replica has booted
     /// onto it yet (<see cref="ModuleSetStore.Describe"/>), or null on a deployment with no set
     /// records. The mesh-level half of the report; <see cref="Pending"/> is the per-pod half.</summary>
@@ -259,12 +309,14 @@ public sealed record ModuleActivationReport(
                     + (HasPending ? "; " + ModuleActivationStatus.Describe(Pending) : string.Empty)
                 : ModuleActivationStatus.Describe(Pending))
               + (HasDeferred ? "; " + DescribeDeferred(Deferred) : string.Empty)
+              + (HasHeld ? "; " + DescribeHeld(Held) : string.Empty)
               + (HasDeclined ? "; " + DescribeDeclined(Declined) : string.Empty)
               + (HasQuarantined ? "; " + DescribeQuarantined(Quarantined) : string.Empty)
               + (HasFallbacks ? "; " + DescribeFallbacks(Fallbacks) : string.Empty)
               + (HasFloorAdvisories ? "; " + DescribeFloorAdvisories(FloorAdvisories) : string.Empty)
               + (HasRefused ? "; " + DescribeRefused(Refused) : string.Empty)
-              + (HasTierRefused ? "; " + DescribeTierRefused(TierRefused) : string.Empty);
+              + (HasTierRefused ? "; " + DescribeTierRefused(TierRefused) : string.Empty)
+              + (DescribeNotCarriedOver() is { } missing ? "; " + missing : string.Empty);
 
     /// <summary>
     /// One human-readable line naming the modules that run their PREVIOUS generation (#3649) or
@@ -570,6 +622,10 @@ public sealed class PendingModuleActivations(string moduleRoot)
     /// </summary>
     public IReadOnlySet<string> ImageShippedModules { get; init; } =
         ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>What the previous platform major ran on this installation
+    /// (<see cref="ModuleSetStore.OfEarlierMajor"/>), read once per process. Null where nothing is wired.</summary>
+    internal Lazy<(int Major, ImmutableSortedDictionary<string, string> Generations)?>? EarlierMajor { get; init; }
 
     /// <summary>
     /// Every identity this platform states about itself — the surface identity it compiles content
@@ -1212,6 +1268,8 @@ public sealed class PendingModuleActivations(string moduleRoot)
                 ModulePlatformFloor.RunningVersion, pair.Reason!))
             .ToImmutableList();
 
+        // An unreadable hold record must not read as "nothing is held".
+        var holdNotes = new List<string>();
         return new ModuleActivationReport(
             quarantined.IsEmpty
                 ? notYetLoaded
@@ -1226,6 +1284,18 @@ public sealed class PendingModuleActivations(string moduleRoot)
             Quarantined = quarantined,
             Fallbacks = fallbackRows.ToImmutable(),
             FloorAdvisories = floorAdvisories,
+            // A row counts while the set still names another generation than the one that landed.
+            Held = [.. ModuleHoldStore.Read(ModuleRootPath, holdNotes.Add).Where(hold =>
+                activation.Entries.Any(e => e.Enabled
+                    && string.Equals(e.Name, hold.Name, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(e.Directory, hold.Generation, StringComparison.Ordinal))
+                && sets.Proposed is { } set
+                && !string.Equals(set.Generations.GetValueOrDefault(hold.Name), hold.Generation, StringComparison.Ordinal))],
+            EarlierMajor = EarlierMajor?.Value?.Major,
+            // An entry disabled here was uninstalled on this major: not missing.
+            NotCarriedOver = [.. (EarlierMajor?.Value?.Generations.Keys ?? [])
+                .Where(name => !loadedAssemblyNames.Contains(name)
+                    && !activation.Entries.Any(e => !e.Enabled && string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)))],
             // #4083 — every module whose last landing was refused, from its own marker; a refused
             // first install has no entry, so the markers are the denominator here, not the list.
             Refused = [.. ModuleActivationSidecar.ReadRefusalsObservingToken(
@@ -1237,7 +1307,7 @@ public sealed class PendingModuleActivations(string moduleRoot)
             // install keeps in step with the registry's answer (the same list boot and /health read).
             TierRefused = activation.TierRefusals,
             MeshModuleSet = ModuleSetStore.Describe(sets)
-                + (setNotes.Count > 0 ? " — " + string.Join("; ", setNotes) : string.Empty),
+                + (setNotes.Count + holdNotes.Count > 0 ? " — " + string.Join("; ", setNotes.Concat(holdNotes)) : string.Empty),
         };
     }
 

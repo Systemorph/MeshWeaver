@@ -413,6 +413,24 @@ re-run every ten minutes forever. Pinned by
 watchdog the abandoned scenario times out at `Compiling`). Not established by that change: what
 abandons the compile in the first place.
 
+### 🚨 A Pending is as old as its dispatch, not as the type's last release (#9425)
+
+Both checks above need the age of a `Pending`, and until this change nothing recorded it: it was read
+from `lastReleaseRequestHandledAt` or `lastCompileStartedAt`. Only the release watcher moves the first
+when it dispatches; the adoption stamp, the sources watcher and the kickoffs flip `Pending` without
+touching either. After a roll or an install, an adoption stamp dispatched a type, and the release
+request that followed seconds later read that new `Pending` as old as the type's PREVIOUS release. It
+settled the live dispatch `Unavailable` and dispatched again. The Warning then reported an abandoned
+state of days or weeks that had never stood, and the watchdog had nothing to report because no
+`Pending` had lasted ten minutes.
+
+`DispatchPending`, the one Pending door, now stamps `lastCompileDispatchedAt` with the flip. A
+`Pending` that already stands keeps its time, and a request absorbed meanwhile does not make it
+younger. A record written before the member existed is still aged by the old marks, so one that really
+stands is found. The settle Warning is written once per landed write. 🚨 So a "since" in a Warning from
+an older build is an upper bound on the age, not a measurement. Pinned by
+`APendingIsAsOldAsItsDispatchTest`.
+
 ### 🚨 …and the adoption gate never ends a Pending without an answer (#9425, #9725)
 
 One thing that DID abandon it: the compile watcher's untracked-module gate. For module content it
@@ -700,6 +718,12 @@ overlay drops "please correct the code" for the retry copy (#641),
 **request** (never a timer), and `DynamicTypePreWarmer.WarmOne` reports `PreWarmStatus.TimedOut`
 — which `NodeTypeBakeGateState` files under *not evaluated* rather than as a regression. A real
 Roslyn error on an established set is untouched: `Error` → `CompileError` → it still gates.
+
+**The page is in the viewer's language; the reply is not.** Every activation error page takes its
+heading, reason, summary and guidance from the text catalog when it renders
+(`NodeTypeEnrichmentHelpers.WithCauseOverlay`, #10231). Compiler output, loader messages and
+recorded text without a key are shown as recorded, and the reply to a typed request
+(`UnhandledMessageNack`) stays English because callers and logs read it.
 
 ---
 
@@ -1527,6 +1551,19 @@ The rule (`StaleAdoptionBound`, policy `stale-adoption-bound` in
   the same refusal at Error on every re-check (398 Error lines of that logger in seven days), and
   instance telemetry re-reported the same fingerprint each time. A move on either side is a new
   fact and is an Error again.
+  The owner's judgement (`ADOPTION REFUSED … (Memex#668)`) follows the same rule. The execute-time
+  gate says a refused type once per type and refusal: at **Warning** where the mesh compiles module
+  content, because the refusal already asked for the compile that ends it (MeshWeaver#10182), and at
+  **Critical** where only a new bundle can. The following instances of that type are said at
+  Information, each still named (MeshWeaver#10097).
+- **A refused adoption does not cover the type.** The compile watcher skips a compile when this
+  process's own adoption already is the build (`NodeTypeAdoptionRegistry.StampNaming`). A record
+  whose owner refused that adoption, or found it stale, is not covered, so the compile the refusal
+  asks for runs. Until 2026-12-24 a refused bundle that carried no source fingerprint still read as
+  covered, and the type stood at `Pending` with no build until a forced release, a build of the
+  current source or a restart.
+- **A bundle without a fingerprint that the owner already refused is not written again** while
+  neither module version nor the bound has moved (`PrebuiltAssemblySeeder.OwnerAlreadyRefused`).
 - **A bundle the seeder declines is not a refusal of a serving build**, so it is said at the level
   its consequence earns (`PrebuiltAssemblySeeder.StaleBoundLogLevel`, MeshWeaver#8744/#8745). The
   decline warning always prints the distance and the bound. The bound refuses only one thing there

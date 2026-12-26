@@ -23,9 +23,9 @@ namespace MeshWeaver.PluginCatalog;
 ///
 /// <para><b>Where it is enforced — the proposal, and only there.</b> A landing wave does not move
 /// what the mesh runs; its PROPOSAL does (<c>Doc/Architecture/ModuleSetConvergence</c>). So the
-/// check runs when a wave proposes: a set in which a requirement is not met is NOT proposed, the
-/// refusal names both packages and both versions, and the mesh stays on the set it runs until a
-/// wave lands a dependency that satisfies the floor. Checking at boot instead would have to read
+/// check runs when a wave proposes: a package whose requirement is not met holds back itself and what
+/// depends on it (<see cref="ModuleSetPlan"/>), the log names both packages and both versions, and the
+/// unrelated part of the wave is proposed. Checking at boot instead would have to read
 /// install records before the mesh exists; checking per landing would judge a half-landed wave.</para>
 ///
 /// <para><b>What it deliberately does not judge.</b> A requirement whose dependency has no landed
@@ -168,6 +168,32 @@ public static class ModuleDependencyFloor
     }
 
     /// <summary>
+    /// <paramref name="unmet"/>, each saying what it waits for when that is KNOWN: the dependency's install
+    /// record holds a version that meets the requirement and that needs a newer platform than the one running
+    /// (<see cref="PackagePlatformFloorGate.HeldSentence"/>). Nothing here can meet such a floor before the
+    /// platform rolls, and the roll does. Without that record nothing is claimed: a dependency that is merely
+    /// behind may as well be stuck. A hold the running platform already satisfies is stale and is not a wait.
+    /// Pure.
+    /// </summary>
+    /// <param name="unmet">The unmet floors.</param>
+    /// <param name="installed">The install records they were judged on.</param>
+    /// <param name="runningPlatform">The running platform version, or null when unknown.</param>
+    internal static ImmutableList<UnmetDependencyFloor> WithPlatformWait(
+        ImmutableList<UnmetDependencyFloor> unmet, IReadOnlyList<PackageManifest> installed, string? runningPlatform) =>
+    [
+        .. from floor in unmet
+           let held = installed.Where(p => string.Equals(p.Id, floor.Dependency, StringComparison.Ordinal))
+               .Select(p => (Version: PackagePlatformFloorGate.HeldVersionOf(p.HeldUpdate),
+                   Platform: PackagePlatformFloorGate.HeldFloorOf(p.HeldUpdate)))
+               .FirstOrDefault(h => h.Version is not null
+                   && Satisfies(PackageRequirement.RangeOf(floor.Requirement), h.Version) == true
+                   && PlatformFloor.Evaluate(h.Platform, runningPlatform).IsHeld)
+           select held.Version is null
+               ? floor
+               : floor with { AwaitedVersion = held.Version, AwaitedPlatform = held.Platform },
+    ];
+
+    /// <summary>
     /// Whether <paramref name="dependent"/>'s requirements can speak about the dependency build
     /// <paramref name="entry"/>: a dependent that states a floor is already on the tree's line
     /// (<see cref="OnLine"/>); one that states none speaks only about builds of the legacy line, and
@@ -177,6 +203,12 @@ public static class ModuleDependencyFloor
     private static bool SameLine(PackageManifest dependent, ModuleActivationEntry entry) =>
         MeshWeaver.Hosting.PrebuiltAdoptionPolicy.MajorOf(dependent.MinMeshVersion) is not null
         || BundleLine.Read(entry.FrameworkMvid, entry.MinMeshVersion, fallbackIdentity: null).Line == BundleLine.LegacyLine;
+
+    /// <summary>Whether a requirement of <paramref name="dependent"/> says anything about
+    /// <paramref name="entry"/> on platform line <paramref name="line"/> — the filter
+    /// <see cref="UnmetOnLine"/> applies. Pure.</summary>
+    internal static bool SpeaksAbout(PackageManifest dependent, ModuleActivationEntry entry, int? line) =>
+        OnLine(dependent, line) && (line is null || SameLine(dependent, entry));
 
     /// <summary>Whether <paramref name="record"/> belongs to platform line <paramref name="line"/>: its
     /// declared floor's line equals it, or it declares no floor, or the line is unknown. Pure.</summary>
@@ -191,7 +223,7 @@ public static class ModuleDependencyFloor
     /// through the entry's own <see cref="ModuleActivationEntry.PackagePath"/>
     /// (<c>&lt;source&gt;/&lt;package&gt;</c>). Null when this deployment lands none.
     /// </summary>
-    private static ModuleActivationEntry? LandedModuleOf(
+    internal static ModuleActivationEntry? LandedModuleOf(
         string dependencyId, IReadOnlyList<PackageManifest> installed, ModuleActivationList landed)
     {
         static bool Usable(ModuleActivationEntry e) => e.Enabled && !string.IsNullOrWhiteSpace(e.Version);
@@ -239,9 +271,9 @@ public static class ModuleDependencyFloor
 
     /// <summary>
     /// Ends a landing wave the one checked way: reads the install records, then proposes the set
-    /// the activation record describes only when every requirement is met
+    /// the activation record describes, less what an unmet requirement holds back
     /// (<see cref="ModuleLandingService.ProposeCheckedModuleSet"/>).
-    /// Faults when the set is refused or the records cannot be read — the callers' existing answer
+    /// Faults when no safe set can be named or the records cannot be read — the callers' existing answer
     /// to a fault is "the mesh stays on its current set, the next wave proposes again".
     /// </summary>
     /// <param name="hub">The mesh hub.</param>
@@ -269,13 +301,22 @@ public static class ModuleDependencyFloor
     {
         ArgumentNullException.ThrowIfNull(landing);
         ArgumentNullException.ThrowIfNull(aboutToInstall);
+        return ProposeHoldingBack(hub, landing, aboutToInstall, ImmutableHashSet<string>.Empty).Select(answer => answer.Set);
+    }
+
+    /// <summary>The same, for a pass that may not activate every landed module
+    /// (<see cref="ModuleLandingService.ProposeHoldingBack"/>).</summary>
+    internal static IObservable<(ModuleSet? Set, ImmutableSortedSet<string> Held)> ProposeHoldingBack(
+        IMessageHub hub, ModuleLandingService landing, IReadOnlyList<PackageManifest> aboutToInstall,
+        IReadOnlySet<string> uncleared)
+    {
         // 🚨 BOTH, never one in place of the other: the record read is an eventually consistent
         // query that may still return a manifest phase 2 has just replaced, and the selection's
         // manifest may not have installed at all (held, failed). Every requirement either states
         // must be met — a stricter check fails closed, and the next wave proposes again.
-        return ReadInstalled(hub).SelectMany(installed => landing.ProposeCheckedModuleSet(installed
+        return ReadInstalled(hub).SelectMany(installed => landing.ProposeHoldingBack(installed
             .Concat(aboutToInstall.Where(p => !string.IsNullOrWhiteSpace(p.Id)))
-            .ToImmutableList()));
+            .ToImmutableList(), uncleared));
     }
 }
 
@@ -300,8 +341,28 @@ public sealed record UnmetDependencyFloor(
     /// unmet (<see cref="ModuleLandingService.ProposeCheckedModuleSet"/>).</summary>
     public string? DependentModule { get; init; }
 
-    /// <summary>The one sentence every surface prints for it — both packages, both versions.</summary>
-    public string Describe() =>
+    /// <summary>The platform version this floor waits for, or null when it is not known to wait for one
+    /// (<see cref="ModuleDependencyFloor.WithPlatformWait"/>).</summary>
+    public string? AwaitedPlatform { get; init; }
+
+    /// <summary>The dependency's version that meets the floor and needs <see cref="AwaitedPlatform"/>.</summary>
+    public string? AwaitedVersion { get; init; }
+
+    /// <summary>Whether the loaded dependency is already ABOVE the requirement: no later build of it can meet
+    /// the floor, so only an update of the dependent ends the hold.</summary>
+    public bool NeedsADependentUpdate =>
+        LoadedVersion.Length > 0 && PackageRequirement.IsAbove(PackageRequirement.RangeOf(Requirement), LoadedVersion);
+
+    /// <summary>The one sentence every surface prints for it — both packages, both versions, and what ends it
+    /// when that is known.</summary>
+    public string Describe() => Finding()
+        + (AwaitedPlatform is { } platform
+            ? $"; '{Dependency}' {AwaitedVersion} meets it and needs platform ≥ {platform}"
+            : NeedsADependentUpdate
+                ? $"; no later '{Dependency}' can meet it, '{Dependent}' itself has to be updated"
+                : "");
+
+    private string Finding() =>
         $"'{Dependent}'{(DependentVersion is { Length: > 0 } v ? $" {v}" : "")} requires {Requirement}, "
         + (LoadedVersion.Length == 0
             ? $"but package '{Dependency}' is MISSING its module: no copy of '{Module}' is landed here"

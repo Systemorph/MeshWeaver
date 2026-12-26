@@ -178,6 +178,9 @@ public static class PluginCatalogConfigurationExtensions
                 // Resolves the effective registry token: configured token, else the stored
                 // auto-registration credential (decrypted), else empty.
                 .AddSingleton<RegistryTokenResolver>()
+                // The same signature on the console line, for a log reader (Telemetry:ErrorReports:PrintSignature,
+                // off by default).
+                .AddErrorSignatureToConsole()
                 // Instance telemetry (Doc/Architecture/InstanceTelemetry): what this instance says
                 // about itself on every token exchange — platform version, commit, home URL and a
                 // package summary memoised off the combo reader — stamped by the registry as the
@@ -336,6 +339,8 @@ public static class PluginCatalogConfigurationExtensions
                         ?.Get(Mesh.Threading.IoPoolNames.FileSystem)
                         ?? Mesh.Threading.IoPool.Unbounded,
                     Logger = sp.GetService<ILogger<PendingModuleActivations>>(),
+                    EarlierMajor = new(() => ModuleSetStore.OfEarlierMajor(
+                        sp.GetService<IConfiguration>()?[ModuleRoot.ConfigKey], ModuleRoot.RunningMajor)),
                     // The registry's answer for the modules it holds wins over the AppDomain's: two
                     // generations of one name coexist after a live swap until the old one is
                     // collected (policy module-live-update-default).

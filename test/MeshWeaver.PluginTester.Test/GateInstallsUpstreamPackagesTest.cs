@@ -149,6 +149,127 @@ public class GateInstallsUpstreamPackagesTest(ITestOutputHelper output)
         }
     }
 
+    /// <summary>
+    /// A package of the SAME repo the change does not reach (MeshWeaver.Plugins#8811, <c>--support</c>):
+    /// installed, so the gated package's typed nodes resolve, and none of its own types judged. A list
+    /// that leaves nothing to gate is refused, never a pass.
+    /// </summary>
+    [Fact(Timeout = 900_000)]
+    public async Task APackageTheChangeDoesNotReach_IsInstalledAndNotJudged()
+    {
+        var repo = TempDirectory("mw-support");
+        try
+        {
+            Write(repo, "Base/index.json", BaseIndexJson);
+            Write(repo, "Base/Widget.json", BaseTypeJson);
+            Write(repo, "Base/Widget/Source/Widget.cs", BaseSource);
+            Write(repo, "Course/index.json", CourseIndexJson);
+            Write(repo, "Course/Lesson1.json", CourseLessonJson);
+            Write(repo, "Course/Card.json", CourseCardJson);
+            Write(repo, "Course/Card/Source/Card.cs", CourseCardSource);
+
+            async Task<GateReport> Gate(params string[] notReached)
+            {
+                var log = new StringWriter();
+                var report = await PluginGateRunner.Run(new GateOptions
+                {
+                    RepoRoot = repo,
+                    Output = log,
+                    NotReached = [.. notReached],
+                    CompileTimeout = TimeSpan.FromMinutes(4),
+                    RenderTimeout = TimeSpan.FromMinutes(2),
+                }).FirstAsync().Await(TestContext.Current.CancellationToken);
+                report.WriteSummary(log);
+                output.WriteLine(log.ToString());
+                return report;
+            }
+
+            var report = await Gate("Base");
+            Assert.Null(report.FatalError);
+            var support = report.Packages.Single(p => p.Id == "Base");
+            Assert.True(support.Support && support.NotReached);
+            Assert.Null(support.InstallError);
+            Assert.Empty(support.NodeTypes);
+            var gated = report.Packages.Single(p => p.Id == "Course");
+            Assert.False(gated.Support);
+            Assert.Null(gated.InstallError);
+            Assert.NotEmpty(gated.NodeTypes);
+            Assert.Equal(0, report.ExitCode);
+
+            var nothing = await Gate("Base", "Course");
+            Assert.Contains("nothing would be gated", nothing.FatalError);
+            Assert.NotEqual(0, nothing.ExitCode);
+        }
+        finally
+        {
+            Cleanup(repo);
+        }
+    }
+
+    /// <summary>
+    /// 🚨 The same satellite FANNED OUT (MeshWeaver#10270): two real shard runs with the seed. The
+    /// receipts must count the repo's two packages, not the seeded one, because the fold compares that
+    /// total with the packages the shards judged; and each package is judged on exactly one shard.
+    /// </summary>
+    [Fact(Timeout = 900_000)]
+    public async Task ASeededFanOut_CountsAndJudgesExactlyTheSatellitesOwnPackages()
+    {
+        var repo1 = TempDirectory("mw-up-src");
+        var repo2 = TempDirectory("mw-up-satellite");
+        var seedDir = TempDirectory("mw-up-seed");
+        try
+        {
+            Write(repo1, "Base/index.json", BaseIndexJson);
+            Write(repo1, "Base/Widget.json", BaseTypeJson);
+            Write(repo1, "Base/Widget/Source/Widget.cs", BaseSource);
+            foreach (var id in new[] { "Course", "Drill" })
+            {
+                Write(repo2, $"{id}/index.json", CourseIndexJson.Replace("Course", id));
+                Write(repo2, $"{id}/Lesson1.json", CourseLessonJson.Replace("Course", id));
+                Write(repo2, $"{id}/Card.json", CourseCardJson.Replace("Course", id));
+                Write(repo2, $"{id}/Card/Source/Card.cs", CourseCardSource);
+            }
+            foreach (var root in new[] { repo1, repo2 })
+                Assert.Null(TreeBake.Run(new TreeBake.Options
+                {
+                    RepoRoot = root, OutputDirectory = seedDir, SourceSha = "cafebabe",
+                    Output = TextWriter.Null,
+                }).FatalError);
+
+            var judged = new List<string>();
+            foreach (var index in new[] { 1, 2 })
+            {
+                var (seed, problem) = BakeSeed.Read(seedDir, PrebuiltAssemblySeeder.LiveFrameworkMvid);
+                Assert.Null(problem);
+                var log = new StringWriter();
+                var report = await PluginGateRunner.Run(new GateOptions
+                {
+                    RepoRoot = repo2,
+                    Output = log,
+                    Seed = seed,
+                    Shard = new GateShard(index, 2),
+                    CompileTimeout = TimeSpan.FromMinutes(4),
+                    RenderTimeout = TimeSpan.FromMinutes(2),
+                }).FirstAsync().Await(TestContext.Current.CancellationToken);
+                report.WriteSummary(log);
+                output.WriteLine(log.ToString());
+
+                Assert.Null(report.FatalError);
+                Assert.Equal(0, report.ExitCode);
+                Assert.Contains($"shard {index}/2: gating 1 of 2 discovered package(s)", log.ToString());
+                Assert.True(report.Packages.Single(p => p.Id == "Base").Upstream);
+                judged.AddRange(report.Packages.Where(p => !p.Upstream && !p.Support).Select(p => p.Id));
+            }
+            Assert.Equal(["Course", "Drill"], judged.OrderBy(id => id, StringComparer.Ordinal));
+        }
+        finally
+        {
+            Cleanup(repo1);
+            Cleanup(repo2);
+            Cleanup(seedDir);
+        }
+    }
+
     private sealed class StringWriterAdapter(ITestOutputHelper output) : StringWriter
     {
         public override void WriteLine(string? value) => output.WriteLine(value ?? string.Empty);

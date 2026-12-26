@@ -130,6 +130,13 @@ public sealed record GateOptions
     public GateShard? Shard { get; init; }
 
     /// <summary>
+    /// The repo's own packages the change under test does not reach (<c>--support a,b</c>): installed
+    /// where a gated package needs them, compiled into the bake like every other, but not rendered and
+    /// their Tests areas not run. The caller's selector names them; empty gates everything mounted.
+    /// </summary>
+    public ImmutableHashSet<string> NotReached { get; init; } = [];
+
+    /// <summary>
     /// Whether the gate mesh serves a CLOSED type set (<see cref="MeshWeaver.Mesh.ClosedTypeSet"/>) —
     /// set from the image's own <c>Mesh__ClosedTypeSet</c> at the console boundary
     /// (<see cref="GateClosedTypeSet.FromProcessEnvironment"/>), so a closed image is gated as the
@@ -294,12 +301,24 @@ public static class PluginGateRunner
         // one shard cannot know whether its siblings covered the rest, so the check that the
         // slices are a disjoint COVER happens where all of them are visible.
         var support = ImmutableHashSet<string>.Empty;
-        if (options.Shard is { } shard)
+        var notReached = ImmutableHashSet<string>.Empty;
+        if (options.Shard is not null || options.NotReached.Count > 0)
         {
+            var shard = options.Shard ?? new GateShard(1, 1);
             var assignment = GateShardPlan.Assign(
-                ordered, LocalNodeRepo.DependencyMap(packages, snapshot), shard);
-            options.Output.WriteLine(GateShardPlan.Describe(shard, ordered.Count, assignment));
+                ordered, LocalNodeRepo.DependencyMap(packages, snapshot), shard, upstreamIds,
+                options.NotReached);
+            // Nothing left to gate is never a pass: the caller names no package to gate at all by
+            // not running the gate, so a list covering everything is a broken selection.
+            if (options.NotReached.Count > 0 && assignment.Discovered == 0)
+                return Observable.Return(new GateReport([])
+                {
+                    FatalError = "--support names every package under the repository root, so nothing would be "
+                                 + $"gated: {string.Join(", ", options.NotReached.Order(StringComparer.Ordinal))}",
+                });
+            options.Output.WriteLine(GateShardPlan.Describe(shard, assignment));
             support = assignment.Support.Select(p => p.Id).ToImmutableHashSet(StringComparer.Ordinal);
+            notReached = assignment.NotReached.Select(p => p.Id).ToImmutableHashSet(StringComparer.Ordinal);
             ordered = assignment.Installed;
         }
 
@@ -308,7 +327,8 @@ public static class PluginGateRunner
         return ordered
             .Select(package => TestPackage(
                 harness, options, snapshot, package,
-                upstreamIds.Contains(package.Id), support.Contains(package.Id)))
+                upstreamIds.Contains(package.Id), support.Contains(package.Id))
+                .Select(result => result with { NotReached = notReached.Contains(package.Id) }))
             .ToObservable().Concat().ToList()
             .Select(results => new GateReport(results.ToImmutableList()));
     }

@@ -25,10 +25,10 @@ namespace MeshWeaver.PluginCatalog;
 /// </summary>
 internal sealed class ModuleSetRefusalLogMemo
 {
-    /// <summary>The family of the whole-set refusal (a content-only dependent's floor is unmet).</summary>
+    /// <summary>The family of the whole-set refusal (a running module would be lost).</summary>
     public const string Refusal = "refusal";
 
-    /// <summary>The family of a dependent module held back from the proposed set.</summary>
+    /// <summary>The family of what an unmet requirement holds back, and why.</summary>
     public const string HoldBack = "hold-back";
 
     private readonly object gate = new();
@@ -102,8 +102,8 @@ internal sealed class ModuleSetRefusalLogMemo
 }
 
 /// <summary>
-/// The fault a module-set proposal answers with when a declared dependency floor refuses the whole
-/// set (MeshWeaver#6067). <see cref="Repeat"/> says whether this exact refusal was already reported
+/// The fault a module-set proposal answers with when no set can be named without taking
+/// away a module that runs (MeshWeaver#9295; before it, whenever a declared dependency floor was unmet). <see cref="Repeat"/> says whether this exact refusal was already reported
 /// by an earlier wave, so a caller that logs the fault logs it once per change and at Debug after
 /// (<see cref="LevelFor"/>), matching the landing service's own refusal line (MeshWeaver#6192).
 /// </summary>

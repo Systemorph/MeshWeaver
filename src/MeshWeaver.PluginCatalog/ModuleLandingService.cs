@@ -8,6 +8,7 @@ using System.Text;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Plugin.Packaging;
+using MeshWeaver.Messaging;
 using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.PluginCatalog;
@@ -504,7 +505,7 @@ public sealed class ModuleLandingService : IDisposable
 
     private readonly IoPool pool = new(1);
     private readonly string baseDirectory;
-    private readonly ILogger<ModuleLandingService>? logger;
+    private readonly ILogger? logger;
     private readonly Subject<Unit> activationChanged = new();
 
     // 🚨 Every EMISSION goes through the synchronized façade, never `activationChanged` directly.
@@ -572,7 +573,7 @@ public sealed class ModuleLandingService : IDisposable
         ILogger<ModuleLandingService>? logger = null,
         string? baseDirectory = null)
     {
-        this.logger = logger;
+        this.logger = logger.NeverThrowing();
         this.baseDirectory = baseDirectory ?? AppContext.BaseDirectory;
         announce = Subject.Synchronize(activationChanged);
         announceProposed = Subject.Synchronize(moduleSetProposed);
@@ -774,6 +775,39 @@ public sealed class ModuleLandingService : IDisposable
             .Do(_ => AnnounceActivationChanged());
 
     /// <summary>
+    /// <see cref="ShelveModule"/> for a bundle read one entry at a time (MeshWeaver.Plugins#8031): the
+    /// same landing under the same rules, with the closure copied from the archive to the shelf instead
+    /// of held in memory. At most one entry's bytes are held at once.
+    ///
+    /// <para>🚨 The landing reads <paramref name="bundle"/> on the pool, so its stream must stay open until
+    /// this observable TERMINATES, also when the caller has stopped waiting for it. A bundle closed
+    /// earlier fails the landing before its commit, and leaves nothing on the shelf.</para>
+    /// </summary>
+    /// <param name="name">The module name — its entry DLL name without extension.</param>
+    /// <param name="bundle">The opened, verified bundle. Not disposed here.</param>
+    /// <param name="frameworkMvid">See <see cref="LandModule"/>.</param>
+    /// <param name="packagePath">See <see cref="LandModule"/>.</param>
+    /// <param name="version">See <see cref="LandModule"/>.</param>
+    /// <param name="minMeshVersion">See <see cref="LandModule"/>.</param>
+    /// <param name="sourceCommit">See <see cref="LandModule"/>.</param>
+    public IObservable<ModuleLandingOutcome> ShelveBundle(
+        string name,
+        ModuleBundle bundle,
+        string? frameworkMvid = null,
+        string? packagePath = null,
+        string? version = null,
+        string? minMeshVersion = null,
+        string? sourceCommit = null)
+        => pool.InvokeBlocking(ct =>
+            LandCore(name, bundle.Files, frameworkMvid, packagePath, version, minMeshVersion,
+                bundle.StaticAssets, sourceCommit, bundle.NativeAssets,
+                holdUnloadable: true, keepNewerHead: true, ct))
+            .Do(_ => AnnounceActivationChanged());
+
+    private static IReadOnlyList<ModuleBundleEntry> Entries(IReadOnlyList<(string Path, byte[] Bytes)>? files)
+        => [.. (files ?? []).Select(f => ModuleBundleEntry.Of(f.Path, f.Bytes))];
+
+    /// <summary>
     /// Validates one module-relative asset path: forward slashes, no rooting, no traversal, and
     /// every segment a legal file name. These strings become PATHS UNDER the module folder, so a
     /// segment that escapes it is a write anywhere the process can reach — refused here, before
@@ -839,8 +873,15 @@ public sealed class ModuleLandingService : IDisposable
     /// written to the caller meanwhile.</para>
     /// </summary>
     public IObservable<ModuleActivationList> GetActivation()
-        => ReadPool.InvokeBlocking(ct => ModuleActivationSidecar.ReadFor(baseDirectory,
-            msg => logger?.LogError("{Message}", msg), platform, ct, logMemo));
+        => ReadPool.InvokeBlocking(ct => ReadBesideTheSet(msg => logger?.LogError("{Message}", msg), ct));
+
+    /// <summary>The activation record with the mesh's set beside it, which alone states the version of a
+    /// module held back over several landings.</summary>
+    private ModuleActivationList ReadBesideTheSet(Action<string> onCorrupt, CancellationToken ct) =>
+        ModuleActivationSidecar.ReadFor(baseDirectory, onCorrupt, platform, ct, logMemo) with
+        {
+            MeshModuleSet = ModuleSetStore.ReadObservingToken(baseDirectory, null, null, ct).Proposed,
+        };
 
     /// <summary>
     /// <see cref="GetActivation"/>, read WHOLE or not at all: a read that reported a corrupt or
@@ -854,11 +895,11 @@ public sealed class ModuleLandingService : IDisposable
         => ReadPool.InvokeBlocking(ct =>
         {
             var faults = ImmutableList<string>.Empty;
-            var list = ModuleActivationSidecar.ReadFor(baseDirectory, msg =>
+            var list = ReadBesideTheSet(msg =>
             {
                 faults = faults.Add(msg);
                 logger?.LogError("{Message}", msg);
-            }, platform, ct, logMemo);
+            }, ct);
             if (!faults.IsEmpty)
                 throw new InvalidOperationException(
                     $"the activation record could not be read whole ({faults.Count} fault(s): "
@@ -937,6 +978,10 @@ public sealed class ModuleLandingService : IDisposable
     /// tests; the system clock in production.</summary>
     internal TimeProvider ServedActivationClock { get; init; } = TimeProvider.System;
 
+    /// <summary>Seam for the platform-wait pin (InternalsVisibleTo): the running platform version a held
+    /// dependency is judged against. A test process is a source build, against which no floor is ordered.</summary>
+    internal Func<string?> RunningPlatformVersion { get; init; } = () => ModulePlatformFloor.RunningVersion;
+
     /// <summary>Seam for the interleaving pins (InternalsVisibleTo): runs on the derivation's own
     /// thread once the list has been read and before it is published, with the write generation
     /// the derivation belongs to. Null in production.</summary>
@@ -1013,8 +1058,7 @@ public sealed class ModuleLandingService : IDisposable
             // reader sharing it sees the cancel) and the finally below releases the slot, so the next
             // served read starts a fresh one.
             var served = new ServedActivation(
-                ModuleActivationSidecar.ReadFor(baseDirectory,
-                    msg => logger?.LogError("{Message}", msg), platform, cancellationToken, logMemo),
+                ReadBesideTheSet(msg => logger?.LogError("{Message}", msg), cancellationToken),
                 ServedActivationClock.GetUtcNow(),
                 refresh.Generation);
             BeforeServedPublish?.Invoke(refresh.Generation);
@@ -1064,12 +1108,12 @@ public sealed class ModuleLandingService : IDisposable
 
     /// <summary>
     /// <see cref="ProposeModuleSet"/>, with the set CHECKED against what the installed packages
-    /// require (MeshWeaver#6067): when any requirement of <paramref name="installed"/> is not met
-    /// by the version the set would load for the dependency's module
-    /// (<see cref="ModuleDependencyFloor.Unmet"/>), nothing is proposed — every unmet requirement
-    /// is logged as an error naming both packages and both versions, and the call FAULTS, which
-    /// every caller already answers by leaving the mesh on the set it runs. A set no replica should
-    /// boot onto is never written; the next wave that lands a satisfying dependency proposes.
+    /// require (MeshWeaver#6067): a package of <paramref name="installed"/> whose requirement the landed
+    /// set does not meet holds back itself and what depends on it, whatever stays has to work with whatever
+    /// moves, and the unrelated part of the wave is proposed (<see cref="ModuleSetPlan"/>, #9295). Every
+    /// hold is logged once per change, naming both packages and both versions. The call FAULTS, and the mesh
+    /// stays on the set it runs, only when a record could not be read or when no set can be named without
+    /// taking away a module that runs.
     /// </summary>
     /// <param name="installed">The install records whose <see cref="PackageManifest.Requires"/>
     /// the set must meet. Empty checks nothing — the unchecked proposal.</param>
@@ -1078,6 +1122,15 @@ public sealed class ModuleLandingService : IDisposable
     /// a dependent repository into a CS0419 under <c>-warnaserror</c>.</para>
     /// <returns>The set that was proposed, or null when the wave changed nothing.</returns>
     public IObservable<ModuleSet?> ProposeCheckedModuleSet(IReadOnlyList<PackageManifest> installed)
+        => ProposeHoldingBack(installed, ImmutableHashSet<string>.Empty).Select(answer => answer.Set);
+
+    /// <summary><see cref="ProposeCheckedModuleSet"/> for a caller that may not activate every landed module:
+    /// each of <paramref name="uncleared"/> stays on the build that runs, with everything that requires it,
+    /// and the rest is proposed. Emits the set (null when nothing changed) and what was held back.</summary>
+    /// <param name="installed">The install records the set must meet.</param>
+    /// <param name="uncleared">The modules the caller could not clear.</param>
+    internal IObservable<(ModuleSet? Set, ImmutableSortedSet<string> Held)> ProposeHoldingBack(
+        IReadOnlyList<PackageManifest> installed, IReadOnlySet<string> uncleared)
         => pool.InvokeBlocking(ct =>
         {
             // 🚨 Never from a PARTIAL read (post-merge review of #4427): a module the read dropped,
@@ -1103,123 +1156,196 @@ public sealed class ModuleLandingService : IDisposable
             // whole dependency set move together, or the dependent stays on the generation the mesh runs.
             var unmet = ModuleDependencyFloor.Unmet(installed ?? [], landed)
                 .AddRange(ModuleDependencyFloor.MissingOnLine(installed ?? [], landed, BundleLine.RunningLine(null), ShippedWithImage));
-            var holdBack = ImmutableList<string>.Empty;
-            var transitive = ImmutableList<(string Module, string Dependent)>.Empty;
+            unmet = ModuleDependencyFloor.WithPlatformWait(unmet, installed ?? [], RunningPlatformVersion());
+            // #9295 — an unmet requirement holds back its package and what depends on it, and no more: the
+            // unrelated part of the wave is proposed (ModuleSetPlan states the rules).
+            var unreadable = ImmutableList<string>.Empty;
+            var index = ModuleSetStore.Read(baseDirectory,
+                msg =>
+                {
+                    unreadable = unreadable.Add(msg);
+                    logger?.LogWarning("{Message}", msg);
+                },
+                onNotice: msg => logger?.LogWarning("{Message}", msg));
+            // The plan asks for the same few versions many times, and a miss reads the landing records.
+            var versions = new Dictionary<(string Module, string Generation), string?>();
+            string? versionOf(string module, string generation) =>
+                versions.TryGetValue((module, generation), out var known) ? known
+                    : versions[(module, generation)] = VersionOf(landed, index.Proposed, module, generation);
+            var plan = ModuleSetPlan.Of(installed ?? [], landed, unmet, index.Proposed, BundleLine.RunningLine(null),
+                versionOf, ShippedWithImage, uncleared);
             var identity = platform();
-            // #6192 — the dependents this pass JUDGED: only their refusals can be found cleared here.
+            // #6192 — the dependents this pass JUDGED: only their holds can be found cleared here. The
+            // unchecked proposal (a registry publish) judges none and says nothing about them.
             var judged = (installed ?? []).Select(p => p.Id).Where(id => !string.IsNullOrWhiteSpace(id))
                 .ToImmutableHashSet(StringComparer.Ordinal);
-            var none = ImmutableHashSet<string>.Empty;
-            if (!unmet.IsEmpty)
-            {
-                // A dependent that lands a module HOLDS ITSELF BACK; it does not poison the wave.
-                // Refusing the whole proposal kept every unrelated module of the wave (the providers
-                // that went live beside it) off the mesh until the dependency landed — measured
-                // 2026-11-23 on control: OpenAI's floor (AI@^4.1.0) refused every proposal for two
-                // hours while AI 4.1.0 was published after it. A floor with NO module to hold back
-                // (a content-only dependent) still refuses, exactly as before.
-                if (unmet.Any(u => string.IsNullOrWhiteSpace(u.DependentModule)))
-                {
-                    // 🚨 #6192 — ONE report per change, Debug after: a replica held on an older platform
-                    // refuses every wave until it rolls, and the refusal on every wave was ~2,700 error
-                    // lines a day on one instance. A new dependent, requirement, loaded build or platform
-                    // is a new key and is reported at Error again.
-                    var keyed = unmet.Select(u => (Floor: u, Key: ModuleSetRefusalLogMemo.Key(u.Describe(), identity)))
-                        .ToImmutableList();
-                    var news = refusalLog.Advance(ModuleSetRefusalLogMemo.Refusal,
-                        keyed.Select(k => (k.Key, k.Floor.Dependent)));
-                    refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, judged,
-                        keyed.Select(k => k.Key).ToImmutableHashSet(StringComparer.Ordinal));
-                    foreach (var (floor, key) in keyed)
-                        logger?.Log(ModuleSetRefusalLogMemo.LevelFor(news.Contains(key), LogLevel.Error),
-                            "[ModuleSet] NOT proposing the landed module set: {Unmet}", floor.Describe());
-                    throw new ModuleSetRefusedException(
-                        $"Not proposing a module set: {unmet.Count} declared dependency floor(s) are not met "
-                        + $"by the modules it would load — {string.Join(" | ", unmet.Select(u => u.Describe()))}. "
-                        + "The mesh stays on the set it runs until a wave lands a dependency that satisfies "
-                        + "every floor (MeshWeaver#6067).",
-                        repeat: news.IsEmpty);
-                }
-                refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, judged, none);
-                holdBack = unmet.Select(u => u.DependentModule ?? throw new InvalidOperationException("Unmet dependency module name must not be null.")).Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToImmutableList();
-                // Transitive: a held-back module is not what the proposed set loads, so whatever
-                // declares a requirement on its package is held back too (its floor was judged
-                // against the LANDED version, which the set no longer carries). A content-only
-                // dependent has no module in the set and is skipped.
-                var heldPackages = unmet.Select(u => u.Dependent).ToHashSet(StringComparer.Ordinal);
-                var grew = true;
-                while (grew)
-                {
-                    grew = false;
-                    foreach (var record in installed ?? [])
-                    {
-                        if (string.IsNullOrWhiteSpace(record.Id) || heldPackages.Contains(record.Id)
-                            || !record.Requires.Any(r =>
-                                heldPackages.Contains(PackageDependencyGraph.DependencyId(r))))
-                            continue;
-                        if (string.IsNullOrWhiteSpace(record.Module))
-                            continue; // content-only: nothing of it loads in the set
-                        heldPackages.Add(record.Id);
-                        holdBack = holdBack.Add(record.Module);
-                        transitive = transitive.Add((record.Module, record.Id));
-                        grew = true;
-                    }
-                }
-                // #6192 — the same once-per-change rule as the refusal above: a hold-back stands on
-                // every wave until the dependency lands, and only a change is news.
-                var holdKeys = unmet
-                    .Select(u => (Floor: u, Key: ModuleSetRefusalLogMemo.Key(u.Describe(), identity)))
-                    .ToImmutableList();
-                var transitiveKeys = transitive
-                    .Select(t => (t.Module, t.Dependent,
-                        Key: ModuleSetRefusalLogMemo.Key("transitive:" + t.Module, identity)))
-                    .ToImmutableList();
-                var holdFacts = holdKeys.Select(k => (k.Key, k.Floor.Dependent))
-                    .Concat(transitiveKeys.Select(k => (k.Key, k.Dependent)))
-                    .ToImmutableList();
-                var holdNews = refusalLog.Advance(ModuleSetRefusalLogMemo.HoldBack, holdFacts);
-                refusalLog.Retire(ModuleSetRefusalLogMemo.HoldBack, judged,
-                    holdFacts.Select(f => f.Key).ToImmutableHashSet(StringComparer.Ordinal));
-                foreach (var (module, _, key) in transitiveKeys)
-                    logger?.Log(ModuleSetRefusalLogMemo.LevelFor(holdNews.Contains(key), LogLevel.Warning),
-                        "[ModuleSet] HOLDING BACK module '{Module}' too — it requires a held-back package.",
-                        module);
-                foreach (var (floor, key) in holdKeys)
-                    logger?.Log(ModuleSetRefusalLogMemo.LevelFor(holdNews.Contains(key), LogLevel.Warning),
-                        "[ModuleSet] HOLDING BACK module '{Module}' from the proposed set — its floor is not "
-                        + "met by the landed set (it joins the wave that lands the dependency): {Unmet}",
-                        floor.DependentModule, floor.Describe());
-            }
-            else
-            {
-                // Retires only what this pass JUDGED: the unchecked proposal (a registry publish) judges
-                // no record, and says nothing about whether a refusal still stands.
-                refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, judged, none);
-                refusalLog.Retire(ModuleSetRefusalLogMemo.HoldBack, judged, none);
-            }
+            ReportHolds(installed ?? [], landed, unmet, uncleared, plan, identity, judged);
+            RefuseWhatWouldLoseAModule(plan, index, unreadable, identity, judged);
             // The last boundary: nothing is written until here, so a cancel stops a wave's proposal
             // whole and the mesh stays on the set it runs (the state every caller already handles
             // when a proposal faults). Past this point the proposal is one write and runs to the end.
             ct.ThrowIfCancellationRequested();
-            var proposed = ModuleSetStore.Propose(baseDirectory, landed,
-                proposedBy: Environment.MachineName,
-                onCorrupt: msg => logger?.LogWarning("{Message}", msg),
-                holdBack: holdBack);
+            var proposed = ModuleSetStore.ProposePlanned(baseDirectory, index, plan.Generations,
+                plan.RequirementsOf(installed ?? [], landed, index.Proposed),
+                plan.Generations
+                    .SelectMany(kv => versionOf(kv.Key, kv.Value) is { } version && !string.IsNullOrWhiteSpace(version)
+                        ? new[] { (kv.Key, Version: version) } : [])
+                    .ToImmutableSortedDictionary(kv => kv.Key, kv => kv.Version, StringComparer.OrdinalIgnoreCase),
+                Environment.MachineName);
+            // After the set it explains, and only from a wave that judged: an unchecked proposal knows of no hold.
+            if (!judged.IsEmpty)
+                ModuleHoldStore.Write(baseDirectory,
+                    ModuleHoldStore.Of(plan, installed ?? [], landed, unmet, uncleared, versionOf, DateTimeOffset.UtcNow),
+                    msg => logger?.LogWarning("[ModuleSet] {Message}", msg));
             if (proposed is not null)
                 logger?.LogInformation(
                     "[ModuleSet] landing wave complete — the mesh's module set is now {Sequence} "
                     + "('{Id}', {Count} module(s)). Replicas adopt it as they restart.",
                     proposed.Sequence, proposed.Id, proposed.Generations.Count);
-            return proposed;
+            return (Set: proposed, plan.Held);
         })
         // Off the pool work item (cap-1: a subscriber that asked this service to read would queue
         // behind the very item that notified it) — and only for a set that actually moved.
-        .Do(proposed =>
+        .Do(answer =>
         {
-            if (proposed is not null)
+            if (answer.Set is { } proposed)
                 AnnounceModuleSetProposed(proposed);
         });
+
+    /// <summary>The version of one generation of a module: the entry's own when it names that generation,
+    /// else what the landing recorded for it, else what the newest set recorded (a landing record is retired
+    /// while its module may still be held). Null when nothing states it.</summary>
+    private string? VersionOf(ModuleActivationList landed, ModuleSet? newest, string module, string generation)
+    {
+        var entry = landed.Entries.FirstOrDefault(e => e.Enabled
+            && string.Equals(e.Name, module, StringComparison.OrdinalIgnoreCase));
+        if (string.Equals(entry?.Directory, generation, StringComparison.Ordinal))
+            return entry?.Version;
+        if (string.Equals(entry?.PreviousDirectory, generation, StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(entry?.PreviousVersion))
+            return entry.PreviousVersion;
+        return ModuleActivationSidecar.ReadLandings(baseDirectory, module)
+            .Where(r => string.Equals(r.Directory, generation, StringComparison.Ordinal))
+            .Select(r => r.Version)
+            .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))
+            ?? (string.Equals(newest?.Generations.GetValueOrDefault(module), generation, StringComparison.Ordinal)
+                ? newest?.Versions?.GetValueOrDefault(module) : null);
+    }
+
+    /// <summary>
+    /// Says what the plan holds back and why, ONCE per change and at Debug on every wave after that (#6192:
+    /// a hold stands until the dependency lands or the platform rolls, and repeating it on every wave was
+    /// thousands of lines a day on one instance).
+    ///
+    /// <para>A package that lands a module is a Warning: it joins the wave that lands its dependency. A
+    /// content-only package is live already with a requirement nothing here meets, so it is an Error, unless
+    /// it is KNOWN to wait for the next platform (#10142). The templates differ on purpose: instance telemetry
+    /// carries the template and never the sentence, so the signature alone says which case it is.</para>
+    /// </summary>
+    private void ReportHolds(
+        IReadOnlyList<PackageManifest> installed, ModuleActivationList landed,
+        ImmutableList<UnmetDependencyFloor> unmet, IReadOnlySet<string> uncleared, ModuleSetPlan plan, string? identity, ImmutableHashSet<string> judged)
+    {
+        var lines = ImmutableList.CreateBuilder<(string Key, string Dependent, LogLevel Level, string Template, object?[] Args)>();
+        void Say(string fact, string dependent, LogLevel level, string template, params object?[] args) =>
+            lines.Add((ModuleSetRefusalLogMemo.Key(fact, identity), dependent, level, template, args));
+
+        foreach (var floor in unmet)
+        {
+            var sentence = floor.Describe();
+            if (!string.IsNullOrWhiteSpace(floor.DependentModule))
+                Say(sentence, floor.Dependent, LogLevel.Warning,
+                    "[ModuleSet] HOLDING BACK module '{Module}' from the proposed set — its floor is not "
+                    + "met by the landed set (it joins the wave that lands the dependency): {Unmet}",
+                    floor.DependentModule, sentence);
+            else if (floor.AwaitedPlatform is not null)
+                Say(sentence, floor.Dependent, LogLevel.Warning,
+                    "[ModuleSet] WAITING for platform {Platform} — an installed package's requirement is not met, "
+                    + "and only what depends on it is held back: {Unmet}",
+                    floor.AwaitedPlatform, sentence);
+            else if (floor.NeedsADependentUpdate)
+                Say(sentence, floor.Dependent, LogLevel.Error,
+                    "[ModuleSet] an installed package has to be UPDATED: no later dependency build meets its "
+                    + "requirement, and it is held back with what depends on it: {Unmet}",
+                    sentence);
+            else
+                Say(sentence, floor.Dependent, LogLevel.Error,
+                    "[ModuleSet] an installed package's requirement is NOT met, and only what depends on it is "
+                    + "held back: {Unmet}",
+                    sentence);
+        }
+        foreach (var kept in plan.ForRunning)
+            Say($"running:{kept.Module}|{kept.Dependent}|{kept.Requirement}|{kept.NewVersion}", kept.Dependent, LogLevel.Warning,
+                "[ModuleSet] HOLDING BACK module '{Module}' {Version} — '{Dependent}' stays on the build that runs "
+                + "now, and that build requires {Requirement}.",
+                kept.Module, kept.NewVersion, kept.Dependent, kept.Requirement);
+        foreach (var module in plan.Held.Where(uncleared.Contains))
+            Say("uncleared:" + module, module, LogLevel.Warning,
+                "[ModuleSet] HOLDING BACK module '{Module}' — this pass could not clear its package (a gate refusal, "
+                + "an ownership hold, missing parameters or an unreadable install record).", module);
+        var said = unmet.Select(u => u.DependentModule).OfType<string>().Concat(plan.ForRunning.Select(k => k.Module))
+            .Concat(uncleared)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var module in plan.Held.Where(m => !said.Contains(m)))
+            Say("transitive:" + module,
+                installed.FirstOrDefault(p => string.Equals(ModuleDependencyFloor.LandedModuleOf(p.Id, installed, landed)?.Name,
+                    module, StringComparison.OrdinalIgnoreCase))?.Id ?? module,
+                LogLevel.Warning,
+                "[ModuleSet] HOLDING BACK module '{Module}' too — it requires a held-back package.", module);
+
+        var news = refusalLog.Advance(ModuleSetRefusalLogMemo.HoldBack, lines.Select(l => (l.Key, l.Dependent)));
+        refusalLog.Retire(ModuleSetRefusalLogMemo.HoldBack, judged,
+            lines.Select(l => l.Key).ToImmutableHashSet(StringComparer.Ordinal));
+        foreach (var line in lines)
+            logger?.Log(ModuleSetRefusalLogMemo.LevelFor(news.Contains(line.Key), line.Level), line.Template, line.Args);
+    }
+
+    /// <summary>
+    /// 🚨 The one thing a hold must never do: take away a module a boot has. A held module keeps the
+    /// generation the newest proposal names, so nothing is lost where that proposal can be read. It cannot be
+    /// named in two cases, and then NOTHING is proposed and the mesh stays as it is: a set record that could
+    /// not be read (an older proposal, or none, would answer in its place), and a deployment that never
+    /// proposed, whose boots load the activation record itself, running a module with no earlier generation.
+    /// </summary>
+    private void RefuseWhatWouldLoseAModule(
+        ModuleSetPlan plan, ModuleSetIndex index, ImmutableList<string> unreadable, string? identity, ImmutableHashSet<string> judged)
+    {
+        var reason = plan.Held.IsEmpty ? null
+            : !unreadable.IsEmpty
+                ? $"module(s) [{string.Join(", ", plan.Held)}] stay on the generation the mesh runs, and the set "
+                  + $"that names it could not be read ({string.Join(" | ", unreadable)})"
+            : index.Proposed is null && plan.Absent.Where(LoadedGenerations().ContainsKey).ToImmutableList() is { IsEmpty: false } lost
+                ? $"module(s) [{string.Join(", ", lost)}] are running here and have no earlier generation to stay "
+                  + "on, so the first proposed set would remove them"
+            : null;
+        var key = reason is null ? null : ModuleSetRefusalLogMemo.Key(reason, identity);
+        // Kept under one pseudo-dependent, so the fact retires as soon as a judging pass finds it gone.
+        const string Whole = "(the whole set)";
+        if (key is null)
+        {
+            if (!judged.IsEmpty)
+                refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, ImmutableHashSet.Create(Whole), ImmutableHashSet<string>.Empty);
+            return;
+        }
+        var news = refusalLog.Advance(ModuleSetRefusalLogMemo.Refusal, [(key, Whole)]);
+        refusalLog.Retire(ModuleSetRefusalLogMemo.Refusal, ImmutableHashSet.Create(Whole), ImmutableHashSet.Create(key));
+        logger?.Log(ModuleSetRefusalLogMemo.LevelFor(!news.IsEmpty, LogLevel.Error),
+            "[ModuleSet] NOT proposing a module set, a running module would be lost: {Reason}", reason);
+        throw new ModuleSetRefusedException(
+            $"Not proposing a module set: {reason}. The mesh stays on what it runs.", repeat: news.IsEmpty);
+    }
+
+    /// <summary>Whether the newest proposed set keeps <paramref name="module"/> off its landed generation, so
+    /// a restart does not load what landed. False when nothing is landed or proposed.</summary>
+    internal IObservable<bool> IsHeldBack(string module) => pool.InvokeBlocking(ct =>
+        ModuleSetStore.Read(baseDirectory).Proposed is { } proposed
+        && ModuleSetStore.GenerationsOf(ModuleActivationSidecar.ReadFor(baseDirectory, null, platform, ct, logMemo))
+            .TryGetValue(module, out var landed)
+        && !string.Equals(proposed.Generations.GetValueOrDefault(module), landed, StringComparison.Ordinal));
+
+    /// <summary>The generation of every module loaded in this process. A test states its own.</summary>
+    internal Func<IReadOnlyDictionary<string, string>> LoadedGenerations { get; init; } =
+        ModuleActivationStatus.LoadedModuleGenerations;
 
     /// <summary>
     /// Uninstalls a module landed by <see cref="LandModule"/>: disables its activation entry
@@ -1281,29 +1407,31 @@ public sealed class ModuleLandingService : IDisposable
         => ReadPool.InvokeBlocking(ct =>
         {
             ValidateFileName(landing.Name, "module name");
-            foreach (var (relativePath, _) in landing.StaticAssets ?? [])
-                ValidateAssetPath(relativePath, landing.Name);
-            foreach (var (relativePath, _) in landing.NativeAssets ?? [])
-                ValidateNativePath(relativePath, landing.Name);
-            foreach (var (fileName, _) in landing.Assemblies)
-                ValidateFileName(fileName, $"assembly file of module '{landing.Name}'");
+            foreach (var asset in landing.StaticAssets)
+                ValidateAssetPath(asset.Path, landing.Name);
+            foreach (var native in landing.NativeAssets)
+                ValidateNativePath(native.Path, landing.Name);
+            foreach (var assembly in landing.Assemblies)
+                ValidateFileName(assembly.Path, $"assembly file of module '{landing.Name}'");
             var target = StagedLandingDirectory(key);
             var temporary = target + ".tmp-" + Guid.NewGuid().ToString("N")[..8];
             try
             {
-                void Write(string folder, string relativePath, byte[] bytes)
+                void Write(string folder, ModuleBundleEntry file)
                 {
                     ct.ThrowIfCancellationRequested();
-                    var path = Path.Combine([temporary, folder, .. relativePath.Split('/')]);
+                    var path = Path.Combine([temporary, folder, .. file.Path.Split('/')]);
                     Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                    File.WriteAllBytes(path, bytes);
+                    using var source = file.Open();
+                    using var destination = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+                    source.CopyTo(destination);
                 }
-                foreach (var (fileName, bytes) in landing.Assemblies)
-                    Write("a", fileName, bytes);
-                foreach (var (relativePath, bytes) in landing.StaticAssets ?? [])
-                    Write("s", relativePath, bytes);
-                foreach (var (relativePath, bytes) in landing.NativeAssets ?? [])
-                    Write("n", relativePath, bytes);
+                foreach (var file in landing.Assemblies)
+                    Write("a", file);
+                foreach (var file in landing.StaticAssets)
+                    Write("s", file);
+                foreach (var file in landing.NativeAssets)
+                    Write("n", file);
                 Directory.CreateDirectory(temporary);
                 Directory.Move(temporary, target);
                 AfterStagingSeam?.Invoke(key);
@@ -1331,8 +1459,8 @@ public sealed class ModuleLandingService : IDisposable
         });
 
     /// <summary>
-    /// The OWNER's landing of a staged module (<see cref="ModuleLandingOwner"/>): reads the staged
-    /// bytes back and lands them exactly as <see cref="LandModule"/> does — unless the module's
+    /// The OWNER's landing of a staged module (<see cref="ModuleLandingOwner"/>): opens the staged
+    /// files one at a time and lands them exactly as <see cref="LandModule"/> does — unless the module's
     /// newest event is an UNINSTALL, which refuses it (<see cref="LandUnlessUninstalled"/>). Cold;
     /// a refusal is an answer, a landing-service refusal (the link probe) faults as before.
     /// </summary>
@@ -1345,23 +1473,22 @@ public sealed class ModuleLandingService : IDisposable
                     ct.ThrowIfCancellationRequested();
                     if (!Directory.Exists(directory))
                         return null;
-                    (string, byte[])[] Files(string folder)
+                    ModuleBundleEntry[] Files(string folder)
                     {
                         var root = Path.Combine(directory, folder);
                         return Directory.Exists(root)
                             ? [.. Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
                                 .Order(StringComparer.Ordinal)
-                                // Between files: a drain stops the read at the next file, never
-                                // midway through one.
+                                // Between files: a drain stops the listing at the next one.
                                 .Select(f =>
                                 {
                                     ct.ThrowIfCancellationRequested();
-                                    return (Path.GetRelativePath(root, f).Replace('\\', '/'), File.ReadAllBytes(f));
+                                    return ModuleBundleEntry.From(
+                                        Path.GetRelativePath(root, f).Replace('\\', '/'),
+                                        new FileInfo(f).Length, () => File.OpenRead(f));
                                 })]
                             : [];
                     }
-                    var natives = Files("n");
-                    var assets = Files("s");
                     return new ModuleLandingArguments(operation.Module, Files("a"))
                     {
                         FrameworkMvid = operation.FrameworkMvid,
@@ -1369,8 +1496,8 @@ public sealed class ModuleLandingService : IDisposable
                         Version = operation.Version,
                         MinMeshVersion = operation.MinMeshVersion,
                         SourceCommit = operation.SourceCommit,
-                        StaticAssets = assets.Length > 0 ? assets : null,
-                        NativeAssets = natives.Length > 0 ? natives : null,
+                        StaticAssets = Files("s"),
+                        NativeAssets = Files("n"),
                     };
                 })
                 .SelectMany(landing => landing is null
@@ -1437,8 +1564,11 @@ public sealed class ModuleLandingService : IDisposable
     /// </summary>
     public static IReadOnlyList<string> BundledPlatformAssemblies(
         string name, IReadOnlyList<(string FileName, byte[] Bytes)> assemblies) =>
-        assemblies
-            .Select(a => Path.GetFileNameWithoutExtension(a.FileName))
+        BundledPlatformAssemblies(name, assemblies.Select(a => a.FileName));
+
+    private static IReadOnlyList<string> BundledPlatformAssemblies(string name, IEnumerable<string> fileNames) =>
+        fileNames
+            .Select(fileName => Path.GetFileNameWithoutExtension(fileName))
             .Where(simple => !string.Equals(simple, name, StringComparison.OrdinalIgnoreCase)
                              && MeshWeaver.Compiler.PlatformShippedAssemblies.IsPlatformAssemblyName(simple)
                              && MeshWeaver.Mesh.ModuleContexts.IsImageBound(simple))
@@ -1486,26 +1616,48 @@ public sealed class ModuleLandingService : IDisposable
         bool holdUnloadable,
         bool keepNewerHead,
         CancellationToken cancellationToken)
+        => LandCore(name, Entries(assemblies), frameworkMvid, packagePath, version, minMeshVersion,
+            Entries(staticAssets), sourceCommit, Entries(nativeAssets), holdUnloadable, keepNewerHead,
+            cancellationToken);
+
+    private ModuleLandingOutcome LandCore(
+        string name,
+        IReadOnlyList<ModuleBundleEntry> assemblies,
+        string? frameworkMvid,
+        string? packagePath,
+        string? version,
+        string? minMeshVersion,
+        IReadOnlyList<ModuleBundleEntry> staticAssets,
+        string? sourceCommit,
+        IReadOnlyList<ModuleBundleEntry> nativeAssets,
+        bool holdUnloadable,
+        bool keepNewerHead,
+        CancellationToken cancellationToken)
     {
-        foreach (var (relativePath, _) in staticAssets ?? [])
-            ValidateAssetPath(relativePath, name);
-        foreach (var (relativePath, _) in nativeAssets ?? [])
-            ValidateNativePath(relativePath, name);
+        foreach (var asset in staticAssets)
+            ValidateAssetPath(asset.Path, name);
+        foreach (var native in nativeAssets)
+            ValidateNativePath(native.Path, name);
         ValidateFileName(name, "module name");
         if (assemblies is not { Count: > 0 })
             throw new ArgumentException($"Module '{name}': no assemblies to land.", nameof(assemblies));
-        foreach (var (fileName, bytes) in assemblies)
+        foreach (var assembly in assemblies)
         {
-            ValidateFileName(fileName, $"assembly file of module '{name}'");
-            if (bytes is not { Length: > 0 })
+            ValidateFileName(assembly.Path, $"assembly file of module '{name}'");
+            if (assembly.Length == 0)
                 throw new ArgumentException(
-                    $"Module '{name}': assembly '{fileName}' has no bytes.", nameof(assemblies));
+                    $"Module '{name}': assembly '{assembly.Path}' has no bytes.", nameof(assemblies));
         }
         var entryDll = name + ".dll";
-        if (!assemblies.Any(a => string.Equals(a.FileName, entryDll, StringComparison.OrdinalIgnoreCase)))
+        var entryFile = assemblies.FirstOrDefault(a => string.Equals(a.Path, entryDll, StringComparison.OrdinalIgnoreCase));
+        if (entryFile is null)
             throw new ArgumentException(
                 $"Module '{name}': the assembly list does not contain its entry '{entryDll}' — "
                 + "such a folder could never load.", nameof(assemblies));
+        // Read ONCE and held: the bytes the link probe below measures are the bytes that are hashed and
+        // written, wherever the entries come from.
+        var entryBytes = entryFile.ReadAllBytes();
+        assemblies = [.. assemblies.Select(a => ReferenceEquals(a, entryFile) ? ModuleBundleEntry.Of(a.Path, entryBytes) : a)];
         // 🚨 A module never bundles a platform contract (policy module-live-update-default): it
         // resolves every one from the RUNNING platform, which is what lets it update independently of
         // the platform. A bundle carrying a MeshWeaver.* assembly this platform ships is refused, by
@@ -1513,7 +1665,7 @@ public sealed class ModuleLandingService : IDisposable
         // --platform-app`), so one that arrives here was packed without the witness. Only the ADOPT
         // path refuses: the registry's shelf stocks bundles for other platforms and the consumer's own
         // landing measures them.
-        if (!holdUnloadable && BundledPlatformAssemblies(name, assemblies) is { Count: > 0 } bundled)
+        if (!holdUnloadable && BundledPlatformAssemblies(name, assemblies.Select(a => a.Path)) is { Count: > 0 } bundled)
             throw new InvalidOperationException(
                 $"Module '{name}' refused: its bundle carries platform assembl{(bundled.Count == 1 ? "y" : "ies")} "
                 + $"{string.Join(", ", bundled)} that this platform ships. A module resolves every platform "
@@ -1583,13 +1735,11 @@ public sealed class ModuleLandingService : IDisposable
 
         ModuleLinkVerdict LinkVerdict()
         {
-            var entryBytes = assemblies.First(a =>
-                string.Equals(a.FileName, entryDll, StringComparison.OrdinalIgnoreCase)).Bytes;
             // The module's own closure travels WITH it, so a reference into it is not this gate's
             // question — the two were built together — UNLESS the platform carries the same
             // simple name and its copy is what binds (#4083); the probe decides which.
             var closure = assemblies
-                .Select(a => Path.GetFileNameWithoutExtension(a.FileName))
+                .Select(a => Path.GetFileNameWithoutExtension(a.Path))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             return ModulePlatformLink.Check(entryBytes, name, closure, surface, ModuleLinkOptions.WithMembers);
         }
@@ -1613,7 +1763,17 @@ public sealed class ModuleLandingService : IDisposable
         // it should always have been, so no conflicting record is ever written. A GENUINE conflict
         // (two replicas landing different content) still derives two sets and is still reported;
         // that report is now about something that actually differs.
-        var generation = $"{name}@{GenerationIdOf(assemblies, staticAssets, nativeAssets)}";
+        // 🚨 The entries are read again when they are written (from an archive, or from files staged on a
+        // shared volume), so from here on each one carries the digest taken while the address was computed:
+        // a source that answers differently the second time fails the landing instead of putting other bytes
+        // under that address.
+        var digests = new Dictionary<ModuleBundleEntry, byte[]>(ReferenceEqualityComparer.Instance);
+        var generation = $"{name}@{GenerationIdOf(assemblies, staticAssets, nativeAssets, digests)}";
+        assemblies = Pinned(assemblies);
+        staticAssets = Pinned(staticAssets);
+        nativeAssets = Pinned(nativeAssets);
+        IReadOnlyList<ModuleBundleEntry> Pinned(IReadOnlyList<ModuleBundleEntry> files)
+            => [.. files.Select(f => f.ExpectingDigest(digests[f]))];
 
         // The head BEFORE this landing, exactly as THIS replica read it — for the report and the
         // restart signal only. 🚨 It DECIDES NOTHING any more (#4026): a decision taken against
@@ -1724,36 +1884,31 @@ public sealed class ModuleLandingService : IDisposable
             Directory.CreateDirectory(staging);
             try
             {
-                foreach (var (fileName, bytes) in assemblies)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    File.WriteAllBytes(Path.Combine(staging, fileName), bytes);
-                }
-                // Static web assets keep their RELATIVE path — a view pack's components request
-                // _content/<pack>/leaflet/leaflet.js, and the host's module asset provider serves
-                // <module folder>/wwwroot, so the shape has to survive the trip intact.
-                foreach (var (relativePath, bytes) in staticAssets ?? [])
+                void Write(ModuleBundleEntry file)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var destination = Path.Combine(
-                        staging, relativePath.Replace('/', Path.DirectorySeparatorChar));
-                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                    File.WriteAllBytes(destination, bytes);
+                        staging, file.Path.Replace('/', Path.DirectorySeparatorChar));
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination) ?? staging);
+                    using var source = file.Open();
+                    using var target = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None);
+                    source.CopyTo(target);
                 }
+                foreach (var file in assemblies)
+                    Write(file);
+                // Static web assets keep their RELATIVE path — a view pack's components request
+                // _content/<pack>/leaflet/leaflet.js, and the host's module asset provider serves
+                // <module folder>/wwwroot, so the shape has to survive the trip intact.
+                foreach (var file in staticAssets)
+                    Write(file);
                 // 🚨 NATIVE payloads keep their relative path for a harder reason than the assets do
                 // (#4126): the path IS the contract. ModuleNativeAssets composes its probe from
                 // exactly runtimes/<rid>/native/<file> under the module folder and has no recursive
                 // walk, so a byte written anywhere else is a module that loads, reports nothing, and
                 // throws DllNotFoundException at its first P/Invoke. The shape was refused above, at
                 // the top of this method, before anything touched the disk.
-                foreach (var (relativePath, bytes) in nativeAssets ?? [])
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var destination = Path.Combine(
-                        staging, relativePath.Replace('/', Path.DirectorySeparatorChar));
-                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                    File.WriteAllBytes(destination, bytes);
-                }
+                foreach (var file in nativeAssets)
+                    Write(file);
                 // 🚨 An EXISTING target is the right answer, never a collision (#3656): the leaf is the
                 // content address, so a directory already carrying this name already carries these
                 // bytes. Another replica landing the same bundle concurrently, or an earlier landing
@@ -1802,14 +1957,14 @@ public sealed class ModuleLandingService : IDisposable
         // "this landing wrote N engines, for these RIDs" is the only place a reader can tell a
         // module that shipped none from a lane that dropped them. Stated when there are some;
         // the absence of the line is not a claim, it is the ordinary case.
-        if (nativeAssets is { Count: > 0 })
+        if (nativeAssets.Count > 0)
             logger?.LogInformation(
                 "Module '{Name}': {Count} native payload(s) landed under modules/{Generation}/ — "
                 + "{Paths}. The host resolves them at load time for ITS OWN rid "
                 + "(ModuleNativeAssets, #1728); a rid this bundle does not carry falls back to the "
                 + "runtime's own probing",
                 name, nativeAssets.Count, generation,
-                string.Join(", ", nativeAssets.Select(a => a.RelativePath)));
+                string.Join(", ", nativeAssets.Select(a => a.Path)));
 
         // 🚨 #4026 — RECORD THE LANDING; NEVER DECIDE BY REPLACING A SHARED FILE.
         //
@@ -2034,21 +2189,33 @@ public sealed class ModuleLandingService : IDisposable
         IReadOnlyList<(string FileName, byte[] Bytes)> assemblies,
         IReadOnlyList<(string RelativePath, byte[] Bytes)>? staticAssets,
         IReadOnlyList<(string RelativePath, byte[] Bytes)>? nativeAssets = null)
+        => GenerationIdOf(Entries(assemblies), Entries(staticAssets), Entries(nativeAssets));
+
+    private static string GenerationIdOf(
+        IReadOnlyList<ModuleBundleEntry> assemblies,
+        IReadOnlyList<ModuleBundleEntry> staticAssets,
+        IReadOnlyList<ModuleBundleEntry> nativeAssets,
+        Dictionary<ModuleBundleEntry, byte[]>? digests = null)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (var (path, bytes) in (assemblies ?? [])
-                     .Select(a => (Path: a.FileName.Replace('\\', '/'), a.Bytes))
-                     .Concat((staticAssets ?? [])
-                         .Select(a => (Path: a.RelativePath.Replace('\\', '/'), a.Bytes)))
-                     .Concat((nativeAssets ?? [])
-                         .Select(a => (Path: a.RelativePath.Replace('\\', '/'), a.Bytes)))
+        using var fileHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[64 * 1024];
+        foreach (var (path, file) in assemblies.Concat(staticAssets).Concat(nativeAssets)
+                     .Select(f => (Path: f.Path.Replace('\\', '/'), File: f))
                      .OrderBy(x => x.Path, StringComparer.Ordinal))
         {
             // The length goes in as well as the bytes, so no concatenation of two files can hash
             // like a different split of the same stream.
-            hash.AppendData(Encoding.UTF8.GetBytes($"{path}\n{bytes?.Length ?? 0}\n"));
-            if (bytes is { Length: > 0 })
-                hash.AppendData(bytes);
+            hash.AppendData(Encoding.UTF8.GetBytes($"{path}\n{file.Length}\n"));
+            using var source = file.Open();
+            for (int read; (read = source.Read(buffer, 0, buffer.Length)) > 0;)
+            {
+                hash.AppendData(buffer, 0, read);
+                fileHash.AppendData(buffer, 0, read);
+            }
+            var digest = fileHash.GetHashAndReset();
+            if (digests is not null)
+                digests[file] = digest;
         }
         return Convert.ToHexStringLower(hash.GetHashAndReset())[..16];
     }
@@ -2063,9 +2230,9 @@ public sealed class ModuleLandingService : IDisposable
     /// </summary>
     private bool LandInSharedTier(
         string name, string generation,
-        IReadOnlyList<(string FileName, byte[] Bytes)> assemblies,
-        IReadOnlyList<(string RelativePath, byte[] Bytes)>? staticAssets,
-        IReadOnlyList<(string RelativePath, byte[] Bytes)>? nativeAssets,
+        IReadOnlyList<ModuleBundleEntry> assemblies,
+        IReadOnlyList<ModuleBundleEntry> staticAssets,
+        IReadOnlyList<ModuleBundleEntry> nativeAssets,
         CancellationToken cancellationToken)
     {
         var sharedRoot = SharedRoot;
@@ -2083,10 +2250,7 @@ public sealed class ModuleLandingService : IDisposable
             return false;
         try
         {
-            var files = assemblies.Select(a => (a.FileName, a.Bytes))
-                .Concat(staticAssets ?? [])
-                .Concat(nativeAssets ?? [])
-                .ToList();
+            var files = assemblies.Concat(staticAssets).Concat(nativeAssets).ToList();
             var published = SharedModuleTier.PublishObservingToken(sharedRoot, generation, files, cancellationToken);
             logger?.LogInformation(
                 "Module '{Name}': generation {Generation} PUBLISHED to the shared artifact store at "

@@ -273,6 +273,16 @@ page is at least the recent end of the set — but it is still a page, and a rea
 whole set raises the limit until `truncated` reads `false`, exactly as the sweep above raises it
 until N stops being a floor.
 
+**A limit can be stated twice, and the smaller one applies.** `search` takes a `limit` parameter
+(default 50, at most 200), and the query text can carry `limit:N`. The envelope's `limit` is the one
+that applied, and `truncated` is measured against it. So `limit:2` returns two rows whatever the
+parameter says, and `limit:200` in the text alone still returns at most 50: raise the parameter too.
+A text limit that is not a positive number (`limit:abc`, `limit:0`, `limit:all`) bounds nothing. The
+rule is applied in `MeshOperations.Search`, so the agent tool, the MCP tool and the REST `/search`
+endpoints share it. The REST `/search` endpoints take no parameter, so their ceiling is 50. REST
+`/query` (`MeshOperations.QueryNodes`) follows the same rule and does take a `limit`. Until
+MeshWeaver.Plugins#8497 the parameter overrode the text silently.
+
 ## A degraded answer — every row, a weaker method
 
 `coverage.degraded` (from `QueryResultChange.Degradations`) names what an answer lost in QUALITY
@@ -340,6 +350,8 @@ unions the providers' sentences onto the merged Initial (`MeshQueryMergeContract
 - `MeshQueryMergeContractTest.AProviderThatReadPartitionsWithoutAssessing_KeepsTheMergedVerdictUnknown`
   — a provider that read partitions and left its verdict null keeps the merged verdict null, so
   another provider's empty list cannot turn it into "none partial".
+- `SearchAppliesTheSmallerLimitTest` (MeshWeaver.Graph.Test) — the text limit, the parameter and both in
+  either order; an invalid text limit; `limit` and `truncated` against the limit that applied.
 - `SearchReportsPartialReadsTest` — the `search` envelope itself: `partial` is null, `[]` or a
   list as the provider reported, `partialHint` appears only for a non-empty list, and the opt-in
   reaches the provider.

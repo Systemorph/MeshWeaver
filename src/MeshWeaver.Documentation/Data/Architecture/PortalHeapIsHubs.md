@@ -518,8 +518,8 @@ and every live sync stream fires a `HeartBeatEvent` at it every **45 seconds**
 `JsonSynchronizationStream.cs:1062` → `MeshExtensions.cs:537` `callback.KeepAlive()`). A 45 s
 heartbeat against a 10-minute window is a **13× over-provision**, and because the heartbeat is
 itself a routed grain call it also resets Orleans' own idle clock independently. Orleans'
-defaults (`CollectionAgeLimit` 2 h) are never configured anywhere in `src/` or `deploy/` and are
-never reached.
+default (`GrainCollectionOptions.CollectionAge`, 15 min in the pinned Orleans 10.4.2) is never
+configured anywhere in `src/` or `deploy/` and is never reached.
 
 The dump shows what is doing the heart-beating: **7 396 live synchronization streams**
 (`SynchronizationStream<MeshNode>` 4,205 + `SynchronizationStream<EntityStore>` 3,191) against

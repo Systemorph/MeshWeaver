@@ -2071,7 +2071,7 @@ public static class DynamicTypePreWarmer
     /// <c>Merge</c>), so a compile that completes quickly cannot land in the gap between triggering
     /// and listening.</para>
     /// </summary>
-    private static IObservable<PreWarmOutcome> RebuildMissingBytes(
+    internal static IObservable<PreWarmOutcome> RebuildMissingBytes(
         IWorkspace workspace,
         AccessService? accessService,
         string typePath,
@@ -2169,7 +2169,12 @@ public static class DynamicTypePreWarmer
                                     return Observable.Empty<PreWarmOutcome>();
                                 });
 
-                            return InlineRxOperators.MergeInline(settled, trigger).Take(1);
+                            // 🚨 #10268 — the settle's stamp may be held until this very wait answers;
+                            // see SettledOnThisProcess. Subscribed first, like `settled`.
+                            return SettledOnThisProcess(workspace.Hub, typePath, logger)
+                                .MergeInline(settled)
+                                .MergeInline(trigger)
+                                .Take(1);
                         });
                 })
             .Catch<PreWarmOutcome, Exception>(ex => Observable.Return(
@@ -2654,6 +2659,36 @@ public static class DynamicTypePreWarmer
         };
 
     /// <summary>
+    /// The process-local answer for one type (<see cref="LocalNodeTypeBuilds"/>): the outcome of the
+    /// next compile that settles HERE, whichever way it settles, although its shared stamp may be held
+    /// until this bake passes. A failure is classified exactly as the record's would be, so it is
+    /// reported as a failure and never as built. Hot and non-replaying: subscribe it before whatever
+    /// triggers the compile.
+    ///
+    /// <para>A failure here is final for the wait: a compile error parks the type after one attempt,
+    /// and every automatic re-drive reads the shared record, which a held stamp has not moved. The one
+    /// failure that IS re-driven, sources that moved while it compiled, is not announced.</para>
+    /// </summary>
+    private static IObservable<PreWarmOutcome> SettledOnThisProcess(
+        IMessageHub hub, string typePath, ILogger? logger)
+    {
+        if (hub.ServiceProvider.GetService<LocalNodeTypeBuilds>() is not { } localBuilds)
+            return Observable.Never<PreWarmOutcome>();
+        return localBuilds.Built
+            .Where(p => string.Equals(p, typePath, StringComparison.OrdinalIgnoreCase))
+            .Select(_ => new PreWarmOutcome(typePath, PreWarmStatus.Compiled,
+                "compiled on this process; its shared stamp waits for this bake's verdict"))
+            .MergeInline(localBuilds.Failed
+                .Where(n => string.Equals(n.Path, typePath, StringComparison.OrdinalIgnoreCase))
+                .Select(n => n.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions, logger))
+                .OfType<NodeTypeDefinition>()
+                .Select(d => d.CompilationStatus is CompilationStatus.Unavailable
+                    // No verdict was reached, so it is "not evaluated", as from the record.
+                    ? new PreWarmOutcome(typePath, PreWarmStatus.TimedOut, d.CompilationError)
+                    : FromFailedCompile(typePath, d)));
+    }
+
+    /// <summary>
     /// Activate one dynamic NodeType's hub by subscribing to its own MeshNode stream —
     /// which routes a SubscribeRequest to the owning hub, activating it and firing the
     /// compile watcher's framework-stale / first-build kickoff. Holds the subscription
@@ -2687,16 +2722,11 @@ public static class DynamicTypePreWarmer
         // is published BEFORE the (possibly held) stamp, so it answers the moment the compile
         // settles here. Hot and non-replaying: subscribed together with the stream below, before
         // the activation that triggers the compile.
-        var localBuilds = workspace.Hub.ServiceProvider.GetService<LocalNodeTypeBuilds>();
-        var builtHere = localBuilds is null
-            ? Observable.Never<PreWarmOutcome>()
-            : localBuilds.Built
-                .Where(p => string.Equals(p, typePath, StringComparison.OrdinalIgnoreCase))
-                .Select(_ => new PreWarmOutcome(typePath, PreWarmStatus.Compiled,
-                    "compiled on this process; its shared stamp waits for this bake's verdict"));
+        // #10268 — and it answers for a compile that FAILED here just the same.
+        var settledHere = SettledOnThisProcess(workspace.Hub, typePath, logger);
         // The local witness is subscribed FIRST (Merge subscribes in argument order), so a compile
         // that settles during the activation's own subscribe cannot fire before anything listens.
-        return builtHere.MergeInline(accessService.RunAsSystem(
+        return settledHere.MergeInline(accessService.RunAsSystem(
                 () => workspace.GetMeshNodeStream(typePath)
                     // Unavailable is terminal too — a driver already gave up determining
                     // the state, so waiting out the rest of the budget for a write that

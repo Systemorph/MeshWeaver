@@ -177,32 +177,22 @@ internal static class NodeTypeEnrichmentHelpers
                     var (outcome, collision) = result;
                     if (outcome == ProbeOutcome.Missing)
                     {
-                        var msg = collision is null
-                            ? $"NodeType '{nodeType}' is not registered (referenced by instance '{node.Path}'). " +
-                              $"Either register the type via AddXxxType() in your mesh builder, or fix " +
-                              $"the instance's NodeType field. Activation cannot proceed."
-                            : $"NodeType '{nodeType}' is not registered: {collision} (referenced by " +
-                              $"instance '{node.Path}'). Point the instance's NodeType field at the " +
-                              $"declaration's real path, or move whatever occupies '{nodeType}' out of " +
-                              $"the way. Activation cannot proceed.";
-                        if (collision is null)
-                            logger?.LogWarning(
-                                "EnrichWithNodeType: NodeType '{NodeType}' has no static registration and no persisted node at that path — applying error overlay to '{InstancePath}'",
-                                nodeType, node.Path);
-                        else
-                            // Error, not Warning: a name COLLISION is a misconfiguration someone
-                            // has to resolve, and it names both sides so it is actionable without
-                            // a second incident.
-                            logger?.LogError(
-                                "EnrichWithNodeType: path '{NodeType}' is occupied by a node that is not a NodeType declaration ({Collision}) — instance '{InstancePath}' has no type to bind to; applying error overlay",
-                                nodeType, collision, node.Path);
+                        // Something else holds the path: the same refusal the slow path reaches.
+                        if (collision is not null)
+                            return Observable.Return(
+                                NonDeclarationOverlay(node, nodeType, collision, meshHub, logger));
+                        logger?.LogWarning(
+                            "EnrichWithNodeType: NodeType '{NodeType}' has no static registration and no persisted node at that path — applying error overlay to '{InstancePath}'",
+                            nodeType, node.Path);
                         // Self-heal with a NULL version gate — there is no type
                         // node at all yet; the first usable state (the type gets
                         // registered/imported and compiled later) recycles this
                         // instance off the overlay.
                         return Observable.Return(
                             WithOverlaySelfHeal(
-                                WithCompilationErrorOverlay(node, nodeType, msg),
+                                WithCauseOverlay(node, nodeType, OverlayCause.TypeNotRegistered,
+                                    KeyedText.Of("ui.typeNotRegisteredSummary",
+                                        ("type", nodeType), ("instance", node.Path))),
                                 meshHub, nodeType, typeVersionAtOverlay: null, logger));
                     }
                     if (outcome == ProbeOutcome.Indeterminate)
@@ -265,7 +255,7 @@ internal static class NodeTypeEnrichmentHelpers
     private static readonly TimeSpan NodeTypeProbeTimeout = TimeSpan.FromSeconds(3);
 
     /// <summary>The single uncoalesced probe. Callers go through <see cref="NodeTypeProbeCache"/>.</summary>
-    private static IObservable<(ProbeOutcome Outcome, string? Collision)> ProbeOnce(
+    private static IObservable<(ProbeOutcome Outcome, MeshNode? Collision)> ProbeOnce(
         IMessageHub meshHub, IMeshQueryCore queryCore, string nodeType, ILogger? logger)
     {
         var probeRequest = MeshQueryRequest.FromQuery($"path:{nodeType}") with
@@ -291,12 +281,12 @@ internal static class NodeTypeEnrichmentHelpers
             })
             // A FAULTED probe is NOT an EMPTY one (#641): keep INDETERMINATE apart from Missing.
             // Logged ONCE per shared probe, not once per waiter.
-            .Catch<(ProbeOutcome Outcome, string? Collision), Exception>(ex =>
+            .Catch<(ProbeOutcome Outcome, MeshNode? Collision), Exception>(ex =>
             {
                 logger?.LogWarning(ex,
                     "EnrichWithNodeType probe for NodeType '{NodeType}' faulted ({ExceptionType}) — registration is INDETERMINATE, not missing",
                     nodeType, ex.GetType().Name);
-                return Observable.Return((ProbeOutcome.Indeterminate, (string?)null));
+                return Observable.Return((ProbeOutcome.Indeterminate, (MeshNode?)null));
             });
     }
 
@@ -328,9 +318,9 @@ internal static class NodeTypeEnrichmentHelpers
 
         private sealed class Entry
         {
-            public readonly System.Reactive.Subjects.AsyncSubject<(ProbeOutcome Outcome, string? Collision)> Result = new();
+            public readonly System.Reactive.Subjects.AsyncSubject<(ProbeOutcome Outcome, MeshNode? Collision)> Result = new();
             public readonly object Gate = new();
-            public IObservable<(ProbeOutcome Outcome, string? Collision)>? Source;
+            public IObservable<(ProbeOutcome Outcome, MeshNode? Collision)>? Source;
             public IDisposable? Connection;
             public int Waiters;
             public volatile bool Done;
@@ -338,8 +328,8 @@ internal static class NodeTypeEnrichmentHelpers
             public long CompletedAt;
         }
 
-        internal IObservable<(ProbeOutcome Outcome, string? Collision)> GetOrProbe(
-            string nodeType, Func<IObservable<(ProbeOutcome Outcome, string? Collision)>> probe)
+        internal IObservable<(ProbeOutcome Outcome, MeshNode? Collision)> GetOrProbe(
+            string nodeType, Func<IObservable<(ProbeOutcome Outcome, MeshNode? Collision)>> probe)
         {
             while (true)
             {
@@ -381,12 +371,12 @@ internal static class NodeTypeEnrichmentHelpers
         /// teardown, so the generation could not unload — Plugins#1785). A later waiter starts a new
         /// connection; the answer is published to the same entry.
         /// </summary>
-        private IObservable<(ProbeOutcome Outcome, string? Collision)> Attach(Entry entry)
-            => Observable.Create<(ProbeOutcome Outcome, string? Collision)>(observer =>
+        private IObservable<(ProbeOutcome Outcome, MeshNode? Collision)> Attach(Entry entry)
+            => Observable.Create<(ProbeOutcome Outcome, MeshNode? Collision)>(observer =>
             {
                 var subscription = entry.Result.Subscribe(observer);
                 SingleAssignmentDisposable? link = null;
-                IObservable<(ProbeOutcome Outcome, string? Collision)>? source = null;
+                IObservable<(ProbeOutcome Outcome, MeshNode? Collision)>? source = null;
                 lock (entry.Gate)
                 {
                     entry.Waiters++;
@@ -514,13 +504,13 @@ internal static class NodeTypeEnrichmentHelpers
 
     /// <summary>
     /// The refusal for an instance whose NodeType path is occupied by something that is not a
-    /// declaration, reached through the SLOW PATH rather than the existence probe — the routes
-    /// that bypass <see cref="ProbeCollision"/>: an <see cref="ProbeOutcome.Indeterminate"/> probe
+    /// declaration — reached from the existence probe's <see cref="ProbeCollision"/> and from the
+    /// SLOW PATH, the routes that bypass the probe: an <see cref="ProbeOutcome.Indeterminate"/> probe
     /// (a 3 s lookup that did not answer on a busy replica) and a host that registers no
     /// <see cref="IMeshQueryCore"/> at all.
     ///
-    /// <para>🚨 <b>One fact, one sentence, whichever route found it.</b> The message is the
-    /// probe's word-for-word, because an operator who has met one has learned the other; the
+    /// <para>🚨 <b>One fact, one sentence, whichever route found it.</b> Both routes come through
+    /// here, because an operator who has met one has learned the other; the
     /// difference between the two routes is the platform's business, not theirs. Before this, the
     /// slow path produced no sentence at all: <see cref="IsCompileSettled"/> admits a node that is
     /// not a declaration "in ANY readable shape" as SETTLED, so the instance bound the bare
@@ -537,22 +527,17 @@ internal static class NodeTypeEnrichmentHelpers
     private static MeshNode NonDeclarationOverlay(
         MeshNode node, string nodeType, MeshNode occupantNode, IMessageHub meshHub, ILogger? logger)
     {
-        var collision = NodeTypeDeclarationProbe.Describe(occupantNode);
-        var msg = $"NodeType '{nodeType}' is not registered: {collision} (referenced by " +
-                  $"instance '{node.Path}'). Point the instance's NodeType field at the " +
-                  $"declaration's real path, or move whatever occupies '{nodeType}' out of " +
-                  $"the way. Activation cannot proceed.";
-        // Error, and it names both sides — same level and same wording as the probe's branch,
-        // because it is the same misconfiguration someone has to resolve.
+        // Error, not Warning, and it names both sides: a name COLLISION is a misconfiguration someone
+        // has to resolve, so the line is actionable without a second incident.
         logger?.LogError(
             "EnrichWithNodeType: path '{NodeType}' is occupied by a node that is not a NodeType declaration ({Collision}) — instance '{InstancePath}' has no type to bind to; applying error overlay",
-            nodeType, collision, node.Path);
+            nodeType, NodeTypeDeclarationProbe.Describe(occupantNode), node.Path);
         return WithOverlaySelfHeal(
-            WithCompilationErrorOverlay(node, nodeType, msg),
+            WithPathOccupiedOverlay(node, nodeType, occupantNode),
             meshHub, nodeType, typeVersionAtOverlay: null, logger);
     }
 
-    private static string? ProbeCollision(
+    private static MeshNode? ProbeCollision(
         IReadOnlyCollection<MeshNode> candidates,
         System.Text.Json.JsonSerializerOptions options)
     {
@@ -563,7 +548,7 @@ internal static class NodeTypeEnrichmentHelpers
             if (!NodeTypeDeclarationProbe.IsProvablyNotADeclaration(candidate, options))
                 return null;
         }
-        return NodeTypeDeclarationProbe.Describe(candidates.First());
+        return candidates.First();
     }
 
     /// <param name="afterIndeterminateProbe">
@@ -650,35 +635,31 @@ internal static class NodeTypeEnrichmentHelpers
                 // operator "no code change needed; it will self-heal" about a type that has
                 // deliberately stopped recompiling until its source changes.
                 var parked = ex as NodeTypeParkedException;
-                var userMessage = parked is not null
-                    ? $"NodeType '{nodeType}' failed to compile and is parked — instance "
-                      + $"'{node.Path}' cannot bind to it until the type's source is fixed.\n"
-                      + $"{parked.ParkedError ?? "(no error text recorded)"}"
+                var (cause, summary) = parked is not null
+                    ? (OverlayCause.CompileFailed, KeyedText.Of("ui.typeParkedSummary",
+                        ("type", nodeType), ("instance", node.Path),
+                        ("detail", parked.ParkedError ?? LocalizationCatalog.KeyedArgument("ui.noErrorTextRecorded"))))
                     : lookupNeverAnswered
-                    ? $"The registration lookup for NodeType '{nodeType}' did not complete within "
-                      + $"{NodeTypeProbeTimeout.TotalSeconds:0}s, and the type did not show up on its own "
-                      + $"stream within a further {SlowPathTimeout.TotalSeconds:0}s.\n"
-                      + $"Instance '{node.Path}' is rendering this fallback until the lookup succeeds."
+                    ? (OverlayCause.LookupTimedOut, KeyedText.Of("ui.typeLookupTimedOutSummary",
+                        ("type", nodeType), ("instance", node.Path),
+                        ("lookupSeconds", $"{NodeTypeProbeTimeout.TotalSeconds:0}"),
+                        ("settleSeconds", $"{SlowPathTimeout.TotalSeconds:0}")))
                     : timedOut
-                    ? $"NodeType '{nodeType}' build did not settle within {SlowPathTimeout.TotalSeconds:0}s.\n"
-                      + $"Instance '{node.Path}' is rendering this fallback until the type's build settles."
+                    ? (OverlayCause.BuildNotSettled, KeyedText.Of("ui.buildNotSettledSummary",
+                        ("type", nodeType), ("instance", node.Path),
+                        ("settleSeconds", $"{SlowPathTimeout.TotalSeconds:0}")))
                     // A non-timeout abort still isn't the author's code: name the
                     // exception TYPE, exactly as RunCompile does for a non-Roslyn abort.
-                    : $"NodeType '{nodeType}' could not be prepared for instance '{node.Path}'\n"
-                      + $"{ex.GetType().Name}: {ex.Message}";
-                var (intro, callToAction, guidance) = OverlayCopy(
-                    parked is not null ? OverlayCause.CompileFailed
-                    : lookupNeverAnswered ? OverlayCause.LookupTimedOut
-                    : timedOut ? OverlayCause.BuildNotSettled
-                    : OverlayCause.EnrichmentFaulted);
+                    : (OverlayCause.EnrichmentFaulted, KeyedText.Of("ui.enrichmentFaultedSummary",
+                        ("type", nodeType), ("instance", node.Path),
+                        ("detail", $"{ex.GetType().Name}: {ex.Message}")));
                 // Self-heal with a NULL version gate: no type node is in hand
                 // here, and a currently-usable state would have settled instead
                 // of timing out — so the first usable emission is genuine news
                 // and recycles this instance off the overlay.
                 return Observable.Return(
                     WithOverlaySelfHeal(
-                        WithCompilationErrorOverlay(node, nodeType, userMessage,
-                            guidance: guidance, intro: intro, callToAction: callToAction),
+                        WithCauseOverlay(node, nodeType, cause, summary),
                         meshHub, nodeType, typeVersionAtOverlay: null, logger));
             });
     }
@@ -1387,13 +1368,23 @@ internal static class NodeTypeEnrichmentHelpers
         if (NodeTypeExecutionGate.Evaluate(def) is BuildExecutionVerdict.Refused)
         {
             var summary = NodeTypeExecutionGate.RefusalSummary(nodeType, def);
-            // Critical, not Warning: nothing this process does will change the verdict — only a
-            // recompile of the live source or a rebake will. Same class of statement DbVersionGate
-            // makes when a portal is ahead of its schema.
-            logger?.LogCritical(
+            // Critical only where nothing this process does will change the verdict (a mesh that takes
+            // prebuilt bundles only). Where the mesh compiles, the refusal already asked for the
+            // compile that ends it: a Warning (NodeTypeExecutionGate.RefusalLogLevel, #10182). Full
+            // level ONCE per type and refusal: the next instance of the same type meets the same
+            // refusal, which is not a new fact. The mode is part of the key, because a reloaded
+            // Modules:RequirePrebuilt changes what the refusal means.
+            var canCompileLocally = !PrebuiltAssemblySeeder.RequirePrebuilt(meshHub.ServiceProvider);
+            var firstRefusal = meshHub.ServiceProvider.GetService<NodeTypeAdoptionRefusalLog>()
+                ?.FirstRefusedBuild(
+                    canCompileLocally ? "EnrichWithNodeType" : "EnrichWithNodeType/RequirePrebuilt",
+                    nodeType, def) ?? true;
+            logger?.Log(
+                firstRefusal ? NodeTypeExecutionGate.RefusalLogLevel(canCompileLocally) : LogLevel.Information,
                 "EnrichWithNodeType: {Summary} Instance '{InstancePath}' is NOT being armed with "
                 + "those bytes; it serves the refusal overlay instead. {Recovery}",
-                summary, node.Path, NodeTypeExecutionGate.RecoveryVerb);
+                summary, node.Path,
+                canCompileLocally ? NodeTypeExecutionGate.RecoveryHealedHere : NodeTypeExecutionGate.RecoveryVerb);
             return Observable.Return(
                 WithOverlaySelfHeal(
                     WithExecutionRefusedOverlay(
@@ -1491,16 +1482,12 @@ internal static class NodeTypeEnrichmentHelpers
                         // 🚨 A release that doesn't RESOLVE is a lookup miss, not a
                         // compile failure — the source was never in question. Say so,
                         // instead of sending the author off to "correct the code".
-                        var (unresolvedIntro, unresolvedCta, unresolvedGuidance) =
-                            OverlayCopy(OverlayCause.AssemblyUnavailable);
                         return Observable.Return(
                             WithOverlaySelfHeal(
-                                WithCompilationErrorOverlay(node, nodeType,
-                                    $"Pinned release '{requestedReleasePath}' for '{nodeType}' could not be resolved.",
-                                    guidance: unresolvedGuidance,
-                                    intro: unresolvedIntro,
-                                    callToAction: unresolvedCta,
-                                    activityPath: def.LastCompilationActivityPath),
+                                WithCauseOverlay(node, nodeType, OverlayCause.AssemblyUnavailable,
+                                    KeyedText.Of("ui.pinnedReleaseUnresolvedSummary",
+                                        ("release", requestedReleasePath), ("type", nodeType)),
+                                    def.LastCompilationActivityPath),
                                 meshHub, nodeType, typeNode.Version, logger));
                     }
                     // 🚨 ADOPT-TIME IDENTITY GATE (#3472). A release RECORDS the framework it
@@ -1532,16 +1519,12 @@ internal static class NodeTypeEnrichmentHelpers
                             "EnrichWithNodeType: pinned release {ReleasePath} for {NodeType}, instance "
                             + "'{InstancePath}': {Refusal}",
                             requestedReleasePath, nodeType, node.Path, pinnedRefusal);
-                        var (foreignIntro, foreignCta, foreignGuidance) =
-                            OverlayCopy(OverlayCause.AssemblyUnavailable);
                         return Observable.Return(
                             WithOverlaySelfHeal(
-                                WithCompilationErrorOverlay(node, nodeType,
-                                    $"Pinned release '{requestedReleasePath}': {pinnedRefusal}",
-                                    guidance: foreignGuidance,
-                                    intro: foreignIntro,
-                                    callToAction: foreignCta,
-                                    activityPath: def.LastCompilationActivityPath),
+                                WithCauseOverlay(node, nodeType, OverlayCause.AssemblyUnavailable,
+                                    KeyedText.Of("ui.pinnedReleaseRefusedSummary",
+                                        ("release", requestedReleasePath), ("detail", pinnedRefusal)),
+                                    def.LastCompilationActivityPath),
                                 meshHub, nodeType, typeNode.Version, logger));
                     }
                     if (NodeTypeBuildIdentity.IsPinnedReleaseUnverified(release))
@@ -1582,16 +1565,12 @@ internal static class NodeTypeEnrichmentHelpers
                                     // the unresolved-pin overlay above: the latest
                                     // build may satisfy HasUsableBuild right now,
                                     // so only a Version ADVANCE may recycle.
-                                    var (missIntro, missCta, missGuidance) =
-                                        OverlayCopy(OverlayCause.AssemblyUnavailable);
                                     return Observable.Return(
                                         WithOverlaySelfHeal(
-                                            WithCompilationErrorOverlay(node, nodeType,
-                                                $"Pinned release '{requestedReleasePath}' assembly not found in store.",
-                                                guidance: missGuidance,
-                                                intro: missIntro,
-                                                callToAction: missCta,
-                                                activityPath: def.LastCompilationActivityPath),
+                                            WithCauseOverlay(node, nodeType, OverlayCause.AssemblyUnavailable,
+                                                KeyedText.Of("ui.pinnedReleaseMissingSummary",
+                                                    ("release", requestedReleasePath)),
+                                                def.LastCompilationActivityPath),
                                             meshHub, nodeType, typeNode.Version, logger));
                                 }
                                 return TriggerRecompileAndRetry(
@@ -1701,19 +1680,14 @@ internal static class NodeTypeEnrichmentHelpers
                             // hot-loop the recycle. Gated, the instance self-recycles once per
                             // NodeType write — when the compile eventually lands on this pod,
                             // re-enrichment resolves the bytes and heals.
-                            var (storeMissIntro, storeMissCta, storeMissGuidance) =
-                                OverlayCopy(OverlayCause.AssemblyUnavailable);
                             return Observable.Return(
                                 WithOverlaySelfHeal(
-                                    WithCompilationErrorOverlay(node, nodeType,
-                                        $"The compiled assembly for '{nodeType}' is recorded "
-                                        + $"(collection={def.LatestAssemblyCollection}, "
-                                        + $"version={compileVersion}) but could not be resolved in "
-                                        + "this process's assembly store.",
-                                        guidance: storeMissGuidance,
-                                        intro: storeMissIntro,
-                                        callToAction: storeMissCta,
-                                        activityPath: def.LastCompilationActivityPath),
+                                    WithCauseOverlay(node, nodeType, OverlayCause.AssemblyUnavailable,
+                                        KeyedText.Of("ui.assemblyUnavailableSummary",
+                                            ("type", nodeType),
+                                            ("collection", def.LatestAssemblyCollection ?? ""),
+                                            ("version", $"{compileVersion}")),
+                                        def.LastCompilationActivityPath),
                                     meshHub, nodeType, typeNode.Version, logger));
                         }
                         return TriggerRecompileAndRetry(
@@ -1947,15 +1921,11 @@ internal static class NodeTypeEnrichmentHelpers
                     meshHub.ServiceProvider.GetService<ProcessBootClock>()?.StartedAtUtc,
                     NodeTypeCompilationHelpers.FrameworkVersion,
                     NodeTypeCompilationHelpers.LivePlatformVersion ?? "(unknown)", node.Path);
-                var (yieldIntro, yieldCta, yieldGuidance) = OverlayCopy(OverlayCause.FrameworkStale);
                 return Observable.Return(
                     WithOverlaySelfHeal(
-                        WithCompilationErrorOverlay(node, nodeType,
-                            "Built against a previous framework version",
-                            guidance: yieldGuidance,
-                            intro: yieldIntro,
-                            callToAction: yieldCta,
-                            activityPath: owned.LastCompilationActivityPath),
+                        WithCauseOverlay(node, nodeType, OverlayCause.FrameworkStale,
+                            KeyedText.Of("ui.frameworkStaleSummary"),
+                            owned.LastCompilationActivityPath),
                         meshHub, nodeType, typeNode.Version, logger));
             }
 
@@ -1968,15 +1938,11 @@ internal static class NodeTypeEnrichmentHelpers
                 // Version-gated self-heal: when the operator's recompile lands
                 // (a Version-advancing write with a framework-matching build),
                 // every instance stuck on this prompt recycles itself.
-                var (staleIntro, staleCta, staleGuidance) = OverlayCopy(OverlayCause.FrameworkStale);
                 return Observable.Return(
                     WithOverlaySelfHeal(
-                        WithCompilationErrorOverlay(node, nodeType,
-                            "Built against a previous framework version",
-                            guidance: staleGuidance,
-                            intro: staleIntro,
-                            callToAction: staleCta,
-                            activityPath: def.LastCompilationActivityPath),
+                        WithCauseOverlay(node, nodeType, OverlayCause.FrameworkStale,
+                            KeyedText.Of("ui.frameworkStaleSummary"),
+                            def.LastCompilationActivityPath),
                         meshHub, nodeType, typeNode.Version, logger));
             }
         }
@@ -2008,23 +1974,19 @@ internal static class NodeTypeEnrichmentHelpers
                     belowFloor),
                 () =>
                 {
-                    var (undeterminedIntro, undeterminedCta, undeterminedGuidance) =
-                        OverlayCopy(OverlayCause.StateUndetermined);
                     return Observable.Return(
                         WithOverlaySelfHeal(
-                            WithKeyedCompilationErrorOverlay(node, nodeType,
-                                def.CompilationError
-                                    ?? $"The compile state of NodeType '{nodeType}' could not be determined.",
-                                errorText: def.CompilationErrorText,
-                                guidance: undeterminedGuidance,
-                                intro: undeterminedIntro,
-                                callToAction: undeterminedCta,
-                                activityPath: def.LastCompilationActivityPath),
+                            def.CompilationError is { } recorded
+                                ? WithCauseOverlay(node, nodeType, OverlayCause.StateUndetermined,
+                                    recorded, def.CompilationErrorText, def.LastCompilationActivityPath)
+                                : WithCauseOverlay(node, nodeType, OverlayCause.StateUndetermined,
+                                    KeyedText.Of("ui.buildStateUndeterminedSummary", ("type", nodeType)),
+                                    def.LastCompilationActivityPath),
                             meshHub, nodeType, typeNode.Version, logger));
                 });
         }
 
-        var error = def.CompilationError ?? "Compilation failed";
+        var (error, errorText) = CompileFailureText(nodeType, def);
         // Genuine compile failure — the page wording stays as-is ("correct the
         // code"), but the instance still self-heals: once the author fixes the
         // source and a SUCCESSFUL compile writes back (Version advances +
@@ -2034,8 +1996,8 @@ internal static class NodeTypeEnrichmentHelpers
         // diagnostics the NodeType's own Overview offers.
         return Observable.Return(
             WithOverlaySelfHeal(
-                WithKeyedCompilationErrorOverlay(node, nodeType, error, def.CompilationErrorText,
-                    activityPath: def.LastCompilationActivityPath),
+                WithCauseOverlay(node, nodeType, OverlayCause.CompileFailed, error, errorText,
+                    def.LastCompilationActivityPath),
                 meshHub, nodeType, typeNode.Version, logger));
     }
 
@@ -2396,7 +2358,7 @@ internal static class NodeTypeEnrichmentHelpers
     ///
     /// <para>A sibling of <see cref="WithClosedTypeSetOverlay"/> for the same reason: the copy is
     /// resolved through <c>host.Localize</c> at RENDER time, off the viewer's locale. The NACK is
-    /// the one <see cref="WithKeyedCompilationErrorOverlay"/> sent for this refusal before — callers
+    /// the one <see cref="WithCompilationErrorOverlay"/> sent for this refusal before — callers
     /// that classify it keep seeing the same signal; only the page changed.</para>
     /// </summary>
     internal static MeshNode WithBelowPackageFloorOverlay(
@@ -2447,7 +2409,8 @@ internal static class NodeTypeEnrichmentHelpers
             intro: localize(BelowPackageFloorIntroKey, []),
             callToAction: localize(NoCodeChangeNeededKey, []),
             activityPath: activityPath,
-            activityLinkLabel: localize("ui.viewCompileLog", []));
+            activityLinkLabel: localize("ui.viewCompileLog", []),
+            heading: localize(PageUnavailableHeadingKey, []));
 
     /// <summary>
     /// Runs <paramref name="proceed"/> unless THIS process is below the declared dependency floor of
@@ -2495,15 +2458,12 @@ internal static class NodeTypeEnrichmentHelpers
             // slot carries only identifiers and the loader's VERBATIM reason — upstream text, like
             // a Roslyn diagnostic — so this branch adds no platform prose baked in one language
             // at enrichment time.
-            var (intro, callToAction, guidance) = OverlayCopy(OverlayCause.AssemblyUnavailable);
             return Observable.Return(
                 WithOverlaySelfHeal(
-                    WithCompilationErrorOverlay(node, nodeType,
-                        $"'{nodeType}' ({bytes}): {detail}",
-                        guidance: guidance,
-                        intro: intro,
-                        callToAction: callToAction,
-                        activityPath: def.LastCompilationActivityPath),
+                    WithCauseOverlay(node, nodeType, OverlayCause.AssemblyUnavailable,
+                        // Identifiers and the loader's own words: nothing here is ours to translate.
+                        KeyedText.Of("compile.refusal.verbatim", ("text", $"'{nodeType}' ({bytes}): {detail}")),
+                        def.LastCompilationActivityPath),
                     meshHub, nodeType, typeNode.Version, logger));
         }
         return TriggerRecompileAndRetry(
@@ -3608,30 +3568,60 @@ internal static class NodeTypeEnrichmentHelpers
         string? activityPath = null)
         // 🚨 The public signature is unchanged on purpose: an added optional parameter REPLACES a
         // method's signature, and a module bundle compiled against the old one would fail with
-        // MissingMethodException. The keyed form (#7355) goes through the internal twin below.
-        => WithKeyedCompilationErrorOverlay(node, nodeType, error, errorText: null,
-            guidance, intro, callToAction, activityPath);
+        // MissingMethodException. Text the caller passes is shown as given; everything it leaves
+        // out comes from the catalog in the viewer's language.
+        => WithOverlayPage(node, nodeType, error, locale => BuildCauseMarkdown(
+            OverlayCause.CompileFailed, error!, errorText: null, activityPath, locale,
+            guidance, intro, callToAction));
 
     /// <summary>
-    /// <see cref="WithCompilationErrorOverlay"/> with the error's keyed form (#7355), rendered in the
-    /// viewer's language when it reproduces <paramref name="error"/> (<see cref="KeyedTexts.Localize"/>).
+    /// The emergency page for <paramref name="cause"/>, in the VIEWER's language (#10231): copy and
+    /// summary are resolved from the catalog when the page renders. The NACK keeps the summary's
+    /// English rendering — it is a wire and log text.
     /// </summary>
-    internal static MeshNode WithKeyedCompilationErrorOverlay(
-        MeshNode node,
-        string nodeType,
-        string? error,
-        System.Collections.Immutable.ImmutableList<KeyedText>? errorText,
-        string? guidance = null,
-        string? intro = null,
-        string? callToAction = null,
-        string? activityPath = null)
+    internal static MeshNode WithCauseOverlay(
+        MeshNode node, string nodeType, OverlayCause cause, KeyedText summary, string? activityPath = null)
+        => WithCauseOverlay(node, nodeType, cause, summary.Render("en"),
+            System.Collections.Immutable.ImmutableList.Create(summary), activityPath);
+
+    /// <summary>
+    /// <see cref="WithCauseOverlay(MeshNode, string, OverlayCause, KeyedText, string?)"/> for a
+    /// RECORDED error: its keyed form (#7355) is rendered when it reproduces
+    /// <paramref name="error"/> (<see cref="KeyedTexts.Localize"/>), otherwise the text as recorded.
+    /// </summary>
+    internal static MeshNode WithCauseOverlay(
+        MeshNode node, string nodeType, OverlayCause cause, string error,
+        System.Collections.Immutable.ImmutableList<KeyedText>? errorText, string? activityPath)
+        => WithOverlayPage(node, nodeType, error,
+            locale => BuildCauseMarkdown(cause, error, errorText, activityPath, locale));
+
+    /// <summary>
+    /// The recorded compile failure and its keyed form. The compiler's report opens with one
+    /// sentence of ours above Roslyn's output; that sentence is keyed and the output travels
+    /// untouched as its argument. Any other recorded text has no key here and renders verbatim.
+    /// </summary>
+    internal static (string Error, System.Collections.Immutable.ImmutableList<KeyedText>? Text)
+        CompileFailureText(string nodeType, NodeTypeDefinition def)
+    {
+        if (def.CompilationError is not { } error)
+        {
+            var bare = KeyedText.Of("ui.compilationFailed");
+            return (bare.Render("en"), [bare]);
+        }
+        var newline = error.IndexOf('\n');
+        return (error, def.CompilationErrorText ?? (newline < 0 ? null :
+            [KeyedText.Of("ui.compileFailedFor", ("type", nodeType), ("diagnostics", error[(newline + 1)..]))]));
+    }
+
+    private static MeshNode WithOverlayPage(
+        MeshNode node, string nodeType, string? error, Func<string?, string> markdown)
     {
         // Nothing to overlay: hand the node back untouched and let the factory apply the
         // default chain (exactly once) around whatever configuration it already carries.
         if (string.IsNullOrEmpty(error))
             return node;
 
-        var overlay = CreateCompilationErrorConfiguration(error, guidance, intro, callToAction, activityPath, errorText);
+        var overlay = CreateCompilationErrorConfiguration(markdown);
         // Fallback-hub contract: the overlay hub serves what its default config CAN
         // (the error Overview layout, node data binding, Ping) — but everything else,
         // notably typed requests the broken assembly would have registered (which
@@ -3717,6 +3707,63 @@ internal static class NodeTypeEnrichmentHelpers
         return node with { HubConfiguration = config => overlay(config).Set(nack) };
     }
 
+    /// <summary>
+    /// The OCCUPIED-PATH overlay (#10231): the instance names a NodeType path that a node which is
+    /// not a type declaration holds. A sibling of <see cref="WithClosedTypeSetOverlay"/> for the same
+    /// reason: the copy is resolved through <c>host.Localize</c> at RENDER time, off the viewer's
+    /// locale — and its own copy, because nothing failed to compile. The NACK keeps the English
+    /// sentence and the classification callers already see: it is the wire/log form.
+    /// </summary>
+    internal static MeshNode WithPathOccupiedOverlay(MeshNode node, string nodeType, MeshNode occupant)
+    {
+        var (occupantPath, occupantType, instancePath) = (occupant.Path, occupant.NodeType ?? "", node.Path);
+        Func<MessageHubConfiguration, MessageHubConfiguration> overlay =
+            config => config.AddLayout(layout =>
+                layout.WithNodePage(MeshNodeLayoutAreas.OverviewArea, (host, _) =>
+                    Observable.Return<UiControl?>(Controls.Stack
+                        .WithStyle(CompilationErrorCardStyle)
+                        .WithView(Controls.Markdown(BuildPathOccupiedMarkdown(
+                            (key, args) => host.Localize(key, args),
+                            nodeType, occupantPath, occupantType, instancePath)))),
+                    EmergencyPageProvenance));
+        var nack = new UnhandledMessageNack(
+            $"NodeType '{nodeType}' has no usable hub configuration for '{node.Path}': "
+            + $"NodeType '{nodeType}' is not registered: {NodeTypeDeclarationProbe.Describe(occupant)} "
+            + $"(referenced by instance '{node.Path}'). Point the instance's NodeType field at the "
+            + $"declaration's real path, or move whatever occupies '{nodeType}' out of "
+            + "the way. Activation cannot proceed.",
+            ErrorType.CompilationFailed,
+            nodeType);
+        return node with { HubConfiguration = config => overlay(config).Set(nack) };
+    }
+
+    /// <summary>Localization key for the occupied-path overlay's headline — takes the NodeType path,
+    /// the occupant's path, the occupant's NodeType and the instance path as <c>{0}</c>…<c>{3}</c>.</summary>
+    internal const string PathOccupiedSummaryKey = "ui.pathOccupiedSummary";
+
+    /// <summary>Localization key for the occupied-path overlay's lead-in.</summary>
+    internal const string PathOccupiedIntroKey = "ui.pathOccupiedIntro";
+
+    /// <summary>Localization key for the occupied-path overlay's guidance paragraph — takes the
+    /// occupied path as <c>{0}</c>.</summary>
+    internal const string PathOccupiedGuidanceKey = "ui.pathOccupiedGuidance";
+
+    /// <summary>Localization key for the heading every localized overlay page carries.</summary>
+    internal const string PageUnavailableHeadingKey = "ui.pageCannotBeDisplayed";
+
+    /// <summary>The occupied-path page's markdown, every user-visible string from the catalog; the
+    /// paths and the occupant's NodeType are identifiers and travel as arguments.</summary>
+    internal static string BuildPathOccupiedMarkdown(
+        Func<string, object?[], string> localize,
+        string nodeType, string occupantPath, string occupantType, string instancePath)
+        => BuildCompilationErrorMarkdownText(
+            errorMessage: localize(PathOccupiedSummaryKey,
+                [nodeType, occupantPath, occupantType, instancePath]),
+            guidance: localize(PathOccupiedGuidanceKey, [nodeType]),
+            intro: localize(PathOccupiedIntroKey, []),
+            callToAction: "",
+            heading: localize(PageUnavailableHeadingKey, []));
+
     /// <summary>Localization key for the closed-set overlay's headline — takes the NodeType path as <c>{0}</c>.</summary>
     internal const string ClosedTypeSetSummaryKey = "ui.closedTypeSetSummary";
 
@@ -3732,7 +3779,8 @@ internal static class NodeTypeEnrichmentHelpers
             errorMessage: localize(ClosedTypeSetSummaryKey, [nodeType]),
             guidance: localize(ClosedTypeSetGuidanceKey, []),
             intro: localize(ClosedTypeSetIntroKey, []),
-            callToAction: localize(NoCodeChangeNeededKey, []));
+            callToAction: localize(NoCodeChangeNeededKey, []),
+            heading: localize(PageUnavailableHeadingKey, []));
 
     /// <summary>Why the closed-set overlay carries no provenance line — the card names the one fact a
     /// reader is chasing (the type is not in this image), which the node's own stamps do not describe.</summary>
@@ -3872,8 +3920,9 @@ internal static class NodeTypeEnrichmentHelpers
     // Default guidance for a genuine Roslyn failure (Status=Error with captured
     // diagnostics). Other overlay callers (e.g. the framework-stale recompile
     // prompt) pass their own actionable guidance instead.
-    private const string DefaultCompilationErrorGuidance =
-        "Fix the source code or the NodeType's `sources` list, then use the **Recycle** menu to flush the cached grain (or call `GetDiagnostics` via MCP to re-check).";
+    private const string CompilationErrorIntroKey = "ui.compileErrorIntro";
+    private const string CompilationErrorCallToActionKey = "ui.compileErrorCallToAction";
+    private const string DefaultCompilationErrorGuidanceKey = "ui.compileErrorGuidance";
 
     // Overlay copy for the UNSETTLED-build case (the slow-path timeout in
     // BuildEnrichmentChain). The genuine-error page's "There was a compilation
@@ -3883,74 +3932,37 @@ internal static class NodeTypeEnrichmentHelpers
     // "compilation" token — the overlay contract CompileErrorOverviewTest
     // asserts — while telling the operator the page self-recovers (the
     // WithOverlaySelfHeal watcher) with manual Recycle only as fallback.
-    private const string UnsettledBuildIntro =
-        "This item's type has not finished **compilation** yet, so its page couldn't be built.";
-    /// <summary>
-    /// Shared lead-in for EVERY overlay whose cause is an availability problem — a
-    /// lookup timeout, a settle timeout, an assembly the store can't hand over. The
-    /// one sentence that has to be there: this is not the author's code.
-    /// </summary>
-    private const string NoCodeChangeNeeded =
-        "**No code change is needed for this.** ";
+    private const string UnsettledBuildIntroKey = "ui.buildNotSettledIntro";
     // 🚨 The promise in this paragraph is a CLAIM the platform has to keep. It did not, for
     // 1 h 24 m of every course cover on memex (2026-08-17, issue #1814 defect B): the self-heal
     // watched a push stream that had gone permanently silent, so nothing re-checked and the card
     // outlived its cause until twelve roots were recycled by hand. ArmOverlaySelfHeal's
     // re-evaluation ladder is what makes the sentence true — don't weaken either without the other.
-    private const string UnsettledBuildGuidance =
-        "This usually happens while a mesh restart or a bulk recompile is still in progress. "
-        + "The page recovers automatically: this instance re-checks the type's build (within a "
-        + "minute at first, then less often) and recycles itself onto the real page as soon as the "
-        + "build settles. If you don't want to wait, use the **Recycle** menu to refresh it now.";
+    private const string UnsettledBuildGuidanceKey = "ui.buildNotSettledGuidance";
 
     // Overlay copy for a REGISTRATION LOOKUP that never answered (the probe timeout).
     // Nothing about the type's source was read, so a "correct the code" page is a
     // straight falsehood.
-    private const string LookupUnavailableIntro =
-        "This item's type could not be looked up in time, so its page couldn't be built. "
-        + "This is a lookup timeout — not a **compilation** error.";
-    private const string LookupUnavailableGuidance =
-        "The mesh did not answer the type-registration lookup within its budget — typically a "
-        + "restart in progress, a slow storage backend, or a busy mesh hub. The page recovers "
-        + "automatically once the lookup succeeds; use the **Recycle** menu to retry immediately.";
+    private const string LookupUnavailableIntroKey = "ui.typeLookupTimedOutIntro";
+    private const string LookupUnavailableGuidanceKey = "ui.typeLookupTimedOutGuidance";
 
     // Overlay copy for "the build exists but its ASSEMBLY cannot be handed over here"
     // (pinned release unresolved, bytes missing from the store on this pod).
-    private const string AssemblyUnavailableIntro =
-        "This item's type has a build, but its compiled assembly could not be loaded on this node, "
-        + "so its page couldn't be built. This is not a **compilation** error in the source.";
-    private const string AssemblyUnavailableGuidance =
-        "The assembly store reachable from here does not hold the bytes this build points at — a "
-        + "fresh pod, a cold cache, or a release whose artifact was removed. Click **Recompile** "
-        + "(or call `compile` via MCP) to republish them; clearing the pinned release also resolves it.";
+    private const string AssemblyUnavailableIntroKey = "ui.assemblyUnavailableIntro";
+    private const string AssemblyUnavailableGuidanceKey = "ui.assemblyUnavailableGuidance";
 
     // Overlay copy for a persisted CompilationStatus.Unavailable — a driver already
     // gave up determining the state (see NodeTypeContractHandler's settle timeout).
-    private const string UndeterminedBuildIntro =
-        "This item's type did not report its **compilation** state in time, so its page couldn't be built.";
-    private const string UndeterminedBuildGuidance =
-        "The last attempt to determine this type's build state timed out — a mesh restart, a queued "
-        + "bulk recompile, or a busy per-type hub. Nothing is known to be wrong with the code. The "
-        + "page recovers automatically once the build settles; **Recompile** forces a fresh attempt.";
+    private const string UndeterminedBuildIntroKey = "ui.buildStateUndeterminedIntro";
+    private const string UndeterminedBuildGuidanceKey = "ui.buildStateUndeterminedGuidance";
 
     // Overlay copy for an enrichment chain that FAULTED outright (a hub unreachable,
     // a stream errored) — the build was never even consulted.
-    private const string EnrichmentFaultedIntro =
-        "This item's type could not be prepared, so its page couldn't be built. "
-        + "This is a platform fault — not a **compilation** error in the source.";
-    private const string EnrichmentFaultedGuidance =
-        "Preparing this type for the instance failed before its build was consulted; the summary "
-        + "above names the fault, and the full stack is in the platform log. The page recovers on "
-        + "its own: this instance keeps re-checking the type and recycles itself once it resolves. "
-        + "Use the **Recycle** menu to retry immediately.";
+    private const string EnrichmentFaultedIntroKey = "ui.enrichmentFaultedIntro";
+    private const string EnrichmentFaultedGuidanceKey = "ui.enrichmentFaultedGuidance";
 
-    private const string FrameworkStaleIntro =
-        "This item's type was built by a previous MeshWeaver version, so the **compilation** output "
-        + "this process needs can't be loaded.";
-    private const string FrameworkStaleGuidance =
-        "This type's compiled assembly targets an older MeshWeaver build, so the current process "
-        + "can't load it. Click **Recompile** (or call `compile` via MCP) to rebuild it against the "
-        + "current framework — no source changes are needed.";
+    private const string FrameworkStaleIntroKey = "ui.frameworkStaleIntro";
+    private const string FrameworkStaleGuidanceKey = "ui.frameworkStaleGuidance";
 
     /// <summary>
     /// Default label of the compile-log anchor. The rendered overlay localizes it
@@ -3999,31 +4011,54 @@ internal static class NodeTypeEnrichmentHelpers
     }
 
     /// <summary>
-    /// The single mapping from <see cref="OverlayCause"/> to the overlay's reason line,
-    /// lead-in and guidance. <c>null</c> keeps the genuine-error wording byte-for-byte.
+    /// The single mapping from <see cref="OverlayCause"/> to the overlay's lead-in, call to action
+    /// and guidance, in <paramref name="locale"/>.
     /// </summary>
-    internal static (string? Intro, string? CallToAction, string? Guidance) OverlayCopy(OverlayCause cause)
-        => cause switch
+    internal static (string Intro, string CallToAction, string Guidance) OverlayCopy(
+        OverlayCause cause, string? locale = "en")
+    {
+        var (intro, callToAction, guidance) = cause switch
         {
             OverlayCause.LookupTimedOut =>
-                (LookupUnavailableIntro, NoCodeChangeNeeded, LookupUnavailableGuidance),
+                (LookupUnavailableIntroKey, NoCodeChangeNeededKey, LookupUnavailableGuidanceKey),
             OverlayCause.BuildNotSettled =>
-                (UnsettledBuildIntro, NoCodeChangeNeeded, UnsettledBuildGuidance),
+                (UnsettledBuildIntroKey, NoCodeChangeNeededKey, UnsettledBuildGuidanceKey),
             OverlayCause.StateUndetermined =>
-                (UndeterminedBuildIntro, NoCodeChangeNeeded, UndeterminedBuildGuidance),
+                (UndeterminedBuildIntroKey, NoCodeChangeNeededKey, UndeterminedBuildGuidanceKey),
             OverlayCause.AssemblyUnavailable =>
-                (AssemblyUnavailableIntro, NoCodeChangeNeeded, AssemblyUnavailableGuidance),
+                (AssemblyUnavailableIntroKey, NoCodeChangeNeededKey, AssemblyUnavailableGuidanceKey),
             OverlayCause.EnrichmentFaulted =>
-                (EnrichmentFaultedIntro, NoCodeChangeNeeded, EnrichmentFaultedGuidance),
+                (EnrichmentFaultedIntroKey, NoCodeChangeNeededKey, EnrichmentFaultedGuidanceKey),
             // The assembly is ABI-stale, not wrong: the guidance already said "no source
             // changes are needed" while the lead-in said "Please correct the code."
             // Contradictory copy is how an operator ends up editing working source.
             OverlayCause.FrameworkStale =>
-                (FrameworkStaleIntro, NoCodeChangeNeeded, FrameworkStaleGuidance),
+                (FrameworkStaleIntroKey, NoCodeChangeNeededKey, FrameworkStaleGuidanceKey),
             // CompileFailed / TypeNotRegistered — a code or registration fix IS the
             // remedy, so the genuine-error wording stands.
-            _ => (null, null, null)
+            _ => (CompilationErrorIntroKey, CompilationErrorCallToActionKey, DefaultCompilationErrorGuidanceKey)
         };
+        return (LocalizationCatalog.Get(intro, locale), LocalizationCatalog.Get(callToAction, locale),
+            LocalizationCatalog.Get(guidance, locale));
+    }
+
+    /// <summary>
+    /// The emergency page's markdown in <paramref name="locale"/>. Text passed explicitly replaces
+    /// the cause's own copy.
+    /// </summary>
+    internal static string BuildCauseMarkdown(
+        OverlayCause cause, string error,
+        System.Collections.Immutable.ImmutableList<KeyedText>? errorText,
+        string? activityPath, string? locale,
+        string? guidance = null, string? intro = null, string? callToAction = null)
+    {
+        var copy = OverlayCopy(cause, locale);
+        return BuildCompilationErrorMarkdownText(
+            KeyedTexts.Localize(error, errorText, locale) ?? error,
+            guidance ?? copy.Guidance, intro ?? copy.Intro, callToAction ?? copy.CallToAction,
+            activityPath, LocalizationCatalog.Get("ui.viewCompileLog", locale),
+            LocalizationCatalog.Get(PageUnavailableHeadingKey, locale));
+    }
 
     /// <summary>
     /// True only for the causes whose remedy really is an edit by the author. Every other
@@ -4033,24 +4068,19 @@ internal static class NodeTypeEnrichmentHelpers
         => cause is OverlayCause.CompileFailed or OverlayCause.TypeNotRegistered;
 
     private static Func<MessageHubConfiguration, MessageHubConfiguration>
-        CreateCompilationErrorConfiguration(
-            string errorMessage, string? guidance, string? intro = null,
-            string? callToAction = null, string? activityPath = null,
-            System.Collections.Immutable.ImmutableList<KeyedText>? errorText = null)
-    {
-        // The markdown is assembled at RENDER time, so the compile-log anchor can be
-        // localized off the viewing user's AccessContext (host.Localize) rather than
+        CreateCompilationErrorConfiguration(Func<string?, string> markdown)
+        // The markdown is assembled at RENDER time, off the viewing user's language, rather than
         // baked in English at enrichment time.
-        return config => config.AddLayout(layout =>
+        => config => config.AddLayout(layout =>
             layout.WithNodePage(MeshNodeLayoutAreas.OverviewArea, (host, ctx) =>
-                Observable.Return<UiControl?>(
-                    // #7355 — a keyed platform refusal renders in the viewer's language.
-                    BuildCompilationErrorMarkdown(
-                        KeyedTexts.Localize(errorMessage, errorText, host.ViewerLocale()) ?? errorMessage,
-                        guidance, intro, callToAction,
-                        activityPath, host.Localize("ui.viewCompileLog"))),
+                Observable.Return<UiControl?>(Controls.Stack
+                    // Card-style emergency page: an error accent, a comfortable reading
+                    // width and generous padding so a broken instance gets a real
+                    // "here's what went wrong and how to fix it" PAGE — not a blank
+                    // spinner or a terse one-liner.
+                    .WithStyle(CompilationErrorCardStyle)
+                    .WithView(Controls.Markdown(markdown(host.ViewerLocale())))),
                 EmergencyPageProvenance));
-    }
 
     /// <summary>
     /// Why the compile-error / compile-in-progress overlays carry no provenance line (#4500).
@@ -4109,20 +4139,8 @@ internal static class NodeTypeEnrichmentHelpers
             intro: localize(ExecutionRefusedIntroKey, []),
             callToAction: localize(NoCodeChangeNeededKey, []),
             activityPath: activityPath,
-            activityLinkLabel: localize("ui.viewCompileLog", []));
-
-    private static UiControl BuildCompilationErrorMarkdown(
-        string errorMessage, string? guidance, string? intro = null, string? callToAction = null,
-        string? activityPath = null, string? activityLinkLabel = null)
-        => Controls.Stack
-            // Card-style emergency page: an error accent, a comfortable reading
-            // width and generous padding so a broken instance gets a real
-            // "here's what went wrong and how to fix it" PAGE — not a blank
-            // spinner or a terse one-liner.
-            .WithStyle(CompilationErrorCardStyle)
-            .WithView(Controls.Markdown(
-                BuildCompilationErrorMarkdownText(
-                    errorMessage, guidance, intro, callToAction, activityPath, activityLinkLabel)));
+            activityLinkLabel: localize("ui.viewCompileLog", []),
+            heading: localize(PageUnavailableHeadingKey, []));
 
     /// <summary>
     /// Builds the markdown body of the emergency compile-error page: a friendly
@@ -4139,18 +4157,21 @@ internal static class NodeTypeEnrichmentHelpers
     /// anchor pointing at the NodeType's last compile activity — the same route the
     /// NodeType's own Overview offers, which the broken INSTANCE page previously
     /// lacked entirely.</para>
+    /// <para><paramref name="heading"/> is the localized heading of the overlays whose copy comes
+    /// from the catalog; null keeps the English one.</para>
     /// </summary>
     internal static string BuildCompilationErrorMarkdownText(
         string errorMessage, string? guidance, string? intro = null, string? callToAction = null,
-        string? activityPath = null, string? activityLinkLabel = null)
+        string? activityPath = null, string? activityLinkLabel = null, string? heading = null)
     {
+        var genuineError = OverlayCopy(OverlayCause.CompileFailed);
         var newlineIdx = errorMessage.IndexOf('\n');
         var header = newlineIdx >= 0 ? errorMessage[..newlineIdx].TrimEnd(':') : errorMessage;
         var body = newlineIdx >= 0 ? errorMessage[(newlineIdx + 1)..].TrimEnd() : string.Empty;
 
         var sb = new System.Text.StringBuilder();
-        sb.Append("# ⚠ This page can't be displayed\n\n");
-        sb.Append(intro ?? "There was a **compilation error** in this item's code, so its page couldn't be built.")
+        sb.Append("# ⚠ ").Append(heading ?? LocalizationCatalog.Get(PageUnavailableHeadingKey, "en")).Append("\n\n");
+        sb.Append(intro ?? genuineError.Intro)
             .Append("\n\n");
         sb.Append("**").Append(header).Append("**\n");
         // Only emit the diagnostics code fence when there's actually a body to show.
@@ -4160,8 +4181,8 @@ internal static class NodeTypeEnrichmentHelpers
         if (!string.IsNullOrEmpty(body))
             sb.Append("\n```text\n").Append(body).Append("\n```\n");
         sb.Append("\n---\n\n");
-        sb.Append(callToAction ?? "**Please correct the code.** ")
-            .Append(guidance ?? DefaultCompilationErrorGuidance).Append('\n');
+        sb.Append(callToAction ?? genuineError.CallToAction)
+            .Append(guidance ?? genuineError.Guidance).Append('\n');
         // The route to the diagnostics. A markdown link, never an embedded
         // LayoutAreaControl: the activity is history and may be unaddressable, and
         // subscribing to an inexistent address is the resubscribe storm.

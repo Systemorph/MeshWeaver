@@ -146,8 +146,9 @@ with these settings:
 > reader re-applies the `true` default.
 >
 > **The hub's resolver now closes that class** (`DeclaredDefaultsSurviveTheWire`, applied by
-> `PolymorphicTypeInfoResolver`): a settable scalar member — primitive, enum, `decimal`, their
-> nullable forms, or `string` — keeps `WhenWritingDefault` only when the reader PROVABLY rebuilds
+> `PolymorphicTypeInfoResolver`): a settable scalar member — primitive, enum, `decimal`,
+> `TimeSpan`, `DateTime`, `DateTimeOffset`, `DateOnly`, `TimeOnly`, `Guid`, their nullable forms, or
+> `string` — keeps `WhenWritingDefault` only when the reader PROVABLY rebuilds
 > its CLR default; otherwise it is always written, so an explicitly stored `false` / `0` / `null` is
 > never re-materialised as a declared value.
 >
@@ -214,6 +215,14 @@ with these settings:
 > sync, re-arming a rule that ships disabled. Guard: `DeclaredDefaultsSurviveTheWireTest` (with
 > negative controls over options without the rule). Options built OUTSIDE the hub (a bare
 > `new JsonSerializerOptions` with `WhenWritingDefault`) do not get the rule.
+>
+> **The same loss duplicated list rows.** The owner merges a rewritten array by comparing whole
+> elements with the writer's base (`MeshNodePatchMerge.MergeArray`). While a stored `0` was dropped,
+> the writer read the row back with the member's initializer (`-1`) and the owner's JSON lacked the
+> member: two spellings of one row, so the replaced row was not recognised and stayed beside the new
+> one (MeshWeaver#10213). Guard: `AListWrittenTwiceHoldsNoDuplicateRowsTest`, red on both symptoms
+> when its row type is taken out of the rule. `StoredZeroTimesAndIdsSurviveTheWireTest` pins the rule
+> type by type.
 >
 > `WriteIndented` and `PropertyNameCaseInsensitive` are **not** set on the hub's options —
 > they keep the `System.Text.Json` defaults (`false`). Indented output is opt-in per adapter:

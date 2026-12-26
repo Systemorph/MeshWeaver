@@ -6,11 +6,13 @@ using System.Text.Json;
 using MeshWeaver.Data;
 using MeshWeaver.Fixture;
 using MeshWeaver.Graph.Configuration;
+using MeshWeaver.Layout;
 using MeshWeaver.Markdown;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
+using Xunit;
 
 namespace MeshWeaver.Graph.Test;
 
@@ -58,7 +60,7 @@ public class NodeTypeOccupiedPathActivationTest(ITestOutputHelper output) : HubT
     /// <c>ProbeCollision</c> does not cover. It counts its calls so the test can prove the probe
     /// really ran; a test that accidentally skipped it would pass vacuously.
     /// </summary>
-    private sealed class NeverAnsweringQueryCore : IMeshQueryCore
+    internal sealed class NeverAnsweringQueryCore : IMeshQueryCore
     {
         private int calls;
         public int Calls => System.Threading.Volatile.Read(ref calls);
@@ -71,8 +73,20 @@ public class NodeTypeOccupiedPathActivationTest(ITestOutputHelper output) : HubT
         }
     }
 
+    /// <summary>The healthy shape: the lookup answers with the occupant, so the probe convicts it.</summary>
+    internal sealed class AnsweringQueryCore(MeshNode occupant) : IMeshQueryCore
+    {
+        public IObservable<QueryResultChange<T>> Query<T>(
+            MeshQueryRequest request, JsonSerializerOptions options)
+            => Observable.Return(new QueryResultChange<T>
+            {
+                ChangeType = QueryChangeType.Initial,
+                Items = [(T)(object)occupant],
+            });
+    }
+
     /// <summary>Serves the occupant as the NodeType path's stream — what the slow path binds to.</summary>
-    private sealed class TypeNodeStreamCache(IObservable<MeshNode> typeNodeStream) : IMeshNodeStreamCache
+    internal sealed class TypeNodeStreamCache(IObservable<MeshNode> typeNodeStream) : IMeshNodeStreamCache
     {
         public IObservable<MeshNode> GetStream(string path) => typeNodeStream;
         public IObservable<MeshNode> GetStream(string path, JsonSerializerOptions options)
@@ -163,5 +177,94 @@ public class NodeTypeOccupiedPathActivationTest(ITestOutputHelper output) : HubT
             + "neither instance nor cause");
         nack.Reason.Should().Contain(InstancePath,
             "and which instance is stranded by it");
+    }
+
+    /// <summary>
+    /// MeshWeaver#10231: the page a viewer meets for this refusal is in the VIEWER's language, on
+    /// both routes that find the collision. It used to be baked in English while the instance
+    /// activated, so a German viewer read an English page — under a lead-in blaming a compilation
+    /// error nobody had made.
+    /// </summary>
+    [Theory(Timeout = 60000)]
+    [InlineData(true, "de")]
+    [InlineData(false, "de")]
+    [InlineData(true, "en")]
+    public async Task TheRefusalPage_IsInTheViewersLanguage(bool probeAnswers, string locale)
+    {
+        var occupant = new MeshNode("Catalog", "OccupiedSpace")
+        {
+            Name = "Catalog",
+            NodeType = "Markdown",
+            Content = new MarkdownContent { Content = "# a plugin root, not a declaration" },
+        };
+        var meshHub = Mesh.GetHostedHub(new Address("occupiedpage", "1"), c => c
+            .AddData()
+            .WithPostingIdentity(PostingIdentity.System)
+            .WithServices(services => services
+                .AddSingleton<IMeshNodeStreamCache>(new TypeNodeStreamCache(Observable.Return(occupant)))
+                .AddSingleton<IMeshQueryCore>(probeAnswers
+                    ? new AnsweringQueryCore(occupant)
+                    : new NeverAnsweringQueryCore())));
+
+        var enriched = await NodeTypeEnrichmentHelpers
+            .EnrichWithNodeType(meshHub, new MeshConfiguration(Array.Empty<MeshNode>()),
+                compilationService: null, MeshNode.FromPath(InstancePath) with { NodeType = NodeTypePath })
+            .Take(1)
+            .Should().Within(25.Seconds()).Emit("both routes end on the refusal",
+                cancellationToken: TestContext.Current.CancellationToken);
+        var markdown = await RenderPage(Mesh, enriched, locale);
+        Output.WriteLine(markdown);
+
+        var expected = locale == "de"
+            ? new[] { "Diese Seite kann nicht angezeigt werden", "ist nicht registriert", "keine Typdeklaration" }
+            : ["This page can't be displayed", "is not registered", "not a type declaration"];
+        foreach (var text in expected)
+            markdown.Should().Contain(text);
+        foreach (var identifier in new[] { NodeTypePath, "Markdown", InstancePath })
+            markdown.Should().Contain(identifier, "the page names both sides of the collision");
+        markdown.Should().NotContain("Please correct the code", "nothing failed to compile");
+        if (locale == "de")
+            foreach (var english in new[] { "is not registered", "can't be displayed", "Activation cannot proceed" })
+                markdown.Should().NotContain(english, "a German viewer must not be shown the English sentence");
+    }
+
+    /// <summary>The markdown a viewer with <paramref name="locale"/> reads on the overlay page of an enriched instance.</summary>
+    internal static async Task<string> RenderPage(IMessageHub mesh, MeshNode enriched, string locale)
+    {
+        // Only the layout: the self-heal watcher the enrichment also arms is not under test here.
+        var instance = mesh.GetHostedHub(new Address("occupiedinstance", "1"),
+            c => enriched.HubConfiguration!(c.AddData()));
+
+        var access = instance.ServiceProvider.GetRequiredService<AccessService>();
+        ISynchronizationStream<EntityStore> page;
+        using (access.SwitchAccessContext(new AccessContext { ObjectId = "viewer", Name = "Viewer", Locale = locale }))
+            page = instance.GetWorkspace().GetStream(new LayoutAreaReference(MeshNodeLayoutAreas.OverviewArea))!;
+        var card = await page.GetControlStream(MeshNodeLayoutAreas.OverviewArea)
+            .Should().Within(10.Seconds()).Match(control => control is StackControl);
+        var body = ((StackControl)card!).Areas.Should().ContainSingle().Subject.Area!.ToString()!;
+        var control = await page.GetControlStream(body)
+            .Should().Within(10.Seconds()).Match(c => c is MarkdownControl);
+        return ((MarkdownControl)control!).Markdown!.ToString()!;
+    }
+
+    /// <summary>Every string the page supplies comes from the catalog and exists in every shipped language.</summary>
+    [Fact]
+    public void EveryStringTheRefusalPageSupplies_ComesFromTheCatalog()
+    {
+        var echoed = NodeTypeEnrichmentHelpers.BuildPathOccupiedMarkdown(
+            (key, _) => key, NodeTypePath, NodeTypePath, "Markdown", InstancePath);
+        foreach (var key in new[]
+                 {
+                     NodeTypeEnrichmentHelpers.PageUnavailableHeadingKey,
+                     NodeTypeEnrichmentHelpers.PathOccupiedSummaryKey,
+                     NodeTypeEnrichmentHelpers.PathOccupiedIntroKey,
+                     NodeTypeEnrichmentHelpers.PathOccupiedGuidanceKey,
+                 })
+        {
+            echoed.Should().Contain(key, $"'{key}' must be read through the localizer");
+            LocalizationCatalog.Get(key, "en").Should().NotBe(key);
+            LocalizationCatalog.Get(key, "de").Should().NotBe(key)
+                .And.NotBe(LocalizationCatalog.Get(key, "en"));
+        }
     }
 }
