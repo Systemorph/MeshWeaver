@@ -1076,6 +1076,19 @@ Use `FullyQualifiedName~` — it is the only `--filter` property this repo uses 
 
 ---
 
+## An allocation budget is read as the lowest of several runs
+
+`GC.GetAllocatedBytesForCurrentThread()` around one call is not that call's own allocation. The runtime
+charges its one-off allocations to whichever thread triggers them, and a warm-up call does not prevent
+them. The measured case: generic virtual methods (`JsonValue.TryGetValue<T>` is one) resolve through a
+process-wide cache that is flushed when a collectible load context unloads. The next lookup reallocates
+the whole table, 393,288 bytes at its full size. A test that normally reads 24,832 bytes read exactly
+24,832 + 393,288 in one CI run and 24,832 + 2 × 393,288 in another.
+
+Take the lowest of several runs on one thread, and prepare the input outside the measured window. What
+the code under test allocates, it allocates in every run, so a real regression still shows. Never raise
+the limit to absorb a one-off. Example: `LowestAllocation` in `DegradedContentLogsShapeNotValuesTest`.
+
 ## References
 
 - [Negative Controls](/Doc/Architecture/NegativeControls) — a pin is only a pin if it fails against the defect; the procedure, and three tests that passed while proving nothing
