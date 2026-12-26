@@ -62,6 +62,7 @@ def main() -> int:
             ("FALLBACK: a runAll that is not a boolean", {**good, "runAll": "false"}, {}, ""),
             ("FALLBACK: a name that is not mounted", {**good, "support": ["Store", "Gone"]}, {}, ""),
             ("FALLBACK: a list that leaves nothing to gate", {**good, "support": ["Store", "AI", "Crm"]}, {}, ""),
+            ("FALLBACK: a name listed twice (each entry would take a shard away)", {**good, "support": ["Store", "Store"]}, {}, ""),
             ("FALLBACK: a list that is no list", {**good, "support": "Store"}, {}, ""),
             ("FALLBACK: a name that is no string", {**good, "support": [None]}, {}, ""),
             ("FALLBACK: a name with a space or comma", {**good, "mount": ["A B", "Crm"], "support": ["A B"]}, {}, ""),

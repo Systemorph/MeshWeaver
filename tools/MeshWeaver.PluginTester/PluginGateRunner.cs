@@ -310,7 +310,7 @@ public static class PluginGateRunner
                 options.NotReached);
             // Nothing left to gate is never a pass: the caller names no package to gate at all by
             // not running the gate, so a list covering everything is a broken selection.
-            if (assignment.Discovered == 0)
+            if (options.NotReached.Count > 0 && assignment.Discovered == 0)
                 return Observable.Return(new GateReport([])
                 {
                     FatalError = "--support names every package under the repository root, so nothing would be "

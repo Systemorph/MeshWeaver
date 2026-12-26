@@ -970,6 +970,7 @@ jobs:
               (.mount // []) as $m | (.support // []) as $s
               | if .runAll == false and ($s | type) == "array" and ($s | length) > 0
                    and ($s | all(type == "string" and test("^[A-Za-z0-9_.-]+$")))
+                   and ($s | length) == ($s | unique | length)
                    and ($s - $m | length) == 0 and ($m - $s | length) > 0
                 then $s | join(" ") else "" end' affected.json) \
               || { echo "::warning title=support list unreadable::every mounted package is gated"; SUPPORT=''; }
