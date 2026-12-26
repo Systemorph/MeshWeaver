@@ -67,9 +67,11 @@ public class CreateRefusalCatalogTest
             MainNode = "",
         });
 
-        // StoreReachability — the three availability verdicts, whose English is DERIVED from the
+        // StoreReachability — the availability verdicts, whose English is DERIVED from the
         // Describe* pair rather than typed, and therefore the likeliest to drift from the catalog.
         yield return StoreReachability.NodeCreationNotAttempted("P4507/some-node");
+        yield return StoreReachability.NodeCreationSettledLater("P4507/some-node");
+        yield return StoreReachability.NodeCreationOutcomeUnknown("P4507/some-node");
         yield return StoreReachability.BulkCreationNotAttempted(7);
         yield return StoreReachability.BulkCreationMayHavePartiallyLanded(7);
         yield return StoreReachability.BulkCreationOutcomeUnknown(7);
@@ -160,9 +162,9 @@ public class CreateRefusalCatalogTest
     /// </summary>
     [Fact]
     public void TheComposableListCoversEveryBranchItClaimsTo()
-        => Composable().Select(t => t.Key).Distinct().Should().HaveCount(10,
-            "four BulkRefusalText branches, two OwnerlessRefusal branches and four "
-            + "StoreReachability verdicts — ten distinct keys, each composed by a different branch");
+        => Composable().Select(t => t.Key).Distinct().Should().HaveCount(12,
+            "four BulkRefusalText branches, two OwnerlessRefusal branches and six "
+            + "StoreReachability verdicts — twelve distinct keys, each composed by a different branch");
 
     /// <summary>
     /// 🚨 The response factories, which are where the two halves of the decision are actually

@@ -1117,6 +1117,82 @@ public static class MeshExtensions
     }
 
     /// <summary>
+    /// #9926 — a SINGLE create that lost the store after its write had started: recorded with the stamp of
+    /// this attempt, so <see cref="PendingWriteRecovery"/> creates the node if it is missing and completes
+    /// it if this attempt stored it. The caller is answered after the record is in, and is promised a
+    /// settlement only when there is one.
+    /// </summary>
+    /// <param name="hub">The handling hub.</param>
+    /// <param name="refused">The request as captured.</param>
+    /// <param name="stamp">The creation stamp this attempt minted; <c>null</c> when it minted none (a
+    /// carried date, a confirmation), so that a stored row could not be recognised as this attempt's.</param>
+    /// <param name="writer">The context the request was delivered with.</param>
+    /// <param name="fault">What the store answered.</param>
+    /// <param name="logger">The create's logger.</param>
+    /// <param name="answer">Answers the caller, once; told whether the outcome will be settled.</param>
+    private static void RecordUnansweredCreate(
+        IMessageHub hub, CreateNodeRequest refused, DateTimeOffset? stamp, AccessContext? writer, Exception fault,
+        ILogger logger, Action<bool> answer)
+    {
+        // The one re-issue is reported by the recovery, and never recorded again.
+        if (refused.ReissuedAfterUnavailable)
+        {
+            answer(false);
+            return;
+        }
+        if (hub.ServiceProvider.GetService<PendingWriteLedger>() is not { } ledger)
+        {
+            logger.LogWarning(
+                "[CreateNode] {Path}: no PendingWriteLedger on this host, so nothing settles the create whose write lost "
+                + "its answer — read the node before retrying", refused.Node.Path);
+            answer(false);
+            return;
+        }
+        ledger.Record(
+                new PendingWrite(refused.Node, refused.CreatedBy, writer, DateTimeOffset.UtcNow,
+                    $"{fault.GetType().Name}: {fault.Message}", refused.AuthorshipFrom, refused.Argument)
+                {
+                    AttemptStamps = stamp is { } minted ? [minted] : [],
+                    // A batch of one: its settlement is reported at the level the refusal is read at.
+                    Batch = Guid.NewGuid().ToString("N"),
+                },
+                hub.JsonSerializerOptions)
+            .Subscribe(
+                _ => { },
+                recordFault =>
+                {
+                    logger.LogError(recordFault,
+                        "[CreateNode] {Path}: the create whose write lost its answer could NOT be recorded, so nothing "
+                        + "settles it — read the node before retrying", refused.Node.Path);
+                    answer(false);
+                },
+                () => answer(stamp is not null));
+    }
+
+    /// <summary>
+    /// Forwards a create's <see cref="CreateNodeRequest.Argument"/> to the new node's hub, as the requester.
+    ///
+    /// <para>🚨 ISSUED OFF THE ROUTER (#1140). It keeps carrying the ORIGINAL requester's AccessContext as a
+    /// stamped VALUE, so the target hub's permission check is against the user, whichever hub it leaves
+    /// from.</para>
+    /// </summary>
+    private static void ForwardArgument(
+        IMessageHub hub, string path, object argument, AccessContext? requester, ILogger logger)
+    {
+        logger.LogDebug(
+            "[ArgFwd] Forwarding {ArgType} to {NodePath} (accessCtx={AccessCtx})",
+            argument.GetType().Name, path, requester?.ObjectId ?? "(null)");
+        var delivery = hub.NodeOperationIssuingHub().Post(argument, o =>
+        {
+            o = o.WithTarget(new Address(path));
+            return requester is not null ? o.WithAccessContext(requester) : o;
+        });
+        logger.LogDebug(
+            "[ArgFwd] Post returned delivery={DeliveryNull} for {ArgType} → {NodePath}",
+            delivery == null ? "null" : delivery.Id, argument.GetType().Name, path);
+    }
+
+    /// <summary>
     /// #9926 — a batch create that lost the store AFTER its write had started. Whether a node was stored
     /// is not known, and a read-back that finds nothing does not settle it: the store may still commit
     /// the statement. So every node the batch attempted is recorded as a pending write that also carries
@@ -1247,28 +1323,37 @@ public static class MeshExtensions
                     if (judged is null)
                         return Observable.Return(refused with
                         {
+                            Verdict = PendingWriteVerdict.Dropped,
                             Detail = $"{refused.Detail} The first attempt had been stored; it is kept, and its "
                                      + "post-creation steps did not run.",
                         });
                     if (judged is true)
                         return Observable.Return(refused with
                         {
+                            Verdict = PendingWriteVerdict.Dropped,
                             Detail = $"{refused.Detail} The first attempt had been stored; its post-creation steps did not run. {Keep(null)}",
                         });
                     // Who decides about the row: 0 nobody yet, 1 the steps, 2 the elapsed budget. The two
                     // race, and only one of them may tell the caller what became of the row.
                     var decidedBy = 0;
                     var steps = hub.ServiceProvider.GetService<AccessService>()
-                        .RunAs(write.Writer, () => RunPostCreationHandlersObs(hub, stored, write.CreatedBy, logger))
+                        .RunAs(write.Writer, () =>
+                        {
+                            // What a create does once its row is written, in the same order.
+                            if (write.Argument is { } argument)
+                                ForwardArgument(hub, stored.Path, argument, write.Writer, logger);
+                            return RunPostCreationHandlersObs(hub, stored, write.CreatedBy, logger);
+                        })
                         .IgnoreElements()
                         .Select(_ => refused)
                         .Concat(Observable.Defer(() =>
                         {
                             Interlocked.CompareExchange(ref decidedBy, 1, 0);
+                            ActivatePendingControlPlane(hub, stored, logger);
                             return Observable.Return(refused with
-                        {
-                            Verdict = PendingWriteVerdict.Completed,
-                            Detail = "the first attempt had been stored; its post-creation steps ran now",
+                            {
+                                Verdict = PendingWriteVerdict.Completed,
+                                Detail = "the first attempt had been stored; its post-creation steps ran now",
                             });
                         }))
                         .Catch<PendingWriteOutcome, Exception>(ex =>
@@ -1554,6 +1639,10 @@ public static class MeshExtensions
         // yet" — the ambiguity that left two #981 captures unexplained. `emitted` is written and
         // read on the chain's own terminal arms only.
         var emitted = false;
+        // #9926 — set as this create hands its row to the store: from then on, a lost connection no longer
+        // means that nothing was written. The stamp is what recognises the row afterwards.
+        var writeStarted = false;
+        DateTimeOffset? mintedStamp = null;
         hub.NoteRequestStage(request.Id, $"CREATE_CHAIN_SUBSCRIBED path={node.Path}");
 
 
@@ -1611,6 +1700,7 @@ public static class MeshExtensions
                         // publish entirely — historically that path published an Updated
                         // event with no backing write, so cross-replica subscribers saw
                         // a phantom row update.
+                        writeStarted = true;
                         var saveObs = persistence != null
                             ? persistence.WriteAndPublishUpdated(confirmedNode, hub.JsonSerializerOptions, changeFeed)
                                 .RequireClaimedWrite(hub, request.Id, persistence, confirmedNode.Path)
@@ -1843,6 +1933,9 @@ public static class MeshExtensions
                             {
                                 EnterCreateStage(CreateStageWrite);
                                 var enriched = newNode;
+                                writeStarted = true;
+                                // A carried or relocated date is the same on every attempt: it proves nothing.
+                                mintedStamp = newNode.CreatedDate == now && MeshNode.StorageStable(node.CreatedDate) != now ? now : null;
                                 logger.LogDebug("[CreateNode] step=save-start path={Path} persistence={HasPersistence} adapter={Adapter}",
                                     enriched.Path, persistence != null, persistence?.GetType().Name);
                                 // Commit-then-publish: Created event fires inside the helper's
@@ -1981,28 +2074,7 @@ public static class MeshExtensions
                     // preserve the original requester's AccessContext so the target hub's
                     // permission attribute checks against the user, not the mesh hub.
                     if (mode == "create" && capturedRequest.Argument is { } arg)
-                    {
-                        var nodeAddress = new Address(resultNode.Path);
-                        logger.LogDebug(
-                            "[ArgFwd] Forwarding {ArgType} to {NodePath} (accessCtx={AccessCtx})",
-                            arg.GetType().Name, resultNode.Path,
-                            request.AccessContext?.ObjectId ?? "(null)");
-                        // 🚨 ISSUED OFF THE ROUTER (#1140) — same reason as the confirm fan-out
-                        // above. The forwarded Argument keeps carrying the ORIGINAL requester's
-                        // AccessContext as a stamped VALUE, so the target hub's permission check is
-                        // unaffected by which hub the delivery leaves from.
-                        var argIssuingHub = hub.NodeOperationIssuingHub();
-                        var argDelivery = argIssuingHub.Post(arg, o =>
-                        {
-                            o = o.WithTarget(nodeAddress);
-                            return request.AccessContext is { } accessCtx
-                                ? o.WithAccessContext(accessCtx)
-                                : o;
-                        });
-                        logger.LogDebug(
-                            "[ArgFwd] Post returned delivery={DeliveryNull} for {ArgType} → {NodePath}",
-                            argDelivery == null ? "null" : argDelivery.Id, arg.GetType().Name, resultNode.Path);
-                    }
+                        ForwardArgument(hub, resultNode.Path, arg, request.AccessContext, logger);
 
                     // Run post-creation handlers and post the terminal response. On every
                     // terminal path (success/error) a response MUST go out so the caller never
@@ -2221,6 +2293,24 @@ public static class MeshExtensions
                                 ("path", node.Path), ("stage", stalled.Stage),
                                 ("seconds", stalled.BudgetSeconds)),
                             NodeCreationRejectionReason.Unavailable));
+                    }
+                    else if (StoreReachability.IsStoreUnreachable(ex) && writeStarted)
+                    {
+                        // 🚨 THE WRITE HAD STARTED (#9926), so "nothing was written" would be a claim nobody
+                        // can make: the connection went away while the insert waited for its answer, and the
+                        // store may still commit it. Recorded first, answered then: a caller that retries at
+                        // once must find the record. Same line start and level as the arm below.
+                        logger.LogError(ex,
+                            "[CreateNode] STORE UNREACHABLE at {Path}: {ExceptionType}: {ExceptionMessage} — "
+                            + "the write had STARTED and its answer was lost, so whether the node was stored is not "
+                            + "known yet. The fault is the data store, not this create.",
+                            node.Path, ex.GetType().Name, ex.Message);
+                        RecordUnansweredCreate(hub, capturedRequest, mintedStamp, request.AccessContext, ex, logger,
+                            settled => Respond(CreateNodeResponse.FailWith(
+                                settled
+                                    ? StoreReachability.NodeCreationSettledLater(node.Path)
+                                    : StoreReachability.NodeCreationOutcomeUnknown(node.Path),
+                                NodeCreationRejectionReason.Unavailable)));
                     }
                     else if (StoreReachability.IsStoreUnreachable(ex))
                     {
@@ -2814,7 +2904,7 @@ public static class MeshExtensions
     /// <see cref="HandleCreateNodeRequest"/>. One request creates N plain nodes with ONE batched
     /// existence read, ONE partition bootstrap per distinct partition, the full validator/RLS +
     /// type-existence pass for EVERY node BEFORE anything is written, then ONE
-    /// <see cref="IStorageAdapter.WriteMany"/> in caller order with the change-feed
+    /// <see cref="StorageAdapterChangeFeedExtensions.InsertManyAndPublishCreated"/> in caller order with the change-feed
     /// <c>Created</c> publishes following post-commit in that same order, and the post-creation
     /// handlers per created node. Satellites and <c>AccessAssignment</c> nodes are refused (their
     /// guards and side effects are deliberately per-node); existing paths are skipped and
@@ -2913,12 +3003,12 @@ public static class MeshExtensions
 
         var options = hub.JsonSerializerOptions;
         var capturedBy = createdBy;
-        // What WriteMany reported as committed — read by the terminal error path so a storage
+        // What the write phase reported as committed — read by the terminal error path so a storage
         // failure mid-batch reports what actually landed instead of guessing.
         var written = ImmutableList<MeshNode>.Empty;
-        // The nodes the write phase ATTEMPTED, exactly as stamped (set right before WriteMany
-        // subscribes). WriteMany can throw after partially committing (Postgres windows commit per
-        // table, then a later window rethrows) WITHOUT emitting — `written` then stays empty although
+        // The nodes the write phase ATTEMPTED, exactly as stamped (set right before the write
+        // subscribes). The write can throw after partially committing (each node commits on
+        // its own, then a later one faults) WITHOUT emitting — `written` then stays empty although
         // nodes exist. The error path probes these paths and rolls back what landed; the STAMPED
         // nodes are kept, not just their paths, because the rollback recognises its own rows by the
         // creation stamp this request minted.
@@ -3066,14 +3156,13 @@ public static class MeshExtensions
                                 Version = n.Version > 0 ? n.Version : 1,
                             }).ToImmutableList();
 
-                            // ——— Phase 6: ONE ordered WriteManyAndPublishCreated; the Created
-                            // publishes ride the post-commit emission in caller order
-                            // (commit-then-publish, exactly like WriteAndPublishCreated) — so
-                            // stream caches, live queries AND the resolution caches invalidate
-                            // for every node. The helper is the single publish site every bulk
-                            // write goes through; the installer's System-side bulk path skipped
-                            // it and left nodes in storage that the running mesh could not
-                            // resolve. ———
+                            // ——— Phase 6: ordered INSERTS. The Created publishes follow the last
+                            // commit in caller order, so stream caches, live queries AND the
+                            // resolution caches invalidate for every node.
+                            //
+                            // 🚨 Never an upsert (#9926): a path another create committed after the
+                            // phase-1 read is that create's node. It is reported as existing, exactly
+                            // as if phase 1 had seen it, and its steps are left to its own create. ———
                             attempted = stamped;
                             if (ledger is not null)
                                 stamped
@@ -3084,12 +3173,16 @@ public static class MeshExtensions
                                     .Subscribe(
                                         _ => { },
                                         ex => logger.LogError(ex, "[CreateNodes] settling superseded pending writes failed"));
-                            return persistence.WriteManyAndPublishCreated(stamped, options, changeFeed)
-                                .Select(list => list.ToImmutableList())
-                                .Do(list => written = list)
-                                .SelectMany(list =>
+                            return persistence.InsertManyAndPublishCreated(stamped, options, changeFeed)
+                                .Do(result => written = result.Created)
+                                .SelectMany(result =>
                                 {
-                                    if (list.Count != stamped.Count)
+                                    var (list, taken) = result;
+                                    if (!taken.IsEmpty)
+                                        logger.LogInformation(
+                                            "[CreateNodes] {Count} path(s) were created by another request after this one's "
+                                            + "existence read, and are left to it: {Paths}", taken.Count, string.Join(", ", taken));
+                                    if (list.Count + taken.Count != stamped.Count)
                                     {
                                         // No handler has run for ANY of these rows, so they are the
                                         // same ghosts a mid-batch storage fault leaves: roll them back.
@@ -3097,7 +3190,7 @@ public static class MeshExtensions
                                         return RollBackPartialLanding(
                                                 hub, stamped.Where(n => accepted.Contains(n.Path)).ToImmutableList(),
                                                 stamped.Count,
-                                                $"Storage accepted {list.Count} of {stamped.Count} nodes — the batch did not land completely.",
+                                                $"Storage accepted {list.Count + taken.Count} of {stamped.Count} nodes — the batch did not land completely.",
                                                 logger)
                                             // Unknown even when every row was removed: the storage DECLINED
                                             // part of the batch, and declining is not an outage that ends.
@@ -3110,7 +3203,7 @@ public static class MeshExtensions
                                     // ROLLBACK on a critical failure (best-effort handlers
                                     // log-and-continue inside the runner). ———
                                     return RunBulkPostCreationHandlers(
-                                        hub, list, existingPaths, capturedBy, logger, PostFail);
+                                        hub, list, existingPaths.AddRange(taken), capturedBy, logger, PostFail);
                                 });
                         });
                     });
@@ -3214,10 +3307,11 @@ public static class MeshExtensions
                         }
                     }
 
-                    // WriteMany can partially COMMIT and then throw without emitting (Postgres
-                    // windows are each their own transaction) — `written` is then empty although
+                    // The write can partially COMMIT and then throw without emitting (each
+                    // node is its own transaction) — `written` is then empty although
                     // nodes exist. The attempted paths were all absent before the write (existence-
-                    // filtered), so anything present NOW landed in this batch.
+                    // filtered), so what is present NOW landed in this batch, unless it carries another
+                    // creation stamp: then another create took the path meanwhile, and it is not ours.
                     //
                     // 🚨 And it is ROLLED BACK, not merely reported (#9910). Not one post-creation
                     // handler has run for these rows, and the obvious next step — retrying the batch —
@@ -3232,6 +3326,9 @@ public static class MeshExtensions
                     // pending, and the recovery settles it (#9926).
                     if (!attempted.IsEmpty && written.Count == 0)
                         persistence.ReadMany(attempted.Select(n => n.Path).ToArray(), options)
+                            .Where(n => n.CreatedDate == default
+                                || attempted.Any(a => string.Equals(a.Path, n.Path, StringComparison.Ordinal)
+                                    && a.CreatedDate == n.CreatedDate))
                             .Select(n => n.Path)
                             .ToList()
                             .Catch<IList<string>, Exception>(probeEx =>

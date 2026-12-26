@@ -89,9 +89,9 @@ public static class StoreReachability
     /// "Nothing was written" is a claim ABOUT THE DATA, and it is only true when the failure
     /// preceded the write. Saying it after a partial landing tells a caller the store is in a state
     /// it is not. When we do not know, we say so, and say who finds out: each node is recorded in the
-    /// <see cref="PendingWriteLedger"/> and settled once (#9926). Only a BULK create records its nodes
-    /// that way, so this text is for a bulk create only
-    /// (<see cref="BulkCreationMayHavePartiallyLanded"/>); no other verb may promise it.</para>
+    /// <see cref="PendingWriteLedger"/> and settled once (#9926). This text is for a bulk create only
+    /// (<see cref="BulkCreationMayHavePartiallyLanded"/>); a single create says it in its own words
+    /// (<see cref="NodeCreationSettledLater"/>), and no other verb may promise it.</para>
     /// </summary>
     /// <param name="operation">The operation, as a sentence subject.</param>
     /// <returns>A message safe to hand to a caller, a log line and an activity alike.</returns>
@@ -369,6 +369,40 @@ public static class StoreReachability
         => LocalizableText.Keyed(
             DescribeNotAttempted($"Node creation at '{path}'"),
             NodeCreationNotAttemptedKey, ("path", path));
+
+    /// <summary>The catalog key for <see cref="NodeCreationSettledLater"/>.</summary>
+    public const string NodeCreationSettledLaterKey = "activity.node.create.storeSettledLater";
+
+    /// <summary>The catalog key for <see cref="NodeCreationOutcomeUnknown"/>.</summary>
+    public const string NodeCreationOutcomeUnknownKey = "activity.node.create.storeOutcomeUnknown";
+
+    /// <summary>
+    /// The verdict for a SINGULAR create that lost the store after its write had started, when the
+    /// platform recorded it and will settle it (#9926).
+    /// </summary>
+    /// <param name="path">The path the create targeted.</param>
+    /// <returns>The keyed verdict.</returns>
+    public static LocalizableText NodeCreationSettledLater(string path)
+        => LocalizableText.Keyed(
+            $"Node creation at '{path}' has no result yet: the data store became unreachable after the write had "
+            + "started, so whether the node was stored is not known yet. The platform settles this once the store "
+            + "answers again: it creates the node if it is missing and completes it if it was stored. If it cannot, "
+            + "the log names the node. Sending the same request again is safe: the node id is the same, so nothing "
+            + "is duplicated.",
+            NodeCreationSettledLaterKey, ("path", path));
+
+    /// <summary>
+    /// The verdict for a SINGULAR create that lost the store after its write had started, when nothing
+    /// could tell later that a stored node is this write's. It promises nothing.
+    /// </summary>
+    /// <param name="path">The path the create targeted.</param>
+    /// <returns>The keyed verdict.</returns>
+    public static LocalizableText NodeCreationOutcomeUnknown(string path)
+        => LocalizableText.Keyed(
+            $"Node creation at '{path}' has no known result: the data store became unreachable after the write had "
+            + "started, and the platform cannot tell later whether this write was stored. Read the node before "
+            + "sending the request again: if it is there, its post-creation steps may not have run.",
+            NodeCreationOutcomeUnknownKey, ("path", path));
 
     /// <summary>
     /// <see cref="DescribeNotAttempted"/> for a BULK create, carried with its catalog key.

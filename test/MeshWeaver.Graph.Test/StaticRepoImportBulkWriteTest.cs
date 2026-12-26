@@ -27,7 +27,7 @@ namespace MeshWeaver.Graph.Test;
 ///
 /// <para>It now does, through <c>CreateNodesRequest</c> — the bulk sibling of the singular create,
 /// which runs the identical pipeline (partition bootstrap, every validator including RLS, the
-/// type-existence probe, post-creation handlers) and then ONE <c>WriteMany</c>. Plain creates travel
+/// type-existence probe, post-creation handlers) and then inserts the nodes in order. Plain creates travel
 /// in chunks; everything else keeps the per-node verb, because an UPDATE is applied by the node's own
 /// hub and satellites and grants carry per-node lifecycle guards.</para>
 ///
@@ -85,9 +85,9 @@ public class StaticRepoImportBulkWriteTest(ITestOutputHelper output) : MonolithM
         result.Failed.Should().Be(0);
         result.WriteRequests.Should().Be((Pages + Chunk - 1) / Chunk,
             $"{Pages} plain creates must travel as ⌈{Pages}÷{Chunk}⌉ bulk requests — one request per "
-            + "chunk, each reaching storage as ONE WriteMany (on Postgres one NpgsqlBatch per "
-            + $"(schema, table) window). {result.WriteRequests} requests for {Pages} nodes means the "
-            + "per-node write is back and the import is paying a round-trip and a single-row upsert "
+            + "chunk. "
+            + $"{result.WriteRequests} requests for {Pages} nodes means the "
+            + "per-node request is back and the import is paying a cross-hub round-trip "
             + "for every file again");
 
         // …and the batching is not bought by losing content: read two of them back through their own

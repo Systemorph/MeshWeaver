@@ -71,6 +71,7 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
     private readonly ConcurrentDictionary<string, FaultSwitch> _unreachableWrites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, FaultSwitch> _lostAnswers = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, FaultSwitch> _judgedWrites = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, int> _lostConditionalWrites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ReplaySubject<bool>> _conditionalDeleteResults = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ReplaySubject<MeshNode>> _heldWrites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ReplaySubject<string>> _enumerations = new(StringComparer.OrdinalIgnoreCase);
@@ -163,17 +164,21 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
     }
 
     /// <summary>
-    /// From now on, a write of <paramref name="path"/> (<c>Write</c>, or a <c>WriteMany</c> naming it)
+    /// From now on, a write of <paramref name="path"/> (<c>Write</c>, <c>WriteIfVersion</c>, or a <c>WriteMany</c> naming it)
     /// LOSES ITS ANSWER: the caller gets the connection failure of <see cref="RefuseWritesAsUnreachable"/>
     /// at once, while the store still holds the statement and commits it when the switch is released
     /// (MeshWeaver#9926). Until then a read-back finds nothing, which is why "nothing there" does not
-    /// prove that nothing was stored. <c>WriteIfVersion</c> is not affected. Each lost answer is an
-    /// arrival on the switch.
+    /// prove that nothing was stored. A conditional write (<c>WriteIfVersion</c>, which is a create's
+    /// insert) loses its answer only while fewer than <paramref name="conditionalWrites"/> answers were
+    /// lost; the next one reaches the store, as after a reconnect. Each lost answer is an arrival on the
+    /// switch.
     /// </summary>
     /// <param name="path">The node path whose write loses its answer.</param>
-    public FaultSwitch LoseWriteAnswer(string path)
+    /// <param name="conditionalWrites">How many answers are lost before a conditional write goes through.</param>
+    public FaultSwitch LoseWriteAnswer(string path, int conditionalWrites = 1)
     {
         var key = Norm(path);
+        _lostConditionalWrites[key] = conditionalWrites;
         return _lostAnswers.GetOrAdd(key, k => new FaultSwitch($"{Name}: lose the answer of a write of {k}",
             s => _lostAnswers.TryRemove(new KeyValuePair<string, FaultSwitch>(k, s))));
     }
@@ -531,6 +536,11 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
             if ((Unreachable<bool?>(node.Path, $"WriteIfVersion {node.Path}")
                  ?? Injected<bool?>(StorageLegs.Write, node.Path, $"WriteIfVersion {node.Path}")) is { } refused)
                 return refused;
+            if (_lostAnswers.TryGetValue(Norm(node.Path), out var lost)
+                && lost.ArrivalCount < _lostConditionalWrites.GetValueOrDefault(Norm(node.Path))
+                && AnswerLost(node.Path, $"WriteIfVersion {node.Path}",
+                    () => _inner.WriteIfVersion(node, expectedVersion, options)) is { } unanswered)
+                return unanswered;
             if (_conditionalWriteFaults.TryGetValue(Norm(node.Path), out var fault) && fault.IsClosed)
             {
                 fault.NoteArrival($"WriteIfVersion {node.Path} v{node.Version}");
