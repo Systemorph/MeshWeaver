@@ -46,6 +46,21 @@ public sealed record PendingWrite(
 
     /// <summary>Who the write belongs to, for the report: the requester, else the writer's id.</summary>
     public string WriterName => CreatedBy ?? Writer?.ObjectId ?? "(unknown writer)";
+
+    /// <summary>
+    /// The creation stamps of the attempts whose ANSWER WAS LOST (#9926): the write had started, so a
+    /// row carrying one of them is this write's own, stored after all, with its post-creation steps
+    /// still owed. Only stamps the platform minted are listed; a carried one names no single attempt.
+    /// Empty when no attempt had started.
+    /// </summary>
+    public ImmutableList<DateTimeOffset> AttemptStamps { get; init; } = ImmutableList<DateTimeOffset>.Empty;
+
+    /// <summary>The batch create this write was part of, or null. The nodes of one batch are re-issued
+    /// one after the other in <see cref="BatchPosition"/> order: parents before children.</summary>
+    public string? Batch { get; init; }
+
+    /// <summary>The position in <see cref="Batch"/>.</summary>
+    public int BatchPosition { get; init; }
 }
 
 /// <summary>What became of one <see cref="PendingWrite"/> when it was re-issued.</summary>
@@ -63,6 +78,13 @@ public static class PendingWriteVerdict
     /// <summary>The path already holds a node: another writer (often the caller itself) created it
     /// while the intent was pending. Nothing was written.</summary>
     public const string AlreadyPresent = "AlreadyPresent";
+
+    /// <summary>The refused write had been stored after all — only its answer was lost (#9926). The
+    /// node was kept as it is now, and the post-creation steps it still owed have run.</summary>
+    public const string Completed = "Completed";
+
+    /// <summary>The caller sent the create again before the platform did; the new request took over.</summary>
+    public const string Superseded = "Superseded";
 
     /// <summary>The re-issue was refused again (unavailable again, or judged). Reported and DROPPED:
     /// a pending write is re-issued once and never retried for ever.</summary>
@@ -100,6 +122,9 @@ public sealed class PendingWriteLedger : IDisposable
     private readonly IIoPool pool;
     private readonly ILogger? logger;
     private readonly Subject<PendingWriteOutcome> outcomes = new();
+    private readonly ISubject<Unit> settled = Subject.Synchronize(new Subject<Unit>());
+    private ImmutableDictionary<string, PendingWrite> inFlight =
+        ImmutableDictionary.Create<string, PendingWrite>(StringComparer.OrdinalIgnoreCase);
     private ImmutableDictionary<string, PendingWrite> pending =
         ImmutableDictionary.Create<string, PendingWrite>(StringComparer.OrdinalIgnoreCase);
 
@@ -200,7 +225,42 @@ public sealed class PendingWriteLedger : IDisposable
     {
         var taken = Interlocked.Exchange(ref pending,
             ImmutableDictionary.Create<string, PendingWrite>(StringComparer.OrdinalIgnoreCase));
+        ImmutableInterlocked.Update(ref inFlight, current => current.SetItems(taken));
         return taken.Values.ToImmutableList();
+    }
+
+    /// <summary>
+    /// Takes the intents of <paramref name="paths"/> out of the ledger for a new request that is about to
+    /// write those paths itself, once every re-issue already running for one of them is settled. The
+    /// recovery and the request then never create the same node side by side, which would run its
+    /// post-creation steps twice (#9926). What the request does not write goes back with
+    /// <see cref="Restore"/>. The wait ends: a re-issue and the completion after it are each bounded by the
+    /// mesh's request budget, and every one is settled. Cold; emits once.
+    /// </summary>
+    /// <param name="paths">The paths the new request names.</param>
+    public IObservable<ImmutableList<PendingWrite>> TakeOver(ImmutableList<string> paths) =>
+        Observable.Defer(() =>
+        {
+            // Out of the ledger FIRST, so that no recovery pass can start one of them while this waits.
+            var taken = ImmutableList.CreateBuilder<PendingWrite>();
+            foreach (var path in paths)
+                if (ImmutableInterlocked.TryRemove(ref pending, path, out var write))
+                    taken.Add(write);
+            var mine = taken.ToImmutable();
+            // Subscribed to the signal before the first look, so a settlement in between is not missed.
+            return settled.MergeInline(Observable.Return(Unit.Default))
+                .Where(_ => !paths.Any(Volatile.Read(ref inFlight).ContainsKey))
+                .Take(1)
+                .Select(_ => mine);
+        });
+
+    /// <summary>Puts intents back that <see cref="TakeOver"/> took and nobody wrote. A newer intent of the
+    /// same path stays.</summary>
+    /// <param name="writes">The intents.</param>
+    public void Restore(IEnumerable<PendingWrite> writes)
+    {
+        foreach (var write in writes)
+            ImmutableInterlocked.TryAdd(ref pending, write.Path, write);
     }
 
     /// <summary>
@@ -219,6 +279,12 @@ public sealed class PendingWriteLedger : IDisposable
                 return Unit.Default;
             })
             : Observable.Return(Unit.Default))
+        // Settled whether or not its journal file could be removed: a request may be waiting for it.
+        .Finally(() =>
+        {
+            ImmutableInterlocked.TryRemove(ref inFlight, outcome.Write.Path, out var _);
+            settled.OnNext(Unit.Default);
+        })
         .Select(_ =>
         {
             var write = outcome.Write;
@@ -265,7 +331,8 @@ public sealed class PendingWriteLedger : IDisposable
 /// ledger (<see cref="PendingWriteLedger.TakeAll"/>) and re-issues it as a
 /// <see cref="CreateNodeRequest"/> marked <see cref="CreateNodeRequest.ReissuedAfterUnavailable"/>, so
 /// the handler never records it a second time. It lands (<see cref="PendingWriteVerdict.Landed"/>),
-/// finds the path already written (<see cref="PendingWriteVerdict.AlreadyPresent"/>), or is refused
+/// finds the path already written (<see cref="PendingWriteVerdict.AlreadyPresent"/>), finds its own first
+/// attempt there and completes it (<see cref="PendingWriteVerdict.Completed"/>, #9926), or is refused
 /// again for any reason and is reported by name and dropped (<see cref="PendingWriteVerdict.Dropped"/>).
 /// It is never retried for ever.</para>
 ///
@@ -305,8 +372,10 @@ public static class PendingWriteRecovery
                 .Select(_ => ledger.TakeAll())
                 .Where(batch => !batch.IsEmpty)
                 // Bounded: a store that just came back is not handed every refused create at once.
-                .Select(batch => batch
-                    .Select(write => Reissue(meshHub, write).SelectMany(outcome => SettleIsolated(ledger, outcome, logger)))
+                .Select(taken => taken
+                    // The nodes of one batch create go one after the other, in the batch's own order.
+                    .GroupBy(write => write.Batch ?? write.Path, StringComparer.OrdinalIgnoreCase)
+                    .Select(group => ReissueInOrder(meshHub, ledger, [.. group.OrderBy(w => w.BatchPosition)], logger))
                     .MergeBounded(ReissueConcurrency))
                 .Concat()
                 .Subscribe(
@@ -315,6 +384,29 @@ public static class PendingWriteRecovery
                                                + "longer re-issued on this process")),
         };
         meshHub.RegisterForDisposal(subscriptions);
+    }
+
+    private static IObservable<PendingWriteOutcome> ReissueInOrder(
+        IMessageHub meshHub, PendingWriteLedger ledger, ImmutableList<PendingWrite> writes, ILogger? logger)
+    {
+        var settled = writes
+            .Select(write => Observable.Defer(() => Reissue(meshHub, write))
+                .SelectMany(outcome => SettleIsolated(ledger, outcome, logger)))
+            .Concat();
+        if (writes[0].Batch is null)
+            return settled;
+        // One line per batch at Warning, the level the refusal itself is read at (#9926): it answers
+        // "was any of it stored?" for exactly the batch whose answer was lost.
+        return settled.ToList()
+            .Do(outcomes => logger?.LogWarning(
+                "[PendingWrite] SETTLED a batch of {Count} whose answer was lost at {RefusedAt:O}: {Landed} created now, "
+                + "{Completed} had been stored and were completed, {Present} already present, {Dropped} dropped",
+                outcomes.Count, writes[0].RefusedAt,
+                outcomes.Count(o => o.Verdict == PendingWriteVerdict.Landed),
+                outcomes.Count(o => o.Verdict == PendingWriteVerdict.Completed),
+                outcomes.Count(o => o.Verdict == PendingWriteVerdict.AlreadyPresent),
+                outcomes.Count(o => o.Verdict == PendingWriteVerdict.Dropped)))
+            .SelectMany(outcomes => outcomes);
     }
 
     /// <summary>
@@ -370,15 +462,37 @@ public static class PendingWriteRecovery
                     return write.Writer is { } writer ? o.WithAccessContext(writer) : o;
                 }))
             .Take(1)
-            .Select(delivery => delivery.Message switch
+            .Select<IMessageDelivery<CreateNodeResponse>, (PendingWriteOutcome Outcome, bool? Judged)>(delivery => delivery.Message switch
             {
-                { Success: true } => new PendingWriteOutcome(write, PendingWriteVerdict.Landed, null),
+                { Success: true } => (new PendingWriteOutcome(write, PendingWriteVerdict.Landed, null), false),
                 { RejectionReason: NodeCreationRejectionReason.NodeAlreadyExists } response =>
-                    new PendingWriteOutcome(write, PendingWriteVerdict.AlreadyPresent, response.Error),
-                var response => new PendingWriteOutcome(write, PendingWriteVerdict.Dropped,
-                    $"{response.RejectionReason}: {response.Error}"),
+                    (new PendingWriteOutcome(write, PendingWriteVerdict.AlreadyPresent, response.Error), false),
+                var response => (new PendingWriteOutcome(write, PendingWriteVerdict.Dropped,
+                    $"{response.RejectionReason}: {response.Error}"), IsJudgement(response.RejectionReason)),
             })
             .Catch((Exception ex) => Observable.Return(
-                new PendingWriteOutcome(write, PendingWriteVerdict.Dropped, $"{ex.GetType().Name}: {ex.Message}")));
+                (new PendingWriteOutcome(write, PendingWriteVerdict.Dropped, $"{ex.GetType().Name}: {ex.Message}"),
+                    IsJudgement(ex))))
+            // 🚨 The row that refused the re-issue may be the FIRST attempt itself, stored although its
+            // answer was lost (#9926). The re-issue is asked first on purpose: it is an insert, so the
+            // store decides it only after an earlier insert of the same key has committed or gone.
+            .SelectMany(((PendingWriteOutcome Outcome, bool? Judged) answer) => answer.Outcome.Verdict == PendingWriteVerdict.Landed || write.AttemptStamps.IsEmpty
+                ? Observable.Return(answer.Outcome)
+                : MeshExtensions.CompleteStoredCreate(
+                    meshHub.NodeOperationIssuingHub(), answer.Outcome, answer.Judged, meshHub.RequestBudgetElapsed()));
     }
+
+    /// <summary>Whether a refusal judged the create; <c>null</c> when the reason does not say.</summary>
+    private static bool? IsJudgement(NodeCreationRejectionReason? reason) => reason switch
+    {
+        NodeCreationRejectionReason.ValidationFailed or NodeCreationRejectionReason.InvalidNodeType
+            or NodeCreationRejectionReason.InvalidPath => true,
+        NodeCreationRejectionReason.Unavailable => false,
+        _ => null,
+    };
+
+    private static bool? IsJudgement(Exception fault) =>
+        fault is DeliveryFailureException { Failure.ErrorType: ErrorType.Unauthorized or ErrorType.Forbidden } ? true
+        : fault is TimeoutException || StoreReachability.IsStoreUnreachable(fault) ? false
+        : null;
 }

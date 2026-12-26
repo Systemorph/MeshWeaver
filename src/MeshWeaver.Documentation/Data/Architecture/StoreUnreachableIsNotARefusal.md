@@ -235,13 +235,15 @@ The platform now re-issues them, once:
    so the owner authorises it exactly as it would have authorised the first attempt.
    - There is no timer, no poll and no widened bound. While the store stays away, no evidence
      arrives and nothing is re-issued.
-3. **Once, then a verdict.** Each re-issue settles as one of three verdicts, and every verdict is
+3. **Once, then a verdict.** Each re-issue settles as one of these verdicts, and every verdict is
    logged and published on `PendingWriteLedger.Outcomes`:
 
    | Verdict | Meaning |
    |---|---|
    | `Landed` | the create went through |
    | `AlreadyPresent` | another writer, often the caller itself, created the node meanwhile |
+   | `Completed` | the first attempt had been stored and only its answer was lost; its post-creation steps ran now (#9926) |
+   | `Superseded` | the caller sent the batch again first, and that request took over |
    | `Dropped` | the re-issue was refused again, for any reason; reported at Warning, naming the path and the writer |
 
    The re-issue is marked `CreateNodeRequest.ReissuedAfterUnavailable`, so a second
@@ -251,9 +253,14 @@ The platform now re-issues them, once:
 **What is never re-issued.** A create that was judged is never re-issued: refused for permission,
 for validation, or because the path exists. Only the store-unreachable arm records an intent.
 
-**Not covered yet:** the bulk create (`CreateNodesRequest`), whose unreachable arm may have landed
-part of the batch, and the update, delete and move verbs. Each needs its own decision about what
-"the same request" means.
+**The bulk create** (`CreateNodesRequest`) is covered once its write had started (#9926): each node is
+recorded with the stamp of the lost attempt, so a node that was stored after all is completed instead of
+being taken for somebody else's. See [Bulk Create Compensation](../BulkCreateCompensation). A batch that
+failed BEFORE its write started wrote nothing and is not recorded; its caller sends it again.
+
+**Not covered yet:** the update, delete and move verbs. Each needs its own decision about what
+"the same request" means. The singular create does not record the stamp of a write that had started, so
+it still answers "nothing was written" when only the answer was lost.
 
 Evidence: `AnUnavailableCreateIsReissuedOnceTest` (MeshWeaver.Hosting.Test), using the
 fault-injection store's `RefuseWritesAsUnreachable` and a declared feed gap.
@@ -264,6 +271,8 @@ fault-injection store's `RefuseWritesAsUnreachable` and a declared feed gap.
 | `ACreateRefusedAgain_IsReportedAndDropped_NeverLooped` | The refused re-issue is dropped. It is not re-issued after the store is back. |
 | `APendingWrite_SurvivesInTheJournal_UntilItIsSettled` | A new ledger reads a journalled intent back. Settling it removes the file. |
 | `ARefusedForPermissionCreateIsNeverReissuedTest` | Negative control: a permission refusal is never recorded and never re-issued. |
+
+`ABatchWhoseAnswerWasLostIsSettledTest` covers the bulk create.
 
 With the recording removed from the handler, the first test fails: no intent is ever recorded.
 
