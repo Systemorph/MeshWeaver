@@ -200,8 +200,11 @@ applying an existing one needs only `pull_requests: write`).
 | `MANUAL`, `QUEUE_CLEARED`, `ROLL_BACK`, `BRANCH_PROTECTIONS`, `GIT_TREE_INVALID`, `INVALID_MERGE_COMMIT`, `MERGE_CONFLICT`, `UNKNOWN_REMOVAL_REASON` | — | comment once, no action | — |
 | `MERGE`, `ALREADY_MERGED` | — | nothing | — |
 
-How it reads the failure: the newest `merge_group` run of *MeshWeaver Build and Test* whose head
-branch is `gh-readonly-queue/main/pr-<N>-…`; its failed jobs; for each failed shard the
+How it reads the failure: the ejected **entry** is the queue branch (`gh-readonly-queue/main/pr-<N>-…`)
+of the pull request's newest failed `merge_group` run, and only that branch's runs count — a pull
+request queued before has older branches whose failures say nothing about this ejection (#10226).
+From it: any failed workflow other than *MeshWeaver Build and Test* (a gate), then the failed jobs of
+*MeshWeaver Build and Test*; for each failed shard the
 `testResults-shard<N>` artifact — the same evidence `Consolidate test results` downloads — parsed
 for `<UnitTestResult outcome="Failed">` with message and stack, and for non-`TESTFAIL` exit markers
 in `test-results.log`. The group's PR list is the first-parent chain of the queue commit back to a

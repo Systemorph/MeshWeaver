@@ -479,12 +479,9 @@ class Gh:
         return self.api(f"pulls/{number}")
 
     def latest_failed_merge_group_run(self, number: int) -> dict | None:
-        """The newest FAILED queue build of this PR. Not merely the newest: after an ejection the
-        queue may already be rebuilding the entry (a run in progress), and a PR that landed earlier
-        through the queue has a green run under the same prefix — neither is the failure to read."""
-        mine = [r for r in self.queue_runs(number)
-                if r.get("name") == "MeshWeaver Build and Test"
-                and r.get("status") == "completed" and r.get("conclusion") == "failure"]
+        """The FAILED test run of the entry the queue just ejected, or None when that entry's tests
+        did not fail (an EARLIER entry's failure is not why this one was removed)."""
+        mine = [r for r in self.ejected_entry_failures(number) if r.get("name") == "MeshWeaver Build and Test"]
         return max(mine, key=lambda r: r["created_at"]) if mine else None
 
     def queue_runs(self, number: int) -> list[dict]:
@@ -509,17 +506,31 @@ class Gh:
                 runs += [r for r in page if isinstance(r, dict)]
         return [r for r in runs if (r.get("head_branch") or "").startswith(prefix)]
 
+    def ejected_entry_failures(self, number: int) -> list[dict]:
+        """The FAILED runs of ONE queue entry: the one the newest failed run belongs to.
+
+        🚨 A pull request queued several times has one queue branch PER ENTRY under the same prefix.
+        Reading them together made one old gate failure reject every later ejection, naming a
+        workflow that was green on the entry that was ejected (#10226). Not merely the newest entry:
+        after an ejection the queue may already be rebuilding, and a run in progress is not the
+        failure to read."""
+        failed = [r for r in self.queue_runs(number)
+                  if r.get("status") == "completed" and r.get("conclusion") == "failure"]
+        if not failed:
+            return []
+        newest = max(failed, key=lambda r: r["created_at"])
+        return [r for r in failed if r.get("head_branch") == newest.get("head_branch")]
+
     def failed_queue_gates(self, number: int) -> tuple[str, ...]:
-        """Names of OTHER workflows that FAILED on this pull request's queue branch.
+        """Names of OTHER workflows that FAILED on the ejected entry's queue branch.
 
         🚨 Deliberately "not the test workflow" rather than a list of known gate names: a gate that
         starts running on `merge_group` later is covered the day it runs, not the day somebody
         remembers this file. `Review answered` (MeshWeaver#4299) is the first, and the reason this
         exists — see `classify`.
         """
-        names = {r.get("name") for r in self.queue_runs(number)
-                 if r.get("name") != "MeshWeaver Build and Test"
-                 and r.get("status") == "completed" and r.get("conclusion") == "failure"}
+        names = {r.get("name") for r in self.ejected_entry_failures(number)
+                 if r.get("name") != "MeshWeaver Build and Test"}
         return tuple(sorted(n for n in names if n))
 
     def run_evidence(self, run: dict, workdir: Path) -> RunEvidence:
@@ -1006,6 +1017,45 @@ def self_test() -> int:
                     "build-output-1", "testResults-shard0-attempt2"], page_size=2)
     check(paged.shard_artifact_name(1, "0") == "testResults-shard0-attempt2",
           "the newest attempt is read even when it is on a later artefact PAGE")
+
+    # ── which queue ENTRY the steward reads (#10226) ───────────────────────────────────────────
+    # A pull request that was queued several times has several queue branches, each with its own runs.
+    # Only the entry that was just ejected says why it was ejected.
+    class FakeQueue(Gh):
+        def __init__(self, *runs):  # noqa: D107 - test double
+            self.repo, self.write_token, self.read_token = "o/r", None, None
+            self._runs = [{"id": i, "name": name, "head_branch": f"gh-readonly-queue/{QUEUE_BRANCH}/pr-{pr}-{base}",
+                           "head_sha": f"merge-{base}", "status": status, "conclusion": conclusion,
+                           "created_at": f"2026-09-24T{hour:02}:00:00Z"}
+                          for i, (pr, base, hour, name, status, conclusion) in enumerate(runs)]
+
+        def api(self, path, *a, **kw):
+            return [{"workflow_runs": self._runs[i:i + 2]} for i in range(0, len(self._runs), 2)]
+
+    TESTS, GATE = "MeshWeaver Build and Test", "Review answered"
+    done = lambda c: ("completed", c)  # noqa: E731
+    print("queue entry attribution:")
+    # The measured case: the gate failed on the EARLIER entry c745; the ejected entry 651e has a green
+    # gate and a red test run.
+    gh = FakeQueue((7, "c745", 9, TESTS, *done("success")), (7, "c745", 9, GATE, *done("failure")),
+                   (7, "651e", 15, GATE, *done("success")), (7, "651e", 15, TESTS, *done("failure")))
+    check(gh.failed_queue_gates(7) == (), "an EARLIER entry's gate failure is not this ejection's")
+    check((gh.latest_failed_merge_group_run(7) or {}).get("head_sha") == "merge-651e",
+          "…and the ejected entry's own failed test run is the evidence")
+    # The mirror image, which is why the gate check exists: the older TEST failure must not be read.
+    gh = FakeQueue((7, "c745", 9, TESTS, *done("failure")), (7, "651e", 15, GATE, *done("failure")),
+                   (7, "651e", 15, TESTS, *done("success")))
+    check(gh.failed_queue_gates(7) == (GATE,), "CONTROL: a gate failure on the ejected entry still rejects")
+    check(gh.latest_failed_merge_group_run(7) is None, "…and an earlier entry's failed test run is not its evidence")
+    gh = FakeQueue((7, "651e", 15, TESTS, *done("failure")), (7, "651e", 15, GATE, *done("failure")))
+    check(gh.failed_queue_gates(7) == (GATE,) and gh.latest_failed_merge_group_run(7) is not None,
+          "CONTROL: a gate and the tests failing on ONE entry are both reported")
+    gh = FakeQueue((7, "651e", 15, GATE, *done("failure")), (7, "77aa", 16, GATE, "in_progress", None),
+                   (7, "77aa", 16, TESTS, *done("success")))
+    check(gh.failed_queue_gates(7) == (GATE,), "a later entry with no failure (the queue rebuilding) does not hide the ejected one")
+    gh = FakeQueue((77, "651e", 15, GATE, *done("failure")), (7, "651e", 9, TESTS, *done("success")))
+    check(gh.failed_queue_gates(7) == () and gh.latest_failed_merge_group_run(7) is None,
+          "CONTROL: another pull request's queue branch is never read")
 
     print("self-test " + ("PASSED" if ok else "FAILED"))
     return 0 if ok else 1
