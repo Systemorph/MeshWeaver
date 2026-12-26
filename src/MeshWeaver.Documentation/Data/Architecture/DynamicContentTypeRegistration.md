@@ -444,11 +444,26 @@ an adopted-but-not-yet-loadable file and trip the loader's bad-image delete. Sto
 atomic (temp file + rename, MeshWeaver#1387), and the probe loads only bytes whose MVID **is** the
 record's published build. Anything else is `StaleBytes` or `BytesMissing`, and nothing is loaded.
 
-**Bounded.** One attempt per type per process, shared by every concurrent reader through an instance
-`PromiseCache`. The load and the probe run on the `FileSystem` IO pool. A verdict is kept for the
-process; the other two routes (activation, the pass) still register a type this one could not.
-Only `Faulted` is released, because it is a failure of this replica rather than a verdict about the
-type, so the next read asks again. Order is preserved (`Concat`): an emission never overtakes one
+**Bounded.** One attempt per type for as long as its record stands, shared by every concurrent reader
+through an instance `PromiseCache`. The load and the probe run on the `FileSystem` IO pool. The other
+two routes (activation, the pass) still register a type this one could not. `Faulted` is not kept,
+because it is a failure of this replica rather than a verdict about the type, so the next read asks
+again.
+
+**A verdict ends when the type's record changes.** It was read from that record, so it says nothing
+about the next one. `NotBaked` is the ordinary answer while a replica boots on a new framework: its
+own boot readers ask before the bake has built the type. The verdict used to be kept for the process,
+so it outlived the bake: the replica became ready, the type was built, and reads still answered
+untyped until the paced pass reached the type or an instance activated there
+([#10280](https://github.com/Systemorph/MeshWeaver/issues/10280)). The service now listens to
+`IMeshInvalidationFeed`, which announces every process's commits, and forgets the verdict of the path
+that changed, or every verdict when the feed declares a gap. Nothing polls and nothing is attempted
+on the change itself: the next read asks. An attempt in flight when the record changes is forgotten
+too, because it may have read the older record. **Not covered:** an emission already handed out
+untyped by `GetQuery` is typed when that query emits again, not when the type registers; and bytes
+that reach this replica's store without a change to the record wait for the pass or an activation.
+
+Order is preserved (`Concat`): an emission never overtakes one
 that is waiting, and content that types cleanly is answered at once. Each attempt logs one line
 (Information, or Warning when it faulted) with its outcome and elapsed time.
 
@@ -461,7 +476,8 @@ activating a hub, and its instance is written straight to the store, so nothing 
 side effect. The negative control is the same read without the service (current `main` before this
 change): it answers an untyped `JsonElement`. With the service, the real cache's query and the
 stream seam answer typed on the **first** emission, and the record's build stamp has not moved. A
-type with no build answers `NotBaked` and compiles nothing. With the seam's wiring removed, the query
+type with no build answers `NotBaked` and compiles nothing, and is not asked again while its record
+stands. A type read before its build is typed by the first read after it. With the seam's wiring removed, the query
 case fails with *"Did not expect value to be of type JsonElement"*.
 
 **Acceptance on a portal:** after the roll that carries this, the boot-window count of
@@ -569,7 +585,7 @@ Measured on an outgoing memex-cloud pod (`6dc5db759b-786n6`, booted 19:51Z, 2026
 The degraded-read count is exactly the fifteen lines, so the pod typed every earlier read of that
 type, for 45 minutes. It lost the type before its own host began to stop, while the type's owner
 address was being re-activated and torn down again. No successor registered on that pod. The
-on-demand route could not put the type back either: its verdict is kept for the process, and the
+on-demand route could not put the type back either: its verdict was kept for the process, and the
 kept verdict said `Registered`.
 
 **The registry demotes instead of dropping** (`MeshContentTypeRegistry`). On `Unloading`, a
@@ -709,7 +725,7 @@ activation binds the newer build anyway. A restart clears the marks with the hel
 - **What tears the hubs down on an outgoing replica** was not traced past the owner-refusal line. The
   registry change does not depend on it.
 - **A registration that ended because its generation was COLLECTED is not re-established by a
-  read.** `ContentTypeOnDemandRegistration` keeps its verdict for the process, so a kept
+  read.** `ContentTypeOnDemandRegistration` keeps its verdict while the type's record stands, so a kept
   `Registered` is replayed over a registry that no longer answers. Releasing a lapsed verdict was
   written and withdrawn: a test mesh could not be brought to collect the generation, so the state
   could not be reproduced and the change could not be shown to fix it.
