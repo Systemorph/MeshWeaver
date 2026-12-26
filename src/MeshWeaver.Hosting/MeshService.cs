@@ -190,7 +190,7 @@ internal sealed class MeshService(
         // (prod 2026-06-18: System compile/import writes posted as Anonymous → the Doc/_Policy
         // Create=false cap denied them → activities never landed → phantom-path NotFound storm.)
         var captured = CaptureContext();
-        return Observable.Defer(() =>
+        return RequireSubscribe(Observable.Defer(() =>
         {
             var request = new CreateNodeRequest(node);
             if (string.IsNullOrEmpty(request.CreatedBy)
@@ -205,7 +205,7 @@ internal sealed class MeshService(
                     // Typed reason preserved on Exception.Data — see NodeCreationFailure.
                     return Observable.Throw<MeshNode>(r.ToException(node.Path));
                 });
-        }).CarryAccessContext(hub.ServiceProvider);
+        }).CarryAccessContext(hub.ServiceProvider), $"{nameof(CreateNode)}(path='{node.Path}')");
     }
 
     public IObservable<CreateNodesResponse> CreateNodes(IReadOnlyCollection<MeshNode> nodes)
@@ -213,7 +213,7 @@ internal sealed class MeshService(
         // Same eager identity capture as CreateNode — see the 🚨 note there: the request FIELD
         // survives the cross-hub post and an emission-thread Subscribe; the ambient context does not.
         var captured = CaptureContext();
-        return Observable.Defer(() =>
+        return RequireSubscribe(Observable.Defer(() =>
         {
             var request = new CreateNodesRequest(nodes as ImmutableList<MeshNode> ?? nodes.ToImmutableList());
             if (string.IsNullOrEmpty(request.CreatedBy)
@@ -232,7 +232,7 @@ internal sealed class MeshService(
                     // language, unlike the singular one.
                     return Observable.Throw<CreateNodesResponse>(r.ToException());
                 });
-        }).CarryAccessContext(hub.ServiceProvider);
+        }).CarryAccessContext(hub.ServiceProvider), $"{nameof(CreateNodes)}({nodes.Count} nodes)");
     }
 
     public IObservable<MeshNode> UpdateNode(MeshNode node)
@@ -245,8 +245,8 @@ internal sealed class MeshService(
         // UnauthorizedAccessException; the owner re-stamps auditing and persists durably
         // (the PatchDataResponse acks off the storage flush, so a subsequent read sees the
         // write). Observable.Defer keeps the write cold so it fires on Subscribe.
-        => Observable.Defer(() => NodeUpdatePipeline.UpdateWithValidation(hub, node))
-            .CarryAccessContext(hub.ServiceProvider);
+        => RequireSubscribe(Observable.Defer(() => NodeUpdatePipeline.UpdateWithValidation(hub, node))
+            .CarryAccessContext(hub.ServiceProvider), $"{nameof(UpdateNode)}(path='{node.Path}')");
 
     public IObservable<MeshNode> CreateOrUpdateNode(MeshNode node)
     {
@@ -256,7 +256,7 @@ internal sealed class MeshService(
         // checks Create (absent) or Update (present) dynamically — race-free, unlike a client-side
         // CreateNode/UpdateNode split.
         var captured = CaptureContext();
-        return Observable.Defer(() =>
+        return RequireSubscribe(Observable.Defer(() =>
         {
             var request = new CreateOrUpdateNodeRequest(node);
             if (string.IsNullOrEmpty(request.RequestedBy)
@@ -275,7 +275,7 @@ internal sealed class MeshService(
                         _ => new InvalidOperationException(r.Error ?? "Node upsert failed")
                     });
                 });
-        }).CarryAccessContext(hub.ServiceProvider);
+        }).CarryAccessContext(hub.ServiceProvider), $"{nameof(CreateOrUpdateNode)}(path='{node.Path}')");
     }
 
     public IObservable<bool> DeleteNode(string path)
@@ -284,7 +284,7 @@ internal sealed class MeshService(
         // site so it survives the cross-hub post / emission-thread Subscribe (RlsNodeValidator
         // reads DeletedBy first → System deletes authorise against read-only-_Policy partitions).
         var captured = CaptureContext();
-        return Observable.Defer(() =>
+        return RequireSubscribe(Observable.Defer(() =>
         {
             var request = new DeleteNodeRequest(path) { Recursive = true };
             if (string.IsNullOrEmpty(request.DeletedBy)
@@ -324,12 +324,12 @@ internal sealed class MeshService(
                         _ => new InvalidOperationException(r.Error ?? "Node deletion failed")
                     });
                 });
-        }).CarryAccessContext(hub.ServiceProvider);
+        }).CarryAccessContext(hub.ServiceProvider), $"{nameof(DeleteNode)}(path='{path}')");
     }
 
     public IObservable<MeshNode> CopyNode(string sourcePath, string targetPath,
         bool includeDescendants = true, bool includeSatellites = false)
-        => Observable.Defer(() =>
+        => RequireSubscribe(Observable.Defer(() =>
         {
             var captured = CaptureContext();
             var req = new CopyNodeRequest(sourcePath, targetPath)
@@ -354,7 +354,17 @@ internal sealed class MeshService(
                         _ => new InvalidOperationException(r.Error ?? "Node copy failed")
                     });
                 });
-        }).CarryAccessContext(hub.ServiceProvider);
+        }).CarryAccessContext(hub.ServiceProvider), $"{nameof(CopyNode)}(source='{sourcePath}', target='{targetPath}')");
+
+    /// <summary>
+    /// The guard every write verb returns through: a call whose observable is collected without ever
+    /// being subscribed did NOTHING, and says so on <c>MeshWeaver.Mesh.RequireSubscribe</c> — as
+    /// <c>MeshNodeStreamHandle.Update</c> always did (#10195). OUTERMOST, so the caller's own Subscribe
+    /// is what it sees. A call that IS subscribed and never answered needs no guard here: the hub's
+    /// <c>RequestTimeout</c> ends it with a named <see cref="TimeoutException"/> (see the class remarks).
+    /// </summary>
+    private IObservable<T> RequireSubscribe<T>(IObservable<T> write, string call)
+        => new RequireSubscribeObservable<T>(write, $"{nameof(IMeshService)}.{call}", hub.ServiceProvider);
 
     // === Query (delegated to MeshQuery — IObservable only) ===
 

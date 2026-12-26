@@ -1,7 +1,9 @@
 using System;
-using System.Threading;
+using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using System.Reactive.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Data;
 using MeshWeaver.Fixture;
@@ -74,7 +76,30 @@ public class OneReadOneAnswerTest : MonolithMeshTestBase
         first.Message.Should().BeOfType<GetDataResponse>();
         // The drop line names no hub, so the reading is a DELTA across the window below — taken
         // after the answered read, so the read itself cannot contribute.
-        var before = _capture.Dropped;
+        var before = _capture.DroppedIds.Count;
+
+        // 🚨 THE FENCE (#10205). A second read is NOT a barrier: the owner answers a MeshNodeReference
+        // read from the read-validator pipeline's own Subscribe, so two reads' answers are not ordered,
+        // and a zero read behind one can mean "the dead responses are still on their way". Instead the
+        // OWNER posts one response nobody awaits, from a subscription to the very stream the read
+        // handler serves from, taken AFTER the read. A stream notifies its subscribers in subscription
+        // order, so a read that is still listening has posted its response to the last change before
+        // this one, on the same route to the same reader, and one hub's posts to one target stay in
+        // order. Its arrival, by id, is the proof that everything ahead of it has arrived — and that
+        // the instrument counts.
+        var owner = Mesh.GetHostedHub(new Address(NodePath), HostedHubCreation.Never)
+            ?? throw new InvalidOperationException(
+                "the node hub that answered the read is the one that would keep listening, and it is not hosted");
+        var ownNode = owner.GetWorkspace().GetNullableStream(new MeshNodeReference())
+            ?? throw new InvalidOperationException("the owner has no stream for its own node, so nothing could post the fence");
+        var fence = ownNode
+            .Where(change => change.Value?.Name == $"v{Changes}")
+            .Take(1)
+            .Select(_ => (owner.Post(new GetDataResponse(null, 0),
+                    o => o.ResponseFor(first).WithTarget(reader.Address))
+                ?? throw new InvalidOperationException("the owner refused to post the fence")).Id)
+            .Replay(1);
+        using var fenceSubscription = fence.Connect();
 
         for (var i = 1; i <= Changes; i++)
         {
@@ -82,16 +107,16 @@ public class OneReadOneAnswerTest : MonolithMeshTestBase
             await Mesh.GetMeshNodeStream(NodePath).Update(n => n with { Name = name })
                 .Should().Emit($"change {i} must land, or there is nothing a live read could re-ship", cancellationToken: ct);
         }
-        await Mesh.GetMeshNodeStream(NodePath).Where(n => n?.Name == $"v{Changes}")
-            .Should().Emit("the owner must have seen every change before the barrier", cancellationToken: ct);
+        var fenceId = await fence
+            .Should().Within(TestTimeouts.Convergence)
+            .Emit("the owner must have seen the last change, and posted the fence behind it", cancellationToken: ct);
+        var dropped = await Observable.Interval(TimeSpan.FromMilliseconds(50)).StartWith(0L)
+            .Select(_ => _capture.DroppedIds)
+            .Should().Within(TestTimeouts.Convergence)
+            .Match(ids => ids.Contains(fenceId),
+                "the fence must reach the reader and be counted, or the reading below proves nothing", ct);
 
-        // BARRIER: a second read, same reader, same owner. The owner answers it on its own turn, after
-        // every emission it processed before — so any dead response for the FIRST read was posted
-        // ahead of this one on the same route, and has reached the reader by the time this returns.
-        await reader.Observe(new GetDataRequest(new MeshNodeReference()), o => o.WithTarget(new Address(NodePath)))
-            .Take(1).Timeout(TimeSpan.FromSeconds(20)).Await(ct);
-
-        (_capture.Dropped - before).Should().Be(0,
+        dropped.Skip(before).Where(id => id != fenceId).Should().BeEmpty(
             "#5636: the read handler kept the owner's stream subscribed after answering, so each of the "
             + $"{Changes} changes shipped another GetDataResponse the reader had no subject for. One read, "
             + "one answer — the owner must stop listening once it has answered");
@@ -130,9 +155,12 @@ public class OneReadOneAnswerTest : MonolithMeshTestBase
     /// <summary>Counts the requester-side "no subject" drops of <see cref="GetDataResponse"/>, mesh-wide.</summary>
     private sealed class DroppedResponseCapture : ILoggerProvider
     {
-        private int _dropped;
+        private ImmutableList<string> _droppedIds = [];
 
-        internal int Dropped => Volatile.Read(ref _dropped);
+        /// <summary>The delivery id of every dropped response, in the order the drops were logged.</summary>
+        internal ImmutableList<string> DroppedIds => Volatile.Read(ref _droppedIds);
+
+        internal int Dropped => DroppedIds.Count;
 
         public ILogger CreateLogger(string categoryName) => new CapturingLogger(this);
 
@@ -153,9 +181,12 @@ public class OneReadOneAnswerTest : MonolithMeshTestBase
             public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
                 Func<TState, Exception?, string> formatter)
             {
-                if (formatter(state, exception).StartsWith(
+                if (!formatter(state, exception).StartsWith(
                         "No subject found for response message GetDataResponse", StringComparison.Ordinal))
-                    Interlocked.Increment(ref owner._dropped);
+                    return;
+                var id = (state as IEnumerable<KeyValuePair<string, object?>>)?
+                    .FirstOrDefault(p => p.Key == "MessageId").Value?.ToString() ?? "(no id)";
+                ImmutableInterlocked.Update(ref owner._droppedIds, ids => ids.Add(id));
             }
         }
     }
