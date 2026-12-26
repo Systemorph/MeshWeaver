@@ -797,7 +797,7 @@ jobs:
       #
       # A publishing run reads its own staging tag, which exists only because this run pushed it.
       # A bake-only RECONCILE builds nothing, so that tag never exists; what it must read is the
-      # already-PROMOTED short-SHA tag, which `promote`'s phase A pushed for every repo when the
+      # already-PROMOTED short-SHA tag, which `promote`'s last step pushed for every repo when the
       # commit was first delivered.
       #
       # This is one output rather than a conditional at each reference because the conditional
@@ -1376,7 +1376,7 @@ jobs:
           # and the hourly reconcile (#7846) both passed this step, because "is the set complete?"
           # was asked while the first build was still in flight — not complete YET, so the second
           # built too. Two `dotnet publish`es of one commit are two different digests: each got
-          # its own `<version>-ci.<n>` tag, phase A's `<short-sha>` tag moved to the later one, the
+          # its own `<version>-ci.<n>` tag, the `<short-sha>` tag moved to the later one, the
           # earlier one's tag was orphaned, and the 25-minute build plus a bake were paid twice.
           # The batching window cannot see this either — it compares against the newest PUBLISHED
           # set, and neither had published.
@@ -1697,7 +1697,7 @@ jobs:
       # not reached at all.
       #
       # The version is not recomputable (it carries the ORIGINAL run's number), but it is RECORDED:
-      # promote's Phase A tags `memex-migration:<version>` on the same digest it tagged
+      # promote tags `memex-migration:<version>` (phase A) on the same digest it tags
       # `<short-sha>` (the portal's `<version>` is `arm`'s arming write since policy
       # `one-promotion-gate`, and may legitimately not exist yet). No version tag on that digest
       # means the set was never promoted, and a bake cannot make available what was never
@@ -1728,7 +1728,7 @@ jobs:
           # An error that names a HEALTHY component as the culprit is worse than a silent failure;
           # it is a silent failure with directions attached. Let az fail the step with its own
           # message, so the next reader debugs the query and not promote.
-          # 🚨 Read off MEMEX-MIGRATION, which promote's phase A tags `<version>` + `<short-sha>` on
+          # 🚨 Read off MEMEX-MIGRATION, which promote tags `<version>` (phase A) + `<short-sha>` (last) on
           # one digest (CdImageVersionsShareOneSourceGuard: every leg's version is the same). NOT the
           # portal: under policy `one-promotion-gate` the portal's version tag is the
           # ARMING write, which `arm` makes only once the platform verdict is green — so a promoted but
@@ -3439,43 +3439,38 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       # 🚨 THE FLEET REGISTRY IS A THIRD AUDIENCE OF EVERY PHASE BELOW (Doc/Architecture/
       # ContainerRegistryInMemex). Each image leg mirrored its staging tag to cr; every
-      # consumer-visible tag a phase writes on ACR is written on cr in the same phase, from the
-      # same staging source, through mirror-image-to-registry.sh — which reads the digest back off
+      # consumer-visible tag a phase writes on ACR is written on cr in the same phase (the commit tags
+      # excepted: cr's in phase A, ACR's at the very end), from the same staging source, through mirror-image-to-registry.sh — which reads the digest back off
       # cr and fails RED when it is not ACR's. A self-updater on a cr-consuming installation lists
       # cr's `memex-portal-ai` tags, so the arming write of phase C is an arming write there too.
       - name: Log in to the fleet registry (publisher)
         env:
           REGISTRY_PASSWORD: ${{ secrets.MW_REGISTRY_PUBLISHER_PASSWORD }}
         run: bash .github/scripts/registry-login.sh "${{ env.REGISTRY }}" "${{ env.REGISTRY_PUBLISHER }}"
-      - name: "Phase A — identity tags (everything except the portal's version)"
+      # 🚨 NO COMMIT TAG ON ACR YET (MeshWeaver#10186). ACR's `<short-sha>` on the four repositories is what
+      # the reconcile probe reads as "this commit has a complete set", so it is written LAST, by the step
+      # "The commit's tags" at the end of this job. Written here, a death in phase B left a set that read
+      # complete: it was never promoted again, and without its promotion record it was never armed. The
+      # fleet registry gets its commit tags here, in the copy it needs anyway: the probe never reads it.
+      - name: "Phase A — version tags (everything except the portal's)"
         run: |
           set -euo pipefail
-          promote() { # promote <repo> <tag>...   — ACR, then the same tags on cr (digest verified)
-            local repo="$1"; shift
-            local args=() mirror=()
-            for t in "$@"; do args+=(--tag "${{ env.ACR }}/$repo:$t"); mirror+=("${{ env.REGISTRY }}/$repo:$t"); done
-            echo "→ $repo: $*"
-            docker buildx imagetools create "${args[@]}" "${{ env.ACR }}/$repo:$STAGING"
-            .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/$repo:$STAGING" "${mirror[@]}"
+          promote() { # promote <repo> <version>   — ACR's version tag; on cr the version and the commit
+            local repo="$1" version="$2"
+            echo "→ $repo: $version"
+            docker buildx imagetools create --tag "${{ env.ACR }}/$repo:$version" "${{ env.ACR }}/$repo:$STAGING"
+            .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/$repo:$STAGING" "${{ env.REGISTRY }}/$repo:$version" "${{ env.REGISTRY }}/$repo:$SHA"
           }
-          promote memex-migration   "$V_MIGRATION" "$SHA"
-          promote mw-plugin-test    "$V_PLUGIN"    "$SHA"
+          promote memex-migration   "$V_MIGRATION"
+          promote mw-plugin-test    "$V_PLUGIN"
           # The set's fifth digest (D3). Same version computation as the tester, so one version
           # names the whole set; a difference is a set that does not agree with itself.
           [ "$V_CORE_TESTS" = "$V_PLUGIN" ] \
             || { echo "::error::mw-core-tests carries version '$V_CORE_TESTS' but mw-plugin-test '$V_PLUGIN' — refusing to promote a set whose images disagree on its version"; exit 1; }
-          promote mw-core-tests     "$V_CORE_TESTS" "$SHA"
-          # 🚨 NO PAIR TAG (policy `platform-module-deploy-separate`). The portal used to carry
-          # `<core7>-p<plugins7>` as well (MeshWeaver#2622), naming the MeshWeaver.Plugins commit its
-          # HOST was built from. No delivery decision joins on that any more, and the one thing it
-          # still did — give `arm` a tag that names THIS build after a rebuild of the same core moves
-          # the bare `<core7>` tag — is done by the build's own staging tag `staging-<core7>-<run id>`,
-          # which is unique per run and already in the promotion record. The host commit stays in the
-          # record (`plugins_sha`) as provenance.
-          #
-          # The portal's SHA tag, but NOT its version tag — that is the ARMING write, `arm`'s
-          # phase C, made only for a set whose platform verdict is green (policy `one-promotion-gate`).
-          promote memex-portal-ai   "$SHA"
+          promote mw-core-tests     "$V_CORE_TESTS"
+          # The portal's version tag is NOT written, on either registry — that is the ARMING write,
+          # `arm`'s phase C, made only for a set whose platform verdict is green (policy `one-promotion-gate`).
+          .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/memex-portal-ai:$STAGING" "${{ env.REGISTRY }}/memex-portal-ai:$SHA"
       - name: "Phase B — moving pointers (the line's label, latest, GHCR mirror)"
         # Executed by test-cd-steps.py (stubbed registries): which pointers each LINE moves — a line
         # that does not move `latest` (main3) writes `latest` nowhere.
@@ -3638,6 +3633,33 @@ jobs:
           path: ${{ runner.temp }}/promotion-record/promotion-record.json
           if-no-files-found: error
           retention-days: 30
+      # 🚨 THE LAST WRITES OF THE JOB, AND THEY MUST STAY LAST (MeshWeaver#10186). `<short-sha>` on all
+      # four repositories is the ONE thing `check-image-set.sh` — the reconcile probe — reads as "this
+      # commit has a complete set". Everything a promotion owes (the versions, the line's pointers, GHCR,
+      # the promotion record `arm` reads) is therefore behind us here: a death anywhere above leaves no
+      # commit tag, the probe answers "incomplete", and the next reconcile publishes the set again. A
+      # rebuild that dies above leaves the commit's earlier complete set untouched, on every repository.
+      # The portal comes last: the probe's last missing answer is written by the last command of the job.
+      - name: "The commit's tags — the set is complete"
+        id: commit_tags
+        run: |
+          set -euo pipefail
+          promote() { # promote <repo> <tag>
+            local repo="$1" tag="$2"
+            echo "→ $repo: $tag"
+            docker buildx imagetools create --tag "${{ env.ACR }}/$repo:$tag" "${{ env.ACR }}/$repo:$STAGING"
+          }
+          promote memex-migration   "$SHA"
+          promote mw-plugin-test    "$SHA"
+          promote mw-core-tests     "$SHA"
+          # 🚨 NO PAIR TAG (policy `platform-module-deploy-separate`). The portal used to carry
+          # `<core7>-p<plugins7>` as well (MeshWeaver#2622), naming the MeshWeaver.Plugins commit its
+          # HOST was built from. No delivery decision joins on that any more, and the one thing it
+          # still did — give `arm` a tag that names THIS build after a rebuild of the same core moves
+          # the bare `<core7>` tag — is done by the build's own staging tag `staging-<core7>-<run id>`,
+          # which is unique per run and already in the promotion record. The host commit stays in the
+          # record (`plugins_sha`) as provenance.
+          promote memex-portal-ai   "$SHA"
 
   # ────────── ARM THE FLEET: ONE PROMOTION GATE, ON THE PLATFORM VERDICT ──────────
   # Policies `dependents-verify-on-their-side` (no PR-side wait on a dependent), `build-latest-green`, `one-promotion-gate`,
@@ -4460,7 +4482,7 @@ jobs:
       # exists to heal — "release X may be rolled to" — was the one thing it could not do.
       #
       # The version is not recomputable (it carries the ORIGINAL run's number), but it is RECORDED:
-      # promote's Phase A tags `memex-migration:<version>` on the same digest it tagged
+      # promote tags `memex-migration:<version>` (phase A) on the same digest it tags
       # `<short-sha>`, so a reconcile reads the version back off the promoted set (gate's
       # `bake_version`). No version tag on that digest means the set was never promoted, and a bake
       # cannot make available what was never promoted: that is a loud stop, never a fallback to
