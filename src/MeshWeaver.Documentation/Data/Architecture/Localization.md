@@ -666,8 +666,8 @@ to leave it English: that is what `LogMessage.MessageKey` exists to decouple.
 
 The `Describe*` family is the canonical diagnostic shape — `MessageSizeGuard.Describe` /
 `DescribeGrainDispatch` / `DescribeRouterDispatch`, `CancellationClassifier.Describe`,
-`QueryIdentity.DescribeUnresolved`, `StoreReachability.DescribeNotAttempted` /
-`DescribeMayHavePartiallyLanded`, `RequiredModuleStatus.Describe`,
+`QueryIdentity.DescribeUnresolved`, `StoreReachability.DescribeNotAttempted`,
+`RequiredModuleStatus.Describe`,
 `ModuleActivationStatus.DescribeUnresolvable`. None of them localizes, and
 `MeshWeaver.Mesh.Contract` — which holds several of them — calls `Localize(` on none of them.
 
