@@ -1395,7 +1395,7 @@ def superseded(a: argparse.Namespace) -> int:
     decided: dict[str, str] = {}
     tip_state = (getattr(a, "tip_run", "") or "").strip()
     scope_doc = load_json_arg(a.tip_scope) if getattr(a, "tip_scope", "") else None
-    if scope_doc is not None and not isinstance(scope_doc, dict):
+    if scope_doc is not None and not (isinstance(scope_doc, dict) and isinstance(scope_doc.get("publishes"), (list, type(None)))):
         die("superseded: --tip-scope is not the document `tip-scope` writes.")
     if a.tip == a.mine:
         print(f"this run's commit {a.mine} IS the trunk tip — nothing newer; {len(owed)} owed module(s) publish")
@@ -2507,6 +2507,9 @@ jobs:
         doc = json.loads((root / "superseded.json").read_text()) if rc == 0 else {}
         check("superseded --tip-scope: a module whose matrix entry names no package never stands down on a guess",
               rc == 0 and doc.get("superseded") == {}, out)
+
+        rc, out = sup(tip_run="in_progress", declared=decl_pkg, tip_scope=json.dumps({"publishes": "AI"}))
+        check("superseded --tip-scope: a document that is not what `tip-scope` writes is RED", rc == 1 and "tip-scope" in out, out)
 
         # ── THE PUBLICATION PLAN (Plugins#4478 slice 3): decided once in `select`, applied to a host's offer ──
         print("== plan / apply-plan / publish --plan")

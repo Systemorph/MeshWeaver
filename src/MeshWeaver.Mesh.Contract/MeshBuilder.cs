@@ -392,6 +392,12 @@ public partial record MeshBuilder
                 if (retry.Loaded is not null)
                 {
                     pending.Add(retry.Loaded);
+                    // 🚨 What the modules AFTER this one bind is the copy that just loaded, not the
+                    // refused generation whose file the surface read first (#10217): a dependent
+                    // calling a member only the refused one has passed the probe and threw
+                    // MissingMethodException at its first call. Read again, the loaded copy wins the
+                    // lookup, so such a dependent falls back with its dependency or is refused by name.
+                    surface = SurfaceIncluding(probeDirectories, previous);
                     // The row names the file that is RUNNING, which is the previous generation
                     // unless the load context already held this identity elsewhere — then it is
                     // that copy, and saying "previous" would name a generation nothing is running.
@@ -427,6 +433,7 @@ public partial record MeshBuilder
                 if (image.Loaded is not null)
                 {
                     pending.Add(image.Loaded);
+                    surface = SurfaceIncluding(probeDirectories, baseline); // as after a previous generation, above
                     fallbacks.Add(ReportFallback(new FallbackModule(
                         newest.Refused.Name, module.Location, image.LoadedFrom ?? baseline, reason)
                     {
