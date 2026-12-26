@@ -935,13 +935,20 @@ public static class MeshDataSourceExtensions
     /// restarts the version counter) is never an echo, whatever its version — suppressing it left the
     /// live hub's own-node deleted latch set over the stored replacement, so every read answered
     /// <c>DeleteInProgress</c> (#9092).
+    ///
+    /// <para>The incarnation is the creation date. A row written before the store kept one has none, and
+    /// no update adds it, so a dated node over an undated one is a later incarnation once the held node
+    /// was deleted (#10267). Without a known deletion it is treated as the same node: the held copy may
+    /// only be missing the date. When both are undated, nothing tells them apart but the version.</para>
     /// </summary>
     /// <param name="notified">The durable node the change feed carried or the re-read returned.</param>
     /// <param name="lastHeld">The own node this hub last held, or null before its first emission.</param>
+    /// <param name="heldNodeDeleted">Whether the node this hub holds is known to be deleted.</param>
     /// <returns><c>true</c> to skip the adoption as an echo.</returns>
-    internal static bool IsSelfWriteEcho(MeshNode notified, MeshNode? lastHeld)
+    internal static bool IsSelfWriteEcho(MeshNode notified, MeshNode? lastHeld, bool heldNodeDeleted)
         => lastHeld is not null
            && notified.Version == lastHeld.Version
+           && !(heldNodeDeleted && notified.CreatedDate != default && lastHeld.CreatedDate == default)
            && !(notified.CreatedDate != default && lastHeld.CreatedDate != default
                 && StorageIncarnation.Normalize(notified.CreatedDate)
                    > StorageIncarnation.Normalize(lastHeld.CreatedDate));
@@ -1051,14 +1058,15 @@ public static class MeshDataSourceExtensions
         /// 🚨 Whether <paramref name="node"/> is a state of a node this hub knows was DELETED: the deletion
         /// stands, or the hub has since adopted a later incarnation of the path (created after it). Such a
         /// state is never written. Neither the tombstone nor the version guard stops it: a recreate
-        /// supersedes the first and restarts at version 1, below the deleted node's version.
+        /// supersedes the first and restarts at version 1, below the deleted node's version. A state with
+        /// no creation date is judged by when it was last changed: before the adopted node existed, it
+        /// can only be the deleted node's (#10267).
         /// </summary>
         internal bool IsOfDeletedNode(MeshNode node)
             // The flag first: it is cleared only after the adopted incarnation was recorded.
             => IsDeleted
-               || (node.CreatedDate != default
-                   && StorageIncarnation.Normalize(node.CreatedDate).UtcTicks
-                       < System.Threading.Interlocked.Read(ref adoptedIncarnation));
+               || StorageIncarnation.Normalize(node.CreatedDate != default ? node.CreatedDate : node.LastModified).UtcTicks
+                   < System.Threading.Interlocked.Read(ref adoptedIncarnation);
 
         /// <summary>
         /// The own-node persistence sampler's save tracker for this hub — shared with
@@ -2282,14 +2290,17 @@ public static class MeshDataSourceExtensions
         // which is what makes AdoptPersisted the right call for either.
         void AdoptDurable(MeshNode newNode)
         {
-            // Echo-suppression: this state matches the version we just wrote via saveSub → skip
-            // the adoption that would close the loop. It works for the re-read too, because the
-            // read returns the version the write landed at.
-            if (IsSelfWriteEcho(newNode, lastSelfWrite.Value))
-                return;
             // Taken NOW, on the notification: the adoption below lands later, on the owner's turn, and
             // a delete recorded in between must survive it (ClearDeletionIfUnchanged).
             var deletionMark = cache.DeletionMark;
+            var heldNodeDeleted = (deletionMark & 1L) != 0;
+            // 🚨 Echo-suppression, by INCARNATION and version, never by version alone: a node created in
+            // place of a deleted one restarts the counter and may arrive at exactly the version held
+            // (#9092, #10267). The held version of the same or an earlier incarnation is skipped: adopting
+            // our own write would close the loop. The re-read returns the version the write landed at, so
+            // it is covered too.
+            if (IsSelfWriteEcho(newNode, lastSelfWrite.Value, heldNodeDeleted))
+                return;
             // 🚨 `cache.IsDeleted` is NOT reset here — only once the adoption below has LANDED. The
             // flag says "the node this hub holds in RAM was deleted", and a recreate does not change
             // what this hub holds until it is adopted. A delete tears its owner down, and a recreate
@@ -2332,7 +2343,7 @@ public static class MeshDataSourceExtensions
                 // own-write echo (version <= live) is a no-op, so the in-RAM stream only ever
                 // moves forward.
                 hub.GetWorkspace().GetMeshNodeStream()
-                    .AdoptPersisted(newNode)
+                    .AdoptPersisted(newNode, heldNodeDeleted)
                     .Subscribe(
                         // The in-RAM node is the durable one now: this hub's own state is live again
                         // — unless a delete was recorded after this adoption was asked for, in which

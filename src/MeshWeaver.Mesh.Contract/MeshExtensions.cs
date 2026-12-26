@@ -2797,11 +2797,9 @@ public static class MeshExtensions
                     // 🚨 NO STAMP AT ALL IS NOT "SOMEBODY ELSE'S ROW" (#4506). The create path always
                     // stamps CreatedDate, so `created.CreatedDate` is never default here — but the
                     // STORED value can be, and then the lineage check has established NOTHING rather
-                    // than established a mismatch. It happens for real: on Postgres the authorship
-                    // columns live only on `mesh_nodes`, and every satellite table (`_Access`,
-                    // `_Thread`, `_Activity`, `_Comment`, `Source`, …) is read with
-                    // `NULL::timestamptz AS created_date`, so a rollback aimed at a satellite path
-                    // reads `default` for EVERY row, ours included. Answering LeftInPlace there told
+                    // than established a mismatch. A row written before its table had the column carries
+                    // none, and no update adds it; a store without the column returns none for any row,
+                    // ours included. Answering LeftInPlace there told
                     // the operator a specific, false thing — "the stored row is no longer the one this
                     // request wrote" — about a row nothing was compared on. Undetermined is the state
                     // that says what actually happened, and it is quoted for a human exactly the same
@@ -3312,6 +3310,11 @@ public static class MeshExtensions
                     // nodes exist. The attempted paths were all absent before the write (existence-
                     // filtered), so what is present NOW landed in this batch, unless it carries another
                     // creation stamp: then another create took the path meanwhile, and it is not ours.
+                    //
+                    // The stamps compare exactly: every date this batch wrote, minted or carried, was cut to
+                    // what a store keeps (RequestIdentity.Moment). A row read back with NO date proves
+                    // neither, so it is passed on too: the rollback never deletes it, it reports the path
+                    // as undetermined and a person looks at it (#10264).
                     //
                     // 🚨 And it is ROLLED BACK, not merely reported (#9910). Not one post-creation
                     // handler has run for these rows, and the obvious next step — retrying the batch —
