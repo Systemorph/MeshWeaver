@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
+using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
 using MeshWeaver.Messaging;
@@ -27,7 +30,6 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
 
     private ImmutableList<Subject<IEnumerable<Row>>> opened = [];
     private volatile bool faulted;
-    private bool keepsItsStream;
     private IObservable<IEnumerable<Row>>? kept;
 
     /// <inheritdoc />
@@ -37,7 +39,7 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
             {
                 source.ProviderRetryScheduler = clock;
                 return source.WithVirtualType<Row>(_ =>
-                    keepsItsStream ? kept ??= Open().Replay(1).RefCount() : Open());
+                    kept ?? Open());
             }));
 
     /// <summary>Each subscription opens the source anew; before the fault an opening starts with one row.</summary>
@@ -91,7 +93,7 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
     [Fact(Timeout = 60_000)]
     public async Task AProviderThatKeepsItsFaultedStream_NeverAsksItsSourceForTheCollectionAgain()
     {
-        keepsItsStream = true;
+        kept = Open().Replay(1).RefCount();
         var hub = await StartThenTimeOut();
         var beforeTheRebuilds = opened.Count;
 
@@ -108,5 +110,47 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
         replayed.Should().BeOfType<TimeoutException>("the kept stream still answers with the first fault");
         await Collection(hub).Should().Within(TestTimeouts.Convergence).Match(ids => ids == "before",
             "the collection is where the fault left it", TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>
+    /// At every start the initialization takes one value and leaves while the data source attaches for
+    /// good. Whoever attaches must wait until the leaving is done: let in halfway, it can be handed the
+    /// connection that is about to close, and its collection never changes again, with nothing logged.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public void AReaderThatArrivesWhileTheLastOneLeaves_WaitsForIt_AndFollowsTheProvider()
+    {
+        var rows = new Subject<IEnumerable<Row>>();
+        var received = new ConcurrentQueue<string>();
+        Thread? second = null;
+        bool? letInHalfway = null;
+        VirtualTypeSource<Row>? typeSource = null;
+        typeSource = new VirtualTypeSource<Row>(GetHost().GetWorkspace(), "probe", _ =>
+            Observable.Create<IEnumerable<Row>>(observer =>
+            {
+                var upstream = rows.StartWith([new Row("first")]).Subscribe(observer);
+                return Disposable.Create(() =>
+                {
+                    upstream.Dispose();
+                    if (second is not null)
+                        return;
+                    // The first reader is leaving right now; the second one arrives.
+                    second = new Thread(() => typeSource!.StreamUpdates()
+                        .Subscribe(list => received.Enqueue(string.Join(",", list.Select(row => row.Id)))))
+                        { IsBackground = true };
+                    second.Start();
+                    SpinWait.SpinUntil(() => !received.IsEmpty
+                        || second.ThreadState.HasFlag(ThreadState.WaitSleepJoin), TestTimeouts.Convergence);
+                    letInHalfway = !received.IsEmpty;
+                });
+            }));
+
+        using (typeSource.StreamUpdates().Take(1).Subscribe(_ => { })) { }
+
+        second.Should().NotBeNull("the premise: the first reader let go of the provider");
+        second!.Join(TestTimeouts.Convergence).Should().BeTrue("the second reader attaches");
+        letInHalfway.Should().Be(false, "it waits until the first one has left");
+        rows.OnNext([new Row("later")]);
+        received.Should().Contain("later", "and it follows the provider");
     }
 }
