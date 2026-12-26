@@ -59,6 +59,7 @@ from typing import Callable
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import az_read  # noqa: E402
 import ghrest  # noqa: E402
 
 ADMIT_AGAINST = 3
@@ -235,23 +236,23 @@ def self_test() -> int:
               filler + [("sha256:late", ["4.0.16659", "bef7788"]), ("sha256:high", ["4.0.16663", "e4e19a3"]),
                         ("sha256:quiet", ["3.1.16834", "59c85b7"])]
               + [(f"{digest}-old", [f"{names[0]}0"]) for digest, names in filler] for name in names]
-    whole = ["az", "acr", "repository", "show-tags", "-n", "meshweaver", "--repository", "any",
+    whole = ["acr", "repository", "show-tags", "-n", "meshweaver", "--repository", "any",
              "--detail", "-o", "json", "--only-show-errors"]
 
-    def az(cmd: list[str], **_: object) -> subprocess.CompletedProcess:
+    def az(cmd: list[str]) -> tuple[int, bytes]:
         if cmd != whole:
             raise AssertionError(f"not the command that is known to list every tag: {cmd}")
-        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(listed))
+        return 0, json.dumps(listed).encode()
 
     def newest_short(major: str) -> str:
         printed = io.StringIO()
-        with (mock.patch.object(subprocess, "run", az), contextlib.redirect_stdout(printed),
+        with (mock.patch.object(az_read, "read", az), contextlib.redirect_stdout(printed),
               mock.patch.object(sys, "argv", ["", "--newest-set", "--repository", "any", "--major", major])):
             main()
         return (printed.getvalue().splitlines() or ["main printed nothing"])[-1]
     check("a late push of a lower number does not hide the highest one", newest_short("4"), "newest_short=e4e19a3")
     check("a quiet line's set is found behind any number of others", newest_short("3"), "newest_short=59c85b7")
-    with mock.patch.object(subprocess, "run", az):
+    with mock.patch.object(az_read, "read", az):
         check("...and the lower set is still there to be compared with",
               sets_of_line(tagged("any"), "4"), [(16663, "4.0.16663", "e4e19a3"), (16659, "4.0.16659", "bef7788")])
     for bad in (row("4.0.9000"), row("4.0.9000", "aaaaaaa", "bbbbbbb")):
@@ -293,10 +294,13 @@ def tagged(repository: str) -> list[dict]:
     line's sets drop out of one (#10112), and a late run with a lower number can stand in it while the
     highest number does not (#10119). Without `--top` the CLI follows every page. The tags are read, not
     the manifests: those are mostly untagged children, and one full listing of them took 175 s."""
-    cmd = ["az", "acr", "repository", "show-tags", "-n", "meshweaver", "--repository", repository,
+    cmd = ["acr", "repository", "show-tags", "-n", "meshweaver", "--repository", repository,
            "--detail", "-o", "json", "--only-show-errors"]
     rows: dict[str, dict] = {}
-    for tag in json.loads(subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=True).stdout):
+    code, listing = az_read.read(cmd)       # bounded, and asked again there
+    if code:
+        raise OSError(f"the tags of {repository} could not be listed (az exit {code})")
+    for tag in json.loads(listing):
         rows.setdefault(tag["digest"], {"tags": []})["tags"].append(tag["name"])
     return list(rows.values())
 
@@ -333,7 +337,7 @@ def main() -> int:
         if args.admit and not (args.target and args.run_number):
             ap.error("--admit needs --target and --run-number")
         try:
-            sets = retried(lambda: sets_of_line(tagged(args.repository), args.major))
+            sets = sets_of_line(tagged(args.repository), args.major)
             if args.newest_set:
                 print(f"newest set of line {args.major}.x in {args.repository}: {sets[0][1] if sets else '<none>'}")
                 print(f"newest_short={commit_of(sets[0]) if sets else ''}")

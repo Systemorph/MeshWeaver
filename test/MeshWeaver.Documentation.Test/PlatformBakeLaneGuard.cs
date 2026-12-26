@@ -149,10 +149,10 @@ public class PlatformBakeLaneGuard
         // dependent suites pass, so a promoted-but-unarmed set has none — while promote's phase A
         // tags the migration `<version>` + `<short-sha>` on one digest, the same version by
         // construction (CdImageVersionsShareOneSourceGuard).
-        Assert.True(body.Contains("az acr manifest list-metadata", StringComparison.Ordinal)
+        Assert.True(body.Contains("az_read.py acr manifest list-metadata", StringComparison.Ordinal)
                     && body.Contains("--name memex-migration", StringComparison.Ordinal),
             "`bake_version` must recover the version from the PROMOTED set's tags "
-            + "(az acr manifest list-metadata … memex-migration, which phase A tags), never recompute or invent one "
+            + "(az_read.py acr manifest list-metadata … memex-migration, which phase A tags), never recompute or invent one "
             + "— and never from memex-portal-ai, whose version tag is the arming write and may not exist yet.");
         Assert.True(body.Contains("tags &&", StringComparison.Ordinal),
             "the jmespath query must short-circuit rows whose `tags` is null (`tags && contains(...)`). "
@@ -172,7 +172,7 @@ public class PlatformBakeLaneGuard
             .Select(job =>
             {
                 var text = ExecutableLinesOf(string.Join("\n", all[job.Start..job.End]));
-                return (name: job.Key, hasRead: text.Contains("az acr manifest list-metadata", StringComparison.Ordinal)
+                return (name: job.Key, hasRead: text.Contains("az_read.py acr manifest list-metadata", StringComparison.Ordinal)
                     && text.Contains("--name memex-migration", StringComparison.Ordinal));
             })
             .Where(x => x.hasRead)
