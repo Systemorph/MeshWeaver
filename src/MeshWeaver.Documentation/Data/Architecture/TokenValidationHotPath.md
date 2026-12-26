@@ -33,11 +33,12 @@ again, although the token was a 365-day `mw_` token that had not been revoked. M
   (the issue #637 path). The same happened ten times until 05:28Z.
 - The MCP client then reported *"needs you to sign in again"*.
 
-**Not established:** why the forwarded request was never handled (a stale grain directory entry
-after the day's rolls, a wedged activation — MeshWeaver#2896 — or a lost reply). The replica had
-been Ready for 40 minutes and no roll was running. It has not recurred on the replicas started after
-07:52Z. It is filed to triage as a routing defect of its own; the changes below remove the
-dependency on it rather than claiming to have fixed it.
+**A defect that produces exactly this was found later (MeshWeaver#10200):** the request was issued
+from `portal/anonymous`, an address every replica hosted, so the answer of a token hub on another
+replica was delivered to that other replica's own `portal/anonymous`. It is reproduced and fixed; see
+[The Pod-Hub Claim](../PodHubClaimReassertion). No log of that day was read again, so that this was
+the cause of the event above is the explanation that fits every reading, not a measurement. The
+changes below removed the dependency on the hop before the cause was known.
 
 ## Why a stall became a sign-out
 
