@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Reactive.Linq;
 using MeshWeaver.Messaging;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace MeshWeaver.Mesh;
 
@@ -39,6 +41,14 @@ public record UpdateToNewestBuildResponse(bool Recycling);
 /// follow-up read can only arrive after both, so it queues behind the dispose and is answered by the
 /// fresh activation (the read itself re-probes a <c>ShuttingDown</c> NACK, #1726).</para>
 ///
+/// <para><b>A press that meets a hub ALREADY going down</b> (another viewer's press, the automatic
+/// recycle) is refused <see cref="ErrorType.ShuttingDown"/> before any handler sees it. That is a
+/// promise that the address comes back, not a verdict, so the press waits for the fresh activation
+/// through the framework's own recycling-aware read and asks THAT hub, within the caller's budget
+/// (<c>Doc/Architecture/RidingOutAShuttingDownAddress</c>). Without it the person read an error for an
+/// update that was in fact running. Asking again cannot recycle twice: the refused request never ran,
+/// and a hub on the newest build answers <c>false</c>.</para>
+///
 /// <para>What this does NOT close: a <see cref="DisposeRequest"/> is not permission-checked at its
 /// target, so a client that skips this method can still post one. That is a property of the
 /// platform's recycle surface, not of this button; see <c>Doc/Architecture/StaleStateUntilRecycle</c>
@@ -58,11 +68,38 @@ public static class UpdateToNewestBuildExtensions
     /// <see cref="HubRecycleExtensions.DefaultRecycleBudget"/> when omitted.</param>
     public static IObservable<bool> UpdateToNewestBuild(
         this IMessageHub hub, string path, string reason, TimeSpan? budget = null)
-        => Observable.Defer(() => hub.Observe(
-                    new UpdateToNewestBuildRequest(reason),
-                    o => o.WithTarget(new Address(path))))
-            .Take(1)
-            .SelectMany(answer => answer.Message.Recycling
-                ? hub.GetMeshNode(path, budget ?? HubRecycleExtensions.DefaultRecycleBudget).Take(1).Select(_ => true)
-                : Observable.Return(false));
+        => Observable.Defer(() =>
+        {
+            var access = hub.ServiceProvider.GetService<AccessService>();
+            var caller = access?.Context ?? access?.CircuitContext;
+            var total = budget ?? HubRecycleExtensions.DefaultRecycleBudget;
+            var elapsed = Stopwatch.StartNew();
+            return Ask();
+
+            IObservable<bool> Ask() => AsCaller(() => hub.Observe(
+                        new UpdateToNewestBuildRequest(reason),
+                        o => o.WithTarget(new Address(path))))
+                .Take(1)
+                .Select(answer => answer.Message.Recycling)
+                .Catch((Exception refusal) =>
+                    // The read is the JOIN: it answers only from an activation that serves again, so
+                    // the next ask never goes back to the hub that refused this one.
+                    MeshNodeStreamHandle.IsShuttingDownRefusal(refusal) && Left() > TimeSpan.Zero
+                        ? AsCaller(() => hub.GetMeshNode(path, Left())).Take(1).SelectMany(_ => Ask())
+                        : Observable.Throw<bool>(refusal))
+                .SelectMany(recycling => recycling
+                    ? AsCaller(() => hub.GetMeshNode(path, Left())).Take(1).Select(_ => true)
+                    : Observable.Return(false));
+
+            // One budget for the whole press, however many asks it takes.
+            TimeSpan Left() => total - elapsed.Elapsed is var left && left > TimeSpan.Zero ? left : TimeSpan.Zero;
+
+            // A refusal arrives under whatever identity its delivery carries, so every step after it is
+            // issued as the person who pressed: the CALL too, because Observe posts when it is called.
+            IObservable<T> AsCaller<T>(Func<IObservable<T>> step) => Observable.Create<T>(observer =>
+            {
+                using (caller is null ? null : access?.SwitchAccessContext(caller))
+                    return step().Subscribe(observer);
+            });
+        });
 }
