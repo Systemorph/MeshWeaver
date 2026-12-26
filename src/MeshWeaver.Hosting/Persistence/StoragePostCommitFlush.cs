@@ -121,6 +121,14 @@ internal sealed class StoragePostCommitFlush(IMessageHub hub) : IPostCommitFlush
                         resolved = true;
                         flushed?.Release(node.Path, node.Version);
                     }
+                },
+                // The store has this write's answer: no. The owner's memory stays ahead of it, so the
+                // next writer that finds nothing to change must not be told "saved" (#10282). A deleted
+                // node is the exception: its memory is going away, and the note would outlive it.
+                ex =>
+                {
+                    if (ex is not NodeDeletedUpdateRefusedException)
+                        flushed?.NoteRefused(node.Path, node.Version);
                 })
             // 🚨 THE CLAIM MUST ALWAYS BE ANSWERED. Finally runs on completion, on error AND on
             // UNSUBSCRIPTION — the last of which is the one an OnError/OnCompleted pair misses: if
@@ -140,6 +148,11 @@ internal sealed class StoragePostCommitFlush(IMessageHub hub) : IPostCommitFlush
             .Select(_ => true)
             .DefaultIfEmpty(true);
     }
+
+    /// <inheritdoc />
+    public bool WasRefused(object live)
+        => live is MeshNode node
+           && hub.ServiceProvider.GetService<PostCommitFlushRegistry>()?.WasRefused(node.Path) == true;
 
     // Feed-only publish for a write path that persists by SOME OTHER route and so must not call
     // Flush (that would double-write) while still needing the Updated event that evicts the

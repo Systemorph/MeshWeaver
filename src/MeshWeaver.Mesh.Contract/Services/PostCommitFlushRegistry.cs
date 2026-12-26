@@ -98,6 +98,9 @@ public sealed class PostCommitFlushRegistry
     private readonly ConcurrentDictionary<string, Entry> highWater =
         new(StringComparer.OrdinalIgnoreCase);
 
+    // Paths whose last write the store refused, with nothing stored since — see NoteRefused.
+    private readonly ConcurrentDictionary<string, byte> refused = new(StringComparer.OrdinalIgnoreCase);
+
     // UtcTicks of the last opportunistic prune sweep — gates the O(n) sweep to at most once per TTL
     // so a write burst stays amortised O(1) while the map stays bounded even for paths that are
     // never read back (HighWater only prunes the key it looks up).
@@ -153,8 +156,45 @@ public sealed class PostCommitFlushRegistry
             resolved = current.Pending;
             return new Entry(Math.Max(current.Version, version), now, null);
         });
+        ClearRefused(path);
         Resolve(resolved, persisted: true);
         PruneExpired(now);
+    }
+
+    /// <summary>
+    /// Notes that the store REFUSED the last write of <paramref name="path"/> (MeshWeaver#10282). The owner
+    /// keeps the refused state in memory and every mirror carries it, so a writer that asks for the same
+    /// state again finds nothing to change — and used to be answered with a success for a write no store
+    /// ever took. While the note stands, "nothing to change" is no success: the write goes to the store
+    /// again, and the store's answer is the writer's answer.
+    ///
+    /// <para>Noted on both sides, because they may be different processes: by the owner's flush when it
+    /// faults, and by the writer when the owner answers with that fault. Taken back by the next write the
+    /// store takes (<see cref="Record"/>, or the owner's success at the writer) and by
+    /// <see cref="Forget"/>. It never expires — an expired note would be the false success again — so it
+    /// costs one entry per path that was refused and never stored since.</para>
+    /// </summary>
+    /// <param name="path">The node path.</param>
+    /// <param name="version">The refused version, when known: a refusal of a version at or below one
+    /// already stored is an overtaken write and is not noted.</param>
+    public void NoteRefused(string? path, long version = long.MaxValue)
+    {
+        if (string.IsNullOrEmpty(path)
+            || (highWater.TryGetValue(path, out var entry) && entry.Pending is null && entry.Version >= version))
+            return;
+        refused[path] = 0;
+    }
+
+    /// <summary>Whether <see cref="NoteRefused"/> stands for <paramref name="path"/>.</summary>
+    /// <param name="path">The node path.</param>
+    public bool WasRefused(string? path) => !string.IsNullOrEmpty(path) && refused.ContainsKey(path);
+
+    /// <summary>Takes the note of <see cref="NoteRefused"/> back: a write of the path was accepted.</summary>
+    /// <param name="path">The node path.</param>
+    public void ClearRefused(string? path)
+    {
+        if (!string.IsNullOrEmpty(path))
+            refused.TryRemove(path, out _);
     }
 
     /// <summary>
@@ -254,6 +294,7 @@ public sealed class PostCommitFlushRegistry
     {
         if (string.IsNullOrEmpty(path))
             return;
+        ClearRefused(path);
         if (highWater.TryRemove(path, out var entry))
             Resolve(entry.Pending, persisted: false);
     }
