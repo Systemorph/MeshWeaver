@@ -564,6 +564,36 @@ class FetchDeployedPluginSetTest(unittest.TestCase):
         self.assertIn("run 102 rejected", proc.stdout)
         self.assertIn("deployed plugin set: main-cd run 101", proc.stdout)
 
+    def test_a_run_listed_on_two_pages_is_read_and_counted_once(self):
+        # #10244: an artifact uploaded between two page requests pushes the last row of one page onto
+        # the next.
+        routes = routes_for(101, 102, overrides={f"/repos/{REPO}/actions/runs/{rid}/jobs": ok({"jobs": [
+            {"name": "Promote: the set", "conclusion": "failure"}]}) for rid in (101, 102)})
+        for page, rids in ((1, (102, 101)), (2, (101,))):
+            routes[f"/repos/{REPO}/actions/artifacts?name={FULL_SET}&page={page}"] = ok(
+                {**listing(*rids)[2], "total_count": 3})
+        out = self._rejected(routes)
+        self.assertEqual(out.count("run 101 rejected"), 1, out)
+        self.assertIn(f"{FULL_SET}: 3 of 3 artifact(s) read, 2 unexpired from line 'main'", out)
+
+    def test_a_404_listing_is_an_empty_answer_not_no_verdict(self):
+        # #10244: 404 is the one refusal that means "absent"; every other one still stops red.
+        routes = routes_for(101)
+        for name in (FULL_SET, refresh_set("main"), f"module-bundle-{MODULES[0]}"):
+            routes[f"/repos/{REPO}/actions/artifacts?name={name}"] = not_found()
+        out = self._rejected(routes)
+        self.assertIn(f"{FULL_SET}: GitHub answered 404 for the listing (page 1)", out)
+        self.assertNotIn("NO VERDICT", out)
+
+    def test_a_404_on_a_later_page_keeps_the_rows_already_read(self):
+        routes = routes_for(101)
+        base = f"/repos/{REPO}/actions/artifacts?name={FULL_SET}"
+        routes[f"{base}&page=1"] = ok({**listing(101)[2], "total_count": 500})
+        routes[f"{base}&page=2"] = not_found()
+        proc, _, _ = run_fetch(routes)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("deployed plugin set: main-cd run 101", proc.stdout)
+
     def test_a_page_with_nothing_unexpired_ends_the_read(self):
         # Newest first, so everything after such a page has expired too.
         routes = routes_for(101)
