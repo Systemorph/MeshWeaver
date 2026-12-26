@@ -13,12 +13,13 @@ before the next listing failed outright. Over the forty CD runs around them ever
 took 48 to 112 s. The very same listing answered a minute later in another run.
 
 So an attempt that has not answered within AZ_READ_SECONDS (180) is ended and asked again, at most
-AZ_READ_ATTEMPTS (3) times. An answer is passed on unchanged: stdout only from the attempt that
+AZ_READ_ATTEMPTS (2) times: 370 s for a listing that never answers, inside every caller's job limit. An answer is passed on unchanged: stdout only from the attempt that
 succeeded, the CLI's exit code when none did (124 for "no answer in time"). The caller decides what
 no answer means; nothing here turns one into a success. Exit 3 is the CLI's "not found", which IS an
 answer, and is never asked again.
 
-READS ONLY: a write that did not answer may still have happened.
+READS ONLY, and only the ones named in READS: a write that did not answer may still have happened, and
+asking again would do it twice. Anything else is refused before the CLI is started.
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ import time
 
 NOT_FOUND = 3
 NO_ANSWER = 124
+READS = (["acr", "repository", "show-tags"], ["acr", "repository", "show"], ["acr", "manifest", "list-metadata"])
 
 
 def _attempt(args: list[str], seconds: float) -> tuple[int, bytes]:
@@ -52,8 +54,10 @@ def _attempt(args: list[str], seconds: float) -> tuple[int, bytes]:
 
 def read(args: list[str]) -> tuple[int, bytes]:
     """(exit code, stdout) of the first attempt that answered, else the last one's code and no output."""
+    if args[:3] not in READS:
+        raise ValueError(f"az_read.py asks again, so it takes only {', '.join(' '.join(r) for r in READS)} - not: az {' '.join(args[:3])}")
     seconds = float(os.environ.get("AZ_READ_SECONDS", "180"))
-    attempts = int(os.environ.get("AZ_READ_ATTEMPTS", "3"))
+    attempts = int(os.environ.get("AZ_READ_ATTEMPTS", "2"))
     wait = float(os.environ.get("AZ_READ_WAIT", "10"))
     code = NO_ANSWER
     for left in range(attempts - 1, -1, -1):
@@ -91,9 +95,9 @@ def self_test() -> int:
         for name, plan, want, calls in (
             ("an answer is passed on", "ok", (0, b"[1]\n"), 1),
             ("a read that does not answer is ended and asked again", "hang ok", (0, b"[1]\n"), 2),
-            ("a refused read is asked again, without its partial output", "err err ok", (0, b"[1]\n"), 3),
-            ("three without an answer is a failure with no output", "hang hang hang", (NO_ANSWER, b""), 3),
-            ("the CLI's own exit code is kept", "err err err", (1, b""), 3),
+            ("a refused read is asked again, without its partial output", "err ok", (0, b"[1]\n"), 2),
+            ("two without an answer is a failure with no output", "hang hang ok", (NO_ANSWER, b""), 2),
+            ("the CLI's own exit code is kept", "err err ok", (1, b""), 2),
             ("'not found' is an answer, asked once", "missing ok", (NOT_FOUND, b""), 1),
         ):
             count = os.path.join(tmp, "count")
@@ -103,7 +107,7 @@ def self_test() -> int:
                    "AZ_READ_SECONDS": "1", "AZ_READ_WAIT": "0"}
             env.pop("AZ_READ_ATTEMPTS", None)
             started = time.monotonic()
-            done = subprocess.run([sys.executable, os.path.abspath(__file__), "acr", "x"], env=env,
+            done = subprocess.run([sys.executable, os.path.abspath(__file__), "acr", "repository", "show-tags"], env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
             took = time.monotonic() - started
             with open(count, encoding="utf-8") as handle:
@@ -112,6 +116,14 @@ def self_test() -> int:
             failed += not good
             print(f"{'✓' if good else '✗'} {name}"
                   + ("" if good else f": got {done.returncode}, {done.stdout!r}, {asked} call(s), {took:.0f} s"))
+    for command in ("acr import", "acr repository delete", "acr repository untag", "acr repository update", "acr manifest delete"):
+        try:
+            read(command.split() + ["-n", "x"])
+            refused = False
+        except ValueError:
+            refused = True
+        failed += not refused
+        print(f"{'✓' if refused else '✗'} a write is refused, never repeated: az {command}")
     print(f"\n{'✗ ' + str(failed) + ' case(s) failed' if failed else '✓ all self-test cases passed'}")
     return 1 if failed else 0
 
@@ -122,7 +134,11 @@ def main() -> int:
     if not sys.argv[1:]:
         print("::error::az_read.py needs the az arguments of one read", file=sys.stderr)
         return 2
-    code, output = read(sys.argv[1:])
+    try:
+        code, output = read(sys.argv[1:])
+    except ValueError as error:
+        print(f"::error::{error}", file=sys.stderr)
+        return 2
     sys.stdout.buffer.write(output)
     return code
 

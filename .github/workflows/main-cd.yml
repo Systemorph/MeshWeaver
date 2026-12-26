@@ -1289,6 +1289,7 @@ jobs:
               fi
             else
               unreadable="$unreadable $repo"
+              break   # the answer is `true` whatever the others say; each lost read costs minutes
             fi
           done
           if [ -n "$unreadable" ]; then
@@ -6057,7 +6058,8 @@ jobs:
           # looks for the images later, so a gate ended in between left `reason`, `sha` and `green`
           # behind and no answer about the images. Read as an answer, that said "INCOMPLETE image set …
           # Delivery is stuck" of a commit whose complete set another run had just published, and on a
-          # push it ended green. RED on every path, and it claims only what is known.
+          # push it ended green. RED, and it claims only what is known. Not reached by an overtaken
+          # delivery (above): there the fresh run is already dispatched, whatever the gate did next.
           if [ "$GATE_RESULT" != "success" ]; then
             echo "::error::the delivery gate ended '$GATE_RESULT' for $LINE \`$SHORT\` before it could say whether that commit is delivered. This run published nothing and does NOT establish whether its image set exists. Read the step the gate was ended in: a registry or network read that did not answer is the usual cause. The next run asks again."
             exit 1
