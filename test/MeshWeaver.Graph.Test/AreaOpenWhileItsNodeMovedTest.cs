@@ -2,7 +2,6 @@ using System;
 using System.Reactive.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
-using Json.Pointer;
 using MeshWeaver.Data;
 using MeshWeaver.Fixture;
 using MeshWeaver.Graph.Configuration;
@@ -67,11 +66,10 @@ public class AreaOpenWhileItsNodeMovedTest(ITestOutputHelper output) : MonolithM
     private IObservable<(UiControl Control, string Frame)> Open(string path, string area = FormArea) => Observable.Defer(() =>
         {
             var client = GetClient();
-            var pointer = JsonPointer.Parse(LayoutAreaReference.GetControlPointer(area));
             return client.GetWorkspace()
                 .GetRemoteStream<JsonElement, LayoutAreaReference>(new Address(path), new LayoutAreaReference(area))
                 // Both halves come from ONE frame, so the text always belongs to the control beside it.
-                .SelectMany(change => pointer.Evaluate(change.Value)?.Deserialize<UiControl>(client.JsonSerializerOptions) is { } control
+                .SelectMany(change => ControlIn(change.Value, area, client.JsonSerializerOptions) is { } control
                     ? Observable.Return((Control: control, Frame: change.Value.GetRawText()))
                     : Observable.Empty<(UiControl Control, string Frame)>());
         })
@@ -79,6 +77,13 @@ public class AreaOpenWhileItsNodeMovedTest(ITestOutputHelper output) : MonolithM
             AreaErrorClassifier.IsNodeGoneNotFound(error) || AreaErrorClassifier.ShouldRetryArea(error)
                 ? Observable.Timer(TimeSpan.FromMilliseconds(200))
                 : Observable.Throw<long>(error)));
+
+    /// <summary>The control a frame holds for <paramref name="area"/>, or null while it holds none.</summary>
+    private static UiControl? ControlIn(JsonElement frame, string area, JsonSerializerOptions options) =>
+        frame.TryGetProperty(LayoutAreaReference.Areas, out var areas)
+        && areas.TryGetProperty(JsonSerializer.Serialize(area), out var control)
+            ? control.Deserialize<UiControl>(options)
+            : null;
 
     /// <summary>The control is <paramref name="target"/>'s form area.</summary>
     private static bool Mounts(UiControl control, string target) =>
