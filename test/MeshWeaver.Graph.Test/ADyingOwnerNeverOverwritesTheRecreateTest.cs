@@ -255,6 +255,63 @@ public class ADyingOwnerNeverOverwritesTheRecreateTest(ITestOutputHelper output)
             .Should().Within(TestTimeouts.Convergence).Emit("control: a save of the live node still lands", cancellationToken: ct);
     }
 
+    /// <summary>
+    /// 🚨 A row written before stores kept a creation date has none, and never gets one. When such a node is
+    /// deleted, the dated node created in its place is adopted, whatever its version: at the version the
+    /// owner held it was skipped as the owner's own echo, and below it the adoption was refused while the
+    /// deletion flag was cleared over the deleted node.
+    /// </summary>
+    [Theory(Timeout = 180_000)]
+    [InlineData(1)]
+    [InlineData(5)]
+    public async Task ARecreateOfAnUndatedNode_IsAdopted_AndTheDeletedNodeStaysGone(long heldVersion)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var storage = Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>();
+        var id = $"undated-{Guid.NewGuid().ToString("N")[..8]}";
+        await storage.Write(new MeshNode(id, TestPartition)
+                { Name = "original", NodeType = "Markdown", Version = heldVersion, State = MeshNodeState.Active,
+                    LastModified = MeshNode.StorageStableNow().AddMinutes(-1) },
+                Mesh.JsonSerializerOptions)
+            .Should().Within(TestTimeouts.Convergence).Emit("an old row without a date", cancellationToken: ct);
+        await Mesh.GetWorkspace().GetMeshNodeStream($"{TestPartition}/{id}").Where(n => n is not null)
+            .Should().Within(TestTimeouts.Convergence).Emit("the node is readable", cancellationToken: ct);
+        var owner = Mesh.GetHostedHub(new Address($"{TestPartition}/{id}"), HostedHubCreation.Never);
+        Assert.NotNull(owner);
+        var ownStream = owner.GetWorkspace().GetMeshNodeStream();
+        var held = await ownStream.OfType<MeshNode>()
+            .Should().Within(TestTimeouts.Convergence).Emit("the owner holds the node", cancellationToken: ct);
+        held.CreatedDate.Should().Be(default(DateTimeOffset), "the premise: the node has no creation date");
+        held.Version.Should().Be(heldVersion, "the premise: the owner holds the stored version");
+
+        // Control: while the node is not deleted, a dated row at or below the held version is its own echo.
+        var echo = held with { Name = "echo", CreatedDate = MeshNode.StorageStableNow() };
+        MeshDataSourceExtensions.IsSelfWriteEcho(echo, held, heldNodeDeleted: false).Should().BeTrue();
+        (await ownStream.AdoptPersisted(echo)
+                .Should().Within(TestTimeouts.Convergence).Emit("the adoption answers", cancellationToken: ct))
+            .Name.Should().Be("original", "a missing date alone does not make the held node another one");
+
+        await storage.Delete(held.Path)
+            .Should().Within(TestTimeouts.Convergence).Emit("the row is deleted", cancellationToken: ct);
+        await storage.Write(held with { Name = "recreated", Version = 1, CreatedDate = MeshNode.StorageStableNow() },
+                Mesh.JsonSerializerOptions)
+            .Should().Within(TestTimeouts.Convergence).Emit("the path is created again", cancellationToken: ct);
+
+        await ownStream.Where(n => n?.Name == "recreated")
+            .Should().Within(TestTimeouts.Convergence).Emit("the owner adopts the recreate", cancellationToken: ct);
+        var cache = owner.ServiceProvider.GetRequiredService<MeshDataSourceExtensions.OwnNodeCache>();
+        await Observable.Interval(TimeSpan.FromMilliseconds(10)).StartWith(0L).Where(_ => !cache.IsDeleted)
+            .Should().Within(TestTimeouts.Convergence).Emit("the deletion flag is cleared", cancellationToken: ct);
+
+        owner.Post(new SaveMeshNodeRequest(held with { Version = 5 }));
+        await StaysRecreated(storage, owner, held, ct);
+
+        // Control: only a state known to be older is dropped; one that carries neither date is unknown.
+        cache.IsOfDeletedNode(held).Should().BeTrue();
+        cache.IsOfDeletedNode(held with { LastModified = default }).Should().BeFalse();
+        cache.IsOfDeletedNode(held with { LastModified = DateTimeOffset.UtcNow }).Should().BeFalse();
+    }
+
     private async Task<(IMessageHub Owner, MeshNode Held)> OwnedNode(string prefix, CancellationToken ct)
     {
         var id = $"{prefix}-{Guid.NewGuid().ToString("N")[..8]}";
