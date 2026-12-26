@@ -462,22 +462,37 @@ public static class PendingWriteRecovery
                     return write.Writer is { } writer ? o.WithAccessContext(writer) : o;
                 }))
             .Take(1)
-            .Select(delivery => delivery.Message switch
+            .Select<IMessageDelivery<CreateNodeResponse>, (PendingWriteOutcome Outcome, bool? Judged)>(delivery => delivery.Message switch
             {
-                { Success: true } => new PendingWriteOutcome(write, PendingWriteVerdict.Landed, null),
+                { Success: true } => (new PendingWriteOutcome(write, PendingWriteVerdict.Landed, null), false),
                 { RejectionReason: NodeCreationRejectionReason.NodeAlreadyExists } response =>
-                    new PendingWriteOutcome(write, PendingWriteVerdict.AlreadyPresent, response.Error),
-                var response => new PendingWriteOutcome(write, PendingWriteVerdict.Dropped,
-                    $"{response.RejectionReason}: {response.Error}"),
+                    (new PendingWriteOutcome(write, PendingWriteVerdict.AlreadyPresent, response.Error), false),
+                var response => (new PendingWriteOutcome(write, PendingWriteVerdict.Dropped,
+                    $"{response.RejectionReason}: {response.Error}"), IsJudgement(response.RejectionReason)),
             })
             .Catch((Exception ex) => Observable.Return(
-                new PendingWriteOutcome(write, PendingWriteVerdict.Dropped, $"{ex.GetType().Name}: {ex.Message}")))
+                (new PendingWriteOutcome(write, PendingWriteVerdict.Dropped, $"{ex.GetType().Name}: {ex.Message}"),
+                    IsJudgement(ex))))
             // 🚨 The row that refused the re-issue may be the FIRST attempt itself, stored although its
             // answer was lost (#9926). The re-issue is asked first on purpose: it is an insert, so the
             // store decides it only after an earlier insert of the same key has committed or gone.
-            .SelectMany(outcome => outcome.Verdict == PendingWriteVerdict.Landed || write.AttemptStamps.IsEmpty
-                ? Observable.Return(outcome)
+            .SelectMany(((PendingWriteOutcome Outcome, bool? Judged) answer) => answer.Outcome.Verdict == PendingWriteVerdict.Landed || write.AttemptStamps.IsEmpty
+                ? Observable.Return(answer.Outcome)
                 : MeshExtensions.CompleteStoredCreate(
-                    meshHub.NodeOperationIssuingHub(), outcome, meshHub.RequestBudgetElapsed()));
+                    meshHub.NodeOperationIssuingHub(), answer.Outcome, answer.Judged, meshHub.RequestBudgetElapsed()));
     }
+
+    /// <summary>Whether a refusal judged the create; <c>null</c> when the reason does not say.</summary>
+    private static bool? IsJudgement(NodeCreationRejectionReason? reason) => reason switch
+    {
+        NodeCreationRejectionReason.ValidationFailed or NodeCreationRejectionReason.InvalidNodeType
+            or NodeCreationRejectionReason.InvalidPath => true,
+        NodeCreationRejectionReason.Unavailable => false,
+        _ => null,
+    };
+
+    private static bool? IsJudgement(Exception fault) =>
+        fault is DeliveryFailureException { Failure.ErrorType: ErrorType.Unauthorized or ErrorType.Forbidden } ? true
+        : fault is TimeoutException || StoreReachability.IsStoreUnreachable(fault) ? false
+        : null;
 }

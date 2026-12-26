@@ -1132,24 +1132,27 @@ public static class MeshExtensions
     /// <param name="fault">What the store answered.</param>
     /// <param name="logger">The create's logger.</param>
     /// <param name="answer">Answers the caller. Runs once, after EVERY record is in the ledger (and in
-    /// its journal, when there is one): a caller that retries at once must find all of them.</param>
+    /// its journal, when there is one): a caller that retries at once must find all of them. Told
+    /// <c>false</c> when a node could not be recorded: nothing settles that one, so the answer must not
+    /// promise it.</param>
     private static void RecordUnansweredBatch(
         IMessageHub hub, ImmutableList<MeshNode> requested, ImmutableList<MeshNode> attempted,
         ImmutableList<PendingWrite> superseded, string? createdBy, AccessContext? writer, Exception fault, ILogger logger,
-        Action answer)
+        Action<bool> answer)
     {
         if (hub.ServiceProvider.GetService<PendingWriteLedger>() is not { } ledger)
         {
             logger.LogWarning(
                 "[CreateNodes] no PendingWriteLedger on this host, so nothing settles the {Count} node(s) whose write "
                 + "lost its answer — read them before retrying", attempted.Count);
-            answer();
+            answer(false);
             return;
         }
         var asSent = requested.ToDictionary(n => n.Path, StringComparer.Ordinal);
         var earlier = superseded.ToLookup(w => w.Path, StringComparer.OrdinalIgnoreCase);
         var batch = Guid.NewGuid().ToString("N");
         var refusedAt = DateTimeOffset.UtcNow;
+        var allRecorded = true;
         attempted
             .Select((node, position) =>
             {
@@ -1169,6 +1172,7 @@ public static class MeshExtensions
                     hub.JsonSerializerOptions)
                     .Catch<System.Reactive.Unit, Exception>(recordFault =>
                     {
+                        allRecorded = false;
                         logger.LogError(recordFault,
                             "[CreateNodes] {Path}: the node whose write lost its answer could NOT be recorded, so nothing "
                             + "settles it — read it before retrying", node.Path);
@@ -1181,9 +1185,9 @@ public static class MeshExtensions
                 ex =>
                 {
                     logger.LogError(ex, "[CreateNodes] recording a batch whose write lost its answer failed");
-                    answer();
+                    answer(false);
                 },
-                answer);
+                () => answer(allRecorded));
     }
 
     /// <summary>
@@ -1197,14 +1201,21 @@ public static class MeshExtensions
     ///
     /// <para>Steps that have not finished within the request budget are reported, not waited for: a
     /// re-issued create has the same bound on the same steps, and without it one step that never ends
-    /// would hold the recovery and every later request for the path. They are not cancelled.</para>
+    /// would hold the recovery and every later request for the path. They are not cancelled, and the row
+    /// is then reported as kept, so a step that fails later is logged and removes nothing.</para>
+    ///
+    /// <para>🚨 A JUDGED refusal is never bypassed: when the re-issue was refused by a check or a
+    /// permission, the steps do not run, and the unfinished row is removed while it is unedited.</para>
     /// </summary>
     /// <param name="hub">The hub the steps are issued from — never the router.</param>
     /// <param name="refused">The outcome of the re-issue.</param>
+    /// <param name="judged">Whether the re-issue was refused by a judgement (<c>true</c>), or by nothing
+    /// that judged it (<c>false</c>: the path is taken, or the store is away); <c>null</c> when that
+    /// cannot be told, and then a stored row is reported and not touched.</param>
     /// <param name="budgetElapsed">Ticks once the request budget is spent
     /// (<see cref="MessageHubExtensions.RequestBudgetElapsed"/>).</param>
     internal static IObservable<PendingWriteOutcome> CompleteStoredCreate(
-        IMessageHub hub, PendingWriteOutcome refused, IObservable<System.Reactive.Unit> budgetElapsed)
+        IMessageHub hub, PendingWriteOutcome refused, bool? judged, IObservable<System.Reactive.Unit> budgetElapsed)
     {
         var write = refused.Write;
         return Observable.Defer(() =>
@@ -1212,7 +1223,11 @@ public static class MeshExtensions
             var logger = hub.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("MeshWeaver.Mesh.CreateNodes");
             if (hub.ServiceProvider.GetService<IStorageAdapter>() is not { } persistence)
                 return Observable.Return(refused);
+            // The version the batch stamps on what it writes (HandleCreateNodesRequest, phase 5).
             var writtenVersion = write.Node.Version > 0 ? write.Node.Version : 1;
+            IObservable<string> RemoveUnedited(MeshNode stored) => stored.Version == writtenVersion
+                ? CompensateFailedCreate(hub, stored, "create", logger).Select(rollback => rollback.Message)
+                : Observable.Return("It was edited since, so it was kept without its post-creation steps.");
             return persistence.Read(write.Path, hub.JsonSerializerOptions)
                 .Take(1)
                 .DefaultIfEmpty(null)
@@ -1220,28 +1235,53 @@ public static class MeshExtensions
                 {
                     if (stored is null || !write.AttemptStamps.Contains(stored.CreatedDate))
                         return Observable.Return(refused);
+                    if (judged is null)
+                        return Observable.Return(refused with
+                        {
+                            Detail = $"{refused.Detail} The first attempt had been stored; it is kept, and its "
+                                     + "post-creation steps did not run.",
+                        });
+                    if (judged is true)
+                        return RemoveUnedited(stored).Select(removal => refused with
+                        {
+                            Detail = $"{refused.Detail} The first attempt had been stored without its post-creation steps. {removal}",
+                        });
+                    // Who decides about the row: 0 nobody yet, 1 the steps, 2 the elapsed budget. The two
+                    // race, and only one of them may tell the caller what became of the row.
+                    var decidedBy = 0;
                     var steps = hub.ServiceProvider.GetService<AccessService>()
                         .RunAs(write.Writer, () => RunPostCreationHandlersObs(hub, stored, write.CreatedBy, logger))
                         .IgnoreElements()
                         .Select(_ => refused)
-                        .Concat(Observable.Return(refused with
+                        .Concat(Observable.Defer(() =>
+                        {
+                            Interlocked.CompareExchange(ref decidedBy, 1, 0);
+                            return Observable.Return(refused with
                         {
                             Verdict = PendingWriteVerdict.Completed,
                             Detail = "the first attempt had been stored; its post-creation steps ran now",
+                            });
                         }))
                         .Catch<PendingWriteOutcome, Exception>(ex =>
-                            (stored.Version == writtenVersion
-                                ? CompensateFailedCreate(hub, stored, "create", logger).Select(rollback => rollback.Message)
-                                : Observable.Return("It was edited since, so it was kept without that step."))
-                            .Select(outcome => refused with
+                        {
+                            if (Interlocked.CompareExchange(ref decidedBy, 1, 0) == 2)
+                            {
+                                logger.LogError(ex,
+                                    "[PendingWrite] a post-creation step of {Path} failed after its request budget. The row was "
+                                    + "already reported as kept, so it stays, without that step", write.Path);
+                                return Observable.Empty<PendingWriteOutcome>();
+                            }
+                            return RemoveUnedited(stored).Select(removal => refused with
                             {
                                 Verdict = PendingWriteVerdict.Dropped,
-                                Detail = $"the first attempt had been stored, but a post-creation step failed: {ex.Message} {outcome}",
-                            }))
+                                Detail = $"the first attempt had been stored, but a post-creation step failed: {ex.Message} {removal}",
+                            });
+                        })
                         // Released with the hub, not with the subscriber: giving up the WAIT must not cut
                         // a slow step off half-way.
                         .Replay(1).AutoConnectOwnedBy(hub, nameof(CompleteStoredCreate));
                     return budgetElapsed
+                        .Where(_ => Interlocked.CompareExchange(ref decidedBy, 2, 0) == 0)
                         .Select(_ => refused with
                         {
                             Verdict = PendingWriteVerdict.Dropped,
@@ -3083,6 +3123,11 @@ public static class MeshExtensions
                 },
                 ex =>
                 {
+                    // Not Unavailable: that says "send the same request again", and a retry would skip
+                    // a row that was stored late, whose post-creation steps then never run.
+                    void PostUnsettled() => PostFail(
+                        StoreReachability.BulkCreationOutcomeUnknown(nodes.Count), NodeCreationRejectionReason.Unknown);
+
                     void ReportError()
                     {
                         if (written.Count > 0)
@@ -3134,8 +3179,14 @@ public static class MeshExtensions
                             else
                                 RecordUnansweredBatch(hub, nodes, attempted, superseded, capturedBy,
                                     request.AccessContext, ex, logger,
-                                    () => PostFail(StoreReachability.BulkCreationMayHavePartiallyLanded(nodes.Count),
-                                        NodeCreationRejectionReason.Unavailable));
+                                    recorded =>
+                                    {
+                                        if (recorded)
+                                            PostFail(StoreReachability.BulkCreationMayHavePartiallyLanded(nodes.Count),
+                                                NodeCreationRejectionReason.Unavailable);
+                                        else
+                                            PostUnsettled();
+                                    });
                         }
                         else if (ex is InvalidOperationException)
                         {
@@ -3211,7 +3262,13 @@ public static class MeshExtensions
                                             : NodeCreationRejectionReason.Unknown);
                                     if (unreachable)
                                         RecordUnansweredBatch(hub, nodes, attempted, superseded, capturedBy,
-                                            request.AccessContext, ex, logger, Report);
+                                            request.AccessContext, ex, logger, recorded =>
+                                            {
+                                                if (recorded || !rollback.NothingRemains)
+                                                    Report();
+                                                else
+                                                    PostUnsettled();
+                                            });
                                     else
                                         Report();
                                 },

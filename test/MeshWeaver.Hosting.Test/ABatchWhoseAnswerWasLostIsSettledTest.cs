@@ -6,11 +6,13 @@ using System.IO;
 using System.Linq;
 using System.Reactive;
 using System.Reactive.Linq;
+using System.Reactive.Subjects;
 using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
+using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using MeshWeaver.Testing.FaultInjection;
@@ -34,14 +36,15 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
 
     private readonly ConcurrentQueue<string> handlerRan = new();
     private readonly ManualTimeProvider clock = new();
-    private volatile bool stepsNeverEnd;
+    private volatile Subject<Unit>? step;
+    private Func<string, IObservable<bool>> refuses = _ => Observable.Return(false);
 
     /// <summary>The ledger's journal directory; none keeps the records for the process only.</summary>
     protected virtual string? Journal => null;
 
-    private FaultInjectingStorageAdapter Storage => Mesh.ServiceProvider.GetRequiredService<FaultInjectingStorageAdapter>();
+    private protected FaultInjectingStorageAdapter Storage => Mesh.ServiceProvider.GetRequiredService<FaultInjectingStorageAdapter>();
 
-    private PendingWriteLedger Ledger => Mesh.ServiceProvider.GetRequiredService<PendingWriteLedger>();
+    private protected PendingWriteLedger Ledger => Mesh.ServiceProvider.GetRequiredService<PendingWriteLedger>();
 
     /// <summary>The injector goes in BEFORE the base adds in-memory persistence.</summary>
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
@@ -50,10 +53,11 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
                     Journal, sp.GetRequiredService<IoPoolRegistry>().Get(IoPoolNames.FileSystem)))))
             .ConfigureHub(c => c.WithTimeoutClock(clock))
             .ConfigureServices(services => services
-                .AddSingleton<INodePostCreationHandler>(new RecordingHandler(handlerRan.Enqueue, () => stepsNeverEnd)));
+                .AddSingleton<INodePostCreationHandler>(new RecordingHandler(handlerRan.Enqueue, () => step))
+                .AddSingleton<INodeValidator>(new Judge(path => refuses(path))));
 
     /// <summary>Records each node of these tests whose post-creation handlers ran.</summary>
-    private sealed class RecordingHandler(Action<string> record, Func<bool> neverEnds) : INodePostCreationHandler
+    private sealed class RecordingHandler(Action<string> record, Func<IObservable<Unit>?> step) : INodePostCreationHandler
     {
         public string NodeType => "Markdown";
 
@@ -62,11 +66,23 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
         public IObservable<Unit> Handle(MeshNode createdNode, string? createdBy)
         {
             record(createdNode.Path);
-            return neverEnds() ? Observable.Never<Unit>() : Observable.Return(Unit.Default);
+            return step() ?? Observable.Return(Unit.Default);
         }
+
+        public bool FailsCreateOnError => true;
     }
 
-    private static ImmutableList<MeshNode> NewBatch()
+    /// <summary>Refuses a create when the test says so.</summary>
+    private sealed class Judge(Func<string, IObservable<bool>> refuses) : INodeValidator
+    {
+        public IReadOnlyCollection<NodeOperation> SupportedOperations { get; } = [NodeOperation.Create];
+
+        public IObservable<NodeValidationResult> Validate(NodeValidationContext context) =>
+            refuses(context.Node.Path).Select(refused => refused
+                ? NodeValidationResult.Invalid("no longer allowed") : NodeValidationResult.Valid());
+    }
+
+    private protected static ImmutableList<MeshNode> NewBatch()
     {
         var suffix = Guid.NewGuid().ToString("N")[..8];
         return Enumerable.Range(0, 3)
@@ -79,7 +95,7 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
             .ToImmutableList();
     }
 
-    private Task<CreateNodesResponse> CreateBatch(ImmutableList<MeshNode> batch, CancellationToken ct) =>
+    private protected Task<CreateNodesResponse> CreateBatch(ImmutableList<MeshNode> batch, CancellationToken ct) =>
         Mesh.ServiceProvider.GetRequiredService<AccessService>()
             .RunAs(new AccessContext { ObjectId = Writer, Name = "Lost Batch Writer" },
                 () => ObserveNodeOperation(new CreateNodesRequest(batch) { CreatedBy = Writer }))
@@ -232,19 +248,20 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
     /// of the batch, and a later request for the same path is answered instead of waiting for the step.
     /// </summary>
     [Fact(Timeout = 120_000)]
-    public async Task AStepThatNeverEnds_HoldsNeitherTheRecoveryNorALaterRequest()
+    public async Task AStepThatOutlastsTheBudget_HoldsNothing_AndItsLateFailureRemovesNothing()
     {
         var ct = TestContext.Current.CancellationToken;
         var batch = NewBatch();
         using var lost = await AnsweredUnknown(batch, ct);
 
         var settled = Settled(batch, ct);
-        stepsNeverEnd = true;
+        var slow = new Subject<Unit>();
+        step = slow;
         lost.Release();
         TheStoreAnswersAgain();
         await Observable.Interval(TimeSpan.FromMilliseconds(20)).Where(_ => handlerRan.Contains(batch[0].Path)).Take(1)
             .Should().Within(TestTimeouts.Convergence).Emit("CONTROL: the late row's step is running", ct);
-        stepsNeverEnd = false; // the rest of the batch is ordinary
+        step = null; // the rest of the batch is ordinary
         var retry = CreateBatch(batch, ct);
         clock.Advance(TimeSpan.FromMinutes(2)); // the mesh's request budget, without waiting it out
 
@@ -253,7 +270,63 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
             PendingWriteVerdict.Dropped, PendingWriteVerdict.Landed, PendingWriteVerdict.Landed);
         outcomes[0].Detail.Should().Contain("did not finish", "the report names what is missing");
         (await retry).Success.Should().BeTrue("the later request is answered");
-        (await Stored(batch, ct)).Should().HaveCount(batch.Count, "a slow step is no reason to remove a stored node");
+        slow.HasObservers.Should().BeTrue("giving up the wait does not cancel the step");
+        slow.OnError(new InvalidOperationException("the step failed late"));
+        (await Stored(batch, ct)).Should().HaveCount(batch.Count, "the row was reported as kept, so it stays");
+    }
+
+    /// <summary>A post-creation step of a late row fails in time: the unfinished row is removed, as in any
+    /// create. That it is recognised as unedited pins the version the batch wrote.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AStepThatFails_RemovesTheUnfinishedRow()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var batch = NewBatch();
+        using var lost = await AnsweredUnknown(batch, ct);
+
+        var settled = Settled(batch, ct);
+        lost.Release();
+        var failing = new Subject<Unit>();
+        failing.OnError(new InvalidOperationException("the step failed"));
+        step = failing;
+        TheStoreAnswersAgain();
+        var outcomes = await settled;
+
+        outcomes[0].Verdict.Should().Be(PendingWriteVerdict.Dropped);
+        outcomes[0].Detail.Should().Contain("had been stored, but a post-creation step failed: the step failed");
+        handlerRan.Should().Contain(batch[0].Path, "CONTROL: the late row's step ran");
+        (await Stored(batch, ct)).Should().BeEmpty("no node stays without a step its type requires");
+    }
+
+    /// <summary>
+    /// The re-issue is REFUSED by a check, and the lost write lands just then. Its row must not get the
+    /// writer's post-creation steps past that judgement; the unfinished row goes.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ARowThatLandsBehindAJudgedRefusal_IsRemoved_NotCompleted()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var batch = NewBatch();
+        using var lost = await AnsweredUnknown(batch, ct);
+
+        var settled = Settled(batch, ct);
+        refuses = path => path != batch[0].Path
+            ? Observable.Return(false)
+            : Observable.Defer(() =>
+            {
+                lost.Release(); // after the re-issue read "absent", before it is refused
+                return Observable.Interval(TimeSpan.FromMilliseconds(20))
+                    .SelectMany(_ => Storage.Inner.Read(path, Mesh.JsonSerializerOptions))
+                    .Where(row => row is not null).Take(1).Select(_ => true);
+            });
+        TheStoreAnswersAgain();
+        var outcomes = await settled;
+
+        outcomes.Select(o => o.Verdict).Should().Equal(
+            PendingWriteVerdict.Dropped, PendingWriteVerdict.Landed, PendingWriteVerdict.Landed);
+        outcomes[0].Detail.Should().Contain("no longer allowed").And.Contain("had been stored");
+        handlerRan.Should().Equal(batch.Skip(1).Select(n => n.Path), "a refused create gets no post-creation step");
+        (await Stored(batch, ct)).Select(n => n.Path).Should().NotContain(batch[0].Path);
     }
 }
 
@@ -267,10 +340,32 @@ public class AJournalledBatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper o
     /// <inheritdoc />
     protected override string? Journal => directory;
 
+    /// <summary>The journal cannot be written, so nothing will settle the batch: the caller is told that,
+    /// and is not told that sending the request again is safe.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task ABatchThatCannotBeRecorded_IsAnsweredWithoutAPromise()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var batch = NewBatch();
+        using var lost = Storage.LoseWriteAnswer(batch[0].Path);
+        await File.WriteAllTextAsync(directory, "a file where the journal directory belongs", ct);
+
+        var answer = await CreateBatch(batch, ct);
+
+        lost.ArrivalCount.Should().Be(1, "CONTROL: the batch write really lost its answer");
+        Ledger.Pending.Should().BeEmpty("CONTROL: nothing could be recorded");
+        answer.Error.Should().Contain("Read the nodes before sending the request again");
+        answer.Error.Should().NotContain("The platform settles this");
+        answer.RejectionReason.Should().Be(NodeCreationRejectionReason.Unknown,
+            "Unavailable would tell the caller to send the same request again");
+    }
+
     /// <inheritdoc />
     public override async ValueTask DisposeAsync()
     {
         await base.DisposeAsync();
+        if (File.Exists(directory))
+            File.Delete(directory);
         if (Directory.Exists(directory))
             Directory.Delete(directory, recursive: true);
     }

@@ -102,8 +102,8 @@ public static class StoreReachability
     /// <summary>What happens to a write whose answer was lost (#9926), and what the caller may do.</summary>
     internal const string SettledLater =
         "The platform settles this once the store answers again: it creates each missing node and "
-        + "completes each stored one. Sending the same request again is safe: the node ids are the "
-        + "same, so nothing is duplicated.";
+        + "completes each stored one. A node it cannot settle is named in the log. Sending the same request "
+        + "again is safe: the node ids are the same, so nothing is duplicated.";
 
     // ── What a caller DOES with "retrying is meaningful" (#7072) ─────────────────────────────────
     //
@@ -380,6 +380,24 @@ public static class StoreReachability
         => LocalizableText.Keyed(
             DescribeNotAttempted($"Bulk creation of {count} node(s)"),
             BulkCreationNotAttemptedKey, ("count", count));
+
+    /// <summary>The catalog key for <see cref="BulkCreationOutcomeUnknown"/>.</summary>
+    public const string BulkCreationOutcomeUnknownKey = "activity.node.bulkCreate.storeOutcomeUnknown";
+
+    /// <summary>
+    /// The verdict for a BULK create that lost the store after its write had started, when nothing will
+    /// settle it: a node could not be recorded in the <see cref="PendingWriteLedger"/>. It promises
+    /// nothing, and does not call a retry safe (#10252).
+    /// </summary>
+    /// <param name="count">How many nodes the request carried.</param>
+    /// <returns>The keyed verdict.</returns>
+    public static LocalizableText BulkCreationOutcomeUnknown(int count)
+        => LocalizableText.Keyed(
+            $"Bulk creation of {count} node(s) has no known result: the data store became unreachable after the "
+            + "write had started, and the platform could not record the nodes to settle them later. Read the "
+            + "nodes before sending the request again: one that was stored is skipped by a retry, and its "
+            + "post-creation steps have not run.",
+            BulkCreationOutcomeUnknownKey, ("count", count));
 
     /// <summary>
     /// The verdict for a BULK create whose write had already started, carried with its catalog key.

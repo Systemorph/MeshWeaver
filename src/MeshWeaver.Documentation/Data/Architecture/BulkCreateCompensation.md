@@ -95,13 +95,20 @@ the other, in caller order:
 | no row | the write was never stored | `Landed`: created now, handlers included |
 | a row with this attempt's stamp | the write WAS stored | `Completed`: its handlers run now, on the row as it is |
 | any other row | another writer created it | `AlreadyPresent`: left alone |
+| a check or a permission that now refuses it, and a row with this attempt's stamp | the write landed late, but the create is no longer allowed | `Dropped`: no handler runs, and the unfinished row is removed while it is unedited |
 
 - **The re-issue comes before the read.** It is an insert, so PostgreSQL lets it wait for an earlier insert
   of the same key and decides it after that one has committed or gone. A read could look too early.
 - **The answer waits for the records.** The caller is answered once every node is in the ledger, and in the
   journal when one is configured, so an immediate retry finds all of them.
 - **No step is waited for without end.** Post-creation steps that do not finish within the request budget
-  are reported as `Dropped` and keep running; the row is kept.
+  are reported as `Dropped` and keep running; the row is kept. If such a step fails later, that is logged
+  and the row still stays: it was reported as kept.
+- **A step that fails in time removes the row again,** as in any create, but only while it is unedited: it
+  still has the version the batch wrote (1, or the version the caller carried).
+- **Without a record there is no promise.** When a node could not be recorded (no ledger on the host, or
+  a journal that cannot be written), the caller is told that nothing settles it and to read the nodes
+  first. The reason is then `Unknown`, not `Unavailable`, because a retry would skip a late row.
 - **The caller may send the same request again at once.** The new request first waits for a settlement
   that is already running for one of its paths. It then takes the open records over (`Superseded`) and gives
   back those it does not write, so a node's handlers run once, whoever settles it. The node ids are the
