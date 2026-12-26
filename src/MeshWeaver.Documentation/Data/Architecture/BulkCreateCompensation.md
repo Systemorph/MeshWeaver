@@ -136,7 +136,8 @@ the other, in caller order:
 
 **A batch is still many transactions.** Each node is one conditional insert, after the one before it was
 answered. The upsert batch used before cost the same: `MonotonicWriteGuardStorageAdapter` and
-`VersionWritingStorageAdapter` never overrode `WriteMany`, so it too reached PostgreSQL node by node. So at most ONE node of a batch has an unknown
+`VersionWritingStorageAdapter` wrap every registered store and never overrode `WriteMany`. The interface's
+default then writes node by node, so the store's own one-batch write was never reached from here. So at most ONE node of a batch has an unknown
 outcome: the ones before it are durable, and the ones after it were never sent.
 
 ## The stop is a FAULT, not a `Take(1)` — measured

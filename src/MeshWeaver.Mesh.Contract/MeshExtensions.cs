@@ -1935,7 +1935,7 @@ public static class MeshExtensions
                                 var enriched = newNode;
                                 writeStarted = true;
                                 // A carried or relocated date is the same on every attempt: it proves nothing.
-                                mintedStamp = newNode.CreatedDate == now ? now : null;
+                                mintedStamp = newNode.CreatedDate == now && MeshNode.StorageStable(node.CreatedDate) != now ? now : null;
                                 logger.LogDebug("[CreateNode] step=save-start path={Path} persistence={HasPersistence} adapter={Adapter}",
                                     enriched.Path, persistence != null, persistence?.GetType().Name);
                                 // Commit-then-publish: Created event fires inside the helper's

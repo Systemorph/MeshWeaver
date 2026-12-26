@@ -160,8 +160,11 @@ public sealed class PendingWriteLedger : IDisposable
         {
             // The same writer lost an earlier answer at this path (#9926): that attempt may be the one the
             // store commits, so its stamp stays with the record that replaces it, whatever became of this one.
-            if (pending.TryGetValue(write.Path, out var earlier) && earlier.CreatedBy == write.CreatedBy)
-                write = write with { AttemptStamps = earlier.AttemptStamps.Union(write.AttemptStamps).ToImmutableList() };
+            static PendingWrite KeepingStamps(PendingWrite? earlier, PendingWrite write) =>
+                earlier is not null && earlier.CreatedBy == write.CreatedBy
+                    ? write with { AttemptStamps = earlier.AttemptStamps.Union(write.AttemptStamps).ToImmutableList() }
+                    : write;
+            write = KeepingStamps(pending.GetValueOrDefault(write.Path), write);
             var persisted = JournalDirectory is { } directory
                 ? pool.InvokeBlocking(ct =>
                 {
@@ -178,7 +181,8 @@ public sealed class PendingWriteLedger : IDisposable
                 : Observable.Return(Unit.Default);
             return persisted.Do(_ =>
             {
-                ImmutableInterlocked.AddOrUpdate(ref pending, write.Path, write, (_, _) => write);
+                // Again, atomically: another record of the same writer may have come in since the read above.
+                ImmutableInterlocked.AddOrUpdate(ref pending, write.Path, write, (_, current) => KeepingStamps(current, write));
                 logger?.LogWarning(
                     "[PendingWrite] RECORDED {Path} by {Writer}: the store refused the create as unavailable; it is "
                     + "re-issued once, as the same writer, when the store answers again{Journal}",
