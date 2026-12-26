@@ -7180,6 +7180,36 @@ internal static class NodeTypeCompilationHelpers
                         hub is { IsDisposing: false, RunLevel: <= MessageHubRunLevel.Started }
                             ? workspace.GetMeshNodeStream()
                             : SettleHub().GetMeshNodeStream(hubPath);
+                    // The failure stamp over a given definition, and whether it is FINAL: one formed
+                    // under a source set the live one has moved past is re-driven (#4280, below).
+                    NodeTypeDefinition Failed(NodeTypeDefinition def, string? modulesHash) =>
+                        ApplyCompileFailure(def, outcome.Result, outcome.Error, resolvedActivityPath,
+                            modulesHash, hubPath, importRefusals);
+                    bool FailureIsSuperseded(NodeTypeDefinition def) =>
+                        !IsAvailabilityNonVerdict(outcome.Error)
+                        && NodeTypeCompileParkRegistry.SourcesMovedSince(
+                            outcome.Result?.CompiledSources, def.CurrentSourceVersions);
+                    // 🚨 #10268 — the process-local half for a FAILURE, for the reason given at
+                    // RecordUsableBuild above: the stamp below may be held until the bake passes, and
+                    // the bake is waiting for this very answer. So it cannot come out of the stamp's
+                    // own update: it is classified over the live record as it stands NOW. Sources that
+                    // move after this are the ordinary "changed after the verdict", exactly as they
+                    // are after a written Error; the held stamp re-reads them when it is released.
+                    if (!ok && SettleHub().ServiceProvider.GetService<LocalNodeTypeBuilds>() is { } localBuilds)
+                        StampTarget().Take(1).Subscribe(
+                            live =>
+                            {
+                                if (live?.ContentAs<NodeTypeDefinition>(SettleHub().JsonSerializerOptions, logger) is { } def
+                                    && !FailureIsSuperseded(def))
+                                    localBuilds.RecordFailedBuild(live with
+                                    {
+                                        Content = Failed(def,
+                                            SettleHub().ServiceProvider.GetService<InstalledModulesFingerprint>()?.Hash),
+                                    });
+                            },
+                            ex => logger?.LogWarning(ex,
+                                "Compile: could not announce the failure of {HubPath} on this process; a bake "
+                                + "waiting for it hears it from the record, or times out", hubPath));
                     IObservable<MeshNode> StampCompileState() =>
                     StampTarget().Update(curr =>
                     {
@@ -7229,9 +7259,7 @@ internal static class NodeTypeCompilationHelpers
                             "Compile failure for {HubPath}: {Error}", hubPath,
                             SummarizeCompileError(outcome.Result, outcome.Error));
                         var modulesHashNow = SettleHub().ServiceProvider.GetService<InstalledModulesFingerprint>()?.Hash;
-                        var failed = ApplyCompileFailure(
-                            def, outcome.Result, outcome.Error, resolvedActivityPath,
-                            modulesHashNow, hubPath, importRefusals);
+                        var failed = Failed(def, modulesHashNow);
 
                         // 🚨 #4280 — A VERDICT ABOUT A SOURCE SET THAT NO LONGER EXISTS IS NOT A
                         // VERDICT. `def` here is the node as it is being committed against, so
@@ -7255,9 +7283,7 @@ internal static class NodeTypeCompilationHelpers
                         // Bounded by construction: every re-drive needs a live set that differs
                         // from the one just consumed, so a type whose sources have stopped moving
                         // parks on its next failure exactly as before.
-                        if (!IsAvailabilityNonVerdict(outcome.Error)
-                            && NodeTypeCompileParkRegistry.SourcesMovedSince(
-                                outcome.Result?.CompiledSources, def.CurrentSourceVersions))
+                        if (FailureIsSuperseded(def))
                         {
                             var consumedCount = outcome.Result!.CompiledSources!.Count;
                             var liveCount = def.CurrentSourceVersions!.Count;
