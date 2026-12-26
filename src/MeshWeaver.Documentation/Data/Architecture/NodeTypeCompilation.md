@@ -413,6 +413,24 @@ re-run every ten minutes forever. Pinned by
 watchdog the abandoned scenario times out at `Compiling`). Not established by that change: what
 abandons the compile in the first place.
 
+### 🚨 A Pending is as old as its dispatch, not as the type's last release (#9425)
+
+Both checks above need the age of a `Pending`, and until this change nothing recorded it: it was read
+from `lastReleaseRequestHandledAt` or `lastCompileStartedAt`. Only the release watcher moves the first
+when it dispatches; the adoption stamp, the sources watcher and the kickoffs flip `Pending` without
+touching either. After a roll or an install, an adoption stamp dispatched a type, and the release
+request that followed seconds later read that new `Pending` as old as the type's PREVIOUS release. It
+settled the live dispatch `Unavailable` and dispatched again. The Warning then reported an abandoned
+state of days or weeks that had never stood, and the watchdog had nothing to report because no
+`Pending` had lasted ten minutes.
+
+`DispatchPending`, the one Pending door, now stamps `lastCompileDispatchedAt` with the flip. A
+`Pending` that already stands keeps its time, and a request absorbed meanwhile does not make it
+younger. A record written before the member existed is still aged by the old marks, so one that really
+stands is found. The settle Warning is written once per landed write. 🚨 So a "since" in a Warning from
+an older build is an upper bound on the age, not a measurement. Pinned by
+`APendingIsAsOldAsItsDispatchTest`.
+
 ### 🚨 …and the adoption gate never ends a Pending without an answer (#9425, #9725)
 
 One thing that DID abandon it: the compile watcher's untracked-module gate. For module content it

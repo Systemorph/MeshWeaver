@@ -5157,14 +5157,21 @@ internal static class NodeTypeCompilationHelpers
     /// When the in-flight status (<c>Pending</c>/<c>Compiling</c>) of <paramref name="def"/> began, if
     /// it is older than <see cref="InFlightStaleAfter"/> at the time of the request
     /// <paramref name="requestAt"/>; otherwise <c>null</c> (not stale, or no start can be known).
-    /// Compiling began at <c>LastCompileStartedAt</c>; a Pending began no earlier than the later of
-    /// that and the last handled request (the flip stamps the handled mark in the same commit).
+    /// Compiling began at <c>LastCompileStartedAt</c>; a Pending began at
+    /// <c>LastCompileDispatchedAt</c>, which the one Pending door stamps with the flip.
+    ///
+    /// <para>🚨 Never at the last handled request (MeshWeaver#9425): only the release watcher moves that
+    /// mark when it dispatches. The adoption stamp, the sources watcher and the kickoffs do not, so a
+    /// Pending they dispatched seconds ago read as old as the type's previous release, and the next
+    /// request settled a live dispatch as abandoned "since" weeks ago. The older marks are read only for
+    /// a Pending written before the dispatch time was recorded.</para>
     /// </summary>
     internal static DateTimeOffset? InFlightCompileIsStale(NodeTypeDefinition def, DateTimeOffset requestAt)
     {
         DateTimeOffset? since = def.CompilationStatus switch
         {
             CompilationStatus.Compiling => def.LastCompileStartedAt,
+            CompilationStatus.Pending when def.LastCompileDispatchedAt is { } dispatchedAt => dispatchedAt,
             CompilationStatus.Pending => def.LastCompileStartedAt is { } c
                 ? (def.LastReleaseRequestHandledAt is { } h && h > c ? h : c)
                 : def.LastReleaseRequestHandledAt,
@@ -5197,8 +5204,12 @@ internal static class NodeTypeCompilationHelpers
                         InFlightStaleAfter, observed.LastCompilationActivityPath);
                     return Observable.Empty<MeshNode>();
                 }
+                // The lambda may be re-run by the write path (#9725), so it only records what its LAST run
+                // did; the Warning is written once, for the write that landed.
+                string? settledBecause = null;
                 return workspace.GetMeshNodeStream().Update(curr =>
                 {
+                    Volatile.Write(ref settledBecause, null);
                     // Re-verify inside the owner's write: only the very status observed, still in flight.
                     if (curr.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions) is not { } def
                         || def.CompilationStatus != observed.CompilationStatus
@@ -5207,7 +5218,7 @@ internal static class NodeTypeCompilationHelpers
                     var reason = $"A compile left this type {def.CompilationStatus} since {since:u} and no "
                         + $"live compile owns it (activity {def.LastCompilationActivityPath ?? "none"}); the "
                         + $"release request of {triggerAt:u} cleared that abandoned state and re-dispatches.";
-                    logger?.LogWarning("[ReleaseRequestWatcher] {HubPath}: {Reason}", hubPath, reason);
+                    Volatile.Write(ref settledBecause, reason);
                     return curr with
                     {
                         Content = def with
@@ -5219,6 +5230,12 @@ internal static class NodeTypeCompilationHelpers
                             DispatchedBuildInputs = null,
                         }
                     };
+                })
+                .Take(1)
+                .Do(_ =>
+                {
+                    if (Volatile.Read(ref settledBecause) is { } reason)
+                        logger?.LogWarning("[ReleaseRequestWatcher] {HubPath}: {Reason}", hubPath, reason);
                 });
             })
             .Subscribe(
@@ -5345,6 +5362,11 @@ internal static class NodeTypeCompilationHelpers
         {
             CompilationStatus = CompilationStatus.Pending,
             DispatchedBuildInputs = BuildInputsToken(modulesHash, sources),
+            // #9425 — the age of THIS Pending. One that already stands keeps its own (absent on a record
+            // older than the member): asking again takes up nothing, so it must not look younger.
+            LastCompileDispatchedAt = def.CompilationStatus is CompilationStatus.Pending
+                ? def.LastCompileDispatchedAt
+                : DateTimeOffset.UtcNow,
         };
 
     /// <summary>The Pending door for a caller that holds a hub rather than a resolved
