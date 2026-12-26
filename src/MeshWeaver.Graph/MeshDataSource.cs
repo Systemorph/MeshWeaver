@@ -1004,17 +1004,22 @@ public static class MeshDataSourceExtensions
         /// </summary>
         public bool IsDeleted
         {
-            get => (System.Threading.Interlocked.Read(ref deletion) & 1L) != 0;
+            get => IsDeletedAt(DeletionMark);
             set
             {
                 if (value) MarkDeleted();
-                else System.Threading.Interlocked.And(ref deletion, ~1L);
+                else System.Threading.Interlocked.And(ref deletion, ~DeletedBit);
             }
         }
 
         // Bit 0: deleted. The bits above: how many deletions this hub has recorded. One word, so a
         // deletion and a conditional clear can never interleave half-way (ClearDeletionIfUnchanged).
         private long deletion;
+        private const long DeletedBit = 1L;
+
+        /// <summary>Whether the node was deleted when <paramref name="mark"/> was taken.</summary>
+        /// <param name="mark">A <see cref="DeletionMark"/>.</param>
+        internal static bool IsDeletedAt(long mark) => (mark & DeletedBit) != 0;
 
         /// <summary>
         /// The deletion state as of now, to hand back to <see cref="ClearDeletionIfUnchanged"/>.
@@ -1030,7 +1035,7 @@ public static class MeshDataSourceExtensions
             do
             {
                 seen = System.Threading.Interlocked.Read(ref deletion);
-                next = (((seen >> 1) + 1) << 1) | 1L;
+                next = (((seen >> 1) + 1) << 1) | DeletedBit;
             }
             while (System.Threading.Interlocked.CompareExchange(ref deletion, next, seen) != seen);
         }
@@ -1043,30 +1048,43 @@ public static class MeshDataSourceExtensions
         /// dispose-time flush write that deleted node back once a recreate supersedes the tombstone.
         /// </summary>
         internal void ClearDeletionIfUnchanged(long mark)
-            => System.Threading.Interlocked.CompareExchange(ref deletion, mark & ~1L, mark);
+            => System.Threading.Interlocked.CompareExchange(ref deletion, mark & ~DeletedBit, mark);
 
         // UtcTicks of the creation date of the durable state adopted last; 0 while none was adopted, or
         // when that row carries no date: no incarnation is known then, and only the flag decides.
         private long adoptedIncarnation;
 
+        // UtcTicks of the creation date of the node that replaced a deleted UNDATED one; 0 while none did.
+        private long undatedNodeReplacedAt;
+
         /// <summary>Records which incarnation this hub holds, BEFORE the deletion flag is cleared for it.</summary>
-        internal void RecordAdopted(MeshNode node)
-            => System.Threading.Interlocked.Exchange(
-                ref adoptedIncarnation, StorageIncarnation.Normalize(node.CreatedDate).UtcTicks);
+        /// <param name="node">The adopted node.</param>
+        /// <param name="replacesUndated">Whether it took the place of a deleted node without a creation date.</param>
+        internal void RecordAdopted(MeshNode node, bool replacesUndated)
+        {
+            var incarnation = StorageIncarnation.Normalize(node.CreatedDate).UtcTicks;
+            if (replacesUndated)
+                System.Threading.Interlocked.Exchange(ref undatedNodeReplacedAt, incarnation);
+            System.Threading.Interlocked.Exchange(ref adoptedIncarnation, incarnation);
+        }
 
         /// <summary>
         /// 🚨 Whether <paramref name="node"/> is a state of a node this hub knows was DELETED: the deletion
         /// stands, or the hub has since adopted a later incarnation of the path (created after it). Such a
         /// state is never written. Neither the tombstone nor the version guard stops it: a recreate
-        /// supersedes the first and restarts at version 1, below the deleted node's version. A state with
-        /// no creation date is judged by when it was last changed: before the adopted node existed, it
-        /// can only be the deleted node's (#10267).
+        /// supersedes the first and restarts at version 1, below the deleted node's version. Where the
+        /// deleted node had no creation date, an undated state last changed before the new node existed is
+        /// the deleted node's (#10267). A state with neither date is unknown and is written.
         /// </summary>
         internal bool IsOfDeletedNode(MeshNode node)
             // The flag first: it is cleared only after the adopted incarnation was recorded.
             => IsDeleted
-               || StorageIncarnation.Normalize(node.CreatedDate != default ? node.CreatedDate : node.LastModified).UtcTicks
-                   < System.Threading.Interlocked.Read(ref adoptedIncarnation);
+               || (node.CreatedDate != default
+                   ? StorageIncarnation.Normalize(node.CreatedDate).UtcTicks
+                       < System.Threading.Interlocked.Read(ref adoptedIncarnation)
+                   : node.LastModified != default
+                     && StorageIncarnation.Normalize(node.LastModified).UtcTicks
+                       < System.Threading.Interlocked.Read(ref undatedNodeReplacedAt));
 
         /// <summary>
         /// The own-node persistence sampler's save tracker for this hub — shared with
@@ -2293,7 +2311,8 @@ public static class MeshDataSourceExtensions
             // Taken NOW, on the notification: the adoption below lands later, on the owner's turn, and
             // a delete recorded in between must survive it (ClearDeletionIfUnchanged).
             var deletionMark = cache.DeletionMark;
-            var heldNodeDeleted = (deletionMark & 1L) != 0;
+            var heldNodeDeleted = OwnNodeCache.IsDeletedAt(deletionMark);
+            var replacesUndated = heldNodeDeleted && lastSelfWrite.Value?.CreatedDate == default(DateTimeOffset);
             // 🚨 Echo-suppression, by INCARNATION and version, never by version alone: a node created in
             // place of a deleted one restarts the counter and may arrive at exactly the version held
             // (#9092, #10267). The held version of the same or an earlier incarnation is skipped: adopting
@@ -2350,7 +2369,7 @@ public static class MeshDataSourceExtensions
                         // case the node it adopted is the deleted one and the mark stands.
                         adopted =>
                         {
-                            cache.RecordAdopted(adopted);
+                            cache.RecordAdopted(adopted, replacesUndated);
                             cache.ClearDeletionIfUnchanged(deletionMark);
                         },
                         ex => TryLogWarning(hub, ex,

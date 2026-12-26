@@ -270,7 +270,8 @@ public class ADyingOwnerNeverOverwritesTheRecreateTest(ITestOutputHelper output)
         var storage = Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>();
         var id = $"undated-{Guid.NewGuid().ToString("N")[..8]}";
         await storage.Write(new MeshNode(id, TestPartition)
-                { Name = "original", NodeType = "Markdown", Version = heldVersion, State = MeshNodeState.Active },
+                { Name = "original", NodeType = "Markdown", Version = heldVersion, State = MeshNodeState.Active,
+                    LastModified = MeshNode.StorageStableNow().AddMinutes(-1) },
                 Mesh.JsonSerializerOptions)
             .Should().Within(TestTimeouts.Convergence).Emit("an old row without a date", cancellationToken: ct);
         await Mesh.GetWorkspace().GetMeshNodeStream($"{TestPartition}/{id}").Where(n => n is not null)
@@ -304,6 +305,11 @@ public class ADyingOwnerNeverOverwritesTheRecreateTest(ITestOutputHelper output)
 
         owner.Post(new SaveMeshNodeRequest(held with { Version = 5 }));
         await StaysRecreated(storage, owner, held, ct);
+
+        // Control: only a state known to be older is dropped; one that carries neither date is unknown.
+        cache.IsOfDeletedNode(held).Should().BeTrue();
+        cache.IsOfDeletedNode(held with { LastModified = default }).Should().BeFalse();
+        cache.IsOfDeletedNode(held with { LastModified = DateTimeOffset.UtcNow }).Should().BeFalse();
     }
 
     private async Task<(IMessageHub Owner, MeshNode Held)> OwnedNode(string prefix, CancellationToken ct)
