@@ -124,8 +124,11 @@ the other, in caller order:
 - A creation date the caller carried (an import) is the same on every attempt. Such a row cannot be
   recognised as this attempt's, and is reported as `AlreadyPresent`.
 - A second refusal is reported as `Dropped` and is not tried again.
-- A retry that reaches another replica does not see the record. If it overlaps with the settlement, a
-  node's handlers can run twice, as with any two bulk creates of the same path.
+- A retry that reaches another replica does not see the record. For a single create the insert decides, so
+  that does no harm. A BATCH writes by upsert, which keeps the creation stamp of the row it finds: when the
+  lost row commits between the retry's existence read and its write, both replicas run the node's handlers.
+  A critical handler then fails on the second run because its own node already exists, and the settlement
+  removes the finished row while it is unedited.
 
 **A batch is still many transactions.** `WriteMany` reaches PostgreSQL node by node, because
 `MonotonicWriteGuardStorageAdapter` and `VersionWritingStorageAdapter` do not override it and the
