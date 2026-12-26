@@ -175,12 +175,7 @@ public class DegradedContentLogsShapeNotValuesTest
                 ? JsonSerializer.Serialize(new Dictionary<string, int> { [big] = 1 })
                 : JsonSerializer.Serialize(new Dictionary<string, string> { ["$type"] = big });
         }
-        _ = ContentShapes.Describe(JsonSerializer.Deserialize<JsonElement>(Build('w'))); // warm-up
-        var element = JsonSerializer.Deserialize<JsonElement>(Build('z'));
-
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var shape = ContentShapes.Describe(element);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var (shape, allocated) = LowestAllocation(() => JsonSerializer.Deserialize<JsonElement>(Build('z')));
 
         Assert.Contains(new string('z', ContentShapes.MaxNameChars) + "…", shape);
         Assert.True(allocated < 64_000, $"Describing an oversized {where} allocated {allocated:N0} bytes.");
@@ -196,12 +191,8 @@ public class DegradedContentLogsShapeNotValuesTest
         string Build(string last) =>
             "{" + string.Concat(Enumerable.Repeat("\"$type\":\"" + new string('d', 60) + "\",", 20_000))
             + "\"$type\":\"" + last + "\"}";
-        _ = ContentShapes.Describe(JsonSerializer.Deserialize<JsonElement>(Build("Warm")));
-        var element = JsonSerializer.Deserialize<JsonElement>(Build("Last"));
-
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var shape = ContentShapes.Describe(element);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var json = Build("Last");
+        var (shape, allocated) = LowestAllocation(() => JsonSerializer.Deserialize<JsonElement>(json));
 
         Assert.StartsWith("$type=\"Last\"", shape);
         // 20,000 formatted discriminators would be several MB; the budget covers 32 displayed names.
@@ -216,12 +207,8 @@ public class DegradedContentLogsShapeNotValuesTest
     public void AFreshParsedTreeWithALargeNumericArray_IsNotMaterialised()
     {
         var json = "{\"$type\":\"X\",\"values\":[" + string.Join(",", Enumerable.Range(0, 100_000)) + "]}";
-        _ = ContentShapes.Describe(JsonNode.Parse(json)!); // warm-up on ANOTHER tree
-        var fresh = JsonNode.Parse(json)!;
-
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var shape = ContentShapes.Describe(fresh);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        // A new tree per run: describing one must not have warmed up the next.
+        var (shape, allocated) = LowestAllocation(() => JsonNode.Parse(json)!);
 
         Assert.Contains("[\"$type\", \"values\"]", shape);
         Assert.Contains("≥", shape);
@@ -238,11 +225,8 @@ public class DegradedContentLogsShapeNotValuesTest
         var array = new JsonArray();
         for (var i = 0; i < 100_000; i++)
             array.Add(i * 1.5);
-        _ = ContentShapes.Describe(array);
 
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var shape = ContentShapes.Describe(array);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var (shape, allocated) = LowestAllocation(() => array);
 
         Assert.StartsWith("no $type, JSON Array, ≥", shape);
         Assert.True(allocated < 64_000, $"Describing a 100k-number array allocated {allocated:N0} bytes.");
@@ -263,11 +247,8 @@ public class DegradedContentLogsShapeNotValuesTest
         var array = new JsonArray();
         for (var i = 0; i < 100_000; i++)
             array.Add(i);
-        _ = ContentShapes.Describe(array);
 
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var shape = ContentShapes.Describe(array);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var (shape, allocated) = LowestAllocation(() => array);
 
         Assert.StartsWith("no $type, JSON Array, ≥", shape);
         Assert.True(allocated < 64_000, $"Describing a 100k-integer array allocated {allocated:N0} bytes.");
@@ -310,13 +291,65 @@ public class DegradedContentLogsShapeNotValuesTest
             1 => JsonNode.Parse(json)!,
             _ => new JsonObject { ["text"] = leaf },
         };
-        _ = ContentShapes.Describe(content);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var result = ContentShapes.Describe(content);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var (result, allocated) = LowestAllocation(() => content);
 
         Assert.Contains("[\"text\"]", result);
         Assert.True(allocated < 64_000, $"Describing a large payload allocated {allocated:N0} bytes.");
+    }
+
+    /// <summary>
+    /// The measurement itself: a one-off allocation that happens to fall into one run does not count, an
+    /// allocation every run makes always does.
+    /// </summary>
+    [Fact]
+    public void LowestAllocation_IgnoresAOneOff_AndKeepsWhatEveryRunAllocates()
+    {
+        var runs = 0;
+        var kept = new List<byte[]>();
+        var (_, oneOff) = LowestAllocation(() => "x", _ =>
+        {
+            // The second run is the one the old single reading, after one warm-up call, was taken from.
+            if (++runs == 2)
+                kept.Add(new byte[400_000]);
+            return "";
+        });
+        Assert.True(kept.Count == 1 && oneOff < 64_000, $"A single one-off block was charged: {oneOff:N0} bytes.");
+
+        var (_, everyRun) = LowestAllocation(() => "x", _ =>
+        {
+            kept.Add(new byte[400_000]);
+            return "";
+        });
+        Assert.True(everyRun >= 400_000, $"What every run allocates was lost: {everyRun:N0} bytes.");
+    }
+
+    /// <summary>
+    /// The allocation of one description, read as the LOWEST of several runs on this thread, each on
+    /// content prepared outside the measured window.
+    ///
+    /// <para>🚨 A single reading is not the formatter's allocation. The runtime charges its own one-off
+    /// allocations to whichever thread triggers them. <c>JsonValue.TryGetValue&lt;T&gt;</c> is a generic
+    /// virtual method, resolved through a process-wide managed cache of up to 8,192 entries of 48 bytes.
+    /// Unloading a collectible load context flushes it, and the next lookup reallocates the whole table:
+    /// 393,288 bytes. Two CI failures read exactly 24,832 + 1 × and 24,832 + 2 × that. One warm-up call
+    /// does not help, because the flush can come after it.</para>
+    ///
+    /// <para>What the formatter allocates, it allocates in every run, so the lowest reading keeps it.</para>
+    /// </summary>
+    private static (string Shape, long Allocated) LowestAllocation(
+        Func<object> prepare, Func<object, string>? describe = null)
+    {
+        describe ??= ContentShapes.Describe;
+        var shape = "";
+        var lowest = long.MaxValue;
+        for (var run = 0; run < 6; run++)
+        {
+            var content = prepare();
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            shape = describe(content);
+            lowest = Math.Min(lowest, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+        return (shape, lowest);
     }
 
     private sealed record Record(LogLevel Level, string Message, Exception? Exception);

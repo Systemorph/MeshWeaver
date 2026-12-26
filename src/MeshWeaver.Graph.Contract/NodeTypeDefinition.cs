@@ -452,6 +452,14 @@ public record NodeTypeDefinition : IDeclaresSourceGenerators
     public DateTimeOffset? LastCompileStartedAt { get; init; }
 
     /// <summary>
+    /// UTC timestamp of the dispatch that last flipped <see cref="CompilationStatus"/> to
+    /// <see cref="Mesh.Services.CompilationStatus.Pending"/>, written with the flip by the one Pending
+    /// door (MeshWeaver#9425). It is the age of a standing Pending, and means nothing at any other
+    /// status. Null on a record dispatched before this member existed.
+    /// </summary>
+    public DateTimeOffset? LastCompileDispatchedAt { get; init; }
+
+    /// <summary>
     /// UTC timestamp of the last compile that completed successfully. Non-null only when
     /// <see cref="CompilationStatus"/> is <see cref="Mesh.Services.CompilationStatus.Ok"/>;
     /// cleared on invalidation so the state correctly reflects "never compiled since reset".
