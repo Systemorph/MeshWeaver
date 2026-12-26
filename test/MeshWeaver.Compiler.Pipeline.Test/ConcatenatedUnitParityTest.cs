@@ -260,6 +260,79 @@ public class ConcatenatedUnitParityTest : IDisposable
         scriptCode.Should().Be(meshCode);
     }
 
+    /// <summary>
+    /// 🚨 A <c>using</c> line INSIDE a string literal is the literal's text, not a directive (#10224).
+    /// In-mesh source that carries C# in a string (a test that writes a NodeType, a template) lost
+    /// those lines to the top of the unit: the string changed without a diagnostic, and the C# in it
+    /// then failed with CS0246 on a namespace it does import.
+    ///
+    /// <para>Each case is one literal shape that can hold a whole line. The real directive AFTER the
+    /// literal must still be hoisted, so "hoist nothing once a string was seen" does not pass.</para>
+    /// </summary>
+    [Theory]
+    [InlineData("raw", "var s = \"\"\"\n    using In.String;\n    \"\"\";")]
+    [InlineData("raw, longer fence", "var s = \"\"\"\"\n    \"\"\"\n    using In.String;\n    \"\"\"\";")]
+    [InlineData("raw, comment opener in the text", "var s = \"\"\"\n    /* never closed\n    using In.String;\n    \"\"\";")]
+    [InlineData("raw, comment closer in the text", "var s = \"\"\"\n    using In.String;\n    */\n    \"\"\";")]
+    [InlineData("raw interpolated", "var s = $$\"\"\"\n    { \"{{F(\"}}\")}}\" }\n    using In.String;\n    \"\"\";")]
+    [InlineData("verbatim", "var s = @\"a \"\"quoted\"\" one\nusing In.String;\n\";")]
+    [InlineData("verbatim interpolated", "var s = $@\"{F(@\"}\")} {{\nusing In.String;\n\";")]
+    [InlineData("verbatim interpolated, other prefix order", "var s = @$\"{F('}')}\nusing In.String;\n\";")]
+    public void AUsingLineInsideAStringLiteral_StaysInTheLiteral(string shape, string declaration)
+    {
+        var source = WriteSource("InString.cs",
+            "using Before.It;\npublic static class Holder\n{\n" + declaration + "\n}\nusing After.It;\n");
+
+        var (meshImports, meshCode) = GeneratorShaping([source]);
+
+        meshCode.Should().Contain(declaration, $"the literal ({shape}) is the author's data, character for character");
+        meshImports.Should().NotContain("using In.String;", $"nothing inside a literal ({shape}) is a directive");
+        meshImports.Should().Contain("using Before.It;", "a directive ahead of the literal is still hoisted");
+        meshImports.Should().Contain("using After.It;", "and so is one after it: the scan has to find where the literal ends");
+
+        var (scriptImports, scriptCode) = ScriptShaping([source]);
+        scriptImports.Should().Equal(meshImports);
+        scriptCode.Should().Be(meshCode);
+    }
+
+    /// <summary>
+    /// What only LOOKS like the start of a multi-line literal must not hide the directives behind it:
+    /// a quote in a comment, a character literal, an escaped or ordinary string, a preprocessor line.
+    /// The verbatim string at the end is there so the literal scan runs at all.
+    /// </summary>
+    [Fact]
+    public void AQuoteThatOpensNoLiteral_DoesNotHideLaterDirectives()
+    {
+        var source = WriteSource("Decoys.cs", string.Join('\n',
+            "#region it's \"\"\" here",
+            "// a comment with \"\"\" and @\"",
+            "/* and a block one: @\" */",
+            "class Decoys",
+            "{",
+            "    char c = '\"', d = '\\'', e = '\\\\';",
+            "    string plain = \"ends in a backslash \\\\\", escaped = \"\\\"@\", empty = \"\", at = @\"\", @class = \"/*\";",
+            "    string nested = $\"{(c == '\"' ? \"}\" : $\"{{{d}\")}\";",
+            "}",
+            "#endregion",
+            "using Behind.TheDecoys;",
+            "class V { string v = @\"",
+            "using In.String;",
+            "\"; }",
+            "using Last.One;",
+            ""));
+
+        var (meshImports, meshCode) = GeneratorShaping([source]);
+
+        meshImports.Should().Contain("using Behind.TheDecoys;");
+        meshImports.Should().Contain("using Last.One;");
+        meshImports.Should().NotContain("using In.String;");
+        meshCode.Should().Contain("using In.String;");
+
+        var (scriptImports, scriptCode) = ScriptShaping([source]);
+        scriptImports.Should().Equal(meshImports);
+        scriptCode.Should().Be(meshCode);
+    }
+
     [Fact]
     public void TheShapingsAgreeOnASingleSourceToo()
     {
