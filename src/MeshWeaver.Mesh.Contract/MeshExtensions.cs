@@ -1196,8 +1196,9 @@ public static class MeshExtensions
     /// post-creation steps never ran: they run now, on the row as it is, so an edit made meanwhile is
     /// kept. Any other row belongs to another writer, and the outcome stays as it was.
     ///
-    /// <para>A critical step that fails removes the row again, like a create does, but only while it is
-    /// still unedited. Never faults.</para>
+    /// <para>🚨 A critical step that fails does NOT remove the row, unlike in a create that is still running:
+    /// another writer or replica may have finished the node meanwhile. It stays and is reported. Never
+    /// faults.</para>
     ///
     /// <para>Steps that have not finished within the request budget are reported, not waited for: a
     /// re-issued create has the same bound on the same steps, and without it one step that never ends
@@ -1205,7 +1206,7 @@ public static class MeshExtensions
     /// is then reported as kept, so a step that fails later is logged and removes nothing.</para>
     ///
     /// <para>🚨 A JUDGED refusal is never bypassed: when the re-issue was refused by a check or a
-    /// permission, the steps do not run, and the unfinished row is removed while it is unedited.</para>
+    /// permission, the steps do not run. The row stays and is reported.</para>
     /// </summary>
     /// <param name="hub">The hub the steps are issued from — never the router.</param>
     /// <param name="refused">The outcome of the re-issue.</param>
@@ -1223,11 +1224,19 @@ public static class MeshExtensions
             var logger = hub.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("MeshWeaver.Mesh.CreateNodes");
             if (hub.ServiceProvider.GetService<IStorageAdapter>() is not { } persistence)
                 return Observable.Return(refused);
-            // The version the batch stamps on what it writes (HandleCreateNodesRequest, phase 5).
-            var writtenVersion = write.Node.Version > 0 ? write.Node.Version : 1;
-            IObservable<string> RemoveUnedited(MeshNode stored) => stored.Version == writtenVersion
-                ? CompensateFailedCreate(hub, stored, "create", logger).Select(rollback => rollback.Message)
-                : Observable.Return("It was edited since, so it was kept without its post-creation steps.");
+            // 🚨 The row is NEVER removed here. Another writer or replica may have finished the node: a batch
+            // retry elsewhere can upsert the same row, which keeps its creation stamp and version, and then run
+            // its steps. No read made before a delete excludes that, and a finished node that somebody was told
+            // exists must not disappear. A node that stays without its steps is reported by name instead.
+            string Keep(Exception? cause)
+            {
+                logger.LogError(cause,
+                    "[PendingWrite] {Path} is stored, but its post-creation steps are not known to be complete. It is KEPT, "
+                    + "because another writer may have finished it. Read it: if it is incomplete, delete it and create it again",
+                    write.Path);
+                return "It is kept, because another writer may have finished it. Read it: if it is incomplete, delete it "
+                       + "and create it again.";
+            }
             return persistence.Read(write.Path, hub.JsonSerializerOptions)
                 .Take(1)
                 .DefaultIfEmpty(null)
@@ -1242,9 +1251,9 @@ public static class MeshExtensions
                                      + "post-creation steps did not run.",
                         });
                     if (judged is true)
-                        return RemoveUnedited(stored).Select(removal => refused with
+                        return Observable.Return(refused with
                         {
-                            Detail = $"{refused.Detail} The first attempt had been stored without its post-creation steps. {removal}",
+                            Detail = $"{refused.Detail} The first attempt had been stored; its post-creation steps did not run. {Keep(null)}",
                         });
                     // Who decides about the row: 0 nobody yet, 1 the steps, 2 the elapsed budget. The two
                     // race, and only one of them may tell the caller what became of the row.
@@ -1271,10 +1280,10 @@ public static class MeshExtensions
                                     + "already reported as kept, so it stays, without that step", write.Path);
                                 return Observable.Empty<PendingWriteOutcome>();
                             }
-                            return RemoveUnedited(stored).Select(removal => refused with
+                            return Observable.Return(refused with
                             {
                                 Verdict = PendingWriteVerdict.Dropped,
-                                Detail = $"the first attempt had been stored, but a post-creation step failed: {ex.Message} {removal}",
+                                Detail = $"the first attempt had been stored, but a post-creation step failed: {ex.Message} {Keep(ex)}",
                             });
                         })
                         // Released with the hub, not with the subscriber: giving up the WAIT must not cut
