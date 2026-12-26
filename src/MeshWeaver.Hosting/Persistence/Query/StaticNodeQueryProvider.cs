@@ -61,7 +61,7 @@ public class StaticNodeQueryProvider : IMeshQueryProvider, IDisposable
     // generation is swapped live (policy module-live-update-default): a module's static nodes are
     // served from its CURRENT generation, and a snapshot taken once at construction would answer
     // queries with the generation that booted — stale data, and a reference that pins it.
-    private sealed record Catalog(long Version, MeshNode[] ProviderNodes, MeshNode[] ConfigNodes, MeshNode[] AllNodes, HashSet<string> NodeTypes);
+    private sealed record Catalog(long Version, MeshNode[] ProviderNodes, MeshNode[] ConfigNodes, MeshNode[] AllNodes, HashSet<string> NodeTypes, HashSet<string> Partitions);
     private Catalog? catalog;
     private readonly IList<IStaticNodeProvider> _providerList;
     private readonly MeshWeaver.Mesh.ModuleContexts? _modules;
@@ -102,7 +102,10 @@ public class StaticNodeQueryProvider : IMeshQueryProvider, IDisposable
     private readonly Func<IReadOnlyList<string>, bool> _matches;
 
     /// <inheritdoc/>
-    public bool Matches(IReadOnlyList<string> queryNamespaces) => _matches(queryNamespaces);
+    /// <remarks>The caller's predicate is computed once at registration; a partition a live module swap
+    /// brought in since is in the current catalog.</remarks>
+    public bool Matches(IReadOnlyList<string> queryNamespaces)
+        => _matches(queryNamespaces) || queryNamespaces.Any(Current.Partitions.Contains);
 
     /// <summary>
     /// Creates the static-node query provider over the supplied static node
@@ -250,7 +253,10 @@ public class StaticNodeQueryProvider : IMeshQueryProvider, IDisposable
                 .Where(n => !string.IsNullOrEmpty(n.NodeType))
                 .Select(n => n.NodeType!),
             StringComparer.OrdinalIgnoreCase);
-        return new Catalog(version, providerNodes, configNodes, allNodes, nodeTypes);
+        var partitions = allNodes
+            .Select(n => n.Path.Split('/', 2)[0])
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return new Catalog(version, providerNodes, configNodes, allNodes, nodeTypes, partitions);
     }
 
     /// <summary>
