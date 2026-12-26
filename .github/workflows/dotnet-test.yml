@@ -2828,7 +2828,9 @@ jobs:
     # Asked again before tagging, where an unreadable answer ⇒ refused.
     - name: "CD never publishes a commit that lacks the newest published set (self-test)"
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
-      run: python3 .github/scripts/cd-superseded.py --self-test
+      run: |
+        python3 .github/scripts/az_read.py --self-test
+        python3 .github/scripts/cd-superseded.py --self-test
 
     # What a reconcile delivers (#10114): the newest FIRST-parent commit of the line whose required check
     # is green. A merged branch's own head is reachable from main and green, and was never main.

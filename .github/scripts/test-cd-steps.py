@@ -812,6 +812,13 @@ def run_attempted_cases(root, case) -> None:
          rc == 0 and "attempted=true" in outputs, f"rc={rc} out={outputs!r} log={log}")
     case("...and says so as a warning naming the repository it could not read",
          "::warning::" in log and "memex-migration" in log, f"log={log}")
+    # ...and the loop ends there (#10288): the answer is `true` whatever the others say, and every read
+    # that gets no answer costs minutes. Two cannot be read; only the first is asked, so only it is named.
+    rc, log, outputs = run_step(body, {**env, "AZ_TAGS_FAIL": "memex-portal-ai,mw-plugin-test"}, None)
+    warned = [line for line in log.splitlines() if line.startswith("::warning::")]
+    case("the repositories after the first unreadable one are not asked, and the answer is the same",
+         rc == 0 and "attempted=true" in outputs and len(warned) == 1 and "memex-portal-ai" in warned[0]
+         and "mw-plugin-test" not in log, f"rc={rc} out={outputs!r} log={log}")
 
 
 # ── the VERDICT step: the one that told main it was broken when it was not ───────────────────
@@ -903,6 +910,18 @@ def run_verdict_cases(root, case) -> None:
     rc, log, outputs = run_step(body, shape, None, runs=[me, done, wf_run(34068000000, "completed", "x")])
     case("a COMPLETED run on the same sha does not count as in flight",
          rc != 0 and "Delivery is stuck" in log, f"rc={rc} log={log}")
+
+    # ── A GATE THAT WAS ENDED HALF-WAY (#10285) ──────────────────────────────────────────────
+    # Run 51915014516: a registry read held the gate until its 15 minutes were over. The commit was
+    # named and `green`, the image probe never ran, and the step said "INCOMPLETE … stuck" of a set
+    # another run had published 15 minutes earlier.
+    ended = {**shape, "GATE_RESULT": "cancelled", "PUBLISH": "", "COMPLETE": "", "DELIVERED": ""}
+    for reason in ("reconcile", "push"):
+        for result in ("cancelled", "failure"):
+            rc, log, outputs = run_step(body, {**ended, "REASON": reason, "GATE_RESULT": result}, None, runs=[me, twin])
+            case(f"a gate that ended '{result}' on a {reason} is RED and claims nothing about the images",
+                 rc != 0 and f"ended '{result}'" in log and "Delivery is stuck" not in log
+                 and "INCOMPLETE" not in log and "deferred_to=" not in outputs, f"rc={rc} log={log}")
 
     # ── ARM 2: THE 7963 / 7965 SHAPE ─────────────────────────────────────────────────────────
     rc, log, outputs = run_step(body, shape, None, runs=[me, twin, done])
@@ -1242,7 +1261,8 @@ def run_own_line_cases(root, case) -> None:
     many = [f"4.0.{n}" for n in range(16833, 15000, -1)]
     asked = {"V_CONTROL": "3.1.16834", "AZ_TAGS": "memex-control=" + ",".join(many + ["3.1.15100", "3.1.15090"])}
     with tempfile.TemporaryDirectory() as td:
-        scripted(td, "platform-version.py", (root / ".github/scripts/platform-version.py").read_text())
+        for name in ("platform-version.py", "az_read.py"):
+            scripted(td, name, (root / ".github/scripts" / name).read_text())
         rc, log, out = run_step(previous, asked, None, cwd=td)
         case("previous: a line quiet for more than 1000 tags still finds its own previous control image",
              rc == 0 and out == f"args=--previous {LP_ACR}/memex-control:3.1.15100\n", f"rc={rc} out={out} log={log}")
@@ -1716,8 +1736,8 @@ def run_heal_cases(root, case) -> None:
 
 def run_bake_version_cases(root, case) -> None:
     body = extract_step(root, BAKE_VERSION_STEP_ID)
-    if "az acr manifest list-metadata" not in body:
-        die(f"step `{BAKE_VERSION_STEP_ID}` no longer calls `az acr manifest list-metadata` — the "
+    if "az_read.py acr manifest list-metadata" not in body:
+        die(f"step `{BAKE_VERSION_STEP_ID}` no longer calls `az_read.py acr manifest list-metadata` — the "
             "stub these cases rely on is no longer the seam under test, so every case below would "
             "pass vacuously. Update the harness with the step.")
 
@@ -2038,6 +2058,7 @@ def run_line_pointer_step(root: Path, body: str, portal_tags: list[str],
         tmp = Path(td)
         scripts = tmp / "tree" / ".github" / "scripts"
         scripts.mkdir(parents=True)
+        (scripts / "az_read.py").write_text((root / ".github/scripts/az_read.py").read_text())
         (scripts / "platform-version.py").write_text(
             platform_version if platform_version is not None
             else (root / ".github/scripts/platform-version.py").read_text())
@@ -2136,7 +2157,7 @@ def run_pointers_b_step(root: Path, body: str, tester_tags: list[str], line: str
         tree = tmp / "tree"
         scripts = tree / ".github" / "scripts"
         scripts.mkdir(parents=True)
-        for name in ("platform-version.py", "cd-line.py"):
+        for name in ("platform-version.py", "cd-line.py", "az_read.py"):
             (scripts / name).write_text((root / ".github/scripts" / name).read_text())
         (tree / ".github" / "delivery-lines.json").write_text((root / ".github/delivery-lines.json").read_text())
         (scripts / "mirror-image-to-registry.sh").write_text(RECORDING_MIRROR)
@@ -2290,7 +2311,7 @@ def run_promote(root: Path, steps: list[tuple[str, str]], dies_at: str = "", mir
         tmp = Path(td)
         scripts = tmp / "tree" / ".github" / "scripts"
         scripts.mkdir(parents=True)
-        for name in ("platform-version.py", "cd-line.py", "check-image-set.sh"):
+        for name in ("platform-version.py", "cd-line.py", "check-image-set.sh", "az_read.py"):
             (scripts / name).write_text((root / ".github/scripts" / name).read_text())
         (scripts.parent / "delivery-lines.json").write_text((root / ".github/delivery-lines.json").read_text())
         (tmp / "bin").mkdir()
@@ -2905,6 +2926,7 @@ def run_release_pointer_step(root: Path, body: str, ci_version: str, portal_tags
         tmp = Path(td)
         scripts = tmp / "tree" / ".github" / "scripts"
         scripts.mkdir(parents=True)
+        (scripts / "az_read.py").write_text((root / ".github/scripts/az_read.py").read_text())
         (scripts / "platform-version.py").write_text(
             platform_version if platform_version is not None
             else (root / ".github/scripts/platform-version.py").read_text())
@@ -3001,6 +3023,13 @@ def main() -> int:
             "back into this step (re-point BAKE_VERSION_STEP_ID) or the wiring broke."
         )
 
+    os.environ["AZ_READ_WAIT"] = "0"        # a refused read is asked again at once here
+    # A bare `az acr` listing has no bound: one connection the registry does not answer held two
+    # deliveries for minutes (#10283, #10285). Every listing goes through the one bounded reader.
+    unbounded = [line.strip() for line in (root / WORKFLOW).read_text().splitlines()
+                 if re.search(r"(?<![\w`])az acr (repository|manifest) (show|list)", line)
+                 and not line.lstrip().startswith("#")]
+
     failures: list[str] = []
 
     def case(name: str, ok: bool, detail: str = ""):
@@ -3009,6 +3038,7 @@ def main() -> int:
             print(f"        {detail}")
             failures.append(name)
 
+    case("every registry listing of the workflow is bounded (az_read.py)", not unbounded, str(unbounded))
     workflow_text = (root / WORKFLOW).read_text()
     # The URL behavior is executed by run_control_webhook_cases below. These mutation cases
     # prove that dropping its production wiring or changing the reporter's host goes red.

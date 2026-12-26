@@ -309,6 +309,15 @@ public record MeshQueryRequest
     public bool PlatformProvidersOnly { get; init; }
 
     /// <summary>
+    /// The full path a path resolution asks about: its query names every prefix of this path and wants
+    /// the DEEPEST node among them (MeshWeaver#10279). The fan-out then waits only for providers that can
+    /// change that answer. A provider whose <see cref="IMeshQueryProvider.Matches"/> excludes every prefix
+    /// is not asked, and a row at this very path ends the read, because nothing can be deeper. When no
+    /// provider claims the path, or it is a bare partition name, all are asked. One frame is delivered, then the read completes.
+    /// </summary>
+    internal string? ResolvesPath { get; init; }
+
+    /// <summary>
     /// Creates a new request with the specified query string.
     /// </summary>
     public static MeshQueryRequest FromQuery(string query) => new() { Query = query };
