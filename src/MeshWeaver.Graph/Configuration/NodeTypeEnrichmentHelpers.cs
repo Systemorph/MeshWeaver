@@ -177,25 +177,17 @@ internal static class NodeTypeEnrichmentHelpers
                     var (outcome, collision) = result;
                     if (outcome == ProbeOutcome.Missing)
                     {
-                        var msg = collision is null
-                            ? $"NodeType '{nodeType}' is not registered (referenced by instance '{node.Path}'). " +
-                              $"Either register the type via AddXxxType() in your mesh builder, or fix " +
-                              $"the instance's NodeType field. Activation cannot proceed."
-                            : $"NodeType '{nodeType}' is not registered: {collision} (referenced by " +
-                              $"instance '{node.Path}'). Point the instance's NodeType field at the " +
-                              $"declaration's real path, or move whatever occupies '{nodeType}' out of " +
-                              $"the way. Activation cannot proceed.";
-                        if (collision is null)
-                            logger?.LogWarning(
-                                "EnrichWithNodeType: NodeType '{NodeType}' has no static registration and no persisted node at that path — applying error overlay to '{InstancePath}'",
-                                nodeType, node.Path);
-                        else
-                            // Error, not Warning: a name COLLISION is a misconfiguration someone
-                            // has to resolve, and it names both sides so it is actionable without
-                            // a second incident.
-                            logger?.LogError(
-                                "EnrichWithNodeType: path '{NodeType}' is occupied by a node that is not a NodeType declaration ({Collision}) — instance '{InstancePath}' has no type to bind to; applying error overlay",
-                                nodeType, collision, node.Path);
+                        // Something else holds the path: the same refusal the slow path reaches.
+                        if (collision is not null)
+                            return Observable.Return(
+                                NonDeclarationOverlay(node, nodeType, collision, meshHub, logger));
+                        var msg =
+                            $"NodeType '{nodeType}' is not registered (referenced by instance '{node.Path}'). " +
+                            $"Either register the type via AddXxxType() in your mesh builder, or fix " +
+                            $"the instance's NodeType field. Activation cannot proceed.";
+                        logger?.LogWarning(
+                            "EnrichWithNodeType: NodeType '{NodeType}' has no static registration and no persisted node at that path — applying error overlay to '{InstancePath}'",
+                            nodeType, node.Path);
                         // Self-heal with a NULL version gate — there is no type
                         // node at all yet; the first usable state (the type gets
                         // registered/imported and compiled later) recycles this
@@ -265,7 +257,7 @@ internal static class NodeTypeEnrichmentHelpers
     private static readonly TimeSpan NodeTypeProbeTimeout = TimeSpan.FromSeconds(3);
 
     /// <summary>The single uncoalesced probe. Callers go through <see cref="NodeTypeProbeCache"/>.</summary>
-    private static IObservable<(ProbeOutcome Outcome, string? Collision)> ProbeOnce(
+    private static IObservable<(ProbeOutcome Outcome, MeshNode? Collision)> ProbeOnce(
         IMessageHub meshHub, IMeshQueryCore queryCore, string nodeType, ILogger? logger)
     {
         var probeRequest = MeshQueryRequest.FromQuery($"path:{nodeType}") with
@@ -291,12 +283,12 @@ internal static class NodeTypeEnrichmentHelpers
             })
             // A FAULTED probe is NOT an EMPTY one (#641): keep INDETERMINATE apart from Missing.
             // Logged ONCE per shared probe, not once per waiter.
-            .Catch<(ProbeOutcome Outcome, string? Collision), Exception>(ex =>
+            .Catch<(ProbeOutcome Outcome, MeshNode? Collision), Exception>(ex =>
             {
                 logger?.LogWarning(ex,
                     "EnrichWithNodeType probe for NodeType '{NodeType}' faulted ({ExceptionType}) — registration is INDETERMINATE, not missing",
                     nodeType, ex.GetType().Name);
-                return Observable.Return((ProbeOutcome.Indeterminate, (string?)null));
+                return Observable.Return((ProbeOutcome.Indeterminate, (MeshNode?)null));
             });
     }
 
@@ -328,9 +320,9 @@ internal static class NodeTypeEnrichmentHelpers
 
         private sealed class Entry
         {
-            public readonly System.Reactive.Subjects.AsyncSubject<(ProbeOutcome Outcome, string? Collision)> Result = new();
+            public readonly System.Reactive.Subjects.AsyncSubject<(ProbeOutcome Outcome, MeshNode? Collision)> Result = new();
             public readonly object Gate = new();
-            public IObservable<(ProbeOutcome Outcome, string? Collision)>? Source;
+            public IObservable<(ProbeOutcome Outcome, MeshNode? Collision)>? Source;
             public IDisposable? Connection;
             public int Waiters;
             public volatile bool Done;
@@ -338,8 +330,8 @@ internal static class NodeTypeEnrichmentHelpers
             public long CompletedAt;
         }
 
-        internal IObservable<(ProbeOutcome Outcome, string? Collision)> GetOrProbe(
-            string nodeType, Func<IObservable<(ProbeOutcome Outcome, string? Collision)>> probe)
+        internal IObservable<(ProbeOutcome Outcome, MeshNode? Collision)> GetOrProbe(
+            string nodeType, Func<IObservable<(ProbeOutcome Outcome, MeshNode? Collision)>> probe)
         {
             while (true)
             {
@@ -381,12 +373,12 @@ internal static class NodeTypeEnrichmentHelpers
         /// teardown, so the generation could not unload — Plugins#1785). A later waiter starts a new
         /// connection; the answer is published to the same entry.
         /// </summary>
-        private IObservable<(ProbeOutcome Outcome, string? Collision)> Attach(Entry entry)
-            => Observable.Create<(ProbeOutcome Outcome, string? Collision)>(observer =>
+        private IObservable<(ProbeOutcome Outcome, MeshNode? Collision)> Attach(Entry entry)
+            => Observable.Create<(ProbeOutcome Outcome, MeshNode? Collision)>(observer =>
             {
                 var subscription = entry.Result.Subscribe(observer);
                 SingleAssignmentDisposable? link = null;
-                IObservable<(ProbeOutcome Outcome, string? Collision)>? source = null;
+                IObservable<(ProbeOutcome Outcome, MeshNode? Collision)>? source = null;
                 lock (entry.Gate)
                 {
                     entry.Waiters++;
@@ -514,13 +506,13 @@ internal static class NodeTypeEnrichmentHelpers
 
     /// <summary>
     /// The refusal for an instance whose NodeType path is occupied by something that is not a
-    /// declaration, reached through the SLOW PATH rather than the existence probe — the routes
-    /// that bypass <see cref="ProbeCollision"/>: an <see cref="ProbeOutcome.Indeterminate"/> probe
+    /// declaration — reached from the existence probe's <see cref="ProbeCollision"/> and from the
+    /// SLOW PATH, the routes that bypass the probe: an <see cref="ProbeOutcome.Indeterminate"/> probe
     /// (a 3 s lookup that did not answer on a busy replica) and a host that registers no
     /// <see cref="IMeshQueryCore"/> at all.
     ///
-    /// <para>🚨 <b>One fact, one sentence, whichever route found it.</b> The message is the
-    /// probe's word-for-word, because an operator who has met one has learned the other; the
+    /// <para>🚨 <b>One fact, one sentence, whichever route found it.</b> Both routes come through
+    /// here, because an operator who has met one has learned the other; the
     /// difference between the two routes is the platform's business, not theirs. Before this, the
     /// slow path produced no sentence at all: <see cref="IsCompileSettled"/> admits a node that is
     /// not a declaration "in ANY readable shape" as SETTLED, so the instance bound the bare
@@ -537,22 +529,17 @@ internal static class NodeTypeEnrichmentHelpers
     private static MeshNode NonDeclarationOverlay(
         MeshNode node, string nodeType, MeshNode occupantNode, IMessageHub meshHub, ILogger? logger)
     {
-        var collision = NodeTypeDeclarationProbe.Describe(occupantNode);
-        var msg = $"NodeType '{nodeType}' is not registered: {collision} (referenced by " +
-                  $"instance '{node.Path}'). Point the instance's NodeType field at the " +
-                  $"declaration's real path, or move whatever occupies '{nodeType}' out of " +
-                  $"the way. Activation cannot proceed.";
-        // Error, and it names both sides — same level and same wording as the probe's branch,
-        // because it is the same misconfiguration someone has to resolve.
+        // Error, not Warning, and it names both sides: a name COLLISION is a misconfiguration someone
+        // has to resolve, so the line is actionable without a second incident.
         logger?.LogError(
             "EnrichWithNodeType: path '{NodeType}' is occupied by a node that is not a NodeType declaration ({Collision}) — instance '{InstancePath}' has no type to bind to; applying error overlay",
-            nodeType, collision, node.Path);
+            nodeType, NodeTypeDeclarationProbe.Describe(occupantNode), node.Path);
         return WithOverlaySelfHeal(
-            WithCompilationErrorOverlay(node, nodeType, msg),
+            WithPathOccupiedOverlay(node, nodeType, occupantNode),
             meshHub, nodeType, typeVersionAtOverlay: null, logger);
     }
 
-    private static string? ProbeCollision(
+    private static MeshNode? ProbeCollision(
         IReadOnlyCollection<MeshNode> candidates,
         System.Text.Json.JsonSerializerOptions options)
     {
@@ -563,7 +550,7 @@ internal static class NodeTypeEnrichmentHelpers
             if (!NodeTypeDeclarationProbe.IsProvablyNotADeclaration(candidate, options))
                 return null;
         }
-        return NodeTypeDeclarationProbe.Describe(candidates.First());
+        return candidates.First();
     }
 
     /// <param name="afterIndeterminateProbe">
@@ -2457,7 +2444,8 @@ internal static class NodeTypeEnrichmentHelpers
             intro: localize(BelowPackageFloorIntroKey, []),
             callToAction: localize(NoCodeChangeNeededKey, []),
             activityPath: activityPath,
-            activityLinkLabel: localize("ui.viewCompileLog", []));
+            activityLinkLabel: localize("ui.viewCompileLog", []),
+            heading: localize(PageUnavailableHeadingKey, []));
 
     /// <summary>
     /// Runs <paramref name="proceed"/> unless THIS process is below the declared dependency floor of
@@ -3727,6 +3715,63 @@ internal static class NodeTypeEnrichmentHelpers
         return node with { HubConfiguration = config => overlay(config).Set(nack) };
     }
 
+    /// <summary>
+    /// The OCCUPIED-PATH overlay (#10231): the instance names a NodeType path that a node which is
+    /// not a type declaration holds. A sibling of <see cref="WithClosedTypeSetOverlay"/> for the same
+    /// reason: the copy is resolved through <c>host.Localize</c> at RENDER time, off the viewer's
+    /// locale — and its own copy, because nothing failed to compile. The NACK keeps the English
+    /// sentence and the classification callers already see: it is the wire/log form.
+    /// </summary>
+    internal static MeshNode WithPathOccupiedOverlay(MeshNode node, string nodeType, MeshNode occupant)
+    {
+        var (occupantPath, occupantType, instancePath) = (occupant.Path, occupant.NodeType ?? "", node.Path);
+        Func<MessageHubConfiguration, MessageHubConfiguration> overlay =
+            config => config.AddLayout(layout =>
+                layout.WithNodePage(MeshNodeLayoutAreas.OverviewArea, (host, _) =>
+                    Observable.Return<UiControl?>(Controls.Stack
+                        .WithStyle(CompilationErrorCardStyle)
+                        .WithView(Controls.Markdown(BuildPathOccupiedMarkdown(
+                            (key, args) => host.Localize(key, args),
+                            nodeType, occupantPath, occupantType, instancePath)))),
+                    EmergencyPageProvenance));
+        var nack = new UnhandledMessageNack(
+            $"NodeType '{nodeType}' has no usable hub configuration for '{node.Path}': "
+            + $"NodeType '{nodeType}' is not registered: {NodeTypeDeclarationProbe.Describe(occupant)} "
+            + $"(referenced by instance '{node.Path}'). Point the instance's NodeType field at the "
+            + $"declaration's real path, or move whatever occupies '{nodeType}' out of "
+            + "the way. Activation cannot proceed.",
+            ErrorType.CompilationFailed,
+            nodeType);
+        return node with { HubConfiguration = config => overlay(config).Set(nack) };
+    }
+
+    /// <summary>Localization key for the occupied-path overlay's headline — takes the NodeType path,
+    /// the occupant's path, the occupant's NodeType and the instance path as <c>{0}</c>…<c>{3}</c>.</summary>
+    internal const string PathOccupiedSummaryKey = "ui.pathOccupiedSummary";
+
+    /// <summary>Localization key for the occupied-path overlay's lead-in.</summary>
+    internal const string PathOccupiedIntroKey = "ui.pathOccupiedIntro";
+
+    /// <summary>Localization key for the occupied-path overlay's guidance paragraph — takes the
+    /// occupied path as <c>{0}</c>.</summary>
+    internal const string PathOccupiedGuidanceKey = "ui.pathOccupiedGuidance";
+
+    /// <summary>Localization key for the heading every localized overlay page carries.</summary>
+    internal const string PageUnavailableHeadingKey = "ui.pageCannotBeDisplayed";
+
+    /// <summary>The occupied-path page's markdown, every user-visible string from the catalog; the
+    /// paths and the occupant's NodeType are identifiers and travel as arguments.</summary>
+    internal static string BuildPathOccupiedMarkdown(
+        Func<string, object?[], string> localize,
+        string nodeType, string occupantPath, string occupantType, string instancePath)
+        => BuildCompilationErrorMarkdownText(
+            errorMessage: localize(PathOccupiedSummaryKey,
+                [nodeType, occupantPath, occupantType, instancePath]),
+            guidance: localize(PathOccupiedGuidanceKey, [nodeType]),
+            intro: localize(PathOccupiedIntroKey, []),
+            callToAction: "",
+            heading: localize(PageUnavailableHeadingKey, []));
+
     /// <summary>Localization key for the closed-set overlay's headline — takes the NodeType path as <c>{0}</c>.</summary>
     internal const string ClosedTypeSetSummaryKey = "ui.closedTypeSetSummary";
 
@@ -3742,7 +3787,8 @@ internal static class NodeTypeEnrichmentHelpers
             errorMessage: localize(ClosedTypeSetSummaryKey, [nodeType]),
             guidance: localize(ClosedTypeSetGuidanceKey, []),
             intro: localize(ClosedTypeSetIntroKey, []),
-            callToAction: localize(NoCodeChangeNeededKey, []));
+            callToAction: localize(NoCodeChangeNeededKey, []),
+            heading: localize(PageUnavailableHeadingKey, []));
 
     /// <summary>Why the closed-set overlay carries no provenance line — the card names the one fact a
     /// reader is chasing (the type is not in this image), which the node's own stamps do not describe.</summary>
@@ -4119,7 +4165,8 @@ internal static class NodeTypeEnrichmentHelpers
             intro: localize(ExecutionRefusedIntroKey, []),
             callToAction: localize(NoCodeChangeNeededKey, []),
             activityPath: activityPath,
-            activityLinkLabel: localize("ui.viewCompileLog", []));
+            activityLinkLabel: localize("ui.viewCompileLog", []),
+            heading: localize(PageUnavailableHeadingKey, []));
 
     private static UiControl BuildCompilationErrorMarkdown(
         string errorMessage, string? guidance, string? intro = null, string? callToAction = null,
@@ -4149,17 +4196,19 @@ internal static class NodeTypeEnrichmentHelpers
     /// anchor pointing at the NodeType's last compile activity — the same route the
     /// NodeType's own Overview offers, which the broken INSTANCE page previously
     /// lacked entirely.</para>
+    /// <para><paramref name="heading"/> is the localized heading of the overlays whose copy comes
+    /// from the catalog; null keeps the English one.</para>
     /// </summary>
     internal static string BuildCompilationErrorMarkdownText(
         string errorMessage, string? guidance, string? intro = null, string? callToAction = null,
-        string? activityPath = null, string? activityLinkLabel = null)
+        string? activityPath = null, string? activityLinkLabel = null, string? heading = null)
     {
         var newlineIdx = errorMessage.IndexOf('\n');
         var header = newlineIdx >= 0 ? errorMessage[..newlineIdx].TrimEnd(':') : errorMessage;
         var body = newlineIdx >= 0 ? errorMessage[(newlineIdx + 1)..].TrimEnd() : string.Empty;
 
         var sb = new System.Text.StringBuilder();
-        sb.Append("# ⚠ This page can't be displayed\n\n");
+        sb.Append("# ⚠ ").Append(heading ?? "This page can't be displayed").Append("\n\n");
         sb.Append(intro ?? "There was a **compilation error** in this item's code, so its page couldn't be built.")
             .Append("\n\n");
         sb.Append("**").Append(header).Append("**\n");
