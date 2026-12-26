@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.RegularExpressions;
 
 namespace MeshWeaver.Mesh;
@@ -108,15 +109,44 @@ public sealed record IncompatibleModule(string Entry, string Name, string Error,
         };
     }
 
-    /// <summary>Builds the record from a failed install, extracting the missing member when named.</summary>
+    /// <summary>
+    /// Builds the record from a failed install, extracting the missing member when a load or binding
+    /// fault names one.
+    ///
+    /// <para>🚨 Only such a fault says what this build LACKS. Any other exception may quote a name too: a
+    /// container refusing a duplicate registration quotes the service type, and reading that as a missing
+    /// member reported a type the build did carry, sending the reader after a version gap that did not
+    /// exist (MeshWeaver.Plugins#8728).</para>
+    /// </summary>
     public static IncompatibleModule From(string entry, Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
         var name = Path.GetFileNameWithoutExtension(entry) ?? entry;
         var error = $"{exception.GetType().Name}: {exception.Message}";
-        var match = QuotedMember.Match(exception.Message ?? string.Empty);
+        var fault = LoadOrBindingFault(exception);
+        if (fault is not null && !ReferenceEquals(fault, exception))
+            error += $" ---> {fault.GetType().Name}: {fault.Message}";
+        var match = QuotedMember.Match(fault?.Message ?? string.Empty);
         return new IncompatibleModule(entry, name, error, match.Success ? match.Groups[1].Value : null);
     }
+
+    /// <summary>The first fault in <paramref name="exception"/>'s chain by which the runtime says that a
+    /// member, a type or an assembly cannot be bound; null when the chain holds none.</summary>
+    private static Exception? LoadOrBindingFault(Exception? exception) => exception switch
+    {
+        null => null,
+        MissingMemberException or TypeLoadException => exception,
+        FileNotFoundException { FileName: { } file } when NamesAnAssembly(file) => exception,
+        FileLoadException { FileName: { } file } when NamesAnAssembly(file) => exception,
+        ReflectionTypeLoadException load =>
+            load.LoaderExceptions.Select(LoadOrBindingFault).FirstOrDefault(fault => fault is not null),
+        AggregateException aggregate =>
+            aggregate.InnerExceptions.Select(LoadOrBindingFault).FirstOrDefault(fault => fault is not null),
+        _ => LoadOrBindingFault(exception.InnerException),
+    };
+
+    private static bool NamesAnAssembly(string file) =>
+        file.Contains("Version=", StringComparison.Ordinal) || file.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The operator-facing sentence: which module, what it wanted, and what to do about it. Used
@@ -127,7 +157,10 @@ public sealed record IncompatibleModule(string Entry, string Name, string Error,
         + (MissingMember is null
             ? $"{Error}. "
             : $"It requires '{MissingMember}', which this build does not have. ")
-        + "This replica is degraded, not healthy: the module's features are absent. Its build and "
-        + "the platform's disagree — move BOTH halves together (the module set and the image), "
-        + $"never one alone. Entry: {Entry}";
+        + "This replica is degraded, not healthy: the module's features are absent. "
+        + (MissingMember is null && !RefusedBeforeLoad
+            ? "Nothing was named that this build lacks, so the error above is the cause to fix. "
+            : "Its build and the platform's disagree — move BOTH halves together (the module set and "
+              + "the image), never one alone. ")
+        + $"Entry: {Entry}";
 }

@@ -98,29 +98,40 @@ def run_step(body: str, env: dict[str, str], workspace: Path) -> subprocess.Comp
 CALLER_WORKFLOW = ".github/workflows/ci.yml"
 
 
-def tip_run_env(ws: Path, status: str | None, conclusion: str | None = None) -> dict[str, str]:
+def tip_run_env(ws: Path, status: str | None, conclusion: str | None = None,
+                scope: object = None) -> dict[str, str]:
     """Env for the `newer` step with a stub `gh` on PATH whose runs listing reports the trunk tip's
     run of CALLER_WORKFLOW as `status`. The step reads the tip run's STATE before it may stand a module
     down (only `in_progress` may), so a harness that supplies no listing tests nothing but `unreadable`.
-    `status=None` makes the stub REFUSE the read (a caller granting no `actions: read`)."""
+    `status=None` makes the stub REFUSE the read (a caller granting no `actions: read`).
+    `scope` is the body of the tip run's `publication-scope` artifact; None = the run has uploaded none."""
     bindir = ws / "_bin"
     bindir.mkdir(exist_ok=True)
     listing = ws / "_temp" / "fake-tip-runs.json"
     listing.parent.mkdir(exist_ok=True)
     listing.write_text("" if status is None else json.dumps({"total_count": 1, "workflow_runs": [
-        {"path": CALLER_WORKFLOW, "status": status, "conclusion": conclusion}]}))
+        {"id": 77, "path": CALLER_WORKFLOW, "status": status, "conclusion": conclusion}]}))
+    scope_zip, scope_listing = ws / "_temp" / "fake-scope.zip", ws / "_temp" / "fake-scope-artifacts.json"
+    with zipfile.ZipFile(scope_zip, "w") as zf:
+        zf.writestr("publication-scope.json", scope if isinstance(scope, str) else json.dumps(scope))
+    scope_listing.write_text(json.dumps({"total_count": 0 if scope is None else 1, "artifacts": [] if scope is None
+                                         else [{"id": 5, "name": "publication-scope", "expired": False}]}))
     gh = bindir / "gh"
     gh.write_text("#!/usr/bin/env bash\n"
                   "case \"$1 $2\" in\n"
                   "  \"api repos/Systemorph/Acme/actions/runs?\"*)\n"
                   "    [ -s \"$FAKE_TIP_RUNS\" ] || { echo 'HTTP 403: Resource not accessible by integration' >&2; exit 1; }\n"
                   "    cat \"$FAKE_TIP_RUNS\" ;;\n"
+                  "  \"api repos/Systemorph/Acme/actions/runs/77/artifacts?name=publication-scope\")\n"
+                  "    cat \"$FAKE_SCOPE_LISTING\" ;;\n"
+                  "  \"api repos/Systemorph/Acme/actions/artifacts/5/zip\") cat \"$FAKE_SCOPE_ZIP\" ;;\n"
                   "  *) echo \"stub gh: unexpected call: $*\" >&2; exit 2 ;;\n"
                   "esac\n")
     gh.chmod(0o755)
     return {"REPO": "Systemorph/Acme",
             "CALLER_WORKFLOW_REF": f"Systemorph/Acme/{CALLER_WORKFLOW}@refs/heads/main",
             "FAKE_TIP_RUNS": str(listing),
+            "FAKE_SCOPE_LISTING": str(scope_listing), "FAKE_SCOPE_ZIP": str(scope_zip),
             "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"}
 
 
@@ -487,6 +498,24 @@ def main() -> int:  # noqa: C901
               and "Resource not accessible" in (r.stdout + r.stderr), r.stdout + r.stderr)
         r = run_step(newer_body, dict(env, **tip_run_env(ws, "in_progress")), ws)
         check("NEGATIVE CONTROL: the same commit with its run back IN PROGRESS stands the module down again",
+              r.returncode == 0 and set(decided()) == {"MeshWeaver.AI"}, r.stdout + r.stderr)
+        # A RUNNING tip run that WITHHOLDS the package hands nothing over (MeshWeaver.Plugins#8727): a
+        # caller that names its scope artifact stands a module down only for a package it lists.
+        named = dict(env, SCOPE_ARTIFACT="publication-scope", ARTIFACT_STORE="gha")
+        r = run_step(newer_body, dict(named, **tip_run_env(ws, "in_progress", scope={"publishes": []})), ws)
+        check("a RUNNING tip run whose scope does not publish the package stands NOTHING down — this run publishes it",
+              r.returncode == 0 and decided() == {} and "does not publish `AI`" in (r.stdout + r.stderr),
+              r.stdout + r.stderr)
+        r = run_step(newer_body, dict(named, **tip_run_env(ws, "in_progress")), ws)
+        check("a RUNNING tip run that has not decided its scope yet stands NOTHING down",
+              r.returncode == 0 and decided() == {} and "no `publication-scope` artifact" in (r.stdout + r.stderr),
+              r.stdout + r.stderr)
+        r = run_step(newer_body, dict(named, **tip_run_env(ws, "in_progress", scope="not json")), ws)
+        check("a scope artifact that cannot be read stands NOTHING down, and says so",
+              r.returncode == 0 and decided() == {} and "could not be read" in (r.stdout + r.stderr),
+              r.stdout + r.stderr)
+        r = run_step(newer_body, dict(named, **tip_run_env(ws, "in_progress", scope={"publishes": ["AI"]})), ws)
+        check("NEGATIVE CONTROL: a RUNNING tip run whose scope publishes the package stands the module down",
               r.returncode == 0 and set(decided()) == {"MeshWeaver.AI"}, r.stdout + r.stderr)
         r = run_step(newer_body, dict(env, TRUNK=""), ws)
         check("no default branch on the event is RED ('cannot tell' never publishes)", r.returncode == 1,
