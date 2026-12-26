@@ -150,6 +150,63 @@ public class GateInstallsUpstreamPackagesTest(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// A package of the SAME repo the change does not reach (MeshWeaver.Plugins#8811, <c>--support</c>):
+    /// installed, so the gated package's typed nodes resolve, and none of its own types judged. A list
+    /// that leaves nothing to gate is refused, never a pass.
+    /// </summary>
+    [Fact(Timeout = 900_000)]
+    public async Task APackageTheChangeDoesNotReach_IsInstalledAndNotJudged()
+    {
+        var repo = TempDirectory("mw-support");
+        try
+        {
+            Write(repo, "Base/index.json", BaseIndexJson);
+            Write(repo, "Base/Widget.json", BaseTypeJson);
+            Write(repo, "Base/Widget/Source/Widget.cs", BaseSource);
+            Write(repo, "Course/index.json", CourseIndexJson);
+            Write(repo, "Course/Lesson1.json", CourseLessonJson);
+            Write(repo, "Course/Card.json", CourseCardJson);
+            Write(repo, "Course/Card/Source/Card.cs", CourseCardSource);
+
+            async Task<GateReport> Gate(params string[] notReached)
+            {
+                var log = new StringWriter();
+                var report = await PluginGateRunner.Run(new GateOptions
+                {
+                    RepoRoot = repo,
+                    Output = log,
+                    NotReached = [.. notReached],
+                    CompileTimeout = TimeSpan.FromMinutes(4),
+                    RenderTimeout = TimeSpan.FromMinutes(2),
+                }).FirstAsync().Await(TestContext.Current.CancellationToken);
+                report.WriteSummary(log);
+                output.WriteLine(log.ToString());
+                return report;
+            }
+
+            var report = await Gate("Base");
+            Assert.Null(report.FatalError);
+            var support = report.Packages.Single(p => p.Id == "Base");
+            Assert.True(support.Support && support.NotReached);
+            Assert.Null(support.InstallError);
+            Assert.Empty(support.NodeTypes);
+            var gated = report.Packages.Single(p => p.Id == "Course");
+            Assert.False(gated.Support);
+            Assert.Null(gated.InstallError);
+            Assert.NotEmpty(gated.NodeTypes);
+            Assert.Equal(0, report.ExitCode);
+
+            var nothing = await Gate("Base", "Course");
+            Assert.Contains("nothing would be gated", nothing.FatalError);
+            Assert.NotEqual(0, nothing.ExitCode);
+        }
+        finally
+        {
+            Cleanup(repo);
+        }
+    }
+
+    /// <summary>
     /// 🚨 The same satellite FANNED OUT (MeshWeaver#10270): two real shard runs with the seed. The
     /// receipts must count the repo's two packages, not the seeded one, because the fold compares that
     /// total with the packages the shards judged; and each package is judged on exactly one shard.

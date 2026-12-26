@@ -325,7 +325,7 @@ is an input even when it lives outside `src/`. Unknown paths, absent graphs and 
 full validation; malformed or missing inventory entries fail. Selection and execution must be
 reconciled by the caller's stable required check.
 
-Two precisions keep the selection to what a change can actually reach (2026-10-03, measured on
+Three precisions keep the selection to what a change can actually reach (2026-10-03, measured on
 MeshWeaver.Plugins#2734, which changed only a vendored Monaco bundle under
 `src/MeshWeaver.Blazor/wwwroot/` and owed 14 portal-host suites, four 22-minute Blazor legs among them):
 
@@ -340,7 +340,15 @@ MeshWeaver.Plugins#2734, which changed only a vendored Monaco bundle under
   either. Such a path selects only the owner, its sibling `<owner>.Test`, and an entry that links it or
   declares it as an input. A caller without that helper keeps the plain closure rule.
 
-The caller's own declared selector (MeshWeaver.Plugins `scripts/ci-tests.py`) applies the same two rules
+- **A linked file is not its whole project** (2026-12-26, MeshWeaver.Plugins#8811).
+  `<Compile Include="../X/F.cs"/>` reads one file, which the rule above matches. The caller's `graph_of`
+  also makes it an edge to all of X, because a module's version must move with every byte it may carry. A
+  caller whose `project-closure.py` has a `selection_graph` answers the closure without the link edges
+  that match covers. It may only remove edges: an absent, failing or differently shaped answer keeps
+  `graph_of`. The caller must then declare what a suite reads as text from a project it only linked;
+  MeshWeaver.Plugins refuses a suite whose code names an uncovered path under `src/`.
+
+The caller's own declared selector (MeshWeaver.Plugins `scripts/ci-tests.py`) applies the same three rules
 with the same grammar, so the reconcile agrees by construction. The per-PR analysis is the caller's
 page `Hosting/CiAffectedClosure`.
 

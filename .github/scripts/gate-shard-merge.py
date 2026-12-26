@@ -417,6 +417,20 @@ def self_test() -> int:
     }, 2)
     check("an ungated support package with the annotation is still a cover problem",
           any("fell between the slices" in p for p in problems), str(problems))
+    # 🎯 MeshWeaver.Plugins#8811: packages the change does not reach are gated by no shard and are not in
+    # the total, so the fold is green and still lists them once, marked. The tester's own receipt.
+    mark = "[support: installed, not gated: this change does not reach it]"
+    merged, problems = fold({i: _log(i, 2, 2, [own], ["Store"]).replace("[support: installed, gated on another shard]", mark)
+                             for i, own in ((1, "AI"), (2, "Crm"))}, 2)
+    summary = merged.split(SUMMARY_HEADER)[-1]
+    check("packages the change does not reach fold green and are listed once, marked",
+          not problems and summary.count("[PASS] Store (") == 1 and mark in summary, str(problems) + summary[-400:])
+    receipt = PLAN_RE.match("shard 2/2: gating 1 of 2 discovered package(s) — Crm; installing 1 support package(s) gated on "
+                            "another shard: AI; installing 1 package(s) this change does not reach, gated by no shard: Store; "
+                            "installing 1 upstream package(s) gated by the repo that owns them: Edu")
+    check("a receipt naming packages the change does not reach parses, and they are not upstream",
+          receipt is not None and (receipt["discovered"], receipt["names"], receipt["upstream"]) == ("2", "Crm", "Edu"),
+          str(receipt and receipt.groupdict()))
     # An unrecognised trailer is refused, never read as gated OR as support.
     unknown = _log(2, 2, 2, ["B"]).replace("[PASS] B (3 node(s), 1 type(s))",
                                            "[PASS] B (3 node(s), 1 type(s)) [something new]")
