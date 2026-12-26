@@ -319,10 +319,15 @@ public record VirtualTypeSource<T>(
     ///
     /// <para>🚨 <c>RefCount</c> decides under its lock that the last subscriber left, but releases the
     /// upstream after it. A subscriber that attaches in between is handed the connection that is about
-    /// to close, and then follows nothing for as long as it lives. Every start runs into that window:
+    /// to close, and then follows nothing for as long as it lives. Every start can run into that window:
     /// the initialization takes one value and leaves while the data source attaches for good. The
     /// collection then kept its first rows for ever, with no error and no log line
     /// (MeshWeaver#10223).</para>
+    ///
+    /// <para>The provider's own subscribe and dispose run inside the lock, because the window closes
+    /// only when the release is part of the leaving. A provider must therefore not block in either:
+    /// it would hold up everyone who attaches to or leaves this collection. Work that waits belongs on
+    /// an <c>IIoPool</c>, as everywhere else.</para>
     /// </summary>
     private static IObservable<IEnumerable<T>> OneAtATime(IObservable<IEnumerable<T>> chain)
     {

@@ -29,6 +29,7 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
     private readonly TestScheduler clock = new();
 
     private ImmutableList<Subject<IEnumerable<Row>>> opened = [];
+    private int builds;
     private volatile bool faulted;
     private IObservable<IEnumerable<Row>>? kept;
 
@@ -39,7 +40,10 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
             {
                 source.ProviderRetryScheduler = clock;
                 return source.WithVirtualType<Row>(_ =>
-                    kept ?? Open());
+                {
+                    Interlocked.Increment(ref builds);
+                    return kept ?? Open();
+                });
             }));
 
     /// <summary>Each subscription opens the source anew; before the fault an opening starts with one row.</summary>
@@ -50,9 +54,10 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
         return !faulted ? rows.StartWith([new Row("before")]) : rows.AsObservable();
     });
 
-    private IObservable<string> Collection(IMessageHub hub) => hub.GetWorkspace()
-        .GetStream(new CollectionReference(nameof(Row)))!
-        .Select(change => string.Join(",", change.Value!.Instances.Values.OfType<Row>().Select(row => row.Id)));
+    private static IObservable<string> Collection(IMessageHub hub) =>
+        (hub.GetWorkspace().GetStream(new CollectionReference(nameof(Row)))
+            ?? throw new InvalidOperationException("the hub serves no collection of rows"))
+        .Select(change => string.Join(",", change.Value?.Instances.Values.OfType<Row>().Select(row => row.Id) ?? []));
 
     private async Task<IMessageHub> StartThenTimeOut()
     {
@@ -88,25 +93,25 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
 
     /// <summary>
     /// A provider that keeps its own replayed stream is never rebuilt: every attempt ends at once with
-    /// the first fault. Six attempts fit into 31 seconds, which is how the report's lines were spaced.
+    /// the first fault. The first fault and five rebuilds fit into 31 seconds, as in the report.
     /// </summary>
     [Fact(Timeout = 60_000)]
-    public async Task AProviderThatKeepsItsFaultedStream_NeverAsksItsSourceForTheCollectionAgain()
+    public async Task AProviderThatKeepsItsFaultedStream_NeverRecovers()
     {
-        kept = Open().Replay(1).RefCount();
+        var keptStream = Open().Replay(1).RefCount();
+        kept = keptStream;
         var hub = await StartThenTimeOut();
-        var beforeTheRebuilds = opened.Count;
+        var openedBefore = opened.Count;
+        var buildsBefore = builds;
 
         for (var attempt = 1; attempt <= 6; attempt++)
-        {
             clock.AdvanceBy(VirtualDataSource.ProviderRetryDelay(attempt).Ticks);
-            // Even a source that answers now does not get through the stream that already ended.
-            foreach (var rows in opened.Skip(beforeTheRebuilds))
-                rows.OnNext([new Row("after")]);
-        }
+
+        builds.Should().Be(buildsBefore + 6, "the data source did ask the provider again, six times");
+        opened.Count.Should().Be(openedBefore, "but the provider never asked its source again");
 
         Exception? replayed = null;
-        using var late = kept!.Subscribe(_ => { }, fault => replayed = fault);
+        using var late = keptStream.Subscribe(_ => { }, fault => replayed = fault);
         replayed.Should().BeOfType<TimeoutException>("the kept stream still answers with the first fault");
         await Collection(hub).Should().Within(TestTimeouts.Convergence).Match(ids => ids == "before",
             "the collection is where the fault left it", TestContext.Current.CancellationToken);
@@ -124,8 +129,8 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
         var received = new ConcurrentQueue<string>();
         Thread? second = null;
         bool? letInHalfway = null;
-        VirtualTypeSource<Row>? typeSource = null;
-        typeSource = new VirtualTypeSource<Row>(GetHost().GetWorkspace(), "probe", _ =>
+        Func<IObservable<IEnumerable<Row>>> shared = Observable.Empty<IEnumerable<Row>>;
+        var typeSource = new VirtualTypeSource<Row>(GetHost().GetWorkspace(), "probe", _ =>
             Observable.Create<IEnumerable<Row>>(observer =>
             {
                 var upstream = rows.StartWith([new Row("first")]).Subscribe(observer);
@@ -135,7 +140,7 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
                     if (second is not null)
                         return;
                     // The first reader is leaving right now; the second one arrives.
-                    second = new Thread(() => typeSource!.StreamUpdates()
+                    second = new Thread(() => shared()
                         .Subscribe(list => received.Enqueue(string.Join(",", list.Select(row => row.Id)))))
                         { IsBackground = true };
                     second.Start();
@@ -145,10 +150,12 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
                 });
             }));
 
+        shared = typeSource.StreamUpdates;
+
         using (typeSource.StreamUpdates().Take(1).Subscribe(_ => { })) { }
 
         second.Should().NotBeNull("the premise: the first reader let go of the provider");
-        second!.Join(TestTimeouts.Convergence).Should().BeTrue("the second reader attaches");
+        (second?.Join(TestTimeouts.Convergence) ?? false).Should().BeTrue("the second reader attaches");
         letInHalfway.Should().Be(false, "it waits until the first one has left");
         rows.OnNext([new Row("later")]);
         received.Should().Contain("later", "and it follows the provider");
