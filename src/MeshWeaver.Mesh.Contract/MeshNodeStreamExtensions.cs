@@ -1769,7 +1769,15 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     /// <returns>A cold observable — the adoption runs on Subscribe — emitting the state the
     /// node holds afterwards (the adopted node, or the unchanged live node when it is already
     /// at or past the durable version).</returns>
-    public IObservable<MeshNode> AdoptPersisted(MeshNode persisted)
+    public IObservable<MeshNode> AdoptPersisted(MeshNode persisted) => AdoptPersisted(persisted, liveNodeDeleted: false);
+
+    /// <summary><see cref="AdoptPersisted(MeshNode)"/> for an owner that knows whether the node it holds
+    /// was deleted. If so, and that node has no creation date, a dated row is the node created in its
+    /// place and is adopted whatever its version (#10267).</summary>
+    /// <param name="persisted">The node exactly as persisted, carrying its durable version.</param>
+    /// <param name="liveNodeDeleted">Whether the node the hub holds is known to be deleted.</param>
+    /// <returns>As <see cref="AdoptPersisted(MeshNode)"/>.</returns>
+    internal IObservable<MeshNode> AdoptPersisted(MeshNode persisted, bool liveNodeDeleted)
     {
         ArgumentNullException.ThrowIfNull(persisted);
         if (!IsOwn)
@@ -1778,7 +1786,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                 + $"hub '{_workspace.Hub.Address}'. Only the owning hub observes its own node's "
                 + "storage change feed; a cross-hub caller has no durable-version authority.");
         return new RequireSubscribeObservable<MeshNode>(
-            UpdateOwn(_ => persisted, adoptPersisted: true)
+            UpdateOwn(_ => persisted, adoptPersisted: true, liveNodeDeleted: liveNodeDeleted)
                 // Same clamp as Update — see the comment there.
                 .CarryAccessContext(_workspace.Hub.ServiceProvider, restoreNullCapture: true)
                 .Select(n => EnsureTypedContent(n, _jsonOptions, _contentTypeRegistry)),
@@ -1788,9 +1796,10 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
 
     /// <summary>True when <paramref name="persisted"/> is a LATER incarnation of the path than
     /// <paramref name="live"/> — created after it (microsecond precision, the precision every store
-    /// keeps). A node with no creation date has no known incarnation and is never "later".</summary>
-    private static bool IsLaterIncarnation(MeshNode persisted, MeshNode live)
-        => persisted.CreatedDate != default && live.CreatedDate != default
+    /// keeps). A row with no creation date is never "later"; over a live node without one, a dated row is
+    /// later only when that live node is known to be deleted.</summary>
+    private static bool IsLaterIncarnation(MeshNode persisted, MeshNode live, bool liveNodeDeleted)
+        => persisted.CreatedDate != default && (live.CreatedDate != default || liveNodeDeleted)
            && StorageIncarnation.Normalize(persisted.CreatedDate) > StorageIncarnation.Normalize(live.CreatedDate);
 
     /// <summary>True when <paramref name="persisted"/> is an EARLIER incarnation than <paramref name="live"/>
@@ -1811,12 +1820,14 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     }
 
     /// <param name="update">The value transform.</param>
-    /// <param name="adoptPersisted">True for <see cref="AdoptPersisted"/>: an observation of
+    /// <param name="adoptPersisted">True for <see cref="AdoptPersisted(MeshNode)"/>: an observation of
     /// durable state — neither minted nor stamped.</param>
     /// <param name="auditContext">The caller's authenticated context, captured on the caller's
     /// thread; it attributes the write through <see cref="ApplyAuditStamp"/>.</param>
+    /// <param name="liveNodeDeleted">For an adoption: whether the node the hub holds is known to be deleted.</param>
     private IObservable<MeshNode> UpdateOwn(
-        Func<MeshNode, MeshNode> update, bool adoptPersisted = false, AccessContext? auditContext = null)
+        Func<MeshNode, MeshNode> update, bool adoptPersisted = false, AccessContext? auditContext = null,
+        bool liveNodeDeleted = false)
         => Observable.Create<MeshNode>(observer =>
         {
             var refStream = _workspace.GetStream(new MeshNodeReference())
@@ -1993,7 +2004,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // a lagged echo, and an EARLIER incarnation never replaces a later one.
                             if (IsEarlierIncarnation(updated, current)
                                 || (updated.Version <= current.Version
-                                    && !IsLaterIncarnation(updated, current)))
+                                    && !IsLaterIncarnation(updated, current, liveNodeDeleted)))
                             {
                                 EmitOnce(current);
                                 return null;
