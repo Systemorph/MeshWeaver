@@ -218,6 +218,52 @@ public class GateShardPlanTest
 
     // ── the receipt ─────────────────────────────────────────────────────────────────────────
 
+    // ── packages the change does not reach (--support): installed where needed, gated by nobody ──
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void PackagesTheChangeDoesNotReach_AreGatedByNoShard_AndTheSlicesStillCoverTheRest(int total)
+    {
+        var packages = new[] { Package("Store"), Package("AI", "Store"), Package("Crm", "AI"), Package("Mail"), Package("X", "Mail") };
+        var ordered = LocalNodeRepo.OrderByDependencies(packages, NoFiles);
+        var shards = Enumerable.Range(1, total).Select(i => GateShardPlan.Assign(
+            ordered, LocalNodeRepo.DependencyMap(packages, NoFiles), new GateShard(i, total), [], ["Store", "AI"])).ToList();
+
+        Assert.Equal(["Crm", "Mail", "X"], shards.SelectMany(s => s.Gated.Select(p => p.Id)).Order());
+        Assert.All(shards, s => Assert.Equal(3, s.Discovered));
+        // The shard holding Crm installs both, in dependency order, although nobody gates them.
+        var crm = shards.Single(s => s.Gated.Any(p => p.Id == "Crm"));
+        Assert.Equal(["Store", "AI"], crm.NotReached.Select(p => p.Id));
+        Assert.Equal(["Store", "AI", "Crm"], crm.Installed.Select(p => p.Id).Where(id => id is "Store" or "AI" or "Crm"));
+    }
+
+    [Fact]
+    public void NoSupportList_GatesEveryPackage()
+    {
+        var packages = new[] { Package("Store"), Package("AI", "Store") };
+        var ordered = LocalNodeRepo.OrderByDependencies(packages, NoFiles);
+        var all = GateShardPlan.Assign(ordered, LocalNodeRepo.DependencyMap(packages, NoFiles), new GateShard(1, 1), []);
+        Assert.Equal(["Store", "AI"], all.Gated.Select(p => p.Id));
+        Assert.Empty(all.NotReached);
+        // A name that is no mounted package takes nothing out of the gate.
+        var unknown = GateShardPlan.Assign(
+            ordered, LocalNodeRepo.DependencyMap(packages, NoFiles), new GateShard(1, 1), [], ["Gone"]);
+        Assert.Equal(["Store", "AI"], unknown.Gated.Select(p => p.Id));
+    }
+
+    [Fact]
+    public void DescribeNamesThePackagesTheChangeDoesNotReachApart()
+    {
+        var packages = new[] { Package("Store"), Package("AI", "Store"), Package("Crm", "AI") };
+        var ordered = LocalNodeRepo.OrderByDependencies(packages, NoFiles);
+        var line = GateShardPlan.Describe(new GateShard(2, 2), GateShardPlan.Assign(
+            ordered, LocalNodeRepo.DependencyMap(packages, NoFiles), new GateShard(2, 2), [], ["Store"]));
+        Assert.Equal("shard 2/2: gating 1 of 2 discovered package(s) — Crm; installing 1 support package(s) gated on "
+                     + "another shard: AI; installing 1 package(s) this change does not reach, gated by no shard: Store", line);
+    }
+
     [Fact]
     public void DescribeNamesTheDiscoveredTotalAndBothSets()
     {

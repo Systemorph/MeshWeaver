@@ -69,7 +69,7 @@ public static class GateShardPlan
     /// <param name="Gated">The packages this shard judges, in dependency order.</param>
     /// <param name="Support">
     /// Packages installed only so <paramref name="Gated"/>'s installs resolve — gated on another
-    /// shard, in dependency order.
+    /// shard, or on none (<see cref="NotReached"/>), in dependency order.
     /// </param>
     /// <param name="Installed">
     /// Everything the shard installs, the upstream packages included. 🚨 In the RUN's dependency order, never the slice's own and
@@ -86,7 +86,14 @@ public static class GateShardPlan
         /// </summary>
         public required ImmutableList<PackageManifest> Upstream { get; init; }
 
-        /// <summary>How many packages all shards together have to gate: the repo's own.</summary>
+        /// <summary>
+        /// The part of <see cref="Support"/> no shard gates: the repo's own packages the change does
+        /// not reach, mounted because something it does reach needs them (<c>--support</c>).
+        /// </summary>
+        public ImmutableList<PackageManifest> NotReached { get; init; } = [];
+
+        /// <summary>How many packages all shards together have to gate: the repo's own, less those
+        /// the change does not reach.</summary>
         public required int Discovered { get; init; }
     }
 
@@ -101,14 +108,18 @@ public static class GateShardPlan
     /// <param name="upstreamIds">The packages that came from the seed: never gated, never sliced.
     /// Disjoint from the repo's own ids: <see cref="SeedPackages.Materialize"/> skips a bundle whose
     /// package the repo carries itself.</param>
+    /// <param name="notReachedIds">The repo's own packages the change does not reach (<c>--support</c>):
+    /// never gated and never sliced either, so the slices still cover the total exactly.</param>
     public static Assignment Assign(
         IReadOnlyList<PackageManifest> ordered,
         ImmutableDictionary<string, ImmutableHashSet<string>> dependencies,
         GateShard shard,
-        ImmutableHashSet<string> upstreamIds)
+        ImmutableHashSet<string> upstreamIds,
+        ImmutableHashSet<string>? notReachedIds = null)
     {
         var own = ordered.Where(p => !upstreamIds.Contains(p.Id)).ToImmutableList();
-        var gatedIds = own
+        var toGate = own.Where(p => notReachedIds?.Contains(p.Id) != true).ToImmutableList();
+        var gatedIds = toGate
             .Where((_, position) => position % shard.Total == shard.Index - 1)
             .Select(p => p.Id)
             .ToImmutableHashSet(StringComparer.Ordinal);
@@ -133,7 +144,9 @@ public static class GateShardPlan
         {
             Upstream = ordered.Where(p => upstreamIds.Contains(p.Id) && supportIds.Contains(p.Id))
                 .ToImmutableList(),
-            Discovered = own.Count,
+            NotReached = own.Where(p => supportIds.Contains(p.Id) && notReachedIds?.Contains(p.Id) == true)
+                .ToImmutableList(),
+            Discovered = toGate.Count,
         };
     }
 
@@ -145,8 +158,12 @@ public static class GateShardPlan
     /// </summary>
     public static string Describe(GateShard shard, Assignment assignment) =>
         $"shard {shard}: gating {assignment.Gated.Count} of {assignment.Discovered} discovered package(s)"
-        + $" — {Join(assignment.Gated)}; installing {assignment.Support.Count} support package(s)"
-        + $" gated on another shard: {Join(assignment.Support)}"
+        + $" — {Join(assignment.Gated)}; installing {assignment.Support.Count - assignment.NotReached.Count} support package(s)"
+        + $" gated on another shard: {Join(assignment.Support.RemoveRange(assignment.NotReached))}"
+        + (assignment.NotReached.Count == 0
+            ? string.Empty
+            : $"; installing {assignment.NotReached.Count} package(s) this change does not reach, gated by no shard: "
+              + Join(assignment.NotReached))
         + (assignment.Upstream.Count == 0
             ? string.Empty
             : $"; installing {assignment.Upstream.Count} upstream package(s) gated by the repo that owns them: "

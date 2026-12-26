@@ -753,6 +753,7 @@ jobs:
       shards: ${{ steps.plan.outputs.shards }}
       matrix: ${{ steps.plan.outputs.matrix }}
       mount: ${{ steps.affected.outputs.mount }}
+      support: ${{ steps.affected.outputs.support }}
       run_all: ${{ steps.affected.outputs.run_all }}
       nothing-to-gate: ${{ steps.plan.outputs.nothing_to_gate }}
       # The platform every shard gates against: the caller's pins verbatim, or — both empty — the
@@ -957,6 +958,24 @@ jobs:
             echo "mount=$(jq -r '.mount | join(" ")' affected.json)"
             echo "run_all=$(jq -r '.runAll' affected.json)"
           } >> "$GITHUB_OUTPUT"
+          # 🎯 MOUNTED IS NOT REACHED (MeshWeaver.Plugins#8811). The mount also holds packages the diff
+          # does not reach: something it does reach needs them installed. The caller's selector names
+          # them `support`; the tester installs them and gates the rest. The bake still compiles every
+          # mounted package. PULL REQUESTS ONLY, and only a list that is plainly right: strings, all of
+          # them mounted, with something left to gate. Anything else (a full run, a selector without the
+          # field, a malformed answer) is an EMPTY list, which gates everything mounted, as before.
+          SUPPORT=''
+          if [ "$EVENT" = "pull_request" ]; then
+            SUPPORT=$(jq -r '
+              (.mount // []) as $m | (.support // []) as $s
+              | if .runAll == false and ($s | type) == "array" and ($s | length) > 0
+                   and ($s | all(type == "string" and test("^[A-Za-z0-9_.-]+$")))
+                   and ($s - $m | length) == 0 and ($m - $s | length) > 0
+                then $s | join(" ") else "" end' affected.json) \
+              || { echo "::warning title=support list unreadable::every mounted package is gated"; SUPPORT=''; }
+          fi
+          echo "support=$SUPPORT" >> "$GITHUB_OUTPUT"
+          [ -z "$SUPPORT" ] || echo "installed, not gated (the diff does not reach them): $SUPPORT"
       # 🚨 The matrix is `[]` for exactly ONE reason — a pull_request whose diff reaches no module
       # content — and that reason is recorded as its own output so the aggregate job can ASSERT the
       # pairing instead of reading a skipped `gate` job as "fine". GitHub refuses a matrix with no
@@ -968,6 +987,7 @@ jobs:
         env:
           SHARDS: ${{ inputs.shards }}
           MOUNT: ${{ steps.affected.outputs.mount }}
+          SUPPORT: ${{ steps.affected.outputs.support }}
           RUN_ALL: ${{ steps.affected.outputs.run_all }}
         run: |
           set -euo pipefail
@@ -1007,6 +1027,8 @@ jobs:
           if [ "$RUN_ALL" != "true" ]; then
             AFFECTED=$(printf '%s' "$MOUNT" | tr -s '[:space:]' '\n' | grep -c '[^[:space:]]' || true)
             [ -n "$AFFECTED" ] || AFFECTED=0
+            # `support` is a strict subset of the mount and no shard gates it: it fills no slice.
+            for _ in ${SUPPORT:-}; do AFFECTED=$((AFFECTED - 1)); done
             if [ "$AFFECTED" -lt "$EFFECTIVE" ]; then
               echo "narrowed run: $AFFECTED affected package(s) ($MOUNT) — fanning across $AFFECTED shard(s), not the caller's $SHARDS, so no shard is handed an empty slice (MeshWeaver#4175)"
               EFFECTIVE="$AFFECTED"
@@ -2677,6 +2699,7 @@ jobs:
           WARNING_BASELINE_FILE: ${{ inputs.warning-baseline-file }}
           DYNAMIC_BASELINE_FILE: ${{ inputs.dynamic-baseline-file }}
           AFFECTED_MOUNT: ${{ needs.plan.outputs.mount }}
+          SUPPORT: ${{ needs.plan.outputs.support }}
           AFFECTED_RUN_ALL: ${{ needs.plan.outputs.run_all }}
           # `<index>/<total>`, or empty for the unsharded lane — see the `shards` input.
           SHARD: ${{ needs.plan.outputs.shards != '1' && format('{0}/{1}', matrix.shard, needs.plan.outputs.shards) || '' }}
@@ -3049,6 +3072,17 @@ jobs:
             SHARD_ARGS=(--shard "$SHARD")
             echo "this job gates shard $SHARD"
           fi
+          # The packages the diff does not reach (`plan`). A tester that predates `--support` gates them
+          # too, which is what it always did: said, never a red.
+          SUPPORT_ARGS=()
+          if [ -n "${SUPPORT:-}" ]; then
+            TESTER_MOUNTS=()
+            support_help="$(run_tester --help 2>&1)" || support_help=''
+            case "$support_help" in
+              *--support*) SUPPORT_ARGS=(--support "${SUPPORT// /,}") ;;
+              *) echo "::notice title=support packages gated too::this platform's tester does not know --support, so every mounted package is gated" ;;
+            esac
+          fi
           # `--app`: the gate must RUN AS the portal host (it resolves the portal's identity),
           # refused before a mesh boots otherwise — a gate running as another host would decline
           # every bundle and compile the tree itself, passing without judging the bytes that ship.
@@ -3056,7 +3090,7 @@ jobs:
           set +e
           # shellcheck disable=SC2086
           run_tester "$P_REPO" --app "$P_APP" \
-            "${ALLOW_ARGS[@]}" ${MODULE_ARGS:-} "${SHARD_ARGS[@]}" --seed "$P_SEED" | tee -a "$GATE_LOG"
+            "${ALLOW_ARGS[@]}" ${MODULE_ARGS:-} "${SHARD_ARGS[@]}" "${SUPPORT_ARGS[@]}" --seed "$P_SEED" | tee -a "$GATE_LOG"
           rc=${PIPESTATUS[0]}
           set -e
           if [ "$rc" -ne 0 ]; then

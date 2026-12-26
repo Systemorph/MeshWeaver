@@ -2982,6 +2982,12 @@ jobs:
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/test-gate-lane-forwards-the-callers-set.py
 
+    # The packages a pull request does not reach are installed, not gated (MeshWeaver.Plugins#8811); every
+    # doubt about that list gates everything. EXECUTES the lane's plan steps with a stub selector.
+    - name: "The gate lane gates everything when it is unsure what a pull request reaches"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/test-gate-lane-support.py
+
     # The platform resolver the node-repo gate and publish-bake lanes run when a caller pins no
     # digest (2026-09-12: "for compile always find latest package of platform and plugins") —
     # fetched by the lanes at their scripts-ref. Its 43 offline cases prove the seal is the trio,
