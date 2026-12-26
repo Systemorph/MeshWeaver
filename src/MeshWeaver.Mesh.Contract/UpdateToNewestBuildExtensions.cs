@@ -71,37 +71,35 @@ public static class UpdateToNewestBuildExtensions
         => Observable.Defer(() =>
         {
             var access = hub.ServiceProvider.GetService<AccessService>();
-            return Ask(hub, path, reason, budget ?? HubRecycleExtensions.DefaultRecycleBudget,
-                Stopwatch.StartNew(), access, access?.Context ?? access?.CircuitContext);
-        });
+            var caller = access?.Context ?? access?.CircuitContext;
+            var total = budget ?? HubRecycleExtensions.DefaultRecycleBudget;
+            var elapsed = Stopwatch.StartNew();
+            return Ask();
 
-    private static IObservable<bool> Ask(
-        IMessageHub hub, string path, string reason, TimeSpan budget, Stopwatch elapsed,
-        AccessService? access, AccessContext? caller)
-        => Observable.Defer(() => hub.Observe(
-                    new UpdateToNewestBuildRequest(reason),
-                    o => o.WithTarget(new Address(path))))
-            .Take(1)
-            .Select(answer => answer.Message.Recycling)
-            .Catch((Exception refusal) =>
+            IObservable<bool> Ask() => AsCaller(() => hub.Observe(
+                        new UpdateToNewestBuildRequest(reason),
+                        o => o.WithTarget(new Address(path))))
+                .Take(1)
+                .Select(answer => answer.Message.Recycling)
+                .Catch((Exception refusal) =>
+                    // The read is the JOIN: it answers only from an activation that serves again, so
+                    // the next ask never goes back to the hub that refused this one.
+                    MeshNodeStreamHandle.IsShuttingDownRefusal(refusal) && Left() > TimeSpan.Zero
+                        ? AsCaller(() => hub.GetMeshNode(path, Left())).Take(1).SelectMany(_ => Ask())
+                        : Observable.Throw<bool>(refusal))
+                .SelectMany(recycling => recycling
+                    ? AsCaller(() => hub.GetMeshNode(path, Left())).Take(1).Select(_ => true)
+                    : Observable.Return(false));
+
+            // One budget for the whole press, however many asks it takes.
+            TimeSpan Left() => total - elapsed.Elapsed is var left && left > TimeSpan.Zero ? left : TimeSpan.Zero;
+
+            // A refusal arrives under whatever identity its delivery carries, so every step after it is
+            // issued as the person who pressed: the CALL too, because Observe posts when it is called.
+            IObservable<T> AsCaller<T>(Func<IObservable<T>> step) => Observable.Create<T>(observer =>
             {
-                var left = budget - elapsed.Elapsed;
-                if (!MeshNodeStreamHandle.IsShuttingDownRefusal(refusal) || left <= TimeSpan.Zero)
-                    return Observable.Throw<bool>(refusal);
-                // The read is the JOIN: it answers only from an activation that serves again, so the
-                // next ask never goes back to the hub that refused this one.
-                var askAgain = hub.GetMeshNode(path, left).Take(1)
-                    .SelectMany(_ => Ask(hub, path, reason, budget, elapsed, access, caller));
-                // The refusal arrives under whatever identity its delivery carries. The read takes the
-                // identity ambient when it is SUBSCRIBED and hands it on to the next ask, so the
-                // presser's own is restored around exactly that subscribe.
-                return Observable.Create<bool>(observer =>
-                {
-                    using (caller is null ? null : access?.SwitchAccessContext(caller))
-                        return askAgain.Subscribe(observer);
-                });
-            })
-            .SelectMany(recycling => recycling
-                ? hub.GetMeshNode(path, budget).Take(1).Select(_ => true)
-                : Observable.Return(false));
+                using (caller is null ? null : access?.SwitchAccessContext(caller))
+                    return step().Subscribe(observer);
+            });
+        });
 }

@@ -1204,6 +1204,7 @@
   "ui.recycleConfirmTitle": "Recycle this hub?",
   "ui.recycleConfirmBody": "The node's hub is torn down and rebuilt on the next visit, picking up the latest compiled build. Nothing is deleted and no content changes.",
   "ui.recycleFailed": "The hub at '{0}' has not answered again yet after the recycle was requested: {1}",
+  "ui.recycleFailedPlain": "The page has not answered since it was asked to restart. Wait a moment, then reload it.",
   "ui.mdFillFieldsGeneratePlan": "*Fill in the fields and click **Generate plan**.*",
   "ui.accessDeniedPlain": "Access denied.",
   "ui.fieldWriteRefused": "Not saved: you can read this page, but you may not change it.",
