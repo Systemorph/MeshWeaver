@@ -489,6 +489,7 @@
   "chat.errorBoundary": "Im Chat ist ein Fehler aufgetreten — er bleibt hier isoliert, der Rest der Anwendung funktioniert weiter.",
   "chat.reloadChat": "Chat neu laden",
   "chat.sendFailed": "Nachricht konnte nicht gesendet werden: {0}",
+  "chat.continueFailed": "Die Nachricht wurde dieser Unterhaltung nicht hinzugefügt. Ihr Entwurf bleibt erhalten. Versuchen Sie es erneut oder wählen Sie „Neu beginnen“.",
   "chat.modifiedNodes": "Geänderte Nodes",
   "chat.undo": "Rückgängig",
   "settings.metadata": "Metadaten",

@@ -489,6 +489,7 @@
   "chat.errorBoundary": "The chat hit an error — contained here so the rest of the app keeps working.",
   "chat.reloadChat": "Reload chat",
   "chat.sendFailed": "Couldn't send your message: {0}",
+  "chat.continueFailed": "The message was not added to this conversation. Your draft is kept. Try again, or choose Start new.",
   "chat.modifiedNodes": "Modified nodes",
   "chat.undo": "Undo",
   "settings.metadata": "Metadata",
