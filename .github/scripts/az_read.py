@@ -116,7 +116,7 @@ def self_test() -> int:
             failed += not good
             print(f"{'✓' if good else '✗'} {name}"
                   + ("" if good else f": got {done.returncode}, {done.stdout!r}, {asked} call(s), {took:.0f} s"))
-    for command in ("acr import", "acr repository delete", "acr repository untag", "acr repository update", "acr manifest delete"):
+    for command in ("acr import", "acr build", "acr repository update", "acr manifest metadata update", "acr task run"):
         try:
             read(command.split() + ["-n", "x"])
             refused = False
