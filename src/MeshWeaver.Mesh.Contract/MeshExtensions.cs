@@ -8220,6 +8220,19 @@ public static class MeshExtensions
     }
 
     /// <summary>
+    /// Whether this write is a plan-tier grant (<see cref="BroadGrantGuard.PlanTierGrantScope"/>) on a
+    /// partition whose STORED root is a package. The root is read only when the shape matches; a root
+    /// that is absent or of another type (a person's home, a Space) is no package, so the grant is judged
+    /// like every other System grant.
+    /// </summary>
+    private static IObservable<bool> IsPlanTierGrantOnAPackage(IMessageHub hub, MeshNode node, AccessAssignment? assignment)
+        => BroadGrantGuard.PlanTierGrantScope(node, assignment) is { } root
+           && hub.ServiceProvider.GetService<IStorageAdapter>() is { } persistence
+            ? ReadNodeAuthoritative(hub, persistence, root)
+                .Select(package => string.Equals(package?.NodeType, BroadGrantGuard.PackageRootNodeType, StringComparison.Ordinal))
+            : Observable.Return(false);
+
+    /// <summary>
     /// The broad-grant guard at a write boundary (<see cref="BroadGrantGuard"/>): emits the refusal
     /// when the write is a broad grant that no executing governed activity accounts for AND the
     /// guard enforces, else <c>null</c>. In <see cref="BroadGrantMode.LogOnly"/> (the default for
@@ -8251,10 +8264,18 @@ public static class MeshExtensions
         var verified = claimed is null
             ? Observable.Return(false)
             : hub.IsGovernedActivityExecuting(claimed, allowed);
+        var planTier = claimed is null ? IsPlanTierGrantOnAPackage(hub, node, assignment) : Observable.Return(false);
 
-        return verified.Select(governed =>
+        return verified.Zip(planTier, (governed, onPackage) => (governed, onPackage)).Select(verdict =>
         {
-            if (governed)
+            if (verdict.onPackage)
+            {
+                logger.LogInformation(
+                    "[BroadGrantGuard] plan-tier grant {Path} subject={Subject} writer={Writer} seat={Seat}",
+                    finding.Path, finding.Subject, finding.Writer, seat);
+                return null;
+            }
+            if (verdict.governed)
             {
                 logger.LogInformation(
                     "[BroadGrantGuard] governed {Kind} {Path} subject={Subject} writer={Writer} seat={Seat} governedBy={Activity}",
