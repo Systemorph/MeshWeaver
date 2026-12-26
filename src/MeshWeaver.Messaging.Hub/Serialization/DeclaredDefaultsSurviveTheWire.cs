@@ -26,8 +26,9 @@ namespace MeshWeaver.Messaging.Serialization;
 /// <para><b>The rule: a CLR-default value is omitted only when the reader PROVABLY rebuilds it.</b>
 /// The proof is STATIC and is made once, when the type's metadata is resolved: it reads the IL of the
 /// constructor the reader calls, and never constructs, probes or rebuilds anything — at resolution
-/// time or at write time. For a settable scalar member (primitive, enum, <see cref="decimal"/>, their
-/// <see cref="Nullable{T}"/>, or <see cref="string"/>) that is a compiler-generated auto-property or a
+/// time or at write time. For a settable scalar member (primitive, enum, <see cref="decimal"/>,
+/// <see cref="TimeSpan"/>, <see cref="DateTime"/>, <see cref="DateTimeOffset"/>, <see cref="DateOnly"/>,
+/// <see cref="TimeOnly"/>, <see cref="Guid"/>, their <see cref="Nullable{T}"/>, or <see cref="string"/>) that is a compiler-generated auto-property or a
 /// field, the CLR default is proven when the reader's constructor chain either</para>
 /// <list type="bullet">
 /// <item>never stores the member's backing field (no initializer, no constructor assignment), or</item>
@@ -378,7 +379,9 @@ internal static class DeclaredDefaultsSurviveTheWire
     private static bool IsScalar(Type type)
     {
         var underlying = Nullable.GetUnderlyingType(type) ?? type;
-        return underlying.IsPrimitive || underlying.IsEnum || underlying == typeof(decimal) || underlying == typeof(string);
+        return underlying.IsPrimitive || underlying.IsEnum || underlying == typeof(decimal) || underlying == typeof(string)
+            || underlying == typeof(TimeSpan) || underlying == typeof(DateTime) || underlying == typeof(DateTimeOffset)
+            || underlying == typeof(DateOnly) || underlying == typeof(TimeOnly) || underlying == typeof(Guid);
     }
 
     private static object? ClrDefault(Type type) =>
