@@ -834,6 +834,7 @@ static async Task<int> RunGate(string[] args)
     string? gateApp = null;
     BakeSeed? seed = null;
     GateShard? shard = null;
+    var notReached = System.Collections.Immutable.ImmutableHashSet<string>.Empty;
     var externalModules = new List<string>();
 
     for (var i = 0; i < args.Length; i++)
@@ -940,6 +941,19 @@ static async Task<int> RunGate(string[] args)
                 shard = parsed;
                 break;
             }
+            // The mounted packages the change does not reach, comma-separated: installed, not gated.
+            // An empty name is refused — a list that lost an entry must not read as a shorter list.
+            case "--support" when i + 1 < args.Length:
+            {
+                var names = args[++i].Split(',');
+                if (names.Any(string.IsNullOrWhiteSpace))
+                {
+                    Console.Error.WriteLine($"mw-plugin-test: --support — '{args[i]}' holds an empty package name.");
+                    return 2;
+                }
+                notReached = notReached.Union(names.Select(n => n.Trim()));
+                break;
+            }
             // 🚨 A module built OUTSIDE this image — the seam that lets a node repo gate content
             // against a module whose source lives in that repo (the platform image cannot build
             // it). Repeatable. Refused HERE, before a mesh exists, for the same reason --seed is:
@@ -963,7 +977,7 @@ static async Task<int> RunGate(string[] args)
             // case as "Unknown argument" — a misleading message for a missing value.
             case "--compile-timeout" or "--render-timeout" or "--tests-timeout" or "--allow" or "--report"
                 or "--bake-output" or "--seed" or "--source-sha" or "--module" or "--app"
-                or "--shard":
+                or "--shard" or "--support":
                 Console.Error.WriteLine($"Option '{args[i]}' requires a value. Try --help.");
                 return 2;
             // Diagnostic: print the framework build identity this process resolves — the exact value
@@ -984,14 +998,16 @@ static async Task<int> RunGate(string[] args)
                 Console.WriteLine(
                     "usage: mw-plugin-test build <repo-root> [<package>... | all] ...   (see build --help)\n       mw-plugin-test platform-surface [<app-dir> --shared-frameworks <dir>] [--identity <id>] [--output <file>]   (see platform-surface --help)\n       mw-plugin-test <repo-root> [--compile-timeout <s>] [--render-timeout <s>] "
                     + "[--allow <file>] [--report <file>] [--seed <dir>] [--bake-output <dir>] "
-                    + "[--source-sha <sha>] [--module <dll>]... [--app <dir>] [--shard <i>/<n>] "
+                    + "[--source-sha <sha>] [--module <dll>]... [--app <dir>] [--shard <i>/<n>] [--support <package>,…] "
                     + "[--print-framework-identity]\n"
                     + "  --app <dir>: the platform host this gate must RUN AS (a portal image's /app); the "
                     + "run is refused before a mesh boots unless this process resolves that host's "
                     + "framework identity.\n"
                     + "  --shard <i>/<n>: gate only slice i of n of the discovered packages (1-based). The "
                     + "shard also INSTALLS that slice's dependency closure so its installs resolve, but "
-                    + "does not gate it — every package is gated exactly once across the fan-out.");
+                    + "does not gate it — every package is gated exactly once across the fan-out.\n"
+                    + "  --support <package>,…: mounted packages the change does not reach. They are installed "
+                    + "where a gated package needs them and gated by no shard.");
                 return 0;
             default:
                 if (args[i].StartsWith('-') || root is not null)
@@ -1028,6 +1044,7 @@ static async Task<int> RunGate(string[] args)
         Seed = seed,
         ExternalModules = externalModules,
         Shard = shard,
+        NotReached = notReached,
         // The image's own type-set property (MeshWeaver#9313) — the control image closes it.
         ClosedTypeSet = GateClosedTypeSet.FromProcessEnvironment(),
     };

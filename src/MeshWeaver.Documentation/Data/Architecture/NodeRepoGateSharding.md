@@ -111,6 +111,16 @@ reaches and names them apart. Until 2026-12-26 they were sliced like the rest: a
 packages and 38 seeded ones was planned as 55, and the fold refused every such fan-out with "38 fell
 between the slices". The fold was right; the plan was wrong.
 
+**Mounted is not reached** (2026-12-26, MeshWeaver.Plugins#8811). A narrowed pull request also mounts
+packages its diff does not reach, because something it does reach needs them installed. The caller's
+selector names them (`support` in the `affected-modules.py --json` answer); `plan` hands the list on and
+the shard passes it as `--support`. The tester installs them where a gated package needs them, judges
+them on no shard and leaves them out of the receipt's total; the bake still compiles them. Measured on
+one pull request with 36 packages mounted and 16 not reached: 99 of 622 seconds of tester time went into
+judging those 16. **Every doubt gates the whole mount**: a full run, any event but a pull request, a
+selector without the field, a malformed list, a name that is not mounted, a list leaving nothing to
+gate, or a tester older than the option. `test-gate-lane-support.py` executes the lane's steps for each.
+
 That closure is computed by `GateShardPlan` from `LocalNodeRepo.DependencyMap` — the *same* map the
 install order is sorted by, deliberately not a second reader of those three edge kinds. A second
 reader is exactly how an edge silently disappears: MeshWeaver.Plugins' `scripts/affected-modules.py`
