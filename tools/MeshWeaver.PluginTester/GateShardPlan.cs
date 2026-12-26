@@ -75,17 +75,20 @@ public static class GateShardPlan
     /// Everything the shard installs, the upstream packages included. 🚨 In the RUN's dependency order, never the slice's own and
     /// never alphabetical: a support package must still land before the package that needs it.
     /// </param>
-    /// <param name="Upstream">
-    /// Packages of the seed that the slice reaches, in dependency order: installed, gated by the repo
-    /// that owns them.
-    /// </param>
-    /// <param name="Discovered">How many packages all shards together have to gate: the repo's own.</param>
     public sealed record Assignment(
         ImmutableList<PackageManifest> Gated,
         ImmutableList<PackageManifest> Support,
-        ImmutableList<PackageManifest> Installed,
-        ImmutableList<PackageManifest> Upstream,
-        int Discovered);
+        ImmutableList<PackageManifest> Installed)
+    {
+        /// <summary>
+        /// Packages of the seed that the slice reaches, in dependency order: installed, gated by the
+        /// repo that owns them.
+        /// </summary>
+        public required ImmutableList<PackageManifest> Upstream { get; init; }
+
+        /// <summary>How many packages all shards together have to gate: the repo's own.</summary>
+        public required int Discovered { get; init; }
+    }
 
     /// <summary>
     /// Assigns <paramref name="ordered"/> (already dependency-ordered) to <paramref name="shard"/>.
@@ -95,7 +98,9 @@ public static class GateShardPlan
     /// <param name="ordered">Every package the run may install, dependency-ordered.</param>
     /// <param name="dependencies">Package id → the ids it needs installed first.</param>
     /// <param name="shard">The slice to compute.</param>
-    /// <param name="upstreamIds">The packages that came from the seed: never gated, never sliced.</param>
+    /// <param name="upstreamIds">The packages that came from the seed: never gated, never sliced.
+    /// Disjoint from the repo's own ids: <see cref="SeedPackages.Materialize"/> skips a bundle whose
+    /// package the repo carries itself.</param>
     public static Assignment Assign(
         IReadOnlyList<PackageManifest> ordered,
         ImmutableDictionary<string, ImmutableHashSet<string>> dependencies,
@@ -124,9 +129,12 @@ public static class GateShardPlan
             ordered.Where(p => gatedIds.Contains(p.Id)).ToImmutableList(),
             own.Where(p => supportIds.Contains(p.Id)).ToImmutableList(),
             ordered.Where(p => gatedIds.Contains(p.Id) || supportIds.Contains(p.Id))
+                .ToImmutableList())
+        {
+            Upstream = ordered.Where(p => upstreamIds.Contains(p.Id) && supportIds.Contains(p.Id))
                 .ToImmutableList(),
-            ordered.Where(p => upstreamIds.Contains(p.Id) && supportIds.Contains(p.Id)).ToImmutableList(),
-            own.Count);
+            Discovered = own.Count,
+        };
     }
 
     /// <summary>
