@@ -7191,8 +7191,10 @@ internal static class NodeTypeCompilationHelpers
                             outcome.Result?.CompiledSources, def.CurrentSourceVersions);
                     // 🚨 #10268 — the process-local half for a FAILURE, for the reason given at
                     // RecordUsableBuild above: the stamp below may be held until the bake passes, and
-                    // the bake is waiting for this very answer. Read from the live record, as the
-                    // stamp is, so both classify the same definition.
+                    // the bake is waiting for this very answer. So it cannot come out of the stamp's
+                    // own update: it is classified over the live record as it stands NOW. Sources that
+                    // move after this are the ordinary "changed after the verdict", exactly as they
+                    // are after a written Error; the held stamp re-reads them when it is released.
                     if (!ok && SettleHub().ServiceProvider.GetService<LocalNodeTypeBuilds>() is { } localBuilds)
                         StampTarget().Take(1).Subscribe(
                             live =>

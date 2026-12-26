@@ -53,7 +53,8 @@ public class AGatedSweepHearsItsOwnCompileTest(ITestOutputHelper output) : Monol
             .ConfigureHub(config => config.WithServices(services =>
             {
                 var compiler = services.Last(d => d.ServiceType == typeof(IMeshNodeCompilationService))
-                    .ImplementationFactory!;
+                    .ImplementationFactory
+                    ?? throw new InvalidOperationException("the compiler is expected to be registered by a factory");
                 return services.AddSingleton<IMeshNodeCompilationService>(sp => new HeldResultCompiler(
                     (IMeshNodeCompilationService)compiler(sp), path => beforeResult(path)));
             }));
@@ -277,7 +278,8 @@ public class AGatedSweepHearsItsOwnCompileTest(ITestOutputHelper output) : Monol
             ? Observable.Return(System.Reactive.Unit.Default)
             : Mesh.GetMeshNodeStream(typePath).Update(n =>
             {
-                var def = n.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)!;
+                if (n.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions) is not { } def)
+                    throw new InvalidOperationException("the fixture's type has a definition");
                 return n with
                 {
                     Content = def with
@@ -298,7 +300,7 @@ public class AGatedSweepHearsItsOwnCompileTest(ITestOutputHelper output) : Monol
         parks.IsParked(typePath).Should().BeTrue("the compile did finish, with an error, inside the wait");
         var record = await Mesh.GetMeshNodeStream(typePath).Take(1)
             .Should().Within(10.Seconds()).Emit(cancellationToken: TestContext.Current.CancellationToken);
-        record!.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)!.CurrentSourceVersions!.Keys
+        (record?.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)?.CurrentSourceVersions?.Keys ?? [])
             .Should().Contain(moved, "the live set moved past the one the compile was given");
 
         outcome.Status.Should().Be(PreWarmStatus.TimedOut,

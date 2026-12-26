@@ -78,9 +78,9 @@ public sealed class LocalNodeTypeBuilds : IDisposable
         if (disposed)
             return;
         disposed = true;
+        // Completed, not disposed: a compile that passed the check above just before this drops its
+        // answer into a completed subject, where a disposed one would throw at it.
         built.OnCompleted();
-        built.Dispose();
         failed.OnCompleted();
-        failed.Dispose();
     }
 }

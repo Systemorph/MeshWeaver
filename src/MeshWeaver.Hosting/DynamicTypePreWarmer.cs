@@ -2171,7 +2171,7 @@ public static class DynamicTypePreWarmer
 
                             // 🚨 #10268 — the settle's stamp may be held until this very wait answers;
                             // see SettledOnThisProcess. Subscribed first, like `settled`.
-                            return SettledOnThisProcess(workspace.Hub, typePath)
+                            return SettledOnThisProcess(workspace.Hub, typePath, logger)
                                 .MergeInline(settled)
                                 .MergeInline(trigger)
                                 .Take(1);
@@ -2669,7 +2669,8 @@ public static class DynamicTypePreWarmer
     /// and every automatic re-drive reads the shared record, which a held stamp has not moved. The one
     /// failure that IS re-driven, sources that moved while it compiled, is not announced.</para>
     /// </summary>
-    private static IObservable<PreWarmOutcome> SettledOnThisProcess(IMessageHub hub, string typePath)
+    private static IObservable<PreWarmOutcome> SettledOnThisProcess(
+        IMessageHub hub, string typePath, ILogger? logger)
     {
         if (hub.ServiceProvider.GetService<LocalNodeTypeBuilds>() is not { } localBuilds)
             return Observable.Never<PreWarmOutcome>();
@@ -2679,9 +2680,9 @@ public static class DynamicTypePreWarmer
                 "compiled on this process; its shared stamp waits for this bake's verdict"))
             .MergeInline(localBuilds.Failed
                 .Where(n => string.Equals(n.Path, typePath, StringComparison.OrdinalIgnoreCase))
-                .Select(n => n.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions))
-                .Where(d => d is not null)
-                .Select(d => d!.CompilationStatus is CompilationStatus.Unavailable
+                .Select(n => n.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions, logger))
+                .OfType<NodeTypeDefinition>()
+                .Select(d => d.CompilationStatus is CompilationStatus.Unavailable
                     // No verdict was reached, so it is "not evaluated", as from the record.
                     ? new PreWarmOutcome(typePath, PreWarmStatus.TimedOut, d.CompilationError)
                     : FromFailedCompile(typePath, d)));
@@ -2722,7 +2723,7 @@ public static class DynamicTypePreWarmer
         // settles here. Hot and non-replaying: subscribed together with the stream below, before
         // the activation that triggers the compile.
         // #10268 — and it answers for a compile that FAILED here just the same.
-        var settledHere = SettledOnThisProcess(workspace.Hub, typePath);
+        var settledHere = SettledOnThisProcess(workspace.Hub, typePath, logger);
         // The local witness is subscribed FIRST (Merge subscribes in argument order), so a compile
         // that settles during the activation's own subscribe cannot fire before anything listens.
         return settledHere.MergeInline(accessService.RunAsSystem(
