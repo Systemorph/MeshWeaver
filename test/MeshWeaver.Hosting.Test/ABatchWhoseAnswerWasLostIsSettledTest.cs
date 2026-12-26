@@ -10,6 +10,7 @@ using System.Reactive.Subjects;
 using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
+using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
@@ -36,7 +37,7 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
 
     private readonly ConcurrentQueue<string> handlerRan = new();
     private readonly ManualTimeProvider clock = new();
-    private volatile Subject<Unit>? step;
+    private volatile IObservable<Unit>? step;
     private Func<string, IObservable<bool>> refuses = _ => Observable.Return(false);
 
     /// <summary>The ledger's journal directory; none keeps the records for the process only.</summary>
@@ -275,8 +276,74 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
         (await Stored(batch, ct)).Should().HaveCount(batch.Count, "the row was reported as kept, so it stays");
     }
 
+    /// <summary>
+    /// 🚨 Another replica FINISHED the late row before this one settles it. A second run of a critical step
+    /// then fails (its own node already exists), or a check refuses the re-issue; neither may remove a node
+    /// that is complete and that a caller was told exists. Such a retry leaves this attempt's creation stamp
+    /// and version 1 on the row, because the store's upsert keeps the first and writes the second again.
+    /// </summary>
+    /// <param name="trace">What the other replica left that can be seen.</param>
+    [Theory(Timeout = 120_000)]
+    [InlineData("the step's own node")]
+    [InlineData("a rewritten row")]
+    [InlineData("a rewritten row, and the re-issue is refused")]
+    public async Task ANodeAnotherReplicaFinished_IsNeverRemoved(string trace)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var batch = NewBatch();
+        if (trace == "the step's own node")
+        {
+            // The real critical step: a Space's creator grant, which is a create of a fixed path.
+            var id = $"{Marker}space{Guid.NewGuid().ToString("N")[..8]}";
+            batch = [new MeshNode(id) { Name = id, NodeType = "Space", State = MeshNodeState.Active }];
+        }
+        var late = batch[0];
+        using var lost = await AnsweredUnknown(batch, ct);
+        var settled = Settled(batch, ct);
+
+        IObservable<Unit> TheOtherReplicaFinishesIt() => Storage.Inner.Read(late.Path, Mesh.JsonSerializerOptions)
+            .Where(row => row is not null).Take(1)
+            .SelectMany(row => Storage.Inner.Write(
+                row! with { LastModified = MeshNode.StorageStableNow().AddSeconds(1) }, Mesh.JsonSerializerOptions))
+            .Select(_ => Unit.Default);
+
+        if (trace == "a rewritten row, and the re-issue is refused")
+            refuses = path => path != late.Path
+                ? Observable.Return(false)
+                : Observable.Defer(() =>
+                {
+                    lost.Release(); // after the re-issue read "absent", before it is refused
+                    return TheOtherReplicaFinishesIt().Select(_ => true);
+                });
+        else if (trace == "a rewritten row")
+        {
+            // It finishes the row while the settlement's own step is running, and that step then fails.
+            step = Observable.Defer(TheOtherReplicaFinishesIt)
+                .SelectMany(_ => Observable.Throw<Unit>(new InvalidOperationException("the step ran before")));
+            lost.Release();
+        }
+        else
+        {
+            // Both rows are there before the settlement hears of either.
+            using var quiet = Storage.HoldChangeFeed();
+            lost.Release();
+            await Storage.Inner.Write(PartitionOwnership.CreatorAdminGrant(late, Writer) with
+                {
+                    State = MeshNodeState.Active, Version = 1, CreatedDate = MeshNode.StorageStableNow(),
+                }, Mesh.JsonSerializerOptions)
+                .Should().Within(TestTimeouts.Convergence).Emit("the other replica's grant", ct);
+        }
+        TheStoreAnswersAgain();
+        var outcomes = await settled;
+
+        (await Stored([late], ct)).Should().ContainSingle("a finished node is never removed: " + outcomes[0].Detail);
+        outcomes[0].Verdict.Should().Be(PendingWriteVerdict.Dropped, "the settlement reports what it could not decide");
+        outcomes[0].Detail.Should().Contain("had been stored").And.Contain("It is kept");
+    }
+
     /// <summary>A post-creation step of a late row fails in time: the unfinished row is removed, as in any
-    /// create. That it is recognised as unedited pins the version the batch wrote.</summary>
+    /// create. That it is recognised as unedited pins the version the batch wrote. With a journal another
+    /// process may have settled the same record, so there the row stays and is reported.</summary>
     [Fact(Timeout = 120_000)]
     public async Task AStepThatFails_RemovesTheUnfinishedRow()
     {
@@ -285,17 +352,19 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
         using var lost = await AnsweredUnknown(batch, ct);
 
         var settled = Settled(batch, ct);
+        // Before the release: the late row's own commit already starts the settlement.
+        step = Observable.Throw<Unit>(new InvalidOperationException("the step failed"));
         lost.Release();
-        var failing = new Subject<Unit>();
-        failing.OnError(new InvalidOperationException("the step failed"));
-        step = failing;
         TheStoreAnswersAgain();
         var outcomes = await settled;
 
         outcomes[0].Verdict.Should().Be(PendingWriteVerdict.Dropped);
         outcomes[0].Detail.Should().Contain("had been stored, but a post-creation step failed: the step failed");
         handlerRan.Should().Contain(batch[0].Path, "CONTROL: the late row's step ran");
-        (await Stored(batch, ct)).Should().BeEmpty("no node stays without a step its type requires");
+        if (Journal is null)
+            (await Stored(batch, ct)).Should().BeEmpty("no node stays without a step its type requires");
+        else
+            (await Stored(batch, ct)).Select(n => n.Path).Should().Equal(batch[0].Path);
     }
 
     /// <summary>
@@ -326,7 +395,8 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
             PendingWriteVerdict.Dropped, PendingWriteVerdict.Landed, PendingWriteVerdict.Landed);
         outcomes[0].Detail.Should().Contain("no longer allowed").And.Contain("had been stored");
         handlerRan.Should().Equal(batch.Skip(1).Select(n => n.Path), "a refused create gets no post-creation step");
-        (await Stored(batch, ct)).Select(n => n.Path).Should().NotContain(batch[0].Path);
+        (await Stored(batch, ct)).Any(n => n.Path == batch[0].Path).Should().Be(Journal is not null,
+            "the unfinished row goes, unless another process may have settled the journalled record");
     }
 }
 
