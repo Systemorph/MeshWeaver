@@ -591,6 +591,19 @@ cut is per **job**, from that job's own start), a merge time read from a commit'
 and a status read twenty minutes stale and asserted as current. The cure is never a wait: it is to
 **re-read at the moment of the claim, and to state the claim only as far as the reading reaches.**
 
+### A gate that was ended half-way established nothing
+
+The gate names its commit first and looks for the images later. When it is ended in between, `reason`,
+`sha` and `green` exist and the answer about the images does not. The verdict is then red, unless a
+fresh run was already dispatched to deliver instead, and says only that: *the delivery gate ended 'cancelled' … does NOT establish whether its image set
+exists*. Until 2026-12-26 a reconcile read the missing answer as "INCOMPLETE" and reported stuck delivery
+for a commit whose complete set another run had just published (#10285), and a push ended green.
+
+The usual reason for such an end is a read that never returns: the Azure CLI waits 300 s for a
+connection and retries by itself. Every registry listing of `main-cd.yml` therefore goes through
+`.github/scripts/az_read.py`, which ends an attempt after 180 s and asks again once (a
+healthy full listing takes 48 to 112 s). No answer stays no answer; the caller decides what it means.
+
 ## The standing trap — verify the IMAGE, never the tick
 
 CD's `workflow_run` trigger reacts to a **real push**, and — more exactly — to one that

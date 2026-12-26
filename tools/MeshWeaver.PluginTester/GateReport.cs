@@ -197,6 +197,12 @@ public sealed record PackageResult(string Id)
     public bool Support { get; init; }
 
     /// <summary>
+    /// True for a <see cref="Support"/> package that NO shard gates: the change does not reach it
+    /// (<c>--support</c>), it is mounted because something the change does reach needs it.
+    /// </summary>
+    public bool NotReached { get; init; }
+
+    /// <summary>
     /// Whether <see cref="NodeCount"/> / <see cref="NodeTypes"/> are a MEASUREMENT. False when the
     /// package pipeline threw before the install reported, in which case both are defaults and
     /// printing them asserts a count nobody took.
@@ -361,7 +367,11 @@ public sealed record GateReport(IReadOnlyList<PackageResult> Packages)
                                  ? string.Empty
                                  : $" [{package.ContentAssetsServed}/{package.ContentAssets} content asset(s) served]") +
                              (package.Upstream ? " [upstream: installed, not gated here]" : "") +
-                             (package.Support ? " [support: installed, gated on another shard]" : ""));
+                             (package.Support
+                                 ? package.NotReached
+                                     ? " [support: installed, not gated: this change does not reach it]"
+                                     : " [support: installed, gated on another shard]"
+                                 : ""));
             if (package.HeldReason is not null)
                 output.WriteLine($"    held on this closed image, not judged: {package.HeldReason}");
             if (package.InstallError is not null)
