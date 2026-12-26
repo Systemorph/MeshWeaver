@@ -1,6 +1,7 @@
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using MeshWeaver.Graph.Configuration;
+using MeshWeaver.Mesh;
 using Xunit;
 using Probe = MeshWeaver.Graph.Configuration.NodeTypeEnrichmentHelpers.NodeTypeProbeCache;
 using Outcome = MeshWeaver.Graph.Configuration.NodeTypeEnrichmentHelpers.ProbeOutcome;
@@ -19,7 +20,7 @@ public class NodeTypeProbeCoalescingTest
     public void ConcurrentEnrichmentsOfOneType_CostOneProbe()
     {
         var cache = NewCache();
-        var gate = new Subject<(Outcome, string?)>();
+        var gate = new Subject<(Outcome, MeshNode?)>();
         var probes = 0;
         var answers = new List<Outcome>();
         for (var i = 0; i < 700; i++)
@@ -40,7 +41,7 @@ public class NodeTypeProbeCoalescingTest
         var probes = 0;
         foreach (var t in new[] { "A/X", "B/Y", "C/Z" })
             for (var i = 0; i < 5; i++)
-                cache.GetOrProbe(t, () => { probes++; return Observable.Return((Outcome.Registered, (string?)null)); })
+                cache.GetOrProbe(t, () => { probes++; return Observable.Return((Outcome.Registered, (MeshNode?)null)); })
                     .Subscribe();
         probes.Should().Be(3);
     }
@@ -52,7 +53,7 @@ public class NodeTypeProbeCoalescingTest
         var probes = 0;
         var answers = new List<Outcome>();
         for (var i = 0; i < 50; i++)
-            cache.GetOrProbe("A/X", () => { probes++; return Observable.Return((Outcome.Indeterminate, (string?)null)); })
+            cache.GetOrProbe("A/X", () => { probes++; return Observable.Return((Outcome.Indeterminate, (MeshNode?)null)); })
                 .Subscribe(r => answers.Add(r.Outcome));
         probes.Should().Be(1, "a faulted probe is answered once for the whole burst");
         answers.Should().HaveCount(50).And.OnlyContain(o => o == Outcome.Indeterminate);
@@ -64,7 +65,7 @@ public class NodeTypeProbeCoalescingTest
         var cache = NewCache();
         var probes = 0;
         for (var i = 0; i < 3; i++)
-            cache.GetOrProbe("A/X", () => { probes++; return Observable.Return((Outcome.Registered, (string?)null)); }).Subscribe();
+            cache.GetOrProbe("A/X", () => { probes++; return Observable.Return((Outcome.Registered, (MeshNode?)null)); }).Subscribe();
         probes.Should().Be(1);
     }
 
@@ -74,7 +75,7 @@ public class NodeTypeProbeCoalescingTest
         long now = 1000;
         var cache = new Probe(() => now);
         var probes = 0;
-        IObservable<(Outcome, string?)> P() { probes++; return Observable.Return((Outcome.Missing, (string?)null)); }
+        IObservable<(Outcome, MeshNode?)> P() { probes++; return Observable.Return((Outcome.Missing, (MeshNode?)null)); }
         cache.GetOrProbe("A/X", P).Subscribe();
         now += Probe.NegativeTtlMs - 1;
         cache.GetOrProbe("A/X", P).Subscribe();
@@ -88,13 +89,13 @@ public class NodeTypeProbeCoalescingTest
     public void ProbeConstructionThatThrows_DoesNotLeaveAHangingEntry()
     {
         var cache = NewCache();
-        IObservable<(Outcome, string?)> Boom() => throw new InvalidOperationException("boom");
+        IObservable<(Outcome, MeshNode?)> Boom() => throw new InvalidOperationException("boom");
         var thrown = false;
         try { cache.GetOrProbe("A/X", Boom); } catch (InvalidOperationException) { thrown = true; }
         thrown.Should().BeTrue();
 
         var answer = default(Outcome?);
-        cache.GetOrProbe("A/X", () => Observable.Return((Outcome.Registered, (string?)null)))
+        cache.GetOrProbe("A/X", () => Observable.Return((Outcome.Registered, (MeshNode?)null)))
             .Subscribe(r => answer = r.Outcome);
         answer.Should().Be(Outcome.Registered, "the next activation probes afresh instead of waiting on a dead entry");
     }
@@ -104,7 +105,7 @@ public class NodeTypeProbeCoalescingTest
     {
         var cache = NewCache();
         var live = 0;
-        IObservable<(Outcome, string?)> Probe() => Observable.Create<(Outcome, string?)>(_ =>
+        IObservable<(Outcome, MeshNode?)> Probe() => Observable.Create<(Outcome, MeshNode?)>(_ =>
         {
             live++;
             return System.Reactive.Disposables.Disposable.Create(() => live--);
@@ -122,7 +123,7 @@ public class NodeTypeProbeCoalescingTest
     public void AWaiterAfterAbandonment_RestartsTheProbeAndStillGetsTheAnswer()
     {
         var cache = NewCache();
-        var gate = new Subject<(Outcome, string?)>();
+        var gate = new Subject<(Outcome, MeshNode?)>();
         cache.GetOrProbe("A/X", () => gate).Subscribe().Dispose();
         var answer = default(Outcome?);
         cache.GetOrProbe("A/X", () => gate).Subscribe(r => answer = r.Outcome);
