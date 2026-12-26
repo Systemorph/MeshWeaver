@@ -323,57 +323,26 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
     }
 
     /// <summary>
-    /// 🚨 Another replica FINISHED the late row before this one settles it. A second run of a critical step
-    /// then fails (its own node already exists), or a check refuses the re-issue; neither may remove a node
-    /// that is complete and that a caller was told exists. Such a retry leaves this attempt's creation stamp
-    /// and version 1 on the row, because the store's upsert keeps the first and writes the second again.
+    /// 🚨 Another replica FINISHED the late row before this one settles it: a retry there leaves this attempt's
+    /// creation stamp and version 1 on the row, because the store's upsert keeps the first and writes the
+    /// second again. The second run of a critical step then fails, because the node it creates is already
+    /// there. That must not remove a node that is complete and that a caller was told exists.
     /// </summary>
-    /// <param name="trace">What the other replica left that can be seen.</param>
-    [Theory(Timeout = 120_000)]
-    [InlineData("the step's own node")]
-    [InlineData("a rewritten row")]
-    [InlineData("a rewritten row, and the re-issue is refused")]
-    public async Task ANodeAnotherReplicaFinished_IsNeverRemoved(string trace)
+    [Fact(Timeout = 120_000)]
+    public async Task ANodeAnotherReplicaFinished_IsNeverRemoved()
     {
         var ct = TestContext.Current.CancellationToken;
-        var batch = NewBatch();
-        if (trace == "the step's own node")
-        {
-            // The real critical step: a Space's creator grant, which is a create of a fixed path.
-            var id = $"{Marker}space{Guid.NewGuid().ToString("N")[..8]}";
-            batch = [new MeshNode(id) { Name = id, NodeType = "Space", State = MeshNodeState.Active }];
-        }
-        var late = batch[0];
+        // The real critical step: a Space's creator grant, which is a create of a fixed path.
+        var id = $"{Marker}space{Guid.NewGuid().ToString("N")[..8]}";
+        ImmutableList<MeshNode> batch = [new MeshNode(id) { Name = id, NodeType = "Space", State = MeshNodeState.Active }];
         using var lost = await AnsweredUnknown(batch, ct);
         var settled = Settled(batch, ct);
 
-        IObservable<Unit> TheOtherReplicaFinishesIt() => Storage.Inner.Read(late.Path, Mesh.JsonSerializerOptions)
-            .Where(row => row is not null).Take(1)
-            .SelectMany(row => Storage.Inner.Write(
-                row! with { LastModified = MeshNode.StorageStableNow().AddSeconds(1) }, Mesh.JsonSerializerOptions))
-            .Select(_ => Unit.Default);
-
-        if (trace == "a rewritten row, and the re-issue is refused")
-            refuses = path => path != late.Path
-                ? Observable.Return(false)
-                : Observable.Defer(() =>
-                {
-                    lost.Release(); // after the re-issue read "absent", before it is refused
-                    return TheOtherReplicaFinishesIt().Select(_ => true);
-                });
-        else if (trace == "a rewritten row")
+        // Both rows are there before the settlement hears of either.
+        using (Storage.HoldChangeFeed())
         {
-            // It finishes the row while the settlement's own step is running, and that step then fails.
-            step = Observable.Defer(TheOtherReplicaFinishesIt)
-                .SelectMany(_ => Observable.Throw<Unit>(new InvalidOperationException("the step ran before")));
             lost.Release();
-        }
-        else
-        {
-            // Both rows are there before the settlement hears of either.
-            using var quiet = Storage.HoldChangeFeed();
-            lost.Release();
-            await Storage.Inner.Write(PartitionOwnership.CreatorAdminGrant(late, Writer) with
+            await Storage.Inner.Write(PartitionOwnership.CreatorAdminGrant(batch[0], Writer) with
                 {
                     State = MeshNodeState.Active, Version = 1, CreatedDate = MeshNode.StorageStableNow(),
                 }, Mesh.JsonSerializerOptions)
@@ -382,16 +351,16 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
         TheStoreAnswersAgain();
         var outcomes = await settled;
 
-        (await Stored([late], ct)).Should().ContainSingle("a finished node is never removed: " + outcomes[0].Detail);
+        outcomes[0].Detail.Should().Contain("already exists", "CONTROL: the step ran a second time, and failed");
+        (await Stored(batch, ct)).Should().ContainSingle("a finished node is never removed");
         outcomes[0].Verdict.Should().Be(PendingWriteVerdict.Dropped, "the settlement reports what it could not decide");
         outcomes[0].Detail.Should().Contain("had been stored").And.Contain("It is kept");
     }
 
-    /// <summary>A post-creation step of a late row fails in time: the unfinished row is removed, as in any
-    /// create. That it is recognised as unedited pins the version the batch wrote. With a journal another
-    /// process may have settled the same record, so there the row stays and is reported.</summary>
+    /// <summary>A post-creation step of a late row fails. No read can prove that nobody finished the node
+    /// meanwhile, so the row stays, and the report says what to do.</summary>
     [Fact(Timeout = 120_000)]
-    public async Task AStepThatFails_RemovesTheUnfinishedRow()
+    public async Task AStepThatFails_KeepsTheRow_AndReportsIt()
     {
         var ct = TestContext.Current.CancellationToken;
         var batch = NewBatch();
@@ -405,20 +374,19 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
         var outcomes = await settled;
 
         outcomes[0].Verdict.Should().Be(PendingWriteVerdict.Dropped);
-        outcomes[0].Detail.Should().Contain("had been stored, but a post-creation step failed: the step failed");
+        outcomes[0].Detail.Should().Contain("had been stored, but a post-creation step failed: the step failed")
+            .And.Contain("if it is incomplete, delete it");
         handlerRan.Should().Contain(batch[0].Path, "CONTROL: the late row's step ran");
-        if (Journal is null)
-            (await Stored(batch, ct)).Should().BeEmpty("no node stays without a step its type requires");
-        else
-            (await Stored(batch, ct)).Select(n => n.Path).Should().Equal(batch[0].Path);
+        (await Stored(batch, ct)).Select(n => n.Path).Should().Equal([batch[0].Path],
+            "the late row stays; the creates the settlement issued itself are rolled back as always");
     }
 
     /// <summary>
     /// The re-issue is REFUSED by a check, and the lost write lands just then. Its row must not get the
-    /// writer's post-creation steps past that judgement; the unfinished row goes.
+    /// writer's post-creation steps past that judgement. It stays and is reported.
     /// </summary>
     [Fact(Timeout = 120_000)]
-    public async Task ARowThatLandsBehindAJudgedRefusal_IsRemoved_NotCompleted()
+    public async Task ARowThatLandsBehindAJudgedRefusal_IsReported_NotCompleted()
     {
         var ct = TestContext.Current.CancellationToken;
         var batch = NewBatch();
@@ -439,10 +407,9 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
 
         outcomes.Select(o => o.Verdict).Should().Equal(
             PendingWriteVerdict.Dropped, PendingWriteVerdict.Landed, PendingWriteVerdict.Landed);
-        outcomes[0].Detail.Should().Contain("no longer allowed").And.Contain("had been stored");
+        outcomes[0].Detail.Should().Contain("no longer allowed").And.Contain("had been stored").And.Contain("It is kept");
         handlerRan.Should().Equal(batch.Skip(1).Select(n => n.Path), "a refused create gets no post-creation step");
-        (await Stored(batch, ct)).Any(n => n.Path == batch[0].Path).Should().Be(Journal is not null,
-            "the unfinished row goes, unless another process may have settled the journalled record");
+        (await Stored(batch, ct)).Should().HaveCount(batch.Count, "another writer may have finished it, so it stays");
     }
 }
 
