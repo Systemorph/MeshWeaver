@@ -73,7 +73,7 @@ public class CreateWhenTheStoreIsUnreachableTest(ITestOutputHelper output) : Mon
     /// </summary>
     private const string DropsMidBatch = "midbatch-";
 
-    /// <summary>As <see cref="DropsMidBatch"/>, but the adapter EMITS the committed rows before it faults (#9916).</summary>
+    /// <summary>As <see cref="DropsMidBatch"/>, but the adapter ANSWERS the lost write before it faults (#9916).</summary>
     private const string EmitsThenDrops = "midbatch-emits-";
 
     /// <summary>Whether the mid-batch drop has been spent.</summary>
@@ -154,7 +154,11 @@ public class CreateWhenTheStoreIsUnreachableTest(ITestOutputHelper output) : Mon
                     : inner.WriteMany(nodes, options);
 
         public IObservable<bool?> WriteIfVersion(MeshNode node, long expectedVersion, JsonSerializerOptions options)
-            => faultFor(node.Path) is { } ex ? Fault<bool?>(ex) : inner.WriteIfVersion(node, expectedVersion, options);
+            => faultFor(node.Path) is { } ex ? Fault<bool?>(ex)
+                : dropsHere(node) ? node.Path.Contains(EmitsThenDrops, StringComparison.Ordinal)
+                    ? Observable.Return<bool?>(true).Concat(Fault<bool?>(ConnectTimeout()))
+                    : Fault<bool?>(ConnectTimeout())
+                : inner.WriteIfVersion(node, expectedVersion, options);
 
         public IObservable<bool> Exists(string path)
             => faultFor(path) is { } ex ? Fault<bool>(ex) : inner.Exists(path);
@@ -451,7 +455,7 @@ public class CreateWhenTheStoreIsUnreachableTest(ITestOutputHelper output) : Mon
     /// (#9910). The rows committed before the drop have had no post-creation handler run, and a retry
     /// skips every path that already exists — so leaving them meant their handlers never ran at all,
     /// while the retry answered success. It holds as well for an adapter that breaks its contract and
-    /// emits the committed rows before it faults (#9916).
+    /// answers a write and then faults (#9916).
     /// </summary>
     [Theory(Timeout = 240000)]
     [InlineData(DropsMidBatch)]

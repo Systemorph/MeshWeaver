@@ -3180,14 +3180,13 @@ public static class MeshExtensions
                                 Version = n.Version > 0 ? n.Version : 1,
                             }).ToImmutableList();
 
-                            // ——— Phase 6: ONE ordered WriteManyAndPublishCreated; the Created
-                            // publishes ride the post-commit emission in caller order
-                            // (commit-then-publish, exactly like WriteAndPublishCreated) — so
-                            // stream caches, live queries AND the resolution caches invalidate
-                            // for every node. The helper is the single publish site every bulk
-                            // write goes through; the installer's System-side bulk path skipped
-                            // it and left nodes in storage that the running mesh could not
-                            // resolve. ———
+                            // ——— Phase 6: ordered INSERTS. The Created publishes follow the last
+                            // commit in caller order, so stream caches, live queries AND the
+                            // resolution caches invalidate for every node.
+                            //
+                            // 🚨 Never an upsert (#9926): a path another create committed after the
+                            // phase-1 read is that create's node. It is reported as existing, exactly
+                            // as if phase 1 had seen it, and its steps are left to its own create. ———
                             attempted = stamped;
                             if (ledger is not null)
                                 stamped
@@ -3198,12 +3197,16 @@ public static class MeshExtensions
                                     .Subscribe(
                                         _ => { },
                                         ex => logger.LogError(ex, "[CreateNodes] settling superseded pending writes failed"));
-                            return persistence.WriteManyAndPublishCreated(stamped, options, changeFeed)
-                                .Select(list => list.ToImmutableList())
-                                .Do(list => written = list)
-                                .SelectMany(list =>
+                            return persistence.InsertManyAndPublishCreated(stamped, options, changeFeed)
+                                .Do(result => written = result.Created)
+                                .SelectMany(result =>
                                 {
-                                    if (list.Count != stamped.Count)
+                                    var (list, taken) = result;
+                                    if (!taken.IsEmpty)
+                                        logger.LogInformation(
+                                            "[CreateNodes] {Count} path(s) were created by another request after this one's "
+                                            + "existence read, and are left to it: {Paths}", taken.Count, string.Join(", ", taken));
+                                    if (list.Count + taken.Count != stamped.Count)
                                     {
                                         // No handler has run for ANY of these rows, so they are the
                                         // same ghosts a mid-batch storage fault leaves: roll them back.
@@ -3211,7 +3214,7 @@ public static class MeshExtensions
                                         return RollBackPartialLanding(
                                                 hub, stamped.Where(n => accepted.Contains(n.Path)).ToImmutableList(),
                                                 stamped.Count,
-                                                $"Storage accepted {list.Count} of {stamped.Count} nodes — the batch did not land completely.",
+                                                $"Storage accepted {list.Count + taken.Count} of {stamped.Count} nodes — the batch did not land completely.",
                                                 logger)
                                             // Unknown even when every row was removed: the storage DECLINED
                                             // part of the batch, and declining is not an outage that ends.
@@ -3224,7 +3227,7 @@ public static class MeshExtensions
                                     // ROLLBACK on a critical failure (best-effort handlers
                                     // log-and-continue inside the runner). ———
                                     return RunBulkPostCreationHandlers(
-                                        hub, list, existingPaths, capturedBy, logger, PostFail);
+                                        hub, list, existingPaths.AddRange(taken), capturedBy, logger, PostFail);
                                 });
                         });
                     });
