@@ -71,7 +71,9 @@ and stores the original.
 a retried or concurrent flush rewrites the same node with the same content, and the trim that follows a
 part write is conditional on the document not having advanced past it. An append that carries the
 producer's `Offset` skips whatever the document already holds, so redelivery never duplicates text; an
-offset past the end is a gap and is refused.
+offset past the end is a gap and is refused. For the same reason `AppendToDocument` asks again when the
+document's activation answers `ShuttingDown` (a roll, a recycle), at most twice. An append of text
+without an `Offset` is not asked again: a second copy could duplicate the text, so it fails.
 
 **Equivalence.** However the text is split into appends, the parts are exactly
 `TextChunker.Chunk(fullText, 1000, 150)` — the same windows an upload of the finished file produces.
