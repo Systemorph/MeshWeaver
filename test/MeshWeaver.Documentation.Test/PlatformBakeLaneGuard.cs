@@ -149,16 +149,14 @@ public class PlatformBakeLaneGuard
         // dependent suites pass, so a promoted-but-unarmed set has none — while promote's phase A
         // tags the migration `<version>` + `<short-sha>` on one digest, the same version by
         // construction (CdImageVersionsShareOneSourceGuard).
-        Assert.True(body.Contains("az_read.py acr manifest list-metadata", StringComparison.Ordinal)
-                    && body.Contains("--name memex-migration", StringComparison.Ordinal),
+        Assert.True(body.Contains("az_read.py acr repository show-tags", StringComparison.Ordinal)
+                    && body.Contains("--repository memex-migration", StringComparison.Ordinal),
             "`bake_version` must recover the version from the PROMOTED set's tags "
-            + "(az_read.py acr manifest list-metadata … memex-migration, which phase A tags), never recompute or invent one "
+            + "(az_read.py acr repository show-tags … memex-migration, which phase A tags), never recompute or invent one "
             + "— and never from memex-portal-ai, whose version tag is the arming write and may not exist yet.");
-        Assert.True(body.Contains("tags &&", StringComparison.Ordinal),
-            "the jmespath query must short-circuit rows whose `tags` is null (`tags && contains(...)`). "
-            + "contains() THROWS on null and the throw aborts the WHOLE query, so ONE of the registry's untagged "
-            + "orphan manifests makes the step find no tag at all — the defect that killed nine consecutive "
-            + "reconciles (2026-08-28 22:12Z → 08-29 05:26Z) while accusing promote (#2642).");
+        // Every manifest, untagged children included, takes 133 to 188 s to list: the bounded reader cut
+        // healthy listings off (#10307).
+        Assert.DoesNotContain("list-metadata", body, StringComparison.Ordinal);
         Assert.DoesNotContain("2>/dev/null", body, StringComparison.Ordinal);
         Assert.True(body.Contains("exit 1", StringComparison.Ordinal),
             "a sha with no version tag was never armed as a release; the step must STOP (exit 1), not fall back.");
@@ -172,8 +170,8 @@ public class PlatformBakeLaneGuard
             .Select(job =>
             {
                 var text = ExecutableLinesOf(string.Join("\n", all[job.Start..job.End]));
-                return (name: job.Key, hasRead: text.Contains("az_read.py acr manifest list-metadata", StringComparison.Ordinal)
-                    && text.Contains("--name memex-migration", StringComparison.Ordinal));
+                return (name: job.Key, hasRead: text.Contains("az_read.py acr repository show-tags", StringComparison.Ordinal)
+                    && text.Contains("--repository memex-migration", StringComparison.Ordinal));
             })
             .Where(x => x.hasRead)
             .Select(x => x.name)
