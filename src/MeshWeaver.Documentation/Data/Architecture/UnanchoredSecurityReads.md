@@ -211,7 +211,8 @@ materialization of the fold's global sets on the `partition_access` precedent â€
   content.accessObject:{owner}`, mesh-wide by nature because a share grant lives in the GRANTING
   partition â€” but it is no longer on the render path. `RefreshSpacePathsLogonAction` runs it once
   per logon session, in the background, as the user (so source-side RLS still decides, exactly as
-  before), and writes the projected targets onto the user's own profile as `User.SharedPaths`
+  before; one refresh at a time per process, see [Logon Actions](/Doc/Architecture/LogonActions)), and
+  writes the projected targets onto the user's own profile as `User.SharedPaths`
   beside `User.SpacePaths` (the root-Space leg, same treatment). The home reads both from the owner
   stream it already holds and anchors its queries on them (`path:a|b|c`). Neither of the two
   levers below was needed: there is no cache to invalidate, because the profile IS the store and

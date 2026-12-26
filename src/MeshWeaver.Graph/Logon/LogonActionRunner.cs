@@ -273,6 +273,14 @@ public sealed class LogonActionRunner(IMessageHub hub, ILogger<LogonActionRunner
             });
 
     /// <summary>
+    /// Commits what an every-logon action found out after its run had ended
+    /// (<see cref="RefreshSpacePathsLogonAction"/>), through the same write and as the same user. Faults: the caller
+    /// reports them.
+    /// </summary>
+    internal IObservable<Unit> CommitLater(ILogonAction action, LogonActionOutcome outcome, LogonActionContext context) =>
+        Commit(action, outcome, context, hub.ServiceProvider.GetService<AccessService>());
+
+    /// <summary>
     /// The single write that makes a run-once action idempotent: the action's profile change and its
     /// ledger entry go into ONE <c>stream.Update</c> patch on the user's own node.
     ///
