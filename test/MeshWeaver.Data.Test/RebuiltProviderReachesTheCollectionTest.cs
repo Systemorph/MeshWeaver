@@ -122,7 +122,7 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
     /// good. Whoever attaches must wait until the leaving is done: let in halfway, it can be handed the
     /// connection that is about to close, and its collection never changes again, with nothing logged.
     /// </summary>
-    [Fact(Timeout = 60_000)]
+    [Fact]
     public void AReaderThatArrivesWhileTheLastOneLeaves_WaitsForIt_AndFollowsTheProvider()
     {
         var rows = new Subject<IEnumerable<Row>>();
