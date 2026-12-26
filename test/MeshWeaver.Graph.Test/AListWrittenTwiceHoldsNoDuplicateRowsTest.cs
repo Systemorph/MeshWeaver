@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
@@ -38,6 +39,8 @@ public class AListWrittenTwiceHoldsNoDuplicateRowsTest(ITestOutputHelper output)
         public int Rung { get; init; } = -1;
         /// <summary>A switch initialized to true.</summary>
         public bool Active { get; init; } = true;
+        /// <summary>A duration initialized to something other than zero.</summary>
+        public TimeSpan Pause { get; init; } = TimeSpan.FromMinutes(5);
         /// <summary>A number without an initializer.</summary>
         public int Shift { get; init; }
         /// <summary>The value the second write changes.</summary>
@@ -97,7 +100,7 @@ public class AListWrittenTwiceHoldsNoDuplicateRowsTest(ITestOutputHelper output)
             Content = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
             {
                 ["$type"] = nameof(LessonBoard),
-                ["learning"] = new[] { new { kind = "bug", rung = 0, active = false, shift = 0, samples } },
+                ["learning"] = new[] { new { kind = "bug", rung = 0, active = false, pause = "00:00:00", shift = 0, samples } },
             }),
         }).Should().Within(TestTimeouts.Convergence).Emit($"write {samples} is acknowledged",
             cancellationToken: TestContext.Current.CancellationToken);
@@ -111,6 +114,9 @@ public class AListWrittenTwiceHoldsNoDuplicateRowsTest(ITestOutputHelper output)
                 TestContext.Current.CancellationToken);
         Assert.NotNull(board);
         board.Learning.Should().Equal(
-            new LessonRow { Kind = "bug", Rung = 0, Active = false, Shift = 0, Samples = samples });
+            new LessonRow
+            {
+                Kind = "bug", Rung = 0, Active = false, Pause = TimeSpan.Zero, Shift = 0, Samples = samples,
+            });
     }
 }
