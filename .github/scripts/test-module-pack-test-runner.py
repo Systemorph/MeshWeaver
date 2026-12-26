@@ -220,6 +220,56 @@ class ModulePackTestRunnerTest(unittest.TestCase):
                              "the verdicts are still recorded for every red suite")
             self.assertIn("Mod00.Test.Renders", (root / "summary.md").read_text())
 
+    def test_a_skipped_test_fails_the_module_at_both_call_sites(self):
+        # A suite whose tests were skipped exits 0, so the lane passed it (five Plugins suites, measured on a
+        # daily run) while the portal-host lane refused the same skip. The block is EXECUTED at both sites with
+        # the caller's gate stubbed: its verdict, not the exit code, decides.
+        lines = WORKFLOW.read_text().splitlines()
+        starts = [i for i, l in enumerate(lines) if l.strip().startswith('if [ "$rc" -eq 0 ] && [ -n "$TEST_SKIP_GATE" ]')]
+        self.assertEqual(2, len(starts), "both call sites ask the caller's skip gate")
+        core = Path(__file__).resolve().parents[2]
+        for start in starts:
+            indent = len(lines[start]) - len(lines[start].lstrip())
+            end = next(k for k in range(start, len(lines)) if lines[k] == " " * indent + "fi")
+            self.assertEqual('if [ "$rc" -eq 0 ]; then', lines[end + 1].strip(), "judged right before the module is Tested")
+            self.assertIn("tested=true", lines[end + 2])
+            block = dedent(lines[start:end + 1])
+            for gate, suite, rc, expected in [
+                    ("gate-ok.py", True, 0, "tested"), ("gate-red.py", True, 0, "failed: 1 skipped src/Mod.Test"),
+                    ("missing.py", True, 0, "failed: the skip gate missing.py gave no verdict"),
+                    ("", True, 0, "tested"), ("gate-red.py", False, 0, "tested"), ("gate-red.py", True, 1, "red suite")]:
+                root = Path(tempfile.mkdtemp())
+                (root / "src" / "Mod").mkdir(parents=True)
+                if suite:
+                    (root / "src" / "Mod.Test").mkdir()
+                (root / "gate-ok.py").write_text("")
+                (root / "gate-red.py").write_text(
+                    "import sys\nprint('1 skipped', sys.argv[sys.argv.index('--item') + 1])\n"
+                    "assert sys.argv[sys.argv.index('--trx') + 1].endswith('/trx/Mod/ledger.trx')\nsys.exit(1)\n")
+                script = "\n".join([
+                    "set -euo pipefail",
+                    'bk() { python3 "$MODULE_PACK_BATCH" --state "$BATCH_STATE" "$@"; }',
+                    'bk init --batch "$BATCH" > /dev/null', "for MODULE in Mod; do", "  PROJECT=src/Mod/Mod.csproj",
+                    f"  rc={rc}", block,
+                    '  if [ "$rc" -eq 0 ]; then bk set --module "$MODULE" tested=true; else echo "red suite"; fi', "done",
+                    'echo "TESTED=$(bk list --ok --where tested=true)"', 'echo "FAILED=$(bk list --failed)"'])
+                env = dict(os.environ, RUNNER_TEMP=str(root / "rt"), GITHUB_STEP_SUMMARY=str(root / "summary.md"),
+                           MODULE_PACK_BATCH=str(core / ".github" / "scripts" / "module-pack-batch.py"),
+                           BATCH_STATE=str(root / "state.json"), TEST_SKIP_GATE=gate,
+                           BATCH=json.dumps([{"module": "Mod", "package": "Mod", "project": "src/Mod/Mod.csproj"}]))
+                out = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True, check=True).stdout
+                case = f"gate={gate!r} suite={suite} rc={rc}:\n{out}"
+                if expected == "tested":
+                    self.assertIn("TESTED=Mod", out, case)
+                elif expected.startswith("failed: "):
+                    self.assertIn("FAILED=Mod", out, case)
+                    self.assertNotIn("TESTED=Mod", out, case)
+                    self.assertIn(expected[len("failed: "):], out, case)
+                else:
+                    self.assertIn("red suite", out, case)
+        self.assertEqual(2, WORKFLOW.read_text().count("TEST_SKIP_GATE: ${{ inputs.test-skip-gate }}"),
+                         "each step hands its gate over")
+
 
 if __name__ == "__main__":
     unittest.main()
