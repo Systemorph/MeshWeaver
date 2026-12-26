@@ -496,12 +496,19 @@ singletons); an object that already has a disposal registry (`MeshNodeStreamCach
 *subscribers* — it releases with the last of them — so there is no handle for an owner to
 hold. What must be owned there is each *subscription*, through the ordinary
 `RegisterForDisposal` rule (`MeshNodeTypeSource` registers its own; `VirtualDataSource`
-registers with its stream). Every `RefCount()` site in `src/` is inventoried with the reason
-its subscriptions are owned.
+registers with its stream). Every `RefCount()` and `ShareLatest()` site in `src/` is inventoried
+with the reason its subscriptions are owned.
+
+**Readers that come and go share with `ShareLatest()`, not `Replay(1).RefCount()`.** `RefCount`
+decides under its lock that the last reader has left, and releases the source afterwards. A reader
+that arrives in between gets the connection that is closing: the old value, and then nothing more,
+with no error and no log line. `ShareLatest` (`MeshWeaver.Messaging`) starts a new subscription for
+such a reader, and it holds no lock while a source subscribes, releases or emits. `Replay(1).RefCount()`
+remains right where one subscription lasts as long as the owner, or where the source completes.
 
 **Enforced** by `RootedRxConnectionRatchetGuard` (`test/MeshWeaver.Documentation.Test`):
 a bare `.AutoConnect(` / `.Connect()` anywhere in `src/` is red with no allow-list escape
-(the rooted budget is zero); a `.RefCount(` site must carry a reasoned line in
+(the rooted budget is zero); a `.RefCount(` or `.ShareLatest(` site must carry a reasoned line in
 `test/RootedRxConnectionSites.allow`, and that inventory only grows together with the
 guard's budget constant. Pinned end to end by `OwnedConnectionTest` (Messaging.Hub.Test —
 a connect queued on a `TestScheduler` is cancelled by the owner's release, with a control
