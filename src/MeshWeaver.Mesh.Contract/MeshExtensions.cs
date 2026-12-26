@@ -1273,7 +1273,8 @@ public static class MeshExtensions
     /// kept. Any other row belongs to another writer, and the outcome stays as it was.
     ///
     /// <para>A critical step that fails removes the row again, like a create does, but only while it is
-    /// still unedited. Never faults.</para>
+    /// provably unfinished: exactly as the lost attempt wrote it. A row another writer or replica may have
+    /// finished stays and is reported. Never faults.</para>
     ///
     /// <para>Steps that have not finished within the request budget are reported, not waited for: a
     /// re-issued create has the same bound on the same steps, and without it one step that never ends
@@ -1281,7 +1282,7 @@ public static class MeshExtensions
     /// is then reported as kept, so a step that fails later is logged and removes nothing.</para>
     ///
     /// <para>🚨 A JUDGED refusal is never bypassed: when the re-issue was refused by a check or a
-    /// permission, the steps do not run, and the unfinished row is removed while it is unedited.</para>
+    /// permission, the steps do not run, and the row is removed under the same condition.</para>
     /// </summary>
     /// <param name="hub">The hub the steps are issued from — never the router.</param>
     /// <param name="refused">The outcome of the re-issue.</param>
@@ -1301,9 +1302,43 @@ public static class MeshExtensions
                 return Observable.Return(refused);
             // The version a create, single or batch, stamps on what it writes.
             var writtenVersion = write.Node.Version > 0 ? write.Node.Version : 1;
-            IObservable<string> RemoveUnedited(MeshNode stored) => stored.Version == writtenVersion
-                ? CompensateFailedCreate(hub, stored, "create", logger).Select(rollback => rollback.Message)
-                : Observable.Return("It was edited since, so it was kept without its post-creation steps.");
+            // 🚨 A row that another writer or replica may have FINISHED is never removed. The creation stamp
+            // and the version do not show that: a batch retry elsewhere upserts the same node, which keeps the
+            // first and writes the second again, and then runs its steps. So the row must still be exactly as
+            // the lost attempt wrote it, including its last modification, on a FRESH read; no journal may exist,
+            // because another process can have settled the same record from it; and no step may have reported
+            // that what it creates is already there. In any doubt the row stays, and the outcome says so.
+            IObservable<string> RemoveUnfinished(Exception? stepFailure)
+            {
+                for (var cause = stepFailure; cause is not null; cause = cause.InnerException)
+                    if (cause.IsNodeAlreadyExists())
+                        return Observable.Return("It is kept: what the failed step creates is already there, so another writer may have finished the node.");
+                if (hub.ServiceProvider.GetService<PendingWriteLedger>() is not { JournalDirectory: null })
+                    return Observable.Return("It is kept: another process may have finished it from the journal.");
+                return persistence.Read(write.Path, hub.JsonSerializerOptions).Take(1).DefaultIfEmpty(null)
+                    .SelectMany(row =>
+                    {
+                        if (row is null)
+                            return Observable.Return("It is gone already.");
+                        if (row.Version != writtenVersion || row.LastModified != row.CreatedDate
+                            || !write.AttemptStamps.Contains(row.CreatedDate))
+                            return Observable.Return("It is kept: it was written again since, so another writer may have finished it.");
+                        // Conditional on this incarnation and version, so an edit made after the read wins.
+                        return AsSystem(hub.ServiceProvider.GetService<AccessService>(),
+                                () => persistence.DeleteIfIncarnationAtMost(
+                                    row.Path, writtenVersion, row.CreatedDate, hub.JsonSerializerOptions).Take(1))
+                            .Select(removed =>
+                            {
+                                if (!removed)
+                                    return "It is kept: it changed while it was being removed.";
+                                hub.ServiceProvider.GetService<IMeshChangeFeed>()?
+                                    .Publish(MeshChangeEvent.Deleted(row.Path, row.NodeType));
+                                return "The unfinished node was removed; the create can be sent again.";
+                            });
+                    })
+                    .Catch<string, Exception>(ex => Observable.Return(
+                        $"Removing it failed, so read the node before sending the create again ({ex.GetType().Name}: {ex.Message})."));
+            }
             return persistence.Read(write.Path, hub.JsonSerializerOptions)
                 .Take(1)
                 .DefaultIfEmpty(null)
@@ -1318,7 +1353,7 @@ public static class MeshExtensions
                                      + "post-creation steps did not run.",
                         });
                     if (judged is true)
-                        return RemoveUnedited(stored).Select(removal => refused with
+                        return RemoveUnfinished(null).Select(removal => refused with
                         {
                             Detail = $"{refused.Detail} The first attempt had been stored without its post-creation steps. {removal}",
                         });
@@ -1354,7 +1389,7 @@ public static class MeshExtensions
                                     + "already reported as kept, so it stays, without that step", write.Path);
                                 return Observable.Empty<PendingWriteOutcome>();
                             }
-                            return RemoveUnedited(stored).Select(removal => refused with
+                            return RemoveUnfinished(ex).Select(removal => refused with
                             {
                                 Verdict = PendingWriteVerdict.Dropped,
                                 Detail = $"the first attempt had been stored, but a post-creation step failed: {ex.Message} {removal}",

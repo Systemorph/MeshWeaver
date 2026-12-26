@@ -12,7 +12,7 @@ namespace MeshWeaver.Graph.Configuration;
 
 /// <summary>
 /// Per-namespace lookup for <see cref="PartitionDefinition"/>s, backed by the
-/// live workspace stream and cached via <c>Replay(1).RefCount()</c>. Callers
+/// live workspace stream and cached via <see cref="SharedLatestExtensions.ShareLatest{T}"/>. Callers
 /// subscribe to <see cref="GetPartition"/> to read the current definition for
 /// a namespace and stay subscribed to receive updates when the partition's
 /// config changes.
@@ -43,13 +43,13 @@ public sealed class PartitionRegistry
     /// (the partition's first-segment namespace, e.g. <c>"Doc"</c>, <c>"rbuergi"</c>).
     /// Emits the current definition immediately on subscribe (or null if none),
     /// then re-emits whenever the partition's config changes. Backed by
-    /// <c>Replay(1).RefCount()</c> so multiple subscribers share a single
+    /// <see cref="SharedLatestExtensions.ShareLatest{T}"/> so multiple subscribers share a single
     /// upstream subscription and a fresh subscriber gets the cached snapshot
     /// without round-tripping the workspace.
     /// </summary>
     /// <remarks>
     /// 🚨 A fault is never CACHED. It used to become a <c>null</c> held by the shared
-    /// <c>Replay(1)</c> entry for the life of the process, so one provider stall answered "this
+    /// replayed entry for the life of the process, so one provider stall answered "this
     /// partition has no definition" to every later caller until a restart. Now the faulted entry is
     /// EVICTED as it answers its current subscribers (null, at Warning — the lookup's documented
     /// degradation), and the next <see cref="GetPartition"/> opens a fresh query.
@@ -89,8 +89,7 @@ public sealed class PartitionRegistry
                         ns);
                     return Observable.Return<PartitionDefinition?>(null);
                 })
-                .Replay(1)
-                .RefCount();
+                .ShareLatest();
             return entry;
         })
         // 🚨 The entry is SHARED: one replayed query answers every caller for this namespace, so
