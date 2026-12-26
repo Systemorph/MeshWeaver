@@ -594,6 +594,15 @@ on:
         type: string
         required: false
         default: '*'
+      test-skip-gate:
+        description: >
+          Path, in the caller's checkout, of the script that judges a module suite's SKIPPED tests. It
+          is run after each suite that passed as `--item <suite dir> --trx <run.trx> --summary <file>`;
+          a non-zero exit fails the module with the line it prints. Empty (the default): a suite that
+          skips tests still passes, and the lane does not judge skips.
+        type: string
+        required: false
+        default: ''
       superseded-image-assemblies:
         description: >
           Comma- or whitespace-separated IMAGE assembly names whose copy in the pinned platform
@@ -4665,6 +4674,7 @@ jobs:
           # = this job's `timeout-minutes: 45`, in seconds (the cap must stay a literal — check-workflow-timeouts.py).
           JOB_CAP_SECONDS: "2700"
           EVIDENCE_RESERVE_SECONDS: "420"
+          TEST_SKIP_GATE: ${{ inputs.test-skip-gate }}
           MESHWEAVER_TEST_FILE_LOGS: "1"
           DOTNET_DbgEnableMiniDump: "1"
           DOTNET_DbgMiniDumpType: "2"
@@ -4758,6 +4768,13 @@ jobs:
             )
             rc=$?
             set -e
+            # 🚨 A SKIPPED TEST IS NOT A PASS: the exit code is 0 either way, so the caller's own gate reads the .trx.
+            if [ "$rc" -eq 0 ] && [ -n "$TEST_SKIP_GATE" ] && [ -d "$(dirname "$PROJECT").Test" ]; then
+              if ! skips="$(python3 "$TEST_SKIP_GATE" --item "$(dirname "$PROJECT").Test" --trx "$RUNNER_TEMP/trx/$MODULE/ledger.trx" --summary "$GITHUB_STEP_SUMMARY")"; then
+                bk fail --module "$MODULE" --phase test --reason "${skips:-the skip gate $TEST_SKIP_GATE gave no verdict on the suite (its output is above)}"
+                continue
+              fi
+            fi
             if [ "$rc" -eq 0 ]; then
               bk set --module "$MODULE" tested=true
             else
@@ -5858,6 +5875,7 @@ jobs:
           # = this job's `timeout-minutes: 45`, in seconds (the cap must stay a literal — check-workflow-timeouts.py).
           JOB_CAP_SECONDS: "2700"
           EVIDENCE_RESERVE_SECONDS: "420"
+          TEST_SKIP_GATE: ${{ inputs.test-skip-gate }}
           MESHWEAVER_TEST_FILE_LOGS: "1"
           DOTNET_DbgEnableMiniDump: "1"
           DOTNET_DbgMiniDumpType: "2"
@@ -5982,6 +6000,13 @@ jobs:
                 rc=1
               else
                 echo "$MODULE: $total test(s) executed per $trx"
+              fi
+            fi
+            # 🚨 A SKIPPED TEST IS NOT A PASS: the exit code is 0 either way, so the caller's own gate reads the .trx.
+            if [ "$rc" -eq 0 ] && [ -n "$TEST_SKIP_GATE" ] && [ -d "$(dirname "$PROJECT").Test" ]; then
+              if ! skips="$(python3 "$TEST_SKIP_GATE" --item "$(dirname "$PROJECT").Test" --trx "$RUNNER_TEMP/trx/$MODULE/ledger.trx" --summary "$GITHUB_STEP_SUMMARY")"; then
+                bk fail --module "$MODULE" --phase test --reason "${skips:-the skip gate $TEST_SKIP_GATE gave no verdict on the suite (its output is above)}"
+                continue
               fi
             fi
             if [ "$rc" -eq 0 ]; then

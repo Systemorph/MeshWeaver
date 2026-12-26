@@ -775,6 +775,10 @@ caller whose `--hits` answer carries no `testOnly` keeps the old selection. A hi
 closure reaches always selects. MeshWeaver.Plugins runs such a suite once, in its portal-hosts network
 leg (`ci-tests.py` `runsIn`); its write-up is `Hosting/CiAffectedClosure` there.
 
+**A skipped test is not a pass.** A suite whose tests were skipped exits 0. The lane hands each passed
+suite's result file to the caller's own gate, named by the `test-skip-gate` input, and a non-zero answer
+fails the module. A caller that names no gate gets no skip verdict.
+
 ### What a satellite passes
 
 ```yaml
