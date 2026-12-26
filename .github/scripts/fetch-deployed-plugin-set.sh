@@ -130,31 +130,37 @@ stop_unless_absent() {
 # core pull request's ladder went red over a set that existed. The question is "the newest unexpired
 # bundle set from a promoted main-cd run on main", so it is asked of the artifact listing itself, newest
 # first; retention (not a run count) is the only horizon.
-# main_runs_of <artifact-name> — the run ids (newest first) on THE LINE ($line) that hold an unexpired artifact of
-# that name. A 404 for the listing is an empty answer; anything else that is not an answer stops RED.
-main_runs_of() {
-  local listing rc=0
-  listing=$(api "repos/$repo/actions/artifacts?name=$1&per_page=100") || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    [ "$rc" -ne 4 ] || return 0
-    stop_unless_absent "$rc" "listing the $1 artifacts on $repo"
-  fi
-  jq -r --arg line "$line" '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == $line) | .workflow_run.id] | unique_by(.) | reverse | .[]' <<<"$listing"
-}
-
 refresh_set="ladder-input-$line"
 # candidates_of <artifact-name> <branch> <kind> — "<created_at> <run id> <kind>" rows (newest first)
-# for the unexpired artifacts of that name uploaded by a run on <branch>.
+# for the unexpired artifacts of that name uploaded by a run on <branch>. A 404 for the listing is an
+# empty answer; anything else that is not an answer stops RED.
+# 🚨 EVERY LINE SHARES ONE LISTING, newest first, 100 to a page — and a busy line fills page 1 in under
+# three days (measured 2026-12-26: 313 `published-module-set`, page 1 back to 12-23), so a quiet line's
+# own set sits on a later page. The read goes on until this branch has a candidate or the listing ends.
+# What each listing held is said on stderr (stdout is the answer): "not available" must show what it is
+# concluded from (#10227).
 candidates_of() {
-  local listing rc=0
-  listing=$(api "repos/$repo/actions/artifacts?name=$1&per_page=100") || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    [ "$rc" -ne 4 ] || return 0
-    stop_unless_absent "$rc" "listing the $1 artifacts on $repo"
-  fi
-  jq -r --arg b "$2" --arg k "$3" '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == $b)
-      | {c: (if (.created_at // "") == "" then "-" else .created_at end), r: .workflow_run.id}] | unique_by(.r) | sort_by(.c) | reverse | .[] | "\(.c) \(.r) \($k)"' <<<"$listing"
+  local listing rc rows total seen=0 page=0 n
+  while :; do
+    page=$((page + 1)); rc=0
+    listing=$(api "repos/$repo/actions/artifacts?name=$1&per_page=100&page=$page") || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      stop_unless_absent "$rc" "listing the $1 artifacts on $repo (page $page)"
+      echo "  $1: GitHub answered 404 for the listing (page $page)" >&2
+      return 0
+    fi
+    rows=$(jq -r --arg b "$2" --arg k "$3" '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == $b)
+        | {c: (if (.created_at // "") == "" then "-" else .created_at end), r: .workflow_run.id}] | unique_by(.r) | sort_by(.c) | reverse | .[] | "\(.c) \(.r) \($k)"' <<<"$listing")
+    n=$(jq '.artifacts | length' <<<"$listing")
+    seen=$((seen + n))
+    total=$(jq --argjson seen "$seen" '.total_count // $seen' <<<"$listing")
+    if [ -n "$rows" ] || [ "$n" -eq 0 ] || [ "$seen" -ge "$total" ]; then break; fi
+  done
+  echo "  $1: $seen of $total artifact(s) read, $(sed '/^$/d' <<<"$rows" | wc -l | tr -d ' ') unexpired from line '$2'" >&2
+  [ -z "$rows" ] || printf '%s\n' "$rows"
 }
+# reject <why> — one line per candidate run passed over, so a "not available" can be read back (#10227).
+reject() { echo "  run $run rejected: $1"; }
 
 # The line's own promoted sets first (newest first), then the default line's re-handed-on copies.
 # Two plain assignments, never a pipeline: an `exit 3` (NO VERDICT) inside candidates_of must end the
@@ -165,7 +171,7 @@ copies=$(candidates_of "$refresh_set" "$default_line" refresh)
 candidates=$(printf '%s\n%s\n' "$own_sets" "$copies" | sed '/^$/d')
 shape="full"
 if [ -z "$candidates" ]; then
-  candidates=$(main_runs_of "module-bundle-${legacy_modules[0]}" | sed 's/^/- /; s/$/ legacy/')
+  candidates=$(candidates_of "module-bundle-${legacy_modules[0]}" "$line" legacy)
   shape="legacy"
 fi
 
@@ -176,34 +182,35 @@ chosen_kind=""
 while read -r _created run kind; do
   [ -n "${run:-}" ] || continue
   # The artifact must come from main-cd (any other workflow uploading the same name is not a set).
-  run_json=$(api "repos/$repo/actions/runs/$run") || { stop_unless_absent $? "reading run $run"; continue; }
+  run_json=$(api "repos/$repo/actions/runs/$run") || { stop_unless_absent $? "reading run $run"; reject "GitHub answered 404 for the run"; continue; }
   wf=$(jq -r '[.path, .status] | join(" ")' <<<"$run_json")
-  case "$wf" in ".github/workflows/main-cd.yml completed") ;; *) continue ;; esac
-  arts=$(api "repos/$repo/actions/runs/$run/artifacts?per_page=100") || { stop_unless_absent $? "listing the artifacts of run $run"; continue; }
+  case "$wf" in ".github/workflows/main-cd.yml completed") ;; *) reject "it is '$wf', not a completed main-cd run"; continue ;; esac
+  arts=$(api "repos/$repo/actions/runs/$run/artifacts?per_page=100") || { stop_unless_absent $? "listing the artifacts of run $run"; reject "GitHub answered 404 for its artifact listing"; continue; }
   names=$(jq -r '[.artifacts[] | select(.expired == false) | .name] | join(" ")' <<<"$arts")
-  complete=1
-  if [ "$kind" = "full" ]; then
-    case " $names " in *" $full_set "*) ;; *) complete=0 ;; esac
-  elif [ "$kind" = "refresh" ]; then
-    case " $names " in *" $refresh_set "*) ;; *) complete=0 ;; esac
-  else
-    for m in "${legacy_modules[@]}"; do
-      case " $names " in *" module-bundle-$m "*) ;; *) complete=0 ;; esac
-    done
+  case "$kind" in
+    full) wanted=("$full_set") ;;
+    refresh) wanted=("$refresh_set") ;;
+    *) wanted=("${legacy_modules[@]/#/module-bundle-}") ;;
+  esac
+  missing=""
+  for w in "${wanted[@]}"; do
+    case " $names " in *" $w "*) ;; *) missing="$missing $w" ;; esac
+  done
+  if [ -n "$missing" ]; then
+    reject "no unexpired$missing among the $(jq -r '(.artifacts | length) as $n | "\($n) of \(.total_count // $n)"' <<<"$arts") artifact(s) listed"
+    continue
   fi
-  [ "$complete" -eq 1 ] || continue
-  jobs=$(api "repos/$repo/actions/runs/$run/jobs?per_page=100") || { stop_unless_absent $? "listing the jobs of run $run"; continue; }
+  jobs=$(api "repos/$repo/actions/runs/$run/jobs?per_page=100") || { stop_unless_absent $? "listing the jobs of run $run"; reject "GitHub answered 404 for its job listing"; continue; }
   # A promoted set: the run's `Promote:` job. A re-handed-on set: that line's "Ladder input: re-hand
   # on" job (it read the set the line's label — moved only by promote — names).
-  if [ "$kind" = "refresh" ]; then
-    promoted=$(jq -r --arg l "$line" '[.jobs[] | select(.name | startswith("Ladder input: re-hand on \($l)\u0027s ")) | .conclusion] | first // empty' <<<"$jobs")
-  else
-    promoted=$(jq -r '[.jobs[] | select(.name | startswith("Promote:")) | .conclusion] | first // empty' <<<"$jobs")
-  fi
+  if [ "$kind" = "refresh" ]; then job="Ladder input: re-hand on $line's "; else job="Promote:"; fi
+  promoted=$(jq -r --arg j "$job" '[.jobs[] | select(.name | startswith($j)) | .conclusion] | first // empty' <<<"$jobs")
   if [ "$promoted" = "success" ]; then chosen="$run"; chosen_arts="$arts"; chosen_kind="$kind"; chosen_sha=$(jq -r '.head_sha' <<<"$run_json"); break; fi
+  if [ -n "$promoted" ]; then reject "its '$job' job concluded '$promoted', not 'success'"
+  else reject "no '$job' job with a conclusion among the $(jq -r '(.jobs | length) as $n | "\($n) of \(.total_count // $n)"' <<<"$jobs") job(s) listed"; fi
 done <<<"$candidates"
 
-[ -n "$chosen" ] || { echo "::error::no COMPLETED main-cd run on line '$line' that still holds an unexpired $full_set artifact and PROMOTED its set, and no main-cd run on '$default_line' that re-handed on line '$line''s promoted set as an unexpired $refresh_set (or, before either exists, all four legacy module-bundle-* artifacts) — the deployed plugin set is not available, so no compatibility verdict can be given. The default line's hourly tick re-hands it on (main-cd.yml job ladder-input, read its log); do NOT waive this check."; exit 1; }
+[ -n "$chosen" ] || { echo "::error::no COMPLETED main-cd run on line '$line' that still holds an unexpired $full_set artifact and PROMOTED its set, and no main-cd run on '$default_line' that re-handed on line '$line''s promoted set as an unexpired $refresh_set (or, before either exists, all four legacy module-bundle-* artifacts) — the deployed plugin set is not available, so no compatibility verdict can be given. What each listing held and why each run was rejected is printed above. The default line's hourly tick re-hands it on (main-cd.yml job ladder-input, read its log); do NOT waive this check."; exit 1; }
 
 if [ "$chosen_kind" = "refresh" ]; then
   shape="refresh"

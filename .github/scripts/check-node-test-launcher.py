@@ -44,6 +44,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import io
 import sys
 import tempfile
 from pathlib import Path
@@ -175,7 +177,34 @@ if __name__ == "__main__":
 
 
 def self_test() -> int:
+    """The cases, plus one over their output: a GREEN self-test prints no workflow command.
+
+    Its fixtures are repositories that must red, and their findings printed as `::error::` became
+    annotations on the calling repository's pull request — the self-test's `devtools/`, `Pkg/tools/`
+    and `def (:` fixtures were read there as real vendored copies and a real failed fetch (#10229)."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = self_test_cases()
+    leaked = [line for line in out.getvalue().splitlines() if line.lstrip().startswith("::")]
+    print(out.getvalue(), end="")
+    if rc == 0 and leaked:
+        print(f"::error::the green self-test printed {len(leaked)} workflow command(s); a fixture's "
+              "finding must not annotate the calling repository's pull request")
+        return 1
+    return rc
+
+
+def self_test_cases() -> int:
     failures: list[str] = []
+
+    def quiet(*args) -> int:
+        """`run` over a fixture, with its findings neutralised: readable in the log, no annotation."""
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = run(*args)
+        for line in buf.getvalue().splitlines():
+            print("      | " + line.replace("::", ": :"))
+        return rc
 
     def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  {'ok  ' if cond else 'FAIL'} {name}{(' — ' + detail) if detail and not cond else ''}")
@@ -192,55 +221,55 @@ def self_test() -> int:
                 (r / where / CANONICAL).write_text(text, encoding="utf-8")
             return r
 
-        check("no copy at all passes with a notice", run(repo("none", None), ) == 0)
-        check("a launcher passes", run(repo("shim", LAUNCHER)) == 0)
+        check("no copy at all passes with a notice", quiet(repo("none", None), ) == 0)
+        check("a launcher passes", quiet(repo("shim", LAUNCHER)) == 0)
 
         # 🚨 THE LOCATION IS DISCOVERED, NOT ASSUMED. MeshWeaver.Plugins keeps its copy under
         # devtools/, so a guard hard-coded to scripts/ would have printed "nothing to check" for the
         # one repo whose copy was still RUNNING against the abandoned model.
         copy_anywhere = LAUNCHER + "\n\ndef run_set(a, b):\n    return None\n"
         check("a copy under devtools/ is found and RED",
-              run(repo("devtools-copy", copy_anywhere, "devtools")) == 1)
+              quiet(repo("devtools-copy", copy_anywhere, "devtools")) == 1)
         check("a copy under a nested module dir is found and RED",
-              run(repo("nested", copy_anywhere, "Pkg/tools")) == 1)
-        check("a launcher under devtools/ passes", run(repo("devtools-shim", LAUNCHER, "devtools")) == 0)
+              quiet(repo("nested", copy_anywhere, "Pkg/tools")) == 1)
+        check("a launcher under devtools/ passes", quiet(repo("devtools-shim", LAUNCHER, "devtools")) == 0)
         check("CONTROL: a copy inside the .platform-scripts CACHE is NOT the repo's own",
-              run(repo("cached", copy_anywhere, ".platform-scripts/abc123")) == 0)
+              quiet(repo("cached", copy_anywhere, ".platform-scripts/abc123")) == 0)
         two = repo("two", LAUNCHER)
         (two / "devtools").mkdir()
         (two / "devtools" / CANONICAL).write_text(copy_anywhere, encoding="utf-8")
-        check("a launcher in one place does not excuse a copy in another", run(two) == 1)
+        check("a launcher in one place does not excuse a copy in another", quiet(two) == 1)
         check("…and the copies are counted per file",
               len(copies(two)) == 2, f"{[p.name for p in copies(two)]}")
 
         # Each of the four tells, alone, must red — otherwise a copy that avoided the others walks.
         copy_defs = LAUNCHER + "\n\ndef run_set(a, b):\n    return None\n"
-        check("a file that defines run_set is RED", run(repo("defs", copy_defs)) == 1)
+        check("a file that defines run_set is RED", quiet(repo("defs", copy_defs)) == 1)
         check("…and the report names the function", "run_set" in "".join(findings(copy_defs)),
               str(findings(copy_defs)))
 
         template = LAUNCHER + '\nCSPROJ = """' + ("<Project>\n" * 120) + '"""\n'
-        check("a file carrying a csproj template is RED", run(repo("tpl", template)) == 1)
+        check("a file carrying a csproj template is RED", quiet(repo("tpl", template)) == 1)
         check("…and the report says template", any("template literal" in f for f in findings(template)),
               str(findings(template)))
 
         many = LAUNCHER + "".join(f"\n\ndef helper{i}():\n    return {i}\n" for i in range(MAX_DEFS + 1))
-        check("a file with more than MAX_DEFS definitions is RED", run(repo("many", many)) == 1)
+        check("a file with more than MAX_DEFS definitions is RED", quiet(repo("many", many)) == 1)
 
         silent = LAUNCHER.replace('"run-node-tests.py", *argv', "*argv").replace(
             '"""Launch the platform\'s canonical run-node-tests.py."""', '"""Launch something."""')
-        check("a file that never names the canonical is RED", run(repo("silent", silent)) == 1)
+        check("a file that never names the canonical is RED", quiet(repo("silent", silent)) == 1)
         check("…and the report says it launches nothing",
               any("launches nothing" in f for f in findings(silent)), str(findings(silent)))
 
-        check("an unparsable file is RED", run(repo("broken", "def (:\n")) == 1)
+        check("an unparsable file is RED", quiet(repo("broken", "def (:\n")) == 1)
 
         # The negative control on the guard's own prose: a launcher whose DOCSTRING is long is still
         # a launcher — docstrings are stripped before the literal test, so prose cannot red a repo.
         wordy = LAUNCHER.replace('"""Launch the platform\'s canonical run-node-tests.py."""',
                                  '"""' + ("Launch the canonical run-node-tests.py. " * 60) + '"""')
         check("CONTROL: a long DOCSTRING is not a template (prose never reds)",
-              run(repo("wordy", wordy)) == 0, str(findings(wordy)))
+              quiet(repo("wordy", wordy)) == 0, str(findings(wordy)))
 
     if failures:
         print(f"::error::{len(failures)} self-test case(s) FAILED: " + "; ".join(failures))
