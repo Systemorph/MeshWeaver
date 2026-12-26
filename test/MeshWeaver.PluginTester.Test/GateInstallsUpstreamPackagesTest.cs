@@ -149,6 +149,70 @@ public class GateInstallsUpstreamPackagesTest(ITestOutputHelper output)
         }
     }
 
+    /// <summary>
+    /// 🚨 The same satellite FANNED OUT (MeshWeaver#10270): two real shard runs with the seed. The
+    /// receipts must count the repo's two packages, not the seeded one, because the fold compares that
+    /// total with the packages the shards judged; and each package is judged on exactly one shard.
+    /// </summary>
+    [Fact(Timeout = 900_000)]
+    public async Task ASeededFanOut_CountsAndJudgesExactlyTheSatellitesOwnPackages()
+    {
+        var repo1 = TempDirectory("mw-up-src");
+        var repo2 = TempDirectory("mw-up-satellite");
+        var seedDir = TempDirectory("mw-up-seed");
+        try
+        {
+            Write(repo1, "Base/index.json", BaseIndexJson);
+            Write(repo1, "Base/Widget.json", BaseTypeJson);
+            Write(repo1, "Base/Widget/Source/Widget.cs", BaseSource);
+            foreach (var id in new[] { "Course", "Drill" })
+            {
+                Write(repo2, $"{id}/index.json", CourseIndexJson.Replace("Course", id));
+                Write(repo2, $"{id}/Lesson1.json", CourseLessonJson.Replace("Course", id));
+                Write(repo2, $"{id}/Card.json", CourseCardJson.Replace("Course", id));
+                Write(repo2, $"{id}/Card/Source/Card.cs", CourseCardSource);
+            }
+            foreach (var root in new[] { repo1, repo2 })
+                Assert.Null(TreeBake.Run(new TreeBake.Options
+                {
+                    RepoRoot = root, OutputDirectory = seedDir, SourceSha = "cafebabe",
+                    Output = TextWriter.Null,
+                }).FatalError);
+
+            var judged = new List<string>();
+            foreach (var index in new[] { 1, 2 })
+            {
+                var (seed, problem) = BakeSeed.Read(seedDir, PrebuiltAssemblySeeder.LiveFrameworkMvid);
+                Assert.Null(problem);
+                var log = new StringWriter();
+                var report = await PluginGateRunner.Run(new GateOptions
+                {
+                    RepoRoot = repo2,
+                    Output = log,
+                    Seed = seed,
+                    Shard = new GateShard(index, 2),
+                    CompileTimeout = TimeSpan.FromMinutes(4),
+                    RenderTimeout = TimeSpan.FromMinutes(2),
+                }).FirstAsync().Await(TestContext.Current.CancellationToken);
+                report.WriteSummary(log);
+                output.WriteLine(log.ToString());
+
+                Assert.Null(report.FatalError);
+                Assert.Equal(0, report.ExitCode);
+                Assert.Contains($"shard {index}/2: gating 1 of 2 discovered package(s)", log.ToString());
+                Assert.True(report.Packages.Single(p => p.Id == "Base").Upstream);
+                judged.AddRange(report.Packages.Where(p => !p.Upstream && !p.Support).Select(p => p.Id));
+            }
+            Assert.Equal(["Course", "Drill"], judged.OrderBy(id => id, StringComparer.Ordinal));
+        }
+        finally
+        {
+            Cleanup(repo1);
+            Cleanup(repo2);
+            Cleanup(seedDir);
+        }
+    }
+
     private sealed class StringWriterAdapter(ITestOutputHelper output) : StringWriter
     {
         public override void WriteLine(string? value) => output.WriteLine(value ?? string.Empty);

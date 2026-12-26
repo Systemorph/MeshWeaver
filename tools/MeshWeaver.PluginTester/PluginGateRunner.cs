@@ -297,8 +297,8 @@ public static class PluginGateRunner
         if (options.Shard is { } shard)
         {
             var assignment = GateShardPlan.Assign(
-                ordered, LocalNodeRepo.DependencyMap(packages, snapshot), shard);
-            options.Output.WriteLine(GateShardPlan.Describe(shard, ordered.Count, assignment));
+                ordered, LocalNodeRepo.DependencyMap(packages, snapshot), shard, upstreamIds);
+            options.Output.WriteLine(GateShardPlan.Describe(shard, assignment));
             support = assignment.Support.Select(p => p.Id).ToImmutableHashSet(StringComparer.Ordinal);
             ordered = assignment.Installed;
         }
