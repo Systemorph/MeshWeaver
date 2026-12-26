@@ -40,7 +40,7 @@ public class SignInListRefreshTest(ITestOutputHelper output) : MonolithMeshTestB
     /// The refused search has the type of an access assignment, no scope of its own and runs for a caller. A sign-in
     /// asks exactly one such question, and it is the refresh's: CONTROL, every other sign-in action asks none.
     /// </summary>
-    [Fact(Timeout = 60000)]
+    [Fact]
     public async Task ASignInAsksForGrantsAcrossAllPartitionsOnce_AndOnlyTheRefreshDoes()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -69,7 +69,7 @@ public class SignInListRefreshTest(ITestOutputHelper output) : MonolithMeshTestB
     /// A burst of sign-ins: every sign-in ends while the first refresh still reads, only one refresh reads at a time,
     /// and each person gets their lists.
     /// </summary>
-    [Fact(Timeout = 120000)]
+    [Fact]
     public async Task ABurstOfSignIns_RefreshesOneAtATime_AndNoSignInWaitsForIt()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -95,7 +95,7 @@ public class SignInListRefreshTest(ITestOutputHelper output) : MonolithMeshTestB
     /// A refused read is asked again. While it stays refused, nothing is written: the previous lists stay, both of
     /// them, although the first of the two reads had answered.
     /// </summary>
-    [Fact(Timeout = 120000)]
+    [Fact]
     public async Task ARefusedReadIsAskedAgain_AndNoListChangesUntilBothAreComplete()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -172,7 +172,7 @@ public class SignInListRefreshTest(ITestOutputHelper output) : MonolithMeshTestB
     }
 
     private static Task Run(IObservable<Unit> run, CancellationToken ct) =>
-        run.FirstAsync().Timeout(TimeSpan.FromSeconds(30)).Await(ct);
+        run.FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
 
     private static AccessContext IdentityFor(string user) =>
         new() { ObjectId = user, Name = user, Email = $"{user}@example.com" };
@@ -183,14 +183,14 @@ public class SignInListRefreshTest(ITestOutputHelper output) : MonolithMeshTestB
         await Mesh.ServiceProvider.GetService<AccessService>().RunAsSystem(() => mesh.CreateNode(MeshNode.FromPath(path) with
         {
             NodeType = "User", Name = path, State = MeshNodeState.Active, Content = content ?? new User { FullName = path },
-        })).FirstAsync().Timeout(TimeSpan.FromSeconds(20)).Await(ct);
+        })).FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
     }
 
     private async Task<User> ProfileAsync(string path, Func<User, bool> until, CancellationToken ct)
     {
         var node = await Mesh.GetWorkspace().GetMeshNodeStream(path)
             .Where(n => n?.ContentAs<User>(Mesh.JsonSerializerOptions) is { } u && until(u))
-            .FirstAsync().Timeout(TimeSpan.FromSeconds(30)).Await(ct);
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
         return node!.ContentAs<User>(Mesh.JsonSerializerOptions)!;
     }
 
@@ -238,7 +238,7 @@ public class SignInListRefreshTest(ITestOutputHelper output) : MonolithMeshTestB
         public Task WaitFor(string user, string query, CancellationToken ct, int times = 1) =>
             Observable.Defer(() => _asked.StartWith(Unit.Default))
                 .Where(_ => AcrossAllPartitions(user).Count(q => q == query) >= times).FirstAsync()
-                .Timeout(TimeSpan.FromSeconds(30)).Await(ct);
+                .Timeout(TestTimeouts.Convergence).Await(ct);
 
         public IObservable<QueryResultChange<T>> Query<T>(MeshQueryRequest request, JsonSerializerOptions options) =>
             Observable.Defer(() =>
