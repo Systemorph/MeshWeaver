@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Reactive.Concurrency;
+using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Threading.Tasks;
 using MeshWeaver.Data.Serialization;
@@ -302,10 +303,46 @@ public record VirtualTypeSource<T>(
     /// <returns>A hot, replay-1 observable of the typed instances.</returns>
     public IObservable<IEnumerable<T>> StreamUpdates()
     {
-        return cachedStream ??= StreamProvider(Workspace)
+        if (Volatile.Read(ref cachedStream) is { } existing)
+            return existing;
+        var shared = OneAtATime(StreamProvider(Workspace)
             .DistinctUntilChanged()
             .Replay(1)
-            .RefCount();
+            .RefCount());
+        // The hub's initialization and the data source ask at the same time: both get ONE chain. No
+        // lock here, because the provider is foreign code; a chain that lost was never subscribed.
+        return Interlocked.CompareExchange(ref cachedStream, shared, null) ?? shared;
+    }
+
+    /// <summary>
+    /// Lets one subscriber at a time attach to or leave the shared chain.
+    ///
+    /// <para>🚨 <c>RefCount</c> decides under its lock that the last subscriber left, but releases the
+    /// upstream after it. A subscriber that attaches in between is handed the connection that is about
+    /// to close, and then follows nothing for as long as it lives. Every start can run into that window:
+    /// the initialization takes one value and leaves while the data source attaches for good. The
+    /// collection then kept its first rows for ever, with no error and no log line
+    /// (MeshWeaver#10223).</para>
+    ///
+    /// <para>The provider's own subscribe and dispose run inside the lock, because the window closes
+    /// only when the release is part of the leaving. A provider must therefore not block in either:
+    /// it would hold up everyone who attaches to or leaves this collection. Work that waits belongs on
+    /// an <c>IIoPool</c>, as everywhere else.</para>
+    /// </summary>
+    private static IObservable<IEnumerable<T>> OneAtATime(IObservable<IEnumerable<T>> chain)
+    {
+        var gate = new object();
+        return Observable.Create<IEnumerable<T>>(observer =>
+        {
+            IDisposable subscription;
+            lock (gate)
+                subscription = chain.Subscribe(observer);
+            return Disposable.Create(() =>
+            {
+                lock (gate)
+                    subscription.Dispose();
+            });
+        });
     }
 
     /// <summary>Returns <see cref="StreamUpdates"/> projected to untyped objects for the base contract.</summary>
@@ -316,7 +353,7 @@ public record VirtualTypeSource<T>(
     }
 
     /// <inheritdoc />
-    public override void EvictCachedStream() => cachedStream = null;
+    public override void EvictCachedStream() => Volatile.Write(ref cachedStream, null);
 
     /// <summary>
     /// Pure observable composition over the type's stream provider — no <c>await</c>,
