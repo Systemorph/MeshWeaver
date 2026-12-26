@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Reactive.Linq;
 using System.Threading.Tasks;
 using MeshWeaver.Data;
@@ -47,11 +49,22 @@ public class AGatedSweepHearsItsOwnCompileTest(ITestOutputHelper output) : Monol
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
         => base.ConfigureMesh(builder)
             .ConfigureServices(services =>
-                services.AddSingleton<IMeshAdmissionAuthority>(new LiveBakeGate(() => bake)));
+                services.AddSingleton<IMeshAdmissionAuthority>(new LiveBakeGate(() => bake)))
+            .ConfigureHub(config => config.WithServices(services =>
+            {
+                var compiler = services.Last(d => d.ServiceType == typeof(IMeshNodeCompilationService))
+                    .ImplementationFactory!;
+                return services.AddSingleton<IMeshNodeCompilationService>(sp => new HeldResultCompiler(
+                    (IMeshNodeCompilationService)compiler(sp), path => beforeResult(path)));
+            }));
+
+    /// <summary>What happens between a compile having its result and handing it over: by default, nothing.</summary>
+    private Func<string, IObservable<System.Reactive.Unit>> beforeResult =
+        _ => Observable.Return(System.Reactive.Unit.Default);
 
     private IMeshService MeshService => Mesh.ServiceProvider.GetRequiredService<IMeshService>();
 
-    private async Task<string> CreateNeverBuiltType()
+    private async Task<string> CreateNeverBuiltType(string? code = null)
     {
         var id = $"Warm{suffix}";
         var typePath = $"{TestPartition}/{id}";
@@ -71,7 +84,8 @@ public class AGatedSweepHearsItsOwnCompileTest(ITestOutputHelper output) : Monol
                          Content = new CodeConfiguration
                          {
                              Language = "csharp",
-                             Code = $"public static class Warm{suffix}Api {{ public static int Answer() => 1; }}",
+                             Code = code
+                                 ?? $"public static class Warm{suffix}Api {{ public static int Answer() => 1; }}",
                          },
                      },
                  })
@@ -81,11 +95,11 @@ public class AGatedSweepHearsItsOwnCompileTest(ITestOutputHelper output) : Monol
         return typePath;
     }
 
-    private IObservable<PreWarmOutcome> Warm(string typePath) =>
+    private IObservable<PreWarmOutcome> Warm(string typePath, TimeSpan? budget = null) =>
         DynamicTypePreWarmer.WarmOne(
             Mesh.GetWorkspace(),
             Mesh.ServiceProvider.GetRequiredService<AccessService>(),
-            typePath, Budget,
+            typePath, budget ?? Budget,
             Mesh.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("warm"));
 
     /// <summary>
@@ -171,12 +185,159 @@ public class AGatedSweepHearsItsOwnCompileTest(ITestOutputHelper output) : Monol
                 TestContext.Current.CancellationToken);
     }
 
+    /// <summary>
+    /// 🚨 #10268 — a FAILED compile is an answer too. Its <c>Error</c> stamp is held exactly like a
+    /// success's, so a sweep that heard only successes waited out the whole per-type budget on a
+    /// type whose compile had already finished, on every roll and every restart.
+    /// </summary>
+    /// <param name="storeMiss">Whether the type goes through the store-miss rebuild instead of the warm.</param>
+    [Theory(Timeout = 240_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AProvisionalSweep_ReportsTheCompileError_ThoughItsStampIsHeld(bool storeMiss)
+    {
+        var typePath = await CreateNeverBuiltType(BrokenCode);
+        bake = new NodeTypeBakeGateState { GatesReadiness = true, PackageFailuresRefuseReadiness = false };
+        bake.MarkRunning("enumerating dynamic NodeTypes");
+        bake.Admission.Should().Be(MeshAdmission.Provisional, "precondition — the bake gates and is measuring");
+
+        var outcome = await (storeMiss ? Rebuild(typePath) : Warm(typePath))
+            .Should().Within(Budget * 2 + TestTimeouts.Convergence)
+            .Emit("the sweep always reaches exactly one outcome", TestContext.Current.CancellationToken);
+        Output.WriteLine("outcome: {0} — {1} — {2}", outcome.Status, outcome.Detail ?? "(no detail)", outcome.Duration);
+
+        outcome.Status.Should().Be(PreWarmStatus.CompileError,
+            "the compile finished with an error on THIS process; waiting for a stamp this process's own "
+            + "admission holds costs the whole budget and then reports 'no answer'");
+        outcome.Detail.Should().Contain("CS0246", "the sweep names what the compiler said");
+
+        var record = await Mesh.GetMeshNodeStream(typePath).Take(1)
+            .Should().Within(10.Seconds()).Emit(cancellationToken: TestContext.Current.CancellationToken);
+        (record?.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)?.CompilationStatus)
+            .Should().NotBe(CompilationStatus.Error,
+                "the shared record must NOT show the failure — its stamp is held — or this case would "
+                + "not prove the answer came from the local witness");
+
+        // The gate settles: ready, with the type named as failed and never as built.
+        bake.MarkOutcome(outcome);
+        bake.MarkComplete("done");
+        bake.Admission.Should().Be(MeshAdmission.Admitted, "a package's own failure does not refuse the roll");
+        bake.ErrorTypes.Keys.Should().Contain(typePath, "and it is reported as an error");
+
+        // Final, not a pause between attempts: one real compile, and the held stamp says Error.
+        Mesh.ServiceProvider.GetRequiredService<MeshPublicationGate>().Reconsider();
+        await Mesh.GetMeshNodeStream(typePath).Should().Within(TestTimeouts.Convergence)
+            .Match(n => n?.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)
+                    is { CompilationStatus: CompilationStatus.Error },
+                "admission releases the held stamp, and it says Error", TestContext.Current.CancellationToken);
+        Mesh.ServiceProvider.GetRequiredService<NodeTypeCompileParkRegistry>()
+            .GetCompileAttemptCount(typePath).Should().Be(1, "nothing retried the failed compile meanwhile");
+    }
+
+    /// <summary>🚨 #10268 — the store-miss rebuild waits on the same held stamp for a SUCCESS.</summary>
+    [Fact(Timeout = 240_000)]
+    public async Task AProvisionalStoreMissRebuild_ReportsCompiled_ThoughItsStampIsHeld()
+    {
+        var typePath = await CreateNeverBuiltType();
+        bake.MarkRunning("enumerating dynamic NodeTypes");
+
+        var outcome = await Rebuild(typePath).Should().Within(Budget * 2 + TestTimeouts.Convergence)
+            .Emit("the rebuild always reaches exactly one outcome", TestContext.Current.CancellationToken);
+
+        outcome.Status.Should().Be(PreWarmStatus.Compiled, outcome.Detail ?? "(no detail)");
+    }
+
+    /// <summary>🚨 CONTROL — unarmed: the record carries the failure and answers, as it always did.</summary>
+    [Fact(Timeout = 180_000)]
+    public async Task AnUnarmedSweep_ReportsTheCompileError()
+    {
+        bake = new NodeTypeBakeGateState { GatesReadiness = false };
+        var typePath = await CreateNeverBuiltType(BrokenCode);
+
+        var outcome = await Warm(typePath).Should().Within(Budget + TestTimeouts.Convergence)
+            .Emit("WarmOne always reaches exactly one outcome", TestContext.Current.CancellationToken);
+
+        outcome.Status.Should().Be(PreWarmStatus.CompileError, outcome.Detail ?? "(no detail)");
+    }
+
+    /// <summary>
+    /// 🚨 #10268 / #4280 — a failure over a source set the live one has MOVED PAST is re-driven, so it
+    /// is not an answer: the sweep must not take it for one.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task AFailureWhoseSourcesMovedMeanwhile_IsNotTakenAsTheAnswer()
+    {
+        var typePath = await CreateNeverBuiltType(BrokenCode);
+        bake.MarkRunning("enumerating dynamic NodeTypes");
+        var parks = Mesh.ServiceProvider.GetRequiredService<NodeTypeCompileParkRegistry>();
+        var moved = $"{typePath}/Source/StillLanding";
+
+        // The compile has its result and has not settled yet: exactly here the live set gains a file.
+        beforeResult = path => path != typePath
+            ? Observable.Return(System.Reactive.Unit.Default)
+            : Mesh.GetMeshNodeStream(typePath).Update(n =>
+            {
+                var def = n.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)!;
+                return n with
+                {
+                    Content = def with
+                    {
+                        CurrentSourceVersions = (def.CurrentSourceVersions
+                                ?? System.Collections.Immutable.ImmutableDictionary<string, long>.Empty)
+                            .Where(kv => kv.Key != moved)
+                            .Append(new(moved, 1L))
+                            .ToDictionary(kv => kv.Key, kv => kv.Value),
+                    },
+                };
+            }).Take(1).Select(_ => System.Reactive.Unit.Default);
+
+        var outcome = await Warm(typePath, 20.Seconds()).Should().Within(TestTimeouts.Convergence + 20.Seconds())
+            .Emit("WarmOne always reaches exactly one outcome", TestContext.Current.CancellationToken);
+
+        // Both preconditions, or the timeout below would prove nothing.
+        parks.IsParked(typePath).Should().BeTrue("the compile did finish, with an error, inside the wait");
+        var record = await Mesh.GetMeshNodeStream(typePath).Take(1)
+            .Should().Within(10.Seconds()).Emit(cancellationToken: TestContext.Current.CancellationToken);
+        record!.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)!.CurrentSourceVersions!.Keys
+            .Should().Contain(moved, "the live set moved past the one the compile was given");
+
+        outcome.Status.Should().Be(PreWarmStatus.TimedOut,
+            "a verdict about a source set that no longer exists is no verdict");
+    }
+
+    private string BrokenCode =>
+        $"public static class Warm{suffix}Api {{ public static NoSuchType{suffix} Answer() => default!; }}";
+
+    private IObservable<PreWarmOutcome> Rebuild(string typePath) =>
+        DynamicTypePreWarmer.RebuildMissingBytes(
+            Mesh.GetWorkspace(),
+            Mesh.ServiceProvider.GetRequiredService<AccessService>(),
+            typePath, Budget,
+            Mesh.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("rebuild"));
+
     /// <summary>The record names a successful build for THIS process's framework — what a written
     /// compile stamp leaves, and what a held one cannot.</summary>
     private static bool CarriesThisProcessBuild(NodeTypeDefinition? d)
         => d is { CompilationStatus: CompilationStatus.Ok }
            && !string.IsNullOrEmpty(d.LatestAssemblyPath)
            && string.Equals(d.CompiledFrameworkVersion, PrebuiltAssemblySeeder.LiveFrameworkMvid, StringComparison.Ordinal);
+
+    /// <summary>The real compiler; only the moment its result is delivered is the test's.</summary>
+    private sealed class HeldResultCompiler(
+        IMeshNodeCompilationService inner, Func<string, IObservable<System.Reactive.Unit>> beforeResult)
+        : IMeshNodeCompilationService
+    {
+        public IObservable<string?> GetAssemblyLocation(MeshNode node) => inner.GetAssemblyLocation(node);
+
+        public IObservable<NodeCompilationResult?> CompileAndGetConfigurations(
+            MeshNode node, IReadOnlyList<MeshNode>? sourcesOverride = null)
+            => inner.CompileAndGetConfigurations(node, sourcesOverride)
+                .SelectMany(result => beforeResult(node.Path).Take(1).Select(_ => result));
+
+        public IObservable<NodeCompilationResult?> GetConfigurationsFromExistingAssembly(
+            string localPath, string nodeTypePath)
+            => inner.GetConfigurationsFromExistingAssembly(localPath, nodeTypePath);
+    }
 
     private sealed class LiveBakeGate(Func<NodeTypeBakeGateState> current) : IMeshAdmissionAuthority
     {
