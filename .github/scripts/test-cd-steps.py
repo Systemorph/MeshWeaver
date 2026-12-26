@@ -1816,6 +1816,132 @@ def run_pointers_b_cases(root, case) -> None:
          rc != 0 and not docker and not mirror, f"rc={rc}")
 
 
+# ── promote as a WHOLE: a death between two phases must read as an INCOMPLETE set (#10186) ─────────
+# The reconcile probe (`check-image-set.sh <short-sha>`) reads commit tags and nothing else. While phase
+# A wrote them first, a death in phase B — or before the promotion record — left a set the probe called
+# complete: nothing re-promoted it, and `arm`, which reads records, never offered it to an instance.
+# So every tag-writing step of the real job is run IN ORDER against a stub registry that remembers its
+# tags, one write is made to fail, and the real probe reads what is left.
+PROMOTE_DOCKER = r"""#!/usr/bin/env bash
+# `imagetools create --tag T… SRC`: writes every tag onto SRC's build, or nothing when $DIES_AT matches.
+[ "$1 $2 $3" = "buildx imagetools create" ] || { echo "stub docker: unexpected call $*" >&2; exit 97; }
+if [ -n "${DIES_AT:-}" ] && [[ "$*" =~ $DIES_AT ]]; then echo "ERROR: connect: connection refused" >&2; exit 1; fi
+src="${!#}"; build="${src##*:}"
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--tag" ]; then printf '%s %s\n' "$2" "$build" >> "$REGISTRY_TAGS"; shift; fi
+  shift
+done
+"""
+PROMOTE_MIRROR = r"""#!/usr/bin/env bash
+if [ -n "${MIRROR_DIES_AT:-}" ] && [[ "$*" =~ $MIRROR_DIES_AT ]]; then echo "ERROR: 502" >&2; exit 1; fi
+src="$1"; shift
+for t in "$@"; do printf '%s %s\n' "$t" "${src##*:}" >> "$REGISTRY_TAGS"; done
+"""
+PROMOTE_AZ = r"""#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+tags = {}
+for line in open(os.environ["REGISTRY_TAGS"], encoding="utf-8"):
+    ref, build = line.split()
+    tags[ref] = build
+host = "meshweaver.azurecr.io/"
+if argv[:3] == ["acr", "repository", "show-tags"]:
+    repo = argv[argv.index("--repository") + 1]
+    print("\n".join(r.split(":", 1)[1] for r in tags if r.startswith(f"{host}{repo}:")))
+elif argv[:3] == ["acr", "manifest", "show"]:
+    if host + argv[argv.index("--name") + 1] not in tags:
+        sys.exit("ERROR: MANIFEST_UNKNOWN")
+    print(json.dumps({"manifests": [{"platform": {"os": "linux", "architecture": a}} for a in ("amd64", "arm64")]}))
+else:
+    sys.exit(f"stub az: unmodelled invocation {argv!r}")
+"""
+PROMOTE_SET = ("memex-portal-ai", "memex-migration", "mw-plugin-test", "mw-core-tests")
+PROMOTE_RECORD = "promotion-record"
+
+
+def promote_steps(root: Path) -> list[tuple[str, str]]:
+    """(name, run) of every step of `promote` that writes a tag, in job order; the upload of the
+    promotion record is in the list under PROMOTE_RECORD, because `arm` reads nothing without it."""
+    found = []
+    for st in workflow_yaml.job(workflow_yaml.load(root / WORKFLOW), "promote").get("steps") or []:
+        if "upload-artifact" in str(st.get("uses", "")) and (st.get("with") or {}).get("name") == PROMOTE_RECORD:
+            found.append((PROMOTE_RECORD, ""))
+        elif "imagetools create" in str(st.get("run", "")):
+            try:
+                found.append((str(st.get("name")), workflow_yaml.fill_expressions(st["run"], {
+                    "env.ACR": LP_ACR, "env.REGISTRY": LP_REGISTRY, "github.repository_owner": "Systemorph"},
+                    str(st.get("name")))))
+            except workflow_yaml.WorkflowYamlError as e:
+                die(str(e))
+    if PROMOTE_RECORD not in [n for n, _ in found] or len(found) < 3:
+        die(f"`promote` no longer has its tag-writing steps and its record upload: {[n for n, _ in found]}")
+    return found
+
+
+def run_promote(root: Path, steps: list[tuple[str, str]], dies_at: str = "", mirror_dies_at: str = "",
+                dies_at_record: bool = False, before: dict[str, str] | None = None) -> tuple[bool, bool, dict[str, str], str]:
+    """(job finished, the reconcile probe calls the set complete, tags left behind, log)."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        scripts = tmp / "tree" / ".github" / "scripts"
+        scripts.mkdir(parents=True)
+        for name in ("platform-version.py", "cd-line.py", "check-image-set.sh"):
+            (scripts / name).write_text((root / ".github/scripts" / name).read_text())
+        (scripts.parent / "delivery-lines.json").write_text((root / ".github/delivery-lines.json").read_text())
+        (tmp / "bin").mkdir()
+        for path, text in ((scripts / "mirror-image-to-registry.sh", PROMOTE_MIRROR), (tmp / "bin/docker", PROMOTE_DOCKER),
+                           (tmp / "bin/az", PROMOTE_AZ), (tmp / "bin/gh", PB_GH_STUB)):
+            path.write_text(text)
+            path.chmod(0o755)
+        registry = tmp / "tags"
+        registry.write_text("".join(f"{ref} {build}\n" for ref, build in (before or {}).items()))
+        env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "REGISTRY_TAGS": str(registry),
+               "GH_CALLS": str(tmp / "gh"), "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "RUNNER_TEMP": str(tmp),
+               "GITHUB_REPOSITORY": "Systemorph/MeshWeaver", "GH_TOKEN": "", "DIES_AT": dies_at,
+               "MIRROR_DIES_AT": mirror_dies_at, "V_MIGRATION": LP_VERSION, "V_PLUGIN": LP_VERSION,
+               "V_CORE_TESTS": LP_VERSION, "V_PORTAL": LP_VERSION, "STAGING": PB_STAGING, "SHA": "abc1234",
+               "PLUGINS_SHORT": "def5678", "LINE": "main", "LABEL": "main", "MOVES_LATEST": "true"}
+        finished, log = True, ""
+        for name, body in steps:
+            if name == PROMOTE_RECORD:
+                finished = not dies_at_record
+            else:
+                p = subprocess.run(["bash", "-c", body], env=env, cwd=tmp / "tree", capture_output=True, text=True)
+                log += p.stdout + p.stderr
+                finished = p.returncode == 0
+            if not finished:
+                break
+        probe = subprocess.run(["bash", ".github/scripts/check-image-set.sh", "abc1234"], env=env,
+                               cwd=tmp / "tree", capture_output=True, text=True)
+        tags = dict(line.split() for line in registry.read_text().splitlines())
+        return finished, probe.returncode == 0, tags, log + probe.stdout
+
+
+def run_torn_promote_cases(root, case) -> None:
+    steps = promote_steps(root)
+    finished, complete, tags, log = run_promote(root, steps)
+    case("promote: a job that finishes leaves a set the reconcile probe calls complete, in ACR and in the fleet registry",
+         finished and complete and all(tags.get(f"{host}/{repo}:abc1234") == PB_STAGING
+                                       for host in (LP_ACR, LP_REGISTRY) for repo in PROMOTE_SET), log)
+    for what, knobs in (
+            ("phase A", {"dies_at": rf"mw-core-tests:{re.escape(LP_VERSION)}"}),
+            ("the first pointer of phase B (run 35600739589, #10186)", {"dies_at": r"memex-migration:main "}),
+            ("the last write of phase B (the GHCR mirror)", {"dies_at": r"ghcr\.io/"}),
+            ("the fleet registry's half of phase B", {"mirror_dies_at": r":main( |$)"}),
+            ("the promotion record, without which `arm` never offers the set", {"dies_at_record": True}),
+            ("the last commit tag in the fleet registry", {"mirror_dies_at": r"memex-portal-ai:abc1234"})):
+        finished, complete, tags, log = run_promote(root, steps, **knobs)
+        case(f"promote dies at {what}: the reconcile probe reads the set as INCOMPLETE",
+             not finished and not complete, f"finished={finished} complete={complete} tags={sorted(tags)} {log[-600:]}")
+    # A REBUILD of a commit that already has a complete set, dying in phase B: the commit tags still name
+    # the EARLIER build everywhere, so the version read off `memex-migration:<sha>` is one that shipped.
+    earlier = {f"{LP_ACR}/{repo}:{tag}": "staging-abc1234-111" for repo in PROMOTE_SET for tag in ("abc1234", "3.1.10300")}
+    finished, complete, tags, log = run_promote(root, steps, dies_at=r"memex-migration:main ", before=earlier)
+    case("a rebuild that dies in phase B leaves the commit's earlier complete set whole, never half of each",
+         not finished and complete and {tags[f"{LP_ACR}/{repo}:abc1234"] for repo in PROMOTE_SET} == {"staging-abc1234-111"},
+         f"finished={finished} complete={complete} tags={tags}")
+
+
 def run_line_pointer_cases(root, case) -> None:
     body = line_pointer_step(root)
     if "line-pointers" not in body or "mirror-image-to-registry.sh" not in body:
@@ -3019,6 +3145,10 @@ def main() -> int:
     print()
     print(f"── step `{POINTERS_B_STEP_ID}` (promote, Phase B: the line's label, `latest` per line) ──")
     run_pointers_b_cases(root, case)
+
+    print()
+    print("── job `promote`, every tag-writing step in order: a torn promotion is never complete (#10186) ──")
+    run_torn_promote_cases(root, case)
 
     print()
     print(f"── step `{LINE_POINTERS_STEP_ID}` (arm, Phase D: line pointers + `latest`) ──")

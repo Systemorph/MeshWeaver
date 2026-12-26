@@ -151,11 +151,23 @@ plus the release event, in whichever later run finds the set's MeshWeaver.Plugin
 
 | Phase | Job | What it writes | If it fails here |
 |---|---|---|---|
-| **A** | `promote` | identity tags (`<version>`, `<sha>`) on every repo **except** `memex-portal-ai:<version>` | no consumer-visible release; the residue is inert tags nothing resolves |
+| **A** | `promote` | the version tag (`<version>`) on every repo **except** `memex-portal-ai` | no consumer-visible release; the residue is inert tags nothing resolves |
 | **B** | `promote` | CI pointers — `main` everywhere, `latest` on `mw-plugin-test`, the GHCR mirror | still nothing an INSTALL selects; CI resolves the set from here on |
+| **commit tags** | `promote`, its LAST step | `<sha>` on every repo of the set in ACR, the portal last | the reconciler reads the set as INCOMPLETE and publishes it again (below) |
 | **C** | `arm` | **`memex-portal-ai:<version>`** — one manifest PUT | a single PUT either happened or did not; there is no half-armed image |
 | **D** | `arm` | the line pointers `<major>-latest` / `<major.minor>-latest` / `<patch>-latest` | the set is armed but the pointers lag — the arming is INCOMPLETE and is resumed (below) |
 | event | `notify-platform-update` | the signed release event, then the marker `memex-portal-ai:arm-complete-<version>` | the set is armed but unannounced — INCOMPLETE, resumed |
+
+🚨 **The commit tags are written last because they are what "complete" means**
+([MeshWeaver#10186](https://github.com/Systemorph/MeshWeaver/issues/10186)). The reconciler asks one
+question — does `<sha>` resolve on every repository of the set? — so everything a promotion owes (the
+versions, the pointers, the GHCR mirror, the promotion record `arm` reads) has to be behind that
+answer. Phase A used to write them first. A promotion that died in phase B then read as a complete
+set: the reconciler took the bake-only path, nothing promoted the commit again, and because no record
+had been uploaded `arm` never offered it to an instance. A rebuild that dies half-way leaves the
+commit's earlier complete set in place on every ACR repository. `test-cd-steps.py` runs the job's
+tag-writing steps in order against a stub registry, fails one write at a time, and asks the real probe
+what it reads. **Never add a write to `promote` after that step.**
 
 Phase C is the **arming write** and nothing else is, because `SelfUpdateHostedService` lists tags for
 `memex-portal-ai` **only**, picks the newest `^\d+\.\d+\.\d+` one, and patches the portal Deployment
@@ -860,7 +872,7 @@ Adding a sixth image touches **three** places, and missing any one of them recre
 this contract closes:
 
 1. its own build job, pushing **only** the staging tag;
-2. the `promote` job — identity tags in phase A, CI pointers in phase B; an image an INSTALL selects
+2. the `promote` job — version tags in phase A, CI pointers in phase B, the commit tags in its last step; an image an INSTALL selects
    by is additionally written by `arm` (phases C/D), never by `promote`;
 3. `check-image-set.sh` — otherwise nothing ever asserts it shipped.
 

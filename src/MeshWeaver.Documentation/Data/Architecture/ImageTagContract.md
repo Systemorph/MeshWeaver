@@ -20,7 +20,7 @@ assemblies, joined them as the set's fifth digest — the deploy-test-switch des
 
 | Tag | On | Written in | Kind |
 |---|---|---|---|
-| `<short-sha>` | `memex-portal-ai`, `memex-migration`, `mw-plugin-test`, `mw-core-tests` | phase A | immutable identity |
+| `<short-sha>` | `memex-portal-ai`, `memex-migration`, `mw-plugin-test`, `mw-core-tests` | the LAST step of `promote` — on ACR it means "this set was promoted" ([The Continuous Delivery Contract](/Doc/Architecture/ContinuousDeliveryContract)) | identity |
 | `<version>` e.g. `3.0.0-ci.8079` | `memex-migration`, `mw-plugin-test`, `mw-core-tests` | phase A | immutable pointer |
 | `main` | all four | phase B | moving pointer |
 | `latest` | `mw-plugin-test` **only** | phase B | moving pointer, repo-scoped |
