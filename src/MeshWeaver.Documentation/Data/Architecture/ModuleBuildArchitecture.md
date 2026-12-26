@@ -893,6 +893,13 @@ keeps the supersede model in the next section.
    never displaces it (#3996, [Module Adoption Policy](../ModuleAdoptionPolicy) → "The registry
    shelf"). And a version names one tree (`tag-modules.py`). So a late hand-over of an older tree
    cannot move any module backwards.
+   **…and only for a package that run publishes.** A caller that withholds per package (below) can
+   have a running tip run that reaches the module and still hands nothing over. A run that stood down
+   for it left the package published by nobody while its dependents moved on. Such a caller uploads an
+   artifact in which every run states the packages it publishes (`publishes`, an empty list included)
+   and names it in the publisher's `publication-scope-artifact`. A module then stands down only when
+   the running tip run lists its package. A tip that does not list it, or has not stated its scope
+   yet, leaves the hand-over to this run, which is safe for the two reasons above.
    **A staged publisher survives by-design upstream skips.** GitHub's default job condition is
    transitive (actions/runner#2205): one skipped ancestor anywhere — a scoped leg, a wait with
    nothing to wait for — skips the publisher, and the run publishes nothing behind green checks. So

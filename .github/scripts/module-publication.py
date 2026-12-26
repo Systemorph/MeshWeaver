@@ -70,6 +70,10 @@ its whole validation set, and it is deliberately built so that "the validation d
                 A staged hand-over runs at the END of a run, so two overlapping trunk runs (a main
                 push and the release lane) would otherwise publish in finishing order, and the
                 registry keeps whatever arrives LAST. "Cannot tell" is RED, never "nothing newer".
+                With `--tip-scope` a module stands down only for a package the tip's run says it
+                publishes: a running tip that WITHHOLDS the package hands nothing over.
+  tip-scope     What the trunk tip's RUNNING run publishes, read from the scope artifact the caller's
+                run uploads once it has decided (`publication-scope-artifact` on the publication lane).
   publish       The staged evidence is matched against the selection before ONE byte is POSTed:
                 exactly one publication record per selected module, stamped with THIS call's lane,
                 naming the bytes by sha256 and the framework identity read back off those bytes.
@@ -1282,6 +1286,63 @@ def tip_run(a: argparse.Namespace) -> int:
     return 0
 
 
+def tip_scope(a: argparse.Namespace) -> int:
+    """Write `{"publishes": [package…] | null, "why": …}`: what the trunk tip's RUNNING run hands over.
+
+    A caller whose publication is decided per package may withhold one in the tip's run (its lock is not
+    settled, say) although the tip's diff reaches the module. That run then hands nothing over, and an
+    older run standing down for it leaves the package published by nobody while its dependents move on
+    (MeshWeaver.Plugins#8727, #8725). So the caller's run states what it publishes in an artifact, and
+    `superseded --tip-scope` reads it here. `null` — no artifact yet, or one that cannot be read — means
+    undecided, which PUBLISHES: safe for the reason an unreadable tip-run state is (see `superseded`).
+    Several running runs of one commit publish the union of what each states.
+    """
+    if not a.out or not a.name:
+        die("tip-scope: --name and --out are required.")
+    publishes: set[str] = set()
+    notes: list[str] = []
+    stated = False
+    try:
+        listing = load_json_arg(a.runs)
+        path = (a.workflow_path or "").strip()
+        running = [r["id"] for r in listing["workflow_runs"]
+                   if path and r.get("path") == path and r.get("status") == TIP_RUN_RUNNING]
+        reader = a.scope_reader if getattr(a, "scope_reader", None) else _publication_base().artifact_json
+    except Exception as exc:  # noqa: BLE001 — undecided is an answer here, said, never a crash
+        running, reader = [], None
+        notes.append(f"the tip's runs could not be read ({exc})")
+    for run_id in running:
+        try:
+            body = reader(a.repo, run_id, a.name, f"{a.name}.json", a.artifact_store or "", a.expect_store_id or None)
+            if body is None:
+                notes.append(f"run {run_id} has no `{a.name}` artifact yet")
+                continue
+            listed = body["publishes"]
+            if not isinstance(listed, list) or not all(isinstance(x, str) and x for x in listed):
+                raise ValueError("`publishes` is not a list of package ids")
+        except Exception as exc:  # noqa: BLE001 — as above
+            notes.append(f"run {run_id}'s `{a.name}` artifact could not be read ({type(exc).__name__}: {exc})")
+            continue
+        stated = True
+        publishes.update(listed)
+        notes.append(f"run {run_id} publishes {len(listed)} package(s)")
+    why = "; ".join(notes) or "no running run of this workflow"
+    Path(a.out).write_text(json.dumps({"publishes": sorted(publishes) if stated else None, "why": why}, indent=2),
+                           encoding="utf-8")
+    print(_inert(f"the trunk tip's publication scope: {why}"))
+    return 0
+
+
+def _publication_base():
+    """node-repo-publication-base.py beside this file — the ONE reader of another run's artifact."""
+    import importlib.util
+    path = Path(__file__).with_name("node-repo-publication-base.py")
+    spec = importlib.util.spec_from_file_location("node_repo_publication_base", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def superseded(a: argparse.Namespace) -> int:
     """Which owed, staged modules does a NEWER trunk commit reach? (`publish-newest-only`, staged arm)
 
@@ -1308,6 +1369,13 @@ def superseded(a: argparse.Namespace) -> int:
     version as the head and an older upload never displaces it (`ModuleLandingService.ShelveModule`,
     #3996), and a version names one tree (`tag-modules.py`), so a late older hand-over cannot move any
     module backwards. An empty `--tip-run` is the pre-change caller and keeps the old rule.
+
+    🚨 **…and only for a package that run PUBLISHES** (`--tip-scope`, MeshWeaver.Plugins#8727). A caller
+    that decides its publication per package may WITHHOLD in the tip's run the very package the tip
+    reaches; standing down for it leaves the package published by nobody. With `--tip-scope` (what
+    `tip-scope` read from the tip run's own artifact) a reached module stands down only when its package
+    is listed; an undecided scope or an unlisted package publishes, safe for the same two reasons. An
+    empty `--tip-scope` is a caller that states no scope and keeps the rule above.
     """
     lane = (a.lane or "").strip()
     if not lane:
@@ -1326,6 +1394,9 @@ def superseded(a: argparse.Namespace) -> int:
     changed = [c for c in (a.changed_list or "").split(",") if c]
     decided: dict[str, str] = {}
     tip_state = (getattr(a, "tip_run", "") or "").strip()
+    scope_doc = load_json_arg(a.tip_scope) if getattr(a, "tip_scope", "") else None
+    if scope_doc is not None and not isinstance(scope_doc, dict):
+        die("superseded: --tip-scope is not the document `tip-scope` writes.")
     if a.tip == a.mine:
         print(f"this run's commit {a.mine} IS the trunk tip — nothing newer; {len(owed)} owed module(s) publish")
     elif not changed:
@@ -1368,7 +1439,14 @@ def superseded(a: argparse.Namespace) -> int:
                 except Exception as exc:  # noqa: BLE001 — an unreadable answer is RED, never "zero"
                     die(_inert(f"superseded: the scope script's answer for `{m}` is not readable ({exc}) — "
                                "'cannot tell' never publishes."))
-                if count:
+                package = declared[m].get("package") or ""
+                if count and scope_doc is not None and package not in (scope_doc.get("publishes") or []):
+                    said = ("has not stated what it publishes" if scope_doc.get("publishes") is None
+                            else f"does not publish `{package}`")
+                    print("::notice title=Published although the trunk moved::"
+                          + _inert(f"{m} IS published from {a.mine}: trunk tip {a.tip} reaches it, but that "
+                                   f"commit's running run {said} ({scope_doc.get('why') or 'no reason given'})"))
+                elif count:
                     decided[m] = (f"trunk tip {a.tip} reaches its dependency network "
                                   f"({answer.get('reason') or 'no reason given'}); that commit's own run publishes it")
                     print("::notice title=Stood down for a newer commit::"
@@ -2386,6 +2464,50 @@ jobs:
               tip_run_state({"message": "Resource not accessible by integration"}, ci) == "unreadable"
               and tip_run_state(None, ci) == "unreadable")
 
+        # A RUNNING tip that WITHHOLDS the package (MeshWeaver.Plugins#8727): its own scope decides.
+        decl_pkg = json.dumps([{"module": "MeshWeaver.AI", "package": "AI"}, {"module": "MeshWeaver.Mcp", "package": "Mcp"}])
+        running = json.dumps({"workflow_runs": [{"id": 7, "path": ci, "status": "in_progress"},
+                                                {"id": 8, "path": ci, "status": "queued"},
+                                                {"id": 9, "path": ".github/workflows/other.yml", "status": "in_progress"}]})
+
+        def scoped(answer, runs=running):
+            read: list[int] = []
+
+            def reader(_repo, run_id, *_rest):
+                read.append(run_id)
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            out = root / "tip-scope.json"
+            out.unlink(missing_ok=True)
+            rc, text = run(tip_scope, argparse.Namespace(runs=runs, workflow_path=ci, repo="Acme/Repo",
+                           name="publication-scope", artifact_store="gha", expect_store_id="", out=str(out),
+                           scope_reader=reader))
+            return rc, json.loads(out.read_text()), read, text
+
+        rc, body, read, out = scoped({"publishes": ["Mcp", "AI"]})
+        check("tip-scope: only the RUNNING run of THIS workflow is asked, and its packages are the answer",
+              rc == 0 and body["publishes"] == ["AI", "Mcp"] and read == [7], f"{body} {read}")
+        for label, answer in (("absent", None), ("without the list", {"withheld": []}),
+                              ("with a string for a list", {"publishes": "AI"}), ("unreadable", OSError("storage"))):
+            rc, body, _, out = scoped(answer)
+            check(f"tip-scope: an artifact that is {label} is UNDECIDED (null), never an empty or a full scope",
+                  rc == 0 and body["publishes"] is None and body["why"], str(body))
+        rc, body, _, out = scoped({"publishes": ["AI"]}, runs="{}")
+        check("tip-scope: a runs listing that cannot be read is UNDECIDED", rc == 0 and body["publishes"] is None, str(body))
+        for label, publishes, want in (("publishes the package", ["AI"], {"MeshWeaver.AI"}),
+                                       ("withholds the package", ["Mcp"], set()), ("publishes nothing", [], set()),
+                                       ("has not decided", None, set())):
+            rc, out = sup(tip_run="in_progress", declared=decl_pkg,
+                          tip_scope=json.dumps({"publishes": publishes, "why": "fixture"}))
+            doc = json.loads((root / "superseded.json").read_text()) if rc == 0 else {}
+            check(f"superseded --tip-scope: a running tip that {label} → {'stands down' if want else 'publishes from here'}",
+                  rc == 0 and set(doc.get("superseded", {})) == want, out)
+        rc, out = sup(tip_run="in_progress", tip_scope=json.dumps({"publishes": ["AI"], "why": "fixture"}))
+        doc = json.loads((root / "superseded.json").read_text()) if rc == 0 else {}
+        check("superseded --tip-scope: a module whose matrix entry names no package never stands down on a guess",
+              rc == 0 and doc.get("superseded") == {}, out)
+
         # ── THE PUBLICATION PLAN (Plugins#4478 slice 3): decided once in `select`, applied to a host's offer ──
         print("== plan / apply-plan / publish --plan")
         sel3 = [{"module": "MeshWeaver.AI", "package": "AI"},
@@ -2579,7 +2701,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", nargs="?",
                    choices=("verdict", "check-caller", "check-callers", "publish", "lane-key", "partition",
-                            "superseded", "tip-run", "plan", "apply-plan"))
+                            "superseded", "tip-run", "tip-scope", "plan", "apply-plan"))
     p.add_argument("--root", default="")
     p.add_argument("--verdicts", default="")
     p.add_argument("--required", default="")
@@ -2606,6 +2728,12 @@ def main() -> int:
     p.add_argument("--tip", default="", help="superseded: the trunk tip")
     p.add_argument("--tip-run", dest="tip_run", default="",
                    help="superseded: the tip run's state (`tip-run`); only `in_progress` may stand a module down")
+    p.add_argument("--tip-scope", dest="tip_scope", default="",
+                   help="superseded: what `tip-scope` wrote (@file) — only a package it lists may stand down")
+    p.add_argument("--name", default="", help="tip-scope: the scope artifact's name (its file is <name>.json)")
+    p.add_argument("--repo", default="", help="tip-scope: the repository whose run is read")
+    p.add_argument("--artifact-store", dest="artifact_store", default="", help="tip-scope: the run's artifact store")
+    p.add_argument("--expect-store-id", dest="expect_store_id", default="", help="tip-scope: that store's identity")
     p.add_argument("--runs", default="", help="tip-run: a GET …/actions/runs?head_sha= answer (@file or JSON)")
     p.add_argument("--workflow-path", dest="workflow_path", default="",
                    help="tip-run: the caller workflow's path (.github/workflows/ci.yml)")
@@ -2669,6 +2797,8 @@ def main() -> int:
         return apply_plan(Path(a.staged), a.lane, a.plan, Path(a.aside))
     if a.command == "tip-run":
         return tip_run(a)
+    if a.command == "tip-scope":
+        return tip_scope(a)
     if a.command == "superseded":
         if not a.staged:
             p.error("superseded needs --staged")
