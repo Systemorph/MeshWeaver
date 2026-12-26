@@ -1,6 +1,5 @@
 using System.Collections.Immutable;
 using System.Reactive.Concurrency;
-using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Threading.Tasks;
 using MeshWeaver.Data.Serialization;
@@ -128,8 +127,8 @@ public record VirtualDataSource(object Id, IWorkspace Workspace)
                 // 🚨 #3155 — Defer, so every re-subscribe re-ASKS the type source for its chain
                 // rather than re-attaching to the one that faulted. Paired with the eviction in the
                 // fault arm below, that is what makes the rebuild real: the cached chain is
-                // Replay(1).RefCount(), whose subject latches OnError, so a re-subscribe without
-                // the eviction replays the same fault for ever.
+                // shared with ShareLatest, which latches OnError, so a re-subscribe without the
+                // eviction replays the same fault for ever.
                 Observable.Defer(typeSource.GetStreamUpdates)
                     .RetryWhen(faults => faults
                         .Select((error, i) => (Error: error, Attempt: i + 1))
@@ -264,7 +263,7 @@ public abstract record VirtualTypeSource : TypeSource<VirtualTypeSource>
     /// the configured provider.
     ///
     /// <para>🚨 <b>Without this a retry is inert — issue #3155.</b> The cached chain is
-    /// <c>Replay(1).RefCount()</c>, and a <c>ReplaySubject</c> that has seen <c>OnError</c> LATCHES
+    /// shared with <c>ShareLatest</c>, and a shared stream that has seen <c>OnError</c> LATCHES
     /// it: every later subscriber gets the same fault replayed immediately, for the lifetime of the
     /// object. So re-subscribing to a faulted provider is recovery inside the failed component —
     /// it would spin at whatever rate the retry allows and never recover. The corpse has to be
@@ -305,44 +304,16 @@ public record VirtualTypeSource<T>(
     {
         if (Volatile.Read(ref cachedStream) is { } existing)
             return existing;
-        var shared = OneAtATime(StreamProvider(Workspace)
+        // ShareLatest, not Replay(1).RefCount(): at a start the initialization takes one value and can
+        // leave just as the data source attaches for good (MeshWeaver#10223).
+        var shared = StreamProvider(Workspace)
             .DistinctUntilChanged()
-            .Replay(1)
-            .RefCount());
-        // The hub's initialization and the data source ask at the same time: both get ONE chain. No
-        // lock here, because the provider is foreign code; a chain that lost was never subscribed.
+            .ShareLatest();
+        // The hub's initialization and the data source ask at the same time: both get ONE chain. The
+        // call to StreamProvider above runs without a lock, because it is foreign code; if two callers
+        // each build a chain, the one that lost is dropped without ever being subscribed. ShareLatest
+        // subscribes to the provider's stream and releases it outside its lock too.
         return Interlocked.CompareExchange(ref cachedStream, shared, null) ?? shared;
-    }
-
-    /// <summary>
-    /// Lets one subscriber at a time attach to or leave the shared chain.
-    ///
-    /// <para>🚨 <c>RefCount</c> decides under its lock that the last subscriber left, but releases the
-    /// upstream after it. A subscriber that attaches in between is handed the connection that is about
-    /// to close, and then follows nothing for as long as it lives. Every start can run into that window:
-    /// the initialization takes one value and leaves while the data source attaches for good. The
-    /// collection then kept its first rows for ever, with no error and no log line
-    /// (MeshWeaver#10223).</para>
-    ///
-    /// <para>The provider's own subscribe and dispose run inside the lock, because the window closes
-    /// only when the release is part of the leaving. A provider must therefore not block in either:
-    /// it would hold up everyone who attaches to or leaves this collection. Work that waits belongs on
-    /// an <c>IIoPool</c>, as everywhere else.</para>
-    /// </summary>
-    private static IObservable<IEnumerable<T>> OneAtATime(IObservable<IEnumerable<T>> chain)
-    {
-        var gate = new object();
-        return Observable.Create<IEnumerable<T>>(observer =>
-        {
-            IDisposable subscription;
-            lock (gate)
-                subscription = chain.Subscribe(observer);
-            return Disposable.Create(() =>
-            {
-                lock (gate)
-                    subscription.Dispose();
-            });
-        });
     }
 
     /// <summary>Returns <see cref="StreamUpdates"/> projected to untyped objects for the base contract.</summary>

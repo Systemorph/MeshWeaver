@@ -23,7 +23,7 @@ The infrastructure lives in `VirtualDataSource`, built on `VirtualTypeSource<T>`
 <text x="380" y="80" text-anchor="middle" fill="#fff" font-weight="bold">Virtual</text>
 <text x="380" y="98" text-anchor="middle" fill="#fff" font-weight="bold">Data Source</text>
 <text x="380" y="120" text-anchor="middle" fill="#a5d6a7" font-size="11">stream.Update(...)</text>
-<text x="380" y="138" text-anchor="middle" fill="#a5d6a7" font-size="11">Replay(1).RefCount()</text>
+<text x="380" y="138" text-anchor="middle" fill="#a5d6a7" font-size="11">ShareLatest()</text>
 <rect x="585" y="20" width="160" height="55" rx="10" fill="#4a148c" opacity="0.9"/>
 <text x="665" y="44" text-anchor="middle" fill="#fff" font-weight="bold">EntityStore</text>
 <text x="665" y="62" text-anchor="middle" fill="#ce93d8" font-size="11">workspace cache</text>
@@ -99,7 +99,7 @@ Understanding what happens under the hood makes it easier to reason about timing
 3. **Consumers subscribe** — hub-internal code subscribes to `workspace.GetStream(...)` and remains subscribed; no `Take(1)`, no draining after the first value.
 4. **Hub disposes** — the subscription is torn down automatically.
 
-The framework wraps the observable in `Replay(1).RefCount()`, so multiple consumers within the hub share a single underlying subscription and the latest emission is always immediately available to a new subscriber.
+The framework shares the observable with `ShareLatest()`, so multiple consumers within the hub share a single underlying subscription and the latest emission is always immediately available to a new subscriber.
 
 ### When the provider faults
 
@@ -107,7 +107,7 @@ A fault (a read that timed out, a refused request) is logged as an error, and th
 
 Two rules follow for the function you pass to `WithVirtualType`:
 
-- **Return a stream that asks its source again.** A stream you keep in a field with `Replay(1).RefCount()`, for example to share one poll between several collections, hands its first error to every later subscriber at once. Every rebuild then ends with the old fault, and only a recycle of the hub helps. Forget the kept stream when it faults, before its subscribers learn of it, so that the next call opens a new one. The sign in the log is several collections of one data source faulting together at every attempt, with the attempts spaced by exactly the pauses above and no time spent waiting for an answer.
+- **Return a stream that asks its source again.** A stream you keep in a field with `ShareLatest()` or `Replay(1).RefCount()`, for example to share one poll between several collections, hands its first error to every later subscriber at once. Every rebuild then ends with the old fault, and only a recycle of the hub helps. Forget the kept stream when it faults, before its subscribers learn of it, so that the next call opens a new one. The sign in the log is several collections of one data source faulting together at every attempt, with the attempts spaced by exactly the pauses above and no time spent waiting for an answer.
 - **Do not start a rebuilt stream with an empty list.** An empty first value lets the hub start without waiting for the network, but after a rebuild it is written like any other value and empties the collection. Start with the rows you published last.
 
 ---
