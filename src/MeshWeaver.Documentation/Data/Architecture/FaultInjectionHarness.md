@@ -129,7 +129,9 @@ after such a restart.
 `LoseWriteAnswer(path)`: a `Write` of the path, or a `WriteMany` naming it, faults with the same
 connection failure at once, but the store still holds the statement and commits it when the switch is
 released. Until then a read-back finds nothing. It is the case in which "nothing there" does not prove
-that nothing was stored (#9926). `WriteIfVersion` is not affected.
+that nothing was stored (#9926). `WriteIfVersion` is not affected. A lost `WriteMany` holds the whole
+batch. A create through the mesh does not reach that arm today: the decorators above the store write a
+batch node by node, so there only the named node's `Write` is held.
 
 ### Any storage operation fails (read, write, delete, enumeration — once or until released)
 

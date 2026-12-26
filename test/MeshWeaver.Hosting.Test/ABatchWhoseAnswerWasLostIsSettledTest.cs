@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.IO;
 using System.Linq;
 using System.Reactive;
 using System.Reactive.Linq;
@@ -13,6 +14,7 @@ using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using MeshWeaver.Testing.FaultInjection;
+using MeshWeaver.Mesh.Threading;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -31,6 +33,11 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
     private const string Writer = "lost-batch-writer";
 
     private readonly ConcurrentQueue<string> handlerRan = new();
+    private readonly ManualTimeProvider clock = new();
+    private volatile bool stepsNeverEnd;
+
+    /// <summary>The ledger's journal directory; none keeps the records for the process only.</summary>
+    protected virtual string? Journal => null;
 
     private FaultInjectingStorageAdapter Storage => Mesh.ServiceProvider.GetRequiredService<FaultInjectingStorageAdapter>();
 
@@ -38,12 +45,15 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
 
     /// <summary>The injector goes in BEFORE the base adds in-memory persistence.</summary>
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
-        => base.ConfigureMesh(builder.AddFaultInjectingStorage())
+        => base.ConfigureMesh(builder.AddFaultInjectingStorage()
+                .ConfigureServices(services => services.AddSingleton(sp => new PendingWriteLedger(
+                    Journal, sp.GetRequiredService<IoPoolRegistry>().Get(IoPoolNames.FileSystem)))))
+            .ConfigureHub(c => c.WithTimeoutClock(clock))
             .ConfigureServices(services => services
-                .AddSingleton<INodePostCreationHandler>(new RecordingHandler(handlerRan.Enqueue)));
+                .AddSingleton<INodePostCreationHandler>(new RecordingHandler(handlerRan.Enqueue, () => stepsNeverEnd)));
 
     /// <summary>Records each node of these tests whose post-creation handlers ran.</summary>
-    private sealed class RecordingHandler(Action<string> record) : INodePostCreationHandler
+    private sealed class RecordingHandler(Action<string> record, Func<bool> neverEnds) : INodePostCreationHandler
     {
         public string NodeType => "Markdown";
 
@@ -52,7 +62,7 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
         public IObservable<Unit> Handle(MeshNode createdNode, string? createdBy)
         {
             record(createdNode.Path);
-            return Observable.Return(Unit.Default);
+            return neverEnds() ? Observable.Never<Unit>() : Observable.Return(Unit.Default);
         }
     }
 
@@ -101,6 +111,8 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
         var lost = Storage.LoseWriteAnswer(batch[lostAt].Path);
         var answer = await CreateBatch(batch, ct);
         lost.ArrivalCount.Should().Be(1, "CONTROL: the batch write really lost its answer (" + answer.Error + ")");
+        Ledger.Pending.Select(w => w.Path).Should().Contain(batch.Select(n => n.Path),
+            "every node is recorded BEFORE the caller is answered: it may retry at once");
         answer.Success.Should().BeFalse("nobody knows yet whether the batch was stored");
         answer.RejectionReason.Should().Be(NodeCreationRejectionReason.Unavailable, "an outage is not a verdict");
         if (lostAt == 0)
@@ -213,5 +225,53 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
         outcomes.Should().NotContain(o => o.Verdict == PendingWriteVerdict.Dropped);
         handlerRan.Order(StringComparer.Ordinal).Should().Equal(batch.Select(n => n.Path), "every handler runs once, whoever settles the node");
         (await Stored(batch, ct)).Should().HaveCount(batch.Count);
+    }
+
+    /// <summary>
+    /// A post-creation step of a late row never ends. The recovery reports that and goes on with the rest
+    /// of the batch, and a later request for the same path is answered instead of waiting for the step.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AStepThatNeverEnds_HoldsNeitherTheRecoveryNorALaterRequest()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var batch = NewBatch();
+        using var lost = await AnsweredUnknown(batch, ct);
+
+        var settled = Settled(batch, ct);
+        stepsNeverEnd = true;
+        lost.Release();
+        TheStoreAnswersAgain();
+        await Observable.Interval(TimeSpan.FromMilliseconds(20)).Where(_ => handlerRan.Contains(batch[0].Path)).Take(1)
+            .Should().Within(TestTimeouts.Convergence).Emit("CONTROL: the late row's step is running", ct);
+        stepsNeverEnd = false; // the rest of the batch is ordinary
+        var retry = CreateBatch(batch, ct);
+        clock.Advance(TimeSpan.FromMinutes(2)); // the mesh's request budget, without waiting it out
+
+        var outcomes = await settled;
+        outcomes.Select(o => o.Verdict).Should().Equal(
+            PendingWriteVerdict.Dropped, PendingWriteVerdict.Landed, PendingWriteVerdict.Landed);
+        outcomes[0].Detail.Should().Contain("did not finish", "the report names what is missing");
+        (await retry).Success.Should().BeTrue("the later request is answered");
+        (await Stored(batch, ct)).Should().HaveCount(batch.Count, "a slow step is no reason to remove a stored node");
+    }
+}
+
+/// <summary>The same cases with a journal: each record is then a file write away from the ledger, and the
+/// caller must still not be answered before the last one is in.</summary>
+public class AJournalledBatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output)
+    : ABatchWhoseAnswerWasLostIsSettledTest(output)
+{
+    private readonly string directory = Path.Combine(Path.GetTempPath(), $"mw-lost-batch-{Guid.NewGuid():N}");
+
+    /// <inheritdoc />
+    protected override string? Journal => directory;
+
+    /// <inheritdoc />
+    public override async ValueTask DisposeAsync()
+    {
+        await base.DisposeAsync();
+        if (Directory.Exists(directory))
+            Directory.Delete(directory, recursive: true);
     }
 }

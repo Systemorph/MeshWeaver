@@ -1131,15 +1131,19 @@ public static class MeshExtensions
     /// <param name="writer">The context the request was delivered with.</param>
     /// <param name="fault">What the store answered.</param>
     /// <param name="logger">The create's logger.</param>
+    /// <param name="answer">Answers the caller. Runs once, after EVERY record is in the ledger (and in
+    /// its journal, when there is one): a caller that retries at once must find all of them.</param>
     private static void RecordUnansweredBatch(
         IMessageHub hub, ImmutableList<MeshNode> requested, ImmutableList<MeshNode> attempted,
-        ImmutableList<PendingWrite> superseded, string? createdBy, AccessContext? writer, Exception fault, ILogger logger)
+        ImmutableList<PendingWrite> superseded, string? createdBy, AccessContext? writer, Exception fault, ILogger logger,
+        Action answer)
     {
         if (hub.ServiceProvider.GetService<PendingWriteLedger>() is not { } ledger)
         {
             logger.LogWarning(
                 "[CreateNodes] no PendingWriteLedger on this host, so nothing settles the {Count} node(s) whose write "
                 + "lost its answer — read them before retrying", attempted.Count);
+            answer();
             return;
         }
         var asSent = requested.ToDictionary(n => n.Path, StringComparer.Ordinal);
@@ -1174,7 +1178,12 @@ public static class MeshExtensions
             .Concat()
             .Subscribe(
                 _ => { },
-                ex => logger.LogError(ex, "[CreateNodes] recording a batch whose write lost its answer failed"));
+                ex =>
+                {
+                    logger.LogError(ex, "[CreateNodes] recording a batch whose write lost its answer failed");
+                    answer();
+                },
+                answer);
     }
 
     /// <summary>
@@ -1185,10 +1194,17 @@ public static class MeshExtensions
     ///
     /// <para>A critical step that fails removes the row again, like a create does, but only while it is
     /// still unedited. Never faults.</para>
+    ///
+    /// <para>Steps that have not finished within the request budget are reported, not waited for: a
+    /// re-issued create has the same bound on the same steps, and without it one step that never ends
+    /// would hold the recovery and every later request for the path. They are not cancelled.</para>
     /// </summary>
     /// <param name="hub">The hub the steps are issued from — never the router.</param>
     /// <param name="refused">The outcome of the re-issue.</param>
-    internal static IObservable<PendingWriteOutcome> CompleteStoredCreate(IMessageHub hub, PendingWriteOutcome refused)
+    /// <param name="budgetElapsed">Ticks once the request budget is spent
+    /// (<see cref="MessageHubExtensions.RequestBudgetElapsed"/>).</param>
+    internal static IObservable<PendingWriteOutcome> CompleteStoredCreate(
+        IMessageHub hub, PendingWriteOutcome refused, IObservable<System.Reactive.Unit> budgetElapsed)
     {
         var write = refused.Write;
         return Observable.Defer(() =>
@@ -1204,7 +1220,7 @@ public static class MeshExtensions
                 {
                     if (stored is null || !write.AttemptStamps.Contains(stored.CreatedDate))
                         return Observable.Return(refused);
-                    return hub.ServiceProvider.GetService<AccessService>()
+                    var steps = hub.ServiceProvider.GetService<AccessService>()
                         .RunAs(write.Writer, () => RunPostCreationHandlersObs(hub, stored, write.CreatedBy, logger))
                         .IgnoreElements()
                         .Select(_ => refused)
@@ -1221,7 +1237,18 @@ public static class MeshExtensions
                             {
                                 Verdict = PendingWriteVerdict.Dropped,
                                 Detail = $"the first attempt had been stored, but a post-creation step failed: {ex.Message} {outcome}",
-                            }));
+                            }))
+                        // Never disconnected: giving up the WAIT must not cut a slow step off half-way.
+                        .Replay(1).AutoConnect();
+                    return budgetElapsed
+                        .Select(_ => refused with
+                        {
+                            Verdict = PendingWriteVerdict.Dropped,
+                            Detail = "the first attempt had been stored and is kept, but its post-creation steps did not "
+                                     + "finish within the request budget; they were not cancelled",
+                        })
+                        .MergeInline(steps)
+                        .Take(1);
                 });
         })
         .Catch<PendingWriteOutcome, Exception>(ex => Observable.Return(refused with
@@ -3100,15 +3127,14 @@ public static class MeshExtensions
                             // `attempted` is set once the batch has been stamped and handed to
                             // the store, so a fault after that point may have landed part of it.
                             // Saying "nothing was written" there would be false.
-                            // Recorded BEFORE the answer: a caller that retries at once must find it.
-                            if (!attempted.IsEmpty)
+                            if (attempted.IsEmpty)
+                                PostFail(StoreReachability.BulkCreationNotAttempted(nodes.Count),
+                                    NodeCreationRejectionReason.Unavailable);
+                            else
                                 RecordUnansweredBatch(hub, nodes, attempted, superseded, capturedBy,
-                                    request.AccessContext, ex, logger);
-                            PostFail(
-                                !attempted.IsEmpty
-                                    ? StoreReachability.BulkCreationMayHavePartiallyLanded(nodes.Count)
-                                    : StoreReachability.BulkCreationNotAttempted(nodes.Count),
-                                NodeCreationRejectionReason.Unavailable);
+                                    request.AccessContext, ex, logger,
+                                    () => PostFail(StoreReachability.BulkCreationMayHavePartiallyLanded(nodes.Count),
+                                        NodeCreationRejectionReason.Unavailable));
                         }
                         else if (ex is InvalidOperationException)
                         {
@@ -3176,15 +3202,17 @@ public static class MeshExtensions
                                         return;
                                     }
                                     var unreachable = StoreReachability.IsStoreUnreachable(ex);
-                                    if (unreachable)
-                                        RecordUnansweredBatch(hub, nodes, attempted, superseded, capturedBy,
-                                            request.AccessContext, ex, logger);
                                     // 🚨 Unavailable says "retry the same request", and that is only
                                     // true when no row is left for the retry to skip.
-                                    PostFail(rollback.Report,
+                                    void Report() => PostFail(rollback.Report,
                                         rollback.NothingRemains && unreachable
                                             ? NodeCreationRejectionReason.Unavailable
                                             : NodeCreationRejectionReason.Unknown);
+                                    if (unreachable)
+                                        RecordUnansweredBatch(hub, nodes, attempted, superseded, capturedBy,
+                                            request.AccessContext, ex, logger, Report);
+                                    else
+                                        Report();
                                 },
                                 // Every rollback fault is already an Undetermined outcome, so this is
                                 // a defect in the report itself — and the caller is still answered.

@@ -89,11 +89,13 @@ public static class StoreReachability
     /// "Nothing was written" is a claim ABOUT THE DATA, and it is only true when the failure
     /// preceded the write. Saying it after a partial landing tells a caller the store is in a state
     /// it is not. When we do not know, we say so, and say who finds out: each node is recorded in the
-    /// <see cref="PendingWriteLedger"/> and settled once (#9926).</para>
+    /// <see cref="PendingWriteLedger"/> and settled once (#9926). Only a BULK create records its nodes
+    /// that way, so this text is for a bulk create only
+    /// (<see cref="BulkCreationMayHavePartiallyLanded"/>); no other verb may promise it.</para>
     /// </summary>
     /// <param name="operation">The operation, as a sentence subject.</param>
     /// <returns>A message safe to hand to a caller, a log line and an activity alike.</returns>
-    public static string DescribeMayHavePartiallyLanded(string operation)
+    private static string DescribeMayHavePartiallyLanded(string operation)
         => $"{operation} has no result yet: the data store became unreachable after the write had "
            + $"started, so whether anything was stored is not known yet. {SettledLater}";
 
@@ -380,7 +382,7 @@ public static class StoreReachability
             BulkCreationNotAttemptedKey, ("count", count));
 
     /// <summary>
-    /// <see cref="DescribeMayHavePartiallyLanded"/> for a BULK create, carried with its catalog key.
+    /// The verdict for a BULK create whose write had already started, carried with its catalog key.
     /// </summary>
     /// <param name="count">How many nodes the request carried.</param>
     /// <returns>The keyed verdict.</returns>

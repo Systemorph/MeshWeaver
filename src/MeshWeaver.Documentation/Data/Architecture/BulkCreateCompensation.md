@@ -98,6 +98,10 @@ the other, in caller order:
 
 - **The re-issue comes before the read.** It is an insert, so PostgreSQL lets it wait for an earlier insert
   of the same key and decides it after that one has committed or gone. A read could look too early.
+- **The answer waits for the records.** The caller is answered once every node is in the ledger, and in the
+  journal when one is configured, so an immediate retry finds all of them.
+- **No step is waited for without end.** Post-creation steps that do not finish within the request budget
+  are reported as `Dropped` and keep running; the row is kept.
 - **The caller may send the same request again at once.** The new request first waits for a settlement
   that is already running for one of its paths. It then takes the open records over (`Superseded`) and gives
   back those it does not write, so a node's handlers run once, whoever settles it. The node ids are the

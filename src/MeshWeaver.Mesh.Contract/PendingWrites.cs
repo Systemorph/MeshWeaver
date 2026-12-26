@@ -234,7 +234,8 @@ public sealed class PendingWriteLedger : IDisposable
     /// write those paths itself, once every re-issue already running for one of them is settled. The
     /// recovery and the request then never create the same node side by side, which would run its
     /// post-creation steps twice (#9926). What the request does not write goes back with
-    /// <see cref="Restore"/>. Cold; emits once.
+    /// <see cref="Restore"/>. The wait ends: a re-issue and the completion after it are each bounded by the
+    /// mesh's request budget, and every one is settled. Cold; emits once.
     /// </summary>
     /// <param name="paths">The paths the new request names.</param>
     public IObservable<ImmutableList<PendingWrite>> TakeOver(ImmutableList<string> paths) =>
@@ -476,6 +477,7 @@ public static class PendingWriteRecovery
             // store decides it only after an earlier insert of the same key has committed or gone.
             .SelectMany(outcome => outcome.Verdict == PendingWriteVerdict.Landed || write.AttemptStamps.IsEmpty
                 ? Observable.Return(outcome)
-                : MeshExtensions.CompleteStoredCreate(meshHub.NodeOperationIssuingHub(), outcome));
+                : MeshExtensions.CompleteStoredCreate(
+                    meshHub.NodeOperationIssuingHub(), outcome, meshHub.RequestBudgetElapsed()));
     }
 }
