@@ -366,23 +366,31 @@ public class MeshNodePatchMergeTest
         Assert.Single(live["tags"]!.AsArray());
     }
 
-    /// <summary>One side may write a zero duration, time, date or id that the other side's build
-    /// leaves out. That is one value in two forms, not a value the owner gained.</summary>
+    /// <summary>A zero duration or date looks like text somebody typed, and the merge does not know the
+    /// member's type. So a value the owner gained is refused, never overwritten; and when only one side's
+    /// build leaves the zero out, the retry from the owner's current version is applied.</summary>
     [Theory]
     [InlineData("00:00:00")]
     [InlineData("0001-01-01")]
-    [InlineData("0001-01-01T00:00:00")]
-    [InlineData("0001-01-01T00:00:00+00:00")]
-    [InlineData("00000000-0000-0000-0000-000000000000")]
-    public void AbsentAtBase_LiveHoldsAWrittenZero_IsNoConflict(string zero)
+    public void AbsentAtBase_LiveHoldsTextThatLooksLikeAZero_IsRefusedOnceThenApplied(string zero)
     {
-        var live = new JsonObject { ["pause"] = zero };
+        var live = new JsonObject { ["version"] = 5, ["pause"] = zero };
         var patch = new JsonObject { ["pause"] = "written" };
-        var refused = new List<string>();
 
-        MeshNodePatchMerge.Apply(live, patch, MeshNodePatchMerge.ExtractBaseValues(new JsonObject(), patch), refused.Add);
+        List<string> Attempt(int baseVersion)
+        {
+            var baseValues = MeshNodePatchMerge.ExtractBaseValues(
+                new JsonObject { ["version"] = baseVersion }, patch, "version")!;
+            MeshNodePatchMerge.DropAbsenceIfUnmoved(baseValues, live["version"]);
+            var refused = new List<string>();
+            MeshNodePatchMerge.Apply(live, patch, baseValues, refused.Add);
+            return refused;
+        }
 
-        Assert.Empty(refused);
+        Assert.Equal(["pause"], Attempt(baseVersion: 4));
+        Assert.Equal(zero, live["pause"]!.GetValue<string>());
+
+        Assert.Empty(Attempt(baseVersion: 5));
         Assert.Equal("written", live["pause"]!.GetValue<string>());
     }
 

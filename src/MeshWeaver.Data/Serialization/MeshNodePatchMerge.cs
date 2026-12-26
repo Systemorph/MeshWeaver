@@ -556,8 +556,6 @@ public static class MeshNodePatchMerge
         JsonValue v when v.TryGetValue<string>(out var s) =>
             s.Length == 0
             || s == "00000000-0000-0000-0000-000000000000"
-            || s == "00:00:00" // a zero duration, or midnight
-            || s == "0001-01-01"
             || s.StartsWith("0001-01-01T00:00:00", StringComparison.Ordinal),
         // Number kind regardless of the CLR type the node was built from (a parsed element, an int, a
         // double): JsonValue.TryGetValue<double> refuses an int-backed value, so compare the text.
