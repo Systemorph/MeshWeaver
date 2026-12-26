@@ -27,7 +27,7 @@ namespace MeshWeaver.Graph.Test;
 /// compensation at all.</para>
 ///
 /// <para><b>And it is broader than "the failed node is left behind".</b> Storage writes ALL rows
-/// before the handlers run (phase 6 is one all-or-nothing <c>WriteMany</c>), and the handlers then
+/// before the handlers run (phase 6 writes every node first), and the handlers then
 /// run sequentially. A critical fault at index <i>k</i> therefore leaves TWO populations of ghost
 /// rows: node <i>k</i>, whose handler failed, AND nodes <i>k+1…n</i>, whose handlers NEVER RAN — no
 /// owner grant attempted, nothing announced, and indistinguishable from a successful create by

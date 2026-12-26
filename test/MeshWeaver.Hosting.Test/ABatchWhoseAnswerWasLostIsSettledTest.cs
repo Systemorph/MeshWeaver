@@ -175,8 +175,11 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
     /// create's node, with its own post-creation steps: the batch reports it as existing, does not write
     /// over it and runs none of its steps. An upsert made both creates take the same row for theirs.
     /// </summary>
-    [Fact(Timeout = 120_000)]
-    public async Task ANodeCreatedBetweenTheReadAndTheWrite_IsLeftToItsOwnCreate()
+    /// <param name="answerLost">The batch then loses the store: the other row is still not counted as its own.</param>
+    [Theory(Timeout = 120_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ANodeCreatedBetweenTheReadAndTheWrite_IsLeftToItsOwnCreate(bool answerLost)
     {
         var ct = TestContext.Current.CancellationToken;
         var batch = NewBatch();
@@ -194,9 +197,18 @@ public class ABatchWhoseAnswerWasLostIsSettledTest(ITestOutputHelper output) : M
             : Observable.Defer(() => Storage.Inner.Write(foreign, Mesh.JsonSerializerOptions))
                 .Do(_ => Interlocked.Increment(ref landed)).Select(_ => false);
 
+        using var lost = answerLost ? Storage.LoseWriteAnswer(batch[2].Path) : null;
         var answer = await CreateBatch(batch, ct);
 
         landed.Should().Be(1, "CONTROL: the other row was written while this batch was being checked");
+        if (answerLost)
+        {
+            answer.RejectionReason.Should().Be(NodeCreationRejectionReason.Unavailable, answer.Error ?? "");
+            answer.Error.Should().Contain("1 of its 3 node(s) had already been written; 1 of those were rolled back")
+                .And.NotContain("manually", "nobody has to remove the other create's node");
+            (await Stored(batch, ct)).Select(n => n.Name).Should().Equal(foreign.Name);
+            return;
+        }
         answer.Success.Should().BeTrue(answer.Error ?? "");
         answer.Created.Select(n => n.Path).Should().Equal(batch[0].Path, batch[2].Path);
         answer.Existing.Should().Equal(foreign.Path);

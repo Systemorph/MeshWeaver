@@ -2928,7 +2928,7 @@ public static class MeshExtensions
     /// <see cref="HandleCreateNodeRequest"/>. One request creates N plain nodes with ONE batched
     /// existence read, ONE partition bootstrap per distinct partition, the full validator/RLS +
     /// type-existence pass for EVERY node BEFORE anything is written, then ONE
-    /// <see cref="IStorageAdapter.WriteMany"/> in caller order with the change-feed
+    /// <see cref="StorageAdapterChangeFeedExtensions.InsertManyAndPublishCreated"/> in caller order with the change-feed
     /// <c>Created</c> publishes following post-commit in that same order, and the post-creation
     /// handlers per created node. Satellites and <c>AccessAssignment</c> nodes are refused (their
     /// guards and side effects are deliberately per-node); existing paths are skipped and
@@ -3027,12 +3027,12 @@ public static class MeshExtensions
 
         var options = hub.JsonSerializerOptions;
         var capturedBy = createdBy;
-        // What WriteMany reported as committed — read by the terminal error path so a storage
+        // What the write phase reported as committed — read by the terminal error path so a storage
         // failure mid-batch reports what actually landed instead of guessing.
         var written = ImmutableList<MeshNode>.Empty;
-        // The nodes the write phase ATTEMPTED, exactly as stamped (set right before WriteMany
-        // subscribes). WriteMany can throw after partially committing (Postgres windows commit per
-        // table, then a later window rethrows) WITHOUT emitting — `written` then stays empty although
+        // The nodes the write phase ATTEMPTED, exactly as stamped (set right before the write
+        // subscribes). The write can throw after partially committing (each node commits on
+        // its own, then a later one faults) WITHOUT emitting — `written` then stays empty although
         // nodes exist. The error path probes these paths and rolls back what landed; the STAMPED
         // nodes are kept, not just their paths, because the rollback recognises its own rows by the
         // creation stamp this request minted.
@@ -3331,10 +3331,11 @@ public static class MeshExtensions
                         }
                     }
 
-                    // WriteMany can partially COMMIT and then throw without emitting (Postgres
-                    // windows are each their own transaction) — `written` is then empty although
+                    // The write can partially COMMIT and then throw without emitting (each
+                    // node is its own transaction) — `written` is then empty although
                     // nodes exist. The attempted paths were all absent before the write (existence-
-                    // filtered), so anything present NOW landed in this batch.
+                    // filtered), so what is present NOW landed in this batch, unless it carries another
+                    // creation stamp: then another create took the path meanwhile, and it is not ours.
                     //
                     // 🚨 And it is ROLLED BACK, not merely reported (#9910). Not one post-creation
                     // handler has run for these rows, and the obvious next step — retrying the batch —
@@ -3349,6 +3350,9 @@ public static class MeshExtensions
                     // pending, and the recovery settles it (#9926).
                     if (!attempted.IsEmpty && written.Count == 0)
                         persistence.ReadMany(attempted.Select(n => n.Path).ToArray(), options)
+                            .Where(n => n.CreatedDate == default
+                                || attempted.Any(a => string.Equals(a.Path, n.Path, StringComparison.Ordinal)
+                                    && a.CreatedDate == n.CreatedDate))
                             .Select(n => n.Path)
                             .ToList()
                             .Catch<IList<string>, Exception>(probeEx =>

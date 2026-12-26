@@ -23,7 +23,7 @@ semantics as the singular create"*. It had no compensation at all (#4449 item 2)
 
 ## It leaves TWO populations of ghosts, not one
 
-The bulk verb is *validate-all, then write*: phase 6 is ONE ordered `WriteMany`, and only then do the
+The bulk verb is *validate-all, then write*: phase 6 writes every node, in order, and only then do the
 post-creation handlers run, sequentially, per node. So every row is already durable when the first
 handler starts, and a critical fault at index *k* leaves:
 
@@ -51,7 +51,9 @@ before children — so removing back-to-front takes a child out before its paren
 **Two facts make deleting rows safe here, and both are load-bearing:**
 
 1. Everything in the written list is **by construction this request's own**. Phase 1 filters every
-   pre-existing path out into `existingPaths`, which is reported and never touched.
+   pre-existing path out into `existingPaths`, which is reported and never touched. A path that another
+   create commits AFTER that read is caught by the write itself, which only inserts (#9926): it is reported
+   as existing too, is not written over, and its handlers are left to the create that stored it.
 2. `CompensateFailedCreate` **re-reads the row and compares `CreatedDate`** before deleting. A path a
    concurrent writer has re-created in the meantime is left alone and SAID SO — *"the stored row is
    no longer the one this request wrote. Remove it manually before retrying."* That comparison is
@@ -65,7 +67,7 @@ create.
 
 ### A store lost MID-BATCH is the same ghost, and it is rolled back too (#9910)
 
-"Phase 6 is ONE ordered `WriteMany`" is one call, not one transaction (see the end of the next section),
+Phase 6 is not one transaction (see the end of the next section),
 so a connection lost in a later part leaves the earlier rows durable. No
 handler has run for **any** of them, and the caller's natural next step made that permanent: the
 retry skips every path that already exists, answers success, and their handlers never run.
@@ -132,9 +134,9 @@ the other, in caller order:
   of the two created the node, and only that one runs its handlers. The settlement never removes a node that
   another writer may have finished.
 
-**A batch is still many transactions.** `WriteMany` reaches PostgreSQL node by node, because
-`MonotonicWriteGuardStorageAdapter` and `VersionWritingStorageAdapter` do not override it and the
-interface's default writes one node after the other. So at most ONE node of a batch has an unknown
+**A batch is still many transactions.** Each node is one conditional insert, after the one before it was
+answered. The upsert batch used before cost the same: `MonotonicWriteGuardStorageAdapter` and
+`VersionWritingStorageAdapter` never overrode `WriteMany`, so it too reached PostgreSQL node by node. So at most ONE node of a batch has an unknown
 outcome: the ones before it are durable, and the ones after it were never sent.
 
 ## The stop is a FAULT, not a `Take(1)` — measured
