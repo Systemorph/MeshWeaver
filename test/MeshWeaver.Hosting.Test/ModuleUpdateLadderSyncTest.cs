@@ -238,6 +238,59 @@ public class ModuleUpdateLadderSyncTest(ITestOutputHelper output) : MonolithMesh
             "no import manifest records the runtime node, so a push import must never prune it");
     }
 
+    /// <summary>
+    /// 🚨 <b>Row F4 through a PERSON's "Update to latest" — the same prune rule as the push path</b>
+    /// (<c>git_hub_sync op=update</c>). A manual update once deleted runtime records which the
+    /// unattended imports kept (MeshWeaver.Plugins#8753); the rule is one since
+    /// <c>prune-requires-provenance</c>, and this pins it at the manual entry point, forced and not:
+    /// a force discards edits of what the repository owns, it does not widen what it owns.
+    /// </summary>
+    [Theory(Timeout = 300_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARuntimeNode_SurvivesAManualUpdate_WhileARetiredSourceNodeIsPruned(bool force)
+    {
+        const string branch = "main";
+        var ct = TestContext.Current.CancellationToken;
+        var space = await Arrange("Manual", ct);
+        var retired = $"{space}/Retired";
+        var runtime = $"{space}/Babysitter";
+
+        repoClient.Trees = repoClient.Trees
+            .SetItem(PushedSha, [Page("Kept"), Page("Retired")])
+            .SetItem(branch, [Page("Kept")]);
+
+        (await Anonymously(() => Webhooks.Process("push", PushPayload(PushedSha)), ct)).Should().Be(1);
+        await SourceAt(space, PushedSha, ct);
+        await Children(space, paths => paths.Contains(retired, StringComparer.OrdinalIgnoreCase), ct);
+
+        // Written as SYSTEM with no SyncBehavior claim: nothing but the import's own rule keeps it.
+        IObservable<MeshNode> write;
+        using (Access.ImpersonateAsSystem())
+            write = MeshService.CreateNode(new MeshNode("Babysitter", space)
+            {
+                Name = "Babysitter",
+                NodeType = "Markdown",
+                State = MeshNodeState.Active,
+                Content = new MarkdownContent { Content = "# runtime state" },
+            });
+        await write.FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
+
+        Task<string> update;
+        using (Access.SwitchAccessContext(new AccessContext { ObjectId = UserId, Name = TestUsers.Admin.Name }))
+            update = Mesh.UpdateToLatestFromGitHub(space, UserId, force: force)
+                .FirstAsync().Timeout(TestTimeouts.Convergence * 4).Await(ct);
+        await update;
+        await SourceAt(space, branch, ct);
+
+        var after = await Children(space,
+            paths => !paths.Contains(retired, StringComparer.OrdinalIgnoreCase), ct);
+        after.Should().NotContain(retired,
+            "the POSITIVE control: the repository put Retired there and then deleted it");
+        after.Should().Contain(runtime,
+            "no import manifest records the runtime node, so a manual update must never prune it");
+    }
+
     // ── arrangement ──────────────────────────────────────────────────────────
 
     private static RepoFile Page(string id) =>

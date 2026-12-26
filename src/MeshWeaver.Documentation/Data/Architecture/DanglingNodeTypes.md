@@ -444,6 +444,11 @@ that path**. `NodeTypeResolution.OccupiedMessage` (catalog key `activity.nodeTyp
 the second negative, and it is worded as the activation boundary's already is — one fact, one
 sentence, whichever boundary a reader meets first.
 
+Both halves are in the reader's language. The write refusal is a keyed text; the page an already
+stranded instance serves is `NodeTypeEnrichmentHelpers.WithPathOccupiedOverlay` (`ui.pathOccupied*`),
+which resolves its copy when it renders for a viewer. The refusal sent to typed requests stays the
+English sentence: it is the form logs and callers read.
+
 ### The activation half, and why the fix is not complete without it
 
 `ProbeCollision` is reached only when the existence probe ANSWERS. Two routes go round it: an
