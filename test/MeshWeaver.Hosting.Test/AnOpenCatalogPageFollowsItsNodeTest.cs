@@ -128,7 +128,8 @@ public class AnOpenCatalogPageFollowsItsNodeTest(ITestOutputHelper output) : Mon
     private async Task Repoint(Func<PluginCatalogContent, PluginCatalogContent> change)
         => await Mesh.GetMeshNodeStream(CatalogPath).Update(node => node with
         {
-            Content = change(node.ContentAs<PluginCatalogContent>(Mesh.JsonSerializerOptions)!),
+            Content = change(node.ContentAs<PluginCatalogContent>(Mesh.JsonSerializerOptions)
+                ?? throw new InvalidOperationException($"{CatalogPath} holds no catalog content")),
         }).Should().Within(TestTimeouts.Convergence).Emit("the node is pointed elsewhere",
             cancellationToken: TestContext.Current.CancellationToken);
 

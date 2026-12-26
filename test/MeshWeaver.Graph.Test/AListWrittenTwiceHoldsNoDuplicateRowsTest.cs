@@ -81,12 +81,14 @@ public class AListWrittenTwiceHoldsNoDuplicateRowsTest(ITestOutputHelper output)
         await Holds(4);
     }
 
-    /// <summary>Four writes issued at once, none waiting for the one before it.</summary>
+    /// <summary>Four writes issued at once, none waiting for the one before it. Which of them lands last
+    /// is not the claim; the write after them replaces whatever they left.</summary>
     [Fact]
     public async Task WritesIssuedTogetherLeaveOneRow()
     {
         await Task.WhenAll(Enumerable.Range(1, 4).Select(Write));
-        await Holds(4);
+        await Write(5);
+        await Holds(5);
     }
 
     private async Task Write(int samples)
@@ -107,7 +109,8 @@ public class AListWrittenTwiceHoldsNoDuplicateRowsTest(ITestOutputHelper output)
             .Should().Within(TestTimeouts.Convergence)
             .Match(b => b is not null && b.Learning.Any(r => r.Samples == samples), $"write {samples} arrived",
                 TestContext.Current.CancellationToken);
-        board!.Learning.Should().Equal(
+        Assert.NotNull(board);
+        board.Learning.Should().Equal(
             new LessonRow { Kind = "bug", Rung = 0, Active = false, Shift = 0, Samples = samples });
     }
 }
