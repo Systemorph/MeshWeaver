@@ -366,6 +366,26 @@ public class MeshNodePatchMergeTest
         Assert.Single(live["tags"]!.AsArray());
     }
 
+    /// <summary>One side may write a zero duration, time, date or id that the other side's build
+    /// leaves out. That is one value in two forms, not a value the owner gained.</summary>
+    [Theory]
+    [InlineData("00:00:00")]
+    [InlineData("0001-01-01")]
+    [InlineData("0001-01-01T00:00:00")]
+    [InlineData("0001-01-01T00:00:00+00:00")]
+    [InlineData("00000000-0000-0000-0000-000000000000")]
+    public void AbsentAtBase_LiveHoldsAWrittenZero_IsNoConflict(string zero)
+    {
+        var live = new JsonObject { ["pause"] = zero };
+        var patch = new JsonObject { ["pause"] = "written" };
+        var refused = new List<string>();
+
+        MeshNodePatchMerge.Apply(live, patch, MeshNodePatchMerge.ExtractBaseValues(new JsonObject(), patch), refused.Add);
+
+        Assert.Empty(refused);
+        Assert.Equal("written", live["pause"]!.GetValue<string>());
+    }
+
     [Fact]
     public void AbsentAtBase_ArrayGainedOnBothSides_UnionsInsteadOfRefusing()
     {
