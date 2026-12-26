@@ -136,6 +136,32 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
         Ledger.Misses.Should().BeEmpty("the registry answered, and the bundle was adopted");
     }
 
+    /// <summary>An earlier attempt whose bytes WERE judged does not answer for a later one whose
+    /// transfer failed: the failed one is still asked again, in the same state of the records.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AFailedTransfer_AfterAJudgedAttempt_IsStillAskedAgain()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await Install(ct);
+        await CreateType("Links", ct);
+        await CreateType("NeedsNewer", ct);
+        registry.Bundle = BundleOf(LinksType, NeedsNewerType);
+        RecordMiss(0, 2);
+        Census((LinksType, Build("v1")), (NeedsNewerType, Build("v1")));
+        var lane = new HeldNodeTypeBundleRetry();
+        await Pass(lane, ct);
+        Ledger.Misses.Should().ContainSingle().Which.Adopted.Should().Be(1, "the control: this attempt was judged");
+
+        Census((LinksType, Build("v2")), (NeedsNewerType, Build("v1")));
+        registry.Status = HttpStatusCode.ServiceUnavailable;
+        await Pass(lane, ct);
+        Ledger.Misses.Should().ContainSingle().Which.Kind.Should().Be(BundleAdoptionKind.FetchFailed);
+
+        registry.Status = HttpStatusCode.OK;
+        await Pass(lane, ct);
+        Ledger.Misses.Should().ContainSingle().Which.Adopted.Should().Be(1, "the records did not move, but nothing had been judged");
+    }
+
     /// <summary>The stamp covers settled records only, and moves with the build — not with the status.</summary>
     [Fact]
     public void OnlySettledRecordsAreStamped_AndOnlyABuildMovesTheStamp()
@@ -246,8 +272,8 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
     private Task<NodeTypeDefinition> Definition(string path, Func<NodeTypeDefinition, bool> until, CancellationToken ct) =>
         Mesh.GetMeshNodeStream(path)
             .Select(node => node.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions))
-            .Where(definition => definition is not null && until(definition))
-            .Select(definition => definition!)
+            .OfType<NodeTypeDefinition>()
+            .Where(until)
             .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
 
     private sealed class SingleHandlerClientFactory(HttpMessageHandler handler) : IHttpClientFactory

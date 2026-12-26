@@ -264,12 +264,17 @@ public sealed class HeldNodeTypeBundleRetry
         Func<string, CaughtUp?> last)
         => misses
             .Where(m => string.Equals(m.Registry.TrimEnd('/'), registryUrl.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
-            .Select(m => (Miss: m, Records: settledRecords.GetValueOrDefault(m.PluginId), Last: last(m.PluginId)))
-            .Where(x => x.Records is not null && (x.Last is { Judged: false }
-                || x.Miss is { Kind: BundleAdoptionKind.Adopted } && x.Miss.Adopted < x.Miss.Offered
-                   && !string.Equals(x.Last?.Records, x.Records, StringComparison.Ordinal)))
-            .Select(x => (x.Miss.PluginId, x.Records!))
+            .SelectMany(m => settledRecords.TryGetValue(m.PluginId, out var records)
+                             && IsDue(m, records, last(m.PluginId))
+                ? [(m.PluginId, records)]
+                : ImmutableArray<(string, string)>.Empty)
             .ToImmutableArray();
+
+    private static bool IsDue(BundleAdoptionOutcome miss, string records, CaughtUp? last)
+        => last is { Judged: false }
+           || miss.Kind is BundleAdoptionKind.Adopted
+              && miss.Adopted < miss.Offered
+              && !string.Equals(last?.Records, records, StringComparison.Ordinal);
 
     /// <summary>
     /// One pass for one registry: plan from the census and the index, then adopt each planned
@@ -360,7 +365,8 @@ public sealed class HeldNodeTypeBundleRetry
                 var retry = new Retry(package, BundleKeyOf(bundle), [],
                     "its NodeType records name settled builds since the partial adoption here") { Bundle = bundle };
                 return AdoptOne(hub, bundles, registryUrl, registryName, retry, logger)
-                    // Settle keeps an attempt only when the bundle's bytes were judged.
+                    // Settle records an attempt whose bytes were judged and REMOVES the package's entry when
+                    // the transfer failed, so an earlier judged attempt cannot answer for this one.
                     .Do(_ => caughtUp[key] = new CaughtUp(records, Judged: attempts.ContainsKey(key)));
             });
     }
