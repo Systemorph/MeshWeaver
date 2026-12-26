@@ -1895,6 +1895,10 @@ public static class PrebuiltAssemblySeeder
             // outranks it. Captured rather than recomputed so it is BY CONSTRUCTION the record the
             // owner received. See NodeTypeAdoptionRegistry.RecordAdopted.
             NodeTypeDefinition? stampedDefinition = null;
+            // The owner refused this very offer between the read above and the write.
+            var refusedMeanwhile = false;
+            var bound = StaleAdoptionBound.MaxMinorVersionsBehind(
+                hub.ServiceProvider.GetService<Microsoft.Extensions.Configuration.IConfiguration>());
             // The adopted bytes' identity, read once from the image in hand (#2471, #6831).
             var adoptedMvid = ServedBuildIdentity.OfBytes(assemblyBytes);
 
@@ -1904,6 +1908,11 @@ public static class PrebuiltAssemblySeeder
                 {
                     MeshNode Apply(MeshNode? current)
                     {
+                        // The LAST run decides: a write the owner refused as stale is run again
+                        // on its newer record, and must not keep what the refused run set.
+                        stamped = false;
+                        stampedDefinition = null;
+                        refusedMeanwhile = false;
                         var def = current?.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions);
                         if (current is null || def is null)
                             return current!;
@@ -1918,6 +1927,15 @@ public static class PrebuiltAssemblySeeder
                                 "Prebuilt assembly for {NodeTypePath} NOT stamped: this hub began "
                                 + "leaving during the upload (#3129) — the node is left as it was",
                                 nodeTypePath);
+                            return current;
+                        }
+
+                        // 🚨 Asked again at the write: the check before the upload read a record that
+                        // may predate the owner's refusal of these bytes. Without this the re-run
+                        // wrote the refused bundle over the refusal, to be refused once more.
+                        if (OwnerAlreadyRefused(def, sourceFingerprint, moduleVersion, bound))
+                        {
+                            refusedMeanwhile = true;
                             return current;
                         }
 
@@ -2073,6 +2091,15 @@ public static class PrebuiltAssemblySeeder
                             + "record (#3478/#5544) — the record is left as the serving replicas wrote it",
                             nodeTypePath);
                         return SeedOutcome.NotSeeded;
+                    }
+                    if (refusedMeanwhile)
+                    {
+                        logger?.LogDebug(
+                            "Prebuilt assembly for {NodeTypePath} DECLINED at the write: the owner refused "
+                            + "a bundle of module version {Offered} without a source fingerprint while this "
+                            + "one was uploaded. The record keeps the refusal.",
+                            nodeTypePath, ModuleVersionCompatibility.Display(moduleVersion));
+                        return SeedOutcome.DeclinedAlreadyRefused;
                     }
                     if (!stamped)
                         return SeedOutcome.NotSeeded;

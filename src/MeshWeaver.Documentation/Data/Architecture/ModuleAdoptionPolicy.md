@@ -198,6 +198,12 @@ reported, and the report names the image copy it could not substitute, so nobody
 as "the image had nothing" (the mechanism is on
 [The Module Platform Link Gate](../ModulePlatformLinkGate)).
 
+**A dependent follows the copy that loaded.** Modules are measured dependencies first, and after a
+fallback the probe reads the copy that is running instead of the refused generation's file. A
+dependent calling a member only the refused generation has therefore falls back too, or is refused
+naming that member. Until [#10217](https://github.com/Systemorph/MeshWeaver/issues/10217) it passed the
+probe against the refused file and threw `MissingMethodException` at its first call.
+
 The rule was measured against on 2026-09-08 (the control instance, image `3.0.0-ci.8079`): the
 module set pinned a two-week-old store generation of `MeshWeaver.Blazor.Views`, an assembly the
 image also ships. The boot's link probe refused it correctly — it referenced
