@@ -226,7 +226,8 @@ The platform now re-issues them, once:
      the intent is settled. A process that starts reads the journal, so an intent survives a restart.
    - Without that key, an intent lives for the process. It still outlives the caller and the
      activation that was refused, which a retry inside the caller would not.
-   - Each path holds one intent. A second refusal of the same path replaces the first.
+   - Each path holds one intent. A second refusal of the same path replaces the first; only the attempt
+     stamps of the same writer's earlier intent are kept.
 2. **The recovery watcher re-issues it when the store answers again.** `PendingWriteRecovery`
    is armed on the mesh hub. It acts on `StoreReachability.StoreAnswersAgain`: a declared
    change-feed gap (the LISTEN connection resumed) or a commit the store announced. Each piece of
@@ -258,9 +259,24 @@ recorded with the stamp of the lost attempt, so a node that was stored after all
 being taken for somebody else's. See [Bulk Create Compensation](../BulkCreateCompensation). A batch that
 failed BEFORE its write started wrote nothing and is not recorded; its caller sends it again.
 
+**The single create** has two cases (#9926):
+
+- The store was away BEFORE its write started: "nothing was written" is true, and the intent is recorded
+  as above.
+- Its write had started and only the answer was lost: nobody knows whether the node was stored. The
+  intent is recorded with the stamp of the lost attempt FIRST, and the caller is then told that there is
+  no result yet and that the platform settles it. A late row gets what the create still owed: its
+  initialization `Argument`, its post-creation steps, and the wake-up of a pending control-plane request.
+  A retry that finds the late row is answered `NodeAlreadyExists`. If the same writer's retry fails too, the
+  earlier stamp is kept, because the first attempt may be the one that lands.
+
+No settlement is promised where a stored row could not be recognised: a creation date the caller carried,
+the confirmation of a transient node, a host without a ledger, or a record that could not be written. The
+caller is then told to read the node first. The reason stays `Unavailable` in every case.
+
 **Not covered yet:** the update, delete and move verbs. Each needs its own decision about what
-"the same request" means. The singular create does not record the stamp of a write that had started, so
-it still answers "nothing was written" when only the answer was lost.
+"the same request" means. A create whose write started but whose own DEADLINE passed answers "outcome
+unknown" and records nothing.
 
 Evidence: `AnUnavailableCreateIsReissuedOnceTest` (MeshWeaver.Hosting.Test), using the
 fault-injection store's `RefuseWritesAsUnreachable` and a declared feed gap.
@@ -272,7 +288,8 @@ fault-injection store's `RefuseWritesAsUnreachable` and a declared feed gap.
 | `APendingWrite_SurvivesInTheJournal_UntilItIsSettled` | A new ledger reads a journalled intent back. Settling it removes the file. |
 | `ARefusedForPermissionCreateIsNeverReissuedTest` | Negative control: a permission refusal is never recorded and never re-issued. |
 
-`ABatchWhoseAnswerWasLostIsSettledTest` covers the bulk create.
+`ACreateWhoseAnswerWasLostIsSettledTest` covers a single create whose answer was lost, and
+`ABatchWhoseAnswerWasLostIsSettledTest` the bulk create.
 
 With the recording removed from the handler, the first test fails: no intent is ever recorded.
 

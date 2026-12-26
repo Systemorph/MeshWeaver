@@ -110,7 +110,8 @@ public static class PendingWriteVerdict
 /// not a restart.</para>
 ///
 /// <para>One intent per PATH: a second refusal of the same path replaces the first, so a path is
-/// re-issued once whatever how often its writer was refused. Mesh-scoped singleton; instance state
+/// re-issued once whatever how often its writer was refused. Only the attempt stamps of the same writer's
+/// earlier intent are kept. Mesh-scoped singleton; instance state
 /// only.</para>
 /// </summary>
 public sealed class PendingWriteLedger : IDisposable
@@ -157,6 +158,10 @@ public sealed class PendingWriteLedger : IDisposable
     public IObservable<Unit> Record(PendingWrite write, JsonSerializerOptions options) =>
         Observable.Defer(() =>
         {
+            // The same writer lost an earlier answer at this path (#9926): that attempt may be the one the
+            // store commits, so its stamp stays with the record that replaces it, whatever became of this one.
+            if (pending.TryGetValue(write.Path, out var earlier) && earlier.CreatedBy == write.CreatedBy)
+                write = write with { AttemptStamps = earlier.AttemptStamps.Union(write.AttemptStamps).ToImmutableList() };
             var persisted = JournalDirectory is { } directory
                 ? pool.InvokeBlocking(ct =>
                 {
