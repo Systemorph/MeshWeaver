@@ -581,6 +581,7 @@ public static class MeshDataSourceExtensions
             node.Path, node.Version);
         // Resolved on the handler's turn: the write's error callback can run after teardown.
         var sealRegistry = hub.ServiceProvider.GetService<RecentlyDeletedRegistry>();
+        var ownCache = hub.ServiceProvider.GetService<OwnNodeCache>();
         // Storage adapter's own Changes feed publishes the Updated event
         // (see IStorageAdapter.Changes / InMemoryStorageAdapter.Write) — no
         // separate fan-out from the handler.
@@ -656,10 +657,24 @@ public static class MeshDataSourceExtensions
         // outcome was handled above; the queue only carries the settle, so nothing is swallowed.
         // A sampled write is a whole snapshot: when a newer one is already queued behind it, its turn
         // is skipped (PendingOwnSave.Enqueue — MeshWeaver#9034).
+        // 🚨 Asked when the write's turn COMES, not when the save was handled: the node can be deleted and
+        // created again while the save waits in the inbox or behind an earlier write, and this state would
+        // then put the deleted node back over the recreate. Subscribing the write admits it at the store in
+        // the same call (SubtreeDeletionGuardStorageAdapter), and a delete that opens after that waits for it.
+        var current = Observable.Defer(() =>
+        {
+            if (ownCache?.IsOfDeletedNode(node) != true)
+                return write;
+            pending?.MarkPersisted(sampled);
+            logger?.LogInformation(
+                "[SaveMeshNode] dropped the save of {Path} at version={Version}: it is a state of a node that was "
+                + "deleted since", node.Path, node.Version);
+            return Observable.Return(Unit.Default);
+        });
         if (pending is not null)
-            pending.Enqueue(() => write, supersedableAtVersion: node.Version);
+            pending.Enqueue(() => current, supersedableAtVersion: node.Version);
         else
-            write.Subscribe(_ => { }, _ => { });
+            current.Subscribe(_ => { }, _ => { });
     }
 
     /// <summary>
@@ -920,13 +935,20 @@ public static class MeshDataSourceExtensions
     /// restarts the version counter) is never an echo, whatever its version — suppressing it left the
     /// live hub's own-node deleted latch set over the stored replacement, so every read answered
     /// <c>DeleteInProgress</c> (#9092).
+    ///
+    /// <para>The incarnation is the creation date. A row written before the store kept one has none, and
+    /// no update adds it, so a dated node over an undated one is a later incarnation once the held node
+    /// was deleted (#10267). Without a known deletion it is treated as the same node: the held copy may
+    /// only be missing the date. When both are undated, nothing tells them apart but the version.</para>
     /// </summary>
     /// <param name="notified">The durable node the change feed carried or the re-read returned.</param>
     /// <param name="lastHeld">The own node this hub last held, or null before its first emission.</param>
+    /// <param name="heldNodeDeleted">Whether the node this hub holds is known to be deleted.</param>
     /// <returns><c>true</c> to skip the adoption as an echo.</returns>
-    internal static bool IsSelfWriteEcho(MeshNode notified, MeshNode? lastHeld)
+    internal static bool IsSelfWriteEcho(MeshNode notified, MeshNode? lastHeld, bool heldNodeDeleted)
         => lastHeld is not null
            && notified.Version == lastHeld.Version
+           && !(heldNodeDeleted && notified.CreatedDate != default && lastHeld.CreatedDate == default)
            && !(notified.CreatedDate != default && lastHeld.CreatedDate != default
                 && StorageIncarnation.Normalize(notified.CreatedDate)
                    > StorageIncarnation.Normalize(lastHeld.CreatedDate));
@@ -982,17 +1004,22 @@ public static class MeshDataSourceExtensions
         /// </summary>
         public bool IsDeleted
         {
-            get => (System.Threading.Interlocked.Read(ref deletion) & 1L) != 0;
+            get => IsDeletedAt(DeletionMark);
             set
             {
                 if (value) MarkDeleted();
-                else System.Threading.Interlocked.And(ref deletion, ~1L);
+                else System.Threading.Interlocked.And(ref deletion, ~DeletedBit);
             }
         }
 
         // Bit 0: deleted. The bits above: how many deletions this hub has recorded. One word, so a
         // deletion and a conditional clear can never interleave half-way (ClearDeletionIfUnchanged).
         private long deletion;
+        private const long DeletedBit = 1L;
+
+        /// <summary>Whether the node was deleted when <paramref name="mark"/> was taken.</summary>
+        /// <param name="mark">A <see cref="DeletionMark"/>.</param>
+        internal static bool IsDeletedAt(long mark) => (mark & DeletedBit) != 0;
 
         /// <summary>
         /// The deletion state as of now, to hand back to <see cref="ClearDeletionIfUnchanged"/>.
@@ -1008,7 +1035,7 @@ public static class MeshDataSourceExtensions
             do
             {
                 seen = System.Threading.Interlocked.Read(ref deletion);
-                next = (((seen >> 1) + 1) << 1) | 1L;
+                next = (((seen >> 1) + 1) << 1) | DeletedBit;
             }
             while (System.Threading.Interlocked.CompareExchange(ref deletion, next, seen) != seen);
         }
@@ -1021,7 +1048,43 @@ public static class MeshDataSourceExtensions
         /// dispose-time flush write that deleted node back once a recreate supersedes the tombstone.
         /// </summary>
         internal void ClearDeletionIfUnchanged(long mark)
-            => System.Threading.Interlocked.CompareExchange(ref deletion, mark & ~1L, mark);
+            => System.Threading.Interlocked.CompareExchange(ref deletion, mark & ~DeletedBit, mark);
+
+        // UtcTicks of the creation date of the durable state adopted last; 0 while none was adopted, or
+        // when that row carries no date: no incarnation is known then, and only the flag decides.
+        private long adoptedIncarnation;
+
+        // UtcTicks of the creation date of the node that replaced a deleted UNDATED one; 0 while none did.
+        private long undatedNodeReplacedAt;
+
+        /// <summary>Records which incarnation this hub holds, BEFORE the deletion flag is cleared for it.</summary>
+        /// <param name="node">The adopted node.</param>
+        /// <param name="replacesUndated">Whether it took the place of a deleted node without a creation date.</param>
+        internal void RecordAdopted(MeshNode node, bool replacesUndated)
+        {
+            var incarnation = StorageIncarnation.Normalize(node.CreatedDate).UtcTicks;
+            if (replacesUndated)
+                System.Threading.Interlocked.Exchange(ref undatedNodeReplacedAt, incarnation);
+            System.Threading.Interlocked.Exchange(ref adoptedIncarnation, incarnation);
+        }
+
+        /// <summary>
+        /// 🚨 Whether <paramref name="node"/> is a state of a node this hub knows was DELETED: the deletion
+        /// stands, or the hub has since adopted a later incarnation of the path (created after it). Such a
+        /// state is never written. Neither the tombstone nor the version guard stops it: a recreate
+        /// supersedes the first and restarts at version 1, below the deleted node's version. Where the
+        /// deleted node had no creation date, an undated state last changed before the new node existed is
+        /// the deleted node's (#10267). A state with neither date is unknown and is written.
+        /// </summary>
+        internal bool IsOfDeletedNode(MeshNode node)
+            // The flag first: it is cleared only after the adopted incarnation was recorded.
+            => IsDeleted
+               || (node.CreatedDate != default
+                   ? StorageIncarnation.Normalize(node.CreatedDate).UtcTicks
+                       < System.Threading.Interlocked.Read(ref adoptedIncarnation)
+                   : node.LastModified != default
+                     && StorageIncarnation.Normalize(node.LastModified).UtcTicks
+                       < System.Threading.Interlocked.Read(ref undatedNodeReplacedAt));
 
         /// <summary>
         /// The own-node persistence sampler's save tracker for this hub — shared with
@@ -2245,14 +2308,18 @@ public static class MeshDataSourceExtensions
         // which is what makes AdoptPersisted the right call for either.
         void AdoptDurable(MeshNode newNode)
         {
-            // Echo-suppression: this state matches the version we just wrote via saveSub → skip
-            // the adoption that would close the loop. It works for the re-read too, because the
-            // read returns the version the write landed at.
-            if (IsSelfWriteEcho(newNode, lastSelfWrite.Value))
-                return;
             // Taken NOW, on the notification: the adoption below lands later, on the owner's turn, and
             // a delete recorded in between must survive it (ClearDeletionIfUnchanged).
             var deletionMark = cache.DeletionMark;
+            var heldNodeDeleted = OwnNodeCache.IsDeletedAt(deletionMark);
+            var replacesUndated = heldNodeDeleted && lastSelfWrite.Value?.CreatedDate == default(DateTimeOffset);
+            // 🚨 Echo-suppression, by INCARNATION and version, never by version alone: a node created in
+            // place of a deleted one restarts the counter and may arrive at exactly the version held
+            // (#9092, #10267). The held version of the same or an earlier incarnation is skipped: adopting
+            // our own write would close the loop. The re-read returns the version the write landed at, so
+            // it is covered too.
+            if (IsSelfWriteEcho(newNode, lastSelfWrite.Value, heldNodeDeleted))
+                return;
             // 🚨 `cache.IsDeleted` is NOT reset here — only once the adoption below has LANDED. The
             // flag says "the node this hub holds in RAM was deleted", and a recreate does not change
             // what this hub holds until it is adopted. A delete tears its owner down, and a recreate
@@ -2295,12 +2362,16 @@ public static class MeshDataSourceExtensions
                 // own-write echo (version <= live) is a no-op, so the in-RAM stream only ever
                 // moves forward.
                 hub.GetWorkspace().GetMeshNodeStream()
-                    .AdoptPersisted(newNode)
+                    .AdoptPersisted(newNode, heldNodeDeleted)
                     .Subscribe(
                         // The in-RAM node is the durable one now: this hub's own state is live again
                         // — unless a delete was recorded after this adoption was asked for, in which
                         // case the node it adopted is the deleted one and the mark stands.
-                        _ => cache.ClearDeletionIfUnchanged(deletionMark),
+                        adopted =>
+                        {
+                            cache.RecordAdopted(adopted, replacesUndated);
+                            cache.ClearDeletionIfUnchanged(deletionMark);
+                        },
                         ex => TryLogWarning(hub, ex,
                             "Own-node refresh from change notification failed on {Hub}",
                             hub.Address));
@@ -2422,7 +2493,7 @@ public static class MeshDataSourceExtensions
         if (pending.TakeUnpersisted() is not { } tracked)
             return Observable.Return(System.Reactive.Unit.Default);
         var node = tracked;
-        if (cache.IsDeleted || ReferenceEquals(node, cache.PersistedSnapshot))
+        if (cache.IsOfDeletedNode(node) || ReferenceEquals(node, cache.PersistedSnapshot))
             return Observable.Return(System.Reactive.Unit.Default);
 
         // 🚨 Normalise BEFORE the high-water gate below, exactly as HandleSaveMeshNode does: this is

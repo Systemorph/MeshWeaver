@@ -124,6 +124,16 @@ production answer during a managed database restart (#7068). Releasing the switc
 coming back. Pair it with `DeliverChangeFeedGap(...)`, which is what the LISTEN reconnect declares
 after such a restart.
 
+### A write whose answer is lost
+
+`LoseWriteAnswer(path)`: a `Write` or `WriteIfVersion` of the path, or a `WriteMany` naming it, faults with the same
+connection failure at once, but the store still holds the statement and commits it when the switch is
+released. Until then a read-back finds nothing. It is the case in which "nothing there" does not prove
+that nothing was stored (#9926). A single create's insert (`WriteIfVersion`) loses its answer once by
+default (`conditionalWrites`), and the next one reaches the store. A lost `WriteMany` holds the whole
+batch. A create through the mesh does not reach that arm today: the decorators above the store write a
+batch node by node, so there only the named node's `Write` is held.
+
 ### Any storage operation fails (read, write, delete, enumeration — once or until released)
 
 `FailOperations(matches, legs, error, times)`: the chosen `StorageLegs` (`Read`, `Exists`, `Write`,
