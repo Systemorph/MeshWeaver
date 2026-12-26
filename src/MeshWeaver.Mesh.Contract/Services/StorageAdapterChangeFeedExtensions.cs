@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Reactive.Linq;
 using System.Text.Json;
 
@@ -149,6 +150,43 @@ public static class StorageAdapterChangeFeedExtensions
             .Select(parts => parts.Count == 1
                 ? parts[0]
                 : (IReadOnlyList<MeshNode>)parts.SelectMany(part => part).ToList());
+
+    /// <summary>
+    /// INSERTS <paramref name="nodes"/> one after the other, each only if its path is still free
+    /// (<see cref="IStorageAdapter.WriteIfVersion"/> with version 0), and says which paths were taken: the
+    /// bulk twin of <see cref="InsertAndPublishCreated"/> (#9926).
+    ///
+    /// <para>🚨 A batch create reads which paths exist first, and another create can commit one of them after
+    /// that read. The upsert of <see cref="WriteManyAndPublishCreated"/> then wrote over that row and kept
+    /// its creation stamp, so BOTH creates took it for theirs and both ran its post-creation steps. Here
+    /// the store decides, as it does for a single create.</para>
+    ///
+    /// <para>Emits once, after the last insert, or faults without emitting. The Created events are published
+    /// then, in caller order: a batch that fails half-way is rolled back, and announces nothing.</para>
+    /// </summary>
+    /// <param name="adapter">The store.</param>
+    /// <param name="nodes">The nodes, parents before children.</param>
+    /// <param name="options">Serializer options for the content.</param>
+    /// <param name="changeFeed">Where each created node is announced.</param>
+    /// <returns>The nodes this call created, and the paths another write had taken. A node in neither was
+    /// declined by the store.</returns>
+    public static IObservable<(ImmutableList<MeshNode> Created, ImmutableList<string> Taken)> InsertManyAndPublishCreated(
+        this IStorageAdapter adapter, IReadOnlyCollection<MeshNode> nodes, JsonSerializerOptions options,
+        IMeshChangeFeed? changeFeed)
+        => nodes
+            // Read to its end, not only to its first value: a write that answers and then faults has faulted.
+            .Select(node => Observable.Defer(() => adapter.WriteIfVersion(node, 0, options))
+                .Select(inserted => (Node: node, Inserted: inserted)))
+            .Concat()
+            .ToList()
+            .Select(all => (
+                Created: all.Where(x => x.Inserted is true).Select(x => x.Node).ToImmutableList(),
+                Taken: all.Where(x => x.Inserted is false).Select(x => x.Node.Path).ToImmutableList()))
+            .Do(result =>
+            {
+                foreach (var created in result.Created)
+                    changeFeed?.Publish(MeshChangeEvent.Created(created));
+            });
 
     /// <summary>
     /// Deletes <paramref name="path"/> via <paramref name="adapter"/> and publishes a
