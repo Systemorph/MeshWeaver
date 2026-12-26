@@ -65,7 +65,7 @@ namespace MeshWeaver.PluginCatalog;
 /// <see cref="BundleAdoptionLedger"/> belongs to one process. When one replica adopts a bundle the hold
 /// lifts for all, so the other replicas no longer had a held type to retry for and reported their old
 /// miss for the life of the process. A pass therefore also asks once more for a package whose latest
-/// attempt here was partial and whose records are settled now
+/// attempt here was partial, or whose bytes did not arrive (#10306), and whose records are settled now
 /// (<see cref="NodeTypeLiveRecordCensus.SettledPartitions"/>). The adoption answers "already served" for
 /// a build the records name and replaces the miss; a genuine miss stays one. At most ONE such attempt
 /// per state of the package's records, decided from memory: a pass with nothing due reads nothing.</para>
@@ -247,11 +247,11 @@ public sealed class HeldNodeTypeBundleRetry
            ?? ImmutableArray<string>.Empty;
 
     /// <summary>
-    /// 🚨 THE DECISION for a miss another replica may have resolved, pure (#9874): the packages whose
-    /// latest attempt against <paramref name="registryUrl"/> adopted only part of the bundle, whose
-    /// records are all settled now, and that were not asked about in this state of the records. An
-    /// attempt whose transfer failed is asked again. Every other kind of miss says nothing the records
-    /// could resolve and is left alone.
+    /// 🚨 THE DECISION for a miss another replica may have resolved, pure (#9874, #10306): the packages
+    /// whose latest attempt against <paramref name="registryUrl"/> adopted only part of the bundle or
+    /// never got its bytes, whose records are all settled now, and that were not asked about in this
+    /// state of the records. An attempt whose transfer failed is asked again. The other kinds of miss
+    /// are the registry's answer about the bundle itself, which a record cannot change.
     /// </summary>
     /// <param name="misses">The packages whose latest attempt still misses (<see cref="BundleAdoptionLedger.Misses"/>).</param>
     /// <param name="registryUrl">The registry this pass asks.</param>
@@ -272,8 +272,8 @@ public sealed class HeldNodeTypeBundleRetry
 
     private static bool IsDue(BundleAdoptionOutcome miss, string records, CaughtUp? last)
         => last is { Judged: false }
-           || miss.Kind is BundleAdoptionKind.Adopted
-              && miss.Adopted < miss.Offered
+           || (miss.Kind is BundleAdoptionKind.FetchFailed or BundleAdoptionKind.NotServed
+               || miss.Kind is BundleAdoptionKind.Adopted && miss.Adopted < miss.Offered)
               && !string.Equals(last?.Records, records, StringComparison.Ordinal);
 
     /// <summary>
@@ -350,11 +350,16 @@ public sealed class HeldNodeTypeBundleRetry
             caughtUp[key] = new CaughtUp(records, Judged: true);
             return Observable.Return(0);
         }
-        // The installed-package boundary, as for a held type (RunHeld).
-        return storage.Read($"{PackageInstaller.InstalledPartition}/{package}", hub.JsonSerializerOptions)
-            .Take(1)
-            .Select(record => record is not null)
-            .DefaultIfEmpty(false)
+        // The installed-package boundary, as for a held type (RunHeld). Read once per state of the
+        // records: a transfer that keeps failing costs a request per pass, never a database read.
+        var knownInstalled = caughtUp.TryGetValue(key, out var last)
+                             && last is { Judged: false } && string.Equals(last.Records, records, StringComparison.Ordinal);
+        return (knownInstalled
+                ? Observable.Return(true)
+                : storage.Read($"{PackageInstaller.InstalledPartition}/{package}", hub.JsonSerializerOptions)
+                    .Take(1)
+                    .Select(record => record is not null)
+                    .DefaultIfEmpty(false))
             .SelectMany(installed =>
             {
                 if (!installed)
@@ -363,7 +368,7 @@ public sealed class HeldNodeTypeBundleRetry
                     return Observable.Return(0);
                 }
                 var retry = new Retry(package, BundleKeyOf(bundle), [],
-                    "its NodeType records name settled builds since the partial adoption here") { Bundle = bundle };
+                    "its NodeType records name settled builds since the incomplete adoption here") { Bundle = bundle };
                 return AdoptOne(hub, bundles, registryUrl, registryName, retry, logger)
                     // Settle records an attempt whose bytes were judged and REMOVES the package's entry when
                     // the transfer failed, so an earlier judged attempt cannot answer for this one.
@@ -543,7 +548,7 @@ public sealed class HeldNodeTypeBundleRetry
             var before = LastOutcome(ledger, registryUrl, retry.Package);
             if (retry.HeldTypes.IsEmpty)
                 logger?.LogInformation(
-                    "[RegistryUpdate] {Name}: {Package} was adopted only in part here — asking for its bundle "
+                    "[RegistryUpdate] {Name}: {Package} was not adopted in full here — asking for its bundle "
                     + "{Bundle} once more, because {Because}.",
                     registryName, retry.Package, retry.BundleKey, retry.Because);
             else

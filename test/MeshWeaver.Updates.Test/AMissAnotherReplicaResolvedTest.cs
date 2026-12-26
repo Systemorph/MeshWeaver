@@ -33,7 +33,7 @@ namespace MeshWeaver.Updates.Test;
 /// records' hold lifted for all. The held-type lane retries only for held types, so the other replicas
 /// never asked again and <c>bundle_adoption</c> named the miss for the life of the process.</para>
 ///
-/// <para><b>The rule:</b> a package adopted only in part, whose records are all settled, is asked for
+/// <para><b>The rule:</b> a package not adopted in full, whose records are all settled, is asked for
 /// once more — at most once per state of those records, and with nothing read when nothing is due.</para>
 /// </summary>
 public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : MonolithMeshTestBase(output)
@@ -134,6 +134,43 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
         registry.Status = HttpStatusCode.OK;
         await Pass(lane, ct);
         Ledger.Misses.Should().BeEmpty("the registry answered, and the bundle was adopted");
+    }
+
+    /// <summary>#10306 — this replica's boot DOWNLOAD failed, another replica adopted, and the hold
+    /// lifted: the next pass asks again here too. The pass
+    /// after the one that succeeds asks nothing.</summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(BundleAdoptionKind.FetchFailed, HttpStatusCode.ServiceUnavailable)]
+    [InlineData(BundleAdoptionKind.NotServed, HttpStatusCode.NotFound)]
+    public async Task ADownloadThatFailedAtBoot_IsAskedAgain_OnceTheRecordsAreSettled(
+        BundleAdoptionKind atBoot, HttpStatusCode refusal)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await Install(ct);
+        await CreateType("Links", ct);
+        registry.Bundle = BundleOf(LinksType);
+        (await Client().Adopt(Package).FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct)).Should().Be(1);
+        var adopted = await Definition(LinksType, d => d.LatestAssemblyPath is not null, ct);
+        Ledger.Record(new BundleAdoptionOutcome(Package, atBoot, RegistryUrl));
+        var lane = new HeldNodeTypeBundleRetry();
+
+        // Control: while the record is still held this lane leaves the package alone.
+        HeldNodeTypeBundleRetry.PlanCaughtUp(Ledger.Misses, RegistryUrl,
+            CensusOf((LinksType, adopted with { DeliveryHoldReason = "waiting" })).SettledPartitions, _ => null)
+            .Should().BeEmpty();
+
+        Census((LinksType, adopted));
+        registry.Status = refusal;
+        await Pass(lane, ct);
+        Ledger.Misses.Should().ContainSingle("the bytes still do not arrive").Which.Kind.Should().Be(atBoot);
+
+        registry.Status = HttpStatusCode.OK;
+        await Pass(lane, ct);
+        Ledger.Misses.Should().BeEmpty("the bytes arrived and the records already name that build");
+
+        var before = registry.Requests;
+        await Pass(lane, ct);
+        registry.Requests.Should().Be(before);
     }
 
     /// <summary>An earlier attempt whose bytes WERE judged does not answer for a later one whose
