@@ -136,7 +136,19 @@ into place as `<root>/<identity>/<source>/`, so the pre-warm sees the publicatio
 all. An absent tag is an unsealed publication: one log line, nothing written for that source,
 exit 0 — the pre-warm compiles that source as it does today. Any other failure — a denied pull,
 a network error, a listed bundle that did not land — exits 1 and holds the pod, because a fetch
-that could not complete must never read as "no bundles". The script's ConfigMap is hashed into the pod template, so an edit to it rolls the
+that could not complete must never read as "no bundles".
+
+🚨 **A `401` on a bundle repository is not by itself a broken credential (#10228).** The edge
+answers it both for a key it does not accept and for a repository the accepted key's licence does
+not cover: the token is issued, but it carries no pull right, and the registry has one status for
+both. It says the same for a repository that does not exist. The init container therefore asks for
+`plugins/releases`, which every accepted key may read, and names the refusal `NOT GRANTED` or
+`CREDENTIAL REFUSED`; `OciRegistryClient` says "not granted" when the realm issued a bearer the
+registry then refused. Either way the fetch exits 1. So `bundles.sources` lists only sources the
+instance's licence covers whole (`<Source>/*` without a plan), and never `meshweaver-content`,
+which the portal image already carries.
+
+The script's ConfigMap is hashed into the pod template, so an edit to it rolls the
 pods as an image change would.
 
 ### The identity follows the image (#6052 ask 3)
