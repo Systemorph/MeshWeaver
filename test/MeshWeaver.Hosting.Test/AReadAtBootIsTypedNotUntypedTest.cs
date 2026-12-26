@@ -268,7 +268,7 @@ public class AReadAtBootIsTypedNotUntypedTest(ITestOutputHelper output) : Monoli
 
         var late = await ReadThroughTheCache("after-the-build", ct);
         late.Should().NotBeOfType<JsonElement>("the type is built, so the read must register it");
-        late!.GetType().Name.Should().Be(ContentTypeName);
+        (late?.GetType().Name).Should().Be(ContentTypeName);
     }
 
     /// <summary>

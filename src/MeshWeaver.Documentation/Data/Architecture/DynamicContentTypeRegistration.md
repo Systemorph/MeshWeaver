@@ -461,7 +461,9 @@ that changed, or every verdict when the feed declares a gap. Nothing polls and n
 on the change itself: the next read asks. An attempt in flight when the record changes is forgotten
 too, because it may have read the older record. **Not covered:** an emission already handed out
 untyped by `GetQuery` is typed when that query emits again, not when the type registers; and bytes
-that reach this replica's store without a change to the record wait for the pass or an activation. Order is preserved (`Concat`): an emission never overtakes one
+that reach this replica's store without a change to the record wait for the pass or an activation.
+
+Order is preserved (`Concat`): an emission never overtakes one
 that is waiting, and content that types cleanly is answered at once. Each attempt logs one line
 (Information, or Warning when it faulted) with its outcome and elapsed time.
 
