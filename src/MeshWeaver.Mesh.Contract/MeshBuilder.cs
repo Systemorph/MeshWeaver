@@ -433,7 +433,9 @@ public partial record MeshBuilder
                 if (image.Loaded is not null)
                 {
                     pending.Add(image.Loaded);
-                    surface = SurfaceIncluding(probeDirectories, baseline); // as after a previous generation, above
+                    // As after a previous generation, above. The path only adds a directory of files:
+                    // the copy that is running, LoadedFrom's included, wins over any file of its name.
+                    surface = SurfaceIncluding(probeDirectories, baseline);
                     fallbacks.Add(ReportFallback(new FallbackModule(
                         newest.Refused.Name, module.Location, image.LoadedFrom ?? baseline, reason)
                     {
