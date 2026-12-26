@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
@@ -119,16 +118,16 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
 
     /// <summary>
     /// At every start the initialization takes one value and leaves while the data source attaches for
-    /// good. Whoever attaches must wait until the leaving is done: let in halfway, it can be handed the
-    /// connection that is about to close, and its collection never changes again, with nothing logged.
+    /// good. A reader that arrived during the leaving was handed the connection that was closing, and
+    /// its collection never changed again, with nothing logged. Here it arrives from inside the
+    /// provider's own release, which is in that window every time.
     /// </summary>
     [Fact]
-    public void AReaderThatArrivesWhileTheLastOneLeaves_WaitsForIt_AndFollowsTheProvider()
+    public void AReaderThatArrivesWhileTheLastOneLeaves_FollowsTheProvider()
     {
         var rows = new Subject<IEnumerable<Row>>();
-        var received = new ConcurrentQueue<string>();
-        Thread? second = null;
-        bool? letInHalfway = null;
+        var received = new List<string>();
+        IDisposable? second = null;
         Func<IObservable<IEnumerable<Row>>> shared = Observable.Empty<IEnumerable<Row>>;
         var typeSource = new VirtualTypeSource<Row>(GetHost().GetWorkspace(), "probe", _ =>
             Observable.Create<IEnumerable<Row>>(observer =>
@@ -137,27 +136,17 @@ public class RebuiltProviderReachesTheCollectionTest(ITestOutputHelper output) :
                 return Disposable.Create(() =>
                 {
                     upstream.Dispose();
-                    if (second is not null)
-                        return;
-                    // The first reader is leaving right now; the second one arrives.
-                    second = new Thread(() => shared()
-                        .Subscribe(list => received.Enqueue(string.Join(",", list.Select(row => row.Id)))))
-                        { IsBackground = true };
-                    second.Start();
-                    SpinWait.SpinUntil(() => !received.IsEmpty
-                        || second.ThreadState.HasFlag(ThreadState.WaitSleepJoin), TestTimeouts.Convergence);
-                    letInHalfway = !received.IsEmpty;
+                    second ??= shared().Subscribe(list => received.AddRange(list.Select(row => row.Id)));
                 });
             }));
-
         shared = typeSource.StreamUpdates;
 
-        using (typeSource.StreamUpdates().Take(1).Subscribe(_ => { })) { }
-
-        second.Should().NotBeNull("the premise: the first reader let go of the provider");
-        (second?.Join(TestTimeouts.Convergence) ?? false).Should().BeTrue("the second reader attaches");
-        letInHalfway.Should().Be(false, "it waits until the first one has left");
+        typeSource.StreamUpdates().Take(1).Subscribe(_ => { }).Dispose();
         rows.OnNext([new Row("later")]);
-        received.Should().Contain("later", "and it follows the provider");
+
+        second.Should().NotBeNull("the premise: the second reader arrived during the release");
+        received.Should().Contain("later", "it follows the provider");
+        second?.Dispose();
+        rows.HasObservers.Should().BeFalse("the last reader leaving releases the provider");
     }
 }

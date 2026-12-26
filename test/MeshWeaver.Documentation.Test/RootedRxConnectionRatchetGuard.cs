@@ -56,7 +56,7 @@ public class RootedRxConnectionRatchetGuard(ITestOutputHelper output)
     private const int RootedBudget = 0;
 
     /// <summary>
-    /// <c>.RefCount(</c> sites inventoried with a reason. Six on 2026-09-08. May only go down unless a
+    /// <c>.RefCount(</c> and <c>.ShareLatest(</c> sites inventoried with a reason (both are owned by their readers). Six on 2026-09-08. May only go down unless a
     /// new reasoned line and this constant move together.
     /// </summary>
     private const int RefCountBudget = 6;
@@ -70,7 +70,7 @@ public class RootedRxConnectionRatchetGuard(ITestOutputHelper output)
     /// </summary>
     private static readonly Regex Rooted = new(@"\.AutoConnect\s*\(|\.Connect\s*\(\s*\)", RegexOptions.Compiled);
 
-    private static readonly Regex RefCount = new(@"\.RefCount\s*\(", RegexOptions.Compiled);
+    private static readonly Regex RefCount = new(@"\.(?:RefCount|ShareLatest)\s*\(", RegexOptions.Compiled);
 
     private enum Form { Rooted, RefCount }
 
@@ -263,7 +263,8 @@ public class RootedRxConnectionRatchetGuard(ITestOutputHelper output)
     private static List<Site> Sites(string file, string text)
     {
         var result = new List<Site>();
-        if (!text.Contains("Connect", StringComparison.Ordinal) && !text.Contains("RefCount", StringComparison.Ordinal))
+        if (!text.Contains("Connect", StringComparison.Ordinal) && !text.Contains("RefCount", StringComparison.Ordinal)
+            && !text.Contains("ShareLatest", StringComparison.Ordinal))
             return result;
 
         var code = SourceScan.MaskCommentsAndStrings(text);
