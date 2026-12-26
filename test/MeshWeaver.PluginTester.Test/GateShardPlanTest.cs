@@ -38,11 +38,25 @@ public class GateShardPlanTest
     private static readonly RepoSnapshot NoFiles = new("sha", []);
 
     private static GateShardPlan.Assignment Assign(
-        IReadOnlyList<PackageManifest> packages, int index, int total)
+        IReadOnlyList<PackageManifest> packages, int index, int total, params string[] upstream)
     {
         var ordered = LocalNodeRepo.OrderByDependencies(packages, NoFiles);
         return GateShardPlan.Assign(
-            ordered, LocalNodeRepo.DependencyMap(packages, NoFiles), new GateShard(index, total));
+            ordered, LocalNodeRepo.DependencyMap(packages, NoFiles), new GateShard(index, total),
+            upstream.ToImmutableHashSet(StringComparer.Ordinal));
+    }
+
+    /// <summary>The population of #10270: 17 packages of the repo, 38 seeded from an upstream. Every
+    /// repo package needs two upstreams, and the upstreams chain, so they interleave in the order.</summary>
+    private static (PackageManifest[] Packages, string[] Upstream) SeededRepo()
+    {
+        var upstream = Enumerable.Range(0, 38).Select(i => $"U{i:D2}").ToArray();
+        var packages = upstream
+            .Select((id, i) => i < 19 ? Package(id) : Package(id, upstream[i - 19]))
+            .Concat(Enumerable.Range(0, 17).Select(i =>
+                Package($"P{i:D2}", upstream[2 * i], upstream[2 * i + 1])))
+            .ToArray();
+        return (packages, upstream);
     }
 
     // ── the parse: a malformed shard must be refused, never silently read as "everything" ──
@@ -108,6 +122,50 @@ public class GateShardPlanTest
         Assert.Empty(Assign(packages, 4, 4).Gated);
     }
 
+    /// <summary>
+    /// 🚨 A seeded upstream package is installed, never judged, so it must take no place in a slice.
+    /// It did: 55 packages were sliced, the shards judged the repo's 17, and the fold refused the run
+    /// with "38 fell between the slices" (MeshWeaver#10270).
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(12)]
+    public void WithASeed_TheSlicesCoverExactlyTheReposOwnPackages(int total)
+    {
+        var (packages, upstream) = SeededRepo();
+        var own = packages.Select(p => p.Id).Except(upstream).OrderBy(id => id).ToArray();
+        var shards = Enumerable.Range(1, total).Select(i => Assign(packages, i, total, upstream)).ToList();
+
+        Assert.Equal(own, shards.SelectMany(s => s.Gated).Select(p => p.Id).OrderBy(id => id));
+        Assert.All(shards, s => Assert.Equal(own.Length, s.Discovered));
+        var counts = shards.Select(s => s.Gated.Count).ToList();
+        Assert.True(counts.Max() - counts.Min() <= 1, $"counts were {string.Join(",", counts)}");
+    }
+
+    [Fact]
+    public void WithASeed_AShardInstallsTheUpstreamsItsSliceReaches_AndNamesThemApart()
+    {
+        // Leaf (the repo's) → Base (upstream) → Root (upstream); Other is an upstream nothing here needs,
+        // Sibling is the repo's own and gated on the other shard.
+        var packages = new[]
+        {
+            Package("Leaf", "Base", "Sibling"), Package("Sibling"),
+            Package("Base", "Root"), Package("Root"), Package("Other"),
+        };
+        var shard = Assign(packages, 2, 2, "Base", "Root", "Other");
+
+        Assert.Equal(["Leaf"], shard.Gated.Select(p => p.Id));
+        Assert.Equal(["Sibling"], shard.Support.Select(p => p.Id));
+        Assert.Equal(["Base", "Root"], shard.Upstream.Select(p => p.Id).OrderBy(id => id));
+        Assert.DoesNotContain("Other", shard.Installed.Select(p => p.Id));
+        var order = shard.Installed.Select(p => p.Id).ToList();
+        Assert.True(order.IndexOf("Root") < order.IndexOf("Base") && order.IndexOf("Base") < order.IndexOf("Leaf"),
+            string.Join(" → ", order));
+    }
+
     // ── the closure ─────────────────────────────────────────────────────────────────────────
 
     [Fact]
@@ -167,11 +225,25 @@ public class GateShardPlanTest
         // do not cover the discovered set. It therefore has to carry the TOTAL (so a shard that
         // discovered a different tree is detectable) and the slice by NAME.
         var packages = new[] { Package("Leaf", "Base"), Package("Base") };
-        var line = GateShardPlan.Describe(new GateShard(2, 2), 2, Assign(packages, 2, 2));
+        var line = GateShardPlan.Describe(new GateShard(2, 2), Assign(packages, 2, 2));
 
         Assert.Contains("shard 2/2", line);
         Assert.Contains("gating 1 of 2 discovered package(s)", line);
         Assert.Contains("Leaf", line);
         Assert.Contains("Base", line);
+    }
+
+    /// <summary>
+    /// The whole line, verbatim: gate-shard-merge.py parses it, and its self-test holds this same
+    /// text (RECEIPT_WITH_UPSTREAM), so the writer and the reader cannot drift apart unnoticed.
+    /// </summary>
+    [Fact]
+    public void DescribeCountsTheReposPackages_AndNamesTheUpstreamsSeparately()
+    {
+        var packages = new[] { Package("Leaf", "Base", "Sibling"), Package("Sibling"), Package("Base") };
+        Assert.Equal(
+            "shard 2/2: gating 1 of 2 discovered package(s) — Leaf; installing 1 support package(s) "
+            + "gated on another shard: Sibling; installing 1 upstream package(s) gated by the repo that owns them: Base",
+            GateShardPlan.Describe(new GateShard(2, 2), Assign(packages, 2, 2, "Base")));
     }
 }
