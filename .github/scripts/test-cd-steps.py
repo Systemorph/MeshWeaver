@@ -812,6 +812,13 @@ def run_attempted_cases(root, case) -> None:
          rc == 0 and "attempted=true" in outputs, f"rc={rc} out={outputs!r} log={log}")
     case("...and says so as a warning naming the repository it could not read",
          "::warning::" in log and "memex-migration" in log, f"log={log}")
+    # ...and the loop ends there (#10288): the answer is `true` whatever the others say, and every read
+    # that gets no answer costs minutes. Two cannot be read; only the first is asked, so only it is named.
+    rc, log, outputs = run_step(body, {**env, "AZ_TAGS_FAIL": "memex-portal-ai,mw-plugin-test"}, None)
+    warned = [line for line in log.splitlines() if line.startswith("::warning::")]
+    case("the repositories after the first unreadable one are not asked, and the answer is the same",
+         rc == 0 and "attempted=true" in outputs and len(warned) == 1 and "memex-portal-ai" in warned[0]
+         and "mw-plugin-test" not in log, f"rc={rc} out={outputs!r} log={log}")
 
 
 # ── the VERDICT step: the one that told main it was broken when it was not ───────────────────
