@@ -2358,6 +2358,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             // the floor is the one in force when this attempt started. 0 ⇒ no claim ⇒ the read
             // below is exactly what it was before. See Workspace.OnOwnerNodeChanged and RebaseSource.
             var announcedVersion = Workspace.AnnouncedVersionFor(remoteStream);
+            var writeOutcomes = _workspace.Hub.ServiceProvider.GetService<PostCommitFlushRegistry>();
 
             // Wait for the per-node hub's initial SubscribeResponse before
             // running the user lambda — the lambda needs a non-null current
@@ -2455,7 +2456,13 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // 🚨 Gate ONE of two. The other is `patch.Count == 0` below. Both are
                             // spelled through the helpers PostsNothing composes, so the phantom
                             // guard above and this decision cannot drift apart again (#3477).
-                            if (IsRecordNoOp(current, updated))
+                            // 🚨 #10282: `current` already holding this change proves nothing when the
+                            // owner answered the last write of this path with a store refusal — the
+                            // mirror carries the owner's memory, not the store. Both no-write exits
+                            // below would then report "saved" for a write no store ever took, so
+                            // neither is taken: the write is posted and the owner's store decides.
+                            var lastWriteRefused = writeOutcomes?.WasRefused(_path) == true;
+                            if (!lastWriteRefused && IsRecordNoOp(current, updated))
                             {
                                 // A lambda that returns the node unchanged is a legitimate
                                 // no-op (an identical upsert, a guard `return node`, a
@@ -2510,7 +2517,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // MeshNode.ContentEquals refuses outright. PostsNothing now covers both
                             // gates, so a re-attempt whose owner said the write never applied can no
                             // longer exit here against a phantom base (#3477).
-                            if (patch.Count == 0)
+                            if (!lastWriteRefused && patch.Count == 0)
                             {
                                 diagLogger?.LogDebug(
                                     "[UpdateRemote] NO-OP hub={Hub} target={Path} — diff empty after serialisation",
@@ -2697,6 +2704,14 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                 }
                             }
 
+                            // The owner answers a fault of its durable flush as Unknown (every refusal
+                            // that is not the store's has a code of its own) — see lastWriteRefused.
+                            void NoteStoreRefusal(MeshNodeError error)
+                            {
+                                if (error.Code == MeshNodeErrorCode.Unknown)
+                                    writeOutcomes?.NoteRefused(_path);
+                            }
+
                             void FailTerminal(Exception error)
                             {
                                 if (ClaimTerminal()) RaiseError(error);
@@ -2846,6 +2861,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                         _workspace.Hub.Address, _path, corr);
                                     // The owner COMMITTED. That — not the elapsed bound — is what
                                     // "saved" means, so this is the caller's success terminal.
+                                    writeOutcomes?.ClearRefused(_path);
                                     EmitTerminal(resp.CommittedVersion);
                                     return;
                                 }
@@ -2947,6 +2963,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                     diagLogger?.LogWarning(
                                         "[UpdateRemote] LATE_NACK_TERMINAL hub={Hub} target={Path} code={Code} attempt={Attempt} msg={Msg} — the write did NOT apply and is not auto-retryable; faulting the caller",
                                         _workspace.Hub.Address, _path, lateErr.Code, attempt, lateErr.Message);
+                                    NoteStoreRefusal(lateErr);
                                     FailTerminal(new MeshNodeStreamException(lateErr));
                                 }
                             },
@@ -3151,6 +3168,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                             diagLogger?.LogWarning(
                                                 "[UpdateRemote] OWNER_REJECTED hub={Hub} target={Path} code={Code} msg={Msg}",
                                                 _workspace.Hub.Address, _path, err.Code, err.Message);
+                                            NoteStoreRefusal(err);
                                             FailTerminal(new MeshNodeStreamException(err));
                                         }
                                         else
@@ -3183,6 +3201,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                             // the successor waits on the hand-off, which is issued
                                             // right here, on the ack.
                                             onLocalState?.Invoke(updated);
+                                            writeOutcomes?.ClearRefused(_path);
                                             EmitTerminal(CommittedVersionOf(d.Message, _jsonOptions, diagLogger));
                                         }
                                     },

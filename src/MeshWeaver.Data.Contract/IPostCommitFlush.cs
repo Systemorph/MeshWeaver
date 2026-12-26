@@ -25,6 +25,17 @@ public interface IPostCommitFlush
     IObservable<bool> Flush(object committed);
 
     /// <summary>
+    /// Whether the store refused the last flush of <paramref name="live"/> and has taken nothing since, so
+    /// the owner's memory is ahead of the store. A patch that changes nothing against such a state may not
+    /// be acknowledged as a success (MeshWeaver#10282): it is committed and flushed like any other write,
+    /// and the store's answer is the writer's answer.
+    /// </summary>
+    /// <param name="live">The entity as the owner holds it.</param>
+    /// <returns>True while the store holds an older state than <paramref name="live"/> because it refused
+    /// the write. The default is false: a hook that does not track refusals.</returns>
+    bool WasRefused(object live) => false;
+
+    /// <summary>
     /// Publish a <c>MeshChangeKind.Updated</c> change event for <paramref name="committed"/>
     /// to the <c>IMeshChangeFeed</c> — WITHOUT a durable write. The feed drives the
     /// Workspace's <c>_remoteStreamCache</c> eviction (so a fresh <c>GetRemoteStream</c> after
