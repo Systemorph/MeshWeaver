@@ -14,6 +14,14 @@ A **partition** is a unit of physical storage isolation. On Postgres it is a **s
 ### 1. Queries — fan to every adapter; absent partition → empty
 A query is sent to **every** storage adapter. There is **no fan-out decisioning** in the query provider (no "which schemas, pin-vs-fan-out, satellite-vs-mesh_nodes" branching). Each adapter answers for its own data; **if the partition it would read doesn't exist, it returns an empty result** (Postgres `42P01` → empty), never an error and never a slow tree walk. The union of the adapters' answers is the query result.
 
+**One read asks fewer: path resolution** (`PathResolutionService`, every routed message and page load on a cache miss; MeshWeaver#10279). It asks for the deepest node among the prefixes of one path, so it waits only for query providers that can change that answer:
+
+- A provider whose `IMeshQueryProvider.Matches` excludes **every prefix** of the path is not asked. The rule sees all prefixes, not only the partition, because a provider may own a folder (`{owner}/_Mailbox/…`).
+- A row at the full path ends the read. Nothing can be deeper.
+- An ancestor alone is **not** an answer while a provider that may hold the path is outstanding. Every provider is asked when none claims the path, when the path is a bare partition name, and whenever a rule throws.
+
+So `Matches` must return `true` for any prefix a provider could hold a node at or below. A rule that is too narrow makes that node resolve to its ancestor.
+
 ### 2. Mapping an object to its storage adapter — longest-prefix-match wins
 To route a single object (read/write/create) to its owning storage adapter, there is **no registry and no NodeType→schema map**. Routing is purely data-driven:
 
