@@ -286,8 +286,9 @@ def self_test() -> int:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         rc = self_test_cases()
+    # Printed neutralised when it leaked, so a tripped check does not itself annotate anything.
     leaked = [line for line in out.getvalue().splitlines() if line.lstrip().startswith("::")]
-    print(out.getvalue(), end="")
+    print(out.getvalue().replace("::", ": :") if rc == 0 and leaked else out.getvalue(), end="")
     if rc == 0 and leaked:
         print(f"::error::the green self-test printed {len(leaked)} workflow command(s); a fixture's "
               "finding must not annotate the calling repository's pull request")

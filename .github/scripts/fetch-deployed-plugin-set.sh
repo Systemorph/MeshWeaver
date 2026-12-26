@@ -136,25 +136,29 @@ refresh_set="ladder-input-$line"
 # empty answer; anything else that is not an answer stops RED.
 # 🚨 EVERY LINE SHARES ONE LISTING, newest first, 100 to a page — and a busy line fills page 1 in under
 # three days (measured 2026-12-26: 313 `published-module-set`, page 1 back to 12-23), so a quiet line's
-# own set sits on a later page. The read goes on until this branch has a candidate or the listing ends.
+# own set sits on a later page. EVERY page is read, up to the first one with nothing unexpired (newest
+# first, so what follows has expired too): a candidate on page 1 may still be rejected, and the promoted
+# run to fall back to may be on page 2.
 # What each listing held is said on stderr (stdout is the answer): "not available" must show what it is
 # concluded from (#10227).
 candidates_of() {
-  local listing rc rows total seen=0 page=0 n
+  local listing rc rows="" more total=0 seen=0 page=0 n live
   while :; do
     page=$((page + 1)); rc=0
     listing=$(api "repos/$repo/actions/artifacts?name=$1&per_page=100&page=$page") || rc=$?
     if [ "$rc" -ne 0 ]; then
       stop_unless_absent "$rc" "listing the $1 artifacts on $repo (page $page)"
       echo "  $1: GitHub answered 404 for the listing (page $page)" >&2
-      return 0
+      break
     fi
-    rows=$(jq -r --arg b "$2" --arg k "$3" '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == $b)
+    more=$(jq -r --arg b "$2" --arg k "$3" '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == $b)
         | {c: (if (.created_at // "") == "" then "-" else .created_at end), r: .workflow_run.id}] | unique_by(.r) | sort_by(.c) | reverse | .[] | "\(.c) \(.r) \($k)"' <<<"$listing")
+    [ -z "$more" ] || rows="${rows:+$rows$'\n'}$more"
     n=$(jq '.artifacts | length' <<<"$listing")
+    live=$(jq '[.artifacts[] | select(.expired == false)] | length' <<<"$listing")
     seen=$((seen + n))
     total=$(jq --argjson seen "$seen" '.total_count // $seen' <<<"$listing")
-    if [ -n "$rows" ] || [ "$n" -eq 0 ] || [ "$seen" -ge "$total" ]; then break; fi
+    if [ "$live" -eq 0 ] || [ "$seen" -ge "$total" ]; then break; fi
   done
   echo "  $1: $seen of $total artifact(s) read, $(sed '/^$/d' <<<"$rows" | wc -l | tr -d ' ') unexpired from line '$2'" >&2
   [ -z "$rows" ] || printf '%s\n' "$rows"

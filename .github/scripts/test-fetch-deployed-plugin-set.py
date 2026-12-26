@@ -552,10 +552,28 @@ class FetchDeployedPluginSetTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 3, proc.stderr + proc.stdout)
         self.assertNotIn("the deployed plugin set is not available", proc.stdout + proc.stderr)
 
-    def test_a_line_found_on_the_first_page_reads_no_second_one(self):
-        proc, _, hits = run_fetch(self._own_set_on_page_two(), extra_env={"GITHUB_BASE_REF": "main"})
+    def test_an_older_promoted_run_on_a_later_page_is_found_when_the_newest_is_rejected(self):
+        # Page 1 holds a candidate of the line, but its promote failed; the set to link is on page 2.
+        routes = routes_for(101, 102, overrides={f"/repos/{REPO}/actions/runs/102/jobs": ok({"jobs": [
+            {"name": "Promote: the set", "conclusion": "failure"}]})})
+        for page, rid in ((1, 102), (2, 101)):
+            routes[f"/repos/{REPO}/actions/artifacts?name={FULL_SET}&page={page}"] = ok(
+                {**listing(rid)[2], "total_count": 2})
+        proc, _, _ = run_fetch(routes)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-        self.assertEqual(hits.count(f"/repos/{REPO}/actions/artifacts"), 2)  # one per artifact name
+        self.assertIn("run 102 rejected", proc.stdout)
+        self.assertIn("deployed plugin set: main-cd run 101", proc.stdout)
+
+    def test_a_page_with_nothing_unexpired_ends_the_read(self):
+        # Newest first, so everything after such a page has expired too.
+        routes = routes_for(101)
+        base = f"/repos/{REPO}/actions/artifacts?name={FULL_SET}"
+        gone = {"expired": True, "created_at": created(1), "workflow_run": {"id": 1, "head_branch": "main"}}
+        routes[f"{base}&page=1"] = ok({**listing(101)[2], "total_count": 500})
+        routes[f"{base}&page=2"] = ok({"artifacts": [gone], "total_count": 500})
+        routes[f"{base}&page=3"] = RATE_LIMITED
+        proc, _, _ = run_fetch(routes)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
 
 
 if __name__ == "__main__":
