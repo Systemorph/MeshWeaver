@@ -264,9 +264,19 @@ public sealed class RegistryTokenResolver(IMessageHub hub, ILogger<RegistryToken
     /// carried none.</summary>
     private sealed record ExchangeOutcome(string? Token, int Status, int ExpiresIn);
 
+    /// <summary>
+    /// The stored registration key, only when it was issued by exactly <paramref name="origin"/>
+    /// (scheme, host and port as <see cref="InstanceSignIn.Origin"/> yields them); empty otherwise.
+    /// The credential's path folds the host, so the recorded URL is what decides.
+    /// </summary>
+    internal IObservable<string> StoredKeyIssuedBy(string origin) =>
+        StoredCredential(new PluginRegistryReference { Url = origin },
+            credential => InstanceSignIn.Origin(credential.RegistryUrl) == origin);
+
     /// <summary>The stored, decrypted registration credential for <paramref name="registry"/>, or
     /// empty. Reads run as System (the credential lives in the Admin partition).</summary>
-    private IObservable<string> StoredCredential(PluginRegistryReference registry)
+    private IObservable<string> StoredCredential(
+        PluginRegistryReference registry, Func<PluginRegistryCredential, bool>? accept = null)
     {
         var accessService = hub.ServiceProvider.GetRequiredService<AccessService>();
         return Observable.Using(
@@ -277,6 +287,8 @@ public sealed class RegistryTokenResolver(IMessageHub hub, ILogger<RegistryToken
             {
                 var credential = ContentAs(node);
                 if (credential is null || string.IsNullOrWhiteSpace(credential.ProtectedKey))
+                    return "";
+                if (accept is not null && !accept(credential))
                     return "";
                 var protector = hub.ServiceProvider.GetService<IProviderKeyProtector>();
                 var raw = protector is null ? credential.ProtectedKey : protector.Unprotect(credential.ProtectedKey);

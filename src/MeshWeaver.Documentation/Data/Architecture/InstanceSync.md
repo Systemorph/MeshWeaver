@@ -173,6 +173,16 @@ cannot. The "Synchronizations" node-menu item and the sync management area self-
 Space. (This is distinct from `Permission.Sync`, which governs the *static-repo* import overwrite of
 read-only partitions and is deliberately NOT part of Editor/`All`.)
 
+## Who the sync signs in as
+
+| `signIn` | The remote sees | Who may set it |
+|---|---|---|
+| `Token` (default) | The holder of the stored token, with that person's rights | An editor of the space |
+| `Instance` | This instance's own service identity, with full rights in the spaces declared for it there | A platform admin |
+
+Use `Instance` for a machine. No token is stored, the change log names the machine, and nothing stops when a person
+leaves. The setup, the rules and how to cut a machine off: [Instance Identity](../InstanceIdentity).
+
 ## Testing
 
 `test/MeshWeaver.InstanceSync.Test` runs the full loop against an in-memory

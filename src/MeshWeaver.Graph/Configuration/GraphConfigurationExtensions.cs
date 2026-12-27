@@ -518,6 +518,8 @@ public static class GraphConfigurationExtensions
                 // …and only System commits a CHANGE to one (the verbs Lock/Unlock, after their platform-
                 // administrator check), at the commit point every routed write meets. See AccountLockCommitGuard.
                 services.AddSingleton<MeshWeaver.Mesh.IEntityCommitGuard, Security.AccountLockCommitGuard>();
+                // Only a platform administrator decides which instance signs in as a service identity.
+                services.AddSingleton<MeshWeaver.Mesh.IEntityCommitGuard, Security.ServiceIdentityLinkCommitGuard>();
 
                 // Delivery for the compile pipeline's parked-failure bell. The pipeline lives in
                 // MeshWeaver.Compiler and cannot reference NotificationService (it reads the
