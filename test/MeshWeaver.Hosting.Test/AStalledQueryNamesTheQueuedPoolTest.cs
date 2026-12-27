@@ -109,6 +109,24 @@ public class AStalledQueryNamesTheQueuedPoolTest : HubTestBase
         => (await StallLine(providers, TestContext.Current.CancellationToken, caller))
             .Should().Contain($"for query 'nodeType:Markdown' (user 'reader') {expected}");
 
+    /// <summary>The snapshot fan-out behind <c>Query(request)</c> arms its own probe, and names who asked too.</summary>
+    [Fact(Timeout = 240_000)]
+    [ExpectsTimeoutTerminal(TimeoutTerminalKinds.QueryInitial, Declared)]
+    public async Task TheSnapshotFanOut_NamesWhoAsked()
+    {
+        var query = new MeshQuery([new SilentProvider("silent-0"), new SilentProvider("silent-1")], hub: Mesh, ShortLadder);
+
+        var terminal = await query
+            .Query(new MeshQueryRequest { Query = "nodeType:Markdown", Limit = 10, UserId = "reader" }.AskedBy("NightlySweep"))
+            .Materialize()
+            .Where(n => n.Kind == NotificationKind.OnError)
+            .Should().Within(TestTimeouts.Convergence)
+            .Emit("a provider that never answers must reach the stall terminal", TestContext.Current.CancellationToken);
+
+        terminal.Exception.Should().BeOfType<QueryProviderStalledException>();
+        stalls.Lines.Should().ContainSingle().Which.Should().Contain("asked by NightlySweep");
+    }
+
     /// <summary>Runs a query whose providers never answer and returns the warning it terminated with.</summary>
     private async Task<string> StallLine(int providers, CancellationToken cancellationToken, string? caller = null)
     {

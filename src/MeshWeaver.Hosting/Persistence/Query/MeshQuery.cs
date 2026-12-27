@@ -542,7 +542,9 @@ public partial class MeshQuery : IMeshQueryCore
             p => p.Autocomplete(basePath, prefix, Options, mode, limit, contextPath, context),
             snapshots => MergeAutocompleteSnapshots(snapshots, limit, contextPath, prefix),
             $"autocomplete '{prefix}' under '{basePath}'",
-            userId: null));
+            userId: null,
+            // An autocomplete carries no request, so no name; its query text above says what it is.
+            caller: null));
 
     /// <summary>One provider's contribution to a progressive snapshot fan-out: whether it has
     /// ANSWERED yet, and the rows of its latest answer.</summary>
@@ -584,7 +586,7 @@ public partial class MeshQuery : IMeshQueryCore
         Func<IList<IReadOnlyCollection<QueryResult>>, IReadOnlyCollection<QueryResult>> merge,
         string? query,
         string? userId,
-        string? caller = null)
+        string? caller)
     {
         IReadOnlyCollection<QueryResult> empty = Array.Empty<QueryResult>();
         if (matched.Count == 0)
@@ -659,7 +661,7 @@ public partial class MeshQuery : IMeshQueryCore
                             emitter.OnCompleted();
                         })))
                     .ToList());
-            var arm = probe.Arm(budget, logger, query, userId, TimeoutReporter, PoolRegistry, (stalled, reportTermination) =>
+            var arm = probe.Arm(budget, logger, query, userId, caller, TimeoutReporter, PoolRegistry, (stalled, reportTermination) =>
             {
                 UnderGate(() =>
                 {
@@ -670,7 +672,7 @@ public partial class MeshQuery : IMeshQueryCore
                     reportTermination();
                     emitter.OnError(stalled);
                 });
-            }, caller);
+            });
             return new System.Reactive.Disposables.CompositeDisposable(subscription, arm, emitter);
         });
     }
@@ -1020,7 +1022,8 @@ public partial class MeshQuery : IMeshQueryCore
                 var sawInitial = false;
                 var terminated = false;
                 var probeArm = singleProbe.Arm(
-                    singleBudget, singleProbeLogger, singleProbeQuery, singleProbeUser, TimeoutReporter,
+                    singleBudget, singleProbeLogger, singleProbeQuery, singleProbeUser, singleProbeCaller,
+                    TimeoutReporter,
                     PoolRegistry,
                     (stalled, reportTermination) =>
                     {
@@ -1034,7 +1037,7 @@ public partial class MeshQuery : IMeshQueryCore
                             reportTermination();
                             singleEmitter.OnError(stalled);
                         });
-                    }, singleProbeCaller);
+                    });
                 var sub = single.Subscribe(
                     change =>
                     {
@@ -1443,7 +1446,7 @@ public partial class MeshQuery : IMeshQueryCore
             // firing at rung 4 is what ENDS that, so the terminal shortens the worst leak rather
             // than adding one (MeshHubDisposalLeakTest's TimerQueue shape).
             subscriptions.Add(stallProbe.Arm(
-                OperationOptions.QueryInitialBudget, Logger, request.Query, request.UserId, TimeoutReporter,
+                OperationOptions.QueryInitialBudget, Logger, request.Query, request.UserId, request.Caller, TimeoutReporter,
                 PoolRegistry,
                 (stalled, reportTermination) =>
                 {
@@ -1457,7 +1460,7 @@ public partial class MeshQuery : IMeshQueryCore
                         reportTermination();
                         emitter.OnError(stalled);
                     });
-                }, request.Caller));
+                }));
 
             subscriptions.Add(emitter);
             return new System.Reactive.Disposables.CompositeDisposable(subscriptions);
@@ -1574,16 +1577,15 @@ public partial class MeshQuery : IMeshQueryCore
         /// query that is answered pays nothing for it. Null when this query has none.</param>
         /// <param name="query">The query text, for attribution.</param>
         /// <param name="userId">The identity the query ran under, for attribution.</param>
+        /// <param name="caller">Who asked (<see cref="MeshQueryRequest.Caller"/>), for the warning only.</param>
         /// <param name="onStalled">Delivers the terminal: given the exception and the action that
         /// reports the termination, which it invokes only when it accepts the terminal. Invoked at
         /// most once, on a timer thread.</param>
-        /// <param name="caller">Who asked (<see cref="MeshQueryRequest.Caller"/>), for the warning only.</param>
         public IDisposable Arm(
-            TimeSpan delay, ILogger? logger, string? query, string? userId,
+            TimeSpan delay, ILogger? logger, string? query, string? userId, string? caller,
             Action<TimeoutTerminal> reportTimeout,
             MeshWeaver.Mesh.Threading.IoPoolRegistry? pools,
-            Action<QueryProviderStalledException, Action> onStalled,
-            string? caller = null)
+            Action<QueryProviderStalledException, Action> onStalled)
         {
             // The attribution below names the query's SHAPE, never the value of a personal
             // predicate. This text reaches the fault's message and Query, the timeout report and
