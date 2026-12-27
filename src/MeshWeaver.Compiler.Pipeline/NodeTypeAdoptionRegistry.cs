@@ -276,10 +276,26 @@ public sealed class NodeTypeAdoptionRegistry
         // built from. Absent fingerprints compare nothing (unknown is not proven stale).
         if (adopted.AdoptedSourceFingerprint is { Length: > 0 } built
             && current.CurrentSourceFingerprint is { Length: > 0 } live
-            && !string.Equals(built, live, StringComparison.Ordinal))
+            && !string.Equals(built, live, StringComparison.Ordinal)
+            && !SourcesHaveNotLanded(current, built, live))
             return null;
         return stamp;
     }
+
+    /// <summary>
+    /// Whether the live fingerprint is the fold of a source set nobody has established yet: no declared
+    /// source query has matched a node here (the #4208 witness the owner's stamp and the seeder ask),
+    /// and the record was not built from sources this mesh held.
+    ///
+    /// <para>Without this a type adopted ahead of its sources read as "the source moved past the adopted
+    /// bytes", and the untracked-module gate parked it on an error page over the build this process had
+    /// just adopted (MeshWeaver#10347). Sources that WERE here and are gone leave the record dirty; that
+    /// is a change, and it stays one. A set that is only partly here is not excused either: a path
+    /// missing for good looks the same, and a tracked partition must still compile it.</para>
+    /// </summary>
+    private static bool SourcesHaveNotLanded(NodeTypeDefinition current, string built, string live)
+        => !current.IsDirty
+           && !NodeTypeCompilationHelpers.CanJudgeAdoption(built, live, current.CurrentSourceVersions);
 
     /// <summary>
     /// Whether <paramref name="current"/> records the owner's own verdict that the bytes

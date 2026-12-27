@@ -452,6 +452,13 @@ for the live framework covers the type unless a different build under the live f
 it, a forced release asked for the live source, or the source fingerprint moved past the bytes.
 Pinned by `AnAdoptionIsCoveredByIdentityNotByVersionTest`.
 
+A live fingerprint counts as "moved" only when a source has landed (MeshWeaver#10347). A type
+activated ahead of its sources publishes the fold of an empty set, which differs from every bundle's.
+The owner's stamp and the seeder defer on it (#4208), but the ledger read it as a move, so a pod that
+was not admitted yet parked a type on an error page seconds after adopting its build. The park lifted
+only when the sources arrived. Sources that were here and are gone (the record names the ones it was
+built from) are still a move. Pinned by `AnAdoptionCoversTheTypeWhileItsSourcesHaveNotLandedTest`.
+
 Nothing about the gates changes. The bake gate, the publication gate and the untracked-module gate
 are untouched. A type that no adoption covers is still kicked, parked and judged, and a genuine
 regression still refuses readiness.
