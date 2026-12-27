@@ -760,12 +760,12 @@ public sealed class PluginBundleClient
                 .FirstOrDefault(m => string.Equals(m.Id, pluginId, StringComparison.OrdinalIgnoreCase)))
             .SelectMany(record =>
             {
-                if (record is not { InstalledFiles.Count: > 0 }
+                if (record is not { InstalledFiles: { Count: > 0 } files }
                     || !string.IsNullOrWhiteSpace(record.Module)
-                    || record.InstalledFiles.Keys.Any(file => file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)))
+                    || files.Keys.Any(file => file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)))
                     return Observable.Return(false);
 
-                var roots = InstalledRootsOf(record);
+                var roots = InstalledRootsOf(record, files.Keys);
                 return roots.Count == 0 || !roots.All(IsPlainName)
                     ? Observable.Return(false)
                     : roots.ToObservable()
@@ -789,11 +789,11 @@ public sealed class PluginBundleClient
     /// record's id or target: a node-repo package keeps the paths of its files, so a manifest whose id
     /// differs from its folder, if only in case, names a partition that holds nothing.
     /// </summary>
-    private ImmutableHashSet<string> InstalledRootsOf(PackageManifest record)
+    private ImmutableHashSet<string> InstalledRootsOf(PackageManifest record, IEnumerable<string> files)
     {
         var parsers = new FileFormatParserRegistry(
             _hub.JsonSerializerOptions, _hub.ServiceProvider.GetServices<IFileFormatParser>());
-        return record.InstalledFiles!.Keys
+        return files
             .Select(file => PackageInstaller.InstalledNodePathOf(record, file, parsers))
             .OfType<string>()
             .Select(path => path.Split('/')[0])
