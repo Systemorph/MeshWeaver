@@ -114,6 +114,22 @@ public class NodeTypeAndSettingsPagesAreTemplatesTest(ITestOutputHelper output) 
     }
 
     /// <summary>
+    /// The read-only previews of the lambda fit their content as the editor does: a fixed 280px or 400px box
+    /// scrolled a long lambda while most of the screen stayed empty (MeshWeaver#9510).
+    /// </summary>
+    [Fact]
+    public void TheConfigurationPreviews_FitTheirContent()
+    {
+        foreach (var template in new[]
+                 {
+                     NodeTypeLayoutAreas.BuildConfigurationTemplate(TypePath, "en"),
+                     NodeTypeLayoutAreas.BuildHubConfigViewTemplate(TypePath, "en"),
+                 })
+            Descendants(template).OfType<CodeEditorControl>().Should().ContainSingle()
+                .Which.Height.Should().Be("auto");
+    }
+
+    /// <summary>
     /// The Hub Configuration editor used to copy seven node fields into per-render <c>/data</c>
     /// slots and write the copies back from a Save button (the replicate-then-save shape). Every
     /// editable control must now carry the node-bound DataContext of THIS NodeType, none a

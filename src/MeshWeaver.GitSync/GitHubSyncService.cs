@@ -97,7 +97,17 @@ public sealed class GitHubSyncService
     private FileFormatParserRegistry parsers => parserRegistries.Normal;
     private FileFormatParserRegistry strictImportParsers => parserRegistries.Strict;
 
-    private static JsonSerializerOptions StrictImportOptions(JsonSerializerOptions hubOptions)
+    /// <summary>
+    /// The rule a repository import reads node files under: the hub's options with unknown members
+    /// refused. ONE definition — the import uses it, and a repository that holds node files can run the
+    /// same rule over them before a merge instead of restating it (#10197).
+    ///
+    /// <para>🚨 Whatever is tightened here must still accept everything the export writes;
+    /// <c>TheImportAcceptsWhatTheExportWritesTest</c> holds that for every registered content type.</para>
+    /// </summary>
+    /// <param name="hubOptions">The importing hub's serializer options.</param>
+    /// <returns>A new, strict copy of <paramref name="hubOptions"/>.</returns>
+    public static JsonSerializerOptions StrictImportOptions(JsonSerializerOptions hubOptions)
     {
         var strictOptions = new JsonSerializerOptions(hubOptions)
         {
@@ -317,7 +327,7 @@ public sealed class GitHubSyncService
         && e.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String
             ? v.GetString() : null;
 
-    private IObservable<RepoFile?> SerializeOne(
+    internal IObservable<RepoFile?> SerializeOne(
         MeshNode node, string partition, string[] allPaths, Action<string, LogLevel>? progress = null)
     {
         // A repo file must not carry a compile verdict: the operational members on a NodeType node
@@ -1610,7 +1620,7 @@ public sealed class GitHubSyncService
     /// allocation. These parses also run under <c>.Merge(8)</c>, so the per-file writes were
     /// concurrent on one node as well as quadratic. Same defect class as #1341 / #1172.</para>
     /// </summary>
-    private IObservable<(MeshNode? Node, bool IsRoot, string? Problem)> ParseFile(
+    internal IObservable<(MeshNode? Node, bool IsRoot, string? Problem)> ParseFile(
         RepoFile file, string spaceId, bool readmeIsNode = false)
     {
         // A generated repository README is display-only; a package manifest can instead declare
