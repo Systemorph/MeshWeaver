@@ -267,6 +267,12 @@ public static class PackageDependencyFloorGate
     public static bool IsDependencyHold(string? heldUpdate) =>
         heldUpdate is { Length: > 0 } sentence && sentence.Contains(HoldMarker, StringComparison.Ordinal);
 
+    /// <summary>Whether the hold waits for a package that is not installed here, so that somebody has to install
+    /// it. Pure.</summary>
+    /// <param name="heldUpdate">The record's hold sentence, or null.</param>
+    internal static bool IsNotInstalledHold(string? heldUpdate) =>
+        heldUpdate is { } sentence && IsDependencyHold(sentence) && sentence.Contains(NotInstalledMarker, StringComparison.Ordinal);
+
     /// <summary>
     /// Whether <paramref name="heldUpdate"/> is a dependency hold that a MET verdict of
     /// <see cref="Evaluate"/> ends (<see cref="ClearMetHold"/>): every dependency hold EXCEPT a
