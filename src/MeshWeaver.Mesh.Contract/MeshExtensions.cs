@@ -6806,15 +6806,7 @@ public static class MeshExtensions
                 {
                     changeFeed?.Publish(MeshChangeEvent.Deleted(path));
                     streamCache?.Invalidate(path);
-                    try
-                    {
-                        meshHub.GetHostedHub(new Address(path), c => c, HostedHubCreation.Never)?.Dispose();
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.LogDebug(ex,
-                            "[DeleteNode] best-effort hub disposal failed for {Path}", path);
-                    }
+                    meshHub.RetireHubAt(path, "DeleteNode", logger);
                 })
                 .Do(RecordDeleted);
 
@@ -6884,17 +6876,7 @@ public static class MeshExtensions
                             // transient after delete because the per-node hub for
                             // the transient path still held the cached node in its
                             // own data-source stream.
-                            try
-                            {
-                                var hostedHub = meshHub.GetHostedHub(new Address(path),
-                                    c => c, HostedHubCreation.Never);
-                                hostedHub?.Dispose();
-                            }
-                            catch (Exception ex)
-                            {
-                                logger.LogDebug(ex,
-                                    "[DeleteNode] best-effort hub disposal failed for {Path}", path);
-                            }
+                            meshHub.RetireHubAt(path, "DeleteNode", logger);
                         })
                         .Do(RecordDeleted);
                 }
@@ -7158,18 +7140,7 @@ public static class MeshExtensions
             {
                 changeFeed?.Publish(MeshChangeEvent.Deleted(p));
                 streamCache?.Invalidate(p);
-                try
-                {
-                    meshHub.GetHostedHub(new Address(p), c => c, HostedHubCreation.Never)?.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    // The same best-effort disposal the root branch performs: the row is
-                    // gone and its cache entry invalidated, so a hub that refuses to dispose
-                    // still re-reads storage on its next activation.
-                    logger.LogDebug(ex,
-                        "[DeleteNode] best-effort hub disposal failed for {Path}", p);
-                }
+                meshHub.RetireHubAt(p, "DeleteNode", logger);
                 removedSoFar = removedSoFar.Add(p);
                 recordDeleted(p);
             }
@@ -9163,16 +9134,43 @@ public static class MeshExtensions
         string operation)
     {
         streamCache?.Invalidate(path);
+        return meshHub.RetireHubAt(path, operation, logger, executingHub);
+    }
+
+    /// <summary>
+    /// Stops the per-node hub activated at a path whose row is gone, if there is one. Never builds one.
+    ///
+    /// <para>A failure does not undo the removal, so it is reported and not thrown: the hub that kept
+    /// running still answers from the removed node's state, and this line is the only trace of it. Hence a
+    /// Warning naming the reason. While the mesh itself is stopping every hub goes down with it, so there
+    /// it is only Debug.</para>
+    /// </summary>
+    /// <returns><c>true</c> when the hub at <paramref name="path"/> IS <paramref name="executingHub"/>. It
+    /// is left running, and the caller retires it after its reply.</returns>
+    internal static bool RetireHubAt(
+        this IMessageHub meshHub, string path, string operation, ILogger logger, IMessageHub? executingHub = null)
+        => logger.StopHubOfRemovedNode(
+            () => meshHub.GetHostedHub(new Address(path), c => c, HostedHubCreation.Never),
+            () => meshHub.IsShuttingDown, path, operation, executingHub);
+
+    /// <summary>The step behind <see cref="RetireHubAt"/>, with the hub lookup as an argument.</summary>
+    internal static bool StopHubOfRemovedNode(
+        this ILogger logger, Func<IMessageHub?> find, Func<bool> meshIsStopping, string path, string operation,
+        IMessageHub? executingHub = null)
+    {
         try
         {
-            var hosted = meshHub.GetHostedHub(new Address(path), c => c, HostedHubCreation.Never);
-            if (ReferenceEquals(hosted, executingHub))
+            var hosted = find();
+            if (hosted is not null && ReferenceEquals(hosted, executingHub))
                 return true;
             hosted?.Dispose();
         }
         catch (Exception ex)
         {
-            logger.LogDebug(ex, "[{Operation}] best-effort hub disposal failed for {Path}", operation, path);
+            logger.Log(meshIsStopping() ? LogLevel.Debug : LogLevel.Warning, ex,
+                "[{Operation}] {Path} was removed, but its hub could not be stopped and may still answer "
+                + "from the removed node ({Reason}: {Message})",
+                operation, path, ex.GetType().Name, ex.Message);
         }
         return false;
     }
