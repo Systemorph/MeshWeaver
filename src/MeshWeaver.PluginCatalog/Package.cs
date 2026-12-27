@@ -765,6 +765,15 @@ public record PackageManifest
     public DateTimeOffset? HeldSince { get; init; }
 
     /// <summary>
+    /// Which update pass stated <see cref="HeldUpdate"/>: the origin of the listing that carried the held
+    /// version. Two passes can reconcile one record; the one whose own listing is older leaves the
+    /// other's note alone (<see cref="PackageHoldAuthority"/>). Cleared with the hold; null on a hold
+    /// stated by a person's Update click or written before this field existed.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HeldFrom { get; init; }
+
+    /// <summary>
     /// The module manifest's per-file hash map as it stands AT THE CATALOG'S REF
     /// (<see cref="ModuleManifest.Files"/>) — the candidate side of the diff, where
     /// <see cref="InstalledFiles"/> is the installed side. Set by the source while listing; never
