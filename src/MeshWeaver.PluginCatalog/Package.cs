@@ -789,6 +789,17 @@ public record PackageManifest
     public ImmutableSortedDictionary<string, string>? ManifestFiles { get; init; }
 
     /// <summary>
+    /// Whether <see cref="ModuleVersion"/> was taken over the very <c>index.json</c> this listing read
+    /// <see cref="Requires"/> from. A repository raises a requirement in <c>index.json</c> before its
+    /// <c>manifest.lock</c> is settled; until then the listing carries the OLD hash with the NEW
+    /// requirements, and the two say nothing about each other. Set by the source while listing, passed on
+    /// by the registry, never written to the install record. False when it is not known — a listing from a
+    /// registry that does not state it yet included.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool HashCoversDeclarations { get; init; }
+
+    /// <summary>
     /// 🚨 Install-record only: the uninstall currently retiring this package — set and cleared ONLY by
     /// the record's own hub (<see cref="InstallRecordGate.Fold"/>), never by a writer. While it is set
     /// the owner refuses every unattended stamp (MeshWeaver.Plugins#5055).
