@@ -875,6 +875,8 @@ internal static class NodeTypeCompilationHelpers
                         var closedTypeSet = hub.ServiceProvider.IsClosedTypeSet();
                         if (closedTypeSet || PrebuiltAssemblySeeder.RequirePrebuilt(hub.ServiceProvider))
                         {
+                            if (!closedTypeSet && SettlePendingRetirement())
+                                return;
                             var reason = closedTypeSet
                                 ? ClosedTypeSet.RefusalFor(hubPath)
                                 : PrebuiltAssemblySeeder.RequiredParkReason(hubPath);
@@ -1027,6 +1029,8 @@ internal static class NodeTypeCompilationHelpers
                                         Dispatch();
                                         return;
                                     }
+                                    if (SettlePendingRetirement())
+                                        return;
                                     var declaredWithoutRecord = declaredModuleVersion is not null
                                                                 && answer.Installed == false;
                                     if (!moduleContent && !declaredWithoutRecord && unknownMembership is null)
@@ -1241,6 +1245,29 @@ internal static class NodeTypeCompilationHelpers
                             SettleAsError(
                                 $"The package '{retired.PackageId}' is retired by the registry; this type is not compiled.",
                                 formedUnderLiveInputs: true);
+                            return true;
+                        }
+
+                        // #10356 — true when the type's own package dropped it and it is kept only for its
+                        // remaining instances. No bundle will name it again, so a gate that refuses to
+                        // compile here has no delivery to wait for and no failure to report: a build it
+                        // still has keeps serving, and without one the record says it is retired.
+                        bool SettlePendingRetirement()
+                        {
+                            if (pendingNode is not { } retiring
+                                || retiring.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions, logger)
+                                    is not { PendingRetirement: { Length: > 0 } stamp })
+                                return false;
+                            var reason =
+                                $"The package no longer ships NodeType '{hubPath}'. It is kept only for its remaining "
+                                + "instances and no build of it will be delivered. Give those instances another type "
+                                + $"or delete them, and the package's next update removes it. {stamp}";
+                            logger?.LogInformation(
+                                "Compile watcher: {HubPath} is pending retirement — neither compiled nor parked. {Reason}",
+                                hubPath, reason);
+                            SettlePending(parkedDef => BuildDeliveryHold.SettleUnknownMembership(
+                                    parkedDef, HasUsableBuild(retiring, parkedDef, guards), reason)
+                                ?? ApplyGateSettle(parkedDef, reason, true, guards.ModulesHash));
                             return true;
                         }
 

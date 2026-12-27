@@ -277,6 +277,45 @@ public static class NodeTypeInstanceProbe
     }
 
     /// <summary>
+    /// Takes the <see cref="NodeTypeDefinition.PendingRetirement"/> mark off the types among
+    /// <paramref name="paths"/>: their source ships them again (MeshWeaver#10356). Best-effort like
+    /// <see cref="Hold"/>, and a node that carries no mark is not written; the answer says which paths
+    /// carry none any more, so a caller can ask again for the others.
+    /// </summary>
+    /// <param name="hub">The hub performing the import.</param>
+    /// <param name="paths">Paths once held as dropped and shipped again; those that are no NodeType are left alone.</param>
+    /// <param name="logger">Optional logger.</param>
+    /// <returns>One value when every path was asked: the paths that carry no mark now.</returns>
+    public static IObservable<IReadOnlyCollection<string>> Release(IMessageHub hub, IReadOnlyCollection<string> paths, ILogger? logger)
+    {
+        if (paths.Count == 0)
+            return Observable.Return<IReadOnlyCollection<string>>([]);
+        var accessService = hub.ServiceProvider.GetService<AccessService>();
+        var workspace = hub.GetWorkspace();
+        return paths
+            .Select(path => accessService
+                .RunAsSystem(() => workspace.GetMeshNodeStream(path)
+                    .Update(current => ImportWriteOrder.IsNodeTypeDefinition(current)
+                                       && current.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions, logger)
+                                           is { PendingRetirement.Length: > 0 } def
+                        ? current with { Content = def with { PendingRetirement = null } }
+                        : current))
+                .Take(1)
+                .Select(_ => path)
+                .Catch<string, Exception>(ex =>
+                {
+                    logger?.LogWarning(ex,
+                        "[NodeTypeInstanceProbe] could not take the retirement mark off '{NodeType}', which its "
+                        + "source ships again. The next update asks again.", path);
+                    return Observable.Empty<string>();
+                }))
+            .ToObservable()
+            .Concat()
+            .ToList()
+            .Select(released => (IReadOnlyCollection<string>)released.ToImmutableList());
+    }
+
+    /// <summary>
     /// The Warning <see cref="LogMessage"/> a caller folds into whatever activity it is already
     /// writing, plus the same text on the process logger (so it is greppable outside the mesh).
     /// <c>null</c> when nothing is held.
