@@ -46,6 +46,12 @@ public sealed record ModuleReading(string Module, string Root, string? ModuleVer
     public ImmutableList<string> Requires { get; init; } = [];
 
     /// <summary>
+    /// The version the module root declares (<c>content.version</c> of its <c>index.json</c>), or null. An
+    /// INIT property, for the same reason as <see cref="Requires"/>.
+    /// </summary>
+    public string? DeclaredVersion { get; init; }
+
+    /// <summary>
     /// The module root's floor witness (<c>mesh-floor.lock</c>, <see cref="ModuleFloorWitness"/>), or
     /// null when the tree carries none. An INIT property, for the same reason as <see cref="Requires"/>.
     /// </summary>
@@ -200,8 +206,9 @@ public static class ModuleSyncDecision
     ///
     /// <list type="bullet">
     ///   <item><description>An unmet requirement waits for its dependency: the dependency's id and the
-    ///   version this process has LOADED for it (<c>unloaded</c> when none) — a module activation, live
-    ///   or after a restart, changes it.</description></item>
+    ///   version this process has LOADED for it, or the version its package root declares here when it ships
+    ///   no module (<c>unloaded</c> when neither) — a module activation, live or after a restart, or the
+    ///   dependency's own import changes it.</description></item>
     ///   <item><description>An unverified floor waits for the stamp (a new commit) or the roll: the
     ///   running platform and the newer one this instance knows of.</description></item>
     ///   <item><description>A platform floor above the running one waits for the roll: the running
@@ -377,12 +384,22 @@ public static class ModuleSyncDecision
     /// activates a satisfying dependency has happened, the module syncs. A dependency whose loaded
     /// version is unknown (absent from <paramref name="loaded"/>), and a range this rule cannot read
     /// (<see cref="PackageRequirement.Satisfies"/> → null), are NOT judged — the module syncs as it
-    /// did before this rule existed. <see cref="ModuleSyncOutcomeKind.Unchanged"/> and an already
+    /// did before this rule existed.</para>
+    ///
+    /// <para><b>A dependency without a module</b> (MeshWeaver#9390) is judged at the version its package
+    /// root declares on this mesh, exactly as the load of a NodeType judges it: an import that skipped it
+    /// wrote types this mesh then refused to load. When the same tree carries that dependency and lands it,
+    /// the version it lands counts, not the one it replaces; a dependency that is itself declined here
+    /// stays at the version the mesh holds, so its dependents are judged again until nothing moves.</para>
+    ///
+    /// <para><see cref="ModuleSyncOutcomeKind.Unchanged"/> and an already
     /// <see cref="ModuleSyncOutcomeKind.Declined"/> outcome pass through untouched. Pure.</para>
     /// </summary>
     /// <param name="outcomes">The outcomes <see cref="Decide"/> produced.</param>
     /// <param name="incoming">The readings they were decided from.</param>
-    /// <param name="loaded">Package id → the module this process has loaded for it.</param>
+    /// <param name="loaded">Package id → the module this process has loaded for it, and for a dependency
+    /// that ships none the version its package root declares here
+    /// (<see cref="LoadedPackageModule.ContentOnly"/>).</param>
     /// <returns>The outcomes, with every unmet requirement declined.</returns>
     public static ImmutableList<ModuleSyncOutcome> DeclineUnmetRequirements(
         IReadOnlyList<ModuleSyncOutcome> outcomes,
@@ -392,39 +409,66 @@ public static class ModuleSyncDecision
         ArgumentNullException.ThrowIfNull(outcomes);
         ArgumentNullException.ThrowIfNull(incoming);
         ArgumentNullException.ThrowIfNull(loaded);
-        return outcomes.Select(outcome =>
-            {
-                if (outcome.Outcome != ModuleSyncOutcomeKind.Synced)
-                    return outcome;
-                var reading = incoming.FirstOrDefault(m =>
-                    string.Equals(m.Module, outcome.Module, StringComparison.Ordinal)
-                    && string.Equals(m.Root, outcome.Root, StringComparison.Ordinal));
-                if (reading is null)
-                    return outcome;
-                foreach (var requirement in reading.Requires)
-                {
-                    var dependency = PackageRequirement.DependencyId(requirement);
-                    if (dependency.Length == 0
-                        || !TryLoaded(loaded, dependency, out var module))
-                        continue;
-                    if (PackageRequirement.Satisfies(PackageRequirement.RangeOf(requirement), module.Version) != false)
-                        continue;
-                    return outcome with
-                    {
-                        Outcome = ModuleSyncOutcomeKind.Declined,
-                        Reason = $"module '{outcome.Module}' requires {requirement.Trim()}, but this instance "
-                                 + $"runs '{module.Module}' (package '{dependency}') at {module.Version}, "
-                                 + "which does not satisfy it — its sources are not written and its "
-                                 + "NodeTypes keep serving their last good build until a satisfying "
-                                 + $"'{dependency}' is loaded (the import after the restart that "
-                                 + "activates it syncs this module); every other module syncs "
-                                 + "(MeshWeaver#6067)",
-                        UnmetRequirement = requirement.Trim(),
-                    };
-                }
+        var judged = outcomes.ToImmutableList();
+        // Each pass can only decline more, so this ends after at most one pass per module.
+        while (true)
+        {
+            var next = judged.Select(outcome => JudgeOne(outcome, judged)).ToImmutableList();
+            if (next.SequenceEqual(judged))
+                return next;
+            judged = next;
+        }
+
+        ModuleSyncOutcome JudgeOne(ModuleSyncOutcome outcome, ImmutableList<ModuleSyncOutcome> current)
+        {
+            if (outcome.Outcome != ModuleSyncOutcomeKind.Synced || ReadingOf(outcome) is not { } reading)
                 return outcome;
-            })
-            .ToImmutableList();
+            foreach (var requirement in reading.Requires)
+            {
+                var dependency = PackageRequirement.DependencyId(requirement);
+                if (dependency.Length == 0
+                    || !TryLoaded(loaded, dependency, out var module))
+                    continue;
+                if (module.ContentOnly)
+                {
+                    var landing = current
+                        .Where(o => o.Outcome != ModuleSyncOutcomeKind.Declined
+                                    && string.Equals(o.Module, dependency, StringComparison.OrdinalIgnoreCase))
+                        .Select(ReadingOf)
+                        .FirstOrDefault(r => r is not null);
+                    var version = landing is null ? module.Version : landing.DeclaredVersion;
+                    if (version is null || ContentPackageVersions.Satisfies(requirement, version) != false)
+                        continue;
+                    return Decline(outcome, requirement,
+                        $"module '{outcome.Module}' requires {requirement.Trim()}, but this mesh holds package "
+                        + $"'{dependency}' at {version} (content only — no module), which does not satisfy it — "
+                        + "its sources are not written and its NodeTypes keep serving their last good build until "
+                        + $"a satisfying '{dependency}' is on this mesh; every other module syncs (MeshWeaver#9390)");
+                }
+                if (PackageRequirement.Satisfies(PackageRequirement.RangeOf(requirement), module.Version) != false)
+                    continue;
+                return Decline(outcome, requirement,
+                    $"module '{outcome.Module}' requires {requirement.Trim()}, but this instance "
+                    + $"runs '{module.Module}' (package '{dependency}') at {module.Version}, "
+                    + "which does not satisfy it — its sources are not written and its "
+                    + "NodeTypes keep serving their last good build until a satisfying "
+                    + $"'{dependency}' is loaded (the import after the restart that "
+                    + "activates it syncs this module); every other module syncs "
+                    + "(MeshWeaver#6067)");
+            }
+            return outcome;
+        }
+
+        ModuleReading? ReadingOf(ModuleSyncOutcome outcome) => incoming.FirstOrDefault(m =>
+            string.Equals(m.Module, outcome.Module, StringComparison.Ordinal)
+            && string.Equals(m.Root, outcome.Root, StringComparison.Ordinal));
+
+        static ModuleSyncOutcome Decline(ModuleSyncOutcome outcome, string requirement, string reason) => outcome with
+        {
+            Outcome = ModuleSyncOutcomeKind.Declined,
+            Reason = reason,
+            UnmetRequirement = requirement.Trim(),
+        };
 
         static bool TryLoaded(
             IReadOnlyDictionary<string, LoadedPackageModule> map, string id,
@@ -568,7 +612,7 @@ public static class ModuleSyncDecision
                     : root.Length > 0 ? root[(root.LastIndexOf('/') + 1)..] : "(root)";
                 var indexPath = root.Length == 0 ? "index.json" : root + "/index.json";
                 var index = byPath.GetValueOrDefault(indexPath);
-                var floor = index is { } floorJson ? ParseFloor(floorJson) : null;
+                var floor = index is { } floorJson ? ParseContentString(floorJson, "minMeshVersion") : null;
                 var witnessPath = root.Length == 0
                     ? ModuleFloorWitness.FileName
                     : root + "/" + ModuleFloorWitness.FileName;
@@ -578,6 +622,7 @@ public static class ModuleSyncDecision
                 return new ModuleReading(name, root, version, floor)
                 {
                     Requires = index is { } requiresJson ? ParseRequires(requiresJson) : [],
+                    DeclaredVersion = index is { } versionJson ? ParseContentString(versionJson, "version") : null,
                     Witness = witness,
                     TreeVersion = listingIsComplete
                         ? ModuleFloorWitness.TreeVersion(FilesUnder(all, root), f.Content)
@@ -669,7 +714,7 @@ public static class ModuleSyncDecision
         }
     }
 
-    private static string? ParseFloor(string json)
+    private static string? ParseContentString(string json, string property)
     {
         try
         {
@@ -678,10 +723,10 @@ public static class ModuleSyncDecision
             return r.ValueKind == JsonValueKind.Object
                    && r.TryGetProperty("content", out var content)
                    && content.ValueKind == JsonValueKind.Object
-                   && content.TryGetProperty("minMeshVersion", out var floor)
-                   && floor.ValueKind == JsonValueKind.String
-                   && !string.IsNullOrWhiteSpace(floor.GetString())
-                ? floor.GetString()
+                   && content.TryGetProperty(property, out var value)
+                   && value.ValueKind == JsonValueKind.String
+                   && !string.IsNullOrWhiteSpace(value.GetString())
+                ? value.GetString()
                 : null;
         }
         catch (JsonException)

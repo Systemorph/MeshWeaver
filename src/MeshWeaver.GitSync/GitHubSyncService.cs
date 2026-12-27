@@ -12,6 +12,7 @@ using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Messaging;
+using MeshWeaver.Plugin.Packaging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -819,8 +820,14 @@ public sealed class GitHubSyncService
     /// same two readers an import uses (each degrades to "nothing known" on a fault, said at
     /// Warning). Read once per trigger pass, and only when a candidate carries a recorded decline.
     /// </summary>
-    internal IObservable<Func<IEnumerable<ModuleSyncOutcome>?, string?>> DeclineConditionNow()
-        => LoadedPackageModulesNow().SelectMany(loaded => NewerPlatformNow().Select(newer =>
+    /// <param name="configs">The candidates: their recorded declines name the dependencies to read.</param>
+    internal IObservable<Func<IEnumerable<ModuleSyncOutcome>?, string?>> DeclineConditionNow(
+        IEnumerable<GitHubSyncConfig?> configs)
+        => LoadedPackageModulesNow(configs
+            .SelectMany(c => c?.ModuleOutcomes ?? [])
+            .Where(m => m.Outcome == ModuleSyncOutcomeKind.Declined)
+            .Select(m => m.UnmetRequirement)
+            .OfType<string>()).SelectMany(loaded => NewerPlatformNow().Select(newer =>
         {
             var running = PrebuiltAdoptionPolicy.RunningPlatformVersion;
             return (Func<IEnumerable<ModuleSyncOutcome>?, string?>)(outcomes =>
@@ -1130,11 +1137,19 @@ public sealed class GitHubSyncService
     /// mesh that registers no module host — and on one whose reading FAULTS, said at Warning: an
     /// import must not stop because the module host could not be read, and an empty reading judges
     /// nothing, which is exactly the behaviour before the dependency rule existed.
+    ///
+    /// <para>A dependency of <paramref name="requirements"/> with no loaded module is added at the version
+    /// its package root declares on this mesh (<see cref="LoadedPackageModule.ContentOnly"/>;
+    /// MeshWeaver#9390). A root read that faults or stays silent is treated like the module reading: said
+    /// at Warning, and that dependency is not judged. The load of a NodeType judges it again.</para>
     /// </summary>
-    private IObservable<ImmutableDictionary<string, LoadedPackageModule>> LoadedPackageModulesNow()
+    /// <param name="requirements">The requirements the caller is about to judge.</param>
+    private IObservable<ImmutableDictionary<string, LoadedPackageModule>> LoadedPackageModulesNow(
+        IEnumerable<string> requirements)
         => hub.ServiceProvider.GetService<ILoadedPackageModules>() is { } loaded
             ? loaded.Read().Take(1)
                 .DefaultIfEmpty(ImmutableDictionary<string, LoadedPackageModule>.Empty)
+                .SelectMany(modules => WithContentOnly(modules, requirements))
                 .Catch((Exception exception) =>
                 {
                     logger?.LogWarning(exception,
@@ -1143,6 +1158,34 @@ public sealed class GitHubSyncService
                     return Observable.Return(ImmutableDictionary<string, LoadedPackageModule>.Empty);
                 })
             : Observable.Return(ImmutableDictionary<string, LoadedPackageModule>.Empty);
+
+    private IObservable<ImmutableDictionary<string, LoadedPackageModule>> WithContentOnly(
+        ImmutableDictionary<string, LoadedPackageModule> modules, IEnumerable<string> requirements)
+    {
+        var unloaded = requirements
+            .Select(PackageRequirement.DependencyId)
+            .Where(id => id.Length > 0
+                         && !modules.Keys.Any(k => string.Equals(k, id, StringComparison.OrdinalIgnoreCase)))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToImmutableList();
+        return unloaded.IsEmpty
+            ? Observable.Return(modules)
+            : ContentPackageVersions.Read(hub, unloaded)
+                .Timeout(ContentReadBudget)
+                .Select(versions => modules.AddRange(versions.Select(v => KeyValuePair.Create(
+                    v.Key, new LoadedPackageModule("", v.Value) { ContentOnly = true }))))
+                .Catch((Exception exception) =>
+                {
+                    logger?.LogWarning(exception,
+                        "[ModuleSync] the package roots of {Dependencies} could not be read — requirements on "
+                        + "them are not judged here (MeshWeaver#9390)", string.Join(", ", unloaded));
+                    return Observable.Return(modules);
+                });
+    }
+
+    /// <summary>The bound on reading the dependencies' package roots: indexed reads that answer at once, so
+    /// it expires only on a resolution that went silent.</summary>
+    private static readonly TimeSpan ContentReadBudget = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// A platform NEWER than the running one that this instance knows is available
@@ -1170,12 +1213,9 @@ public sealed class GitHubSyncService
         string? baseSha = null, IReadOnlyDictionary<string, string>? heldModuleVersions = null,
         bool previouslyRetired = false)
     {
-        // 🚨 #6067 follow-up — what this process RUNS for each package, read once per import, so a
-        // package whose declared dependency floor the loaded build does not meet is declined below
-        // instead of having its sources compiled against that build.
         return repoClient.Fetch(repoUrl, commitish, subdirectory, token)
-            .SelectMany(fetched => LoadedPackageModulesNow().SelectMany(loaded => NewerPlatformNow()
-                .Select(newer => (Snapshot: fetched, Loaded: loaded, NewerPlatform: newer))))
+            .SelectMany(fetched => NewerPlatformNow()
+                .Select(newer => (Snapshot: fetched, NewerPlatform: newer)))
             .SelectMany(read =>
         {
             var snapshot = read.Snapshot;
@@ -1201,8 +1241,13 @@ public sealed class GitHubSyncService
                         ? RetireDeletedSource(spaceId, snapshot.CommitSha, subdirectory, progress)
                         : RefuseEmptySnapshot(repoUrl, snapshot, subdirectory, spaceId, progress));
             }
-            return ImportSnapshot(repoUrl, snapshot, read.Loaded, read.NewerPlatform, subdirectory, token,
-                spaceId, ignore, progress, policy, baseSha, heldModuleVersions);
+            // 🚨 #6067 follow-up — what this process RUNS for each package the tree requires, read once
+            // per import, so a package whose declared dependency floor is not met is declined below
+            // instead of having its sources compiled against that build.
+            var readings = ModuleSyncDecision.Read(snapshot.Files, snapshot.ListingIsComplete);
+            return LoadedPackageModulesNow(readings.SelectMany(r => r.Requires))
+                .SelectMany(loaded => ImportSnapshot(repoUrl, snapshot, readings, loaded, read.NewerPlatform,
+                    subdirectory, token, spaceId, ignore, progress, policy, baseSha, heldModuleVersions));
         });
     }
 
@@ -1292,7 +1337,8 @@ public sealed class GitHubSyncService
 
     /// <summary>Imports a fetched, non-empty (or subdirectory-less) snapshot — the ordinary path.</summary>
     private IObservable<(StaticRepoImportResult Result, string CommitSha, BundleHoldDecision Hold, ImmutableList<ModuleSyncOutcome> Modules)> ImportSnapshot(
-        string repoUrl, RepoSnapshot snapshot, ImmutableDictionary<string, LoadedPackageModule> loaded,
+        string repoUrl, RepoSnapshot snapshot, ImmutableList<ModuleReading> readings,
+        ImmutableDictionary<string, LoadedPackageModule> loaded,
         string? newerPlatform, string? subdirectory, string token, string spaceId, SyncIgnore ignore,
         Action<string, LogLevel>? progress, ImportConflictPolicy? policy, string? baseSha,
         IReadOnlyDictionary<string, string>? heldModuleVersions)
@@ -1306,7 +1352,6 @@ public sealed class GitHubSyncService
         // module and imports exactly as before.
         // 🚨 …and a floor nobody stamped for THESE sources is no floor on an instance that is
         // behind (ModuleSyncDecision.HoldUnverifiedFloors — memex.systemorph.com 2026-10-09).
-        var readings = ModuleSyncDecision.Read(snapshot.Files, snapshot.ListingIsComplete);
         var running = PrebuiltAdoptionPolicy.RunningPlatformVersion;
         var modules = ModuleSyncDecision.HoldUnverifiedFloors(
             ModuleSyncDecision.DeclineUnmetRequirements(
