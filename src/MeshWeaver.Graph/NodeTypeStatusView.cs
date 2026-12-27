@@ -156,7 +156,7 @@ public sealed record NodeTypeStatusView(
         {
             CompilationStatus.Pending or CompilationStatus.Compiling => L("ui.compiling"),
             CompilationStatus.Ok => L("ui.lastCompileOk"),
-            CompilationStatus.Error => L("ui.lastCompileError"),
+            CompilationStatus.Error => IsPendingRetirement(def) ? L("ui.pendingRetirement") : L("ui.lastCompileError"),
             CompilationStatus.Unavailable => L("ui.compileStateUnknown"),
             _ => ""
         };
@@ -223,7 +223,8 @@ public sealed record NodeTypeStatusView(
             && string.Equals(def.DeliveryHoldReason, def.CompilationError, StringComparison.Ordinal))
             return (Hidden, "", "");
         var reason = def.DeliveryHoldReason;
-        var headline = def.CompilationStatus == CompilationStatus.Ok
+        var headline = IsPendingRetirement(def) ? L("ui.pendingRetirement", [])
+            : def.CompilationStatus == CompilationStatus.Ok
             ? L("ui.deliveryHoldServing", [])
             : L("ui.deliveryHold", []);
         return (HoldBase, headline, L("ui.deliveryHoldBody", []) + "\n\n" + Fenced(reason));
@@ -255,8 +256,10 @@ public sealed record NodeTypeStatusView(
             // #7355 / #6195 review — a platform sentence renders in the VIEWER's language through its
             // keyed form; a Roslyn diagnostic or any unkeyed text renders verbatim.
             case CompilationStatus.Error when def.CompilationError is { Length: > 0 } compileError:
-                headline = L("ui.compileFailed", []);
-                headlineStyle = "color: var(--mw-danger-text, var(--error)); font-weight: 600;";
+                headline = L(IsPendingRetirement(def) ? "ui.pendingRetirement" : "ui.compileFailed", []);
+                headlineStyle = IsPendingRetirement(def)
+                    ? "color: var(--warning-foreground); font-weight: 600;"
+                    : "color: var(--mw-danger-text, var(--error)); font-weight: 600;";
                 detail = Fenced(KeyedTexts.Localize(compileError, def.CompilationErrorText, locale)!);
                 break;
             case CompilationStatus.Unavailable:
@@ -312,6 +315,9 @@ public sealed record NodeTypeStatusView(
         if (status == CompilationStatus.Compiling)
             return (PanelBase + "background: var(--neutral-fill-stealth-rest);",
                 L("ui.compiling", []), "font-weight: 600;", L("ui.compile", []), true);
+        if (IsPendingRetirement(def) && status is (CompilationStatus.Error or CompilationStatus.Ok))
+            return (PanelBase + warning, L("ui.pendingRetirement", []),
+                "font-weight: 600; color: var(--warning-foreground);", L("ui.recompile", []), false);
         if (status == CompilationStatus.Error)
             return (PanelBase + "background: var(--error-fill-rest); border-color: var(--error-stroke-rest);",
                 L("ui.compilationFailed", []), "font-weight: 600; color: var(--error-foreground);",
@@ -336,6 +342,10 @@ public sealed record NodeTypeStatusView(
         return (PanelBase + "background: var(--neutral-fill-stealth-rest);",
             L("ui.upToDate", []), "font-weight: 600;", L("ui.recompile", []), false);
     }
+
+    /// <summary>Whether the type's source dropped it and it is kept only for its remaining instances
+    /// (MeshWeaver#10356): the page says that, never that its code is broken.</summary>
+    private static bool IsPendingRetirement(NodeTypeDefinition? def) => def?.PendingRetirement is { Length: > 0 };
 
     private static string Fenced(string text) => $"```text\n{text}\n```";
 }

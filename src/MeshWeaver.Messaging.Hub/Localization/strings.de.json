@@ -913,6 +913,7 @@
   "ui.deliveryHold": "Auslieferung angehalten: Die letzte Freigabe hat keinen neuen Build erzeugt",
   "ui.deliveryHoldServing": "Letzter Build wird ausgeliefert — Auslieferung angehalten",
   "ui.deliveryHoldBody": "Die letzte Freigabe-Anforderung für diesen Typ wurde durch eine Auslieferungssperre beantwortet: Aus dem aktuellen Quellcode wurde kein neuer Build erzeugt. Der auf dem Typ hinterlegte Grund:",
+  "ui.pendingRetirement": "Vom Paket nicht mehr ausgeliefert, nur für die verbleibenden Instanzen behalten",
   "ui.executionRefusedIncompatible": "Der übernommene Build hat die Modulversion {0}; der aktuelle Quellcode die Modulversion {1} — ein Hauptversionswechsel, deshalb wird dieser Build nicht ausgeführt. Am Quellcode ist kein Fehler bekannt; ein Paket für diesen Plattform-Build wird erwartet.",
   "ui.closedTypeSetSummary": "Der Knotentyp „{0}“ gehört nicht zum geschlossenen Typensatz dieses Portals.",
   "ui.closedTypeSetIntro": "Dieses Portal stellt nur die Knotentypen bereit, die sein Image registriert — deshalb konnte die Seite dieses Elements nicht erstellt werden. Dies ist kein **Kompilierungs**fehler im Quellcode.",

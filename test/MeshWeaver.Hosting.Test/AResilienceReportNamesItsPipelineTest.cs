@@ -45,6 +45,19 @@ public class AResilienceReportNamesItsPipelineTest
             .Should().StartWith("Execution attempt. Source: '-standard/(unnamed)/Standard-Retry'").And.Contain("{Result}");
     }
 
+    /// <summary>The HTTP clients this repository names are all reported by name (MeshWeaver#10361).</summary>
+    [Theory]
+    [InlineData(OciRegistryClient.DefaultHttpClientName)]
+    [InlineData(InstanceRegistrationClient.HttpClientName)]
+    [InlineData(InstanceRegistrationClient.BundleHttpClientName)]
+    [InlineData(DeploymentReportService.HttpClientName)]
+    public void EveryClientOfThePluginCatalog_IsNamed(string client)
+    {
+        Logger().LogError(Event, "OnTimeout", "-standard", client, "Standard-TotalRequestTimeout", "", "");
+        collector.Pending().Should().ContainSingle().Which.Template
+            .Should().Contain($"'-standard/{client}/Standard-TotalRequestTimeout'");
+    }
+
     /// <summary>What is not shaped like a name in code stays a placeholder.</summary>
     [Theory]
     [InlineData("portal.example.com")]

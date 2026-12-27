@@ -63,7 +63,7 @@ public class UntrackedModuleContentNeverCompilesHereTest(ITestOutputHelper outpu
     private NodeTypeCompileParkRegistry Parks =>
         Mesh.ServiceProvider.GetRequiredService<NodeTypeCompileParkRegistry>();
 
-    private async Task CreateType(string path, bool adoptedBefore, bool withBuild = true)
+    private async Task CreateType(string path, bool adoptedBefore, bool withBuild = true, string? pendingRetirement = null)
     {
         var node = MeshNode.FromPath(path) with
         {
@@ -87,6 +87,7 @@ public class UntrackedModuleContentNeverCompilesHereTest(ITestOutputHelper outpu
                 // mark the gate reads.
                 AdoptedSourceFingerprint = adoptedBefore ? "bundlefingerprint0000000" : null,
                 BuildProvenance = adoptedBefore ? BuildProvenance.AdoptedVerified : BuildProvenance.Compiled,
+                PendingRetirement = pendingRetirement,
             },
         };
         // As SYSTEM, the identity the module installer writes a type under: a partition with a
@@ -226,6 +227,72 @@ public class UntrackedModuleContentNeverCompilesHereTest(ITestOutputHelper outpu
             + $"error: {authoredBuild.CompilationError}");
         authoredBuild.LatestAssemblyMvid.Should().NotBe(StaleMvid);
         Parks.IsParked(authored).Should().BeFalse();
+    }
+
+    /// <summary>MeshWeaver#10356 — a type its package dropped, kept only for its remaining instances. No
+    /// bundle will ever name it, so it is neither a missing delivery nor a failure: it is said to be
+    /// retired, without a park, an Error log or a promise that a bundle will come.</summary>
+    [Fact]
+    public async Task ATypePendingRetirement_IsSaidToBeRetired_NotParkedAsAMissingBundle()
+    {
+        const string stamp = "Retired by Pkg at 2026-12-01T00:00:00Z; held for 1 instance(s): acme/One.";
+        const string bare = "retiring/Bare";
+        const string serving = "retiring/Widget";
+        await CreateType(bare, adoptedBefore: true, withBuild: false, pendingRetirement: stamp);
+        await CreateType(serving, adoptedBefore: true, pendingRetirement: stamp);
+
+        await RequestForcedRelease(bare);
+        var nothingToServe = await Settled(bare);
+        nothingToServe.CompilationError.Should().Contain("no longer ships").And.Contain(stamp)
+            .And.NotContain("no prebuilt bundle");
+        nothingToServe.DeliveryHoldReason.Should().BeNull("it waits for no bundle");
+        Parks.IsParked(bare).Should().BeFalse();
+
+        await RequestForcedRelease(serving);
+        var held = await Mesh.GetMeshNodeStream(serving).Should().Within(TestTimeouts.CrossSilo)
+            .Match(n => n?.Content is NodeTypeDefinition { DeliveryHoldReason: not null },
+                "the request is answered", cancellationToken: TestContext.Current.CancellationToken);
+        var kept = (NodeTypeDefinition)held.Content!;
+        kept.CompilationStatus.Should().Be(CompilationStatus.Ok, "the instances keep the build they have");
+        kept.LatestAssemblyMvid.Should().Be(StaleMvid);
+        kept.DeliveryHoldReason.Should().Contain("no longer ships").And.NotContain("bundle built from its current source");
+
+        digest.Pending().Should().NotContain(s => s.Template.Contains("PARKING"));
+    }
+
+    /// <summary>The same two answers from the adopt-only gate (<c>Modules:RequirePrebuilt</c>), which sits
+    /// ahead of the untracked-module gate and refuses in every partition, a tracked one included.</summary>
+    [Fact]
+    public async Task ATypePendingRetirement_OnARequirePrebuiltMesh_IsSaidToBeRetired_NotParked()
+    {
+        const string stamp = "Retired by Pkg at 2026-12-01T00:00:00Z; held for 1 instance(s): acme/One.";
+        const string bare = "tracked/Bare";
+        const string serving = "tracked/Serving";
+        const string shipped = "tracked/Shipped";
+        await TrackPartition("tracked");
+        await CreateType(bare, adoptedBefore: true, withBuild: false, pendingRetirement: stamp);
+        await CreateType(serving, adoptedBefore: true, pendingRetirement: stamp);
+        await CreateType(shipped, adoptedBefore: true, withBuild: false);
+        Mesh.ServiceProvider.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>()[
+            PrebuiltAssemblySeeder.RequirePrebuiltConfigKey] = "true";
+
+        await RequestForcedRelease(bare);
+        (await Settled(bare)).CompilationError.Should().Contain("no longer ships").And.Contain(stamp);
+        Parks.IsParked(bare).Should().BeFalse();
+
+        await RequestForcedRelease(serving);
+        var held = await Mesh.GetMeshNodeStream(serving).Should().Within(TestTimeouts.CrossSilo)
+            .Match(n => n?.Content is NodeTypeDefinition { DeliveryHoldReason: not null },
+                "the request is answered", cancellationToken: TestContext.Current.CancellationToken);
+        var kept = (NodeTypeDefinition)held.Content!;
+        kept.CompilationStatus.Should().Be(CompilationStatus.Ok, "the instances keep the build they have");
+        kept.LatestAssemblyMvid.Should().Be(StaleMvid);
+        kept.DeliveryHoldReason.Should().Contain("no longer ships");
+
+        // CONTROL: a type the package still ships is refused by this gate, and parked.
+        await RequestForcedRelease(shipped);
+        (await Settled(shipped)).CompilationError.Should().Contain("RequirePrebuilt");
+        Parks.IsParked(shipped).Should().BeTrue("only a type pending retirement is spared the park");
     }
 }
 
