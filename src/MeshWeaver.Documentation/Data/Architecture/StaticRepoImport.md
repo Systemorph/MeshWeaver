@@ -311,17 +311,20 @@ Most sources mirror a commit or an assembly. A source whose content comes from t
 
 **What went wrong (#10332).** A roll that changed only settings gave the new replicas another model list. Each import pruned the model only the other side declared. A watcher that restores missing models answered every prune with another import, so both sides imported about ten times a second for minutes, and every prune tore down a hub that still had messages in flight.
 
-**The order.** Before it writes or prunes, the import records in `{P}/_Activity/import-declarations` what this replica declares and since when. If another **live** replica declares different content since a later moment, this one yields: outcome `SupersededByNewerReplica`, nothing written, nothing pruned.
+**The order.** Before it writes or prunes, the import records in `{P}/_Activity/import-declarations` what this replica declares, when that content was first declared, and which contributors (`IStaticRepoSource.Contributors`) it came from. Among the replicas the cluster positively knows to be running, one declaration wins: the more complete one, then the one first made later. Every other replica yields: outcome `SupersededByNewerReplica`, nothing written, nothing pruned.
+
+The moment belongs to the content, not to the process, because nothing a replica can know orders the generations of a roll: the ReplicaSet's template hash has no order, and a rollback reuses it.
 
 | Case | Result |
 |---|---|
-| Old and new replica side by side | The one that started last wins. What only it dropped is still removed. |
-| Deliberate rollback | The rolled-back replicas started last, so they win. No build number is compared. |
-| An old replica's process restarts during the roll | Same host, same content: it keeps its earlier moment and stays the older one. |
-| Failed roll, new replicas gone | Only a replica the cluster positively knows to be running counts, so the remaining ones declare again. |
+| Old and new replica side by side | The newer declaration wins. What only it dropped is still removed. |
+| An old-generation replica is restarted, moved or added during the roll | It shares its generation's earlier moment, so it is still the older one, whenever it started. |
+| Rollback | Looks the same as the row above while the replaced replicas run, so it yields, and takes over when the last of them is gone. |
+| Failed roll, new replicas gone | They no longer count; the remaining ones take over again. |
+| A contributor (a module) is absent on one replica | That replica never overrules a complete one, prunes nothing the contributor put there, and logs a Warning naming what is absent. |
 | No cluster (monolith, tests) | No second replica, so no order and no record. |
 
-A record that cannot be read or written never stops an import; it warns and imports without an order. A replica from before this rule does not know it, so the first roll that brings the rule in is still unordered on the old side.
+🚨 Whoever registers such a source imports it again when the cluster's membership changes (`IClusterMembershipFeed`); without that, a replica that yielded would wait for its next start. A record that cannot be read or written never stops an import; it warns and imports without an order. A replica from before this rule does not know it, so the first roll that brings the rule in is still unordered on the old side.
 
 ## Returning to a previously imported source
 

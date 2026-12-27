@@ -42,14 +42,26 @@ public interface IStaticRepoSource
     /// <summary>
     /// Whether this source's content depends on the RUNNING REPLICA — its settings or the modules it
     /// loaded — rather than on a commit every replica reads alike. Two replicas of one deployment then
-    /// declare different content while a roll runs, and the import orders them: the replica that
-    /// started last wins, and an older one writes and prunes nothing while it is running
-    /// (MeshWeaver#10332, policy <c>declared-not-derived</c>).
+    /// declare different content while a roll runs, and the import lets exactly one of the running ones
+    /// win: the more complete declaration, then the one first made later. The others write and prune
+    /// nothing (MeshWeaver#10332, policy <c>declared-not-derived</c>).
+    ///
+    /// <para>Whoever registers such a source also imports it again when the cluster's membership
+    /// changes (<c>IClusterMembershipFeed</c>): a replica that yielded takes over once the replicas
+    /// that overruled it are gone, which is how a rollback and a failed roll settle.</para>
     ///
     /// <para>Defaults to <c>false</c>. Leave it so for a source that mirrors a repository: which
     /// replica happens to import a commit says nothing about how new the commit is.</para>
     /// </summary>
     bool DeclaredByReplica => false;
+
+    /// <summary>
+    /// For a source that is <see cref="DeclaredByReplica"/>: what contributed to its content on this
+    /// replica, one stable name each (a provider, a module). A replica on which one of them has not
+    /// registered declares less without having dropped anything; naming them is what lets the import
+    /// see that, warn about it, and never let the smaller declaration overrule the complete one.
+    /// </summary>
+    IReadOnlyCollection<string> Contributors => [];
 
     /// <summary>
     /// Whether the import must ASSERT this source's catalog reached the cross-schema search index

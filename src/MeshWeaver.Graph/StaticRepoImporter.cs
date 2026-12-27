@@ -26,8 +26,8 @@ namespace MeshWeaver.Graph;
 public sealed record StaticRepoImportResult(string Partition, string Fingerprint, string Outcome, int Count = 0, int Preserved = 0)
 {
     /// <summary>
-    /// The <see cref="Outcome"/> of an import that yielded: a live replica started later declares
-    /// different content for the partition (<see cref="IStaticRepoSource.DeclaredByReplica"/>), so
+    /// The <see cref="Outcome"/> of an import that yielded: a running replica declares newer or more
+    /// complete content for the partition (<see cref="IStaticRepoSource.DeclaredByReplica"/>), so
     /// this one wrote nothing and pruned nothing (MeshWeaver#10332).
     /// </summary>
     public const string SupersededOutcome = "SupersededByNewerReplica";
@@ -1207,7 +1207,7 @@ public static class StaticRepoImporter
         IMessageHub hub, IStaticRepoSource source, ILogger? logger = null,
         PartitionSyncMode? syncModeOverride = null, ImportConflictPolicy? policy = null,
         IReadOnlySet<string>? changedNodePaths = null) =>
-        ImportAs(ImportingReplica.Of(hub), hub, source, logger, syncModeOverride, policy, changedNodePaths);
+        ImportAs(hub.GetImportingReplica(), hub, source, logger, syncModeOverride, policy, changedNodePaths);
 
     /// <summary>The import as a named replica — the seam a test uses to run two of them in one mesh.</summary>
     internal static IObservable<StaticRepoImportResult> ImportAs(
@@ -1264,21 +1264,20 @@ public static class StaticRepoImporter
         // and be misreported as "AlreadyRunning". EnsurePartitionProvisioned is reactive + pooled +
         // promise-cached, so Run's later re-provision of the touched partitions is a no-op.
         return ProvisionPartitions(hub, [source.Partition])
-            // 🚨 #10332 — before anything is written or pruned: does a newer live replica declare
-            // different content for this partition? Then this replica yields. See ImportDeclarationOrder.
+            // 🚨 #10332 — before anything is written or pruned: does a running replica's declaration
+            // overrule this one? Then this replica yields. See ImportDeclarations.
             .SelectMany(_ => replica is not null && source.DeclaredByReplica
-                ? ImportDeclarationOrder.NewerThanThisReplica(
-                    hub, source.Partition, fingerprint, replica, node => Upsert(hub, node), logger)
+                ? hub.DeclareImport(source, fingerprint, replica, node => Upsert(hub, node), logger)
                 : Observable.Return<ReplicaDeclaration?>(null))
-            .SelectMany(newer =>
+            .SelectMany(overruling =>
             {
-                if (newer is null)
+                if (overruling is null)
                     return EvaluateSource();
                 logger?.LogInformation(
-                    "[StaticRepoImport] {Partition}: a replica started later declares different content "
-                    + "({Newer}, since {Since:u}); this replica's {Fingerprint} is older and was not "
-                    + "imported: nothing written, nothing pruned.",
-                    source.Partition, newer.Fingerprint, newer.Since, fingerprint);
+                    "[StaticRepoImport] {Partition}: a running replica declares newer or more complete "
+                    + "content ({Overruling}, first declared {Since:u}); this replica's {Fingerprint} was "
+                    + "not imported: nothing written, nothing pruned.",
+                    source.Partition, overruling.Fingerprint, overruling.Since, fingerprint);
                 return Observable.Return(new StaticRepoImportResult(
                     source.Partition, fingerprint, StaticRepoImportResult.SupersededOutcome));
             });
