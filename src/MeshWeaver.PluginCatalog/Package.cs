@@ -616,6 +616,18 @@ public record PackageManifest
     public ImmutableSortedSet<string>? PendingParserFiles { get; init; }
 
     /// <summary>
+    /// 🚨 The node paths the package no longer ships that are STILL in the mesh (MeshWeaver#10356): a
+    /// NodeType kept because it still has instances, with its own sources, or a node whose delete
+    /// failed. <see cref="InstalledFiles"/> cannot say so: it becomes the new version's list with every
+    /// install, so a later comparison no longer sees them as dropped. Every install asks for these again,
+    /// and a path leaves the set when its node is gone, is claimed by a user, or ships
+    /// again and its type carries no retirement mark any more.
+    /// <c>null</c> when nothing is pending. A list, not a set: a set read from JSON compares by culture and
+    /// would merge two paths that differ only in how an accent is written (MeshWeaver#10363).
+    /// </summary>
+    public ImmutableList<string>? PendingRemovals { get; init; }
+
+    /// <summary>
     /// Opt IN to unattended updates for this installed package: when the source repo's CI goes
     /// green and this module's content hash actually moved, install the delta without waiting for
     /// a human to click Update. Unset — the platform default — the record stays on the reminder
@@ -787,6 +799,17 @@ public record PackageManifest
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ImmutableSortedDictionary<string, string>? ManifestFiles { get; init; }
+
+    /// <summary>
+    /// Whether <see cref="ModuleVersion"/> was taken over the very <c>index.json</c> this listing read
+    /// <see cref="Requires"/> from. A repository raises a requirement in <c>index.json</c> before its
+    /// <c>manifest.lock</c> is settled; until then the listing carries the OLD hash with the NEW
+    /// requirements, and the two say nothing about each other. Set by the source while listing, passed on
+    /// by the registry, never written to the install record. False when it is not known — a listing from a
+    /// registry that does not state it yet included.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool HashCoversDeclarations { get; init; }
 
     /// <summary>
     /// 🚨 Install-record only: the uninstall currently retiring this package — set and cleared ONLY by

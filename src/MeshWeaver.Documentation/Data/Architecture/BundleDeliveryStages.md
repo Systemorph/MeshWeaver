@@ -209,6 +209,15 @@ Five properties keep the lane honest:
 Pinned by `HeldNodeTypeBundleRetryTest` and
 `RegistryUpdateReconcilerTest.ABroadcastForAModulelessPackage_RetriesItsHeldNodeTypes`.
 
+**A type parked with nothing to serve waits in the same lane** (2026-12-27, #10356). A type is held only
+while it still has a build to serve. Without one, for example when it never ran on this framework identity,
+the gate parks it at `Error`. That park carried no `deliveryHoldReason`, so the lane did not see it, and the
+error page stayed after the bundle had arrived: until a source change, a release request or a restart. A park
+that a bundle can end now writes its reason there too, so the next pass that finds the bundle adopts it. The
+process's own park entry goes when the type's owner sees the record `Ok` with a usable build, also when
+another replica ran the adoption. A refusal by a closed type set or a retired package writes no such reason: no
+bundle ends it. Pinned by `AParkedTypeIsServedWhenItsBundleLandsTest`.
+
 **A miss another replica resolved is asked about once more** (2026-12-26, #9874). The NodeType
 records are shared by every replica, but `bundle_adoption` reports a ledger that belongs to one
 process. When one replica adopts a bundle, the hold lifts for all of them, so the others had no held

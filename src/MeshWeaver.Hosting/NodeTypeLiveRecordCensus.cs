@@ -108,6 +108,8 @@ public sealed record NodeTypeLiveRecordCensus(
     /// re-asked: a hold lifted only on a source change or a release request, and nothing issued
     /// one. Measured on an enterprise client's test instance on 2026-10-18: a type stayed held for
     /// its whole process life after the bake landed at the registry 48 minutes after its source.
+    /// A type parked at Error with nothing to serve is in the set as well when a bundle can end the
+    /// park (MeshWeaver#10356).
     /// Sorted and ordinal. It carries paths, not titles, and it never reaches <c>/health</c>.
     /// </summary>
     public ImmutableArray<string> AwaitingBundle { get; init; } = ImmutableArray<string>.Empty;
@@ -185,7 +187,9 @@ public sealed record NodeTypeLiveRecordCensus(
                 untyped++;
                 continue;
             }
-            if (!string.IsNullOrWhiteSpace(definition.DeliveryHoldReason) && !string.IsNullOrEmpty(path))
+            // A type its package dropped (#10356) waits for no bundle: none will name it again.
+            if (!string.IsNullOrWhiteSpace(definition.DeliveryHoldReason) && !string.IsNullOrEmpty(path)
+                && string.IsNullOrEmpty(definition.PendingRetirement))
                 awaiting.Add(path);
             // Memex#668 — a build the source moved past that still has coordinates is SERVING —
             // but only if THIS replica may load it. A record keyed to another framework serves

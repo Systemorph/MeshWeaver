@@ -96,6 +96,19 @@ has instances:
   trigger to skip, and every later sync asks the instance question again. **Once the instances are
   retyped or deleted, the next sync prunes the type** — a retirement is a wait, never a veto. A type
   with no instances is pruned on the first pass, as it always was.
+- **A package update remembers what it could not remove** (2026-12-27, #10356). It finds dropped files by
+  comparing two file lists, and the install record then takes the new list. A type held once, or a node whose
+  delete failed, was therefore never asked about again and stayed for good. The record now names those paths in
+  `pendingRemovals`, every later update of the package asks for them again, and a path leaves the list when its
+  node is gone, is claimed by a user, or ships again and its stamp is off.
+  A claimed type is the user's: no update removes it, so it is not stamped, and a stamp from before the claim
+  comes off (#10363). An update that cannot read its record leaves the listed paths listed. A type held before this
+  change is not on the list, so a leftover from then still needs the runbook below. Pinned by
+  `ADroppedTypeStaysListedUntilItIsGoneTest`.
+- **A stamped type is not parked for a missing bundle.** Where the mesh may not compile it (a partition that
+  tracks no source, `Modules:RequirePrebuilt`), no bundle will ever name it again. It keeps the build it has.
+  Without one the record is `Error` with a text that says the package no longer ships it, with no park, no
+  Error log and no wait for a bundle, and the type's page says so instead of "compile failed".
 - The bake gate reads a compile failure on a stamped type as `Retired` and a failure against a node
   that no longer exists as `Removed` — both content verdicts that never hold a rollout. See
   [Dangling NodeTypes](../DanglingNodeTypes) → *The bake gate: a retirement is not a regression*.

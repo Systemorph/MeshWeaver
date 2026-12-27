@@ -88,7 +88,9 @@ every instance leaves, not a second inventory.
   These are identifiers fixed in code: the instance is the name the HTTP client was registered under. A value
   is accepted only as letters, digits, `-` and `_`, starting with a letter, at most 80 long; a host, an
   address, a path, an e-mail, a GUID or a sentence stays a placeholder (`ResilienceReport`). 🚨 So never build an HTTP
-  client's name from data: a bare word passes that shape. The operation key and the result are never read.
+  client's name from data: a bare word passes that shape. And never put a dot in one: a dotted name has the
+  shape of a host and is withheld, so a report reads `-standard/{PipelineInstance}/…` and names nobody
+  (MeshWeaver#10361). The operation key and the result are never read.
   Each pipeline and strategy is a signature of its own, and a signature filed before this change goes silent
   when the instance updates, whether or not anything was fixed.
 - **A refused compile names its cause and a digest of the package, and nothing else of itself.** When the
@@ -108,6 +110,9 @@ every instance leaves, not a second inventory.
   | `membership-unknown-bundle-search-timed-out`, `membership-unknown-bundle-search-faulted` | The same, because the search did not finish. |
   | `prebuilt-required`, `closed-type-set` | The instance is configured to run prebuilt builds only, or no types from the database at all. |
 
+  `no-bundle-for-this-build` ends by itself when the bundle arrives, and it is still an Error: until then the type
+  has nothing to serve and its pages show an error, and a bundle that never comes looks the same at first. It does
+  not open an issue each time, because later reports of an open signature update the one submission.
   A declined bundle (`bundle-declined`) is a Warning, so it is not reported. The digest is the first eight hex digits of the SHA-256 of
   the package id in lower case: `printf %s feedback | shasum -a 256 | cut -c1-8`. Run it over the package list to
   find the package. Each package and cause is a signature of its own, not each type, so a boot that parks fifty
@@ -235,7 +240,8 @@ and the bug pool's mode — triage classifies regardless; fixing stays off unles
 
 **Dedupe on the registry.** A signature the instance reports again — a flapping error — does not
 file a second submission: while the earlier one is still open (`New`/`Triaged`) the registry UPDATES
-it (count, last seen, the version it was last seen on); only once it was `Resolved` or `WontFix` does
+it (count, last seen, the version it was last seen on). The count is the LARGEST any one process reported, so
+an unchanged number over several starts does not say that each start produced that many. Only once it was `Resolved` or `WontFix` does
 a recurrence file anew, with a timestamp suffix, because a defect that came back after a fix IS a new
 finding. The same signature from two instances is two submissions: the instance is part of the
 identity, and "the same error on three instances" is what triage should see.

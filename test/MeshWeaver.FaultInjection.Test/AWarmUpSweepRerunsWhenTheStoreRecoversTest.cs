@@ -58,6 +58,9 @@ public class AWarmUpSweepRerunsWhenTheStoreRecoversTest(ITestOutputHelper output
     /// <summary>How long the negative arms watch for a recovery that must not come.</summary>
     private static readonly TimeSpan StaysFaultedWindow = TimeSpan.FromSeconds(5);
 
+    /// <summary>The <c>PreWarm:DynamicTypes</c> switch of this boot: the compile sweep, or adoption only.</summary>
+    protected virtual string CompileSweep => "true";
+
     private readonly RefusingCatalog catalog = new();
 
     private FaultInjectingStorageAdapter Storage => Mesh.ServiceProvider.GetRequiredService<FaultInjectingStorageAdapter>();
@@ -85,7 +88,7 @@ public class AWarmUpSweepRerunsWhenTheStoreRecoversTest(ITestOutputHelper output
                         configuration.AddConfiguration(host);
                     return configuration.AddInMemoryCollection(
                         System.Collections.Immutable.ImmutableDictionary<string, string?>.Empty
-                            .Add(DynamicTypePreWarmerHostedService.EnabledConfigKey, "true")).Build();
+                            .Add(DynamicTypePreWarmerHostedService.EnabledConfigKey, CompileSweep)).Build();
                 });
             });
 
@@ -98,11 +101,23 @@ public class AWarmUpSweepRerunsWhenTheStoreRecoversTest(ITestOutputHelper output
                 + "cannot layer onto it.");
 
     [HubFact]
-    public async Task ATransientStoreRefusal_FaultsTheSweep_AndTheStoresRecovery_ReRunsIt_OnTheSamePod()
+    public Task ATransientStoreRefusal_FaultsTheSweep_AndTheStoresRecovery_ReRunsIt_OnTheSamePod()
+        => FaultsThenReRunsOnTheSamePod(Refused);
+
+    /// <summary>
+    /// MeshWeaver#10368: the server cancelled the catalog read although the reader neither cancelled it
+    /// nor ran out of time (SQLSTATE 57014, "due to user request"). It says nothing about the statement
+    /// or the NodeTypes, so the reading is taken again instead of being lost until the next restart.
+    /// </summary>
+    [HubFact]
+    public Task AStatementTheServerCancelledUnrequested_IsReRun_OnTheSamePod()
+        => FaultsThenReRunsOnTheSamePod(static () => new UnrequestedCancelException());
+
+    private async Task FaultsThenReRunsOnTheSamePod(Func<Exception> fault)
     {
         var ct = TestContext.Current.CancellationToken;
         var gate = Gate;
-        catalog.Refuse(Refused);
+        catalog.Refuse(fault);
         using var lifetime = new StartedLifetime();
         using var service = new DynamicTypePreWarmerHostedService(
             Mesh.ServiceProvider, lifetime, Mesh.ServiceProvider.GetRequiredService<ILogger<DynamicTypePreWarmerHostedService>>());
@@ -220,6 +235,12 @@ public class AWarmUpSweepRerunsWhenTheStoreRecoversTest(ITestOutputHelper output
         public override bool IsTransient => true;
     }
 
+    /// <summary>The driver's bare server error for a cancellation the reader did not ask for.</summary>
+    private sealed class UnrequestedCancelException() : DbException("57014: canceling statement due to user request")
+    {
+        public override string? SqlState => "57014";
+    }
+
     /// <summary>The host's lifetime, started by the test (ApplicationStarted is the sweep's kick).</summary>
     private sealed class StartedLifetime : IHostApplicationLifetime, IDisposable
     {
@@ -293,4 +314,17 @@ public class AWarmUpSweepRerunsWhenTheStoreRecoversTest(ITestOutputHelper output
         public IObservable<T?> Select<T>(string path, string property, JsonSerializerOptions options)
             => Observable.Return<T?>(default);
     }
+}
+
+/// <summary>
+/// The same contract on the DEFAULT boot, which compiles nothing and only measures what the prebuilt
+/// bundles covered (<c>PreWarm:DynamicTypes</c> off). Its one catalog read had no re-run at all, so any
+/// transient store fault lost the measurement, and an armed gate's readiness, until a restart
+/// (MeshWeaver#10368).
+/// </summary>
+public class AnAdoptOnlyBootMeasuresAgainWhenTheStoreRecoversTest(ITestOutputHelper output)
+    : AWarmUpSweepRerunsWhenTheStoreRecoversTest(output)
+{
+    /// <inheritdoc />
+    protected override string CompileSweep => "false";
 }

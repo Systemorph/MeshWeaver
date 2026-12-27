@@ -542,11 +542,93 @@ public sealed class DynamicTypePreWarmerHostedService(
                 .SelectMany(_ => SeedBundles())
                 .Take(1));
 
+        // 🚨 #7066 — A SWEEP THAT FAULTED ON A TRANSIENT STORE FAULT IS RE-RUN ON THIS POD once the
+        // store is reachable again. It used to run exactly once: on 2026-10-22 a ~40 s database
+        // restart refused the sweep's Admin/Build write, the gate recorded Faulted, nothing ran the
+        // sweep again, and the pod refused readiness for 74 minutes after the database was back —
+        // until it was replaced. Under the readiness-only policy nothing restarts a refused pod, so
+        // the log's "a restart re-runs the sweep" described no recovery path at all.
+        //
+        // The re-run is triggered by the platform's one "the store answers again" evidence
+        // (StoreReachability: the change feed reconnected, or the store announced a commit) or, for the
+        // first few re-runs, a bounded backoff racing it; see StoreRecoveryRerun for why the evidence
+        // alone is not enough. Only a fault typed as
+        // transient is re-run; a compile error or a query defect still ends the sweep below, named.
+        //
+        // MeshWeaver#10368 — the same holds for the DEFAULT boot, which compiles nothing and only measures
+        // what the bundles covered: its one catalog read had no re-run, so a passing store fault lost the
+        // measurement (and an armed gate's readiness) until the next restart. Both boots use this.
+        // An UNARMED adopt-only host's gate is left untouched, as everywhere on that path.
+        var measuredGate = sweepEnabled || gate is { GatesReadiness: true } ? gate : null;
+        var reading = sweepEnabled ? "warm-up sweep" : "prebuilt-bundle adoption reading";
+        var rerunPolicy = services.GetService<StoreRecoveryRerunPolicy>() ?? StoreRecoveryRerunPolicy.Default;
+
+        void BeginRerun(int rerun)
+        {
+            // The summary describes the attempt that FINISHED, not the sum of every attempt.
+            Interlocked.Exchange(ref compiled, 0);
+            Interlocked.Exchange(ref alreadyBaked, 0);
+            Interlocked.Exchange(ref errored, 0);
+            Interlocked.Exchange(ref timedOut, 0);
+            Interlocked.Exchange(ref skipped, 0);
+            Interlocked.Exchange(ref faulted, 0);
+            Interlocked.Exchange(ref contentBroken, 0);
+            lock (slowestLock)
+                slowest.Clear();
+
+            measuredGate?.MarkRerunning(
+                $"re-running the {reading} (re-run {rerun}) after a transient store fault — "
+                + "the store is reachable again");
+            admission?.Reconsider();
+            // The first offer was discarded when the fault refused the pod, and its read of the
+            // witness may have met the same refusal (a failed read counts as "not served").
+            OfferServedWitness();
+            logger.LogInformation(
+                "DynamicTypePreWarmer: RE-RUNNING the {Reading} (re-run {Rerun}) — the previous "
+                + "attempt faulted on a transient store fault and the store is reachable again, so this "
+                + "pod measures its NodeTypes now instead of waiting to be replaced (#7066)",
+                reading, rerun);
+        }
+
+        void OnTransientFault(StoreRecoveryRerunScheduled scheduled)
+        {
+            // Recorded honestly FIRST: the attempt faulted and verified nothing, so the gate says
+            // Faulted (a served image or AllowUnprovenBake is still relaxed by it, exactly as before)
+            // — and the detail names the pending re-run, so /health never reads it as final.
+            measuredGate?.MarkFaulted(
+                $"the {reading} faulted on a TRANSIENT store fault ({scheduled.Fault.GetType().Name}) — "
+                + $"NOT final: it re-runs on this pod {scheduled.Trigger}");
+            admission?.Reconsider();
+            logger.LogWarning(scheduled.Fault,
+                "DynamicTypePreWarmer: the {Reading} FAULTED on a TRANSIENT store fault, so this pod "
+                + "has not verified its NodeTypes on this image yet{Readiness}. This is NOT final: the "
+                + "reading re-runs on this pod {Trigger} (#7066)",
+                reading,
+                gate is { GatesReadiness: true, ReadinessGranted: false }
+                    ? " and refuses readiness until a re-run passes"
+                    : string.Empty,
+                scheduled.Trigger);
+            census?.RecordSettlement("faulted");
+            // The bake barrier (#1114) is held while a TIMED re-run is pending — the re-run is about to
+            // saturate the compile queue again, which is exactly what the boot flows behind the barrier
+            // must not race — and released once only the store's signal can trigger one, so a store
+            // that stays away cannot hold those flows for ever. MarkSettled is first-wins.
+            if (scheduled.Backoff is null)
+                bake?.MarkSettled(PreWarmSettlement.Faulted);
+        }
+
         if (!sweepEnabled)
         {
             // The default path for every deployment: adopt, say what that covered, compile nothing.
             _warmSubscription = seeded
-                .SelectMany(_ => DynamicTypePreWarmer.ProbeDynamicTypes(mesh, logger))
+                .SelectMany(_ => StoreRecoveryRerun.RerunOnStoreRecovery(
+                    rerun => SweepAttempt(
+                        rerun, BeginRerun, SeedBundles,
+                        () => DynamicTypePreWarmer.ProbeDynamicTypes(mesh, logger)),
+                    StoreRecoveryRerun.EvidenceFor(mesh.ServiceProvider.GetService<IMeshInvalidationFeed>()),
+                    rerunPolicy,
+                    System.Reactive.Concurrency.Scheduler.Default,
+                    OnTransientFault))
                 .Subscribe(
                     report =>
                     {
@@ -595,73 +677,6 @@ public sealed class DynamicTypePreWarmerHostedService(
                         bake?.MarkSettled(PreWarmSettlement.NotApplicable);
                     });
             return;
-        }
-
-        // 🚨 #7066 — A SWEEP THAT FAULTED ON A TRANSIENT STORE FAULT IS RE-RUN ON THIS POD once the
-        // store is reachable again. It used to run exactly once: on 2026-10-22 a ~40 s database
-        // restart refused the sweep's Admin/Build write, the gate recorded Faulted, nothing ran the
-        // sweep again, and the pod refused readiness for 74 minutes after the database was back —
-        // until it was replaced. Under the readiness-only policy nothing restarts a refused pod, so
-        // the log's "a restart re-runs the sweep" described no recovery path at all.
-        //
-        // The re-run is triggered by the platform's one "the store answers again" evidence
-        // (StoreReachability: the change feed reconnected, or the store announced a commit) or, for the
-        // first few re-runs, a bounded backoff racing it; see StoreRecoveryRerun for why the evidence
-        // alone is not enough. Only a fault typed as
-        // transient is re-run; a compile error or a query defect still ends the sweep below, named.
-        var rerunPolicy = services.GetService<StoreRecoveryRerunPolicy>() ?? StoreRecoveryRerunPolicy.Default;
-
-        void BeginRerun(int rerun)
-        {
-            // The summary describes the attempt that FINISHED, not the sum of every attempt.
-            Interlocked.Exchange(ref compiled, 0);
-            Interlocked.Exchange(ref alreadyBaked, 0);
-            Interlocked.Exchange(ref errored, 0);
-            Interlocked.Exchange(ref timedOut, 0);
-            Interlocked.Exchange(ref skipped, 0);
-            Interlocked.Exchange(ref faulted, 0);
-            Interlocked.Exchange(ref contentBroken, 0);
-            lock (slowestLock)
-                slowest.Clear();
-
-            gate?.MarkRerunning(
-                $"re-running the NodeType sweep (re-run {rerun}) after a transient store fault — "
-                + "the store is reachable again");
-            admission?.Reconsider();
-            // The first offer was discarded when the fault refused the pod, and its read of the
-            // witness may have met the same refusal (a failed read counts as "not served").
-            OfferServedWitness();
-            logger.LogInformation(
-                "DynamicTypePreWarmer: RE-RUNNING the warm-up sweep (re-run {Rerun}) — the previous "
-                + "attempt faulted on a transient store fault and the store is reachable again, so this "
-                + "pod measures its NodeTypes now instead of waiting to be replaced (#7066)",
-                rerun);
-        }
-
-        void OnTransientFault(StoreRecoveryRerunScheduled scheduled)
-        {
-            // Recorded honestly FIRST: the attempt faulted and verified nothing, so the gate says
-            // Faulted (a served image or AllowUnprovenBake is still relaxed by it, exactly as before)
-            // — and the detail names the pending re-run, so /health never reads it as final.
-            gate?.MarkFaulted(
-                $"the warm-up stream faulted on a TRANSIENT store fault ({scheduled.Fault.GetType().Name}) — "
-                + $"NOT final: the sweep re-runs on this pod {scheduled.Trigger}");
-            admission?.Reconsider();
-            logger.LogWarning(scheduled.Fault,
-                "DynamicTypePreWarmer: the warm-up sweep FAULTED on a TRANSIENT store fault, so this pod "
-                + "has not verified its NodeTypes on this image yet{Readiness}. This is NOT final: the "
-                + "sweep re-runs on this pod {Trigger} (#7066)",
-                gate is { GatesReadiness: true, ReadinessGranted: false }
-                    ? " and refuses readiness until a re-run passes"
-                    : string.Empty,
-                scheduled.Trigger);
-            census?.RecordSettlement("faulted");
-            // The bake barrier (#1114) is held while a TIMED re-run is pending — the re-run is about to
-            // saturate the compile queue again, which is exactly what the boot flows behind the barrier
-            // must not race — and released once only the store's signal can trigger one, so a store
-            // that stays away cannot hold those flows for ever. MarkSettled is first-wins.
-            if (scheduled.Backoff is null)
-                bake?.MarkSettled(PreWarmSettlement.Faulted);
         }
 
         _warmSubscription = seeded

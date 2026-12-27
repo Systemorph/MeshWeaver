@@ -178,6 +178,9 @@ public static class PluginCatalogConfigurationExtensions
                 // Resolves the effective registry token: configured token, else the stored
                 // auto-registration credential (decrypted), else empty.
                 .AddSingleton<RegistryTokenResolver>()
+                // Signs this installation in to an instance it is registered with, as the service
+                // identity linked to it there (Doc/Architecture/InstanceIdentity).
+                .AddSingleton<MeshWeaver.Mesh.Security.IInstanceSignIn, InstanceSignIn>()
                 // The same signature on the console line, for a log reader (Telemetry:ErrorReports:PrintSignature,
                 // off by default).
                 .AddErrorSignatureToConsole()

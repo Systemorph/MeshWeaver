@@ -179,6 +179,8 @@ public sealed class PostCommitFlushRegistry
     /// already stored is an overtaken write and is not noted.</param>
     public void NoteRefused(string? path, long version = long.MaxValue)
     {
+        // Only a CONFIRMED mark proves the refusal was overtaken. While a claim is pending the store's state
+        // is unknown, so the refusal is noted; the next write the store takes clears it.
         if (string.IsNullOrEmpty(path)
             || (highWater.TryGetValue(path, out var entry) && entry.Pending is null && entry.Version >= version))
             return;
