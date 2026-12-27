@@ -2372,7 +2372,7 @@ public class MessageService : IMessageService
             logger.LogTrace(
                 "MESSAGE_FLOW: ROUTING_TO_LOCAL_EXECUTION | {MessageType} | Hub: {Address} | MessageId: {MessageId}",
                 name, Address, delivery.Id);
-            return deliveryPipeline.Invoke(delivery, cancellationToken);
+            return RunPipeline(delivery, cancellationToken);
         }
 
         // 🚨 NOT on target — and the routing above may have FAILED the delivery. This used to
@@ -2383,6 +2383,29 @@ public class MessageService : IMessageService
         // owes any more. The on-target branch has always reported its Failed deliveries (above);
         // this makes the routing branch keep the same promise.
         return Observable.Return(ReportRoutingFailure(delivery, fate));
+    }
+
+    /// <summary>
+    /// Runs the delivery pipeline on this turn and answers the sender when a STEP of it faults. A
+    /// handler's fault never gets here (<c>ExecuteOnTarget</c> answers it); a step's went to the pump,
+    /// which can only log it, so the sender waited out its whole request budget.
+    /// </summary>
+    private IObservable<IMessageDelivery> RunPipeline(IMessageDelivery delivery, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return deliveryPipeline.Invoke(delivery, cancellationToken).Catch((Exception ex) => Answered(ex));
+        }
+        catch (Exception ex)
+        {
+            return Answered(ex);
+        }
+
+        IObservable<IMessageDelivery> Answered(Exception fault)
+        {
+            hub.AnswerPipelineFault(delivery, fault, logger);
+            return Observable.Return(delivery);
+        }
     }
 
     /// <summary>
@@ -2711,7 +2734,7 @@ public class MessageService : IMessageService
 
         if (isOnTarget)
         {
-            return deliveryPipeline.Invoke(delivery, cancellationToken);
+            return RunPipeline(delivery, cancellationToken);
         }
 
         // Same contract as NotifyAsync's routing tail — a gate-deferred message that fails routing
