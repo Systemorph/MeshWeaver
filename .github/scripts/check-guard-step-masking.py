@@ -90,6 +90,7 @@ SUBJECTS: dict[str, dict[str, tuple[str, ...]]] = {
             "uses:Systemorph/MeshWeaver/.github/actions/core-file",
             "uses:actions/checkout",
             "Full history and tags, quietly",
+            "Merge the head onto the named base tip",
             "uses:actions/setup-python",
             READINESS_STEP,
         ),
@@ -260,6 +261,8 @@ _PREFIX = (
     "      - uses: Systemorph/MeshWeaver/.github/actions/core-file@main\n"
     "      - uses: actions/checkout@v7\n"
     "      - name: Full history and tags, quietly\n"
+    "        run: echo\n"
+    "      - name: Merge the head onto the named base tip\n"
     "        run: echo\n"
     "      - uses: actions/setup-python@v7\n"
 ) + _READY
