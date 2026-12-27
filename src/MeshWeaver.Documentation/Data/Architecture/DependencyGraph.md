@@ -73,6 +73,12 @@ read as "may be the platform".
   left open: while the activation's v+1 is still unflushed, the durable record can name the other
   build, so the stored set can describe that one. A reader then sees `BuildMvid` ≠
   `LatestAssemblyMvid` — "not current", never a silent pass — until the type's next compile.
+- **A transient store fault is retried beside the caller.** An adoption at start and a compile's
+  publication wait for the edge write, so the first attempt ends for them either way and the retries
+  (after 2, 5, 15, 30 and 60 seconds, `StartupStepRetry`) run on their own, owned by the mesh until its
+  I/O pools drain. A retry reads again: a newer generation stored meanwhile is kept, and a type
+  deleted meanwhile gets no row. What still fails after the last retry, and any fault that is not
+  transient, is one Error naming the source and the build.
 - **A satellite, never a main node.** The node's `MainNode` is the source, so it does not answer
   `is:main` or list as an instance of anything.
 - **Build identity on the set.** `BuildMvid` is the MVID of the emitted assembly the edges were

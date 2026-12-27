@@ -1,3 +1,5 @@
+using System.Reactive.Disposables;
+using System.Reactive.Linq;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -29,5 +31,39 @@ public static class IoPoolOwnershipExtensions
         return hub.ServiceProvider.GetService<IoPoolRegistry>() is { } pools
             ? pools.OwnUntilDrain(subscription, owner)
             : subscription;
+    }
+
+    /// <summary>
+    /// Subscribes fire-and-forget work (a webhook-triggered import, a retry that runs beside the start)
+    /// and owns it for exactly as long as it runs: a drain disposes it BEFORE it cancels the pool it
+    /// runs on, instead of finding it attached and reporting it as an unowned leak at Error (#7968,
+    /// MeshWeaver#8510). The ownership is released when the source terminates, so a long-lived mesh
+    /// does not accumulate finished handles.
+    /// </summary>
+    /// <typeparam name="T">What the work emits.</typeparam>
+    /// <param name="hub">The mesh hub the work runs for.</param>
+    /// <param name="source">The cold work.</param>
+    /// <param name="owner">Who holds it, for the release's log line.</param>
+    /// <param name="onNext">Receives each emission.</param>
+    /// <param name="onError">Receives the work's fault.</param>
+    /// <returns>The handle that ends the work early.</returns>
+    public static IDisposable SubscribeOwnedUntilIoDrain<T>(
+        this IMessageHub hub, IObservable<T> source, string owner, Action<T> onNext, Action<Exception> onError)
+    {
+        var inner = new SingleAssignmentDisposable();
+        var handle = hub.OwnUntilIoDrain(inner, owner);
+        try
+        {
+            inner.Disposable = source
+                .Finally(handle.Dispose)
+                .Subscribe(onNext, onError);
+        }
+        catch
+        {
+            // A synchronous throw while wiring must not leave the registration lingering until the drain.
+            handle.Dispose();
+            throw;
+        }
+        return handle;
     }
 }
