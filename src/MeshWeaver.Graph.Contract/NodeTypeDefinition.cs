@@ -939,7 +939,9 @@ public record NodeTypeDefinition : IDeclaresSourceGenerators
     /// which keeps its <c>Compiled</c> provenance), in one operator-readable
     /// line: the delivery gate that refused to compile (the untracked-module gate, or
     /// <c>Modules:RequirePrebuilt</c>), the two module versions and fingerprints, and the fix.
-    /// <c>null</c> whenever the record is not held.
+    /// <c>null</c> whenever the record is not held. A type parked at <c>Error</c> because no bundle
+    /// landed and it has no build to serve carries it too (MeshWeaver#10356): it waits for the same
+    /// bundle, and the registry reconcile finds what to ask for by this field.
     ///
     /// <para>MeshWeaver#6832: a release request — an install's, or the forced one a
     /// <c>recycle</c> stamps — that a delivery gate answered by keeping the last build left

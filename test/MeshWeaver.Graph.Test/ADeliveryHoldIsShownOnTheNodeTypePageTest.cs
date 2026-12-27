@@ -108,6 +108,16 @@ public class ADeliveryHoldIsShownOnTheNodeTypePageTest(ITestOutputHelper output)
         refused.HoldHeadline.Should().Be("Delivery hold: the last release produced no new build",
             "any record carrying a reason shows it — a refused build is not 'serving'");
         refused.HoldDetail.Should().Contain("Incompatible build, awaiting bundle.");
+
+        // #10356 — a park for a missing bundle keeps one sentence in both fields; the page says it once.
+        var parked = NodeTypeStatusView.From(null, PlainOk() with
+        {
+            CompilationStatus = CompilationStatus.Error,
+            CompilationError = "No bundle for this build.",
+            DeliveryHoldReason = "No bundle for this build.",
+        }, TypePath, "en");
+        parked.LogDetail.Should().Contain("No bundle for this build.");
+        parked.HoldStyle.Should().Contain("display: none");
     }
 
     [Fact]
