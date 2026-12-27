@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Reactive.Linq;
 using System.Text.Json;
 using MeshWeaver.Mesh;
@@ -39,22 +40,47 @@ public static class ContentPackageVersions
 
     /// <summary>
     /// The version each of <paramref name="packages"/> declares on its root here. A package that is not on
-    /// this mesh, or whose root declares no version, is absent. Emits once, unless a root read stays silent
-    /// (the caller bounds it).
+    /// this mesh, or whose root declares no version, is absent, and so is one whose root read faults or stays
+    /// silent past <paramref name="budget"/>: it is handed to <paramref name="unread"/> and the others keep
+    /// their answer. Emits once.
+    ///
+    /// <para>The ids come from an imported tree and the read runs as System, so only a package ID is read: one
+    /// path segment, a partition root. An id that names a path below a root is not read, and of a root only
+    /// the declared version leaves this method.</para>
     /// </summary>
     /// <param name="hub">The hub the roots are resolved through.</param>
     /// <param name="packages">Package ids.</param>
-    internal static IObservable<ImmutableDictionary<string, string>> Read(IMessageHub hub, IEnumerable<string> packages)
+    /// <param name="budget">The bound on each root read.</param>
+    /// <param name="unread">Told the package whose root could not be read, and why.</param>
+    internal static IObservable<ImmutableDictionary<string, string>> Read(
+        IMessageHub hub, IEnumerable<string> packages, TimeSpan budget, Action<string, Exception> unread)
     {
         var access = hub.ServiceProvider.GetService<AccessService>();
-        return packages.Distinct(StringComparer.OrdinalIgnoreCase).ToObservable()
-            .SelectMany(id => access.RunAsSystem(() => ReadRoot(hub, id))
-                .Take(1)
-                .Select(root => (Id: id, Version: VersionOf(root, hub.JsonSerializerOptions))))
-            .Where(read => read.Version is not null)
-            .ToList()
-            .Select(read => read.ToImmutableDictionary(p => p.Id, p => p.Version!, StringComparer.OrdinalIgnoreCase));
+        return Read(id => access.RunAsSystem(() => ReadRoot(hub, id)), hub.JsonSerializerOptions, packages, budget, unread);
     }
+
+    /// <summary>The reading over any <paramref name="readRoot"/> (see the overload that takes the hub).</summary>
+    internal static IObservable<ImmutableDictionary<string, string>> Read(
+        Func<string, IObservable<MeshNode?>> readRoot, JsonSerializerOptions options,
+        IEnumerable<string> packages, TimeSpan budget, Action<string, Exception> unread) =>
+        packages.Where(IsPackageId).Distinct(StringComparer.OrdinalIgnoreCase).ToObservable()
+            .SelectMany(id => readRoot(id)
+                .Take(1)
+                .Timeout(budget)
+                .SelectMany(root => VersionOf(root, options) is { } version
+                    ? Observable.Return(KeyValuePair.Create(id, version))
+                    : Observable.Empty<KeyValuePair<string, string>>())
+                .Catch((Exception exception) =>
+                {
+                    unread(id, exception);
+                    return Observable.Empty<KeyValuePair<string, string>>();
+                }))
+            .ToList()
+            .Select(read => read.ToImmutableDictionary(StringComparer.OrdinalIgnoreCase));
+
+    /// <summary>Whether <paramref name="id"/> can be a package id: one path segment. Pure.</summary>
+    /// <param name="id">The id half of a requirement.</param>
+    public static bool IsPackageId(string id) => id.Length > 0 && !id.Contains('/');
 
     /// <summary>
     /// The <c>version</c> a package root's content declares (camel or Pascal case, typed or untyped
@@ -112,7 +138,7 @@ public static class ContentPackageVersions
         if (cut >= 0)
             core = core[..cut];
         var parts = core.Split('.');
-        return parts.Length is 2 or 3 && parts.All(p => p.Length > 0 && p.All(char.IsAsciiDigit));
+        return parts.Length is 2 or 3 && parts.All(p => Number(p) is not null);
     }
 
     /// <summary>
@@ -134,8 +160,13 @@ public static class ContentPackageVersions
         var pin = (constraint.StartsWith('=') ? constraint[1..] : constraint).Trim();
         var cut = pin.IndexOfAny(['-', '+']);
         var pinParts = (cut >= 0 ? pin[..cut] : pin).Split('.');
-        if (pinParts.Length < 2 || !pinParts.All(p => p.Length > 0 && p.All(char.IsAsciiDigit)))
+        if (pinParts.Length < 2 || !pinParts.All(p => Number(p) is not null))
             return null;
-        return int.Parse(pinParts[0]) == int.Parse(parts[0]) && int.Parse(pinParts[1]) == int.Parse(parts[1]);
+        return Number(pinParts[0]) == Number(parts[0]) && Number(pinParts[1]) == Number(parts[1]);
     }
+
+    /// <summary>One numeric version part, or null for anything else, a number too large to be one
+    /// included. Pure.</summary>
+    private static int? Number(string part) =>
+        int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out var number) ? number : null;
 }

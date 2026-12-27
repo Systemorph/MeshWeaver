@@ -1180,20 +1180,15 @@ public sealed class GitHubSyncService
             .ToImmutableList();
         return unloaded.IsEmpty
             ? Observable.Return(modules)
-            : ContentPackageVersions.Read(hub, unloaded)
-                .Timeout(ContentReadBudget)
-                .Select(versions => modules.AddRange(versions.Select(v => KeyValuePair.Create(
-                    v.Key, new LoadedPackageModule("", v.Value) { ContentOnly = true }))))
-                .Catch((Exception exception) =>
-                {
+            : ContentPackageVersions.Read(hub, unloaded, ContentReadBudget, (dependency, exception) =>
                     logger?.LogWarning(exception,
-                        "[ModuleSync] the package roots of {Dependencies} could not be read — requirements on "
-                        + "them are not judged here (MeshWeaver#9390)", string.Join(", ", unloaded));
-                    return Observable.Return(modules);
-                });
+                        "[ModuleSync] the package root of {Dependency} could not be read — requirements on "
+                        + "it are not judged here (MeshWeaver#9390)", dependency))
+                .Select(versions => modules.AddRange(versions.Select(v => KeyValuePair.Create(
+                    v.Key, new LoadedPackageModule("", v.Value) { ContentOnly = true }))));
     }
 
-    /// <summary>The bound on reading the dependencies' package roots: indexed reads that answer at once, so
+    /// <summary>The bound on reading one dependency's package root: an indexed read that answers at once, so
     /// it expires only on a resolution that went silent.</summary>
     private static readonly TimeSpan ContentReadBudget = TimeSpan.FromSeconds(30);
 

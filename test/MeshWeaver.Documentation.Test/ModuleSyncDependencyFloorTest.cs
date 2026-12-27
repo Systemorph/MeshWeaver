@@ -1,8 +1,14 @@
 #pragma warning disable CS1591
+using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
+using System.Reactive.Linq;
+using System.Text.Json;
+using System.Threading.Tasks;
 using MeshWeaver.GitSync;
+using MeshWeaver.Mesh;
+using MeshWeaver.Messaging;
 using Xunit;
 
 namespace MeshWeaver.Documentation.Test;
@@ -198,4 +204,49 @@ public class ModuleSyncDependencyFloorTest
                 ("index.json", """{"content":{"version":"4.3"}}"""),
             ])
             .Single().DeclaredVersion.Should().Be("4.3");
+
+    /// <summary>What the rule cannot order is not judged, a number too large to be a version part and an
+    /// upper-bound range included: null, never a fault and never a decline.</summary>
+    [Theory]
+    [InlineData("Store@^4.3.2", "4.3", true)]
+    [InlineData("Store@4.3.2", "4.4", false)]
+    [InlineData("Store@99999999999.1", "4.3", null)]
+    [InlineData("Store@^4.3", "99999999999.1", null)]
+    [InlineData("Store@<5.0", "4.2", null)]
+    [InlineData("Store@<=5.0", "5.0", null)]
+    public void WhatTheSeriesRuleCannotOrder_IsNotJudged(string requirement, string held, bool? expected)
+        => ContentPackageVersions.Satisfies(requirement, held).Should().Be(expected);
+
+    /// <summary>One root that faults or stays silent costs only its own answer, and an id that names a path
+    /// below a root is never read.</summary>
+    [Fact]
+    public async Task OneUnreadableRoot_LeavesTheOthersJudged()
+    {
+        var asked = ImmutableList<string>.Empty;
+        var unread = ImmutableList<string>.Empty;
+        var versions = await ContentPackageVersions.Read(
+                id =>
+                {
+                    asked = asked.Add(id);
+                    return id switch
+                    {
+                        "Faults" => Observable.Throw<MeshNode?>(new InvalidOperationException("unreadable")),
+                        "Silent" => Observable.Never<MeshNode?>(),
+                        "Absent" => Observable.Return<MeshNode?>(null),
+                        _ => Observable.Return<MeshNode?>(new MeshNode(id)
+                        {
+                            Content = JsonSerializer.SerializeToElement(new { version = "4.3" }),
+                        }),
+                    };
+                },
+                JsonSerializerOptions.Default,
+                ["Faults", "Silent", "Absent", "Store", "Someone/Private"],
+                TimeSpan.FromMilliseconds(200),
+                (id, _) => ImmutableInterlocked.Update(ref unread, list => list.Add(id)))
+            .FirstAsync().Await(TestContext.Current.CancellationToken);
+
+        versions.Select(v => $"{v.Key}={v.Value}").Should().Equal("Store=4.3");
+        unread.OrderBy(id => id, StringComparer.Ordinal).Should().Equal("Faults", "Silent");
+        asked.Should().NotContain("Someone/Private");
+    }
 }
