@@ -106,7 +106,9 @@ internal sealed class ProcessLivenessHeartbeatService(
         // The queue-delay half of [POOLSTALL] (MeshWeaver#5388): polled every slice, not every tick,
         // because the stall it mirrors builds and drains inside one period — a 15.6 s Orleans stall
         // on 2026-11-09 fell between two ticks that each read the pool as making progress.
-        var queueProbe = new ThreadPoolQueueProbe();
+        var queueProbe = new ThreadPoolQueueProbe(() => clock.Elapsed);
+        // Names the cause of every pause Orleans logs, the ones too short for a [POOLSTALL] capture included.
+        var pauseWatch = new ThreadPoolPauseWatch(slice, ThreadPoolQueueCensus.Take);
 
         while (!stopped)
         {
@@ -114,7 +116,7 @@ internal sealed class ProcessLivenessHeartbeatService(
             if (stopped)
                 continue;
 
-            PollQueueDelay(queueProbe, clock.Elapsed, tick, ref lastStallCapture, workerStacks);
+            PollQueueDelay(queueProbe, pauseWatch, clock.Elapsed, tick, ref lastStallCapture, workerStacks);
             if (clock.Elapsed < due)
                 continue;
 
@@ -161,17 +163,19 @@ internal sealed class ProcessLivenessHeartbeatService(
     }
 
     /// <summary>
-    /// Polls the queue-delay probe and, when a probe item has waited past
+    /// Polls the queue-delay probe, logs a <c>[POOLPAUSE]</c> line for a pause that has ended, and, when a probe item has waited past
     /// <see cref="ThreadPoolStall.QueueDelayCaptureThreshold"/>, starts the capture. Never throws: a
     /// fault here is reported and the heartbeat runs on, for the reason the class remarks give.
     /// </summary>
     private void PollQueueDelay(
-        ThreadPoolQueueProbe probe, TimeSpan now, long tick, ref TimeSpan? lastStallCapture,
+        ThreadPoolQueueProbe probe, ThreadPoolPauseWatch pauseWatch, TimeSpan now, long tick, ref TimeSpan? lastStallCapture,
         IThreadPoolWorkerStacks? workerStacks)
     {
         try
         {
             var wait = probe.Poll(now);
+            if (pauseWatch.Observe(ProcessLiveness.Probe(tick, now), wait, probe.FinishedWait) is { } pause)
+                logger.LogWarning("{PoolPause}", pause);
             if (!ThreadPoolStall.ShouldCaptureQueueDelay(wait, now, lastStallCapture))
                 return;
             // Sampled BEFORE the in-flight flag is taken: a throwing sample must not leave the flag

@@ -17,16 +17,20 @@ namespace MeshWeaver.Hosting;
 /// every item behind it exactly as a parked pool does; this probe measures that delay directly.</para>
 ///
 /// <para>Owned by the heartbeat's dedicated thread, which is the only caller of <see cref="Poll"/>.
-/// The started flag is the one value shared with a pool thread, written once per probe.</para>
+/// The start time is the one value shared with a pool thread, written once per probe.</para>
 /// </summary>
 /// <param name="enqueue">Queues a callback on the ThreadPool and answers whether it was queued. The
 /// production one is <see cref="ThreadPool.UnsafeQueueUserWorkItem(WaitCallback, object?)"/>, which puts
 /// the item on the GLOBAL queue — where a timer's callback, and so the Orleans health monitor's, also waits.</param>
-internal sealed class ThreadPoolQueueProbe(Func<Action, bool> enqueue)
+/// <param name="clock">The clock <see cref="Poll"/> is asked on, read by the item itself as it starts, so
+/// a wait that begins and ends between two polls is still measured. Null measures up to the poll that
+/// notices the start.</param>
+internal sealed class ThreadPoolQueueProbe(Func<Action, bool> enqueue, Func<TimeSpan>? clock = null)
 {
     /// <summary>A probe on the real ThreadPool.</summary>
-    public ThreadPoolQueueProbe()
-        : this(static callback => ThreadPool.UnsafeQueueUserWorkItem(RunCallback, callback))
+    /// <param name="clock">The clock the caller polls on, or null.</param>
+    public ThreadPoolQueueProbe(Func<TimeSpan>? clock = null)
+        : this(static callback => ThreadPool.UnsafeQueueUserWorkItem(RunCallback, callback), clock)
     {
     }
 
@@ -40,6 +44,12 @@ internal sealed class ThreadPoolQueueProbe(Func<Action, bool> enqueue)
     private Probe? outstanding;
 
     /// <summary>
+    /// How long the previous probe waited in the queue, when the last <see cref="Poll"/> found it
+    /// started; null when that poll found it still waiting, or had none to look at.
+    /// </summary>
+    public TimeSpan? FinishedWait { get; private set; }
+
+    /// <summary>
     /// Queues a probe if none is outstanding, and answers how long the outstanding one has waited
     /// without starting — <see cref="TimeSpan.Zero"/> when it has started (or was just queued).
     /// </summary>
@@ -47,15 +57,18 @@ internal sealed class ThreadPoolQueueProbe(Func<Action, bool> enqueue)
     /// <returns>How long the outstanding probe has been queued without starting.</returns>
     public TimeSpan Poll(TimeSpan now)
     {
+        FinishedWait = null;
         if (outstanding is { } probe && queuedAt is { } since)
         {
-            if (Volatile.Read(ref probe.Started) == 0)
+            var started = Volatile.Read(ref probe.StartedAtTicks);
+            if (started == NotStarted)
                 return now - since;
+            FinishedWait = (clock is null ? now : TimeSpan.FromTicks(started)) - since;
             outstanding = null;
         }
 
         var next = new Probe();
-        if (!enqueue(() => Volatile.Write(ref next.Started, 1)))
+        if (!enqueue(() => Volatile.Write(ref next.StartedAtTicks, clock?.Invoke().Ticks ?? 0)))
         {
             // Not queued, so it can never start: holding it would grow a wait no queue imposed and
             // file a spurious capture. The next poll tries again.
@@ -69,8 +82,10 @@ internal sealed class ThreadPoolQueueProbe(Func<Action, bool> enqueue)
         return TimeSpan.Zero;
     }
 
+    private const long NotStarted = -1;
+
     private sealed class Probe
     {
-        public int Started;
+        public long StartedAtTicks = NotStarted;
     }
 }
