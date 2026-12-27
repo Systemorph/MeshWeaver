@@ -58,6 +58,7 @@ public class AStandingModuleSetRefusalIsLoggedOncePerChangeTest : IDisposable
     {
         Id = "AI", Name = "AI", Kind = PackageKind.NodeRepo, TargetPartition = "AI", SourceFolder = "AI",
         Version = "4.0.13", ReleasedVersion = "4.0.13", Module = AiModule,
+        UpdatePolicy = PackageUpdatePolicy.Auto, AutoUpdate = true,
     };
 
     /// <summary>A dependent without a module: its unmet floor is reported, and holds back what requires it.</summary>
