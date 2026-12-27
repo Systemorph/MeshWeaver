@@ -86,13 +86,12 @@ internal sealed record ImportDeclarations(ImmutableDictionary<string, ReplicaDec
         new(Replicas
             .RemoveRange(Replicas
                 .Where(e => e.Key != replica.Id && !replica.IsRunning(e.Key))
-                .Select(e => e.Key)
-                .Except(Replicas
-                    .Where(e => e.Key != replica.Id && !replica.IsRunning(e.Key))
-                    .OrderByDescending(e => e.Value.Since)
-                    .DistinctBy(e => e.Value.Fingerprint)
-                    .Take(MaxDeparted)
-                    .Select(e => e.Key)))
+                .GroupBy(e => e.Value.Fingerprint, e => (e.Key, e.Value.Since))
+                // The earliest moment of a content is the one a returning replica must find.
+                .Select(content => content.OrderBy(e => e.Since).ToArray())
+                .OrderByDescending(content => content[0].Since)
+                .SelectMany((content, rank) => content.Skip(rank < MaxDeparted ? 1 : 0))
+                .Select(e => e.Key))
             .SetItem(replica.Id, new ReplicaDeclaration(
                 fingerprint,
                 Replicas.Values

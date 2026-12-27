@@ -185,7 +185,7 @@ public class AnOlderReplicaYieldsToANewerDeclarationTest(ITestOutputHelper outpu
             .WithDeclaration(rolledBack, "A", []);
 
         gone.Add("a1");
-        declarations.Overruling(rolledBack)!.Fingerprint.Should().Be("B");
+        (declarations.Overruling(rolledBack)?.Fingerprint).Should().Be("B");
         gone.Add("b1");
         declarations.Overruling(rolledBack).Should().BeNull();
     }
@@ -260,7 +260,26 @@ public class AnOlderReplicaYieldsToANewerDeclarationTest(ITestOutputHelper outpu
         }
 
         var returned = Replica("a2", 100);
-        declarations.WithDeclaration(returned, "A", []).Overruling(returned)!.Fingerprint.Should().Be("B");
+        (declarations.WithDeclaration(returned, "A", []).Overruling(returned)?.Fingerprint).Should().Be("B");
+    }
+
+    /// <summary>
+    /// The replicas of one generation may record in another order than they started. What is kept of
+    /// them once they are gone is the generation's earliest moment.
+    /// </summary>
+    [Fact]
+    public void OfADepartedGeneration_TheEarliestMomentIsKept()
+    {
+        var declarations = ImportDeclarations.None
+            .WithDeclaration(Replica("a-late", 50), "A", [])
+            .WithDeclaration(Replica("a-early", 0), "A", [])
+            .WithDeclaration(Replica("b", 10), "B", []);
+        gone.Add("a-late");
+        gone.Add("a-early");
+        declarations = declarations.WithDeclaration(Replica("b", 10), "B", []);
+
+        var returned = Replica("a-again", 100);
+        (declarations.WithDeclaration(returned, "A", []).Overruling(returned)?.Fingerprint).Should().Be("B");
     }
 
     /// <summary>Departed replicas are bounded; a running one is never forgotten.</summary>
