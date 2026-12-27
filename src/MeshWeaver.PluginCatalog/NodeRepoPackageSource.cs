@@ -254,6 +254,8 @@ public sealed class NodeRepoPackageSource : IPackageSource
                         // InstalledFiles to produce the added/modified/removed list; null when the
                         // module ships no manifest.lock (legacy commit-sha comparison applies).
                         ManifestFiles = mm?.Files,
+                        // The lock is settled after the merge, so it can lag behind this index.json.
+                        HashCoversDeclarations = mm is not null && mm.Covers(file),
                         // WHERE the files live — what the NodeType page's Code area reads a file
                         // from, as the viewer. Only a hosted repository: a local checkout's path
                         // names nothing a reader's browser or GitHub credential can reach.

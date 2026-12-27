@@ -433,7 +433,7 @@ final, and it is cleared with the pair. Each declined module contributes one con
 |---|---|---|
 | floor above the running platform | a roll | `{module}:platform={running}` |
 | floor not stamped for these sources | the stamp (a new commit) or a roll | `{module}:platform={running};newer={newer}` |
-| unmet `requires` | the dependency being loaded | `{module}:requires {dependency}={loaded version}` |
+| unmet `requires` | the dependency being loaded, or landing when it ships no module | `{module}:requires {dependency}={loaded version}`, or the version its package root declares |
 
 Both unattended triggers recompute that condition from what the instance has **now** (the running
 platform, the newer-platform reading, the loaded modules) and skip the commit while it is unchanged:

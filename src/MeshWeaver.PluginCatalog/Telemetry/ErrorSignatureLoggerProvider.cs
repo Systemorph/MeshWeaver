@@ -1,3 +1,4 @@
+using MeshWeaver.Graph;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.Logging;
 
@@ -178,6 +179,13 @@ public sealed class ErrorSignatureLoggerProvider(ErrorSignatureCollector collect
             // identifiers, never from the logged values: a NACK's {MessageType} value holds addresses.
             template = template.Replace("{MessageType}", report.MessageType, StringComparison.Ordinal)
                 .Replace("{Role}", report.Role, StringComparison.Ordinal);
+        }
+        else if (CompileRefusalReport.Read(eventId.Name) is { } refusal)
+        {
+            // A parked type's path and reason stay here; the cause and the package's digest are named, so an
+            // instance nobody can read says why it refuses and what (MeshWeaver#9037).
+            template = template.Replace("{HubPath}", $"a type of package#{refusal.PackageDigest}", StringComparison.Ordinal)
+                .Replace("{Reason}", $"Cause: {refusal.Cause}", StringComparison.Ordinal);
         }
         else if (string.Equals(category, ResilienceReport.Category, StringComparison.Ordinal))
         {

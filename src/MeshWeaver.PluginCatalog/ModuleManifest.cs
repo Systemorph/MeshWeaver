@@ -1,5 +1,7 @@
 using System.Collections.Immutable;
+using System.Security.Cryptography;
 using System.Text.Json;
+using MeshWeaver.GitSync;
 using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.PluginCatalog;
@@ -51,6 +53,12 @@ public sealed record ModuleManifest
     /// <summary>Per-file change tokens: repo-relative path (plugin-folder-prefixed, POSIX) → sha256.</summary>
     public ImmutableSortedDictionary<string, string> Files { get; init; } =
         ImmutableSortedDictionary<string, string>.Empty;
+
+    /// <summary>Whether this manifest was written over exactly these bytes of <paramref name="file"/>.</summary>
+    /// <param name="file">A file of the module, as the repository holds it.</param>
+    public bool Covers(RepoFile file) =>
+        Files.TryGetValue(file.Path, out var recorded)
+        && string.Equals(recorded, Convert.ToHexStringLower(SHA256.HashData(file.Bytes)), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>True when <paramref name="relativePath"/> is a plugin's manifest sidecar
     /// (<c>manifest.lock</c> at the folder root or any nesting).</summary>

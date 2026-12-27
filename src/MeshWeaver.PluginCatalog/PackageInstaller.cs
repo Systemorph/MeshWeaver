@@ -3252,6 +3252,7 @@ public static class PackageInstaller
                     // alone, exactly as ManifestFiles' own doc promises (Copilot catch: a full
                     // install passes the catalog manifest through, so without this it leaked in).
                     ManifestFiles = null,
+                    HashCoversDeclarations = false,
                     // An install of the candidate is the end of any hold on it
                     // (policy package-min-mesh-version).
                     HeldUpdate = null,

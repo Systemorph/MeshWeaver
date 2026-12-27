@@ -1053,6 +1053,15 @@ area is subscribed, plus an unowned control query the report must name. **Negati
 with the one-argument overload restored in `LayoutAreaHost`, the report names the init render's
 `Defer<EntityStoreAndUpdates>` leg and the test fails.
 
+**The data feed bound to an area is owned the same way (#8430).** `BindMarkdown`, `BindGrid`, the
+`Template` binders and `SubscribeToDataStream` subscribe their feed beside the render, not under it, so
+releasing the render leaves the feed attached. Two stops named `FeedbackMineFeed.Rows` for this reason. Every
+feed the layout machinery subscribes now goes through `LayoutAreaHost.OwnFeed`, which hands it to the registry
+(`IPooledSubscribeScheduler.OwnUntilDrain`). Pinned by the second case of
+`LayoutRenderReleasedBeforeThePoolCancelTest`, which failed without the change. A live query that an area's own
+code subscribes and passes to `host.RegisterForDisposal` is not covered: use a binder, or call
+`hub.OwnUntilIoDrain`.
+
 **A one-shot read is not a mesh-lifetime reader — and the line now says which way it is stuck.**
 `EaGraphAuth.AddedAccountIds` (MeshWeaver.Plugins) kept appearing after the readers above were owned:
 `Query(...).Where(Initial).Take(1).Select(...).Finally(scope.Dispose)`, still attached 180–6,675 s after

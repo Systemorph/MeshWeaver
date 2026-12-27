@@ -44,7 +44,7 @@ public static class DataGridBinding
             {
                 // ONE ordered subscription: the loading state first, so it can never overwrite a
                 // row set that arrived first.
-                host.RegisterForDisposal(context.Area, rows
+                host.RegisterForDisposal(context.Area, host.OwnFeed(rows
                     .Select(set => (Rows: set.ToImmutableList(), Loading: false, Empty: emptyText))
                     .StartWithInline((Rows: ImmutableList<TRow>.Empty, Loading: true, Empty: ""))
                     .Subscribe(
@@ -62,7 +62,7 @@ public static class DataGridBinding
                             host.UpdateData(id, ImmutableList<TRow>.Empty);
                             host.UpdateData(emptyId, failedText(ex.Message));
                             host.UpdateData(loadingId, false);
-                        }));
+                        })));
                 return new(store, [], null);
             });
     }

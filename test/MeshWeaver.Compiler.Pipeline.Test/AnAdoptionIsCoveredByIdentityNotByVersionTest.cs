@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Immutable;
 using System.Reactive.Linq;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
@@ -30,6 +31,9 @@ public class AnAdoptionIsCoveredByIdentityNotByVersionTest(ITestOutputHelper out
     : MonolithMeshTestBase(output)
 {
     private const string AdoptedMvid = "1111dddd1111dddd";
+
+    private static readonly ImmutableDictionary<string, long> OneSource =
+        ImmutableDictionary<string, long>.Empty.Add("untracked/Shared/Source/x", 1);
 
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
         => base.ConfigureMesh(builder)
@@ -108,9 +112,19 @@ public class AnAdoptionIsCoveredByIdentityNotByVersionTest(ITestOutputHelper out
     /// write moves the record again (release request + Pending), THEN the gate checks. By version the
     /// record reads "not covered"; by identity it still names the adopted build.
     /// </summary>
-    private async Task AdoptThenBookkeep(string path, string? liveFingerprint, bool force)
+    /// <param name="path">The type's path.</param>
+    /// <param name="liveSource">The live source set the record carries when the gate judges it. The
+    /// sources watcher's first publication (the empty set: no source exists here) is awaited first, so
+    /// it can no longer land between this write and the gate's reads and decide the case by timing
+    /// (MeshWeaver#10347).</param>
+    private async Task AdoptThenBookkeep(string path, Func<NodeTypeDefinition, NodeTypeDefinition> liveSource)
     {
         await CreateModuleType(path);
+        await Mesh.GetMeshNodeStream(path).Should().Within(TestTimeouts.Convergence)
+            .Match(n => string.Equals(
+                    n?.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)?.CurrentSourceFingerprint,
+                    NodeTypeSourceFingerprint.EmptySourceSet, StringComparison.Ordinal),
+                cancellationToken: TestContext.Current.CancellationToken);
         var hold = Adoptions.HoldBootSeeding();
         try
         {
@@ -128,9 +142,8 @@ public class AnAdoptionIsCoveredByIdentityNotByVersionTest(ITestOutputHelper out
             Adoptions.RecordAdopted(path, observed, stamp);
 
             // Bookkeeping after the adoption: moves the version past ObservedVersion + 1.
-            await Update(path, d => d with
+            await Update(path, d => liveSource(d) with
             {
-                CurrentSourceFingerprint = liveFingerprint,
                 // A write composed from a pre-adoption read of the record puts the old (empty)
                 // coordinates back and flips Pending: the adoption's bytes are no longer named.
                 LatestAssemblyCollection = null,
@@ -140,7 +153,7 @@ public class AnAdoptionIsCoveredByIdentityNotByVersionTest(ITestOutputHelper out
                 CompiledFrameworkVersion = null,
                 CompilationStatus = CompilationStatus.Pending,
                 RequestedReleaseAt = DateTimeOffset.UtcNow,
-                RequestedReleaseForce = force,
+                RequestedReleaseForce = false,
                 RequestedReleaseBy = "operator",
             });
         }
@@ -150,11 +163,17 @@ public class AnAdoptionIsCoveredByIdentityNotByVersionTest(ITestOutputHelper out
         }
     }
 
-    [Fact]
-    public async Task ABookkeepingWriteAfterTheAdoption_DoesNotMakeTheGateParkIt()
+    /// <summary>Both live source sets the gate can meet: the one the bundle was built from, and the
+    /// empty one the sources watcher publishes before any source has landed (MeshWeaver#10347).</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ABookkeepingWriteAfterTheAdoption_DoesNotMakeTheGateParkIt(bool sourcesLanded)
     {
         const string path = "untracked/Purchase";
-        await AdoptThenBookkeep(path, "bundlefingerprint0000000", force: false);
+        await AdoptThenBookkeep(path, d => sourcesLanded
+            ? d with { CurrentSourceFingerprint = "bundlefingerprint0000000", CurrentSourceVersions = OneSource }
+            : d);
 
         (await ReachesError(path, TimeSpan.FromSeconds(6))).Should().BeFalse(
             "the record still names the build this process adopted under the live framework; a later "
@@ -166,7 +185,11 @@ public class AnAdoptionIsCoveredByIdentityNotByVersionTest(ITestOutputHelper out
     public async Task ARealSourceChangeAfterTheAdoption_StillReachesTheGate()
     {
         const string path = "untracked/Gallery";
-        await AdoptThenBookkeep(path, "moved-source-fingerprint", force: false);
+        await AdoptThenBookkeep(path, d => d with
+        {
+            CurrentSourceFingerprint = "moved-source-fingerprint",
+            CurrentSourceVersions = OneSource,
+        });
 
         (await ReachesError(path, TestTimeouts.CrossSilo)).Should().BeTrue(
             "negative control: the live sources moved past the bytes the adoption installed, so the "
@@ -269,7 +292,8 @@ public class AnAdoptionIsCoveredByIdentityNotByVersionTest(ITestOutputHelper out
             .Should().NotBeNull("a record that lost its MVID is a partial clobber, not a different build");
         registry.StampNaming("T/A", stamp with { RequestedReleaseForce = true }, Live)
             .Should().BeNull("a forced release asks for the live source");
-        registry.StampNaming("T/A", stamp with { CurrentSourceFingerprint = "moved" }, Live)
+        registry.StampNaming("T/A",
+                stamp with { CurrentSourceFingerprint = "moved", CurrentSourceVersions = OneSource }, Live)
             .Should().BeNull("the source moved past the bytes");
         registry.StampNaming("T/A", stamp with { CompiledFrameworkVersion = "old" }, Live)
             .Should().NotBeNull("another framework's coordinates are a clobber, not a newer build");

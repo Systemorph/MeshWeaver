@@ -289,6 +289,14 @@ be ordered (a commit, a content hash) and notes written before `heldFrom` existe
 behaviour. An unattended install where the installer owns the content is unchanged by this rule.
 Pinned by `TwoUpdatePassesAgreeOnTheHoldNoteTest`.
 
+**The requirements follow the hash.** A record at the listed content hash that states other requirements
+is corrected to the content's own. That holds only for a listing whose hash was taken over the
+`index.json` it read them from: a repository raises a requirement before its `manifest.lock` is settled,
+and until then its listing carries the old hash with the new requirements. Such a listing corrects
+nothing (`HashCoversDeclarations` is false on it), because the pass over the settled listing would correct
+the record back, on every pass. The raised requirement reaches the record with the published version whose
+hash covers it. Pinned by the same test.
+
 ### Gate 2 — a delta is never diffed against a baseline the installer does not own
 
 `CatalogLayoutAreas.InstallOrUpdateCore` consults the same verdict before choosing the incremental
