@@ -73,7 +73,11 @@ internal sealed record ImportDeclarations(ImmutableDictionary<string, ReplicaDec
 
     internal const string NodeId = "import-declarations";
 
-    /// <summary>How many departed replicas are remembered. Every running one is always kept.</summary>
+    /// <summary>
+    /// How many different contents of departed replicas are remembered, one replica each. Counting
+    /// replicas would let one generation that keeps restarting push out the moment of an older one
+    /// (MeshWeaver#10344). Every running replica is always kept.
+    /// </summary>
     internal const int MaxDeparted = 20;
 
     /// <summary>These declarations with <paramref name="replica"/>'s own, and without the oldest departed ones.</summary>
@@ -82,9 +86,13 @@ internal sealed record ImportDeclarations(ImmutableDictionary<string, ReplicaDec
         new(Replicas
             .RemoveRange(Replicas
                 .Where(e => e.Key != replica.Id && !replica.IsRunning(e.Key))
-                .OrderByDescending(e => e.Value.Since)
-                .Skip(MaxDeparted)
-                .Select(e => e.Key))
+                .Select(e => e.Key)
+                .Except(Replicas
+                    .Where(e => e.Key != replica.Id && !replica.IsRunning(e.Key))
+                    .OrderByDescending(e => e.Value.Since)
+                    .DistinctBy(e => e.Value.Fingerprint)
+                    .Take(MaxDeparted)
+                    .Select(e => e.Key)))
             .SetItem(replica.Id, new ReplicaDeclaration(
                 fingerprint,
                 Replicas.Values

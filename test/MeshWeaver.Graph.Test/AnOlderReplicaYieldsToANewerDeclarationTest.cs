@@ -241,6 +241,28 @@ public class AnOlderReplicaYieldsToANewerDeclarationTest(ITestOutputHelper outpu
         declarations.AbsentFrom(full).Should().BeEmpty();
     }
 
+    /// <summary>
+    /// MeshWeaver#10344: every process start is a new identity, so a new generation that keeps
+    /// restarting must not push the older generation's moment out of the record. The old replica that
+    /// comes back would then count as the newest.
+    /// </summary>
+    [Fact]
+    public void RestartsOfOneGeneration_DoNotForgetTheOlderOne()
+    {
+        var declarations = ImportDeclarations.None
+            .WithDeclaration(Replica("a1", 0), "A", [])
+            .WithDeclaration(Replica("b", 10), "B", []);
+        gone.Add("a1");
+        for (var i = 1; i <= ImportDeclarations.MaxDeparted + 5; i++)
+        {
+            declarations = declarations.WithDeclaration(Replica($"b{i}", 10 + i), "B", []);
+            gone.Add($"b{i}");
+        }
+
+        var returned = Replica("a2", 100);
+        declarations.WithDeclaration(returned, "A", []).Overruling(returned)!.Fingerprint.Should().Be("B");
+    }
+
     /// <summary>Departed replicas are bounded; a running one is never forgotten.</summary>
     [Fact]
     public void DepartedReplicasAreForgotten_RunningOnesAreKept()
