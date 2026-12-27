@@ -96,15 +96,28 @@ public class AStalledQueryNamesTheQueuedPoolTest : HubTestBase
             "an instant with no baseline must not claim to cover the whole window");
     }
 
+    /// <summary>
+    /// The warning says who asked, on both terminals that arm the probe differently, so a reading can tell two
+    /// callers of the same query text apart. A caller that gave no name is said to be unnamed.
+    /// </summary>
+    [Theory(Timeout = 240_000)]
+    [InlineData(1, "NightlySweep", "asked by NightlySweep")]
+    [InlineData(2, "NightlySweep", "asked by NightlySweep")]
+    [InlineData(1, null, "asked by an unnamed caller")]
+    [ExpectsTimeoutTerminal(TimeoutTerminalKinds.QueryInitial, Declared)]
+    public async Task TheWarning_NamesWhoAsked(int providers, string? caller, string expected)
+        => (await StallLine(providers, TestContext.Current.CancellationToken, caller))
+            .Should().Contain($"for query 'nodeType:Markdown' (user 'reader') {expected}");
+
     /// <summary>Runs a query whose providers never answer and returns the warning it terminated with.</summary>
-    private async Task<string> StallLine(int providers, CancellationToken cancellationToken)
+    private async Task<string> StallLine(int providers, CancellationToken cancellationToken, string? caller = null)
     {
         var query = new MeshQuery(
             Enumerable.Range(0, providers).Select(i => new SilentProvider($"silent-{i}")).ToArray(),
             hub: Mesh, ShortLadder);
 
         var terminal = await ((IMeshQueryCore)query)
-            .Query<MeshNode>(new MeshQueryRequest { Query = "nodeType:Markdown", Limit = 10, UserId = "reader" },
+            .Query<MeshNode>(new MeshQueryRequest { Query = "nodeType:Markdown", Limit = 10, UserId = "reader", Caller = caller },
                 new JsonSerializerOptions())
             .Materialize()
             .Where(n => n.Kind == NotificationKind.OnError)
