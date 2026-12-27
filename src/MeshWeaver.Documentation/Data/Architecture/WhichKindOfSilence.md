@@ -389,6 +389,24 @@ their innermost 12 frames, the largest group first:
   frame to carry the P/Invoke (the negative control: the old rendering printed it) and the capture to
   print `InlinedCallFrame`.
 
+### A pause of one to five seconds: the `[POOLPAUSE]` line
+
+Orleans logs `.NET Thread Pool execution stalled for N s` from one second on and names three possible
+causes at once. `[POOLSTALL]` starts at five seconds. So a shorter pause was logged with no cause
+(#5388). `ThreadPoolPauseWatch` now writes one `[POOLPAUSE]` line for every pause of at least one second,
+as soon as it ends. It names the cause and prints the numbers behind it:
+
+| The line says | What was measured |
+|---|---|
+| garbage collection stopped the process | `gcPause` covers at least half of the pause |
+| the whole process was stopped, not by garbage collection | the heartbeat's own thread (`heartbeatThreadStopped`) woke late by at least half of the pause; a process dump, CPU throttling or a stopped machine does this |
+| the process was running, its threads were blocked or in long work | the heartbeat thread was on time, and while the probe waited the pool finished fewer items than it has threads |
+| the process was running, its queue was too long | the heartbeat thread was on time and the pool finished more items than that |
+
+In the last two cases the line ends with the census of what was queued, at most one census per minute.
+The line does not name the blocked frame: that needs a dump, which stops the process, and stays with
+`[POOLSTALL]`. `ThreadPoolPauseWatchTest` pins each cause.
+
 ### The stall that made this necessary
 
 memex-cloud, pod `6997ff97bc-5q8t2`, image `3.1.12401`, 2026-11-02. Read through governed `Logs`
