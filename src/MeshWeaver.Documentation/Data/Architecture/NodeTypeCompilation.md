@@ -1739,7 +1739,9 @@ resolves every hosted service before it starts any, so before the silo or the HT
 activation — until the image shelf, the published root and every `IBootBundleSource` have been offered,
 or the host stops), and the gate waits on that hold, then on the type's
 own reservation, then re-reads the record (`NodeTypeCompilationHelpers.AfterInFlightAdoptions`): a type
-this process's ledger covers, or whose record is `Ok` with a usable build, is not judged at all. The waits
+this process's ledger covers, or whose record is `Ok` with a usable build, is not judged at all. The
+ledger goes on covering a type whose sources have not landed yet: the fold of an empty source set is no
+evidence that the source moved (#10347). The waits
 are bounded (`BootSeedingWaitBudget`, 10 min; the reservation budget) and a timeout judges as before,
 named. A type nothing adopted still parks once the pass is done. Pinned by
 `TheGateDoesNotParkAheadOfAnInFlightAdoptionTest` and `TheWarmUpHoldsTheBootSeedingFromConstructionTest`.
