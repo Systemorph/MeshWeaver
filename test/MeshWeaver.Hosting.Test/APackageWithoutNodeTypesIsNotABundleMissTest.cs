@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Immutable;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Reactive.Linq;
@@ -10,6 +11,7 @@ using MeshWeaver.Fixture;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
+using MeshWeaver.Mesh.Services;
 using MeshWeaver.PluginCatalog;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -24,13 +26,15 @@ namespace MeshWeaver.Hosting.Test;
 /// <c>bundle_adoption</c> at Degraded although nothing was compiled in their place. No bake ever
 /// seals such a package, so the status could not recover.</para>
 ///
-/// <para><b>Negative controls:</b> a package that installed C# source, one that declares a module,
-/// and one with no install record all stay misses.</para>
+/// <para><b>Negative controls:</b> a package that installed C# source, one whose partition holds a
+/// NodeType, one that declares a module, and one with no install record all stay misses.</para>
 /// </summary>
 public class APackageWithoutNodeTypesIsNotABundleMissTest(ITestOutputHelper output)
     : MonolithMeshTestBase(output)
 {
     private const string Package = "PagesOnlyPackage";
+
+    private IMeshService Service => Mesh.ServiceProvider.GetRequiredService<IMeshService>();
 
     /// <inheritdoc />
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
@@ -53,6 +57,27 @@ public class APackageWithoutNodeTypesIsNotABundleMissTest(ITestOutputHelper outp
             .Kind.Should().Be(BundleAdoptionKind.NotAdvertised);
 
     [Fact(Timeout = 300_000)]
+    public async Task ANodeTypeInThePartition_StaysAMiss()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await Install(module: null, ct, new PackageFile($"{Package}/Guide.md", "# Guide"));
+        await Service.CreateNode(new MeshNode("Widget", Package)
+            {
+                NodeType = MeshNode.NodeTypePath,
+                State = MeshNodeState.Active,
+                Content = new NodeTypeDefinition(),
+            })
+            .Should().Within(TestTimeouts.Convergence).Emit("the NodeType is created", ct);
+        await Service.Query<MeshNode>(MeshQueryRequest
+                .FromQuery($"path:{Package} scope:subtree nodeType:{MeshNode.NodeTypePath}").AsSystem())
+            .Where(change => change.Items.Any(node => node.Path == $"{Package}/Widget"))
+            .Take(1)
+            .Should().Within(TestTimeouts.Convergence).Emit("the listing shows the NodeType", ct);
+
+        (await Adopt(ct)).Kind.Should().Be(BundleAdoptionKind.NotAdvertised);
+    }
+
+    [Fact(Timeout = 300_000)]
     public async Task ADeclaredModule_StaysAMiss() =>
         (await AdoptAfterInstalling("MeshWeaver.PagesOnly", TestContext.Current.CancellationToken,
                 new PackageFile($"{Package}/Guide.md", "# Guide")))
@@ -65,6 +90,11 @@ public class APackageWithoutNodeTypesIsNotABundleMissTest(ITestOutputHelper outp
     private async Task<BundleAdoptionOutcome> AdoptAfterInstalling(
         string? module, CancellationToken ct, params PackageFile[] files)
     {
+        await Install(module, ct, files);
+        return await Adopt(ct);
+    }
+
+    private async Task Install(string? module, CancellationToken ct, params PackageFile[] files) =>
         await PackageInstaller.Install(
                 Mesh,
                 new PackageManifest
@@ -82,8 +112,6 @@ public class APackageWithoutNodeTypesIsNotABundleMissTest(ITestOutputHelper outp
                 files,
                 "HEAD")
             .Should().Within(TestTimeouts.CrossSilo).Emit("the package installs", ct);
-        return await Adopt(ct);
-    }
 
     private async Task<BundleAdoptionOutcome> Adopt(CancellationToken ct)
     {

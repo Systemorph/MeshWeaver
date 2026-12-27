@@ -740,7 +740,7 @@ public sealed class PluginBundleClient
     private IObservable<bool> InstalledWithoutAssemblies(string pluginId)
     {
         var mesh = _hub.ServiceProvider.GetService<IMeshService>();
-        if (mesh is null)
+        if (mesh is null || !IsPlainName(pluginId))
             return Observable.Return(false);
 
         IObservable<IReadOnlyList<MeshNode>?> Listing(string query) => _hub.ServiceProvider.GetService<AccessService>()
@@ -759,9 +759,10 @@ public sealed class PluginBundleClient
             .SelectMany(record =>
                 record is not { InstalledFiles.Count: > 0 }
                 || !string.IsNullOrWhiteSpace(record.Module)
+                || !IsPlainName(PartitionOf(record))
                 || record.InstalledFiles.Keys.Any(file => file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
                     ? Observable.Return(false)
-                    : Listing($"path:{(string.IsNullOrWhiteSpace(record.TargetPartition) ? record.Id : record.TargetPartition)} "
+                    : Listing($"path:{PartitionOf(record)} "
                               + $"scope:subtree nodeType:{MeshNode.NodeTypePath}")
                         .Select(types => types is { Count: 0 }))
             .DefaultIfEmpty(false)
@@ -774,6 +775,14 @@ public sealed class PluginBundleClient
                 return Observable.Return(false);
             });
     }
+
+    /// <summary>The partition an install record says its package lives in.</summary>
+    private static string PartitionOf(PackageManifest record) =>
+        string.IsNullOrWhiteSpace(record.TargetPartition) ? record.Id : record.TargetPartition;
+
+    /// <summary>Whether a name can stand in a query term without changing what the query selects.</summary>
+    private static bool IsPlainName(string name) =>
+        name.Length > 0 && name.All(c => char.IsLetterOrDigit(c) || c is '.' or '-' or '_');
 
     /// <summary>How long the two reads of <see cref="InstalledWithoutAssemblies"/> may take together.</summary>
     private static readonly TimeSpan InstalledReadBudget = TimeSpan.FromSeconds(15);
