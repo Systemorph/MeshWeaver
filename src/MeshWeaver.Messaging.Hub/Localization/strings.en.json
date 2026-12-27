@@ -83,6 +83,7 @@
   "account.switchTo": "Switch to {0}",
   "account.addAnother": "Add another account…",
   "account.profile": "Your profile",
+  "account.feedback": "Give feedback",
   "account.forgetOnDevice": "Sign {0} out of this device",
   "empty.noItems": "No items.",
   "empty.noItemsFound": "No items found.",
