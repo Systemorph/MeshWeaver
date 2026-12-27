@@ -428,7 +428,7 @@ sentence. The signature alone then says which case an instance nobody can read i
 | A module is held for its own requirement | Warning | `[ModuleSet] HOLDING BACK module … its floor is not met` | the dependency lands |
 | A module is held because it requires a held package | Warning | `[ModuleSet] HOLDING BACK module … too` | the other hold ends |
 | A dependency is held for something that keeps running | Warning | `[ModuleSet] HOLDING BACK module … stays on the build that runs now` | that package moves |
-| A package without a module; the dependency's install record holds a version that meets the requirement and needs a newer platform (`HeldUpdate`) | Warning | `[ModuleSet] WAITING for platform …` | the platform roll |
+| A package without a module; the dependency's install record holds a version that meets the requirement and needs a newer platform (`HeldUpdate`) | Warning | `[ModuleSet] WAITING for platform …` | the platform roll, and an update by hand after it when its policy is not automatic |
 | A package without a module; the dependency updates by itself, and its install record names a version that meets the requirement: held for a platform that runs by now, held for another reason, or installed while its module has not landed yet | Warning | `[ModuleSet] WAITING for an update pass` | the next update pass that brings that version in |
 | A package without a module; the dependency is behind and its update policy is not automatic | Error | `[ModuleSet] an installed package's dependency has to be UPDATED BY HAND` | somebody updates the dependency |
 | A package without a module; the dependency is ABOVE the required range | Error | `[ModuleSet] an installed package has to be UPDATED` | an update of that package |

@@ -157,12 +157,25 @@ public class AModuleSetRefusalSaysWhatEndsItTest : IDisposable
     public async Task ADependencyThatDoesNotUpdateByItself_IsAnError_NamingItsPolicy()
     {
         using var landing = await Landed();
+        var manual = Ai("4.14.0") with { UpdatePolicy = PackageUpdatePolicy.None, AutoUpdate = false };
+        await Wave(landing, manual, Notes("AI@^4.14.0"));  // nobody can update it before the roll
         running = "4.0.16798";
-        await Wave(landing, Ai("4.14.0") with { UpdatePolicy = PackageUpdatePolicy.None, AutoUpdate = false }, Notes("AI@^4.14.0"));
+        await Wave(landing, manual, Notes("AI@^4.14.0"));
 
-        var line = Reported().Should().ContainSingle().Which;
-        (line.Level, line.Template).Should().Be((LogLevel.Error, ByHand));
-        line.Message.Should().Contain("its update policy is None");
+        Reported().Select(l => (l.Level, l.Template)).Should().Equal((LogLevel.Warning, Waiting), (LogLevel.Error, ByHand));
+        Reported()[0].Message.Should().Contain("its update policy is None): update it after the platform roll");
+        Reported()[1].Message.Should().Contain("its update policy is None): update it to a version that meets it");
+    }
+
+    /// <summary>The updater holds nothing against a platform it cannot read, so its next pass installs the version.</summary>
+    [Fact]
+    public async Task AnUnreadablePlatform_LeavesAWaitForTheNextPass()
+    {
+        using var landing = await Landed();
+        running = "";
+        await Wave(landing, Ai("4.14.0"), Notes("AI@^4.14.0"));
+
+        Reported().Select(l => (l.Level, l.Template)).Should().Equal((LogLevel.Warning, NextPass));
     }
 
     /// <summary>No module is held for a package without one, so the activation report has to name it itself.</summary>

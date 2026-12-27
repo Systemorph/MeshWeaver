@@ -117,7 +117,7 @@ internal static class ModuleHoldStore
 /// <param name="Requirement">The requirement as declared.</param>
 /// <param name="Module">The module it requires.</param>
 /// <param name="LoadedVersion">The landed version of that module.</param>
-/// <param name="IsWait">True when an update pass or a platform roll ends it, false when somebody has to act.</param>
+/// <param name="IsWait">True when it waits for an update pass or a platform roll, false when somebody has to act now.</param>
 /// <param name="Reason">Both packages, both versions, and what ends it.</param>
 /// <param name="Since">When this requirement was first unmet by this version (UTC).</param>
 public sealed record UnmetRequirement(

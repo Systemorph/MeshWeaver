@@ -202,18 +202,21 @@ public static class ModuleDependencyFloor
 
         if (floor.NeedsADependentUpdate)
             return floor;
+        // The updater holds for a platform before it asks the policy, so a manual package can be held too.
+        PackageUpdatePolicy? manual = record.EffectiveUpdatePolicy is var policy && policy != PackageUpdatePolicy.Auto ? policy : null;
         if (PackagePlatformFloorGate.HeldVersionOf(record.HeldUpdate) is { } platformHeld && Meets(platformHeld)
             && PackagePlatformFloorGate.HeldFloorOf(record.HeldUpdate) is { } platform
             && PlatformFloor.Evaluate(platform, runningPlatform).IsHeld)
-            return floor with { AwaitedVersion = platformHeld, AwaitedPlatform = platform };
-        if (record.EffectiveUpdatePolicy != PackageUpdatePolicy.Auto)
-            return floor with { ManualPolicy = record.EffectiveUpdatePolicy };
+            return floor with { AwaitedVersion = platformHeld, AwaitedPlatform = platform, ManualPolicy = manual };
+        if (manual is not null)
+            return floor with { ManualPolicy = manual };
         if (Meets(record.ReleasedVersion))
             return floor with
             {
                 AwaitedVersion = record.ReleasedVersion,
                 AwaitedUpdate = "is installed, its module has not landed yet and lands with an update pass",
             };
+        // Also when the running platform cannot be read: the updater holds nothing then and installs it.
         if (PackageHoldAuthority.HeldVersionOf(record.HeldUpdate) is { } held && Meets(held)
             && !PackageDependencyFloorGate.IsNotInstalledHold(record.HeldUpdate))
             return floor with
@@ -387,11 +390,11 @@ public sealed record UnmetDependencyFloor(
     public string? AwaitedUpdate { get; init; }
 
     /// <summary>The dependency's update policy when it keeps the package from updating by itself, so somebody
-    /// has to update it; null when it updates by itself or a platform is awaited.</summary>
+    /// has to update it (after the roll, when a platform is awaited); null when it updates by itself.</summary>
     public PackageUpdatePolicy? ManualPolicy { get; init; }
 
-    /// <summary>Whether this ends without anybody acting: a platform roll or an update pass is known to bring in
-    /// a version that meets the requirement.</summary>
+    /// <summary>Whether there is nothing to do now: a version that meets the requirement is known and waits for a
+    /// platform roll or an update pass.</summary>
     public bool IsWait => AwaitedPlatform is not null || AwaitedUpdate is not null;
 
     /// <summary>Whether the loaded dependency is already ABOVE the requirement: no later build of it can meet
@@ -404,6 +407,9 @@ public sealed record UnmetDependencyFloor(
     public string Describe() => Finding()
         + (AwaitedPlatform is { } platform
             ? $"; '{Dependency}' {AwaitedVersion} meets it and needs platform ≥ {platform}"
+              + (ManualPolicy is { } byHand
+                  ? $"; '{Dependency}' does not update by itself (its update policy is {byHand}): update it after the platform roll"
+                  : "")
             : AwaitedUpdate is { } update
                 ? $"; '{Dependency}' {AwaitedVersion} meets it and {update}"
             : NeedsADependentUpdate
