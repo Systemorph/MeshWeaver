@@ -239,12 +239,16 @@ internal static class PackageUpdateReconciler
         // every stamp site is reached only when record ≠ candidate, so once the served candidate
         // equals the installed content the hold is stale — and this gate returns before any path
         // that clears one. Measured on memex 2026-12-19: MyAi, Publish, Video held 17–22 days.
+        // 🚨 …unless ANOTHER pass lists a version at least as new and stated the hold: then it is that
+        // pass's to end. Clearing it here and stamping it there rewrote the record on every pass
+        // (PackageHoldAuthority).
+        var pass = PackageHoldAuthority.PassOf(binding, source);
         if (string.Equals(record.ModuleVersion, pkg.ModuleVersion, StringComparison.Ordinal))
             // Only a pass that speaks for the record's origin clears it (the unbound registry lane, or
             // a pass bound to the origin the record was installed from): a foreign watched repository
             // listing the same content did not decide the hold, and clearing it there would let the
             // lane that did re-stamp it with a new since-when on its next pass.
-            return ClearHoldAtCandidate(binding, hub, accessService, pkg, record, recordPath, logger)
+            return ClearHoldAtCandidate(binding, pass, hub, accessService, pkg, record, recordPath, logger)
                 .SelectMany(_ => DeclaresAsTheCandidate(record, pkg)
                     ? Observable.Return(Unit.Default)
                     : HealDeclarations(hub, accessService, pkg, record, recordPath, logger));
@@ -255,7 +259,7 @@ internal static class PackageUpdateReconciler
         // before the floor gate, so a foreign candidate cannot even stamp a hold on the record.
         if (binding is null)
             return DecideBound(hub, meshService, accessService, source, sourceRef, pkg, record, recordPath,
-                provenance, logger, listed);
+                provenance, logger, listed, pass);
         // A pinned package is skipped on a bound pass, BEFORE the floor gate: nothing moves for it, so
         // nothing is bound, refused, held or dispatched. Handing it to DecideBound would let a candidate
         // from ANY watched repository — a foreign one included — stamp or clear HeldUpdate and dispatch
@@ -272,7 +276,7 @@ internal static class PackageUpdateReconciler
             .SelectMany(bound => bound is null
                 ? Observable.Return(Unit.Default)
                 : DecideBound(hub, meshService, accessService, source, sourceRef, pkg, bound, recordPath,
-                    provenance, logger, listed));
+                    provenance, logger, listed, pass));
     }
 
     /// <summary>
@@ -411,7 +415,8 @@ internal static class PackageUpdateReconciler
         string recordPath,
         string provenance,
         ILogger? logger,
-        IReadOnlySet<string>? listed)
+        IReadOnlySet<string>? listed,
+        string pass)
         // 🚨 WHICH REPOSITORY A PACKAGE SYNCS FROM never depends on whether its next version's floor
         // is met (maintainer, 2026-12-03). The re-point runs BEFORE the floor gate: measured on the
         // company instance, Crm 4.4.1 (floor 4.0.14836) was floor-held on 4.0.14827, the floor gate
@@ -420,7 +425,7 @@ internal static class PackageUpdateReconciler
         // gate before it lands anything, so a floor-held package stays held.
         => FollowPublication(hub, pkg, record, listed, logger)
             .SelectMany(_ => DecideFloor(hub, meshService, accessService, source, sourceRef, pkg, record,
-                recordPath, provenance, logger, listed));
+                recordPath, provenance, logger, pass));
 
     /// <summary>
     /// <see cref="SyncSourceFollowsPublication.Reconcile"/> for a package set to update automatically
@@ -451,7 +456,7 @@ internal static class PackageUpdateReconciler
         string recordPath,
         string provenance,
         ILogger? logger,
-        IReadOnlySet<string>? listed)
+        string pass)
     {
         // 🚨 policy package-min-mesh-version — the candidate is USABLE here only if the running
         // platform satisfies its declared floor. A held candidate is neither applied nor offered:
@@ -461,7 +466,11 @@ internal static class PackageUpdateReconciler
         // synced onto 3.0.0-ci.9412/9414 and left 14 NodeTypes with no usable assembly).
         var floor = PackagePlatformFloorGate.Evaluate(hub, pkg);
         if (floor.IsHeld)
-            return PackagePlatformFloorGate.RecordHold(hub, pkg, record, floor, logger);
+            // Not MayHold: a floor states a fact about THIS candidate whatever its number, so only a newer
+            // version another pass holds keeps it off the record.
+            return PackageHoldAuthority.AnotherPassHolds(record, pkg, pass)
+                ? LeaveTheHold(hub, accessService, recordPath, pkg, record, logger)
+                : PackagePlatformFloorGate.RecordHold(hub, pkg, record, floor, logger, pass);
         if (floor.Kind == PlatformFloorKind.Advisory)
             logger?.LogInformation("Package update: {Id} {Advisory}", pkg.Id, floor.Reason);
 
@@ -472,11 +481,14 @@ internal static class PackageUpdateReconciler
         // ANOTHER reason (sync-owned content), and then it says so in its own words.
         // Only a FLOOR hold ends because the floor is met; a hold for another reason is re-decided by
         // the lane that stamped it and keeps its since-when (review on MeshWeaver#6065).
+        // …and only by the pass whose listing it is: this candidate's met floor says nothing about the
+        // newer version another pass holds.
         var proceed = PackagePlatformFloorGate.IsFloorHold(record.HeldUpdate)
+                      && !PackageHoldAuthority.AnotherPassHolds(record, pkg, pass)
             ? ClearFloorHold(hub, accessService, recordPath, record, logger)
             : Observable.Return(record);
         return proceed.SelectMany(current => DecidePolicy(
-            hub, meshService, accessService, source, sourceRef, pkg, current, recordPath, provenance, logger));
+            hub, meshService, accessService, source, sourceRef, pkg, current, recordPath, provenance, logger, pass));
     }
 
     /// <summary>The policy half of <see cref="Decide"/> — reached only once the floor is met.</summary>
@@ -490,7 +502,8 @@ internal static class PackageUpdateReconciler
         PackageManifest record,
         string recordPath,
         string provenance,
-        ILogger? logger)
+        ILogger? logger,
+        string pass)
     {
         var delta = DescribeDelta(pkg, record);
         var detail = Describe(delta);
@@ -509,8 +522,12 @@ internal static class PackageUpdateReconciler
         // owner has already landed.
         IObservable<Unit> UnlessADependencyHolds(Func<PackageManifest, IObservable<Unit>> proceed) =>
             PackageDependencyFloorGate.Evaluate(hub, pkg, logger).SelectMany(unmet => unmet is null
-                ? PackageDependencyFloorGate.ClearMetHold(hub, record, logger).SelectMany(proceed)
-                : PackageDependencyFloorGate.RecordHold(hub, pkg, record, unmet, logger));
+                ? (PackageHoldAuthority.AnotherPassHolds(record, pkg, pass)
+                    ? Observable.Return(record)
+                    : PackageDependencyFloorGate.ClearMetHold(hub, record, logger)).SelectMany(proceed)
+                : PackageHoldAuthority.AnotherPassHolds(record, pkg, pass)
+                    ? LeaveTheHold(hub, accessService, recordPath, pkg, record, logger)
+                    : PackageDependencyFloorGate.RecordHold(hub, pkg, record, unmet, logger, pass));
 
         // The PACKAGE's own policy decides — never the platform's image policy (Admin/UpdatePolicy),
         // which governs the image roll alone since 2026-09-14.
@@ -548,8 +565,10 @@ internal static class PackageUpdateReconciler
                             .SyncedModules(hub, PackageInstaller.TargetPartitionOf(pkg.Id, pkg))
                             .SelectMany(synced => PartitionContentOwnership.SyncDelivered(ownership, synced, pkg.Id, pkg.ModuleVersion)
                                 ? AdoptSyncedContent(hub, accessService, recordPath, pkg, logger)
-                                : HoldForSync(hub, meshService, accessService, recordPath, pkg, record,
-                                    ownership, synced, name, detail, delta, provenance, logger))
+                                : PackageHoldAuthority.MayHold(record, pkg, pass)
+                                    ? HoldForSync(hub, meshService, accessService, recordPath, pkg, record,
+                                        ownership, synced, name, detail, delta, provenance, logger, pass)
+                                    : LeaveTheHold(hub, accessService, recordPath, pkg, record, logger))
                         : Notify(
                         hub, meshService, accessService, recordPath, pkg, record, SyncOwnedPartitionKind,
                         LocalizableText.Keyed(
@@ -592,22 +611,10 @@ internal static class PackageUpdateReconciler
         logger?.LogInformation(
             "Package update: {Id} — the platform now satisfies the floor that held it ({Held}); the hold "
             + "is cleared and the update is decided again.", record.Id, record.HeldUpdate);
-        var cleared = record with
-        {
-            HeldUpdate = null,
-            HeldUpdateDispatch = null,
-            HeldUpdateDispatchedAt = null,
-            HeldSince = null,
-        };
+        var cleared = PackageHoldAuthority.WithoutHold(record);
         // RunAsSystem, never Observable.Using (#1790): the install-records partition is System-owned.
         return accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
-                .Update<PackageManifest>(current => current with
-                {
-                    HeldUpdate = null,
-                    HeldUpdateDispatch = null,
-                    HeldUpdateDispatchedAt = null,
-                    HeldSince = null,
-                }))
+                .Update<PackageManifest>(PackageHoldAuthority.WithoutHold))
             .Take(1)
             .Select(_ => cleared)
             .DefaultIfEmpty(cleared)
@@ -676,6 +683,7 @@ internal static class PackageUpdateReconciler
             HeldUpdateDispatch = null,
             HeldUpdateDispatchedAt = null,
             HeldSince = null,
+            HeldFrom = null,
         };
 
     /// <summary>Whether <paramref name="record"/> already states the requirements the candidate at
@@ -749,25 +757,50 @@ internal static class PackageUpdateReconciler
             && InstallOrigin.Decide(recordOrigin, passOrigin, null) == OriginVerdict.Bound);
 
     private static IObservable<Unit> ClearHoldAtCandidate(
-        InstallOriginBinding? binding,
+        InstallOriginBinding? binding, string pass,
         IMessageHub hub, AccessService accessService, PackageManifest pkg, PackageManifest record,
         string recordPath, ILogger? logger)
     {
-        if (!HoldsForAnotherCandidate(record, pkg) || !SpeaksForTheRecord(record.Origin, binding?.Origin))
+        bool Ends(PackageManifest r) => HoldsForAnotherCandidate(r, pkg)
+            && SpeaksForTheRecord(r.Origin, binding?.Origin)
+            && !PackageHoldAuthority.AnotherPassHolds(r, pkg, pass);
+        if (!Ends(record))
             return Observable.Return(Unit.Default);
         logger?.LogInformation(
             "Package update: {Id} is at the served content ({Hash}) but its record still says '{Held}'; "
             + "the hold named another candidate and is cleared.", pkg.Id, pkg.ModuleVersion, record.HeldUpdate);
         return accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
                 // Re-checked on the owner's current value: a record that moved keeps its hold.
-                .Update<PackageManifest>(current => HoldsForAnotherCandidate(current, pkg) && SpeaksForTheRecord(current.Origin, binding?.Origin)
-                    ? current with
-                    {
-                        HeldUpdate = null,
-                        HeldUpdateDispatch = null,
-                        HeldUpdateDispatchedAt = null,
-                        HeldSince = null,
-                    }
+                .Update<PackageManifest>(current => Ends(current) ? PackageHoldAuthority.WithoutHold(current) : current))
+            .Take(1)
+            .Select(_ => Unit.Default)
+            .DefaultIfEmpty(Unit.Default)
+            .Catch((Exception ex) =>
+            {
+                logger?.LogWarning(ex, "Package update: clearing the stale hold on {Path} failed.", recordPath);
+                return Observable.Return(Unit.Default);
+            });
+    }
+
+    /// <summary>
+    /// The candidate this pass lists is not a held update of this record: it is older than what is
+    /// installed, or another pass holds a version at least as new (<see cref="PackageHoldAuthority"/>).
+    /// Nothing is stamped and nothing is told. Only a note that is stale for EVERY pass — it names a
+    /// version older than the installed one — is cleared. Never faults.
+    /// </summary>
+    private static IObservable<Unit> LeaveTheHold(
+        IMessageHub hub, AccessService accessService, string recordPath, PackageManifest pkg, PackageManifest record,
+        ILogger? logger)
+    {
+        logger?.LogInformation(
+            "Package update: {Id} — the listed {Candidate} is older than the installed {Installed} or than the version "
+            + "another update pass holds ({Held}); no hold is recorded for it.",
+            pkg.Id, pkg.ReleasedVersion ?? pkg.Version, PackagePlatformFloorGate.RecordVersionOf(record), record.HeldUpdate ?? "none");
+        if (!PackageHoldAuthority.IsStale(record))
+            return Observable.Return(Unit.Default);
+        return accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
+                .Update<PackageManifest>(current => PackageHoldAuthority.IsStale(current)
+                    ? PackageHoldAuthority.WithoutHold(current)
                     : current))
             .Take(1)
             .Select(_ => Unit.Default)
@@ -811,17 +844,24 @@ internal static class PackageUpdateReconciler
         string detail,
         (int Changed, int Removed)? delta,
         string provenance,
-        ILogger? logger)
+        ILogger? logger,
+        string pass)
     {
         var sentence = SyncHoldSentence(pkg, synced, ownership.Partition);
         var stamp = string.Equals(record.HeldUpdate, sentence, StringComparison.Ordinal)
             ? Observable.Return(Unit.Default)
             : accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
-                    .Update<PackageManifest>(current => current with
-                    {
-                        HeldUpdate = sentence,
-                        HeldSince = current.HeldSince ?? DateTimeOffset.UtcNow,
-                    }))
+                    // Re-checked on the owner's current value: a record that moved, or that another pass
+                    // holds for a newer version since this pass read it, keeps what it says.
+                    .Update<PackageManifest>(current => PackageDependencyFloorGate.Moved(current, record)
+                                                        || !PackageHoldAuthority.MayHold(current, pkg, pass)
+                        ? current
+                        : current with
+                        {
+                            HeldUpdate = sentence,
+                            HeldSince = current.HeldSince ?? DateTimeOffset.UtcNow,
+                            HeldFrom = pass,
+                        }))
                 .Take(1)
                 .Select(_ => Unit.Default)
                 .DefaultIfEmpty(Unit.Default)

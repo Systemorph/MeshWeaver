@@ -3258,6 +3258,7 @@ public static class PackageInstaller
                     HeldUpdateDispatch = null,
                     HeldUpdateDispatchedAt = null,
                     HeldSince = null,
+                    HeldFrom = null,
                     // The per-package policy (Auto / Notify / None) — seeded once, carried
                     // forward on every re-stamp; the legacy flag is kept consistent for readers
                     // that still branch on it.

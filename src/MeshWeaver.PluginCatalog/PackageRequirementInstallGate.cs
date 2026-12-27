@@ -260,7 +260,7 @@ internal static class PackageRequirementInstallGate
     /// 🚨 The level a requirement hold is said at: <see cref="LogLevel.Error"/> when it is NEW — the
     /// install record does not already carry this exact hold — and <see cref="LogLevel.Information"/>
     /// when the record already names it (<see cref="PackageDependencyFloorGate.HeldSentence"/>, the
-    /// same sentence <see cref="PackageDependencyFloorGate.RecordHold"/> stamps and compares).
+    /// same sentence <c>PackageDependencyFloorGate.RecordHold</c> stamps and compares).
     ///
     /// <para><b>Measured on the control instance (2026-12-01 → 12-08).</b> One update held on a
     /// requirement the package source does not offer for that instance's plan was re-decided on every
@@ -286,7 +286,7 @@ internal static class PackageRequirementInstallGate
     }
 
     /// <summary>The production seams: install records through the mesh's store, the install through
-    /// the one orchestrator, the hold through <see cref="PackageDependencyFloorGate.RecordHold"/>.</summary>
+    /// the one orchestrator, the hold through <c>PackageDependencyFloorGate.RecordHold</c>.</summary>
     public static Seams For(
         IMessageHub hub, IPackageSource source, string sourceRef, string? authorizingUserId,
         ILogger? logger, IStorageAdapter persistence) => new(
