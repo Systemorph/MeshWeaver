@@ -56,6 +56,10 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
                     return Observable.Return(hit.Token);
                 return Exchange(origin, key, wanted).Select(answer =>
                 {
+                    // Expired entries go with every exchange, so a rotated key leaves nothing behind.
+                    var now = Clock.GetUtcNow();
+                    foreach (var old in tokens.Where(t => t.Value.ExpiresAt <= now))
+                        tokens.TryRemove(old);
                     tokens[cacheKey] = (answer.AccessToken, Clock.GetUtcNow().AddSeconds(answer.ExpiresIn));
                     return answer.AccessToken;
                 });
