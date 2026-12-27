@@ -88,14 +88,17 @@ public class ADeletedNodeIsNotSentAnUnsubscribeTest(ADeletedNodeIsNotSentAnUnsub
                 .ConfigureServices(services => services.AddSingleton<SentUnsubscribes>())
                 .ConfigureHub(config => config.WithRoutes(routes => routes.WithHandler(delivery =>
                 {
-                    // An earlier route handler may have packaged the message for the wire already.
-                    var isUnsubscribe = delivery.Message is UnsubscribeRequest
-                        || delivery.Message is RawJson raw
-                        && raw.Content.Contains(nameof(UnsubscribeRequest), StringComparison.Ordinal);
-                    if (isUnsubscribe && delivery.Target is { } target)
+                    if (IsUnsubscribe(delivery.Message) && delivery.Target is { } target)
                         routes.Hub.ServiceProvider.GetRequiredService<SentUnsubscribes>().Record(target.Path);
                     return Observable.Return(delivery);
                 })));
+
+        /// <summary>By type, never by text: another message may mention the name in its payload.</summary>
+        private static bool IsUnsubscribe(object message) =>
+            // An earlier route handler may have packaged the message for the wire already.
+            message is UnsubscribeRequest
+            || message is RawJson raw
+            && DeliveryPayloadBounds.Discriminator(raw.Content) == nameof(UnsubscribeRequest);
     }
 
     /// <summary>The targets of the <see cref="UnsubscribeRequest"/>s one silo's router was handed.</summary>
