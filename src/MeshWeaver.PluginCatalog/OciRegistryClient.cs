@@ -113,8 +113,9 @@ public sealed class OciRegistryClient
         }
     }
 
-    /// <summary>The named <see cref="HttpClient"/> used when the caller names none.</summary>
-    public const string DefaultHttpClientName = "MeshWeaver.Oci";
+    /// <summary>The named <see cref="HttpClient"/> used when the caller names none. No dot in it: telemetry
+    /// withholds a dotted name, so a timeout of this client could not be attributed (MeshWeaver#10361).</summary>
+    public const string DefaultHttpClientName = "oci-registry";
 
     // Shared fallback when no IHttpClientFactory is registered — HttpClient is designed to be
     // long-lived and shared; a per-call `new HttpClient()` leaks sockets. Immutable shared
