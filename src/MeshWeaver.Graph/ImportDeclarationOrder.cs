@@ -19,6 +19,9 @@ internal sealed record ImportingReplica(IClusterMembership Membership, DateTimeO
     /// <summary>This process's identity in the cluster.</summary>
     internal string Id => Membership.LocalIdentity;
 
+    /// <summary>Whether the cluster positively knows this process to be its only member.</summary>
+    internal bool IsAlone => Membership.AliveMembers is { } members && members.All(m => m == Id);
+
     /// <summary>Whether the cluster positively knows <paramref name="replica"/> to be running.</summary>
     internal bool IsRunning(string replica) => Membership.StateOf(replica) == ClusterMemberState.Alive;
 }
@@ -92,8 +95,11 @@ internal sealed record ImportDeclarations(ImmutableDictionary<string, ReplicaDec
                 [.. contributors.Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase)])));
 
     /// <summary>The running replica's declaration that <paramref name="replica"/> must yield to, or null.</summary>
+    /// <remarks>Null as well for a replica that has declared nothing here.</remarks>
     internal ReplicaDeclaration? Overruling(ImportingReplica replica)
     {
+        if (!Replicas.TryGetValue(replica.Id, out var mine))
+            return null;
         var winner = Replicas
             .Where(e => e.Key == replica.Id || replica.IsRunning(e.Key))
             .Select(e => e.Value)
@@ -101,12 +107,13 @@ internal sealed record ImportDeclarations(ImmutableDictionary<string, ReplicaDec
             .ThenByDescending(d => d.Since)
             .ThenByDescending(d => d.Fingerprint, StringComparer.Ordinal)
             .First();
-        return winner.Fingerprint == Replicas[replica.Id].Fingerprint ? null : winner;
+        return winner.Fingerprint == mine.Fingerprint ? null : winner;
     }
 
     /// <summary>
-    /// The contributors a running replica, or the one that declared last, has and
-    /// <paramref name="replica"/> does not.
+    /// The contributors <paramref name="replica"/> lacks and another one has: a running replica, or the
+    /// departed one whose content was first declared most recently, so that a replica left alone with
+    /// an incomplete declaration still says so.
     /// </summary>
     internal ImmutableArray<string> AbsentFrom(ImportingReplica replica)
     {
@@ -116,7 +123,7 @@ internal sealed record ImportDeclarations(ImmutableDictionary<string, ReplicaDec
             .. others.Where(e => replica.IsRunning(e.Key))
                 .Concat(others.OrderByDescending(e => e.Value.Since).Take(1))
                 .SelectMany(e => e.Value.Contributors)
-                .Except(Replicas[replica.Id].Contributors, StringComparer.OrdinalIgnoreCase)
+                .Except(Replicas.TryGetValue(replica.Id, out var mine) ? mine.Contributors : [], StringComparer.OrdinalIgnoreCase)
                 .Order(StringComparer.OrdinalIgnoreCase)
         ];
     }
@@ -162,9 +169,11 @@ internal static class ImportDeclarationExtensions
             : ImportDeclarations.None;
 
     /// <summary>
-    /// Records what <paramref name="replica"/> declares and emits the declaration it must yield to, or
-    /// null when it may import. A contributor another replica has and this one lacks is a Warning. A
-    /// record that cannot be read or written never stops an import: it warns and emits null.
+    /// Records what <paramref name="replica"/> declares and emits null when it may import, or the
+    /// outcome with which it yields (<see cref="StaticRepoImportResult.Yielded"/>). A contributor
+    /// another replica has and this one lacks is a Warning. A record that stays unreadable or
+    /// unwritable after <see cref="Waits"/> makes the replica yield, unless the cluster knows it to be
+    /// the only member: then nobody can disagree with it.
     /// </summary>
     /// <param name="hub">The import hub.</param>
     /// <param name="source">The source being imported.</param>
@@ -172,32 +181,57 @@ internal static class ImportDeclarationExtensions
     /// <param name="replica">This replica.</param>
     /// <param name="write">The importer's own upsert, which writes bookkeeping as System.</param>
     /// <param name="logger">Optional logger.</param>
-    internal static IObservable<ReplicaDeclaration?> DeclareImport(
+    internal static IObservable<string?> DeclareImport(
         this IMessageHub hub, IStaticRepoSource source, string fingerprint, ImportingReplica replica,
         Func<MeshNode, IObservable<int>> write, ILogger? logger) =>
-        hub.GetMeshNode($"{source.Partition}/_Activity/{ImportDeclarations.NodeId}", TimeSpan.FromSeconds(10))
+        Observable.Defer(() =>
+                hub.GetMeshNode($"{source.Partition}/_Activity/{ImportDeclarations.NodeId}", TimeSpan.FromSeconds(10)))
             .Take(1)
             .Select(node => node.ToImportDeclarations(hub.JsonSerializerOptions))
             .SelectMany(before =>
             {
                 var now = before.WithDeclaration(replica, fingerprint, source.Contributors);
+                // A replica re-checking the same declaration must not add a write per import.
+                return (now.AgreesOn(replica, before)
+                        ? Observable.Return(0)
+                        : write(now.ToNode(source.Partition, hub.JsonSerializerOptions)))
+                    .Select(_ => now);
+            })
+            .RetryWhen(faults => faults
+                .Select((fault, attempt) => attempt < Waits.Length
+                    ? Observable.Timer(Waits[attempt])
+                    : Observable.Throw<long>(fault))
+                .Concat())
+            .Select(now =>
+            {
                 if (now.AbsentFrom(replica) is { IsEmpty: false } absent)
                     logger?.LogWarning(
                         "[StaticRepoImport] {Partition}: this replica's declaration is INCOMPLETE — it lacks "
                         + "{Absent}, which another replica declared. An absent contributor is not a removal: "
                         + "nothing of theirs is pruned. If their module was meant to load here, it did not.",
                         source.Partition, string.Join(", ", absent));
-                // A replica re-checking the same declaration must not add a write per import.
-                return (now.AgreesOn(replica, before)
-                        ? Observable.Return(0)
-                        : write(now.ToNode(source.Partition, hub.JsonSerializerOptions)))
-                    .Select(_ => now.Overruling(replica));
+                if (now.Overruling(replica) is not { } overruling)
+                    return null;
+                logger?.LogInformation(
+                    "[StaticRepoImport] {Partition}: a running replica declares newer or more complete "
+                    + "content ({Overruling}, first declared {Since:u}); this replica's {Fingerprint} was "
+                    + "not imported: nothing written, nothing pruned.",
+                    source.Partition, overruling.Fingerprint, overruling.Since, fingerprint);
+                return StaticRepoImportResult.SupersededOutcome;
             })
-            .Catch<ReplicaDeclaration?, Exception>(ex =>
+            .Catch<string?, Exception>(ex =>
             {
-                logger?.LogWarning(ex,
+                var yields = !replica.IsAlone;
+                logger?.LogError(ex,
                     "[StaticRepoImport] {Partition}: the record of what each replica declares could not be "
-                    + "read or written — importing without an order between replicas.", source.Partition);
-                return Observable.Return<ReplicaDeclaration?>(null);
+                    + "read or written. {Consequence}", source.Partition,
+                    yields
+                        ? "Other replicas may be running, so this one imports nothing and prunes nothing "
+                          + "until the cluster's membership changes."
+                        : "This is the only replica, so it imports.");
+                return Observable.Return(yields ? StaticRepoImportResult.OrderUnknownOutcome : null);
             });
+
+    /// <summary>The waits between attempts at a record that cannot be read or written.</summary>
+    private static readonly ImmutableArray<TimeSpan> Waits = [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3)];
 }

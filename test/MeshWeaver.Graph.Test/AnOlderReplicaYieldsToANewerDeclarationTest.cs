@@ -50,6 +50,7 @@ public class AnOlderReplicaYieldsToANewerDeclarationTest(ITestOutputHelper outpu
         public string LocalIdentity => me;
         public ClusterMemberState StateOf(string identity) =>
             gone.Contains(identity) ? ClusterMemberState.Gone : ClusterMemberState.Alive;
+        public IReadOnlyCollection<string>? AliveMembers { get; init; }
     }
 
     private readonly HashSet<string> gone = [];
@@ -186,6 +187,31 @@ public class AnOlderReplicaYieldsToANewerDeclarationTest(ITestOutputHelper outpu
         declarations.Overruling(rolledBack)!.Fingerprint.Should().Be("B");
         gone.Add("b1");
         declarations.Overruling(rolledBack).Should().BeNull();
+    }
+
+    /// <summary>
+    /// 🚨 A record that cannot be written must not bring the unordered import back: with other replicas
+    /// running, or an unknown roster, this one yields. The sole member imports, since nobody disagrees.
+    /// </summary>
+    [Theory(Timeout = 60_000)]
+    [InlineData("me,other", StaticRepoImportResult.OrderUnknownOutcome)]
+    [InlineData(null, StaticRepoImportResult.OrderUnknownOutcome)]
+    [InlineData("me", null)]
+    public async Task ARecordThatCannotBeWritten_MakesAReplicaYield_UnlessItIsAlone(string? alive, string? expected)
+    {
+        var replica = new ImportingReplica(new Cluster("me", gone) { AliveMembers = alive?.Split(',') }, T0);
+        var attempts = 0;
+
+        var outcome = await Mesh.DeclareImport(new Catalogue(NewPartition(), true, "a"), "F", replica,
+                _ => Observable.Defer(() =>
+                {
+                    attempts++;
+                    return Observable.Throw<int>(new InvalidOperationException("the store refused"));
+                }), logger: null)
+            .FirstAsync().Timeout(TimeSpan.FromSeconds(50)).Await(TestContext.Current.CancellationToken);
+
+        outcome.Should().Be(expected);
+        attempts.Should().Be(3);
     }
 
     /// <summary>Same content is no conflict, and two made at the same instant have exactly one winner.</summary>

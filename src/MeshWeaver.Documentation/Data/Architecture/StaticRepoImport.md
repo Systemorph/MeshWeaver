@@ -324,7 +324,7 @@ The moment belongs to the content, not to the process, because nothing a replica
 | A contributor (a module) is absent on one replica | That replica never overrules a complete one, prunes nothing the contributor put there, and logs a Warning naming what is absent. |
 | No cluster (monolith, tests) | No second replica, so no order and no record. |
 
-🚨 Whoever registers such a source imports it again when the cluster's membership changes (`IClusterMembershipFeed`); without that, a replica that yielded would wait for its next start. A record that cannot be read or written never stops an import; it warns and imports without an order. A replica from before this rule does not know it, so the first roll that brings the rule in is still unordered on the old side.
+🚨 Whoever registers such a source imports it again when the cluster's membership changes (`IClusterMembershipFeed`); without that, a replica that yielded would wait for its next start. A record that cannot be read or written, after two more attempts, makes the replica yield too (outcome `DeclarationOrderUnknown`, an Error in the log), because importing without an order is the defect itself; only a replica the cluster knows to be its sole member imports anyway. `StaticRepoImportResult.Yielded` covers both outcomes. A replica from before this rule does not know it, so the first roll that brings the rule in is still unordered on the old side.
 
 ## Returning to a previously imported source
 

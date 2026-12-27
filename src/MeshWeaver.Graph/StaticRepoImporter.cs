@@ -33,6 +33,19 @@ public sealed record StaticRepoImportResult(string Partition, string Fingerprint
     public const string SupersededOutcome = "SupersededByNewerReplica";
 
     /// <summary>
+    /// The <see cref="Outcome"/> of an import that yielded because the record of what each replica
+    /// declares could not be read or written while other replicas were running: importing without an
+    /// order is what makes two replicas prune each other's nodes (MeshWeaver#10332).
+    /// </summary>
+    public const string OrderUnknownOutcome = "DeclarationOrderUnknown";
+
+    /// <summary>
+    /// Whether this import yielded to another replica: it wrote and pruned nothing, and the owner of
+    /// the source imports again when the cluster's membership changes.
+    /// </summary>
+    public bool Yielded => Outcome is SupersededOutcome or OrderUnknownOutcome;
+
+    /// <summary>
     /// The node paths this import actually WROTE (created or updated) — skipped-unchanged, claimed,
     /// preserved and failed nodes are absent. What a caller derives its recompile set from: only a
     /// node that really landed can leave a NodeType's assembly stale (an unchanged re-import writes
@@ -1268,19 +1281,10 @@ public static class StaticRepoImporter
             // overrule this one? Then this replica yields. See ImportDeclarations.
             .SelectMany(_ => replica is not null && source.DeclaredByReplica
                 ? hub.DeclareImport(source, fingerprint, replica, node => Upsert(hub, node), logger)
-                : Observable.Return<ReplicaDeclaration?>(null))
-            .SelectMany(overruling =>
-            {
-                if (overruling is null)
-                    return EvaluateSource();
-                logger?.LogInformation(
-                    "[StaticRepoImport] {Partition}: a running replica declares newer or more complete "
-                    + "content ({Overruling}, first declared {Since:u}); this replica's {Fingerprint} was "
-                    + "not imported: nothing written, nothing pruned.",
-                    source.Partition, overruling.Fingerprint, overruling.Since, fingerprint);
-                return Observable.Return(new StaticRepoImportResult(
-                    source.Partition, fingerprint, StaticRepoImportResult.SupersededOutcome));
-            });
+                : Observable.Return<string?>(null))
+            .SelectMany(yielded => yielded is null
+                ? EvaluateSource()
+                : Observable.Return(new StaticRepoImportResult(source.Partition, fingerprint, yielded)));
 
         IObservable<StaticRepoImportResult> EvaluateSource() => Observable.Return(Unit.Default)
             // Short-circuit: a Succeeded import activity for this fingerprint = already imported.
