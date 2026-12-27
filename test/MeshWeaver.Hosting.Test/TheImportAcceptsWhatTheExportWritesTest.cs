@@ -41,9 +41,9 @@ public class TheImportAcceptsWhatTheExportWritesTest(ITestOutputHelper output) :
 {
     private const string Space = "RoundTrip";
     private const string Marker = "$type";
-    private const int MaxDepth = 7;
 
     private readonly List<string> otherFiles = [];
+    private readonly SortedSet<string> unwritten = new(StringComparer.Ordinal);
     private int jsonFiles;
 
     /// <summary>Every position a nested object can take, each with a sealed and an open record.</summary>
@@ -85,7 +85,7 @@ public class TheImportAcceptsWhatTheExportWritesTest(ITestOutputHelper output) :
             try
             {
                 sample = Sample(type, []);
-                typed = sample.Deserialize(type, Options)!;
+                typed = Set(sample.Deserialize(type, Options), "the typed sample");
             }
             catch (Exception ex)
             {
@@ -93,13 +93,13 @@ public class TheImportAcceptsWhatTheExportWritesTest(ITestOutputHelper output) :
                 continue;
             }
             var typedJson = JsonSerializer.SerializeToNode(typed, typeof(object), Options);
-            var marked = Marked(typedJson, type);
+            var marked = Set(Marked(typedJson, type), "the marked form");
             foreach (var (form, content) in new (string, object)[]
                      {
                          ("typed", typed),
-                         ("raw", marked!.Deserialize<JsonElement>()),
-                         ("raw, as authored", Marked(sample, type)!.Deserialize<JsonElement>()),
-                         ("raw, database order", DatabaseOrder(marked).Deserialize<JsonElement>()),
+                         ("raw", marked.Deserialize<JsonElement>()),
+                         ("raw, as authored", Set(Marked(sample, type), "the authored form").Deserialize<JsonElement>()),
+                         ("raw, database order", Set(DatabaseOrder(marked), "the database form").Deserialize<JsonElement>()),
                      })
             {
                 if (await RoundTrip(content, ct) is { } problem)
@@ -108,10 +108,12 @@ public class TheImportAcceptsWhatTheExportWritesTest(ITestOutputHelper output) :
         }
 
         Output.WriteLine($"{types.Length} types, {jsonFiles} JSON files, {otherFiles.Count} others, {refused.Count} refused, {unsampled.Count} not sampled");
+        foreach (var line in unwritten) Output.WriteLine("NOT WRITTEN " + line);
         foreach (var line in unsampled) Output.WriteLine("NOT SAMPLED " + line);
         foreach (var line in refused) Output.WriteLine("REFUSED " + line);
         refused.Should().BeEmpty("the import must accept every file the export writes");
         unsampled.Should().BeEmpty("a type nobody could write is a type nobody checked");
+        unwritten.Should().BeEmpty("a member left out of the sample is a member nobody checked");
         // The strict rule reads JSON. A page (.md) never meets it, so the samples must not turn into pages.
         otherFiles.Count.Should().BeLessThan(jsonFiles / 20, "only page content is written in another format: "
             + string.Join(", ", otherFiles.Distinct()));
@@ -121,10 +123,10 @@ public class TheImportAcceptsWhatTheExportWritesTest(ITestOutputHelper output) :
     [Fact(Timeout = 120_000)]
     public async Task ANodeWithEveryMemberSet_IsAccepted()
     {
-        var sample = Sample(typeof(MeshNode), [])!.AsObject();
+        var sample = Set(Sample(typeof(MeshNode), []), "the node").AsObject();
         Output.WriteLine($"{sample.Count} members: {string.Join(", ", sample.Select(m => m.Key))}");
         sample.Count.Should().BeGreaterThan(20, "the sample must hold the node's members, or this checks nothing");
-        var node = sample.Deserialize<MeshNode>(Options)! with { Id = "node", Namespace = Space };
+        var node = Set(sample.Deserialize<MeshNode>(Options), "the node") with { Id = "node", Namespace = Space };
 
         (await RoundTrip(node, TestContext.Current.CancellationToken)).Should().BeNull();
     }
@@ -135,21 +137,24 @@ public class TheImportAcceptsWhatTheExportWritesTest(ITestOutputHelper output) :
     public void TheRawForm_CarriesAMarkerAtEveryPosition()
     {
         var sample = Sample(typeof(EveryPosition), []);
-        var authored = Marked(sample, typeof(EveryPosition))!;
-        var typed = sample.Deserialize<EveryPosition>(Options);
-        var raw = Marked(JsonSerializer.SerializeToNode<object>(typed!, Options), typeof(EveryPosition))!;
-        Output.WriteLine(raw.ToJsonString());
+        var authored = Marked(sample, typeof(EveryPosition));
+        var typed = Set(sample.Deserialize<EveryPosition>(Options), "the sample");
+        var raw = Marked(JsonSerializer.SerializeToNode<object>(typed, Options), typeof(EveryPosition));
+        Output.WriteLine(raw?.ToJsonString() ?? "null");
 
         foreach (var (position, type) in new[]
                  {
-                     (raw["sealed"], nameof(SealedPart)), (raw["sealed"]!["leaf"], nameof(SealedLeaf)),
-                     (raw["open"], nameof(OpenPart)), (raw["open"]!["leaf"], nameof(SealedLeaf)),
-                     (raw["anything"], nameof(SealedPart)),
-                     (raw["sealedItems"]![0], nameof(SealedPart)), (raw["openItems"]![0], nameof(OpenPart)),
-                     (raw["sealedEntries"]!["key"], nameof(SealedPart)), (authored["anyEntries"]!["key"], nameof(SealedPart)),
+                     (raw?["sealed"], nameof(SealedPart)), (raw?["sealed"]?["leaf"], nameof(SealedLeaf)),
+                     (raw?["open"], nameof(OpenPart)), (raw?["open"]?["leaf"], nameof(SealedLeaf)),
+                     (raw?["anything"], nameof(SealedPart)),
+                     (raw?["sealedItems"]?[0], nameof(SealedPart)), (raw?["openItems"]?[0], nameof(OpenPart)),
+                     (raw?["sealedEntries"]?["key"], nameof(SealedPart)), (authored?["anyEntries"]?["key"], nameof(SealedPart)),
                  })
-            position![Marker]!.ToString().Should().Be(type);
+            (position?[Marker]?.ToString()).Should().Be(type);
     }
+
+    private static T Set<T>(T? value, string what) where T : class =>
+        value ?? throw new InvalidOperationException($"{what} is null");
 
     private Task<string?> RoundTrip(object content, CancellationToken ct) => RoundTrip(
         new MeshNode("node", Space) { Name = "Node", NodeType = "RoundTrip/Record", Content = content }, ct);
@@ -157,7 +162,8 @@ public class TheImportAcceptsWhatTheExportWritesTest(ITestOutputHelper output) :
     private async Task<string?> RoundTrip(MeshNode node, CancellationToken ct)
     {
         var file = await Sync.SerializeOne(node, Space, [node.Path]).FirstAsync().Await(ct);
-        if (file!.Path.EndsWith(".json", StringComparison.Ordinal)) jsonFiles++;
+        if (file is null) return "the export wrote no file";
+        if (file.Path.EndsWith(".json", StringComparison.Ordinal)) jsonFiles++;
         else otherFiles.Add($"{node.Content?.GetType().Name}: {file.Path}");
         var read = await Sync.ParseFile(file, Space).FirstAsync().Await(ct);
         if (read.Problem is not null) return read.Problem;
@@ -182,7 +188,8 @@ public class TheImportAcceptsWhatTheExportWritesTest(ITestOutputHelper output) :
             return new JsonObject { ["any"] = "value" };
         if (type.IsEnum)
             return JsonSerializer.SerializeToNode(Enum.GetValues(type).Cast<object>().Last(), type, Options);
-        if (within.Count > MaxDepth || within.Contains(type)) return null;
+        // A type inside itself: the outer one already carries its members, so nothing goes unchecked.
+        if (within.Contains(type)) return null;
         var inner = within.Add(type);
         if (EntryOf(type) is { } entryType)
             return Sample(entryType, inner) is { } entry
@@ -195,6 +202,7 @@ public class TheImportAcceptsWhatTheExportWritesTest(ITestOutputHelper output) :
             case JsonTypeInfoKind.Object when type.IsAbstract || type.IsInterface:
                 var concrete = info.PolymorphismOptions?.DerivedTypes.Select(d => d.DerivedType)
                     .Where(d => !inner.Contains(d)).OrderBy(d => d.FullName, StringComparer.Ordinal).FirstOrDefault();
+                if (concrete is null) unwritten.Add($"{within.LastOrDefault()?.Name} -> {type.Name}: no concrete type");
                 return concrete is null ? null : Tagged(concrete, Sample(concrete, inner));
             case JsonTypeInfoKind.Object:
                 var sample = new JsonObject();
@@ -241,7 +249,7 @@ public class TheImportAcceptsWhatTheExportWritesTest(ITestOutputHelper output) :
         }
     }
 
-    private string KeyOf(Type type) => type == typeof(string) ? "key" : Scalar(type)!.ToString();
+    private string KeyOf(Type type) => type == typeof(string) ? "key" : Set(Scalar(type), "the key").ToString();
 
     private JsonNode? Scalar(Type type)
     {
