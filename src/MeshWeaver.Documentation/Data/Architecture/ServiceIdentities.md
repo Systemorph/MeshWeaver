@@ -48,6 +48,9 @@ gate for direct links). The tab is **master–detail**:
     path, in any partition) as the viewer: a global admin is not a data superuser, so a grant in a
     partition the viewer cannot read is not listed. There is no un-grant verb on this page; remove a
     grant on the node's Access Control tab.
+  - **Registered instance** — the path of one registered instance that may sign in as this identity with its
+    own registration key, so no token is copied to it. Empty unlinks. See
+    [Instance Identity](../InstanceIdentity).
   - **Danger zone** — **Revoke identity**, which is destructive and cannot be undone, so it opens a
     confirmation dialog naming the identity, and nothing is revoked until **Revoke** is pressed there.
 
