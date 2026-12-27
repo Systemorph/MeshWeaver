@@ -409,6 +409,13 @@ The kind stays `Adopted`, because the NodeTypes that arrived were adopted, and a
 mesh still does not fail on it. The ledger's summary line now says the content "did not arrive"
 rather than that it "is compiled here instead", which was never true of a module.
 
+### A package with nothing to compile is not a miss when no registry offers it
+
+No bake seals a package that ships only pages, skills or agents, so a registry may never list it. Its
+install record then decides: it lists files, none of them C# source, names no module, and the
+package's partition holds no NodeType. Such an attempt is `NothingToAdopt`. If any of that cannot be
+read, the attempt stays a `NotAdvertised` miss.
+
 ### A partial adoption says why each assembly was declined
 
 When a bundle's NodeType assemblies arrive but the seeder declines some of them, `/health`
