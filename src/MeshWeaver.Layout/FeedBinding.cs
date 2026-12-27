@@ -32,7 +32,7 @@ public static class FeedBinding
         => new MarkdownControl(new JsonPointerReference(LayoutAreaReference.GetDataPointer(id)))
             .WithBuildup((host, context, store) =>
             {
-                host.RegisterForDisposal(context.Area, markdown
+                host.RegisterForDisposal(context.Area, host.OwnFeed(markdown
                     .StartWithInline(loading)
                     .DistinctUntilChanged()
                     .Subscribe(
@@ -43,7 +43,7 @@ public static class FeedBinding
                                 .CreateLogger(typeof(FeedBinding))
                                 .LogWarning(ex, "Markdown {Id} in area {Area}: its feed failed", id, context.Area);
                             host.UpdateData(id, failed(ex));
-                        }));
+                        })));
                 return new(store, [], null);
             });
 }

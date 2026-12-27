@@ -1,8 +1,14 @@
 #pragma warning disable CS1591
+using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
+using System.Reactive.Linq;
+using System.Text.Json;
+using System.Threading.Tasks;
 using MeshWeaver.GitSync;
+using MeshWeaver.Mesh;
+using MeshWeaver.Messaging;
 using Xunit;
 
 namespace MeshWeaver.Documentation.Test;
@@ -140,5 +146,107 @@ public class ModuleSyncDependencyFloorTest
             .And.NotContain("Every other module synced",
                 "the line is emitted on the no-op path too, where nothing was written (#6173 review)");
         GitHubActivityExtensions.ModulesRequirementUnmetLine(held with { UnmetRequirementModules = [] }).Should().BeNull();
+    }
+
+    private static ImmutableDictionary<string, LoadedPackageModule> Held(string package, string version)
+        => ImmutableDictionary<string, LoadedPackageModule>.Empty.Add(package, new("", version) { ContentOnly = true });
+
+    /// <summary>A dependency without a module is judged at the version its package root declares, by the
+    /// series rule the load of a NodeType uses (MeshWeaver#9390).</summary>
+    [Theory]
+    [InlineData("4.2", ModuleSyncOutcomeKind.Declined)]
+    [InlineData("4.3", ModuleSyncOutcomeKind.Synced)]
+    [InlineData("5.0", ModuleSyncOutcomeKind.Declined)]
+    [InlineData("not-a-version", ModuleSyncOutcomeKind.Synced)]
+    public void AContentOnlyDependency_IsJudgedAtTheVersionThisMeshHolds(string held, string expected)
+    {
+        var outcome = Judge(Hosting("Store@^4.3.2"), Held("Store", held)).Single();
+        outcome.Outcome.Should().Be(expected);
+        if (expected != ModuleSyncOutcomeKind.Declined)
+            return;
+        outcome.UnmetRequirement.Should().Be("Store@^4.3.2");
+        outcome.Reason.Should().Contain("Store@^4.3.2").And.Contain(held);
+        ModuleSyncDecision.DeclineCondition(outcome, Running, null, Held("Store", held))
+            .Should().Be($"Hosting:requires Store={held}", "the condition moves when the dependency's own import lands");
+    }
+
+    /// <summary>A dependency the same tree lands counts at the version it lands; one the tree declines
+    /// stays at the version the mesh holds, and takes its dependents with it.</summary>
+    [Theory]
+    [InlineData(null, ModuleSyncOutcomeKind.Synced)]
+    [InlineData("9.0.1", ModuleSyncOutcomeKind.Declined)]
+    public void ADependencyInTheSameTree_IsJudgedAtTheVersionItLands(string? dependencyNeeds, string expected)
+    {
+        // Ordered so that the dependent is judged before the dependency is declined.
+        ModuleReading[] tree =
+        [
+            new("Course", "Course", "cccccccccccccccc", null) { Requires = ["Store@^4.3.0"] },
+            new("Store", "Store", "5555555555555555", null)
+            {
+                DeclaredVersion = "4.3",
+                Requires = dependencyNeeds is null ? [] : [$"AI@^{dependencyNeeds}"],
+            },
+        ];
+        var loaded = Held("Store", "4.2").Add("AI", new("MeshWeaver.AI", "1.20.4"));
+
+        var outcomes = ModuleSyncDecision.DeclineUnmetRequirements(
+            ModuleSyncDecision.Decide(tree, null, Running, reconcile: false), tree, loaded);
+
+        outcomes.Single(o => o.Module == "Course").Outcome.Should().Be(expected);
+        outcomes.Single(o => o.Module == "Store").Outcome.Should().Be(expected);
+    }
+
+    /// <summary>The reading parses the version the module root declares.</summary>
+    [Fact]
+    public void Read_ParsesTheDeclaredVersion()
+        => ModuleSyncDecision.Read([
+                ("manifest.lock", """{"module":"Hosting","moduleVersion":"5e0c0ffee5e0c0ff"}"""),
+                ("index.json", """{"content":{"version":"4.3"}}"""),
+            ])
+            .Single().DeclaredVersion.Should().Be("4.3");
+
+    /// <summary>What the rule cannot order is not judged, a number too large to be a version part and an
+    /// upper-bound range included: null, never a fault and never a decline.</summary>
+    [Theory]
+    [InlineData("Store@^4.3.2", "4.3", true)]
+    [InlineData("Store@4.3.2", "4.4", false)]
+    [InlineData("Store@99999999999.1", "4.3", null)]
+    [InlineData("Store@^4.3", "99999999999.1", null)]
+    [InlineData("Store@<5.0", "4.2", null)]
+    [InlineData("Store@<=5.0", "5.0", null)]
+    public void WhatTheSeriesRuleCannotOrder_IsNotJudged(string requirement, string held, bool? expected)
+        => ContentPackageVersions.Satisfies(requirement, held).Should().Be(expected);
+
+    /// <summary>One root that faults or stays silent costs only its own answer, and an id that names a path
+    /// below a root is never read.</summary>
+    [Fact]
+    public async Task OneUnreadableRoot_LeavesTheOthersJudged()
+    {
+        var asked = ImmutableList<string>.Empty;
+        var unread = ImmutableList<string>.Empty;
+        var versions = await ContentPackageVersions.Read(
+                id =>
+                {
+                    asked = asked.Add(id);
+                    return id switch
+                    {
+                        "Faults" => Observable.Throw<MeshNode?>(new InvalidOperationException("unreadable")),
+                        "Silent" => Observable.Never<MeshNode?>(),
+                        "Absent" => Observable.Return<MeshNode?>(null),
+                        _ => Observable.Return<MeshNode?>(new MeshNode(id)
+                        {
+                            Content = JsonSerializer.SerializeToElement(new { version = "4.3" }),
+                        }),
+                    };
+                },
+                JsonSerializerOptions.Default,
+                ["Faults", "Silent", "Absent", "Store", "Someone/Private"],
+                TimeSpan.FromMilliseconds(200),
+                (id, _) => ImmutableInterlocked.Update(ref unread, list => list.Add(id)))
+            .FirstAsync().Await(TestContext.Current.CancellationToken);
+
+        versions.Select(v => $"{v.Key}={v.Value}").Should().Equal("Store=4.3");
+        unread.OrderBy(id => id, StringComparer.Ordinal).Should().Equal("Faults", "Silent");
+        asked.Should().NotContain("Someone/Private");
     }
 }
