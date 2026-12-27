@@ -52,4 +52,17 @@ public interface IPooledSubscribeScheduler
     /// <returns>The pooled observable; each of its subscriptions is released before the pool's cancel.</returns>
     IObservable<T> SubscribeThroughPool<T>(IObservable<T> source, string ownedUntilDrainBy)
         => SubscribeThroughPool(source);
+
+    /// <summary>
+    /// Owns a subscription that already runs until the pool drain: the mesh's pool registry disposes it before
+    /// it cancels the pools, as it does for the subscriptions of the owning
+    /// <see cref="SubscribeThroughPool{T}(IObservable{T}, string)"/>. For a subscription that must be made on the
+    /// caller's own thread, such as the data feed bound to a layout area's control (#8430).
+    ///
+    /// <para>The default implementation has no registry and returns <paramref name="subscription"/> itself.</para>
+    /// </summary>
+    /// <param name="subscription">The subscription to own.</param>
+    /// <param name="ownedUntilDrainBy">Who owns it, for the release's log line.</param>
+    /// <returns>The handle to keep in its place; disposing it ends the subscription and forgets it.</returns>
+    IDisposable OwnUntilDrain(IDisposable subscription, string ownedUntilDrainBy) => subscription;
 }

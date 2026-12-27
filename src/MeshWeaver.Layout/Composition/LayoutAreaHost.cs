@@ -1549,14 +1549,26 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         IObservable<T> feed, string? area, string dataId, Action<T> onNext, out Exception? synchronousFault)
     {
         var latch = new FeedFaultLatch();
-        var subscription = feed.Subscribe(onNext, ex =>
+        var subscription = OwnFeed(feed.Subscribe(onNext, ex =>
         {
             if (!latch.TryClaimForSubscriber(ex))
                 FailFeed(ex, area, dataId);
-        });
+        }));
         synchronousFault = latch.CloseSubscribePhase();
         return subscription;
     }
+
+    /// <summary>
+    /// 🚨 Owns a data feed until the pool drain, like the render legs (<see cref="ScheduleRenderSubscribe{T}"/>).
+    /// A feed is subscribed beside the render, not under it, so releasing the render does not release it. The
+    /// host disposes it with its area, but on a silo every hub outlives the cancel of the pools, so each open
+    /// area with bound data left its query attached at every stop (#8430). Every feed the layout machinery
+    /// subscribes goes through here; the caller still registers the returned handle for disposal.
+    /// </summary>
+    /// <param name="subscription">The live feed subscription.</param>
+    /// <returns>The handle to register in its place.</returns>
+    internal IDisposable OwnFeed(IDisposable subscription) =>
+        renderSubscribeScheduler?.OwnUntilDrain(subscription, nameof(LayoutAreaHost)) ?? subscription;
 
     /// <summary>
     /// Renders a feed fault that arrived while a control's buildup was still subscribing: the
