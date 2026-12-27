@@ -178,10 +178,22 @@ loss:
   (`SerialWriteLane.AllowOvertaking`). It still takes a slot of the write budget. Only a write that names
   its path can pass or be passed: `Run(io, path)`. A delete and a batch of several paths keep their
   place, and so does everything behind them.
+- **A child's save waited for its parent's.** The rule above first held for every ancestor and descendant.
+  The next reading found one stop that still lost a write: the save of a node read from disk for 30 s, and
+  the accepted save of its child was queued behind it. Two saves of nodes that BOTH exist already may now
+  pass each other. They are two rows. In PostgreSQL the upsert, the version-history row, the search text and
+  the notification of a child's save touch the child's rows only and read nothing of the parent; the
+  permission triggers derive from all committed rows, under locks of their own. Two replicas never had an
+  order between such saves either, and a lane goes on to the child when the parent's save fails. A write says so by
+  going down as a `StoredRowSave`, which `MonotonicWriteGuardStorageAdapter` declares only for a path this
+  process has seen stored (read, resolved, or written with the store's answer in hand) and not deleted since.
+  Everything else keeps the strict order: writes of one path, a parent or child being created (a move's
+  copies included), whatever stands behind a delete, and any write nobody vouched for.
 
 What this does not change: a statement that needs longer than the cap is cancelled and its state is lost,
 unless the store committed it first. The database's own speed decides how often that happens. Pinned by
-`OneSlowWriteAtASiloStopTest`, `DisposeFlushBeforeLaneDisposalTest` and `SerialWriteLaneLifecycleTest`.
+`OneSlowWriteAtASiloStopTest`, `ASlowParentSaveAtASiloStopTest`, `StoredRowSaveTest`,
+`DisposeFlushBeforeLaneDisposalTest` and `SerialWriteLaneLifecycleTest`.
 
 **The bounds around it.** The pod's `terminationGracePeriodSeconds` is 1800 s (`portal.drainSeconds` in the
 Helm chart), most of it for the `preStop` drain. What binds this step is the portal host's
