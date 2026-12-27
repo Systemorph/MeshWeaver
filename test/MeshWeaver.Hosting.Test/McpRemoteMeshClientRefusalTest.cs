@@ -64,6 +64,28 @@ public class McpRemoteMeshClientRefusalTest
         node?.Name.Should().Be("Deck");
     }
 
+    [Theory]
+    [InlineData("create", "Created: Space/content/Deck-2026.pdf", false)]
+    [InlineData("create", "Created: Space/content/Deck-2026.pdf\nWarning: 1 dead link", false)]
+    [InlineData("create", "Error: creating node: Node already exists", true)]
+    [InlineData("create", "Invalid JSON: unexpected token", true)]
+    [InlineData("create", "", true)]
+    [InlineData("update", "Updated: Space/content/Deck-2026.pdf", false)]
+    [InlineData("update", "Error: updating Space/content/Deck-2026.pdf: Access denied", true)]
+    [InlineData("update", "No nodes provided.", true)]
+    public async Task AWrite_IsDeliveredOnlyWhenTheRemoteSaysSo(string tool, string answer, bool refused)
+    {
+        await using var remote = await FakeRemote.Start(answer);
+        var node = new MeshNode("Deck-2026.pdf", "Space/content") { Name = "Deck" };
+
+        var fault = await Fault(tool == "create" ? remote.Client.Create(node) : remote.Client.Update(node));
+
+        remote.CalledTool.Should().Be(tool);
+        (fault is not null).Should().Be(refused);
+        if (refused)
+            fault?.Message.Should().Contain($"{tool}({Path})").And.Contain(answer);
+    }
+
     private static async Task<Exception?> Fault<T>(IObservable<T> call) =>
         await call.Select(_ => (Exception?)null)
             .Catch((Exception ex) => Observable.Return<Exception?>(ex))
