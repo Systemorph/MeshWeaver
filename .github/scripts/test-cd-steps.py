@@ -30,6 +30,7 @@ index push leaves behind), and one digest carrying `aaf95af`, `main` and `3.0.0-
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import hmac
 import json
@@ -186,19 +187,14 @@ def fixture(tagged: bool) -> list[dict]:
 GH_STUB = """#!/usr/bin/env bash
 echo "gh $*" >> "$GH_CALLS"
 # Two reads are modelled, because two steps make them:
-#  * `actions/runs?head_sha=…` — "is a run of this workflow live on this sha?", asked by `decide`
-#    (older runs only, MeshWeaver#3376) and by `verdict` (any live run, MeshWeaver#3513). A case
-#    supplies the answer the real `--jq` would have produced in GH_RUNS_RESULT.
+#  * `actions/workflows/main-cd.yml/runs` and `actions/runs/<id>/jobs` — what `cd-live-publisher.py`
+#    and `cd-overtaken.py` read. The real scripts run over these payloads: a case supplies the runs in
+#    GH_RUNS_FIXTURE, each with its `jobs`, and every other workflow's run is left out as GitHub does.
 #  * `commits/main` — main's tip, which `verdict` uses to tell "superseded" from "stuck".
 # GH_RUNS_FAIL makes ONLY the first one fail, so a case can drive the fail-closed arm without
 # also breaking the tip resolution. Every other invocation stays silent and succeeds, exactly as
 # before — the safety property (this stub can mutate nothing) is unchanged.
 #
-# 🚨 GH_RUNS_FIXTURE runs the step's OWN `--jq` program, with real jq, over a real
-# `workflow_runs` payload. That is deliberately stronger than answering GH_RUNS_RESULT: the whole
-# discriminator lives in that filter, and its most dangerous defect — dropping `.id != $RUN_ID`,
-# so every reconcile finds ITSELF "in flight" and the alarm is silenced forever — is invisible to
-# any case that hands the step a pre-computed answer.
 #  * `issue list` — "is there an open ci-failure issue?", asked by the `heal` step. A case supplies
 #    the number the real `--jq` would have produced in GH_ISSUE_RESULT (empty = none open).
 #  * `issue close` — the ledger close (#3176). GH_CLOSE_FAIL makes ONLY that call fail, so a case
@@ -299,26 +295,19 @@ case "$*" in
       exit 1
     fi
     ;;
-  *actions/runs*)
+  *actions/workflows/main-cd.yml/runs*|*actions/runs/*/jobs*)
     if [ -n "${GH_RUNS_FAIL:-}" ]; then
       echo "gh: HTTP 502 (https://api.github.com/repos/x/y/actions/runs)" >&2
       exit 1
     fi
-    if [ -n "${GH_RUNS_FIXTURE:-}" ]; then
-      prog=""
-      while [ $# -gt 0 ]; do
-        [ "$1" = "--jq" ] && prog="$2"
-        shift
-      done
-      if [ -z "$prog" ]; then
-        echo "stub gh: an actions/runs call with no --jq — the harness models the filter, not the payload" >&2
-        exit 97
-      fi
-      jq -r "$prog" < "$GH_RUNS_FIXTURE"
-      exit 0
-    fi
-    printf '%s' "${GH_RUNS_RESULT:-}"
+    asked="$*"
+    case "$asked" in
+      */jobs*) id="${asked##*actions/runs/}"
+               jq --arg id "${id%%/*}" '{jobs: ([.workflow_runs[] | select("\\(.id)" == $id) | .jobs // []] | add // [])}' < "$GH_RUNS_FIXTURE" ;;
+      *) jq '{workflow_runs: [.workflow_runs[] | select(.name == "Continuous Delivery (main)")]}' < "$GH_RUNS_FIXTURE" ;;
+    esac
     ;;
+  *compare/*) printf '{"status": "%s"}' "${GH_COMPARE_STATUS:-diverged}" ;;
   *commits/main*) printf '%s' "${GH_TIP_RESULT:-}" ;;
 esac
 exit 0
@@ -337,6 +326,29 @@ def extract_step(root: Path, step_id: str) -> str:
 def die(msg: str):
     print(f"::error::{msg}")
     sys.exit(1)
+
+
+def minutes_ago(minutes: float) -> str:
+    at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes)
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+# The end of every listing: a finished run from before the window `cd-live-publisher.py` reads.
+OVER = {"id": 1, "run_number": 1, "name": "Continuous Delivery (main)", "status": "completed", "head_sha": "0" * 40,
+        "created_at": "2026-01-01T00:00:00Z", "html_url": "https://example.invalid/actions/runs/1"}
+
+
+def publishing(commit: str, minutes: float = 10, promote: str | None = None) -> list[dict]:
+    """The jobs of a delivery run whose gate decided, `minutes` ago, to publish `commit`."""
+    jobs = [{"name": "Resolve the target commit and decide whether to publish", "status": "completed",
+             "conclusion": "success", "started_at": minutes_ago(minutes)},
+            {"name": f"Ensure the portal-ai base this tree describes (for {commit[:7]})",
+             "status": "completed", "conclusion": "success", "started_at": minutes_ago(minutes)}]
+    if promote:
+        jobs.append({"name": "Promote: tag the full set (all-or-nothing)", "status": "completed",
+                     "conclusion": promote, "started_at": minutes_ago(1)})
+    return jobs
 
 
 # ── running one case ────────────────────────────────────────────────────────────────────────
@@ -375,17 +387,15 @@ def run_step(body: str, env: dict[str, str], rows: list[dict] | None, az_fail: b
         e["GITHUB_STEP_SUMMARY"] = str(summary)
         e.setdefault("GITHUB_REPOSITORY", "Systemorph/MeshWeaver")
         # The decide step reads these from `env:` on the runner (MeshWeaver#3376); a case may
-        # override them, and GH_RUNS_RESULT is what the stub `gh` answers for the in-flight probe.
+        # override them.
         e.setdefault("SHA", "abc1234000000000000000000000000000000000")
         e.setdefault("RUN_ID", "1000")
-        e.setdefault("WORKFLOW_NAME", "Continuous Delivery (main)")
         e.setdefault("REPO", "Systemorph/MeshWeaver")
         # The delivery line `gate` derives (policy `major-lines-run-separately`) and the branch whose
         # copy of main-cd.yml runs. Every case models the DEFAULT line unless it says otherwise —
         # which is exactly "main's behaviour is unchanged"; the main3 cases override both.
         e.setdefault("LINE", "main")
         e.setdefault("RUN_REF", "main")
-        e.pop("GH_RUNS_RESULT", None)
         e.pop("GH_RUNS_FAIL", None)
         e.pop("GH_RUNS_FIXTURE", None)
         e.pop("GH_TIP_RESULT", None)
@@ -412,10 +422,12 @@ def run_step(body: str, env: dict[str, str], rows: list[dict] | None, az_fail: b
             e["AZ_FAIL"] = "1"
         else:
             e.pop("AZ_FAIL", None)
-        if runs is not None:
-            rf = tmp / "runs.json"
-            rf.write_text(json.dumps({"workflow_runs": runs}))
-            e["GH_RUNS_FIXTURE"] = str(rf)
+        # A run that names no head is on the commit the step asks about: HEAD for `handoff`, SHA elsewhere.
+        head = env.get("GH_TIP_RESULT") or env.get("SHA") or e["SHA"]
+        listed = [{"head_sha": head, "created_at": minutes_ago(5), **r} for r in runs or []]
+        rf = tmp / "runs.json"
+        rf.write_text(json.dumps({"workflow_runs": [*listed, OVER]}))
+        e["GH_RUNS_FIXTURE"] = str(rf)
         # Same discipline as `runs`: a real `check_runs` payload the step's OWN `--jq` reduces.
         if checks is not None:
             cf = tmp / "checks.json"
@@ -423,7 +435,7 @@ def run_step(body: str, env: dict[str, str], rows: list[dict] | None, az_fail: b
             e["GH_CHECKS_FIXTURE"] = str(cf)
         e.update(env)
 
-        p = subprocess.run(["bash", "-c", body], env=e, cwd=cwd, capture_output=True, text=True)
+        p = subprocess.run(["bash", "-c", body], env=e, cwd=cwd or str(REPO_ROOT), capture_output=True, text=True)
         # What the step ASKED GitHub to do is the subject of the ledger cases: a step that prints
         # "closing" and calls no `gh issue close` is exactly the defect #3176 records, and it is
         # invisible in stdout.
@@ -508,15 +520,15 @@ def run_decide_cases(root, case) -> None:
     # push-triggered run is still building must defer to it, on BOTH event paths, before any
     # other verdict — and it must say which run it deferred to.
     older = "https://example.invalid/actions/runs/999"
+    older_run = [{"id": 999, "name": CD, "status": "in_progress", "html_url": older}]
     for reason, extra in (("reconcile", {"COMPLETE": "false"}),
                           ("push", {"COMPLETE": "false", "FRESH_AGE_MIN": "999999"})):
-        rc, log, outputs = run_step(body, {**reconcile, "REASON": reason, **extra, "GH_RUNS_RESULT": older}, None)
+        rc, log, outputs = run_step(body, {**reconcile, "REASON": reason, **extra}, None, runs=older_run)
         case(f"an OLDER run still publishing this sha defers the {reason} path (#3376)",
              rc == 0 and "publish=false" in outputs and older in log and "bake_only=true" not in outputs,
              f"rc={rc} out={outputs!r} log={log}")
-    # Exercise the REAL jq discriminator, not a pre-computed stub answer. GitHub reports a run held
-    # behind a concurrency group as `pending`; that exact status escaped the old queued/in_progress
-    # enumeration and let the scheduled reconcile duplicate the same commit's delivery.
+    # GitHub reports a run held behind a concurrency group as `pending`; that exact status escaped the
+    # old queued/in_progress enumeration and let the scheduled reconcile duplicate the delivery.
     pending = {
         "id": 999,
         "name": "Continuous Delivery (main)",
@@ -536,7 +548,7 @@ def run_decide_cases(root, case) -> None:
     # And the probe must be inert when nothing is in flight: the same inputs with an empty answer
     # publish exactly as they did before the probe existed. Without this, "defers" would also
     # pass if the step deferred unconditionally.
-    rc, log, outputs = run_step(body, {**reconcile, "REASON": "reconcile", "COMPLETE": "false", "GH_RUNS_RESULT": ""}, None)
+    rc, log, outputs = run_step(body, {**reconcile, "REASON": "reconcile", "COMPLETE": "false"}, None)
     case("...and with nothing in flight the same reconcile still builds",
          rc == 0 and "publish=true" in outputs, f"rc={rc} out={outputs!r} log={log}")
 
@@ -546,13 +558,13 @@ def run_decide_cases(root, case) -> None:
     # rebuild still defer (above); positive: with rebuild=true the step publishes and says why.
     for reason, extra in (("reconcile", {"COMPLETE": "true"}), ("reconcile", {"COMPLETE": "false"})):
         rc, log, outputs = run_step(
-            body, {**reconcile, "REASON": reason, **extra, "FORCE_REBUILD": "true", "GH_RUNS_RESULT": older}, None)
+            body, {**reconcile, "REASON": reason, **extra, "FORCE_REBUILD": "true"}, None, runs=older_run)
         case(f"rebuild=true does NOT defer to an older run on the sha (complete={extra['COMPLETE']})",
              rc == 0 and "publish=true" in outputs and "NOT deferring" in log,
              f"rc={rc} out={outputs!r} log={log}")
     rc, log, outputs = run_step(
-        body, {**reconcile, "REASON": "reconcile", "COMPLETE": "true", "FORCE_REBUILD": "false", "GH_RUNS_RESULT": older},
-        None)
+        body, {**reconcile, "REASON": "reconcile", "COMPLETE": "true", "FORCE_REBUILD": "false"},
+        None, runs=older_run)
     case("...and an older run still defers the SAME reconcile when rebuild is not requested",
          rc == 0 and "publish=false" in outputs and older in log,
          f"rc={rc} out={outputs!r} log={log}")
@@ -651,8 +663,6 @@ def run_decide_cases(root, case) -> None:
     # (Copilot on MeshWeaver#4687.) The in-flight tie-break filters to LOWER run ids so that two
     # runs deciding at once cannot both defer — which means a NEWER run can be mid-publish here.
     # Measured on `0dadacc`: the scheduled run was created 34 s BEFORE the genuine delivery run.
-    # Both probes run their OWN `--jq` over ONE real payload, so the id filters are executed, not
-    # asserted about.
     newer_live = {
         "id": 2000,  # > RUN_ID (1000): invisible to the older-only tie-break, visible to the ledger's
         "name": "Continuous Delivery (main)",
@@ -677,6 +687,43 @@ def run_decide_cases(root, case) -> None:
                                 runs=[], calls_out=calls)
     case("MUTATION CONTROL: with no live run the same staged layers DO open the issue",
          rc == 0 and any("issue create" in c for c in calls), f"calls={calls!r} log={log}")
+
+    # ── THE ALARMS OF 2026-12-20..27: another run was building the commit, under another head ─────
+    # Ten of ten. #10377: 17194 was building 9a723ed, its head_sha was the tip 05b78c6, its layers were
+    # staged. #10372: the run at work was the NEWER one, and the asker carried a `rebuild` request.
+    commit, tip = "9a723ed1a843f7016686e4ea1d666e1e8a56be14", "05b78c6b34760e905330a656c2fa07c7df1bc38c"
+    at_work = {"name": CD, "status": "in_progress", "head_sha": tip, "html_url": "https://example.invalid/at-work"}
+    alarm = {**ledger, "COMPLETE": "false", "ATTEMPTED": "true", "SHA": commit, "SHORT": commit[:7]}
+
+    def asked(env: dict, others: list[dict]) -> tuple[bool, bool, str]:
+        """(publishes, writes the ledger, the evidence)"""
+        calls: list[str] = []
+        rc, log, outputs = run_step(body, env, None, runs=others, calls_out=calls)
+        return ("publish=true" in outputs, any("issue create" in c or "issue comment" in c for c in calls),
+                f"rc={rc} out={outputs!r} calls={calls!r} log={log}")
+
+    for rid, which in ((900, "an older"), (2000, "a newer")):
+        for reason in ("reconcile", "push"):
+            builds, files, seen = asked({**alarm, "REASON": reason, "FRESH_AGE_MIN": "999999"},
+                                        [{**at_work, "id": rid, "jobs": publishing(commit)}])
+            case(f"#10377: {which} run is building this commit under another head: the {reason} path builds nothing and files nothing",
+                 not builds and not files and at_work["html_url"] in seen, seen)
+    builds, files, seen = asked({**alarm, "FORCE_REBUILD": "true"}, [{**at_work, "id": 2000, "jobs": publishing(commit)}])
+    case("#10372: a requested rebuild still builds, and files nothing while another run is on the commit",
+         builds and not files, seen)
+    # The real failures, each one fact away from the case above. All build AND file.
+    for why, run_ in (("its promotion failed", {**at_work, "id": 900, "jobs": publishing(commit, promote="failure")}),
+                      ("the run is over without a set", {**at_work, "id": 900, "status": "completed", "jobs": publishing(commit)}),
+                      ("its gate started more than two hours ago", {**at_work, "id": 900, "jobs": publishing(commit, 121)}),
+                      ("it builds a commit that does not contain this one", {**at_work, "id": 900, "jobs": publishing("3153e9e")})):
+        builds, files, seen = asked(alarm, [run_])
+        case(f"a REAL gap ({why}): the run builds the set and files the issue", builds and files, seen)
+    builds, files, seen = asked({**alarm, "GH_COMPARE_STATUS": "ahead"}, [{**at_work, "id": 900, "jobs": publishing(tip)}])
+    case("a run that builds a LATER state containing this commit delivers it: nothing is built or filed",
+         not builds and not files, seen)
+    builds, files, seen = asked({**alarm, "GH_RUNS_FAIL": "1"}, [{**at_work, "id": 900, "jobs": publishing(commit)}])
+    case("an UNREADABLE run list builds and files, with a warning: never silence",
+         builds and files and "::warning::the live-publisher probe failed" in seen, seen)
 
     # ── MeshWeaver#8066: ONE delivery answer, read by `decide` too ───────────────────────────
     # A test-only commit (`ed888fd`): no set of its own (COMPLETE empty — the probe is not asked for
@@ -840,6 +887,7 @@ def wf_run(rid: int, status: str, started: str, name: str = CD) -> dict:
         "name": name,
         "status": status,
         "run_started_at": started,
+        "created_at": minutes_ago(30),
         "html_url": f"https://github.com/Systemorph/MeshWeaver/actions/runs/{rid}",
     }
 
@@ -857,15 +905,15 @@ def run_verdict_cases(root, case) -> None:
     The step now asks its own question before making the claim, and these cases are the two arms
     that make the answer worth anything: it must STILL go red when nothing is publishing (the
     coverage that must not be lost), and it must NOT go red on the 7963/7965 shape. Every case
-    drives the step's REAL `--jq` filter over a real `workflow_runs` payload, because the filter
-    IS the discriminator — an answer handed to it would prove nothing about it.
+    drives the REAL `cd-live-publisher.py` over a `workflow_runs` payload, because that script IS the
+    discriminator — an answer handed to the step would prove nothing about it.
     """
     body = extract_step(root, VERDICT_STEP_ID)
 
     # A stub is only evidence about what it stubs. If the step stops probing the run list, or stops
     # being able to say "stuck" at all, every case below would pass having tested nothing.
     for needle, why in (
-        ("actions/runs", "no longer probes the run list, so the in-flight arm tests nothing"),
+        ("cd-live-publisher.py", "no longer probes the run list, so the in-flight arm tests nothing"),
         ("Delivery is stuck", "no longer carries the stuck accusation, so the red arm tests nothing"),
     ):
         if needle not in body:
@@ -881,6 +929,7 @@ def run_verdict_cases(root, case) -> None:
     }
     me = wf_run(34071948741, "in_progress", "2026-09-07T01:06:58Z")          # run 7963 itself
     twin = wf_run(34069402974, "in_progress", "2026-09-07T00:18:33Z")        # run 7962, mid-publish
+    twin["jobs"] = publishing(SHA_7962)
     done = wf_run(34067890019, "completed", "2026-09-06T23:48:02Z")
     other = wf_run(34069999999, "in_progress", "2026-09-07T01:00:00Z", name="MeshWeaver Build and Test")
 
@@ -891,12 +940,12 @@ def run_verdict_cases(root, case) -> None:
     case("a green, incomplete main with NOTHING in flight is still RED",
          rc != 0 and "Delivery is stuck" in log, f"rc={rc} log={log}")
     case("...and the red now carries the negative finding that makes it a measurement",
-         "NO non-completed run of this workflow" in log, f"log={log}")
+         "NO non-completed run of this workflow is publishing" in log, f"log={log}")
     case("...and it claims no deferral",
          "deferred_to=" not in outputs, f"out={outputs!r}")
 
     # 🚨 THE SELF-EXCLUSION CASE. The reconcile is ITSELF `in_progress` in the very list it reads.
-    # Drop `.id != $RUN_ID` from the filter and this alarm is disabled forever, in every state,
+    # Drop the script's own-run exclusion and this alarm is disabled forever, in every state,
     # with a green tick — strictly worse than the false red it was fixed for. ARM 1 above already
     # contains `me`; this asserts the point on a list where the self run is the ONLY candidate.
     rc, log, outputs = run_step(body, shape, None, runs=[me])
@@ -934,12 +983,20 @@ def run_verdict_cases(root, case) -> None:
     case("...and the step does not accuse delivery of being stuck",
          "Delivery is stuck" not in log, f"log={log}")
     case("...and it names the run, its status, and since when — not a bare 'skipping'",
-         all(s in log for s in ("34069402974", "in_progress", "2026-09-07T00:18:33Z")), f"log={log}")
+         all(s in log for s in ("34069402974", "in_progress", twin["jobs"][0]["started_at"])), f"log={log}")
     case("...and it states its own falsification condition, so nobody reads it as a disabled alarm",
          "suppressed ONLY while" in log and "goes RED" in log, f"log={log}")
     case("...and it hands the run id to the summary step as a POSITIVE finding",
          "deferred_to=34069402974" in outputs and "deferred_status=in_progress" in outputs,
          f"out={outputs!r}")
+
+    # The same publisher under another head_sha, as on every dispatched delivery whose tip has moved.
+    rc, log, outputs = run_step(body, shape, None, runs=[me, {**twin, "head_sha": "f" * 40}])
+    case("a run that builds this commit under ANOTHER head counts as its publisher",
+         rc == 0 and "deferred_to=34069402974" in outputs, f"rc={rc} log={log}")
+    rc, log, outputs = run_step(body, shape, None, runs=[me, {**twin, "jobs": publishing("3153e9e")}])
+    case("...and one on this very head that builds another commit does NOT",
+         rc != 0 and "Delivery is stuck" in log, f"rc={rc} log={log}")
 
     # Run 7965, the second false red of the night, on the other commit.
     twin_7964 = wf_run(34072269844, "in_progress", "2026-09-07T01:12:30Z")
@@ -1323,7 +1380,7 @@ def run_handoff_cases(root, case) -> None:
     # a successor, or stops reading HEAD's check, every case below would pass having tested nothing.
     for needle, why in (
         ("workflow run", "no longer dispatches, so the hole-closing arm tests nothing"),
-        ("actions/runs", "no longer probes for a successor, so the cost control tests nothing"),
+        ("cd-live-publisher.py", "no longer probes for a successor, so the cost control tests nothing"),
         ("check-runs", "no longer reads HEAD's required check, so the not-green arm tests nothing"),
         ("sort_by(.started_at)", "no longer takes the LATEST check run, so a re-run reads as its first attempt"),
         ("DELIVERY_LEGS", "no longer reads the shipping legs, so a run that promoted and then failed tests nothing"),
@@ -1349,7 +1406,7 @@ def run_handoff_cases(root, case) -> None:
             "SHA": BUILT, "PUBLISH": "false", "COMPLETE": "false", "PROMOTE_RESULT": "failure",
             "DELIVERY_LEGS": CLEAN_LEGS,
             "HANDOFF_ELIGIBLE": "true", "RUN_ID": str(ME), "REPO": "Systemorph/MeshWeaver",
-            "WORKFLOW_NAME": CD, "WORKFLOW_FILE": "main-cd.yml", "GH_TOKEN": "",
+            "WORKFLOW_FILE": "main-cd.yml", "GH_TOKEN": "",
             "GH_TIP_RESULT": HEAD,
         }
         env.update(over)
@@ -1391,10 +1448,10 @@ def run_handoff_cases(root, case) -> None:
 
     # 🚨 THE SELF-EXCLUSION CASE, and it is the one that would disable the drain forever. The
     # terminating run is itself non-completed in the very list it reads (it is still running THIS
-    # step). Drop `.id != $RUN_ID` and every run finds itself a successor, hands nothing on, and
+    # step). Ask under another run's id and every run finds itself a successor, hands nothing on, and
     # the step becomes a green no-op in every state — strictly worse than not existing.
-    rc, log, dispatched, _ = drive(handoff(), [me], mutate=(".id != $RUN_ID and ", ""))
-    case("MUTATION CONTROL: without `.id != $RUN_ID` the step finds ITSELF and dispatches nothing",
+    rc, log, dispatched, _ = drive(handoff(), [me], mutate=('--run-id "$RUN_ID"', "--run-id 1"))
+    case("MUTATION CONTROL: without its own run id the step finds ITSELF and dispatches nothing",
          not dispatched, f"dispatched={dispatched} log={log}")
 
     # ── ARM 2: THE COST CONTROL — an inherited obligation is not a missing one ────────────────
@@ -1404,6 +1461,12 @@ def run_handoff_cases(root, case) -> None:
         rc, log, dispatched, _ = drive(handoff(), [me, wf_run(9100, status, "2026-09-17T19:20:00Z")])
         case(f"a {status} run on HEAD inherits the obligation — nothing is dispatched",
              rc == 0 and not dispatched and "9100" in log, f"rc={rc} dispatched={dispatched} log={log}")
+
+    # The overtaken delivery of 2026-12-27 19:55Z in this step's terms: HEAD is being built by a run
+    # created for another head. The old question missed it and a duplicate publisher was dispatched.
+    rc, log, dispatched, _ = drive(handoff(), [me, {**wf_run(9100, "in_progress", "x"), "head_sha": "c" * 40, "jobs": publishing(HEAD)}])
+    case("a run that builds HEAD under another head_sha is its publisher — nothing is dispatched",
+         rc == 0 and not dispatched and "9100" in log, f"rc={rc} dispatched={dispatched} log={log}")
 
     # A COMPLETED run on HEAD is not a successor — without the status filter every commit that ever
     # had a CD run would read as covered.
@@ -1958,6 +2021,16 @@ def run_partial_checkout_cases(root, case) -> None:
             seen.append(name)
             rc, log = run_arm_self_test(root, sparse[0])
             case(f"arm self-test passes on the partial checkout of `{wf.name}` / `{name}`", rc == 0, log)
+    # `delivery-verdict` asks for a live publisher from a partial checkout too: every file the script
+    # imports must be on it, or the verdict could only ever answer "could not be read".
+    steps = yaml.safe_load((root / WORKFLOW).read_text(encoding="utf-8"))["jobs"]["delivery-verdict"]["steps"]
+    files = [line for s in steps for line in str((s.get("with") or {}).get("sparse-checkout", "")).split()]
+    with tempfile.TemporaryDirectory() as td:
+        for name in files:
+            (Path(td) / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(root / name, Path(td) / name)
+        p = subprocess.run([sys.executable, ".github/scripts/cd-live-publisher.py", "--help"], cwd=td, capture_output=True, text=True)
+    case("the live-publisher script loads on the partial checkout of `delivery-verdict`", p.returncode == 0, p.stderr[-600:])
     case("the partial-checkout cases found the arm and control-first jobs", {"arm", "control-first"} <= set(seen), str(seen))
 
 

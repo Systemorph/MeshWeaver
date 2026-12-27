@@ -1392,7 +1392,6 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SHA: ${{ steps.target.outputs.sha }}
           RUN_ID: ${{ github.run_id }}
-          WORKFLOW_NAME: ${{ github.workflow }}
           MAX_ATTEMPTS: "3"
           BATCH_WINDOW: ${{ vars.CD_BATCH_WINDOW_MINUTES }}
           FRESH_AGE_MIN: ${{ steps.freshness.outputs.age_min }}
@@ -1419,26 +1418,26 @@ jobs:
           # The batching window cannot see this either — it compares against the newest PUBLISHED
           # set, and neither had published.
           #
-          # So before any other verdict: is an OLDER run of this workflow on THIS sha still live?
-          # Older by run id, deliberately — two runs deciding at the same instant would otherwise
-          # each see the other and BOTH defer, and one commit would yield no set at all. The older
-          # proceeds, the newer defers, and if the older one dies the next reconcile tick heals
-          # HEAD exactly as it does for any other incomplete set. `actions: read` is on this job.
-          # The probe FAILS OPEN, and says so: an API error here must not stop a publication that
-          # was correct before the probe existed — the worst case is the duplicate set this guards
-          # against, and the log names the reason instead of an empty answer.
-          # A workflow held behind a concurrency group reports `pending`, not `queued`. That was
-          # the exact live shape on 2026-09-10: workflow_run 34506317727 was pending behind the
-          # preceding delivery when scheduled reconcile 34508198977 made this decision, so the
-          # two subsequently built the same c3b6fdf image set concurrently. Match the terminal
-          # boundary instead of trying to enumerate GitHub's live vocabulary: every live status
-          # is non-completed, and terminal runs report status=completed plus their conclusion.
-          if INFLIGHT=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=30" \
-                          --jq "[.workflow_runs[] | select(.name == \"$WORKFLOW_NAME\" and .id < $RUN_ID and .status != \"completed\")] | .[0] // empty | .html_url"); then
-            :
+          # So before any other verdict: is another run already on THIS commit? Two answers, from one
+          # reading, by `.github/scripts/cd-live-publisher.py` (its header has the rule and the bound):
+          #   INFLIGHT  the run to stand down for: any that publishes this commit or a later state that
+          #             contains it, and an OLDER one still undecided. Never a newer undecided one:
+          #             two runs deciding at once would both stand down, and nobody would publish.
+          #   LIVE_ANY  any publisher at all, newer ones included. Read further down, and only to
+          #             decide whether the ledger records a FAILURE.
+          # It used to be `actions/runs?head_sha=$SHA`, which found nothing on ten of ten alarms of
+          # 2026-12-20..27 while the set was being built: a run's head_sha is not the commit it
+          # delivers, and one page of every workflow's runs did not reach back to the CD run.
+          # FAILS OPEN, and says so: an unanswered probe must not stop a publication, and must not
+          # silence the ledger. A duplicate set or a spurious entry is the worst case.
+          if PUBLISHERS=$(python3 .github/scripts/cd-live-publisher.py --sha "$SHA" --run-id "$RUN_ID" --line "$LINE"); then
+            printf '%s\n' "$PUBLISHERS"
+            INFLIGHT=$(sed -n 's/^defer_to=//p' <<<"$PUBLISHERS")
+            LIVE_ANY=$(sed -n 's/^live=//p' <<<"$PUBLISHERS")
           else
-            echo "::warning::the in-flight probe failed (exit $?) — cannot tell whether an older run is publishing $SHORT; proceeding as before MeshWeaver#3376 (a duplicate image set is the worst case)"
+            echo "::warning::the live-publisher probe failed: this run cannot tell whether another one is publishing $SHORT, so it proceeds as if none were. A duplicate image set and a spurious ledger entry are the worst case; a missed delivery hole would be worse."
             INFLIGHT=""
+            LIVE_ANY=""
           fi
           # 🚨 A REQUESTED REBUILD NEVER DEFERS TO AN OLDER RUN OF THE SAME COMMIT. The one-commit-one-set
           # rule protects against two runs rebuilding the SAME inputs; a `rebuild` request exists
@@ -1451,7 +1450,7 @@ jobs:
           # 2026-11-21: Plugins#5746). Rebuild dispatches already serialize among themselves in their
           # own concurrency group, so a second request still never overlaps a first.
           if [ -n "$INFLIGHT" ] && [ "${FORCE_REBUILD:-false}" = "true" ]; then
-            echo "an older run is live on $SHORT ($INFLIGHT), but rebuild=true is an explicit request for inputs that run could not have read — NOT deferring to it."
+            echo "another run is live on $SHORT ($INFLIGHT), but rebuild=true is an explicit request for inputs that run could not have read — NOT deferring to it."
             INFLIGHT=""
           fi
           if [ -n "$INFLIGHT" ]; then
@@ -1465,7 +1464,7 @@ jobs:
             # finally holds the lane checks, as it lets go, whether HEAD still has a publisher and
             # dispatches one if not. Say that, because a reader acting on the old sentence would
             # wait an hour for a heal that was never coming.
-            decision false "⏳ An older run of this workflow is still publishing \`$SHORT\`: $INFLIGHT — deferring, so one commit yields ONE image set (MeshWeaver#3376). That run may instead be DISCARDED by the one-pending-slot rule without executing anything; either way the run that ends up holding the lane hands HEAD on when it releases it (\`handoff\`, MeshWeaver#4652), so this deferral does not rest on the queued run surviving."
+            decision false "⏳ Another run of this workflow is on \`$SHORT\` (run, status, since): $INFLIGHT — deferring, so one commit yields ONE image set (MeshWeaver#3376). That run may instead be DISCARDED by the one-pending-slot rule without executing anything; either way the run that ends up holding the lane hands HEAD on when it releases it (\`handoff\`, MeshWeaver#4652), so this deferral does not rest on the queued run surviving."
             exit 0
           fi
 
@@ -1610,32 +1609,12 @@ jobs:
           # commit that genuinely cannot build — and the run that dies is still a `CD failed on
           # main` alert in its own right, from the `verdict` job, which this does not touch.
           # 🚨 A STAGING TAG IS NOT EVIDENCE OF FAILURE WHILE ITS RUN IS STILL ALIVE (Copilot on
-          # MeshWeaver#4687). The in-flight probe at the top of this step filters to runs with a
-          # LOWER id on purpose — two runs deciding at once would otherwise both defer and neither
-          # would publish. That tie-break rule is right, and it means a NEWER run can be mid-publish
-          # right here: on `0dadacc` the scheduled run was created 34 s BEFORE the genuine delivery
-          # run, so the newer one was invisible to it. Three of the 25 issues measured were exactly
-          # that, and if the newer run has reached its staging push, `ATTEMPTED` is true over a
-          # publication that is going perfectly well.
-          #
-          # So the ledger asks a SECOND question, and it is deliberately NOT the tie-break's: is ANY
-          # run of this workflow live on this sha, newer or older, other than me? This decides only
-          # whether to WRITE — never whether to publish — so it cannot re-create the mutual deferral
-          # the id filter exists to prevent.
-          #
-          # 🚨 FAILS TOWARDS THE ALARM, like the staging probe: an unanswered read is treated as
-          # "nobody else is publishing", so a genuine hole is still recorded, and it says so.
-          if LIVE_ANY=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=60" \
-                          --jq "[.workflow_runs[] | select(.name == \"$WORKFLOW_NAME\" and .id != $RUN_ID and .status != \"completed\")] | .[0] // empty | .html_url"); then
-            :
-          else
-            echo "::warning::the live-run probe failed (exit $?) — cannot tell whether another run is publishing $SHORT, so the ledger is written as if none were. A spurious entry is the worst case; a missed delivery hole would be worse."
-            LIVE_ANY=""
-          fi
-
+          # MeshWeaver#4687). A NEWER run that has not decided yet is no reason to stand down (see the
+          # probe at the top of this step), but it is a publisher. So the ledger reads the wider answer,
+          # LIVE_ANY. It decides only whether to WRITE, never whether to publish.
           if [ "$GREEN" = "true" ] && { [ "${ATTEMPTED:-true}" != "true" ] || [ -n "$LIVE_ANY" ]; }; then
             if [ -n "$LIVE_ANY" ]; then
-              why="run $LIVE_ANY is live on this exact commit, so its staged layers are a publication IN PROGRESS"
+              why="another run is on it (run, status, since: $LIVE_ANY), so its staged layers are a publication IN PROGRESS"
             else
               why="NO publisher has started on it (no \`staging-$SHORT-*\` layers in any publishing repository)"
             fi
@@ -1827,7 +1806,9 @@ jobs:
   # It also refuses a tree whose Dockerfile runtime differs from the platform's TargetFramework.
   # Manual: Doc/Architecture/PortalAiBaseImage.
   portal-ai-base:
-    name: "Ensure the portal-ai base this tree describes"
+    # The commit in this name is read by `cd-live-publisher.py`: a run's own head_sha is not the commit
+    # it delivers, and this is the first job that exists once the gate has decided to publish.
+    name: "Ensure the portal-ai base this tree describes (for ${{ needs.gate.outputs.short_sha }})"
     needs: gate
     if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
@@ -5934,13 +5915,13 @@ jobs:
     #              same call, and without it this probe 403s, takes the fail-safe warning path and
     #              NEVER dispatches — the whole handoff would be inert behind a green tick, which is
     #              precisely the "reads like a pass" defect it exists to close. (Caught in review.)
-    #   actions  — `actions/runs?head_sha=…`, the live-publication probe that tells "a publish is
+    #   actions  — `cd-live-publisher.py`, the live-publication probe that tells "a publish is
     #              in flight" from "nobody is publishing" (MeshWeaver#3513); WRITE because the
     #              handoff step below dispatches this workflow when it is leaving main's HEAD
     #              without a publisher (MeshWeaver#4652). `actions: write` is the least grant that
     #              allows a dispatch — there is no narrower "dispatch only" scope. The step calls
     #              exactly one mutating command, `gh workflow run` on THIS workflow and `--ref main`.
-    # It checks out nothing and pushes no code, so id-token and packages are deliberately absent.
+    # It checks out three read-only scripts and pushes no code, so id-token and packages are deliberately absent.
     permissions:
       contents: read
       checks: read
@@ -5969,6 +5950,15 @@ jobs:
             exit 1
           fi
           echo "dispatched a fresh run of main-cd.yml on $LINE (rebuild=$REBUILD); it publishes the newest green commit under a new number"
+      # For the two steps below that ask whether a publisher is live. After `renumber`, which must hand
+      # an overtaken delivery on whatever happens to a checkout.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github/scripts/cd-live-publisher.py
+            .github/scripts/cd-overtaken.py
+            .github/scripts/ghrest.py
+          sparse-checkout-cone-mode: false
       - name: A green, incomplete main must never end a reconcile unpublished
         id: verdict
         env:
@@ -6004,7 +5994,6 @@ jobs:
           # false reds below reached main's CD history in the first place.
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
-          WORKFLOW_NAME: ${{ github.workflow }}
           OVERTAKEN_BY: ${{ needs.gate.outputs.overtaken_by }}
           STAND_DOWN: ${{ needs.gate.outputs.stand_down }}
         run: |
@@ -6111,7 +6100,7 @@ jobs:
             # So the step CONCLUDES instead of declining to conclude, and it does so on a THIRD
             # verdict, from evidence it gathers ITSELF, at verdict time:
             #
-            #   • a run of this workflow is `queued`/`in_progress` on this exact commit
+            #   • a run of this workflow publishes this commit, or waits on it (`cd-live-publisher.py`)
             #        ⇒ INCOMPLETE BECAUSE A PUBLICATION IS IN FLIGHT — not a defect. Green, named.
             #   • no such run
             #        ⇒ INCOMPLETE AND NOBODY IS FIXING IT — the original red, unchanged, now
@@ -6125,30 +6114,23 @@ jobs:
             # freshest reading available at the moment the claim is made, and the claim it supports
             # is exactly as narrow as the reading.
             #
-            # 🚨 AND IT IS SELF-LIMITING WITHOUT A TIMER — no sleep, no retry, no widened window.
-            # Suppression lasts precisely as long as a run is observably live, and a run cannot be
-            # live indefinitely: every job in this repo carries a literal `timeout-minutes` ≤ 45,
-            # so GitHub itself terminates a hung publication, after which the next hourly tick finds
-            # nothing in flight and reds. The bound is GitHub's, enforced by GitHub — never a number
-            # written here to make a red go away.
+            # 🚨 AND IT IS SELF-LIMITING — no sleep, no retry. Suppression lasts only while a run is
+            # observably on this commit, and never longer than the script's bound; the next hourly tick
+            # after that finds nothing in flight and reds.
             #
-            # `.id != $RUN_ID` excludes this run and NOTHING ELSE. The gate's own #3376 probe looks
-            # only at OLDER runs because it must break a tie between two runs that would both defer;
-            # this step decides nothing and acts on nothing, so any live run on this commit — older
-            # or newer, push lane or reconcile lane — is a fact that falsifies "nobody is publishing
-            # it", and all of them count.
-            if LIVE=$(gh api "repos/$REPO/actions/runs?head_sha=$SHA&per_page=50" \
-                        --jq "[.workflow_runs[] | select(.name == \"$WORKFLOW_NAME\" and .id != $RUN_ID and .status != \"completed\")]
-                              | sort_by(.id) | .[0] // empty
-                              | \"\(.id) \(.status) \(.run_started_at) \(.html_url)\""); then
-              :
+            # `live=`, not `defer_to=`: the gate must break a tie between two runs that would both
+            # defer; this step decides nothing, so any publisher of this commit — older or newer, push
+            # lane or reconcile lane — is a fact that falsifies "nobody is publishing it".
+            if PUBLISHERS=$(python3 .github/scripts/cd-live-publisher.py --sha "$SHA" --run-id "$RUN_ID" --line "$LINE"); then
+              printf '%s\n' "$PUBLISHERS"
+              LIVE=$(sed -n 's/^live=//p' <<<"$PUBLISHERS")
             else
               # 🚨 FAIL CLOSED, and say which question went unanswered. An unanswerable probe must
               # never silence this alarm — that would make the probe a skip-trapdoor, which GitHub
               # renders identically to a pass, and that is the defect this whole job is an instance
               # of. Same posture as the unresolved-tip branch further down, and for the same reason:
               # the outcome that must not be missed is the stuck one.
-              echo "::error::main \`$SHORT\` is GREEN, has an INCOMPLETE image set, and this reconcile published nothing — and the probe that separates 'a publication is in flight' from 'delivery is stuck' FAILED (gh api on actions/runs). Refusing to guess: an unanswered probe must never be read as reassurance. Read the run list for \`$SHORT\` by hand, and chase the API failure — it is the bug, whichever way the delivery turns out."
+              echo "::error::main \`$SHORT\` is GREEN, has an INCOMPLETE image set, and this reconcile published nothing — and the probe that separates 'a publication is in flight' from 'delivery is stuck' FAILED (cd-live-publisher.py, reason above). Refusing to guess: an unanswered probe must never be read as reassurance. Read the run list for \`$SHORT\` by hand, and chase the API failure — it is the bug, whichever way the delivery turns out."
               exit 1
             fi
             if [ -n "$LIVE" ]; then
@@ -6156,11 +6138,11 @@ jobs:
               echo "deferred_to=$LIVE_ID" >> "$GITHUB_OUTPUT"
               echo "deferred_status=$LIVE_STATUS" >> "$GITHUB_OUTPUT"
               echo "deferred_since=$LIVE_SINCE" >> "$GITHUB_OUTPUT"
-              echo "⏳ main \`$SHORT\` has an INCOMPLETE image set and this reconcile published nothing — because run $LIVE_ID is \`$LIVE_STATUS\` on this exact commit since $LIVE_SINCE ($LIVE_URL). That is a publication in progress, not a stuck delivery, and deferring to it is what keeps one commit to ONE image set (MeshWeaver#3376)."
-              echo "   This verdict is suppressed ONLY while a run is observably live on \`$SHORT\`. If that run does not complete the set, the next hourly reconcile finds nothing in flight and this job goes RED — no timer, no retry, nothing to un-stick by hand."
+              echo "⏳ main \`$SHORT\` has an INCOMPLETE image set and this reconcile published nothing — because run $LIVE_ID is \`$LIVE_STATUS\` on this commit since $LIVE_SINCE ($LIVE_URL). That is a publication in progress, not a stuck delivery, and deferring to it is what keeps one commit to ONE image set (MeshWeaver#3376)."
+              echo "   This verdict is suppressed ONLY while a run is observably on \`$SHORT\`, and at most two hours. If that run does not complete the set, the next hourly reconcile finds nothing in flight and this job goes RED — no retry, nothing to un-stick by hand."
               exit 0
             fi
-            echo "::error::main \`$SHORT\` is GREEN and has an INCOMPLETE image set, this reconcile published nothing, and NO non-completed run of this workflow exists on \`$SHORT\` — so nobody is publishing it. Delivery is stuck: every self-updating install stays on the previous image. This job exists because that state is otherwise INVISIBLE — the run reports success and every image job simply reads as skipped."
+            echo "::error::main \`$SHORT\` is GREEN and has an INCOMPLETE image set, this reconcile published nothing, and NO non-completed run of this workflow is publishing \`$SHORT\` or waiting on it — so nobody is publishing it. Delivery is stuck: every self-updating install stays on the previous image. This job exists because that state is otherwise INVISIBLE — the run reports success and every image job simply reads as skipped."
             exit 1
           fi
 
@@ -6397,7 +6379,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
-          WORKFLOW_NAME: ${{ github.workflow }}
           WORKFLOW_FILE: main-cd.yml
           # The line this run delivered: its tip is the HEAD to hand on, and the dispatch runs this
           # file AT that line's branch — so a hand-over never runs one line's file for another.
@@ -6506,15 +6487,17 @@ jobs:
           # Is anybody else on HEAD? A queued run counts here — not because queuing is a promise,
           # but because it inherits this obligation: whichever run finally executes runs this same
           # step when IT terminates. That is what closes the loop the discard used to open.
-          if ! SUCCESSOR=$(gh api "repos/$REPO/actions/runs?head_sha=$HEAD&per_page=50" \
-                             --jq "[.workflow_runs[] | select(.name == \"$WORKFLOW_NAME\" and .id != $RUN_ID and .status != \"completed\")]
-                                   | sort_by(.id) | .[0] // empty
-                                   | \"\(.id) \(.status)\""); then
+          # `live=` also counts a run that publishes HEAD while its own head_sha is another commit: the
+          # old `head_sha` question missed those and dispatched a duplicate.
+          if PUBLISHERS=$(python3 .github/scripts/cd-live-publisher.py --sha "$HEAD" --run-id "$RUN_ID" --line "$LINE"); then
+            printf '%s\n' "$PUBLISHERS"
+            SUCCESSOR=$(sed -n 's/^live=//p' <<<"$PUBLISHERS")
+          else
             echo "::warning::the successor probe on main's tip $SHORT_HEAD failed, so this run cannot tell whether HEAD already has a publisher. NOT dispatching — a dispatch on an unanswered probe would be a guess that costs a duplicate image set (MeshWeaver#3376). The hourly reconcile remains; chase the API failure."
             exit 0
           fi
           if [ -n "$SUCCESSOR" ]; then
-            read -r S_ID S_STATUS <<< "$SUCCESSOR"
+            read -r S_ID S_STATUS _ <<< "$SUCCESSOR"
             echo "nothing owed — run $S_ID is \`$S_STATUS\` on main's HEAD $SHORT_HEAD and inherits the obligation: when it terminates it runs this same step. If GitHub discards it instead, the arrival that replaced it targets a newer HEAD and hands THAT on."
             exit 0
           fi
