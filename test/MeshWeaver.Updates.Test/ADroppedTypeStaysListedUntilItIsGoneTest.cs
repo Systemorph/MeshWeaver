@@ -133,6 +133,76 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
         (await Stored(OldType)).Should().BeNull("it was pending all along");
     }
 
+    /// <summary>A type its user claimed is the user's (MeshWeaver#10363): no later update removes it, so it
+    /// is neither listed nor marked with a text that promises the removal.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task AClaimedTypeWithInstances_IsNeitherListedNorMarked(bool incremental, bool heldBeforeTheClaim)
+    {
+        await Install("v1", withOldType: true);
+        await CreateInstance();
+        if (heldBeforeTheClaim)
+        {
+            await Update("v2", incremental, dropped: [OldType]);
+            (await StoredMark()).Should().NotBeNull("the premise: kept and marked");
+        }
+        await Claim(OldType);
+
+        await Update("v3", incremental, dropped: heldBeforeTheClaim ? [] : [OldType]);
+        (await StoredMark()).Should().BeNull("no update will remove what the user claimed");
+        (await Listed()).Should().NotContain(OldType);
+        (await Stored(OldType)).Should().NotBeNull();
+    }
+
+    /// <summary>The same without instances: the claim settles the path at once, and no delete is asked for.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AClaimedTypeWithoutInstances_LeavesTheList(bool incremental)
+    {
+        await Install("v1", withOldType: true);
+        refusal.Path = OldType;
+        await Update("v2", incremental, dropped: [OldType]);
+        (await Listed()).Should().Contain(OldType, "the premise: its delete was refused, so it is asked for again");
+        await Claim(OldType);
+
+        await Update("v3", incremental, dropped: []);
+        (await Listed()).Should().NotContain(OldType);
+        (await Stored(OldType)).Should().NotBeNull();
+    }
+
+    /// <summary>Two paths that differ only in how an accent is written are two nodes, and both stay listed.
+    /// </summary>
+    [Fact]
+    public async Task PathsThatOnlyACultureCallsEqual_AreBothListed()
+    {
+        string composed = $"{package}/Caf\u00e9", decomposed = $"{package}/Cafe\u0301";
+        string.Compare(composed, decomposed, StringComparison.CurrentCulture).Should().Be(0, "the premise: one path to a culture");
+        using var refused = Store.FailOperations(p => p.Contains("/Caf", StringComparison.Ordinal), StorageLegs.Delete);
+        await Install("v1", withOldType: false, TypeFile("Caf\u00e9"));
+        await Update("v2", incremental: true, dropped: [composed]);
+        (await Listed()).Should().Contain(composed, "the premise: its delete failed");
+
+        var respelled = TypeFile("Cafe\u0301");
+        await Run(PackageInstaller.InstallNodeRepoDelta(
+            Mesh, Manifest("v3"), Lock("v3", [.. Files(false), respelled]), [respelled], [], "v3"));
+        await Update("v4", incremental: true, dropped: [decomposed]);
+        (await Listed()).Should().Contain(composed).And.Contain(decomposed);
+    }
+
+    private Task Claim(string path) =>
+        Mesh.ServiceProvider.GetRequiredService<AccessService>()
+            .RunAsSystem(() => Mesh.GetMeshNodeStream(path).Update(n => n with { SyncBehavior = SyncBehavior.ExcludeThisOnly }))
+            .Take(1)
+            .Should().Within(TestTimeouts.Convergence).Emit("the claim is written", cancellationToken: TestContext.Current.CancellationToken);
+
+    private async Task<IReadOnlyCollection<string>> Listed() =>
+        (await Stored($"{PackageInstaller.InstalledPartition}/{package}"))
+            ?.ContentAs<PackageManifest>(Mesh.JsonSerializerOptions)?.PendingRemovals ?? [];
+
     private async Task<string?> StoredMark() =>
         (await Stored(OldType))?.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)?.PendingRetirement;
 
@@ -193,9 +263,9 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
             ["files"] = files.ToDictionary(f => f.RelativePath, f => f.Content.GetHashCode().ToString()),
         }));
 
-    private Task Install(string version, bool withOldType)
+    private Task Install(string version, bool withOldType, params PackageFile[] more)
     {
-        var files = Files(withOldType);
+        PackageFile[] files = [.. Files(withOldType), .. more];
         return Run(PackageInstaller.Install(Mesh, Manifest(version), [.. files, LockFile(version, files)], version));
     }
 
