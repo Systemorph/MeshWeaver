@@ -8,7 +8,9 @@ using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
+using MeshWeaver.PluginCatalog;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace MeshWeaver.Compiler.Pipeline.Test;
@@ -44,12 +46,15 @@ public class UntrackedModuleContentNeverCompilesHereTest(ITestOutputHelper outpu
     /// whether Roslyn ran, independently of the status.</summary>
     private const string StaleMvid = "0000aaaa0000aaaa";
 
+    private readonly ErrorSignatureCollector digest = new();
+
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
         => base.ConfigureMesh(builder)
             .AddGitHubSyncTypes()
             .ConfigureServices(services =>
             {
                 services.AddGitHubSyncServices();
+                services.AddSingleton<ILoggerProvider>(new ErrorSignatureLoggerProvider(digest));
                 return services;
             });
 
@@ -197,6 +202,12 @@ public class UntrackedModuleContentNeverCompilesHereTest(ITestOutputHelper outpu
             "no Roslyn pass ran — a park leaves the record exactly as it was");
         Parks.IsParked(untrackedBare).Should().BeTrue("the refusal is a deterministic park");
         Parks.GetCompileAttemptCount(untrackedBare).Should().Be(0);
+
+        // What leaves the instance about it (MeshWeaver#9037): the cause and the package's digest, no path.
+        var reported = digest.Pending().Should().ContainSingle(s => s.Template.Contains("PARKING")).Which.Template;
+        reported.Should().StartWith($"Compile watcher: a type of package#{CompileRefusalReport.DigestOf("untracked")} is a module's content")
+            .And.EndWith($"Cause: {CompileRefusalReport.NoBundleForThisBuild}")
+            .And.NotContain("Bare");
 
         // ── CONTROL 1: the SAME record, in a partition whose _GitSync names a repository. ──
         await RequestForcedRelease(trackedModule);

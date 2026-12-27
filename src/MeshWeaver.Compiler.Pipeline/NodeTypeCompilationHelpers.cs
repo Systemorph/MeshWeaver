@@ -361,8 +361,11 @@ internal static class NodeTypeCompilationHelpers
                     // #6930 / #7015 — set when the adoption pass did NOT ask every bundle (an unreadable
                     // bundle or source, a timeout, a fault): "no offer witnessed" then means UNKNOWN
                     // membership, never "authored". Read once, in DispatchOrPark.
-                    string? incompleteDiscovery = null;
-                    void OnIncomplete(string reason) => Interlocked.CompareExchange(ref incompleteDiscovery, reason, null);
+                    // The cause goes to instance telemetry, the reason only to the log and the page (#9037).
+                    IncompleteDiscovery? incompleteDiscovery = null;
+                    void OnIncomplete(string reason) => DiscoveryIncomplete(CompileRefusalReport.BundlesNotAllRead, reason);
+                    void DiscoveryIncomplete(string cause, string reason) =>
+                        Interlocked.CompareExchange(ref incompleteDiscovery, new(cause, reason), null);
 
                     // 🅿️ PARKED short-circuit. A prior compile of this NodeType reached a
                     // terminal failed state, so we do NOT re-run Roslyn — that is the
@@ -636,7 +639,9 @@ internal static class NodeTypeCompilationHelpers
                             .Catch<int, Exception>(ex =>
                             {
                                 // The PASS did not complete — its offer witness is partial (#7015).
-                                OnIncomplete(ex is TimeoutException
+                                DiscoveryIncomplete(ex is TimeoutException
+                                    ? CompileRefusalReport.BundleSearchTimedOut
+                                    : CompileRefusalReport.BundleSearchFaulted, ex is TimeoutException
                                     ? $"the adoption pass did not complete within {OnDemandAdoptionBudget.TotalSeconds}s"
                                     : $"the adoption pass faulted: {ex.Message}");
                                 logger?.LogWarning(ex,
@@ -858,6 +863,9 @@ internal static class NodeTypeCompilationHelpers
                                 ? ClosedTypeSet.RefusalText(hubPath)
                                 : PrebuiltAssemblySeeder.RequiredParkText(hubPath);
                             logger?.LogError(
+                                new EventId(0, CompileRefusalReport.EventNameOf(
+                                    closedTypeSet ? CompileRefusalReport.ClosedTypeSet : CompileRefusalReport.PrebuiltRequired,
+                                    PartitionOf(hubPath))),
                                 "Compile watcher: {HubPath} is refused by {Key} — " +
                                 "PARKING with a named refusal instead of compiling. {Reason}",
                                 hubPath,
@@ -1019,14 +1027,14 @@ internal static class NodeTypeCompilationHelpers
                                             ? PrebuiltAssemblySeeder.DeclaredModuleWithoutInstallRecordParkReason(
                                                 hubPath, declaredModuleVersion!)
                                             : PrebuiltAssemblySeeder.UnknownModuleMembershipParkReason(
-                                                hubPath, unknownMembership!);
+                                                hubPath, unknownMembership!.Reason);
                                     var reasonText = moduleContent
                                         ? PrebuiltAssemblySeeder.UntrackedPartitionParkText(hubPath, offeredByBundle)
                                         : declaredWithoutRecord
                                             ? PrebuiltAssemblySeeder.DeclaredModuleWithoutInstallRecordParkText(
                                                 hubPath, declaredModuleVersion!)
                                             : PrebuiltAssemblySeeder.UnknownModuleMembershipParkText(
-                                                hubPath, unknownMembership!);
+                                                hubPath, unknownMembership!.Reason);
                                     // #3583 — a type that still holds a build is HELD, not parked
                                     // dead: the last build keeps serving (same module MAJOR) or is
                                     // refused-but-not-errored (a MAJOR bump), and a person is told.
@@ -1045,6 +1053,15 @@ internal static class NodeTypeCompilationHelpers
                                     // gap nobody has filled — that stays an Error.
                                     logger?.Log(
                                         offeredByBundle ? LogLevel.Warning : LogLevel.Error,
+                                        new EventId(0, CompileRefusalReport.EventNameOf(
+                                            moduleContent
+                                                ? offeredByBundle
+                                                    ? CompileRefusalReport.BundleDeclined
+                                                    : CompileRefusalReport.NoBundleForThisBuild
+                                                : declaredWithoutRecord
+                                                    ? CompileRefusalReport.NoInstallRecord
+                                                    : unknownMembership!.Cause,
+                                            PartitionOf(hubPath))),
                                         "Compile watcher: {HubPath} is a module's content (or of unknown "
                                         + "membership: {Unknown}; declared module version without an install "
                                         + "record: {Declared}) in a partition this mesh does not track, and "
@@ -4357,6 +4374,10 @@ internal static class NodeTypeCompilationHelpers
         offeredByBundle
         || def.AdoptedSourceFingerprint is { Length: > 0 }
         || def.BuildProvenance is not BuildProvenance.Compiled;
+
+    /// <summary>Why a bundle discovery did not complete: the <paramref name="Cause"/> instance telemetry may
+    /// carry (<see cref="CompileRefusalReport"/>) and the full <paramref name="Reason"/> for the log and the page.</summary>
+    private sealed record IncompleteDiscovery(string Cause, string Reason);
 
     /// <summary>The partition a NodeType path belongs to — its top-level segment.</summary>
     internal static string PartitionOf(string nodeTypePath)
