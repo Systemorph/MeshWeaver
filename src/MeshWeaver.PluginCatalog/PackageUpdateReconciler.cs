@@ -235,6 +235,10 @@ internal static class PackageUpdateReconciler
         // of the ORIGIN gate below by design: the requirements live in the hashed index.json, so a
         // candidate at this hash — from whichever origin — declares exactly what the installed bytes
         // declare; it can make the record agree with its own content and with nothing else.
+        // 🚨 …provided the hash was taken over THAT index.json (HashCoversDeclarations). A repository
+        // raises a requirement before its manifest.lock is settled, and that listing carries the old
+        // hash with the new requirements: healing from it and from a settled listing in turn rewrote
+        // the record on every pass. The raised requirement arrives with the hash that covers it.
         // 🚨 …and a hold on a record AT the candidate's content names another candidate (#9295):
         // every stamp site is reached only when record ≠ candidate, so once the served candidate
         // equals the installed content the hold is stale — and this gate returns before any path
@@ -249,7 +253,7 @@ internal static class PackageUpdateReconciler
             // listing the same content did not decide the hold, and clearing it there would let the
             // lane that did re-stamp it with a new since-when on its next pass.
             return ClearHoldAtCandidate(binding, pass, hub, accessService, pkg, record, recordPath, logger)
-                .SelectMany(_ => DeclaresAsTheCandidate(record, pkg)
+                .SelectMany(_ => !pkg.HashCoversDeclarations || DeclaresAsTheCandidate(record, pkg)
                     ? Observable.Return(Unit.Default)
                     : HealDeclarations(hub, accessService, pkg, record, recordPath, logger));
 
@@ -688,8 +692,9 @@ internal static class PackageUpdateReconciler
 
     /// <summary>Whether <paramref name="record"/> already states the requirements the candidate at
     /// the SAME content declares (pure). Only the requirements: they live in the package's
-    /// <c>index.json</c>, which the content hash covers, so an equal hash pins them and no two
-    /// listings of one hash can disagree about them. The platform floor is deliberately not compared —
+    /// <c>index.json</c>, so two listings whose hash COVERS that file
+    /// (<see cref="PackageManifest.HashCoversDeclarations"/>) cannot disagree about them; any other
+    /// listing corrects nothing. The platform floor is deliberately not compared —
     /// a floor-only re-stamp is settled without moving the hash (<c>gen-manifests.py</c>), so two
     /// listings of one hash CAN carry different floors and a heal of it would flip between them.</summary>
     /// <param name="record">The install record.</param>
