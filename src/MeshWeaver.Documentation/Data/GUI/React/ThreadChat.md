@@ -57,7 +57,7 @@ Sends go through the client twin of `HubThreadExtensions` (implemented in `clien
 
 - **No thread yet** → `startThread(namespacePath, text, opts)`: **one `CreateNodeRequest`**, targeted at the namespace hub, carrying the thread node at `{namespace}/_Thread/{speakingId}` pre-seeded with the first user message in `content.pendingUserMessages` and the composer selection. The per-thread submission watcher on the hub dispatches the first round as soon as the thread hub activates. Once created, the view pins the returned path — message 2+ never re-creates.
 - **Existing thread** → `submitMessage(threadPath, text, opts)`: an **RFC 7396 merge-patch** on the thread node appending the id to `content.userMessageIds` and the payload to `content.pendingUserMessages` — the client-side analog of `workspace.GetMeshNodeStream(threadPath).Update(...)`; the owning hub serialises the patch. Whitespace-only text resolves to `null` and nothing is enqueued.
-- **Stop** → `patch(threadPath, { content: { requestedStatus: "Cancelled" } })` — the standard control-plane flip the owning hub's watcher reacts to (see [Activity Control Plane](/Doc/Architecture/ActivityControlPlane)).
+- **Stop** → `patch(threadPath, { content: { requestedStatus: "Cancelled", cancellationTargets: […] } })` — naming the running round's cell, or the waiting messages while the round has no cell yet — the standard control-plane flip the owning hub's watcher reacts to (see [Activity Control Plane](/Doc/Architecture/ActivityControlPlane)).
 
 Guards match the server's: a top-level/ownerless `_Thread/{id}` path is refused client-side (`isOwnerlessThreadPath`) — such a path has no per-node hub to route to. Identity is **never** claimed client-side; the server stamps the submitter from the bearer token.
 
