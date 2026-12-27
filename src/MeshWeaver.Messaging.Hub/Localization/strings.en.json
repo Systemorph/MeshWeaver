@@ -913,6 +913,7 @@
   "ui.deliveryHold": "Delivery hold: the last release produced no new build",
   "ui.deliveryHoldServing": "Serving the last build — delivery hold",
   "ui.deliveryHoldBody": "The last release request for this type was answered by a delivery hold: no new build was produced from the current source. The reason recorded on the type:",
+  "ui.pendingRetirement": "No longer shipped by its package, kept for its remaining instances",
   "ui.executionRefusedIncompatible": "The adopted build is module version {0}; the current source is module version {1} — a major-version change, so that build is not run. Nothing is known to be wrong with the source; a bundle for this platform build is awaited.",
   "ui.closedTypeSetSummary": "Node type “{0}” is not part of this portal’s closed type set.",
   "ui.closedTypeSetIntro": "This portal serves only the node types its image registers, so this item’s page couldn’t be built. This is not a **compilation** error in the source.",
