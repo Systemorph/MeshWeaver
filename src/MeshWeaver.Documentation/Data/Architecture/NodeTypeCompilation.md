@@ -1708,7 +1708,9 @@ fingerprint one), and the two fixes —
 add a sync source for the partition and sync it, or publish/rebake the package for this identity —
 "then request a release to retry". It lifts through the same doors as every other park: a source
 change (the sync that was missing) re-drives it, and a release request after the rebake re-runs the
-adoption pass, which now adopts. `RequestedReleaseForce` does NOT bypass it: a force means "build
+adoption pass, which now adopts. On a registry-fed mesh it also lifts by itself once the bundle is published
+(#10356): the park writes `DeliveryHoldReason`, so the reconcile asks for the bundle as it does for a held type
+([Bundle Delivery Stages](/Doc/Architecture/BundleDeliveryStages)). `RequestedReleaseForce` does NOT bypass it: a force means "build
 the live source", and on such a partition the live source is the problem.
 
 **"Tracks no source" is the normal state of a registry-installed package, and the reason says so**

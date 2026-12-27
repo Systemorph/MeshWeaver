@@ -71,6 +71,18 @@ public record ServiceIdentity
     public DateTimeOffset IssuedAt { get; init; }
 
     /// <summary>
+    /// Path of the <see cref="MeshWeaverInstance"/> record whose key may sign in as this identity, or
+    /// empty when no instance may. The instance exchanges its registration key for a short-lived token
+    /// of this identity, so a machine needs no token anybody created and pasted.
+    ///
+    /// <para>🚨 The PATH, never the instance id: an id is chosen by whoever registers the instance, so
+    /// two owners can hold the same one; the path names one record in one owner's partition. Only a
+    /// global admin can set it, because the identity lives in the Admin partition.
+    /// See <c>Doc/Architecture/InstanceIdentity</c>.</para>
+    /// </summary>
+    public string InstancePath { get; init; } = "";
+
+    /// <summary>
     /// True once the identity is revoked. Every token of a revoked identity stops authenticating on
     /// the very next request: validation reads this record for every service token, so nothing has
     /// to walk the tokens first.
@@ -115,6 +127,18 @@ public record ServiceIdentity
         var objectId = ObjectIdPrefix + slug;
         return objectId.Length <= 64 ? objectId : null;
     }
+
+    /// <summary>
+    /// True when the instance recorded at <paramref name="instancePath"/> may sign in as this identity:
+    /// it is linked to exactly that record and is not revoked. An empty path matches nothing.
+    /// </summary>
+    /// <param name="instancePath">The path the presented instance key resolved to.</param>
+    /// <returns><c>true</c> when the instance may sign in as this identity.</returns>
+    public bool AdmitsInstance(string? instancePath) =>
+        !IsRevoked
+        && !string.IsNullOrWhiteSpace(instancePath)
+        && string.Equals(InstancePath.Trim().Trim('/'), instancePath.Trim().Trim('/'),
+            StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The record's path for a service object id.</summary>
     /// <param name="objectId">The service object id.</param>

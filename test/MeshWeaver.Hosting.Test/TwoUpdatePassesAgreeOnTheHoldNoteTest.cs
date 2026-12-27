@@ -2,9 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Reactive.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
+using MeshWeaver.GitSync;
 using MeshWeaver.Graph;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
@@ -23,6 +27,10 @@ namespace MeshWeaver.Hosting.Test;
 /// listed another version stamped the "held" note and the pass that listed the installed version cleared
 /// it, for as long as the process ran. Every write stores a full copy of the record. The passes here are the
 /// production reconciler over a real mesh; what is asserted is the stored version of the record.
+///
+/// <para>The same holds for the record's requirements. A repository raises a requirement in a package's
+/// <c>index.json</c> before its <c>manifest.lock</c> is settled, so for a while two listings carry one
+/// content hash and different requirements, and each pass corrected the record to its own.</para>
 /// </summary>
 public class TwoUpdatePassesAgreeOnTheHoldNoteTest(ITestOutputHelper output)
     : MeshWeaver.Hosting.Monolith.TestBase.MonolithMeshTestBase(output)
@@ -263,5 +271,132 @@ public class TwoUpdatePassesAgreeOnTheHoldNoteTest(ITestOutputHelper output)
         var after = await RegistryPass(Listed(id, Installed), ct);
         Assert.Equal(held.Record.HeldUpdate, after.Record.HeldUpdate);
         Assert.Equal(held.Version, after.Version);
+    }
+
+    /// <summary>
+    /// What the real source lists for a repository whose <c>index.json</c> declares <paramref name="requires"/>
+    /// while its <c>manifest.lock</c> was written over <paramref name="locked"/>.
+    /// </summary>
+    private async Task<PackageManifest> ListedFrom(string id, string version, string requires, string locked, CancellationToken ct)
+    {
+        static string Index(string id, string requires) =>
+            JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["id"] = id, ["name"] = id, ["nodeType"] = "Space",
+                ["content"] = new Dictionary<string, object> { ["requires"] = new[] { requires } },
+            });
+        var manifest = JsonSerializer.Serialize(new
+        {
+            module = id, moduleVersion = HashOf(version), version,
+            files = new Dictionary<string, string>
+            {
+                [$"{id}/index.json"] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Index(id, locked)))),
+            },
+        });
+        var source = new NodeRepoPackageSource(
+            (_, _, _, _) => Observable.Return(new RepoSnapshot("abc", [
+                new RepoFile($"{id}/index.json", Index(id, requires)),
+                new RepoFile($"{id}/manifest.lock", manifest)])),
+            "https://github.com/example/packages");
+        var listed = Assert.Single(await source.ListPackages("main").Timeout(TestTimeouts.Convergence).Await(ct));
+        Assert.Equal([requires], listed.Requires);
+        Assert.Equal(HashOf(version), listed.ModuleVersion);
+        return listed with { Source = "Plugins" };
+    }
+
+    /// <summary>The listing as an instance reads it from the registry.</summary>
+    private static PackageManifest OverTheWire(PackageManifest listed) =>
+        Assert.Single(PluginRegistryPayloads.ParseList(PluginRegistryPayloads.List([listed])).Packages);
+
+    private const string Old = "AI@^4.18.0";
+    private const string Raised = "AI@^4.20.0";
+
+    private async Task<(long Version, PackageManifest Record)> InstallStating(string id, string requires, CancellationToken ct)
+    {
+        await Install(id, ct);
+        await Mesh.ServiceProvider.GetRequiredService<AccessService>().RunAsSystem(() =>
+                Mesh.GetMeshNodeStream(RecordPath(id)).Update<PackageManifest>(r => r with { Requires = [requires] }).Take(1))
+            .Timeout(TestTimeouts.Convergence).Await(ct);
+        return await Stored(id, ct);
+    }
+
+    /// <summary>The measured case: a requirement raised ahead of its lock does not reach the record, whichever
+    /// pass lists it, and the passes write nothing.</summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ARequirementAheadOfItsLock_WritesNothing(bool theRepositoryIsAhead)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var id = theRepositoryIsAhead ? "RequiresRepositoryAhead" : "RequiresRegistryAhead";
+        var before = await InstallStating(id, Old, ct);
+        var settled = await ListedFrom(id, Installed, Old, Old, ct);
+        var ahead = await ListedFrom(id, Installed, Raised, Old, ct);
+        var (registry, repository) = theRepositoryIsAhead ? (settled, ahead) : (ahead, settled);
+
+        for (var round = 0; round < 3; round++)
+        {
+            await RepositoryPass(repository, ct);
+            await RegistryPass(OverTheWire(registry), ct);
+        }
+
+        var after = await Stored(id, ct);
+        Assert.Equal([Old], after.Record.Requires);
+        Assert.Equal(before.Version, after.Version);
+    }
+
+    /// <summary>A record that states other requirements than its content is still corrected, once, whichever pass runs first.</summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ARecordStatingOtherRequirements_IsCorrectedOnce(bool theAheadPassRunsFirst)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var id = theAheadPassRunsFirst ? "CorrectedAheadFirst" : "CorrectedSettledFirst";
+        var before = await InstallStating(id, Raised, ct);
+        var settled = OverTheWire(await ListedFrom(id, Installed, Old, Old, ct));
+        var ahead = await ListedFrom(id, Installed, Raised, Old, ct);
+
+        for (var round = 0; round < 3; round++)
+        {
+            if (theAheadPassRunsFirst)
+                await RepositoryPass(ahead, ct);
+            await RegistryPass(settled, ct);
+            if (!theAheadPassRunsFirst)
+                await RepositoryPass(ahead, ct);
+        }
+
+        var after = await Stored(id, ct);
+        Assert.Equal([Old], after.Record.Requires);
+        Assert.Equal(before.Version + 1, after.Version);
+    }
+
+    /// <summary>Once the raised requirement is published under its own hash, the first pass that lists it
+    /// brings it to the record, and the pass that is behind does not take it back.</summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task APublishedRequirement_ArrivesWithTheFirstPass(bool theRepositoryListsItFirst)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var id = theRepositoryListsItFirst ? "PublishedRepository" : "PublishedRegistry";
+        const string next = "4.0.151";
+        await InstallStating(id, Old, ct);
+        await RepositoryPass(await ListedFrom(id, Installed, Raised, Old, ct), ct);
+
+        var published = await ListedFrom(id, next, Raised, Raised, ct);
+        var behind = await ListedFrom(id, Installed, Old, Old, ct);
+        landed.Hash = HashOf(next);
+        var arrived = theRepositoryListsItFirst
+            ? await RepositoryPass(published, ct)
+            : await RegistryPass(OverTheWire(published), ct);
+        Assert.Equal([Raised], arrived.Record.Requires);
+        Assert.Equal(HashOf(next), arrived.Record.ModuleVersion);
+
+        var after = theRepositoryListsItFirst
+            ? await RegistryPass(OverTheWire(behind), ct)
+            : await RepositoryPass(behind, ct);
+        Assert.Equal([Raised], after.Record.Requires);
+        Assert.Equal(arrived.Version, after.Version);
     }
 }

@@ -143,7 +143,7 @@ public class AnEqualHashPassHealsTheRecordsRequirementsTest(ITestOutputHelper ou
     {
         var ct = TestContext.Current.CancellationToken;
         await Store(Manifest("HealGov", "h1", "Store@^1.0.0", "AI@^1.0.0"), ct);
-        var candidate = Manifest("HealGov", "h1", "Store@^4.0.0", "AI@^4.0.0");
+        var candidate = Manifest("HealGov", "h1", "Store@^4.0.0", "AI@^4.0.0") with { HashCoversDeclarations = true };
 
         await Mesh.ServiceProvider.GetRequiredService<AccessService>().RunAsSystem(() =>
                 PackageUpdateReconciler.ReconcileInstalled(Mesh, new SilentSource(), "HEAD", [candidate], "test",
