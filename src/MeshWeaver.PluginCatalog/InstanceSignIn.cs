@@ -109,11 +109,10 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
                         Obtain(origin, key, scopes, registration, patience - wait));
             }
             return ExchangeInTurn(origin, key, scopes, registration, cacheKey).SelectMany(turn =>
-                turn.CacheKey != cacheKey || turn is { Token: null, Failure: null }
-                    ? Obtain(origin, key, scopes, registration, patience)
-                    : turn.Failure is { } failure
-                        ? Observable.Throw<string>(failure)
-                        : Observable.Return(turn.Token!));
+                turn.CacheKey != cacheKey ? Obtain(origin, key, scopes, registration, patience)
+                : turn.Failure is { } failure ? Observable.Throw<string>(failure)
+                : turn.Token is { } token ? Observable.Return(token)
+                : Obtain(origin, key, scopes, registration, patience));
         });
 
     /// <summary>
@@ -136,6 +135,9 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
             })
             .Select(token => new Turn(cacheKey, token, null))
             .Catch((Exception failure) => Observable.Return(new Turn(cacheKey, null, failure)))
+            // Do, not Finally: Finally would run after the waiting callers were told, and they would meet the
+            // old turn again. Every exchange ends in exactly one Turn; only the hub's end cuts one short, and
+            // then nothing starts here any more.
             .Do(_ => running.TryRemove(registration, out var _))
             .PublishLast()
             .AutoConnectOwnedBy(connections, hub.ServiceProvider.GetRequiredService<ReleaseLane>(), nameof(InstanceSignIn)))).Value;
