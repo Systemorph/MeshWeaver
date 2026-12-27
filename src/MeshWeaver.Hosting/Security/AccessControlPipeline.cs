@@ -562,11 +562,7 @@ public static class AccessControlPipeline
                     if (!ordered.IsWaiting(senderKey))
                         return next.Invoke(delivery, ct);
                     ordered.Release<EvaluatedCheck?>(senderKey, delivery, Observable.Return<EvaluatedCheck?>(null),
-                        _ => next.Invoke(delivery, ct).Subscribe(
-                            _ => { },
-                            ex => logger?.LogError(ex,
-                                "AccessControlPipeline: downstream pipeline faulted for {MessageType} on {Hub}",
-                                delivery.Message.GetType().Name, hub.Address)),
+                        _ => next.InvokeDetached(hub, delivery, ct, logger),
                         _ => { },
                         logger);
                     return Observable.Return(delivery.Forwarded());
@@ -714,16 +710,11 @@ public static class AccessControlPipeline
                         {
                             if (refusal is null)
                             {
-                                // All checks passed — invoke next. next is a cold
-                                // IObservable now; Subscribe to run the downstream side
-                                // effect (the old Task was hot/already-running).
-                                // onError is mandatory: a faulted downstream chain would
-                                // otherwise vanish unobserved inside the security pipeline.
-                                next.Invoke(delivery, ct).Subscribe(
-                                    _ => { },
-                                    ex => logger?.LogError(ex,
-                                        "AccessControlPipeline: downstream pipeline faulted after permission pass for {MessageType} on {Hub}",
-                                        delivery.Message.GetType().Name, hub.Address));
+                                // All checks passed — run the rest of the pipeline. This turn is long
+                                // over, so nobody but us sees a fault in it: InvokeDetached answers one.
+                                // The hub can finish disposing right here, between the verdict being
+                                // claimed and the next step resolving its services.
+                                next.InvokeDetached(hub, delivery, ct, logger);
                                 return;
                             }
 
@@ -853,45 +844,8 @@ public static class AccessControlPipeline
             ErrorType = ErrorType.ShuttingDown,
             Message = RecyclingRefusal(hub.Address, messageType, error)
         };
-        try
-        {
-            hub.Post(failure, o => o.ResponseFor(delivery));
-        }
-        catch (Exception postError)
-        {
-            // A hub whose scope closed BEFORE it reached DisposeHostedHubs still runs the post
-            // pipeline, which resolves from that scope and throws. Any throw here leaves the
-            // answer unposted, so the parent is the carrier left — the route this branch took
-            // before #8958, kept for exactly this window. Nothing propagates: this runs inside
-            // the gate's own failure branch, and a throw would only cost the caller its answer.
-            var parent = hub.Configuration.ParentHub;
-            if (parent is not null && parent.RunLevel < MessageHubRunLevel.DisposeHostedHubs)
-            {
-                logger?.LogDebug(postError,
-                    "AccessControlPipeline: {Hub} could not post its own refusal of {MessageType}; "
-                    + "answering through the parent {Parent}",
-                    hub.Address, messageType, parent.Address);
-                try
-                {
-                    parent.Post(failure, o => o.ResponseFor(delivery));
-                }
-                catch (Exception parentError)
-                {
-                    logger?.LogWarning(parentError,
-                        "AccessControlPipeline: the parent {Parent} of {Hub} could not carry the refusal of "
-                        + "{MessageType} (id={DeliveryId}) either — the refusal is DROPPED",
-                        parent.Address, hub.Address, messageType, delivery.Id);
-                }
-            }
-            else
-            {
-                logger?.LogWarning(postError,
-                    "AccessControlPipeline: {Hub} could not post its own refusal of {MessageType} "
-                    + "(id={DeliveryId}) and no live parent can carry it (parent={Parent} at {ParentRunLevel}) — "
-                    + "the refusal is DROPPED; the requester learns of it only from its own budget",
-                    hub.Address, messageType, delivery.Id, parent?.Address, parent?.RunLevel);
-            }
-        }
+        // Falls back to a live parent when the hub's own post throws; never throws itself.
+        hub.PostRefusal(delivery, failure, logger);
     }
 
     /// <summary>
@@ -1069,21 +1023,17 @@ public static class AccessControlPipeline
                 {
                     if (!Claim())
                         return;
+                    // 🚨 The claim withdrew the teardown answer, so a throw here is the last chance to
+                    // answer: logged only, the sender waited out its whole budget. Always a refusal.
                     try { onDecision(value); }
-                    catch (Exception ex)
-                    {
-                        logger?.LogError(ex, "AccessControlPipeline: acting on a permission verdict threw");
-                    }
+                    catch (Exception ex) { hub.AnswerPipelineFault(delivery, ex, logger); }
                 },
                 ex =>
                 {
                     if (Claim())
                     {
                         try { onFault(ex); }
-                        catch (Exception inner)
-                        {
-                            logger?.LogError(inner, "AccessControlPipeline: answering a failed permission check threw");
-                        }
+                        catch (Exception inner) { hub.AnswerPipelineFault(delivery, inner, logger); }
                     }
                     observer.OnCompleted();
                 },

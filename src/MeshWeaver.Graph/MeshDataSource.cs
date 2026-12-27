@@ -792,6 +792,7 @@ public static class MeshDataSourceExtensions
     private static AsyncPipelineConfig AddReadValidatorPipeline(AsyncPipelineConfig pipeline)
     {
         var hub = pipeline.Hub;
+        ILogger? logger = null;
         return pipeline.AddPipeline((delivery, ct, next) =>
         {
             if (delivery.Message is not GetDataRequest req
@@ -871,6 +872,8 @@ public static class MeshDataSourceExtensions
             // failures). next.Invoke is fire-and-forget — its Task is not
             // observed by anyone since the default handler posts its own response.
             var failures = ImmutableList<NodeValidationResult>.Empty;
+            // Resolved while the hub is live; the verdict may arrive after its scope has closed.
+            logger ??= hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(MeshDataSource));
             validators
                 .Select(v => v.Validate(context))
                 .Concat()
@@ -885,6 +888,13 @@ public static class MeshDataSourceExtensions
                         // Fail closed: a throwing validator is a denial, not a pass-through.
                         // Without this handler the fault was unobserved and the caller sat
                         // on the request timeout instead of getting a clean error response.
+                        if (hub.IsGoingAway(ex))
+                        {
+                            // No verdict was reached because this activation is ending: the
+                            // retryable refusal, so the caller asks the next one.
+                            hub.AnswerPipelineFault(delivery, ex, logger);
+                            return;
+                        }
                         TryLogWarning(hub, ex,
                             "Read validator faulted for {MessageType} on {Hub} — failing closed",
                             delivery.Message.GetType().Name, hub.Address);
@@ -898,13 +908,9 @@ public static class MeshDataSourceExtensions
                     () =>
                     {
                         if (failures.IsEmpty)
-                            // onError is mandatory: a faulted downstream chain would
-                            // otherwise vanish unobserved inside the validator pipeline.
-                            next.Invoke(delivery, ct).Subscribe(
-                                _ => { },
-                                ex => TryLogError(hub, ex,
-                                    "Downstream pipeline faulted after validator pass for {MessageType} on {Hub}",
-                                    delivery.Message.GetType().Name, hub.Address));
+                            // The verdict may arrive off the turn, so a fault in the rest of the
+                            // pipeline is seen by nobody else: InvokeDetached answers it.
+                            next.InvokeDetached(hub, delivery, ct, logger);
                         else
                             hub.Post(
                                 new GetDataResponse(null, 0)
@@ -1639,21 +1645,6 @@ public static class MeshDataSourceExtensions
         catch
         {
             // Intentionally empty — see the note above. Logging must not be able to escalate.
-        }
-    }
-
-    /// <summary>Error-severity twin of <see cref="TryLogWarning"/>; same never-escalate contract.</summary>
-    private static void TryLogError(IMessageHub hub, Exception error, string message, params object?[] args)
-    {
-        try
-        {
-            hub.ServiceProvider.GetService<ILoggerFactory>()
-                ?.CreateLogger(typeof(MeshDataSource))
-                .LogError(error, message, args);
-        }
-        catch
-        {
-            // Intentionally empty — see TryLogWarning.
         }
     }
 

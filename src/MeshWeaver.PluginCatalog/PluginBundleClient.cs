@@ -1,9 +1,11 @@
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Net.Http;
 using System.Reactive.Linq;
 using System.Text.Json;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting;
+using MeshWeaver.Hosting.Persistence.Parsers;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
@@ -500,25 +502,7 @@ public sealed class PluginBundleClient
 
                 if (bundle is null)
                 {
-                    // 🚨 THE MISS THAT WAS COMPLETELY SILENT (#1782 gap 4). This branch returned 0
-                    // with no log line at all, so "the registry does not advertise this package for
-                    // my lane" was indistinguishable from a healthy adoption — and the compile that
-                    // followed looked like normal behaviour rather than the distribution lane being
-                    // dark. It is exactly the shape of the 2026-08-20 outage, seen from the
-                    // consumer: an empty index, every consumer quietly compiling, nothing in any
-                    // log worth reading.
-                    _logger?.LogWarning(
-                        "Bundle for {Plugin}: {Registry} does not advertise it on framework "
-                        + "{Identity}/{Architecture} — {Consequence}. Either that "
-                        + "registry has no install record and no published module for it, or its "
-                        + "index is filtered by this instance's grant. {Advertised} package(s) are "
-                        + "advertised to this instance.",
-                        pluginId, _registryUrl, PrebuiltAssemblySeeder.LiveFrameworkMvid,
-                        ReleaseArchitecture.Live, MissConsequence("it will be COMPILED here"),
-                        index.Bundles?.Count ?? 0);
-                    return Miss(pluginId, BundleAdoptionKind.NotAdvertised,
-                        $"{_registryUrl} advertises {index.Bundles?.Count ?? 0} package(s) to this "
-                        + "instance, and this is not one of them");
+                    return NotAdvertised(pluginId, index);
                 }
 
                 // 🚨 The module landing of this very package read this very bundle minutes ago and
@@ -709,6 +693,119 @@ public sealed class PluginBundleClient
             pluginId, BundleAdoptionKind.NothingToAdopt, _registryUrl, Reason: reason));
         return Observable.Return(0);
     }
+
+    /// <summary>
+    /// The registry advertises no bundle for <paramref name="pluginId"/>. A miss — unless the package
+    /// as installed here ships no NodeType and no module: no bake ever seals such a package and nothing
+    /// is compiled in its place, so there is nothing the registry failed to serve. Counted as a miss, it
+    /// held <c>bundle_adoption</c> at Degraded for good.
+    /// </summary>
+    private IObservable<int> NotAdvertised(string pluginId, BundleIndex index) =>
+        InstalledWithoutAssemblies(pluginId).SelectMany(nothingToAdopt =>
+        {
+            if (nothingToAdopt)
+            {
+                _logger?.LogInformation(
+                    "Bundle for {Plugin}: {Registry} does not advertise it, and the installed package "
+                    + "ships no NodeType and no module — nothing to adopt, and nothing is compiled here "
+                    + "in its place", pluginId, _registryUrl);
+                return Nothing(pluginId, "the installed package ships no NodeTypes and no module");
+            }
+
+            // 🚨 THE MISS THAT WAS COMPLETELY SILENT (#1782 gap 4). This branch returned 0
+            // with no log line at all, so "the registry does not advertise this package for
+            // my lane" was indistinguishable from a healthy adoption — and the compile that
+            // followed looked like normal behaviour rather than the distribution lane being
+            // dark. It is exactly the shape of the 2026-08-20 outage, seen from the
+            // consumer: an empty index, every consumer quietly compiling, nothing in any
+            // log worth reading.
+            _logger?.LogWarning(
+                "Bundle for {Plugin}: {Registry} does not advertise it on framework "
+                + "{Identity}/{Architecture} — {Consequence}. Either that "
+                + "registry has no install record and no published module for it, or its "
+                + "index is filtered by this instance's grant. {Advertised} package(s) are "
+                + "advertised to this instance.",
+                pluginId, _registryUrl, PrebuiltAssemblySeeder.LiveFrameworkMvid,
+                ReleaseArchitecture.Live, MissConsequence("it will be COMPILED here"),
+                index.Bundles?.Count ?? 0);
+            return Miss(pluginId, BundleAdoptionKind.NotAdvertised,
+                $"{_registryUrl} advertises {index.Bundles?.Count ?? 0} package(s) to this "
+                + "instance, and this is not one of them");
+        });
+
+    /// <summary>
+    /// Whether the install record and the installed nodes BOTH say this package has nothing to compile:
+    /// the record lists files, none of them C# source, and names no module; and its partition holds no
+    /// NodeType. Anything unread — no record, no file list, a partial or late listing — answers false,
+    /// so an unanswered question stays a miss. Read as System: the caller is a boot or install pass.
+    /// </summary>
+    private IObservable<bool> InstalledWithoutAssemblies(string pluginId)
+    {
+        var mesh = _hub.ServiceProvider.GetService<IMeshService>();
+        if (mesh is null || !IsPlainName(pluginId))
+            return Observable.Return(false);
+
+        IObservable<IReadOnlyList<MeshNode>?> Listing(string query) => _hub.ServiceProvider.GetService<AccessService>()
+            .RunAsSystem(() => mesh.Query<MeshNode>(MeshQueryRequest.FromQuery(query))
+                .Where(change => change.ChangeType == QueryChangeType.Initial)
+                .Take(1)
+                .Select(change => change.SnapshotIncomplete || change.SilentProviders is { Count: > 0 }
+                    ? null
+                    : change.Items));
+
+        return Listing($"path:{PackageInstaller.InstalledPartition}/{pluginId} nodeType:{PackageInstaller.PackageNodeType}")
+            .Select(nodes => nodes?
+                .Select(node => node.ContentAs<PackageManifest>(_hub.JsonSerializerOptions))
+                .OfType<PackageManifest>()
+                .FirstOrDefault(m => string.Equals(m.Id, pluginId, StringComparison.OrdinalIgnoreCase)))
+            .SelectMany(record =>
+            {
+                if (record is not { InstalledFiles: { Count: > 0 } files }
+                    || !string.IsNullOrWhiteSpace(record.Module)
+                    || files.Keys.Any(file => file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)))
+                    return Observable.Return(false);
+
+                var roots = InstalledRootsOf(record, files.Keys);
+                return roots.Count == 0 || !roots.All(IsPlainName)
+                    ? Observable.Return(false)
+                    : roots.ToObservable()
+                        .SelectMany(root => Listing($"path:{root} scope:subtree nodeType:{MeshNode.NodeTypePath}")
+                            .DefaultIfEmpty(null))
+                        .All(types => types is { Count: 0 });
+            })
+            .DefaultIfEmpty(false)
+            .Timeout(InstalledReadBudget)
+            .Catch((Exception ex) =>
+            {
+                _logger?.LogWarning(ex,
+                    "Bundle for {Plugin}: what the installed package ships could not be read — the missing "
+                    + "bundle is counted as a miss", pluginId);
+                return Observable.Return(false);
+            });
+    }
+
+    /// <summary>
+    /// The partitions the installed files were WRITTEN to, by the installer's own mapping. Not the
+    /// record's id or target: a node-repo package keeps the paths of its files, so a manifest whose id
+    /// differs from its folder, if only in case, names a partition that holds nothing.
+    /// </summary>
+    private ImmutableHashSet<string> InstalledRootsOf(PackageManifest record, IEnumerable<string> files)
+    {
+        var parsers = new FileFormatParserRegistry(
+            _hub.JsonSerializerOptions, _hub.ServiceProvider.GetServices<IFileFormatParser>());
+        return files
+            .Select(file => PackageInstaller.InstalledNodePathOf(record, file, parsers))
+            .OfType<string>()
+            .Select(path => path.Split('/')[0])
+            .ToImmutableHashSet(StringComparer.Ordinal);
+    }
+
+    /// <summary>Whether a name can stand in a query term without changing what the query selects.</summary>
+    private static bool IsPlainName(string name) =>
+        name.Length > 0 && name.All(c => char.IsLetterOrDigit(c) || c is '.' or '-' or '_');
+
+    /// <summary>How long the two reads of <see cref="InstalledWithoutAssemblies"/> may take together.</summary>
+    private static readonly TimeSpan InstalledReadBudget = TimeSpan.FromSeconds(15);
 
     /// <summary>The consequence half of a miss LOG LINE, truthful per mode: a default mesh
     /// compiles, a require-prebuilt mesh fails the adoption right after the line (#2198 review).</summary>
