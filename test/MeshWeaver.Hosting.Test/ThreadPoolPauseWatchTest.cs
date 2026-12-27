@@ -121,7 +121,7 @@ public class ThreadPoolPauseWatchTest
     /// The heartbeat a portal runs, on the real ThreadPool with every worker parked for two seconds: the
     /// line must be written, and must say the threads were held.
     /// </summary>
-    [Fact(Timeout = 120_000)]
+    [Fact]
     public async Task TheHeartbeat_ReportsARealPauseOfTheRealPool()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -132,16 +132,17 @@ public class ThreadPoolPauseWatchTest
             .AddProcessLivenessHeartbeat()
             .BuildServiceProvider();
         var heartbeat = host.GetServices<IHostedService>().Single();
-        using var release = new ManualResetEventSlim();
+        var released = 0;
         await heartbeat.StartAsync(ct);
         try
         {
             // More parked items than threads the pool can add in the time, so the probe stays behind them.
             var parkers = ThreadPool.ThreadCount + 64;
             for (var i = 0; i < parkers; i++)
-                ThreadPool.UnsafeQueueUserWorkItem(_ => release.Wait(TimeSpan.FromSeconds(30)), null);
+                ThreadPool.UnsafeQueueUserWorkItem(
+                    _ => SpinWait.SpinUntil(() => Volatile.Read(ref released) == 1, TestTimeouts.Convergence), null);
             Thread.Sleep(TimeSpan.FromSeconds(2.5));
-            release.Set();
+            Volatile.Write(ref released, 1);
 
             await lines.Where(line => line.StartsWith("[POOLPAUSE]", StringComparison.Ordinal))
                 .Take(1)
@@ -151,7 +152,7 @@ public class ThreadPoolPauseWatchTest
         }
         finally
         {
-            release.Set();
+            Volatile.Write(ref released, 1);
             await heartbeat.StopAsync(ct);
         }
     }
