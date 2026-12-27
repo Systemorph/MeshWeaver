@@ -23,7 +23,16 @@ public class PipelineStepFaultIsAnsweredTest(ITestOutputHelper output) : HubTest
 
     private static Exception FaultFor(string fault) => fault.EndsWith("stopping", StringComparison.Ordinal)
         ? new HubDisposingException(Host, "the step's machinery")
-        : new InvalidOperationException("the step is broken");
+        : fault.EndsWith("unreadable", StringComparison.Ordinal)
+            ? new UnreadableFault()
+            : new InvalidOperationException("the step is broken");
+
+    /// <summary>A fault that faults again when it is read, by the answer or by the logger.</summary>
+    private sealed class UnreadableFault : Exception
+    {
+        public override string Message => throw new InvalidOperationException("the message cannot be read");
+        public override string ToString() => throw new InvalidOperationException("the fault cannot be printed");
+    }
 
     private static MessageHubConfiguration Types(MessageHubConfiguration c) => c
         .WithPostingIdentity(PostingIdentity.System)
@@ -35,6 +44,8 @@ public class PipelineStepFaultIsAnsweredTest(ITestOutputHelper output) : HubTest
     [InlineData("signal:stopping", ErrorType.ShuttingDown)]
     [InlineData("throw:broken", ErrorType.Unknown)]
     [InlineData("signal:broken", ErrorType.Unknown)]
+    [InlineData("throw:unreadable", ErrorType.Unknown)]
+    [InlineData("signal:unreadable", ErrorType.Unknown)]
     public async Task TheSenderIsAnswered_AndTheHubGoesOn(string fault, ErrorType expected)
     {
         Mesh.GetHostedHub(Host, c => Types(c)

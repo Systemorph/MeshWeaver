@@ -59,29 +59,48 @@ public static class DetachedDeliveryExtensions
     public static void AnswerPipelineFault(
         this IMessageHub hub, IMessageDelivery delivery, Exception fault, ILogger? logger)
     {
+        // Answer first: the sender must not lose its answer to a logger that throws during teardown.
+        // Nobody waits on a DeliveryFailure or on lifecycle traffic; answering those feeds a storm.
+        var answer = hub.RefusalFor(delivery, fault);
+        if (delivery.MayAnswer())
+            hub.PostRefusal(delivery, answer, logger);
+        try
+        {
+            logger?.Log(answer.ErrorType == ErrorType.Unknown ? LogLevel.Error : LogLevel.Debug, fault,
+                "{MessageType} (id={DeliveryId}) faulted in the delivery pipeline of {Hub}; answered {ErrorType}",
+                delivery.Message.GetType().Name, delivery.Id, hub.Address, answer.ErrorType);
+        }
+        catch (Exception)
+        {
+            // The logger itself failed. The sender has its answer, and there is nowhere left to report to.
+        }
+    }
+
+    /// <summary>
+    /// The refusal for <paramref name="fault"/>. Never throws: it reads a hub that may be half torn down
+    /// and an exception it knows nothing about, and a throw here would leave the sender unanswered again.
+    /// What cannot be classified is retryable only when the hub is known to be stopping.
+    /// </summary>
+    private static DeliveryFailure RefusalFor(this IMessageHub hub, IMessageDelivery delivery, Exception fault)
+    {
         var messageType = delivery.Message.GetType().Name;
-        DeliveryFailure answer;
-        if (!hub.IsGoingAway(fault))
+        try
         {
-            answer = new DeliveryFailure(delivery)
-            {
-                ErrorType = ErrorType.Unknown,
-                Message = $"{messageType} could not be processed on '{hub.Address}': "
-                          + $"{fault.GetType().Name}: {fault.Message}"
-            };
-        }
-        else if (IsDeleted(hub))
-        {
-            answer = new DeliveryFailure(delivery)
-            {
-                ErrorType = ErrorType.NotFound,
-                Message = DeletedAddressNack.Message(hub.Address.Path),
-                NodeAbsent = true
-            };
-        }
-        else
-        {
-            answer = new DeliveryFailure(delivery)
+            if (!hub.IsGoingAway(fault))
+                return new DeliveryFailure(delivery)
+                {
+                    ErrorType = ErrorType.Unknown,
+                    Message = $"{messageType} could not be processed on '{hub.Address}': "
+                              + $"{fault.GetType().Name}: {fault.Message}"
+                };
+            if (IsDeleted(hub))
+                return new DeliveryFailure(delivery)
+                {
+                    ErrorType = ErrorType.NotFound,
+                    Message = DeletedAddressNack.Message(hub.Address.Path),
+                    NodeAbsent = true
+                };
+            return new DeliveryFailure(delivery)
             {
                 ErrorType = ErrorType.ShuttingDown,
                 Message = ShutdownNack.RetryForTheAuthoritativeAnswer(
@@ -91,19 +110,15 @@ public static class DetachedDeliveryExtensions
                     + $"({fault.GetType().Name})")
             };
         }
-
-        // Answer first: the sender must not lose its answer to a logger that throws during teardown.
-        // Nobody waits on a DeliveryFailure or on lifecycle traffic; answering those feeds a storm.
-        if (delivery.MayAnswer())
-            hub.PostRefusal(delivery, answer, logger);
-        if (answer.ErrorType == ErrorType.Unknown)
-            logger?.LogError(fault,
-                "{MessageType} (id={DeliveryId}) faulted in the delivery pipeline of {Hub}",
-                messageType, delivery.Id, hub.Address);
-        else
-            logger?.LogDebug(fault,
-                "{MessageType} (id={DeliveryId}) raced the teardown of {Hub}; answering {ErrorType}",
-                messageType, delivery.Id, hub.Address, answer.ErrorType);
+        catch (Exception unclassified)
+        {
+            return new DeliveryFailure(delivery)
+            {
+                ErrorType = hub.IsShuttingDown ? ErrorType.ShuttingDown : ErrorType.Unknown,
+                Message = $"{messageType} could not be processed on '{hub.Address}': {fault.GetType().Name} "
+                          + $"(its cause could not be read: {unclassified.GetType().Name})"
+            };
+        }
     }
 
     /// <summary>
