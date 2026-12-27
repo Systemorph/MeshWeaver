@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Reactive;
 using System.Reactive.Linq;
+using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
@@ -69,6 +70,12 @@ namespace MeshWeaver.PluginCatalog;
 /// (<see cref="NodeTypeLiveRecordCensus.SettledPartitions"/>). The adoption answers "already served" for
 /// a build the records name and replaces the miss; a genuine miss stays one. At most ONE such attempt
 /// per state of the package's records, decided from memory: a pass with nothing due reads nothing.</para>
+///
+/// <para>🚨 <b>A package the INDEX did not offer</b> (#9874). A registry that did not list the package,
+/// or whose index was built for another framework, answered about ITSELF, and that answer changes when
+/// the registry is rolled or publishes. Such a miss is held against the index on every pass and asked
+/// for as soon as the index offers the package; until then it stays a miss and nothing is
+/// downloaded.</para>
 /// </summary>
 public sealed class HeldNodeTypeBundleRetry
 {
@@ -250,8 +257,10 @@ public sealed class HeldNodeTypeBundleRetry
     /// 🚨 THE DECISION for a miss another replica may have resolved, pure (#9874, #10306): the packages
     /// whose latest attempt against <paramref name="registryUrl"/> adopted only part of the bundle or
     /// never got its bytes, whose records are all settled now, and that were not asked about in this
-    /// state of the records. An attempt whose transfer failed is asked again. The other kinds of miss
-    /// are the registry's answer about the bundle itself, which a record cannot change.
+    /// state of the records. An attempt whose transfer failed is asked again. A package the index did not
+    /// offer (<see cref="IsIndexAnswer"/>) is planned on every pass, and the caller holds it against the
+    /// index. The other kinds of miss are the registry's answer about the bundle itself, which a record
+    /// cannot change.
     /// </summary>
     /// <param name="misses">The packages whose latest attempt still misses (<see cref="BundleAdoptionLedger.Misses"/>).</param>
     /// <param name="registryUrl">The registry this pass asks.</param>
@@ -272,9 +281,14 @@ public sealed class HeldNodeTypeBundleRetry
 
     private static bool IsDue(BundleAdoptionOutcome miss, string records, CaughtUp? last)
         => last is { Judged: false }
+           || IsIndexAnswer(miss.Kind)
            || (miss.Kind is BundleAdoptionKind.FetchFailed or BundleAdoptionKind.NotServed
                || miss.Kind is BundleAdoptionKind.Adopted && miss.Adopted < miss.Offered)
               && !string.Equals(last?.Records, records, StringComparison.Ordinal);
+
+    /// <summary>Whether the miss came from the registry's index alone: no bundle was asked for.</summary>
+    private static bool IsIndexAnswer(BundleAdoptionKind kind)
+        => kind is BundleAdoptionKind.NotAdvertised or BundleAdoptionKind.FrameworkDeclined;
 
     /// <summary>
     /// One pass for one registry: plan from the census and the index, then adopt each planned
@@ -312,15 +326,20 @@ public sealed class HeldNodeTypeBundleRetry
             if (ledger is null || census is null || storage is null)
                 return Observable.Return(0);
             var served = installedPackages.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
-            var due = PlanCaughtUp(ledger.Misses, registryUrl, census.SettledPartitions,
+            var misses = ledger.Misses;
+            var due = PlanCaughtUp(misses, registryUrl, census.SettledPartitions,
                     package => caughtUp.GetValueOrDefault(Key(registryUrl, package)))
                 .Where(x => served.Contains(x.Package))
                 .ToImmutableArray();
             if (due.IsEmpty)
                 return Observable.Return(0);
+            var unoffered = misses.Where(m => IsIndexAnswer(m.Kind)).Select(m => m.PluginId)
+                .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
             return bundles.PassIndex()
                 .Take(1)
                 .SelectMany(index => due
+                    // Still not offered: nothing was judged, so nothing is recorded and the next pass looks again.
+                    .Where(x => !unoffered.Contains(x.Package) || Offers(index, x.Package))
                     .Select(x => CatchUpOne(
                         hub, bundles, storage, registryUrl, registryName, x.Package, x.Records,
                         (index.Bundles ?? []).FirstOrDefault(b =>
@@ -337,6 +356,10 @@ public sealed class HeldNodeTypeBundleRetry
                     return Observable.Return(0);
                 });
         });
+
+    private static bool Offers(PluginBundleClient.BundleIndex index, string package)
+        => PrebuiltAssemblySeeder.DeclineReason(index.FrameworkMvid) is null
+           && (index.Bundles ?? []).Any(b => string.Equals(b?.Plugin, package, StringComparison.OrdinalIgnoreCase));
 
     private IObservable<int> CatchUpOne(
         IMessageHub hub, PluginBundleClient bundles, IStorageAdapter storage, string registryUrl,
@@ -368,7 +391,7 @@ public sealed class HeldNodeTypeBundleRetry
                     return Observable.Return(0);
                 }
                 var retry = new Retry(package, BundleKeyOf(bundle), [],
-                    "its NodeType records name settled builds since the incomplete adoption here") { Bundle = bundle };
+                    "its NodeType records name settled builds, or the index offers it now, since the incomplete adoption here") { Bundle = bundle };
                 return AdoptOne(hub, bundles, registryUrl, registryName, retry, logger)
                     // Settle records an attempt whose bytes were judged and REMOVES the package's entry when
                     // the transfer failed, so an earlier judged attempt cannot answer for this one.
