@@ -229,6 +229,57 @@ which. Both **fail towards the alarm**: an unreadable registry answers "attempte
 run probe answers "nobody else is publishing", because one extra comment costs less than a missed
 delivery hole — and each says which, so a reader is never guessing.
 
+### The question that could not see the publisher
+
+The alarm came back. From 2026-12-20 20:30Z to 2026-12-27 20:30Z the reconciler wrote **12** heal
+attempts: 10 opened an *incomplete image set* issue, and 2 were added to an issue another failure had
+opened.
+
+| State of the commit when the alarm was raised | Count |
+|---|---|
+| Another run was **building or promoting** that very commit, and finished it 2 to 15 minutes later | **12** |
+| Another run was only queued | 0 |
+| Nobody was on it: a real gap | **0** |
+
+In 10 of the 12 the run that raised the alarm then built and promoted a second complete set for the same
+commit. In the other 2 the check in [Set Numbers Follow Commit Order](../SetNumbersFollowCommitOrder)
+stopped it.
+
+The rule above was right and its question was wrong. Both probes asked GitHub for
+`actions/runs?head_sha=<commit>`, which misses the publisher in two ways:
+
+* **A run's `head_sha` is not the commit it delivers.** It is the tip of the line when the run was
+  created. The gate chooses the commit later, and since the reconcile delivers the newest *green* commit
+  that is often an older one. On 2026-12-27 run 17194 was building `9a723ed` with head `05b78c6`.
+* **The listing holds every workflow's runs, newest first.** The probe read one page of 30 or 60. A
+  commit of main collects more than a hundred runs within the hour, so even a publisher with the right
+  head was off the page (`fbfa22c`, 2026-12-26).
+
+The same question sat in `delivery-verdict` and in `handoff`, so a blind probe also created work. On
+2026-12-27 at 19:54:45Z the push run of `9a723ed` did not see that 17194 was building its commit. It
+decided to publish, was refused its number, and dispatched a fresh run. That run was 17196: it raised
+the alarm and built the set a second time.
+
+`cd-live-publisher.py` now answers all three. It lists the runs of `main-cd` alone and judges each
+unfinished one by its jobs. The first job of a publication carries the commit in its name, so the answer
+no longer depends on `head_sha`:
+
+| The other run | Stand down for it (`defer_to`) | It counts as a publisher (`live`) |
+|---|---|---|
+| publishes this commit, or a later state that contains it | yes | yes |
+| has not decided, its head is this commit, and it is **older** | yes | yes |
+| has not decided, its head is this commit, and it is **newer** | no: two undecided runs must not both stand down | yes |
+| its gate declined or failed, or its promotion ended without success | no | no |
+| builds a commit that does not contain this one | no | no |
+| its gate started more than two hours ago | no | no |
+
+A promotion ends about 20 minutes after its gate starts, so two hours is not a normal wait. A requested
+`rebuild` never stands down, but it no longer writes an alarm while another run is on the commit. An
+unreadable run list still publishes and still writes to the ledger.
+
+One delay is accepted: when an image build fails, the run counts as a publisher until its promotion job
+is skipped. That run turns red by itself, and the next tick finds the gap.
+
 ### What this costs
 
 The attempt budget now starts one tick later. A first, ledger-free publish that dies leaves the

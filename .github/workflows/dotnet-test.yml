@@ -2845,6 +2845,12 @@ jobs:
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/cd-overtaken.py --self-test
 
+    # Whether another delivery run is already on a commit (#10372, #10377). The question the reconciler
+    # asks before it builds a set, and before it raises "incomplete image set".
+    - name: "CD sees the run that is already publishing a commit, and only that run (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/cd-live-publisher.py --self-test
+
     # The publish-bake lane's previous-epoch leg (policy bake-per-live-identity, #3583) reads the
     # platform-compatibility declaration to decide whether a second live identity exists. No break
     # is declared today, so the leg's real path would first run in a satellite after a break —

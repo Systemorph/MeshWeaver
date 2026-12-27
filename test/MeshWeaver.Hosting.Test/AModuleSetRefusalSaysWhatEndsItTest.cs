@@ -123,6 +123,9 @@ public class AModuleSetRefusalSaysWhatEndsItTest : IDisposable
         Reported().Select(l => (l.Level, l.Template)).Should().Equal(
             (LogLevel.Error, Unexplained), (LogLevel.Error, Unexplained), (LogLevel.Error, Unexplained));
         Reported()[0].Message.Should().Contain("update 'AI', or uninstall 'Notes'", "a real case names what to do");
+        Reported()[2].Message.Should().Contain("'AI' 4.14.0 meets it and needs a package that is not installed here")
+            .And.Contain("package 'Extra'").And.Contain("install that package, or uninstall 'Notes'")
+            .And.NotContain("is known here", "the held version is known");
     }
 
     /// <summary>The reported case (#10374): the platform has rolled, and the record still carries the hold the
@@ -150,6 +153,21 @@ public class AModuleSetRefusalSaysWhatEndsItTest : IDisposable
         Reported().Select(l => (l.Level, l.Template)).Should().Equal((LogLevel.Warning, NextPass), (LogLevel.Warning, NextPass));
         Reported()[0].Message.Should().Contain("its module has not landed yet");
         Reported()[1].Message.Should().Contain("is kept by its sync source", "the hold's own reason is passed on");
+    }
+
+    /// <summary>A record says what is INSTALLED (#10379): on a package a sync source owns the released version can
+    /// stay behind while the version moves on, and a hold on a later version says nothing about the installed one.</summary>
+    [Fact]
+    public async Task TheInstalledVersion_IsReadFromTheWholeRecord_WhateverItHolds()
+    {
+        using var landing = await Landed();
+        await Wave(landing, Ai() with { Version = "4.14.0" }, Notes("AI@^4.14.0"));
+        await Wave(landing, Ai() with { Version = "2f1c9ab", ReleasedVersion = "4.15.0", HeldUpdate = NotInstalled("4.16.0") },
+            Notes("AI@^4.15.0"));
+
+        Reported().Select(l => (l.Level, l.Template)).Should().Equal((LogLevel.Warning, NextPass), (LogLevel.Warning, NextPass));
+        Reported()[0].Message.Should().Contain("'AI' 4.14.0 meets it and is installed");
+        Reported()[1].Message.Should().Contain("'AI' 4.15.0 meets it and is installed");
     }
 
     /// <summary>The same facts are no wait where the dependency does not update by itself.</summary>

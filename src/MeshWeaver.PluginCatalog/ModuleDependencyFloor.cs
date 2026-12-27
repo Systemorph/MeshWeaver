@@ -210,16 +210,20 @@ public static class ModuleDependencyFloor
             return floor with { AwaitedVersion = platformHeld, AwaitedPlatform = platform, ManualPolicy = manual };
         if (manual is not null)
             return floor with { ManualPolicy = manual };
-        if (Meets(record.ReleasedVersion))
+        // Whatever the record holds beside it: a hold is about a LATER version's content, and the module lane
+        // reads no hold and does not judge a package that is not installed here.
+        if (PackagePlatformFloorGate.RecordVersionOf(record) is { } installed && Meets(installed))
             return floor with
             {
-                AwaitedVersion = record.ReleasedVersion,
+                AwaitedVersion = installed,
                 AwaitedUpdate = "is installed, its module has not landed yet and lands with an update pass",
             };
         // Also when the running platform cannot be read: the updater holds nothing then and installs it.
-        if (PackageHoldAuthority.HeldVersionOf(record.HeldUpdate) is { } held && Meets(held)
-            && !PackageDependencyFloorGate.IsNotInstalledHold(record.HeldUpdate))
-            return floor with
+        if (PackageHoldAuthority.HeldVersionOf(record.HeldUpdate) is not { } held || !Meets(held))
+            return floor;
+        return PackageDependencyFloorGate.IsNotInstalledHold(record.HeldUpdate)
+            ? floor with { AwaitedVersion = held, AwaitedInstall = record.HeldUpdate }
+            : floor with
             {
                 AwaitedVersion = held,
                 AwaitedUpdate = PackagePlatformFloorGate.HeldFloorOf(record.HeldUpdate) is { } reached
@@ -227,7 +231,6 @@ public static class ModuleDependencyFloor
                     ? "waited for a platform that runs here now and is installed by the next update pass"
                     : $"is not installed yet ({record.HeldUpdate})",
             };
-        return floor;
     }
 
     /// <summary>
@@ -389,6 +392,10 @@ public sealed record UnmetDependencyFloor(
     /// a newer platform, or null (#10374).</summary>
     public string? AwaitedUpdate { get; init; }
 
+    /// <summary>The hold on <see cref="AwaitedVersion"/> when that version needs a package that is not installed
+    /// here, so somebody has to install it, or null (#10379). Not a wait.</summary>
+    public string? AwaitedInstall { get; init; }
+
     /// <summary>The dependency's update policy when it keeps the package from updating by itself, so somebody
     /// has to update it (after the roll, when a platform is awaited); null when it updates by itself.</summary>
     public PackageUpdatePolicy? ManualPolicy { get; init; }
@@ -416,6 +423,9 @@ public sealed record UnmetDependencyFloor(
                 ? $"; no later '{Dependency}' can meet it, '{Dependent}' itself has to be updated"
             : ManualPolicy is { } policy
                 ? $"; '{Dependency}' does not update by itself (its update policy is {policy}): update it to a version that meets it"
+            : AwaitedInstall is { } hold
+                ? $"; '{Dependency}' {AwaitedVersion} meets it and needs a package that is not installed here ({hold}): "
+                  + $"install that package, or uninstall '{Dependent}'"
             : $"; no version of '{Dependency}' that meets it is known here: update '{Dependency}', or uninstall '{Dependent}'");
 
     private string Finding() =>
