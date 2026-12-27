@@ -2,6 +2,7 @@ using System.Reactive;
 using System.Reactive.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Threading;
 using Microsoft.Extensions.Logging;
@@ -37,7 +38,7 @@ namespace MeshWeaver.Hosting.Persistence.Http;
 /// <c>SemaphoreSlim(1,1)</c> connect gate. Disposed on <see cref="DisposeAsync"/>.
 /// Reusable for the lifetime of one mirror operation.</para>
 /// </summary>
-public sealed class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDisposable
+public sealed partial class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDisposable
 {
     private readonly Uri _endpoint;
     private readonly string _remoteToken;
@@ -116,10 +117,13 @@ public sealed class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDisposable
                     progress: null, options: null, cancellationToken: ct).ConfigureAwait(false);
 
                 var text = ExtractText(result);
-                // The `get` tool returns the literal string "Not found: <path>" rather than
-                // an MCP error when the node doesn't exist. Treat that as null.
-                if (string.IsNullOrEmpty(text) || text.StartsWith("Not found", StringComparison.OrdinalIgnoreCase))
+                if (StatesAbsence(text))
                     return (MeshNode?)null;
+                // Any other text is a refusal, or a file that lies at the same path: never absence, and
+                // never JSON. Parsing it named neither the call nor the answer (MeshWeaver.Plugins#6902).
+                if (!text.AsSpan().TrimStart().StartsWith("{"))
+                    throw new InvalidOperationException(
+                        $"Remote MeshWeaver MCP call failed (get({path})): {Excerpt(text)}");
                 return JsonSerializer.Deserialize<MeshNode>(text, _jsonOptions);
             }));
 
@@ -281,6 +285,24 @@ public sealed class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDisposable
     /// </summary>
     internal static Dictionary<string, object?> DeleteArguments(string path) =>
         new() { ["paths"] = JsonSerializer.Serialize(new[] { "@" + path }) };
+
+    /// <summary>
+    /// Whether a <c>get</c> answer states that there is no node at the path. Besides <c>Not found:</c>,
+    /// the tool answers a path with a <c>content/</c> segment with the missing FILE or COLLECTION: it
+    /// reads such a path as a file first, then looks for a node, and gives the file's error only when
+    /// there is no node either (<c>MeshOperations.ReadNodeOrUnified</c>).
+    /// </summary>
+    internal static bool StatesAbsence(string text) =>
+        string.IsNullOrEmpty(text)
+        || text.StartsWith("Not found", StringComparison.OrdinalIgnoreCase)
+        || AbsentBelowContent().IsMatch(text);
+
+    [GeneratedRegex(@"\AError: (File '.*' not found in collection '[^']*'|Content collection '[^']*' not found)\z",
+        RegexOptions.Singleline | RegexOptions.CultureInvariant)]
+    private static partial Regex AbsentBelowContent();
+
+    /// <summary>The start of an answer: it can be a whole file, and it ends up in a status and a log line.</summary>
+    private static string Excerpt(string text) => text.Length <= 300 ? text : text[..300] + "…";
 
     /// <summary>
     /// The failure a <c>delete</c> answer reports, or null when the path is gone. The tool answers one

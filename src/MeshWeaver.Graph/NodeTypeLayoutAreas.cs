@@ -1699,19 +1699,20 @@ public static class NodeTypeLayoutAreas
                     .WithAppearance(Appearance.Accent)
                     .WithIconStart(FluentIcons.Edit())
                     .WithNavigateToHref(editHref)))
-            .WithView(ConfigurationPreview("280px", L("ui.noConfigLambda")));
+            .WithView(ConfigurationPreview(L("ui.noConfigLambda")));
 
         return stack;
     }
 
     /// <summary>
     /// The Configuration lambda, read-only, bound to <see cref="NodeTypeStatusView.ConfigurationCode"/>.
-    /// An empty lambda shows <paramref name="placeholder"/>.
+    /// An empty lambda shows <paramref name="placeholder"/>. The box fits the lambda up to the screen
+    /// height, like the editor's (<see cref="ConfigurationEditorHeight"/>, MeshWeaver#9510).
     /// </summary>
-    private static CodeEditorControl ConfigurationPreview(string height, string placeholder)
+    private static CodeEditorControl ConfigurationPreview(string placeholder)
         => new CodeEditorControl()
             .WithLanguage("csharp")
-            .WithHeight(height)
+            .WithHeight(ConfigurationEditorHeight)
             .WithLineNumbers(true)
             .WithMinimap(false)
             .WithWordWrap(true)
@@ -1797,7 +1798,7 @@ public static class NodeTypeLayoutAreas
             .WithView(Controls.H2(L("ui.configuration")).WithStyle("margin-bottom: 16px;"))
             .WithView(Controls.Body("Lambda expression: Func<MessageHubConfiguration, MessageHubConfiguration>")
                 .WithStyle("color: var(--neutral-foreground-hint); margin-bottom: 16px;"))
-            .WithView(ConfigurationPreview("400px", L("ui.noConfiguration")))
+            .WithView(ConfigurationPreview(L("ui.noConfiguration")))
             .WithView(Controls.Stack
                 .WithOrientation(Orientation.Horizontal)
                 .WithStyle("margin-top: 16px; gap: 8px;")
