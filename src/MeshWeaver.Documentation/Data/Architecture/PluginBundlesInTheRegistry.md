@@ -413,8 +413,8 @@ rather than that it "is compiled here instead", which was never true of a module
 
 No bake seals a package that ships only pages, skills or agents, so a registry may never list it. Its
 install record then decides: it lists files, none of them C# source, names no module, and the
-package's partition holds no NodeType. Such an attempt is `NothingToAdopt`. If any of that cannot be
-read, the attempt stays a `NotAdvertised` miss.
+partitions those files were written to hold no NodeType. Such an attempt is `NothingToAdopt`. If any
+of that cannot be read, the attempt stays a `NotAdvertised` miss.
 
 ### A partial adoption says why each assembly was declined
 
