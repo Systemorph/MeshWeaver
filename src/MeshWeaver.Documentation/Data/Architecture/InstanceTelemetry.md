@@ -45,7 +45,7 @@ every instance leaves, not a second inventory.
   addresses, bearer/basic credentials, JWTs, known token prefixes, query-string and `key=value`
   secrets and URL user info — on the sender before it leaves, and again on the registry.
 - **No log lines.** A signature is a logger category, an event id, the message TEMPLATE (the
-  `{OriginalFormat}` of the structured log call — placeholders, no values; two exceptions below), the exception TYPE and the
+  `{OriginalFormat}` of the structured log call — placeholders, no values; the exceptions below), the exception TYPE and the
   first application FRAME (`Type.Method`, no arguments, no file, no line), with a count and first/last
   seen. There is no field for a formatted message, a stack trace or a sample, so a digest cannot leak
   what a line might carry. A record logged WITHOUT a template (`LogError($"…")`, a pre-formatted
@@ -91,6 +91,28 @@ every instance leaves, not a second inventory.
   client's name from data: a bare word passes that shape. The operation key and the result are never read.
   Each pipeline and strategy is a signature of its own, and a signature filed before this change goes silent
   when the instance updates, whether or not anything was fixed.
+- **A refused compile names its cause and a digest of the package, and nothing else of itself.** When the
+  compile watcher parks a type instead of compiling it
+  ([Node Type Compilation](/Doc/Architecture/NodeTypeCompilation)), the digest used to say that *a* type was
+  parked, hundreds of times, and never which or why (MeshWeaver#9037). In the two parking templates `{HubPath}` becomes
+  `a type of package#1f3a5b7c` and `{Reason}` becomes `Cause: …`. The path and the reason text stay on the
+  instance: a partition can be a person's home or a client's space, and a reason can quote an exception. The
+  watcher states both parts in the record's event name (`CompileRefusalReport`), and the sender accepts only
+  the causes below and eight hex digits.
+
+  | Cause | What it means |
+  |---|---|
+  | `no-bundle-for-this-build` | A package's type that ran from a prebuilt build before. No bundle for the running platform build names it. Usual right after a platform update, until the package's new build arrives. |
+  | `no-install-record` | The package declares a module version, but no install record names it: a leftover copy, or an install whose record is gone. |
+  | `membership-unknown-bundles-not-all-read` | A bundle or publication could not be read, so it is unknown whether the type belongs to a package. |
+  | `membership-unknown-bundle-search-timed-out`, `membership-unknown-bundle-search-faulted` | The same, because the search did not finish. |
+  | `prebuilt-required`, `closed-type-set` | The instance is configured to run prebuilt builds only, or no types from the database at all. |
+
+  A declined bundle (`bundle-declined`) is a Warning, so it is not reported. The digest is the first eight hex digits of the SHA-256 of
+  the package id in lower case: `printf %s feedback | shasum -a 256 | cut -c1-8`. Run it over the package list to
+  find the package. Each package and cause is a signature of its own, not each type, so a boot that parks fifty
+  types of one package is one finding with a count. 🚨 A signature filed before this change goes silent when the
+  instance updates, whether or not anything was fixed.
 - **No package names** in the summary — a count and a digest.
 - **Nothing from an instance that opted out** (below), and nothing from an instance that is not
   registered: an unregistered mesh has no key, so it has no channel.
