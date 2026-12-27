@@ -88,12 +88,32 @@ machine                                         target
 | `200` | Signed in | Nothing |
 | `401` | No registration has this key, or it is not a registration key | Register the machine again |
 | `403` | The key is fine; no identity, or more than one, is linked to this registration | Link exactly one |
+| `429` | This registration asks too often; `Retry-After` says how long to wait | Nothing: the machine waits. If it stays, look for what asks in a loop |
 | `503` | The target could not find out | Nothing: the machine retries |
 
-A `503` is never a statement about the key. A slow store must not look like a missing registration.
+A `429` or a `503` is never a statement about the key. A slow store must not look like a missing registration.
 
 The body may name `scopes` that narrow the token further. The relay link uses `relay`, so its token can open that
 connection and read or change nothing.
+
+### How often a machine may ask
+
+Each registration has one allowance for `/api/instances/service-token` and `/api/instances/token` together: **600
+requests at once, 120 more per minute**. Past it both routes answer `429` with `Retry-After`. Only a verified key is
+counted, under the path of its registration. An unknown key gets `401` first, so it cannot use up a machine's allowance.
+
+A running installation is far below that. Each process keeps its tokens, so it asks for a sync token every 14 minutes and
+for a service token every 55. The numbers come from a start: the container registry checks every pull at
+`/api/instances/token`, once per repository, and each package bundle is its own repository. That is about 120 requests for
+a process that installs everything, and 600 for five of them in the same minute. The 120 per minute carry 60 sync sources
+whose sign-in keeps being refused, at two attempts a minute each.
+
+The allowance is counted **per replica of the target**, not across them: a target with three replicas admits up to
+three times as much. An operator can change it with `Instances:TokenLimit:Burst` and `Instances:TokenLimit:PerMinute`.
+
+`InstanceSignIn` waits out `Retry-After` and asks again. Callers that need the same token at the same time share one
+request, also after a wait. One call waits 60 seconds at most. After that it fails as a
+connection problem, not as a refused key, and until the pause is over nothing more is sent for that registration.
 
 ## Cutting a machine off
 
@@ -137,6 +157,7 @@ When a machine is given to someone else, **revoke**.
 | The link | `ServiceIdentity.InstancePath`, `ServiceIdentity.AdmitsInstance` |
 | The route | `InstanceServiceTokenEndpoints` (`Memex.Portal.Shared`) |
 | Issuing | `ApiTokenService.CreateInstanceToken` |
+| The limit | `InstanceTokenLimit`, `InstanceTokenAllowance` (`Memex.Portal.Shared`) |
 | The calling side | `IInstanceSignIn`, implemented by `InstanceSignIn` (`MeshWeaver.PluginCatalog`) |
 | The sync | `InstanceSyncConfig.SignIn`, `InstanceSyncService.RemoteCredential` and `UseInstanceIdentity`, `InstanceSyncSignInGuard`, `InstanceSyncSignInCommitGuard` |
 | Who may link | `ServiceIdentityLinkCommitGuard`, `ServicePrincipalAdminGuard` (`MeshWeaver.Graph`) |
@@ -150,6 +171,8 @@ never store it.
 |---|---|
 | `InstanceServiceTokenTest` | Create, update and delete in the granted space; refused in another; an unlinked registration, an unknown key and a token are refused; unlinking and revoking |
 | `InstanceSignInTest` | The key is sent to no other host; a token is reused and renewed; a refusal is explained without the key |
+| `InstanceTokenLimitTest` | Normal use passes; a loop gets `429` with `Retry-After` on both routes; instances do not affect each other; unknown keys count for nobody |
+| `InstanceSignInWaitsTest` | A `429` is waited out and asked again; a long pause fails as a connection problem and sends nothing more |
 | `InstanceSyncSignInTest` | A sync runs with no stored token and follows a renewed one |
 | `InstanceSyncSignInGuardTest` | With real permissions: a space editor can neither lend the instance's identity nor re-aim a source that has it; an admin can lend it, for the target confirmed |
 
