@@ -46,8 +46,8 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
     // instance, whatever scopes were asked for.
     private readonly ConcurrentDictionary<string, DateTimeOffset> pauses = new(StringComparer.Ordinal);
 
-    // The exchange under way per token.
-    private readonly ConcurrentDictionary<string, Lazy<IObservable<string?>>> running = new(StringComparer.Ordinal);
+    // The exchange under way per registration, which is what the other side counts.
+    private readonly ConcurrentDictionary<string, Lazy<IObservable<Turn>>> running = new(StringComparer.Ordinal);
 
     // What those exchanges run on: ends with the hub, and each one leaves it when it is done.
     private readonly CompositeDisposable connections = OwnedBy(hub);
@@ -86,8 +86,8 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
         });
 
     /// <summary>
-    /// The cached token, else a new one, after any pause the target asked for. Callers that waited together
-    /// share one exchange (<see cref="ExchangeOnce"/>), so the end of a pause is not a burst.
+    /// The cached token, else a new one, after any pause the target asked for. One exchange runs per
+    /// registration at a time (<see cref="ExchangeInTurn"/>), so the end of a pause is not a burst.
     /// </summary>
     private IObservable<string> Obtain(
         string origin, string key, IReadOnlyCollection<string> scopes, string registration, TimeSpan patience) =>
@@ -108,20 +108,23 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
                     : Observable.Timer(wait).SelectMany(_ =>
                         Obtain(origin, key, scopes, registration, patience - wait));
             }
-            return ExchangeOnce(origin, key, scopes, registration, cacheKey).SelectMany(token => token is null
-                ? Obtain(origin, key, scopes, registration, patience)
-                : Observable.Return(token));
+            return ExchangeInTurn(origin, key, scopes, registration, cacheKey).SelectMany(turn =>
+                turn.CacheKey != cacheKey || turn is { Token: null, Failure: null }
+                    ? Obtain(origin, key, scopes, registration, patience)
+                    : turn.Failure is { } failure
+                        ? Observable.Throw<string>(failure)
+                        : Observable.Return(turn.Token!));
         });
 
     /// <summary>
-    /// One exchange per token at a time: everybody who needs it while it runs gets its answer. Emits the
-    /// token, or null when the target asked for a pause. Both are recorded before the exchange leaves
-    /// <see cref="running"/>, and looked up again when a new one starts, so nobody asks a second time for
-    /// what was just answered.
+    /// One exchange per registration at a time. Who wants the same token gets its answer; who wants another
+    /// one learns that the turn is over and starts again. What the target answered is recorded, and the turn
+    /// given up, before anybody hears of it, and a new turn looks it up first: nobody asks a second time for
+    /// what was just answered, and nobody meets a turn that is already over.
     /// </summary>
-    private IObservable<string?> ExchangeOnce(
+    private IObservable<Turn> ExchangeInTurn(
         string origin, string key, IReadOnlyCollection<string> scopes, string registration, string cacheKey) =>
-        running.GetOrAdd(cacheKey, _ => new Lazy<IObservable<string?>>(() =>
+        running.GetOrAdd(registration, _ => new Lazy<IObservable<Turn>>(() =>
             Observable.Defer(() =>
             {
                 var now = Clock.GetUtcNow();
@@ -131,9 +134,15 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
                     return Observable.Return<string?>(null);
                 return Exchange(origin, key, scopes).Select(outcome => Record(outcome, registration, cacheKey));
             })
-            .Finally(() => running.TryRemove(cacheKey, out var _))
+            .Select(token => new Turn(cacheKey, token, null))
+            .Catch((Exception failure) => Observable.Return(new Turn(cacheKey, null, failure)))
+            .Do(_ => running.TryRemove(registration, out var _))
             .PublishLast()
             .AutoConnectOwnedBy(connections, hub.ServiceProvider.GetRequiredService<ReleaseLane>(), nameof(InstanceSignIn)))).Value;
+
+    /// <summary>How one exchange ended, and for which token: the token, a failure, or neither when the
+    /// target asked for a pause.</summary>
+    private sealed record Turn(string CacheKey, string? Token, Exception? Failure);
 
     private string? Record(Outcome outcome, string registration, string cacheKey)
     {

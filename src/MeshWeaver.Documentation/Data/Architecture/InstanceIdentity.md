@@ -111,8 +111,8 @@ whose sign-in keeps being refused, at two attempts a minute each.
 The allowance is counted **per replica of the target**, not across them: a target with three replicas admits up to
 three times as much. An operator can change it with `Instances:TokenLimit:Burst` and `Instances:TokenLimit:PerMinute`.
 
-`InstanceSignIn` waits out `Retry-After` and asks again. Callers that need the same token at the same time share one
-request, also after a wait. One call waits 60 seconds at most. After that it fails as a
+`InstanceSignIn` waits out `Retry-After` and asks again. It sends one request per registration at a time, also after a
+wait: callers that need the same token share its answer, the others take their turn. One call waits 60 seconds at most. After that it fails as a
 connection problem, not as a refused key, and until the pause is over nothing more is sent for that registration.
 
 ## Cutting a machine off
