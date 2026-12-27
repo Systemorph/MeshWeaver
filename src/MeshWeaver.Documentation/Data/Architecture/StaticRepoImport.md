@@ -305,6 +305,27 @@ The SQL migration (`Memex.Database.Migration`) is a standalone process with **no
 
 In the **distributed (Orleans/PG) portal, routing does not consult the in-memory `EmbeddedResourceStorageAdapter`** — so a partition that is only served from the embedded overlay 404s / hangs. The static-repo import is what makes built-in partitions (Doc/Agent/Model) **served from the DB** there. The monolith (in-process embedded routing) works either way, so the cutover is gated by `Features:StaticRepoSync:Partitions` (default `["Doc","Agent","Model"]` for the distributed portal; monolith leaves it empty and keeps in-memory serving).
 
+## Two replicas that declare different content
+
+Most sources mirror a commit or an assembly. A source whose content comes from the RUNNING REPLICA, its settings or the modules it loaded, says so with `IStaticRepoSource.DeclaredByReplica`. During a roll, two such replicas declare different content for one partition, and "absent from my source" is then no evidence of a removal.
+
+**What went wrong (#10332).** A roll that changed only settings gave the new replicas another model list. Each import pruned the model only the other side declared. A watcher that restores missing models answered every prune with another import, so both sides imported about ten times a second for minutes, and every prune tore down a hub that still had messages in flight.
+
+**The order.** Before it writes or prunes, the import records in `{P}/_Activity/import-declarations` what this replica declares, when that content was first declared, and which contributors (`IStaticRepoSource.Contributors`) it came from. Among the replicas the cluster positively knows to be running, one declaration wins: the more complete one, then the one first made later. Every other replica yields: outcome `SupersededByNewerReplica`, nothing written, nothing pruned.
+
+The moment belongs to the content, not to the process, because nothing a replica can know orders the generations of a roll: the ReplicaSet's template hash has no order, and a rollback reuses it.
+
+| Case | Result |
+|---|---|
+| Old and new replica side by side | The newer declaration wins. What only it dropped is still removed. |
+| An old-generation replica is restarted, moved or added during the roll | It shares its generation's earlier moment, so it is still the older one, whenever it started. |
+| Rollback | Looks the same as the row above while the replaced replicas run, so it yields, and takes over when the last of them is gone. |
+| Failed roll, new replicas gone | They no longer count; the remaining ones take over again. |
+| A contributor (a module) is absent on one replica | That replica never overrules a complete one, prunes nothing the contributor put there, and logs a Warning naming what is absent. |
+| No cluster (monolith, tests) | No second replica, so no order and no record. |
+
+🚨 Whoever registers such a source imports it again when the cluster's membership changes (`IClusterMembershipFeed`); without that, a replica that yielded would wait for its next start. A record that cannot be read or written, after two more attempts, makes the replica yield too (outcome `DeclarationOrderUnknown`, an Error in the log), because importing without an order is the defect itself; only a replica the cluster knows to be its sole member imports anyway. `StaticRepoImportResult.Yielded` covers both outcomes. A replica from before this rule does not know it, so the first roll that brings the rule in is still unordered on the old side.
+
 ## Returning to a previously imported source
 
 A source can move **B → A → B** during a rollback or a change of sealed publication. The old

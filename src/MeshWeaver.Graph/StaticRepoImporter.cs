@@ -26,6 +26,26 @@ namespace MeshWeaver.Graph;
 public sealed record StaticRepoImportResult(string Partition, string Fingerprint, string Outcome, int Count = 0, int Preserved = 0)
 {
     /// <summary>
+    /// The <see cref="Outcome"/> of an import that yielded: a running replica declares newer or more
+    /// complete content for the partition (<see cref="IStaticRepoSource.DeclaredByReplica"/>), so
+    /// this one wrote nothing and pruned nothing (MeshWeaver#10332).
+    /// </summary>
+    public const string SupersededOutcome = "SupersededByNewerReplica";
+
+    /// <summary>
+    /// The <see cref="Outcome"/> of an import that yielded because the record of what each replica
+    /// declares could not be read or written while other replicas were running: importing without an
+    /// order is what makes two replicas prune each other's nodes (MeshWeaver#10332).
+    /// </summary>
+    public const string OrderUnknownOutcome = "DeclarationOrderUnknown";
+
+    /// <summary>
+    /// Whether this import yielded to another replica: it wrote and pruned nothing, and the owner of
+    /// the source imports again when the cluster's membership changes.
+    /// </summary>
+    public bool Yielded => Outcome is SupersededOutcome or OrderUnknownOutcome;
+
+    /// <summary>
     /// The node paths this import actually WROTE (created or updated) — skipped-unchanged, claimed,
     /// preserved and failed nodes are absent. What a caller derives its recompile set from: only a
     /// node that really landed can leave a NodeType's assembly stale (an unchanged re-import writes
@@ -1199,6 +1219,13 @@ public static class StaticRepoImporter
     public static IObservable<StaticRepoImportResult> Import(
         IMessageHub hub, IStaticRepoSource source, ILogger? logger = null,
         PartitionSyncMode? syncModeOverride = null, ImportConflictPolicy? policy = null,
+        IReadOnlySet<string>? changedNodePaths = null) =>
+        ImportAs(hub.GetImportingReplica(), hub, source, logger, syncModeOverride, policy, changedNodePaths);
+
+    /// <summary>The import as a named replica — the seam a test uses to run two of them in one mesh.</summary>
+    internal static IObservable<StaticRepoImportResult> ImportAs(
+        ImportingReplica? replica, IMessageHub hub, IStaticRepoSource source, ILogger? logger = null,
+        PartitionSyncMode? syncModeOverride = null, ImportConflictPolicy? policy = null,
         IReadOnlySet<string>? changedNodePaths = null)
     {
         logger ??= hub.ServiceProvider.GetService<ILoggerFactory>()
@@ -1250,6 +1277,16 @@ public static class StaticRepoImporter
         // and be misreported as "AlreadyRunning". EnsurePartitionProvisioned is reactive + pooled +
         // promise-cached, so Run's later re-provision of the touched partitions is a no-op.
         return ProvisionPartitions(hub, [source.Partition])
+            // 🚨 #10332 — before anything is written or pruned: does a running replica's declaration
+            // overrule this one? Then this replica yields. See ImportDeclarations.
+            .SelectMany(_ => replica is not null && source.DeclaredByReplica
+                ? hub.DeclareImport(source, fingerprint, replica, node => Upsert(hub, node), logger)
+                : Observable.Return<string?>(null))
+            .SelectMany(yielded => yielded is null
+                ? EvaluateSource()
+                : Observable.Return(new StaticRepoImportResult(source.Partition, fingerprint, yielded)));
+
+        IObservable<StaticRepoImportResult> EvaluateSource() => Observable.Return(Unit.Default)
             // Short-circuit: a Succeeded import activity for this fingerprint = already imported.
             // (Existence check via query — eventually consistent. Nothing downstream re-checks, so a
             // stale miss simply re-runs the whole import; that is wasteful but harmless, because every
