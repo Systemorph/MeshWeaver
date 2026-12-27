@@ -261,6 +261,19 @@ public record MeshQueryRequest
     public string? TableHint { get; init; }
 
     /// <summary>
+    /// Who asked, in the caller's own words (a class, a pass, a component) — for the log only. Several
+    /// callers ask the same query text, so when one of these reads is terminated because a provider did
+    /// not answer, the text alone does not say whose it was. It changes nothing about the answer.
+    /// 🚨 A constant name, never a user, a path or anything read from data: it is logged as written.
+    /// </summary>
+    public string? Caller { get; init; }
+
+    /// <summary>This request, naming who asks (<see cref="Caller"/>).</summary>
+    /// <param name="caller">A constant name for the caller.</param>
+    /// <returns>A copy of this request that carries the name.</returns>
+    public MeshQueryRequest AskedBy(string caller) => this with { Caller = caller };
+
+    /// <summary>
     /// Asks the providers to assess which of the partitions they read the caller can read only
     /// IN PART, and to report them on
     /// <see cref="QueryResultChange{T}.PartiallyReadPartitions"/> (#6564).

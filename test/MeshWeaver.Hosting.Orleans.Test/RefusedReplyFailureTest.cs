@@ -44,6 +44,19 @@ public class RefusedReplyFailureTest
         line.Should().NotContain(nameof(RawJson), "the wrapper's CLR type says nothing about which reply was lost");
     }
 
+    /// <summary>
+    /// #10332: the last line about a refusal nobody could deliver names the refused message by its own
+    /// type, and claims a wait only for a sender that awaits an answer.
+    /// </summary>
+    [Fact]
+    public void ARefusalNobodyCouldDeliver_NamesTheMessage_AndClaimsNoWaitItCannotKnow()
+    {
+        var line = RoutingGrain.DescribeUndeliveredOriginal(PackagedReply(locale: null));
+
+        line.Should().Contain(nameof(PingResponse)).And.NotContain(nameof(RawJson));
+        line.Should().Contain("if its sender awaits an answer").And.Contain("leaves nobody waiting");
+    }
+
     [Fact]
     public void TheAskersSentence_IsTheCatalogsInTheAskersLanguage_AndCarriesNoDiagnostics()
     {
