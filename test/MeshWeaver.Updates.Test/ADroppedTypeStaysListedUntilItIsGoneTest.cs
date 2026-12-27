@@ -199,9 +199,10 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
             .Take(1)
             .Should().Within(TestTimeouts.Convergence).Emit("the claim is written", cancellationToken: TestContext.Current.CancellationToken);
 
-    private async Task<IReadOnlyCollection<string>> Listed() =>
-        (await Stored($"{PackageInstaller.InstalledPartition}/{package}"))
-            ?.ContentAs<PackageManifest>(Mesh.JsonSerializerOptions)?.PendingRemovals ?? [];
+    // Copied out, so that "contains" is asked of the paths and never of a set with a comparer of its own.
+    private async Task<string[]> Listed() =>
+        [.. (await Stored($"{PackageInstaller.InstalledPartition}/{package}"))
+            ?.ContentAs<PackageManifest>(Mesh.JsonSerializerOptions)?.PendingRemovals ?? []];
 
     private async Task<string?> StoredMark() =>
         (await Stored(OldType))?.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)?.PendingRetirement;

@@ -4559,16 +4559,12 @@ public static class PackageInstaller
         public static RemovalOutcome Untouched { get; } = new(
             ImmutableList<string>.Empty, ImmutableSortedSet<string>.Empty, ImmutableSortedSet<string>.Empty);
 
-        /// <summary>The set to record after this install; null when nothing is pending.</summary>
-        /// <param name="recorded">The set the install record holds.</param>
-        public ImmutableSortedSet<string>? AppliedTo(ImmutableSortedSet<string>? recorded) =>
-            // Ordinal BEFORE the merge: a set read from JSON compares by culture, and its union would drop
-            // a path that a culture calls equal to one it holds (#10363).
-            (recorded ?? ImmutableSortedSet<string>.Empty)
-                .ToImmutableSortedSet(StringComparer.Ordinal)
-                .Except(Settled)
-                .Union(Pending) is { Count: > 0 } pending
-                ? pending
+        /// <summary>The paths to record after this install, in ordinal order; null when nothing is pending.</summary>
+        /// <param name="recorded">The paths the install record holds.</param>
+        public ImmutableList<string>? AppliedTo(ImmutableList<string>? recorded) =>
+            (recorded ?? []).ToImmutableSortedSet(StringComparer.Ordinal).Except(Settled).Union(Pending)
+                is { Count: > 0 } pending
+                ? [.. pending]
                 : null;
     }
 
@@ -4595,7 +4591,7 @@ public static class PackageInstaller
         IEnumerable<string> dropped, IReadOnlySet<string> shipped, string packageId,
         JsonSerializerOptions options, ILogger? logger)
     {
-        var pending = record?.PendingRemovals ?? ImmutableSortedSet<string>.Empty;
+        var pending = record?.PendingRemovals ?? [];
         var candidates = dropped.Concat(pending.Where(path => !shipped.Contains(path)))
             .ToImmutableHashSet(StringComparer.Ordinal);
         var shippedAgain = pending.Where(shipped.Contains).ToImmutableSortedSet(StringComparer.Ordinal);
