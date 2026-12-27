@@ -59,6 +59,12 @@ internal sealed class ServicePrincipalAdminGuard(IMessageHub hub) : INodeValidat
             return $"Refused: '{subject}' is a service principal and may not be granted anything in the "
                    + $"Admin partition ({node.Path}) — a service principal never holds platform administration.";
 
+        // A new record carries no link: linking is its own, administrator-checked step.
+        if (context.Operation == NodeOperation.Create
+            && !string.Equals(caller, WellKnownUsers.System, StringComparison.Ordinal)
+            && ServiceIdentityLinkCommitGuard.LinkOf(node, hub.JsonSerializerOptions).Length > 0)
+            return ServiceIdentityLinkCommitGuard.Reason;
+
         return null;
     }
 
