@@ -234,6 +234,9 @@ The verbs hold the one thing the validator never sees — the caller's RAW keys 
   refused rather than guessed), applies the anchored edit, and writes the page back TYPED — the text
   under `content`, the declared members it carried kept — so one edit also makes the page displayable
   again. Only `Markdown` nodes are read this way. Pinned by `UntypedMarkdownEditContentTest`.
+- **`edit_content` also edits the page of a Space**, the `body` of its content (same issue). Only the
+  body counts as the text, not the description, and a Space without a body of its own is refused:
+  the welcome text it shows is not stored. Pinned by `SpaceBodyEditContentTest`.
 - **A `patch` that changes nothing answers `No change: <path> (vN)`**, never `Patched:` — the stored
   node and the node the merge would write serialise identically, so nothing is written and the
   version stays. `Patched:` is therefore always a write that landed, with its version delta.
