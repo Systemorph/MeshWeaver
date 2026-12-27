@@ -1,5 +1,3 @@
-#pragma warning disable CS1591
-
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -101,7 +99,8 @@ public class StoredRowSaveTest
         }), "/a/x/").Should().Emit();
 
         StoredRowSave.Covers("a/x").Should().BeFalse("the ambient value was restored");
-        ExecutionContext.Run(captured!, _ => StoredRowSave.Covers("a/x").Should().BeFalse("the save is over"), null);
+        Assert.NotNull(captured);
+        ExecutionContext.Run(captured, _ => StoredRowSave.Covers("a/x").Should().BeFalse("the save is over"), null);
     }
 
     /// <summary>The guard vouches for a node the store has answered with, never for one being created.</summary>

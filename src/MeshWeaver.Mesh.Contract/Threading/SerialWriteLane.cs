@@ -244,14 +244,15 @@ public sealed class SerialWriteLane : IDisposable
         var ready = new List<PendingWrite>();
         lock (_publish)
         {
-            var ahead = new List<PendingWrite>();
+            var ahead = new List<(string Path, bool SavesStoredRow)>();
             foreach (var write in _open)
             {
-                if (write.Path is null || write.IsDelete)
+                if (write.Path is not { } path || write.IsDelete)
                     break;
-                if (!write.IsClaimed && !ahead.Exists(other => HoldsBack(other, write)) && write.Claim())
+                var entry = (path, write.SavesStoredRow);
+                if (!write.IsClaimed && !ahead.Exists(other => HoldsBack(other, entry)) && write.Claim())
                     ready.Add(write);
-                ahead.Add(write);
+                ahead.Add(entry);
             }
         }
         // Outside the lock: a write that is refused or skipped ends inside its own subscribe.
@@ -275,9 +276,10 @@ public sealed class SerialWriteLane : IDisposable
         }
     }
 
-    private static bool HoldsBack(PendingWrite ahead, PendingWrite write)
+    private static bool HoldsBack(
+        (string Path, bool SavesStoredRow) ahead, (string Path, bool SavesStoredRow) write)
     {
-        var (a, b) = (ahead.Path!, write.Path!);
+        var (a, b) = (ahead.Path, write.Path);
         if (a.Length == b.Length)
             return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         return !(ahead.SavesStoredRow && write.SavesStoredRow)
