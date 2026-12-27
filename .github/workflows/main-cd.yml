@@ -1789,29 +1789,23 @@ jobs:
           SHORT_SHA: ${{ steps.target.outputs.short_sha }}
         run: |
           set -euo pipefail
-          # 🚨 Two failure shapes live in this one read, and the second cost nine hours.
+          # 🚨 "COULD NOT READ" IS NEVER "NO VERSION". This read once ended `2>/dev/null || true`: a
+          # crashed query became "there is no version tag", and nine reconciles (2026-08-28 22:12Z →
+          # 08-29 05:26Z) died blaming promote, which was healthy. So a listing without an answer stops
+          # here with its own words, and says nothing about the version or about what is published.
           #
-          # `tags` is NULL on an untagged manifest — the orphaned per-platform children an index
-          # push leaves behind (16 of memex-portal-ai's 2101 manifests on 2026-08-29). jmespath's
-          # contains() THROWS on null instead of returning false, and the throw aborts the WHOLE
-          # query, so ONE orphan makes this unable to find any tag at all. `tags &&` short-circuits
-          # those rows out before contains() ever sees them.
-          #
-          # And do NOT swallow az's stderr. This read used to end `2>/dev/null || true`, which
-          # turned "the query crashed with an invalid-jmespath error" into "there is no version
-          # tag" — so the error below blamed promote, which was working perfectly: it had armed
-          # memex-portal-ai:<sha> → <version> on one digest, exactly as designed. Nine scheduled
-          # reconciles (2026-08-28 22:12Z → 08-29 05:26Z) died pointing at the healthy half of CD.
-          # An error that names a HEALTHY component as the culprit is worse than a silent failure;
-          # it is a silent failure with directions attached. Let az fail the step with its own
-          # message, so the next reader debugs the query and not promote.
+          # 🚨 THE TAGS, NOT THE MANIFESTS (#10307). This listed every manifest of the repository, mostly
+          # untagged per-platform children: 133 to 188 s when healthy, so the reader's 180 s bound cut
+          # healthy reads off. A listing of the tags alone is what the gate reads for the newest set.
           # 🚨 Read off MEMEX-MIGRATION, which promote tags `<version>` (phase A) + `<short-sha>` (last) on
           # one digest (CdImageVersionsShareOneSourceGuard: every leg's version is the same). NOT the
           # portal: under policy `one-promotion-gate` the portal's version tag is the
           # ARMING write, which `arm` makes only once the platform verdict is green — so a promoted but
           # not-yet-armed set would read "no version" here and stop a bake that is owed regardless.
-          tags=$(python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name memex-migration \
-                   --query "[?tags && contains(tags, '${SHORT_SHA}')].tags[]" -o tsv)
+          listing=$(python3 .github/scripts/az_read.py acr repository show-tags -n meshweaver --repository memex-migration \
+                      --detail -o json --only-show-errors) \
+            || { echo "::error::the tags of memex-migration could not be listed (see above), so the release version of ${SHORT_SHA} is UNKNOWN. This run bakes nothing and says nothing about what is published; the next reconcile asks again."; exit 1; }
+          tags=$(jq -r --arg sha "$SHORT_SHA" '([.[] | select(.name == $sha) | .digest] | first) as $d | .[] | select($d != null and .digest == $d) | .name' <<<"$listing")
           version=$(grep -E '^[0-9]+\.[0-9]+\.[0-9]+' <<<"$tags" | grep -vx "$SHORT_SHA" | head -1 || true)
           if [ -z "$version" ]; then
             echo "::error::memex-migration:${SHORT_SHA} carries no version tag (tags on that digest: $(tr '\n' ' ' <<<"$tags")) — promote's Phase A never tagged a version for this sha, so there is no release to make available. Fix promote; do not publish a marker for an invented version."

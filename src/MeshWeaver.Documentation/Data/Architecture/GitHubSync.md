@@ -359,6 +359,13 @@ roll after strict import refused five valid deployment files
 
 #### A compiled NodeType's abstract member imports verbatim
 
+**A stricter rule ships together with its tolerance.** The import may refuse what it likes, except a file
+our own export writes. `TheImportAcceptsWhatTheExportWritesTest` holds that: it fills every member of every
+content type the mesh registers, writes it with the export's code — typed, and as raw JSON with a `$type` on
+every object, in authored and in database key order — and reads it back with the import's code. The rule
+itself is one public method, `GitHubSyncService.StrictImportOptions`, so a repository that holds node files
+can run it over them before a merge (#10197).
+
 Strictness is about **lossy** reads, never about content this process merely cannot type
 ([#6639](https://github.com/Systemorph/MeshWeaver/issues/6639)). A runtime-compiled NodeType's
 content type reaches the importing hub through the mesh content-type map, because a compiled type is

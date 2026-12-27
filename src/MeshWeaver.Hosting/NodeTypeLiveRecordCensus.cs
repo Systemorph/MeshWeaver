@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Mesh.Services;
 
@@ -111,6 +113,16 @@ public sealed record NodeTypeLiveRecordCensus(
     public ImmutableArray<string> AwaitingBundle { get; init; } = ImmutableArray<string>.Empty;
 
     /// <summary>
+    /// The partitions whose NodeType records are all SETTLED for this replica (typed, not in a
+    /// delivery hold, not keyed to another framework), each with a stamp of the builds those records
+    /// name (#9874). The stamp moves exactly when one of the records names another build, so a reader
+    /// can act once per change of the records without reading any of them. A partition with one
+    /// unsettled record is absent. In memory only: a fold over the catalog this census already holds.
+    /// </summary>
+    public ImmutableDictionary<string, string> SettledPartitions { get; init; } =
+        ImmutableDictionary<string, string>.Empty;
+
+    /// <summary>
     /// How many distinct (identity, partition) groups the detail names before the rest are counted —
     /// bounded so a mesh whose every record is foreign cannot turn the health body into a listing.
     /// </summary>
@@ -163,9 +175,11 @@ public sealed record NodeTypeLiveRecordCensus(
         var foreign = ImmutableList.CreateBuilder<(string Partition, string Identity, bool SinceBoot)>();
         var stale = ImmutableList.CreateBuilder<(string Partition, int? Behind, bool PastBound)>();
         var awaiting = ImmutableArray.CreateBuilder<string>();
+        var builds = ImmutableList.CreateBuilder<(string Partition, string? Build)>();
         foreach (var (path, definition) in records)
         {
             total++;
+            builds.Add((PartitionOf(path), SettledBuildOf(path, definition, liveFrameworkVersion)));
             if (definition is null)
             {
                 untyped++;
@@ -243,8 +257,27 @@ public sealed record NodeTypeLiveRecordCensus(
                 .Distinct(StringComparer.Ordinal)
                 .OrderBy(p => p, StringComparer.Ordinal)
                 .ToImmutableArray(),
+            SettledPartitions = builds
+                .GroupBy(b => b.Partition, StringComparer.OrdinalIgnoreCase)
+                .Where(g => g.All(b => b.Build is not null))
+                .ToImmutableDictionary(
+                    g => g.Key,
+                    g => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+                        string.Join('\n', g.Select(b => b.Build).Order(StringComparer.Ordinal))))),
+                    StringComparer.OrdinalIgnoreCase),
         };
     }
+
+    /// <summary>The build one record names, or null when the record is not settled for this replica
+    /// (<see cref="SettledPartitions"/>). Compile status and clocks are left out on purpose: they move
+    /// without the build moving.</summary>
+    private static string? SettledBuildOf(string path, NodeTypeDefinition? definition, string liveFrameworkVersion)
+        => definition is null
+           || !string.IsNullOrWhiteSpace(definition.DeliveryHoldReason)
+           || NodeTypeBuildIdentity.ReportedStatus(definition, liveFrameworkVersion) is CompilationStatus.Foreign
+            ? null
+            : string.Join('|', path, definition.CompiledFrameworkVersion, definition.LatestAssemblyCollection,
+                definition.LatestAssemblyPath, definition.LatestAssemblyMvid, definition.BuildProvenance);
 
     /// <summary>
     /// The stale-but-serving sentence (Systemorph/Memex#668) appended to every reading — "none" is

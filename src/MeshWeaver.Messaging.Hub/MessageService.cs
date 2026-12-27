@@ -1836,6 +1836,7 @@ public class MessageService : IMessageService
         }
         finally
         {
+            HubTurn.Leave();
             tracked?.Dispose();
             Interlocked.Decrement(ref drainsInFlight);
         }
@@ -1931,6 +1932,8 @@ public class MessageService : IMessageService
                 queued = mainQueue.Dequeue();
             }
             var turn = queued.Run;
+            // Work this turn starts can name its message; see HubTurn. The next turn overwrites it.
+            HubTurn.Enter(queued.Delivery);
             // The DEQUEUE stamp. Incremented here rather than at handler completion so a turn that
             // never reaches a handler still moves it — that gap is what makes a pump that never
             // started indistinguishable from one wedged in a handler when only turnsCompleted is

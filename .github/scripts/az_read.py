@@ -10,7 +10,7 @@ The CLI waits 300 s for a connection and retries by itself, so ONE connection th
 answer holds the step for ten minutes. On 2026-12-26 that ended two deliveries (#10283, #10285): the
 gate's tag listing took 898 s and its job was cancelled at 15 minutes, and a promotion's took 505 s
 before the next listing failed outright. Over the forty CD runs around them every other full listing
-took 48 to 112 s. The very same listing answered a minute later in another run.
+took 48 to 112 s (a listing of every MANIFEST takes longer, up to 188 s: list the tags, #10307). The very same listing answered a minute later in another run.
 
 So an attempt that has not answered within AZ_READ_SECONDS (180) is ended and asked again, at most
 AZ_READ_ATTEMPTS (2) times: 370 s for a listing that never answers, inside every caller's job limit. An answer is passed on unchanged: stdout only from the attempt that

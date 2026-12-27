@@ -885,7 +885,7 @@ public partial class MeshQuery : IMeshQueryCore
     /// that throws excludes nothing, and when no rule claims the path its partition is unknown and every
     /// member is asked: leaving out the holder would turn a node into its ancestor, or into nothing.
     /// A bare partition name is asked of every member too: the storage providers' rules exclude a static
-    /// partition by that name, yet its root may be stored (a definition-only type definition).
+    /// partition by that name, yet that partition's root node may be stored.
     /// </summary>
     private IReadOnlyList<IMeshQueryProvider> MayHold(IReadOnlyList<IMeshQueryProvider> members, string? path)
     {

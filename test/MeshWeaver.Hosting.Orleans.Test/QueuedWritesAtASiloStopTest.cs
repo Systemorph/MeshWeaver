@@ -124,6 +124,52 @@ public class OneSlowWriteAtASiloStopTest(OneSlowWriteAtASiloStopTest.Cluster mes
 }
 
 /// <summary>
+/// #9684, what the case above left: the slow save is a node's own, and the accepted save queued behind it
+/// is its CHILD's. Both rows are in the store already, so neither save needs the other to come first.
+/// </summary>
+[Collection(nameof(ProcessDumping))]
+public class ASlowParentSaveAtASiloStopTest(ASlowParentSaveAtASiloStopTest.Cluster mesh, ITestOutputHelper output)
+    : IClassFixture<ASlowParentSaveAtASiloStopTest.Cluster>
+{
+    /// <summary>The child is in the store while the parent's save is still unanswered.</summary>
+    [Fact(Timeout = 240_000)]
+    public async Task TheChildsWrite_DoesNotWaitForTheParents()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const int owner = 1;
+        var parent = await QueuedWrites.Activate(mesh, owner, $"stop-{Guid.NewGuid():N}", "parent", ct);
+        var child = await QueuedWrites.Activate(mesh, owner, parent, "child", ct);
+        QueuedWrites.PutOnOneLane(mesh, owner, TimeSpan.Zero);
+        var access = mesh.Silo(owner).GetRequiredService<AccessService>();
+        IObservable<MeshNode> Write(string path) => access.RunAsSystem(() => mesh.Hub(owner)
+            .GetHostedHub(new Address(path), HostedHubCreation.Never)!.GetWorkspace().GetMeshNodeStream()
+            .Update(n => n with { Name = "v2" }));
+
+        using var held = mesh.Storage(owner).HoldWrites(parent);
+        var executing = mesh.Storage(owner).HeldWrites(parent).Replay();
+        using var connection = executing.Connect();
+        await Write(parent).Should().Within(TestTimeouts.Convergence).Emit("the owner acknowledges the write", ct);
+        await executing.Should().Within(TestTimeouts.Convergence).Emit("its save is with the store, which does not answer", ct);
+        await Write(child).Should().Within(TestTimeouts.Convergence).Emit("the owner acknowledges the write", ct);
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var drained = mesh.Drain(owner);
+        await Observable.Interval(TimeSpan.FromMilliseconds(50))
+            .Where(_ => mesh.Stored(child)?.Name == "v2")
+            .Should().Within(TestTimeouts.Convergence).Emit("the child's write reaches the store past the parent's", ct);
+        output.WriteLine($"the child was saved after {clock.Elapsed}");
+        mesh.Stored(parent)?.Name.Should().Be("v1", "the store has not answered the parent's save yet");
+
+        held.Release();
+        await drained;
+        mesh.Stored(parent)?.Name.Should().Be("v2", "the stop still waited for the write the store was executing");
+    }
+
+    /// <summary>Its own cluster: the case stops a silo.</summary>
+    public class Cluster : QueuedWritesCluster;
+}
+
+/// <summary>
 /// The same stop, with the writes sent by ANOTHER silo. Such a patch is saved by the owner's post-commit
 /// flush, which queues on the lane on its own: the hub's dispose has nothing left to write and settles
 /// while the patch still waits, so waiting for the hubs alone does not cover it (#9684). Before the fix 11
@@ -288,25 +334,30 @@ internal static class QueuedWrites
     public static async Task<ImmutableArray<string>> ActivateOn(
         FaultInjectionCluster mesh, int owner, int count, CancellationToken ct)
     {
-        var services = mesh.Silo(owner);
-        var hub = mesh.Hub(owner);
-        var access = services.GetRequiredService<AccessService>();
         var ns = $"stop-{Guid.NewGuid():N}";
         var paths = ImmutableArray<string>.Empty;
         for (var i = 0; i < count; i++)
-        {
-            var path = $"{ns}/n{i}";
-            await access.RunAsSystem(() => services.GetRequiredService<IMeshService>().CreateNode(
-                    new MeshNode($"n{i}", ns) { Name = "v1", NodeType = "Markdown", State = MeshNodeState.Active }))
-                .Should().Within(TestTimeouts.Convergence).Emit("the node is created", ct);
-            await access.RunAsSystem(() => hub.NodeOperationIssuingHub()
-                    .Observe(new PingRequest(), o => o.WithTarget(new Address(path))))
-                .Should().Within(TestTimeouts.Convergence).Emit("the owner answers", ct);
-            hub.GetHostedHub(new Address(path), HostedHubCreation.Never).Should().NotBeNull(
-                $"{path} must be activated on silo {owner}, or the stop has nothing of it to flush");
-            paths = paths.Add(path);
-        }
+            paths = paths.Add(await Activate(mesh, owner, ns, $"n{i}", ct));
         return paths;
+    }
+
+    /// <summary>Creates one node named v1 and proves it is activated on silo <paramref name="owner"/>.</summary>
+    public static async Task<string> Activate(
+        FaultInjectionCluster mesh, int owner, string ns, string id, CancellationToken ct)
+    {
+        var services = mesh.Silo(owner);
+        var hub = mesh.Hub(owner);
+        var access = services.GetRequiredService<AccessService>();
+        var path = $"{ns}/{id}";
+        await access.RunAsSystem(() => services.GetRequiredService<IMeshService>().CreateNode(
+                new MeshNode(id, ns) { Name = "v1", NodeType = "Markdown", State = MeshNodeState.Active }))
+            .Should().Within(TestTimeouts.Convergence).Emit("the node is created", ct);
+        await access.RunAsSystem(() => hub.NodeOperationIssuingHub()
+                .Observe(new PingRequest(), o => o.WithTarget(new Address(path))))
+            .Should().Within(TestTimeouts.Convergence).Emit("the owner answers", ct);
+        hub.GetHostedHub(new Address(path), HostedHubCreation.Never).Should().NotBeNull(
+            $"{path} must be activated on silo {owner}, or the stop has nothing of it to flush");
+        return path;
     }
 
     /// <summary>Sends the silo's writes through one lane, as PostgreSQL does for one partition's subtree.</summary>

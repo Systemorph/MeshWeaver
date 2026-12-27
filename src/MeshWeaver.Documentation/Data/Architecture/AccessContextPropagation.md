@@ -763,6 +763,8 @@ A post with no resolved identity is then refused, or posts as System on a System
 
 Pinned by `AHubTurnInheritsNoPreviousUsersIdentityTest` (Messaging.Hub.Test) and `AGrainHubTurnInheritsNoPreviousUsersIdentityTest` (Orleans.Test). The Orleans test covers a grain-hosted hub reached through hosted-hub routing on a co-hosted silo.
 
+One value does flow out of a turn on purpose: `HubTurn.MessageType`, the type name of the message whose turn started the work. It is for diagnostics only. Work that a turn hands to a pool or a scheduler has lost its caller from the stack, and the name says which message started it. It carries no identity, and nothing may decide on it. Each turn sets its own name and clears it at the end; `null` means that no turn started the work. Pinned by `AHubTurnNamesItsMessageTypeTest`.
+
 ## A long-lived timer inherits nothing
 
 The same capture happens to anything that OUTLIVES the request that created it. A `System.Threading.Timer`, and so every Rx default-scheduler timer (`Observable.Interval`, `Timer`, `Throttle`, `Delay`, `Sample`), and a started `Thread`, and so an `EventLoopScheduler`'s loop thread, capture the creating flow's `ExecutionContext` and run every later callback under it. A singleton first touched inside carol's request, or a hub-lifetime ticker started in carol's turn, then runs for the rest of its life as carol. A callback that posts without an explicit identity is stamped carol by the post pipeline, even when it is serving bob.

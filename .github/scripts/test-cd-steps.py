@@ -112,6 +112,10 @@ if argv[:3] == ["acr", "repository", "show-tags"]:
     if repo in os.environ.get("AZ_TAGS_FAIL", "").split(","):
         sys.stderr.write("ERROR: (ResponseError) the request could not be completed\n")
         sys.exit(1)
+    if "--detail" in argv and query is None:       # one row per TAG, with the digest it is on
+        rows = json.load(open(os.environ["AZ_FIXTURE"]))
+        print(json.dumps([{"name": t, "digest": r["digest"]} for r in rows for t in r["tags"] or []]))
+        sys.exit(0)
     tags = []
     for entry in os.environ.get("AZ_TAGS", "").split(";"):
         if not entry:
@@ -1736,8 +1740,8 @@ def run_heal_cases(root, case) -> None:
 
 def run_bake_version_cases(root, case) -> None:
     body = extract_step(root, BAKE_VERSION_STEP_ID)
-    if "az_read.py acr manifest list-metadata" not in body:
-        die(f"step `{BAKE_VERSION_STEP_ID}` no longer calls `az_read.py acr manifest list-metadata` — the "
+    if "az_read.py acr repository show-tags" not in body:
+        die(f"step `{BAKE_VERSION_STEP_ID}` no longer calls `az_read.py acr repository show-tags` — the "
             "stub these cases rely on is no longer the seam under test, so every case below would "
             "pass vacuously. Update the harness with the step.")
 
@@ -1762,6 +1766,12 @@ def run_bake_version_cases(root, case) -> None:
          "Fix promote" not in log and "carries no version tag" not in log,
          f"the step blamed a healthy component for its own failed call:\n{log}")
     case("a FAILING az surfaces az's own message", "az login" in log, f"log={log}")
+    case("a FAILING az leaves the version UNKNOWN: an ::error that says so, and no version",
+         "::error::" in log and "UNKNOWN" in log and "version=" not in outputs, f"out={outputs!r} log={log}")
+
+    # A sha the registry does not carry at all has no digest, and must not match every tag.
+    rc, log, outputs = run_step(body, {"SHORT_SHA": "0000000"}, fixture(True))
+    case("a sha that is not tagged recovers nothing", rc != 0 and "version=" not in outputs, f"rc={rc} out={outputs!r}")
 
 
 # ── the image-version steps: the predicate that gates every image tag ─────────────────────────
@@ -3030,6 +3040,11 @@ def main() -> int:
                  if re.search(r"(?<![\w`])az acr (repository|manifest) (show|list)", line)
                  and not line.lstrip().startswith("#")]
 
+    # A listing of EVERY manifest takes about as long as the bound allows (#10307): it needs `--top`.
+    joined = (root / WORKFLOW).read_text().replace("\\\n", " ")
+    endless = [line.strip()[:160] for line in joined.splitlines()
+               if "az_read.py acr manifest list-metadata" in line and "--top" not in line]
+
     failures: list[str] = []
 
     def case(name: str, ok: bool, detail: str = ""):
@@ -3039,6 +3054,7 @@ def main() -> int:
             failures.append(name)
 
     case("every registry listing of the workflow is bounded (az_read.py)", not unbounded, str(unbounded))
+    case("no step lists every manifest of a repository", not endless, str(endless))
     workflow_text = (root / WORKFLOW).read_text()
     # The URL behavior is executed by run_control_webhook_cases below. These mutation cases
     # prove that dropping its production wiring or changing the reporter's host goes red.

@@ -602,7 +602,8 @@ for a commit whose complete set another run had just published (#10285), and a p
 The usual reason for such an end is a read that never returns: the Azure CLI waits 300 s for a
 connection and retries by itself. Every registry listing of `main-cd.yml` therefore goes through
 `.github/scripts/az_read.py`, which ends an attempt after 180 s and asks again once (a
-healthy full listing takes 48 to 112 s). No answer stays no answer; the caller decides what it means.
+healthy full listing of the tags takes 48 to 112 s; one of every manifest takes up to 188 s and is not
+used, #10307). No answer stays no answer; the caller decides what it means.
 
 ## The standing trap — verify the IMAGE, never the tick
 

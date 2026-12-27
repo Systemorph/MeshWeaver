@@ -361,7 +361,15 @@ public static class DocumentLogExtensions
         hub.AppendToDocument(documentPath,
             new AppendDocumentTextRequest { Text = finalText ?? string.Empty, Offset = offset, Complete = true });
 
-    /// <summary>Posts <paramref name="request"/> to the document's hub. Cold.</summary>
+    /// <summary>
+    /// Posts <paramref name="request"/> to the document's hub. Cold.
+    ///
+    /// <para>An activation that is going away answers <see cref="ErrorType.ShuttingDown"/>, which asks
+    /// the caller to try the next one. An idempotent append (one with an
+    /// <see cref="AppendDocumentTextRequest.Offset"/>, or without text) is asked again up to
+    /// <see cref="MaxShutdownReasks"/> times. An append of text without an offset is not: a second copy
+    /// could duplicate the text, so the answer is the caller's failure.</para>
+    /// </summary>
     /// <param name="hub">The calling hub.</param>
     /// <param name="documentPath">The logical document's path.</param>
     /// <param name="request">The append.</param>
@@ -372,11 +380,50 @@ public static class DocumentLogExtensions
         ArgumentNullException.ThrowIfNull(hub);
         ArgumentException.ThrowIfNullOrEmpty(documentPath);
         ArgumentNullException.ThrowIfNull(request);
-        return Observable.Defer(() => hub.NodeOperationIssuingHub()
-                .Observe(request, o => o.WithTarget(new Address(documentPath))))
-            .Take(1)
-            .Select(delivery => delivery.Message);
+        var reasks = request.Offset is not null || request.Text.Length == 0 ? MaxShutdownReasks : 0;
+        return Observable.Defer(() =>
+        {
+            // Captured on subscribe: a re-ask is posted from the thread that ended the refusing
+            // activation, where the ambient identity is not the caller's.
+            var access = hub.ServiceProvider.GetService<AccessService>();
+            return Append(hub, new Address(documentPath), request, access?.Context ?? access?.CircuitContext, reasks, 0);
+        });
     }
+
+    /// <summary>How often an idempotent append is asked again after a <see cref="ErrorType.ShuttingDown"/> answer.</summary>
+    internal const int MaxShutdownReasks = MeshNodeStreamHandle.MaxOwnerDisposingReenqueues;
+
+    /// <summary>
+    /// One attempt, and the next one when it is refused as shutting down. Only an attempt that would be
+    /// followed up is stamped <see cref="PostOptions.ReaskingOnShutdown"/>, so the discard of the last
+    /// one is still reported as lost work. The re-ask waits for a refusing LOCAL activation to be gone
+    /// (<see cref="LocalTeardownJoin"/>); from the second on it is paced as well, because an activation
+    /// on another silo offers nothing to wait for.
+    /// </summary>
+    private static IObservable<AppendDocumentTextResponse> Append(
+        IMessageHub hub, Address document, AppendDocumentTextRequest request, AccessContext? caller,
+        int reasks, int attempt) =>
+        Observable.Defer(() => hub.NodeOperationIssuingHub()
+                .Observe(request, o =>
+                {
+                    o = o.WithTarget(document);
+                    if (attempt < reasks)
+                        o = o.ReaskingOnShutdown();
+                    return caller is null ? o : o.WithAccessContext(caller);
+                }))
+            .Take(1)
+            .Select(delivery => delivery.Message)
+            .Catch((DeliveryFailureException refused) =>
+                refused.Failure?.ErrorType != ErrorType.ShuttingDown || attempt >= reasks
+                    ? Observable.Throw<AppendDocumentTextResponse>(refused)
+                    : (attempt == 0
+                        ? LocalTeardownJoin.WhenLocalTeardownSettled(hub, document)
+                        : Observable.Timer(MeshNodeStreamExtensions.RecyclingReProbePace)
+                            .SelectMany(_ => LocalTeardownJoin.WhenLocalTeardownSettled(hub, document)))
+                    .ReaskOnceSettled(
+                        MessageHubConfiguration.DefaultRequestTimeout,
+                        () => Append(hub, document, request, caller, reasks, attempt + 1),
+                        () => refused));
 
     /// <summary>True when this host has the module that writes document logs.</summary>
     /// <param name="hub">Any hub of the host.</param>

@@ -33,6 +33,7 @@ These places in the platform ride out a `ShuttingDown` address, and they are the
 | The **point read** | `MeshNodeStreamExtensions.GetMeshNodeOutcome` | one immediate re-probe, then paced re-probes inside the caller's budget |
 | The **sync stream** | `JsonSynchronizationStream`'s recycle re-arm latch | one re-ask per rejection, gated on the rejecting hub's teardown |
 | The **cross-hub write** | `MeshNodeStreamHandle.UpdateRemote` | the same bounded never-applied re-enqueue as `OwnerDisposing`, gated on the rejecting hub's teardown (see *Node writes*, below) |
+| The **document append** | `DocumentLogExtensions.AppendToDocument` | two bounded re-asks of an append that is idempotent (it carries its `Offset`, or no text), gated on the rejecting hub's teardown; any other append fails (#10312) |
 | The **Update press** | `UpdateToNewestBuildExtensions.UpdateToNewestBuild` | joins through the point read, then asks the fresh activation, inside the caller's budget |
 
 Everything else treats the classification as *information* rather than as something to recover from:
@@ -421,6 +422,7 @@ unmarked, because producers outside this repository may post it too.
 | `DeferredDeliveryNackedOnDisposeTest.ADeferredReplyToTheDisposingHub_IsTeardownNormal_AndItsReplierIsNotNacked` (`MeshWeaver.Messaging.Hub.Test`) | a reply parked behind a young activation's gates reported at Error, or reported as answering its replier `ShuttingDown`, or a drain that NACKs the replier (#6791) |
 | `AWriteDuringItsOwnersRecycleLandsTest` (`MeshWeaver.Graph.Test`) | a node write refused `ShuttingDown` by an owner that stays registered through its teardown, whose re-asks go back to that same owner instead of waiting for it to be gone (#7326) |
 | `PatchDiscardedByABringUpTeardownIsReaskedTest` (`MeshWeaver.Graph.Test`) | a node write parked behind a young activation's gates that does not land on the next activation after a direct teardown, or whose discard is reported at Error (#6733) |
+| `AppendDiscardedByABringUpTeardownIsReaskedTest` (`MeshWeaver.Graph.Test`) | a document append with an offset that does not land on the next activation, or whose discard is an Error; an append without an offset that is asked again; a last attempt whose discard is not an Error (#10312) |
 | `PointReadDiscardedByABringUpTeardownIsReaskedTest` (`MeshWeaver.Graph.Test`) | the PRODUCTION claimant: a `GetMeshNodeOutcome` request — the initial one or the re-probe issued from the `ShuttingDown` NACK — that arrives without the `ReasksOnShutdown` stamp, whose bring-up discard is reported at Error, or a read that does not settle `Present` after two such discards (#6717) |
 | `GetMeshNodeReProbeKeepsCallerIdentityTest` (`MeshWeaver.Data.Test`) | a re-probe posted without the read's identity (#5227), or a re-probe issued nested inside the first probe's `Subscribe` that the first probe's late slot assignment disposes, dropping the owner's answer (#7395) |
 | `PostOptionsReaskStampTest` (`MeshWeaver.Messaging.Hub.Test`) | a reply built with `ResponseFor` / `WithRequestIdFrom` that inherits the request's `ReasksOnShutdown` stamp (#6717) |

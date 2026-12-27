@@ -1,11 +1,12 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Reactive;
 using System.Reactive.Linq;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
+using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.Graph.Logon;
 
@@ -60,38 +61,66 @@ public sealed class RefreshSpacePathsLogonAction : ILogonAction
     internal static string SharedGrantsQuery(string owner) =>
         MeshWideQuery.Declare($"nodeType:AccessAssignment content.accessObject:{owner}");
 
-    /// <inheritdoc />
+    /// <summary>What a read that got no complete answer waits before it is asked again. A refused search is the
+    /// normal case here: the slots were busy, and they come free within seconds.</summary>
+    internal IReadOnlyList<TimeSpan> RetryDelays { get; init; } = [TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30)];
+
+    /// <summary>
+    /// Queues the refresh and answers at once: the sign-in and the actions behind this one do not wait for it.
+    /// Refreshes take turns, one per process (<see cref="SignInRefreshQueue"/>), and one that does not happen is a
+    /// Warning there.
+    /// </summary>
     public IObservable<LogonActionOutcome> Run(LogonActionContext context)
     {
-        var mesh = context.Hub.ServiceProvider.GetService<IMeshService>();
-        var logger = context.Hub.ServiceProvider.GetService<ILoggerFactory>()
-            ?.CreateLogger("MeshWeaver.Graph.Logon.RefreshSpacePaths");
-        var owner = context.UserPath;
-        if (mesh is null || string.IsNullOrEmpty(owner))
-            return Observable.Return(LogonActionOutcome.Nothing);
-
-        // Sequential, not Zip/Merge: two concurrent fan-outs per logon is twice the lock pressure
-        // this action exists to remove from the render path.
-        return Initial(mesh, SpaceRootsQuery)
-            .SelectMany(roots => Initial(mesh, SharedGrantsQuery(owner))
-                .Select(grants => (
-                    Spaces: SpacePathsFrom(roots, owner),
-                    Shared: UserActivityLayoutAreas.SharedTargetPaths(grants, owner))))
-            .Select(lists => Decide(lists.Spaces, lists.Shared))
-            // A failed refresh keeps the previous lists — Nothing, not a fault: an every-logon action
-            // that throws logs a failure on every single logon (see AppIconAdoptionLogonAction).
-            .Catch<LogonActionOutcome, Exception>(ex =>
-            {
-                logger?.LogDebug(ex, "Space-path refresh skipped for {User}", owner);
-                return Observable.Return(LogonActionOutcome.Nothing);
-            });
+        var services = context.Hub.ServiceProvider;
+        if (!string.IsNullOrEmpty(context.UserPath)
+            && services.GetService<IMeshService>() is { } mesh
+            && services.GetService<SignInRefreshQueue>() is { } queue
+            && services.GetService<LogonActionRunner>() is { } runner)
+            queue.Enqueue(context.UserPath, () => Refresh(mesh, runner, context));
+        return Observable.Return(LogonActionOutcome.Nothing);
     }
+
+    /// <summary>
+    /// The refresh itself: both lists read COMPLETELY, then written together in one patch. Any other end is a fault,
+    /// and a fault writes nothing, so the previous lists stay.
+    /// </summary>
+    private IObservable<Unit> Refresh(IMeshService mesh, LogonActionRunner runner, LogonActionContext context)
+    {
+        var access = context.Hub.ServiceProvider.GetService<AccessService>();
+        var owner = context.UserPath;
+        // Sequential, not Zip/Merge: two concurrent fan-outs per logon is twice the lock pressure
+        // this action exists to remove from the render path. The identity is set for each read, because the
+        // second one starts on whatever thread the first one answered on.
+        IObservable<IReadOnlyCollection<MeshNode>> Read(string query) =>
+            Complete(() => access.RunAs(context.Identity, () => Initial(mesh, query)), RetryDelays);
+        return Read(SpaceRootsQuery)
+            .SelectMany(roots => Read(SharedGrantsQuery(owner))
+                .Select(grants => Decide(SpacePathsFrom(roots, owner), UserActivityLayoutAreas.SharedTargetPaths(grants, owner))))
+            .SelectMany(outcome => runner.CommitLater(this, outcome, context));
+    }
+
+    /// <summary>
+    /// Asks again, after each delay in turn, until there is an answer; then the last fault stands. A fault that asking
+    /// again cannot change ends the turn at once, so nobody behind it waits for it. The storage layer's refusal has a
+    /// type this assembly does not know, so what is named here is the certain kind, and everything else is asked again.
+    /// </summary>
+    internal static IObservable<T> Complete<T>(Func<IObservable<T>> read, IReadOnlyList<TimeSpan> delays, int asked = 0) =>
+        Observable.Defer(read).Catch<T, Exception>(ex => asked >= delays.Count || IsCertain(ex)
+            ? Observable.Throw<T>(ex)
+            : Observable.Timer(delays[asked]).SelectMany(_ => Complete(read, delays, asked + 1)));
+
+    private static bool IsCertain(Exception fault) =>
+        fault is ArgumentException or FormatException or NotSupportedException or UnauthorizedAccessException;
 
     private static IObservable<IReadOnlyCollection<MeshNode>> Initial(IMeshService mesh, string query) =>
         mesh.Query<MeshNode>(MeshQueryRequest.FromQuery(query))
             .Where(change => change.ChangeType == QueryChangeType.Initial)
-            .Select(change => (IReadOnlyCollection<MeshNode>)change.Items.ToArray())
             .Take(1)
+            // An answer that lost rows is no answer: a list cut from it would hide a space until the next sign-in.
+            .Select(change => change.SnapshotIncomplete || change.SilentProviders is { Count: > 0 }
+                ? throw new InvalidOperationException("The answer is incomplete: a provider dropped a read or did not answer.")
+                : (IReadOnlyCollection<MeshNode>)change.Items.ToArray())
             .Timeout(QueryBound);
 
     /// <summary>
