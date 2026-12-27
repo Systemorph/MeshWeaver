@@ -302,7 +302,19 @@ public static class PackageDependencyFloorGate
     /// <returns>Cold; emits once when the hold is recorded (or nothing needed doing).</returns>
     public static IObservable<Unit> RecordHold(
         IMessageHub hub, PackageManifest candidate, PackageManifest record, UnmetPackageDependency unmet,
-        ILogger? logger)
+        ILogger? logger) => RecordHold(hub, candidate, record, unmet, logger, heldFrom: null);
+
+    /// <summary><see cref="RecordHold(IMessageHub, PackageManifest, PackageManifest, UnmetPackageDependency, ILogger?)"/>
+    /// for an update pass, which signs the hold (<see cref="PackageManifest.HeldFrom"/>).</summary>
+    /// <param name="hub">The calling hub.</param>
+    /// <param name="candidate">The held candidate.</param>
+    /// <param name="record">The install record as read.</param>
+    /// <param name="unmet">The requirement that holds it.</param>
+    /// <param name="logger">Diagnostics.</param>
+    /// <param name="heldFrom">The pass (<see cref="PackageHoldAuthority.PassOf"/>), or null for a click.</param>
+    internal static IObservable<Unit> RecordHold(
+        IMessageHub hub, PackageManifest candidate, PackageManifest record, UnmetPackageDependency unmet,
+        ILogger? logger, string? heldFrom)
     {
         ArgumentNullException.ThrowIfNull(hub);
         ArgumentNullException.ThrowIfNull(record);
@@ -325,6 +337,7 @@ public static class PackageDependencyFloorGate
         return hub.ServiceProvider.GetRequiredService<AccessService>()
             .RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
                 .Update<PackageManifest>(current => AlreadyAt(current, candidate) || Moved(current, record)
+                                                    || PackageHoldAuthority.AnotherPassHolds(current, candidate, heldFrom)
                     // 🚨 The record this hold was DECIDED on is a read from before this write: another
                     // replica (whose loaded dependency satisfies the floor) or a click may have
                     // installed the candidate in between. A hold stamped then would sit on the
@@ -340,6 +353,7 @@ public static class PackageDependencyFloorGate
                         HeldUpdateDispatch = null,
                         HeldUpdateDispatchedAt = null,
                         HeldSince = IsDependencyHold(current.HeldUpdate) ? current.HeldSince ?? now : now,
+                        HeldFrom = heldFrom,
                     }))
             .Take(1)
             .Select(_ => Unit.Default)
@@ -393,7 +407,7 @@ public static class PackageDependencyFloorGate
         logger?.LogInformation(
             "Package update: {Id} — the loaded dependency now satisfies the requirement that held it "
             + "({Held}); the hold is cleared and the update is decided again.", record.Id, record.HeldUpdate);
-        var cleared = record with { HeldUpdate = null, HeldSince = null };
+        var cleared = record with { HeldUpdate = null, HeldSince = null, HeldFrom = null };
         var recordPath = $"{PackageInstaller.InstalledPartition}/{record.Id}";
         return hub.ServiceProvider.GetRequiredService<AccessService>()
             .RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
@@ -402,7 +416,7 @@ public static class PackageDependencyFloorGate
                 .Update<PackageManifest>(current => ClearedByAMetLoadedVerdict(current.HeldUpdate)
                                                     && !Moved(current, record)
                                                     && string.Equals(current.HeldUpdate, record.HeldUpdate, StringComparison.Ordinal)
-                    ? current with { HeldUpdate = null, HeldSince = null }
+                    ? current with { HeldUpdate = null, HeldSince = null, HeldFrom = null }
                     : current))
             .Take(1)
             .Select(_ => cleared)

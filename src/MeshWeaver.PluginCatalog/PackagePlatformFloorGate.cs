@@ -198,7 +198,7 @@ public static class PackagePlatformFloorGate
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
     /// <summary>A MAJOR[.MINOR[.PATCH[.REV]]] core, optionally with a pre-release or build suffix — never a commit sha.</summary>
-    private static bool IsOrderedVersion(string text)
+    internal static bool IsOrderedVersion(string text)
     {
         var core = text.Trim();
         var cut = core.IndexOfAny(['-', '+']);
@@ -279,17 +279,29 @@ public static class PackagePlatformFloorGate
     /// <returns>Cold; emits once when the hold is recorded (or nothing needed doing).</returns>
     public static IObservable<Unit> RecordHold(
         IMessageHub hub, PackageManifest candidate, PackageManifest record, PlatformFloorVerdict verdict,
-        ILogger? logger)
+        ILogger? logger) => RecordHold(hub, candidate, record, verdict, logger, heldFrom: null);
+
+    /// <summary><see cref="RecordHold(IMessageHub, PackageManifest, PackageManifest, PlatformFloorVerdict, ILogger?)"/>
+    /// for an update pass, which signs the hold (<see cref="PackageManifest.HeldFrom"/>).</summary>
+    /// <param name="hub">The calling hub.</param>
+    /// <param name="candidate">The held candidate.</param>
+    /// <param name="record">The install record as read.</param>
+    /// <param name="verdict">The <see cref="PlatformFloorKind.Held"/> verdict.</param>
+    /// <param name="logger">Diagnostics.</param>
+    /// <param name="heldFrom">The pass (<see cref="PackageHoldAuthority.PassOf"/>), or null for a click.</param>
+    internal static IObservable<Unit> RecordHold(
+        IMessageHub hub, PackageManifest candidate, PackageManifest record, PlatformFloorVerdict verdict,
+        ILogger? logger, string? heldFrom)
     {
         var sentence = HeldSentence(candidate, verdict);
         var now = DateTimeOffset.UtcNow;
         return LoadedModuleVersion(hub, record, logger)
-            .SelectMany(loaded => RecordHold(hub, candidate, record, verdict, sentence, loaded, now, logger));
+            .SelectMany(loaded => RecordHold(hub, candidate, record, verdict, sentence, loaded, now, logger, heldFrom));
     }
 
     private static IObservable<Unit> RecordHold(
         IMessageHub hub, PackageManifest candidate, PackageManifest record, PlatformFloorVerdict verdict,
-        string sentence, string? loadedModuleVersion, DateTimeOffset now, ILogger? logger)
+        string sentence, string? loadedModuleVersion, DateTimeOffset now, ILogger? logger, string? heldFrom)
     {
         var installed = InstalledVersionOf(record, loadedModuleVersion) ?? "(unknown)";
         if (!ShouldDispatch(record, sentence, now))
@@ -340,13 +352,18 @@ public static class PackagePlatformFloorGate
                     // RunAsSystem, never Observable.Using (#1790): the install-records partition is
                     // System-owned, and Rx would otherwise leave the subscribing thread latched.
                     : accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
-                            .Update<PackageManifest>(current => current with
-                            {
-                                HeldUpdate = sentence,
-                                HeldUpdateDispatch = outcome.Status,
-                                HeldUpdateDispatchedAt = outcome.At,
-                                HeldSince = current.HeldSince ?? now,
-                            })
+                            // Re-checked on the owner's current value: another pass may have stated a hold for a
+                            // newer version since this one read the record.
+                            .Update<PackageManifest>(current => PackageHoldAuthority.AnotherPassHolds(current, candidate, heldFrom)
+                                ? current
+                                : current with
+                                {
+                                    HeldUpdate = sentence,
+                                    HeldUpdateDispatch = outcome.Status,
+                                    HeldUpdateDispatchedAt = outcome.At,
+                                    HeldSince = current.HeldSince ?? now,
+                                    HeldFrom = heldFrom,
+                                })
                             .Select(_ => Unit.Default))
                         .Take(1)
                         .DefaultIfEmpty(Unit.Default))

@@ -266,6 +266,29 @@ adoption after the package dropped the flag. Measured on two instances for the C
 (MeshWeaver.Plugins#4962): the record claimed the platform baseline while the package said it is
 sold through its tier. Pinned by `ASyncAdoptionTakesThePackagesOwnPreInstalledTest`.
 
+### One hold note, two passes — the note belongs to the pass that listed the version
+
+Two update passes reconcile one install record: the registry pass, and the pass over the watched
+repository the package was installed from. Their listings can differ. Until 2026-12-27 the pass that
+listed the installed version cleared the note and the pass that listed another version stamped it
+again, on every pass. Nothing was wrong with the package, but every write stores a full copy of the
+record, file list included, in the version history.
+
+Both passes now decide from the same comparison of versions (`PackageHoldAuthority`):
+
+- **A version older than the installed one is not something the sync still owes.** No pass stamps a sync
+  hold for it, and a note that names an older version is cleared by whichever pass sees it first.
+- **A version at least as new as the installed one is held by the pass that listed it**
+  (`heldFrom` on the record). A pass whose own listing is older neither replaces nor clears that note. It
+  ends when the sync lands the version, when the package is installed, or when the pass that stated it
+  no longer lists it.
+
+The second rule covers the platform-floor and dependency holds of the update passes too; those are still
+stated for the listed version whatever its number. Versions that cannot
+be ordered (a commit, a content hash) and notes written before `heldFrom` existed keep the earlier
+behaviour. An unattended install where the installer owns the content is unchanged by this rule.
+Pinned by `TwoUpdatePassesAgreeOnTheHoldNoteTest`.
+
 ### Gate 2 — a delta is never diffed against a baseline the installer does not own
 
 `CatalogLayoutAreas.InstallOrUpdateCore` consults the same verdict before choosing the incremental
