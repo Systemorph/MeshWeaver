@@ -3263,6 +3263,20 @@ Each release therefore registers its own answer with the same owner. Whichever c
 
 Pinned by `GatedDeliveryReleasedAtTeardownTest`. A read's verdict is held through the evaluator seam while its hub is recycled, and the read must be answered `ShuttingDown`; held while its node is deleted, it must be answered `NotFound` with `NodeAbsent`. The two cases are each other's control, and the recycle's own read is answered by the fresh activation.
 
+### 🚨 A granted delivery is answered too when its hub is gone before the next step
+
+Acting on a verdict claims the delivery, and the claim withdraws the teardown answer described above. A granted delivery then runs the rest of the pipeline off the turn, where no turn reports a fault. If the hub finished disposing between the claim and the next step, that step threw an `ObjectDisposedException` on the closed service scope. The gate only logged it, so `GetMeshNode` waited its full 60 s after a recycle.
+
+A step that continues a delivery off the turn therefore invokes the rest through `DetachedDeliveryExtensions.InvokeDetached`, which answers any fault. The answer is always a refusal, never the data:
+
+| Fault | Answer |
+|---|---|
+| The hub is going away | `ErrorType.ShuttingDown`, retryable: the caller asks the next activation |
+| The hub is going away because its node was deleted | `ErrorType.NotFound` with `NodeAbsent` |
+| Anything else, on a live hub | `ErrorType.Unknown`: a defect, which must not turn into a retry loop |
+
+The same answer covers a step that faults while the hub is still on the delivery's turn (`MessageService.RunPipeline`, pinned by `PipelineStepFaultIsAnsweredTest`). The access gate and the node hub's read validators both continue this way. Pinned by `GrantedReadOnAGoneHubTest`, which parks a granted read until its hub's scope is closed.
+
 ---
 
 # Configuration
