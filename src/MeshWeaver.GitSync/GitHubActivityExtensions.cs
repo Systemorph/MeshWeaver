@@ -757,7 +757,7 @@ public static class GitHubActivityExtensions
     /// <param name="run">Starts the activity; the import reports its result through the callback it
     /// is handed, before the activity finishes.</param>
     /// <returns>The activity path, emitted once the activity has finished (and, for a no-op, been removed).</returns>
-    private static IObservable<string> ForgetANoOpAttempt(
+    internal static IObservable<string> ForgetANoOpAttempt(
         IMessageHub hub, string spacePath, Func<Action<StaticRepoImportResult>, IObservable<string>> run)
         => Observable.Defer(() =>
         {
