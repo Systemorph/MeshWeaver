@@ -99,7 +99,8 @@ public class AnEditorIsOfferedCreateTest(ITestOutputHelper output) : MonolithMes
             .Should().Within(TestTimeouts.Convergence).Emit("the open page offers Create after the grant");
     }
 
-    /// <summary>A signed-in user with no grant outside their own home creates a top-level Space.</summary>
+    /// <summary>A signed-in user with no grant that allows creating outside their own home (only Viewer, on
+    /// another Space) creates a top-level Space.</summary>
     [Fact]
     public async Task ASignedInUser_CreatesATopLevelSpace()
     {

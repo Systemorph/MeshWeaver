@@ -78,8 +78,8 @@ public class ALostDeleteReplyEndsTheWaitTest(ITestOutputHelper output) : Monolit
         await LoseTheReplyAndWaitOutTheSilence();
 
         var ended = await outcome.Should().Within(TestTimeouts.Convergence).Emit("the lost reply ends the wait");
-        ended.Exception.Should().BeOfType<TimeoutException>();
-        ended.Exception!.Message.Should().Contain("No response received").And.Contain(nameof(DeleteNodeRequest));
+        ended.Exception.Should().BeOfType<TimeoutException>()
+            .Which.Message.Should().Contain("No response received").And.Contain(nameof(DeleteNodeRequest));
     }
 
     /// <summary>The caller the issue is about: the attempt concludes and says what it left behind.</summary>
