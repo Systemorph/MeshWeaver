@@ -318,6 +318,13 @@ write the store takes removes the mark.
 never heard a refusal itself, and whose change is already in its mirror because someone else's refused
 write put it there, still finds nothing to change.
 
+It is left open on purpose: it needs a lasting refusal, an identical change and a writer that heard no
+refusal, which is too rare for an added round trip. Should it ever be seen, the outline is: a mirror
+already knows the version the change feed announced as stored (`Workspace.AnnouncedVersionFor`). A
+writer that finds nothing to change on a mirror NEWER than that version, or with no announced version,
+asks the owner with an empty patch instead of completing; the owner then answers by the rule above. That
+patch must carry no audit stamp, or every repeated save would mint a version. This is untried.
+
 `AStoreRefusalOfAnUpdateIsAnsweredTest` pins both places, and
 `AStoreRefusalOfAnUpdateIsAnsweredAcrossSilosTest` pins two processes writing the same node at once.
 
