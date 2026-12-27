@@ -217,6 +217,11 @@ public sealed record NodeTypeStatusView(
     {
         if (def is null || string.IsNullOrWhiteSpace(def.DeliveryHoldReason))
             return (Hidden, "", "");
+        // A park for a missing bundle (#10356) keeps the same sentence as its error, and the
+        // compile-log panel already shows that one.
+        if (def.CompilationStatus == CompilationStatus.Error
+            && string.Equals(def.DeliveryHoldReason, def.CompilationError, StringComparison.Ordinal))
+            return (Hidden, "", "");
         var reason = def.DeliveryHoldReason;
         var headline = def.CompilationStatus == CompilationStatus.Ok
             ? L("ui.deliveryHoldServing", [])
