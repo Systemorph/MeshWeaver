@@ -142,7 +142,7 @@ is not durable` at **Error**, and un-marks its own save (`PendingOwnSave.MarkWri
 reference, so a newer save that superseded it is left alone). The state reads as unsaved again and
 is re-attempted by the next sampled save, by a paced retry (below) or, at the latest, by the dispose
 flush — which first waits for the hub's last store write to **settle**, so a write that fails after
-teardown began is still seen. A failure of the dispose flush's attempt surfaces as a `[DISPOSE-ACTION] … faulted` warning on the hub. Pinned by
+teardown began is still seen. The flush itself is attempted several times — see *A closing hub asks again* below. Pinned by
 `AFailedOwnSaveSurvivesARecycleTest` (MeshWeaver.Graph.Test): the store fails the own save once, the hub
 is recycled, and the fresh activation must serve the change from the durable row — with a healthy
 store as the negative control.
@@ -168,6 +168,17 @@ late for a hub that is still waiting for an answer: a silo stop can dispose the 
 hub has finished quiescing. Pinned by
 `AFailedOwnSave_OfANodeThatNeverChangesAgain_StillReachesTheStore`, `AFailedOwnSaveIsRetriedPacedTest` and
 `APendingRetryAtASiloStopTest`.
+
+**A closing hub asks again (#9034).** The dispose flush used to be ONE attempt, so a second store
+failure while the hub closed lost the state: the change was acknowledged, the next activation loaded the
+older row, and the log held one `[DISPOSE-ACTION] … faulted` warning without a version. The closing
+hub's save is now attempted again after short pauses (`ClosingSavePauses`), and no attempt starts later
+than `ClosingSaveWindow` after the first failure, because the next activation may already be running. The
+attempts are part of the flush, so a silo stop, which waits for the flush, waits for them within its own
+limits. A write that meets a closed lane, or that a deletion refuses, is not attempted again. A state that
+is given up is an Error naming path and version: `the closing hub of … could not save version=N. NOT
+SAVED`. Pinned by `AStoreThatFailsTheClosingHubToo_IsAskedAgain_SoTheChangeIsKept` and
+`AClosingHubsSaveIsAttemptedAgainTest`.
 
 **A refusal by an in-flight deletion is not a store fault, and is logged at Information.** When the
 write fails with `SubtreeDeletionInFlightException`, the node or a subtree containing it is being

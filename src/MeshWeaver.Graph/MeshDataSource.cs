@@ -2404,7 +2404,7 @@ public static class MeshDataSourceExtensions
     /// own-node stream's hub is gone is still persisted.
     /// </summary>
     private static IObservable<System.Reactive.Unit> FlushPendingOwnSave(
-        IMessageHub hub, OwnNodeCache cache, PendingOwnSave pending)
+        IMessageHub hub, OwnNodeCache cache, PendingOwnSave pending, bool isLastFlush = true)
     {
         // 🚨 Resolve what the flush needs NOW, while the provider is alive; then wait for the last
         // store write to SETTLE before deciding. A save dispatched just before teardown is still in
@@ -2431,8 +2431,75 @@ public static class MeshDataSourceExtensions
                 logger?.LogInformation(
                     "[SaveMeshNode] dispose-flush adopted the store's newer committed state for {Path}: "
                     + "the reduced own-node stream was torn down before it emitted it", ownPath);
-            return FlushUnsaved(cache, pending, flushed, persistence, recentlyDeleted, options, logger);
+            return Observable
+                .Defer(() => FlushUnsaved(cache, pending, flushed, persistence, recentlyDeleted, options, logger))
+                .RetryWhileClosing()
+                .Do(_ => { }, ex => ReportUnsaved(pending, ownPath, isLastFlush, ex, logger));
         }));
+    }
+
+    /// <summary>
+    /// The pauses between the attempts of a closing hub's save. Short on purpose: the next activation of
+    /// this address may already be running, and a silo stop waits only so long before it closes the lanes.
+    /// </summary>
+    internal static readonly ImmutableArray<TimeSpan> ClosingSavePauses =
+    [
+        TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500), TimeSpan.FromSeconds(1),
+        TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4)
+    ];
+
+    /// <summary>No further attempt starts once a closing hub's save has been failing for this long.</summary>
+    internal static readonly TimeSpan ClosingSaveWindow = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Attempts a closing hub's save again when the STORE failed it (MeshWeaver#9034). The hub is the only
+    /// holder of the state, and nothing comes after its last flush: one more store timeout used to lose it.
+    /// The attempts are part of the flush, so a silo stop, which waits for the flush, waits for them too.
+    ///
+    /// <para>Not attempted again: a write refused by a deletion, and one that met a closed write lane or was
+    /// cancelled with it. There is no store left to ask then.</para>
+    /// </summary>
+    /// <param name="attempt">The cold save; it reads the newest unsaved state on each subscription.</param>
+    /// <param name="scheduler">Runs the pauses and the clock; null for the default.</param>
+    /// <returns>The save's outcome, or the last attempt's failure.</returns>
+    internal static IObservable<Unit> RetryWhileClosing(
+        this IObservable<Unit> attempt, System.Reactive.Concurrency.IScheduler? scheduler = null)
+        => Observable.Defer(() =>
+        {
+            var clock = scheduler ?? FlowFree.Default;
+            DateTimeOffset? firstFailure = null;
+            IObservable<Unit> From(int retry) => attempt.Catch((Exception ex) =>
+            {
+                firstFailure ??= clock.Now;
+                return ex.IsWorthAnotherAttempt()
+                       && retry < ClosingSavePauses.Length
+                       && clock.Now + ClosingSavePauses[retry] - firstFailure < ClosingSaveWindow
+                    ? Observable.Timer(ClosingSavePauses[retry], clock).SelectMany(_ => From(retry + 1))
+                    : Observable.Throw<Unit>(ex);
+            });
+            return From(0);
+        });
+
+    private static bool IsWorthAnotherAttempt(this Exception ex)
+        => ex is not (SubtreeDeletionInFlightException or ObjectDisposedException or OperationCanceledException);
+
+    /// <summary>
+    /// Names the state a closing hub could not save. Error when nothing attempts it any more: the change was
+    /// acknowledged and is gone, and this line is its only trace. Before the last flush it is a Warning, and
+    /// a deletion's refusal is no loss at all (<see cref="SaveFailureLevel"/>).
+    /// </summary>
+    internal static void ReportUnsaved(
+        PendingOwnSave pending, string path, bool isLastFlush, Exception ex, ILogger? logger)
+    {
+        var refusedByDeletion = ex is SubtreeDeletionInFlightException;
+        var lost = !refusedByDeletion && (isLastFlush || !ex.IsWorthAnotherAttempt());
+        logger?.Log(
+            refusedByDeletion ? SaveFailureLevel(ex) : lost ? LogLevel.Error : LogLevel.Warning, ex,
+            "[SaveMeshNode] the closing hub of {Path} could not save version={Version}. {Disposition}",
+            path, pending.TakeUnpersisted()?.Version,
+            refusedByDeletion ? "The node is being deleted."
+            : lost ? "NOT SAVED: nothing attempts it again, the store keeps the older state."
+            : "Its last flush attempts it once more.");
     }
 
     /// <summary>
@@ -2443,7 +2510,7 @@ public static class MeshDataSourceExtensions
     /// Warning and not yet a loss.
     /// </summary>
     private static void FlushWhileDisposing(IMessageHub hub, OwnNodeCache cache, PendingOwnSave pending)
-        => Observable.Defer(() => FlushPendingOwnSave(hub, cache, pending))
+        => Observable.Defer(() => FlushPendingOwnSave(hub, cache, pending, isLastFlush: false))
             .Subscribe(
                 _ => { },
                 ex => TryLogWarning(hub, ex,
