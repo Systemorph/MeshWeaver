@@ -432,7 +432,7 @@ sentence. The signature alone then says which case an instance nobody can read i
 | A package without a module; the dependency updates by itself, and its install record names a version that meets the requirement: held for a platform that runs by now, held for another reason, or installed while its module has not landed yet | Warning | `[ModuleSet] WAITING for an update pass` | the next update pass that brings that version in |
 | A package without a module; the dependency is behind and its update policy is not automatic | Error | `[ModuleSet] an installed package's dependency has to be UPDATED BY HAND` | somebody updates the dependency |
 | A package without a module; the dependency is ABOVE the required range | Error | `[ModuleSet] an installed package has to be UPDATED` | an update of that package |
-| A package without a module; the dependency is behind, and no record says why | Error | `[ModuleSet] an installed package's requirement is NOT met` | somebody updates the dependency (or installs what it waits for), or uninstalls the package |
+| A package without a module; the dependency is behind, and no record says why, or its install record holds a version that meets the requirement and needs a package that is not installed here | Error | `[ModuleSet] an installed package's requirement is NOT met` | the sentence says which: somebody updates the dependency, or installs the package it needs; or uninstalls the package that requires it |
 
 **After a roll the first wave always meets holds that the new platform has just ended** (MeshWeaver#10374): the
 records still say *"needs platform ≥ X"* until the next update pass installs those versions. Such a hold no longer
