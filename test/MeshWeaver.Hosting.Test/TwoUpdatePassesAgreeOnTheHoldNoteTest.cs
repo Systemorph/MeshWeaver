@@ -216,6 +216,40 @@ public class TwoUpdatePassesAgreeOnTheHoldNoteTest(ITestOutputHelper output)
         Assert.Equal(held.Record.HeldUpdate, later.Record.HeldUpdate);
     }
 
+    /// <summary>The pass that stated the hold is gone: a remaining pass ends the note once it lists something newer.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task WhenTheStatingPassNoLongerRuns_ANewerListingReplacesItsNote()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string id = "OwnerGone";
+        await Install(id, ct);
+        await RepositoryPass(Listed(id, "4.0.151"), ct);
+        Assert.StartsWith("held: 4.0.151 ", (await RegistryPass(Listed(id, Installed), ct)).Record.HeldUpdate);
+        Assert.StartsWith("held: 4.0.152 ", (await RegistryPass(Listed(id, "4.0.152"), ct)).Record.HeldUpdate);
+    }
+
+    /// <summary>A pass that read the record before another pass stated a newer hold does not overwrite it.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AHoldDecidedOnAnOlderReading_DoesNotOverwriteANewerOne()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string id = "Interleaved";
+        await Install(id, ct);
+        var read = (await Stored(id, ct)).Record;
+        var held = await RepositoryPass(Listed(id, "4.0.152"), ct);
+
+        var older = Listed(id, "4.0.151", floor: "4.0.17001");
+        await PackagePlatformFloorGate.RecordHold(Mesh, older, read, PackagePlatformFloorGate.Evaluate(Mesh, older),
+            NullLogger.Instance, "registry").Timeout(TestTimeouts.Convergence).Await(ct);
+        await PackageDependencyFloorGate.RecordHold(Mesh, older, read,
+            new UnmetPackageDependency("Other@^2.0.0", "Other", "Other.Module", "1.0.0"),
+            NullLogger.Instance, "registry").Timeout(TestTimeouts.Convergence).Await(ct);
+
+        var after = await Stored(id, ct);
+        Assert.Equal(held.Record.HeldUpdate, after.Record.HeldUpdate);
+        Assert.Equal(held.Version, after.Version);
+    }
+
     /// <summary>The platform-floor hold follows the same rule: the pass at the installed version does not end it.</summary>
     [Fact(Timeout = 120_000)]
     public async Task AFloorHold_IsNotEndedByThePassAtTheInstalledVersion()

@@ -23,6 +23,12 @@ namespace MeshWeaver.PluginCatalog;
 ///     older neither replaces nor ends it; the pass that stated it does, when its listing changes.</item>
 /// </list>
 ///
+/// <para><b>When the pass that stated a note no longer runs</b> (its repository is not watched any more)
+/// nothing withdraws the note on its behalf. It ends when the version it names, or a newer one, is
+/// installed, or when a remaining pass lists a version newer than the one it names: that pass then
+/// replaces it. Until then the record names the newest version this instance was ever offered and did
+/// not get.</para>
+///
 /// <para>A version that is not an ordered one (a commit, a content hash) says nothing about older or
 /// newer, and a note without an owner was written before the field existed: both keep the earlier
 /// behaviour, in which any pass may write.</para>
@@ -52,9 +58,10 @@ internal static class PackageHoldAuthority
     /// <paramref name="candidate"/>, so this pass leaves it as it stands.</summary>
     /// <param name="record">The install record.</param>
     /// <param name="candidate">The package this pass lists.</param>
-    /// <param name="pass">This pass (<see cref="PassOf"/>).</param>
-    public static bool AnotherPassHolds(PackageManifest record, PackageManifest candidate, string pass) =>
-        !string.IsNullOrEmpty(record.HeldFrom)
+    /// <param name="pass">This pass (<see cref="PassOf"/>), or null for a person's click, which no note blocks.</param>
+    public static bool AnotherPassHolds(PackageManifest record, PackageManifest candidate, string? pass) =>
+        pass is not null
+        && !string.IsNullOrEmpty(record.HeldFrom)
         && !string.Equals(record.HeldFrom, pass, StringComparison.Ordinal)
         && !IsStale(record)
         && Compare(HeldVersionOf(record.HeldUpdate), PackagePlatformFloorGate.RecordVersionOf(candidate)) >= 0;

@@ -337,6 +337,7 @@ public static class PackageDependencyFloorGate
         return hub.ServiceProvider.GetRequiredService<AccessService>()
             .RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
                 .Update<PackageManifest>(current => AlreadyAt(current, candidate) || Moved(current, record)
+                                                    || PackageHoldAuthority.AnotherPassHolds(current, candidate, heldFrom)
                     // 🚨 The record this hold was DECIDED on is a read from before this write: another
                     // replica (whose loaded dependency satisfies the floor) or a click may have
                     // installed the candidate in between. A hold stamped then would sit on the

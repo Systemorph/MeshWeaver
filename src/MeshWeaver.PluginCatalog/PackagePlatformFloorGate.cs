@@ -352,14 +352,18 @@ public static class PackagePlatformFloorGate
                     // RunAsSystem, never Observable.Using (#1790): the install-records partition is
                     // System-owned, and Rx would otherwise leave the subscribing thread latched.
                     : accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
-                            .Update<PackageManifest>(current => current with
-                            {
-                                HeldUpdate = sentence,
-                                HeldUpdateDispatch = outcome.Status,
-                                HeldUpdateDispatchedAt = outcome.At,
-                                HeldSince = current.HeldSince ?? now,
-                                HeldFrom = heldFrom,
-                            })
+                            // Re-checked on the owner's current value: another pass may have stated a hold for a
+                            // newer version since this one read the record.
+                            .Update<PackageManifest>(current => PackageHoldAuthority.AnotherPassHolds(current, candidate, heldFrom)
+                                ? current
+                                : current with
+                                {
+                                    HeldUpdate = sentence,
+                                    HeldUpdateDispatch = outcome.Status,
+                                    HeldUpdateDispatchedAt = outcome.At,
+                                    HeldSince = current.HeldSince ?? now,
+                                    HeldFrom = heldFrom,
+                                })
                             .Select(_ => Unit.Default))
                         .Take(1)
                         .DefaultIfEmpty(Unit.Default))
