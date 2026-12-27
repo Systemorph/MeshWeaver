@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -47,6 +48,16 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
 
     // The exchange under way per token.
     private readonly ConcurrentDictionary<string, Lazy<IObservable<string?>>> running = new(StringComparer.Ordinal);
+
+    // What those exchanges run on: ends with the hub, and each one leaves it when it is done.
+    private readonly CompositeDisposable connections = OwnedBy(hub);
+
+    private static CompositeDisposable OwnedBy(IMessageHub hub)
+    {
+        var owned = new CompositeDisposable();
+        hub.RegisterForDisposal(owned);
+        return owned;
+    }
 
     /// <summary>The clock a cached token is judged by; a test replaces it.</summary>
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
@@ -111,8 +122,7 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
     private IObservable<string?> ExchangeOnce(
         string origin, string key, IReadOnlyCollection<string> scopes, string registration, string cacheKey) =>
         running.GetOrAdd(cacheKey, _ => new Lazy<IObservable<string?>>(() =>
-        {
-            var exchange = Observable.Defer(() =>
+            Observable.Defer(() =>
             {
                 var now = Clock.GetUtcNow();
                 if (tokens.TryGetValue(cacheKey, out var hit) && hit.ExpiresAt - now > RefreshMargin)
@@ -120,10 +130,10 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
                 if (pauses.TryGetValue(registration, out var until) && until > now)
                     return Observable.Return<string?>(null);
                 return Exchange(origin, key, scopes).Select(outcome => Record(outcome, registration, cacheKey));
-            }).Finally(() => running.TryRemove(cacheKey, out var _)).PublishLast();
-            exchange.Connect();
-            return exchange;
-        })).Value;
+            })
+            .Finally(() => running.TryRemove(cacheKey, out var _))
+            .PublishLast()
+            .AutoConnectOwnedBy(connections, hub.ServiceProvider.GetRequiredService<ReleaseLane>(), nameof(InstanceSignIn)))).Value;
 
     private string? Record(Outcome outcome, string registration, string cacheKey)
     {
