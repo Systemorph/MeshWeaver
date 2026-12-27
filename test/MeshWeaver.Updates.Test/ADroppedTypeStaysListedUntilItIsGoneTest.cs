@@ -12,6 +12,7 @@ using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using MeshWeaver.PluginCatalog;
+using MeshWeaver.Testing.FaultInjection;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -36,7 +37,10 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder) =>
         base.ConfigureMesh(builder)
             .AddPluginCatalog()
+            .AddFaultInjectingStorageOverTheChain()
             .ConfigureServices(services => services.AddSingleton<INodeValidator>(refusal));
+
+    private FaultInjectingStorageAdapter Store => Mesh.ServiceProvider.GetRequiredService<FaultInjectingStorageAdapter>();
 
     [Theory]
     [InlineData(false)]
@@ -80,12 +84,62 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
         await Definition(d => d.PendingRetirement is not null, "the premise: kept and marked");
 
         // Byte for byte what was dropped, so the write itself has nothing to change on the node.
-        if (incremental)
-            await Run(PackageInstaller.InstallNodeRepoDelta(Mesh, Manifest("v3"), Lock("v3", Files(true)), [OldTypeFile()], [], "v3"));
-        else
-            await Install("v3", withOldType: true);
+        await ShipAgain("v3", incremental);
         await Definition(d => d.PendingRetirement is null, "the package ships it again");
     }
+
+    /// <summary>The mark comes off in a write of its own. When that write fails, the next update asks again.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ATypeShippedAgain_WhoseMarkCouldNotBeTakenOff_LosesItWithTheNextUpdate(bool incremental)
+    {
+        await Install("v1", withOldType: true);
+        await CreateInstance();
+        await Update("v2", incremental, dropped: [OldType]);
+        await Definition(d => d.PendingRetirement is not null, "the premise: kept and marked");
+
+        using (var refused = Store.RefuseWritesAsJudged(OldType))
+        {
+            await ShipAgain("v3", incremental);
+            refused.ArrivalCount.Should().BeGreaterThan(0, "the premise: the write that takes the mark off was refused");
+        }
+        (await StoredMark()).Should().NotBeNull("the premise: the store still holds the mark");
+
+        await ShipAgain("v4", incremental);
+        (await StoredMark()).Should().BeNull("the package ships it, and this update could write");
+    }
+
+    /// <summary>An install record that could not be read says nothing about what is pending, so the update
+    /// must not record "nothing".</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnUpdateThatCouldNotReadItsRecord_ForgetsNoPendingRemoval(bool incremental)
+    {
+        await Install("v1", withOldType: true);
+        var instance = await CreateInstance();
+        await Update("v2", incremental, dropped: [OldType]);
+        await Definition(d => d.PendingRetirement is not null, "the premise: kept and marked");
+
+        using (var failed = Store.FailOperations($"{PackageInstaller.InstalledPartition}/{package}", StorageLegs.Read, times: 1))
+        {
+            await Update("v3", incremental, dropped: []);
+            failed.ArrivalCount.Should().Be(1, "the premise: the update met the failed read");
+        }
+
+        await DeleteInstance(instance);
+        await Update("v4", incremental, dropped: []);
+        (await Stored(OldType)).Should().BeNull("it was pending all along");
+    }
+
+    private async Task<string?> StoredMark() =>
+        (await Stored(OldType))?.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)?.PendingRetirement;
+
+    private Task ShipAgain(string version, bool incremental) =>
+        incremental
+            ? Run(PackageInstaller.InstallNodeRepoDelta(Mesh, Manifest(version), Lock(version, Files(true)), [OldTypeFile()], [], version))
+            : Install(version, withOldType: true);
 
     private PackageManifest Manifest(string version) => new()
     {

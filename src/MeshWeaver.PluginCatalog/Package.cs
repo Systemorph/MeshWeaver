@@ -620,7 +620,8 @@ public record PackageManifest
     /// NodeType kept because it still has instances, with its own sources, or a node whose delete
     /// failed. <see cref="InstalledFiles"/> cannot say so: it becomes the new version's list with every
     /// install, so a later comparison no longer sees them as dropped. Every install asks for these again,
-    /// and a path leaves the set when its node is gone, is claimed by a user, or ships again.
+    /// and a path leaves the set when its node is gone, is claimed by a user, or ships
+    /// again and its type carries no retirement mark any more.
     /// <c>null</c> when nothing is pending.
     /// </summary>
     public ImmutableSortedSet<string>? PendingRemovals { get; init; }

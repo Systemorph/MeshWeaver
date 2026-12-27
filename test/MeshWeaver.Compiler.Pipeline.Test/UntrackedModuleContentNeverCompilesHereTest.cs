@@ -259,6 +259,41 @@ public class UntrackedModuleContentNeverCompilesHereTest(ITestOutputHelper outpu
 
         digest.Pending().Should().NotContain(s => s.Template.Contains("PARKING"));
     }
+
+    /// <summary>The same two answers from the adopt-only gate (<c>Modules:RequirePrebuilt</c>), which sits
+    /// ahead of the untracked-module gate and refuses in every partition, a tracked one included.</summary>
+    [Fact]
+    public async Task ATypePendingRetirement_OnARequirePrebuiltMesh_IsSaidToBeRetired_NotParked()
+    {
+        const string stamp = "Retired by Pkg at 2026-12-01T00:00:00Z; held for 1 instance(s): acme/One.";
+        const string bare = "tracked/Bare";
+        const string serving = "tracked/Serving";
+        const string shipped = "tracked/Shipped";
+        await TrackPartition("tracked");
+        await CreateType(bare, adoptedBefore: true, withBuild: false, pendingRetirement: stamp);
+        await CreateType(serving, adoptedBefore: true, pendingRetirement: stamp);
+        await CreateType(shipped, adoptedBefore: true, withBuild: false);
+        Mesh.ServiceProvider.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>()[
+            PrebuiltAssemblySeeder.RequirePrebuiltConfigKey] = "true";
+
+        await RequestForcedRelease(bare);
+        (await Settled(bare)).CompilationError.Should().Contain("no longer ships").And.Contain(stamp);
+        Parks.IsParked(bare).Should().BeFalse();
+
+        await RequestForcedRelease(serving);
+        var held = await Mesh.GetMeshNodeStream(serving).Should().Within(TestTimeouts.CrossSilo)
+            .Match(n => n?.Content is NodeTypeDefinition { DeliveryHoldReason: not null },
+                "the request is answered", cancellationToken: TestContext.Current.CancellationToken);
+        var kept = (NodeTypeDefinition)held.Content!;
+        kept.CompilationStatus.Should().Be(CompilationStatus.Ok, "the instances keep the build they have");
+        kept.LatestAssemblyMvid.Should().Be(StaleMvid);
+        kept.DeliveryHoldReason.Should().Contain("no longer ships");
+
+        // CONTROL: a type the package still ships is refused by this gate, and parked.
+        await RequestForcedRelease(shipped);
+        (await Settled(shipped)).CompilationError.Should().Contain("RequirePrebuilt");
+        Parks.IsParked(shipped).Should().BeTrue("only a type pending retirement is spared the park");
+    }
 }
 
 /// <summary>The two pure halves of the gate, pinned without a mesh.</summary>

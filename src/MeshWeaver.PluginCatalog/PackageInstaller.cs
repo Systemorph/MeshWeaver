@@ -3181,9 +3181,8 @@ public static class PackageInstaller
     /// stored one (a full install) and may stamp <see cref="InstallComparisonEpoch"/>; false for an
     /// incremental update, which compared only what it fetched and carries the previous value
     /// forward (MeshWeaver.Plugins#2786).</param>
-    /// <param name="pendingRemovals">The dropped nodes still in the mesh after this install
-    /// (<see cref="RetireDroppedNodes"/>), empty when none is; null when this install removed nothing
-    /// and the record's own set stands.</param>
+    /// <param name="removal">What this install's removals change in the record's set of dropped nodes
+    /// still in the mesh (<see cref="RetireDroppedNodes"/>); null when this install removes nothing.</param>
     private static IObservable<MeshNode> WriteInstalledRecord(
         IMessageHub hub, PackageManifest manifest, string installedFromRef, int count,
         ModuleManifest? moduleManifest = null, string? authorizingUserId = null,
@@ -3192,7 +3191,7 @@ public static class PackageInstaller
         bool comparedEveryNode = true,
         (IReadOnlyCollection<string>? Examined, IReadOnlyCollection<string>? Withheld) withheld = default,
         IReadOnlyCollection<string>? awaitingParserFiles = null,
-        ImmutableSortedSet<string>? pendingRemovals = null)
+        RemovalOutcome? removal = null)
     {
         var recordPath = $"{InstalledPartition}/{manifest.Id}";
         var serializerOptions = hub.JsonSerializerOptions;
@@ -3247,9 +3246,7 @@ public static class PackageInstaller
                         (moduleManifest?.Files ?? manifest.InstalledFiles)?.Keys.ToArray()),
                     // 🚨 What the package dropped and the mesh still holds (#10356): InstalledFiles above
                     // is already the new list, so this is the only memory of it.
-                    PendingRemovals = (pendingRemovals ?? existingRecord?.PendingRemovals) is { Count: > 0 } pending
-                        ? pending
-                        : null,
+                    PendingRemovals = (removal ?? RemovalOutcome.Untouched).AppliedTo(existingRecord?.PendingRemovals),
                     // 🚨 The NodeType rows a CLOSED type set does not hold (#6627) — recorded so the
                     // completeness sweep does not count them as owed. Null on an open mesh.
                     WithheldFiles = ClosedTypeSetPackageRows.MergeWithheldFiles(
@@ -4427,13 +4424,13 @@ public static class PackageInstaller
                             hub, manifest.Id,
                             ClosedTypeSetPackageRows.NodePathsOf(moduleManifest?.Files.Keys, pathOf),
                             split.WithheldPaths, logger)
-                        .Select(outcome => (removal.Pruned, removal.Pending, Withheld: ClosedTypeSetPackageRows.RecordInputs(
+                        .Select(outcome => (Removal: removal, Withheld: ClosedTypeSetPackageRows.RecordInputs(
                             outcome, moduleManifest?.Files.Keys ?? manifest.InstalledFiles?.Keys, pathOf))))
                     .SelectMany(t => WriteInstalledRecord(
                             hub, manifest, installedFromRef, nodes.Length, moduleManifest,
                             authorizingUserId, examined, unreadable, withheld: t.Withheld,
-                            awaitingParserFiles: awaitingParser, pendingRemovals: t.Pending)
-                        .Select(_ => t.Pruned))
+                            awaitingParserFiles: awaitingParser, removal: t.Removal)
+                        .Select(_ => t.Removal.Pruned))
                     // Adoption first (it can settle a release without compiling at all), then the
                     // FIRST wave: the root's own in-package NodeType, whose rebuild is precisely
                     // what SettleRetypedRoot waits for.
@@ -4545,15 +4542,32 @@ public static class PackageInstaller
             });
     }
 
-    /// <summary>What removing a package's dropped nodes came to.</summary>
+    /// <summary>
+    /// What removing a package's dropped nodes came to: a CHANGE to
+    /// <see cref="PackageManifest.PendingRemovals"/>, never the whole set. An install that could not read
+    /// its record knows only what it dropped itself, so it must not record that nothing else is pending.
+    /// </summary>
     /// <param name="Pruned">The paths actually deleted.</param>
-    /// <param name="Pending">The dropped paths still in the mesh, for
-    /// <see cref="PackageManifest.PendingRemovals"/>; null when nothing was asked, so the record's own
-    /// set stands.</param>
-    private sealed record RemovalOutcome(ImmutableList<string> Pruned, ImmutableSortedSet<string>? Pending)
+    /// <param name="Pending">The paths asked for and still to be removed, or shipped again with their
+    /// retirement mark still on.</param>
+    /// <param name="Settled">The paths asked about for the last time: gone, claimed by a user, or shipped
+    /// again without a mark.</param>
+    private sealed record RemovalOutcome(
+        ImmutableList<string> Pruned, ImmutableSortedSet<string> Pending, ImmutableSortedSet<string> Settled)
     {
         /// <summary>No removal ran.</summary>
-        public static RemovalOutcome Untouched { get; } = new(ImmutableList<string>.Empty, null);
+        public static RemovalOutcome Untouched { get; } = new(
+            ImmutableList<string>.Empty, ImmutableSortedSet<string>.Empty, ImmutableSortedSet<string>.Empty);
+
+        /// <summary>The set to record after this install; null when nothing is pending.</summary>
+        /// <param name="recorded">The set the install record holds.</param>
+        public ImmutableSortedSet<string>? AppliedTo(ImmutableSortedSet<string>? recorded) =>
+            (recorded ?? ImmutableSortedSet<string>.Empty)
+                .Except(Settled)
+                .Union(Pending)
+                .ToImmutableSortedSet(StringComparer.Ordinal) is { Count: > 0 } pending
+                ? pending
+                : null;
     }
 
     // This package's own install record as stored; null when there is none or it could not be read.
@@ -4571,7 +4585,7 @@ public static class PackageInstaller
     /// kept for its instances, or a node whose delete failed, was dropped exactly once by that
     /// comparison and never asked about again. So <see cref="PackageManifest.PendingRemovals"/> joins
     /// the candidates, and the outcome says what is still pending. A path the package ships again
-    /// leaves the set, and its type loses the retirement mark: the write itself cannot take it off,
+    /// leaves the set once its type has lost the retirement mark: the write itself cannot take it off,
     /// because the mark is no part of what a file is compared on.
     /// </summary>
     private static IObservable<RemovalOutcome> RetireDroppedNodes(
@@ -4582,9 +4596,18 @@ public static class PackageInstaller
         var pending = record?.PendingRemovals ?? ImmutableSortedSet<string>.Empty;
         var candidates = dropped.Concat(pending.Where(path => !shipped.Contains(path)))
             .ToImmutableHashSet(StringComparer.Ordinal);
-        return NodeTypeInstanceProbe.Release(hub, [.. pending.Where(shipped.Contains)], logger)
-            .SelectMany(_ => PruneRemovedNodes(
-                hub, meshService, persistence, candidates, packageId, options, logger));
+        var shippedAgain = pending.Where(shipped.Contains).ToImmutableSortedSet(StringComparer.Ordinal);
+        // A row that is not there carries no mark (a closed type set withholds it).
+        return StillStored(persistence, shippedAgain, logger)
+            .SelectMany(stored => NodeTypeInstanceProbe.Release(hub, stored, logger)
+                .Select(released => stored.Except(released)))
+            .SelectMany(stillMarked => PruneRemovedNodes(
+                    hub, meshService, persistence, candidates, packageId, options, logger)
+                .Select(removal => removal with
+                {
+                    Pending = removal.Pending.Union(stillMarked),
+                    Settled = removal.Settled.Union(shippedAgain.Except(stillMarked)),
+                }));
     }
 
     /// <summary>
@@ -4613,7 +4636,7 @@ public static class PackageInstaller
     {
         var candidatePaths = removedNodePaths.ToImmutableSortedSet(StringComparer.Ordinal);
         if (meshService is null || candidatePaths.Count == 0)
-            return Observable.Return(new RemovalOutcome(ImmutableList<string>.Empty, candidatePaths));
+            return Observable.Return(RemovalOutcome.Untouched with { Pending = candidatePaths });
         var accessService = hub.ServiceProvider.GetService<AccessService>();
         // READ EVERYTHING FIRST, then decide, then delete. The instance probe below has to run over
         // the candidates BEFORE any of them is deleted — its answer decides which of them may be.
@@ -4685,7 +4708,7 @@ public static class PackageInstaller
                         .SelectMany(_ => deletions)
                         .SelectMany(deleted => StillStored(
                                 persistence, candidatePaths.Except(deleted).Except(claimed), logger)
-                            .Select(pending => new RemovalOutcome(deleted, pending)));
+                            .Select(pending => new RemovalOutcome(deleted, pending, candidatePaths.Except(pending))));
                 });
             });
     }
@@ -4868,12 +4891,12 @@ public static class PackageInstaller
             .SelectMany(h => TypesVisible()
                 .SelectMany(_ => WriteAll(tail, h.withheldTypes))
                 .Select(tailWrites => (IList<bool>)h.headWrites.Concat(tailWrites).ToList()))
-            .SelectMany(writes => Prune().Select(removal => (Writes: writes, removal.Pruned, removal.Pending)))
+            .SelectMany(writes => Prune().Select(removal => (Writes: writes, Removal: removal)))
             .SelectMany(t => ClosedTypeSetPackageRows.Reconcile(
                     hub, manifest.Id,
                     ClosedTypeSetPackageRows.NodePathsOf(newManifest.Files.Keys, pathOf),
                     deltaSplit.WithheldPaths, logger)
-                .Select(outcome => (t.Writes, t.Pruned, t.Pending, Withheld: ClosedTypeSetPackageRows.RecordInputs(
+                .Select(outcome => (t.Writes, t.Removal, Withheld: ClosedTypeSetPackageRows.RecordInputs(
                     outcome, newManifest.Files.Keys, pathOf))))
             .SelectMany(t =>
             {
@@ -4900,7 +4923,7 @@ public static class PackageInstaller
                 logger?.LogInformation(
                     "Updated node-repo plugin {Id} incrementally: {Written} written, {Unchanged} unchanged, " +
                     "{Pruned} pruned, {Releases} recompile(s) @ {Ref} (module {ModuleVersion})",
-                    manifest.Id, result.Written, result.Unchanged, t.Pruned.Count,
+                    manifest.Id, result.Written, result.Unchanged, t.Removal.Pruned.Count,
                     releaseTargets.Length, installedFromRef, newManifest.ModuleVersion);
 
                 // SEQUENCED, never fire-and-forget (the observable is cold — a bare call requests
@@ -4915,7 +4938,7 @@ public static class PackageInstaller
                 // `shared=@{package}/…` consumer can never appear in it, and leaving it on the
                 // assembly it already had is the 2026-08-25 Store outage. The change set is what
                 // actually moved: the paths written, plus the paths actually deleted.
-                var changed = written.Select(n => n.Path).Concat(t.Pruned).ToArray();
+                var changed = written.Select(n => n.Path).Concat(t.Removal.Pruned).ToArray();
                 // The declared access was re-asserted BEFORE the writes (see the note at that call
                 // site, #1758). What stays here is its POST-CONDITION — a read, never a second
                 // write pass, so nothing can re-derive a shape from nodes it just wrote.
@@ -4927,7 +4950,7 @@ public static class PackageInstaller
                     .SelectMany(_ => WriteInstalledRecord(hub, manifest, installedFromRef,
                         newManifest.Files.Count, newManifest, authorizingUserId,
                         examined, unreadable, comparedEveryNode: false, withheld: t.Withheld,
-                        awaitingParserFiles: awaitingParser, pendingRemovals: t.Pending))
+                        awaitingParserFiles: awaitingParser, removal: t.Removal))
                     .SelectMany(_ => WarmInstalledRoots(hub, manifest, nodes, logger))
                     // A changed BINARY is a changed file like any other: manifest.lock hashes the
                     // `content/**` assets too, so a re-cut video is in `changedFiles` and an

@@ -1254,7 +1254,8 @@ internal static class NodeTypeCompilationHelpers
                         // still has keeps serving, and without one the record says it is retired.
                         bool SettlePendingRetirement()
                         {
-                            if (pendingNode!.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions, logger)
+                            if (pendingNode is not { } retiring
+                                || retiring.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions, logger)
                                     is not { PendingRetirement: { Length: > 0 } stamp })
                                 return false;
                             var reason =
@@ -1265,7 +1266,7 @@ internal static class NodeTypeCompilationHelpers
                                 "Compile watcher: {HubPath} is pending retirement — neither compiled nor parked. {Reason}",
                                 hubPath, reason);
                             SettlePending(parkedDef => BuildDeliveryHold.SettleUnknownMembership(
-                                    parkedDef, HasUsableBuild(pendingNode!, parkedDef, guards), reason)
+                                    parkedDef, HasUsableBuild(retiring, parkedDef, guards), reason)
                                 ?? ApplyGateSettle(parkedDef, reason, true, guards.ModulesHash));
                             return true;
                         }

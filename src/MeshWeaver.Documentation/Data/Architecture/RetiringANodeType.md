@@ -100,7 +100,8 @@ has instances:
   comparing two file lists, and the install record then takes the new list. A type held once, or a node whose
   delete failed, was therefore never asked about again and stayed for good. The record now names those paths in
   `pendingRemovals`, every later update of the package asks for them again, and a path leaves the list when its
-  node is gone, is claimed by a user, or ships again (its stamp is then taken off). A type held before this
+  node is gone, is claimed by a user, or ships again and its stamp is off.
+  An update that cannot read its record leaves the listed paths listed. A type held before this
   change is not on the list, so a leftover from then still needs the runbook below. Pinned by
   `ADroppedTypeStaysListedUntilItIsGoneTest`.
 - **A stamped type is not parked for a missing bundle.** Where the mesh may not compile it (a partition that
