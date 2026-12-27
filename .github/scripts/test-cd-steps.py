@@ -303,7 +303,7 @@ case "$*" in
     asked="$*"
     case "$asked" in
       */jobs*) id="${asked##*actions/runs/}"
-               jq --arg id "${id%%/*}" '{jobs: ([.workflow_runs[] | select("\(.id)" == $id) | .jobs // []] | add // [])}' < "$GH_RUNS_FIXTURE" ;;
+               jq --arg id "${id%%/*}" '{jobs: ([.workflow_runs[] | select("\\(.id)" == $id) | .jobs // []] | add // [])}' < "$GH_RUNS_FIXTURE" ;;
       *) jq '{workflow_runs: [.workflow_runs[] | select(.name == "Continuous Delivery (main)")]}' < "$GH_RUNS_FIXTURE" ;;
     esac
     ;;
