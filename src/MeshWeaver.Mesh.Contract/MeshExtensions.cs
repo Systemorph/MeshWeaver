@@ -9147,7 +9147,7 @@ public static class MeshExtensions
     /// </summary>
     /// <returns><c>true</c> when the hub at <paramref name="path"/> IS <paramref name="executingHub"/>. It
     /// is left running, and the caller retires it after its reply.</returns>
-    private static bool RetireHubAt(
+    internal static bool RetireHubAt(
         this IMessageHub meshHub, string path, string operation, ILogger logger, IMessageHub? executingHub = null)
         => logger.StopHubOfRemovedNode(
             () => meshHub.GetHostedHub(new Address(path), c => c, HostedHubCreation.Never),
