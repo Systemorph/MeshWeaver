@@ -4,6 +4,7 @@ using System.Linq;
 using System.Reactive.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using MeshWeaver.Fixture;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Markdown;
 using MeshWeaver.Mesh;
@@ -62,7 +63,7 @@ public class AnOlderReplicaYieldsToANewerDeclarationTest(ITestOutputHelper outpu
         StaticRepoImporter.ImportAs(replica, Mesh, source,
                 // The mode the catalogue's watcher uses when a declared node is missing.
                 policy: new ImportConflictPolicy(PreserveServerNewer: false, Since: null) { Reconcile = true })
-            .FirstAsync().Timeout(TimeSpan.FromSeconds(120)).Await(ct);
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
 
     private async Task Holds(string partition, params string[] ids)
     {
@@ -73,7 +74,7 @@ public class AnOlderReplicaYieldsToANewerDeclarationTest(ITestOutputHelper outpu
                 .Take(1))
             .Select(c => c.Items.Select(n => n.Id).OrderBy(x => x, StringComparer.Ordinal).ToArray())
             .Where(found => found.SequenceEqual(ids.OrderBy(x => x, StringComparer.Ordinal)))
-            .FirstAsync().Timeout(TimeSpan.FromSeconds(30)).Await(TestContext.Current.CancellationToken);
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
         held.Should().HaveCount(ids.Length);
     }
 
@@ -208,7 +209,7 @@ public class AnOlderReplicaYieldsToANewerDeclarationTest(ITestOutputHelper outpu
                     attempts++;
                     return Observable.Throw<int>(new InvalidOperationException("the store refused"));
                 }), logger: null)
-            .FirstAsync().Timeout(TimeSpan.FromSeconds(50)).Await(TestContext.Current.CancellationToken);
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
 
         outcome.Should().Be(expected);
         attempts.Should().Be(3);
