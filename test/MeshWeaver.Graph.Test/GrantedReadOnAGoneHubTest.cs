@@ -158,8 +158,9 @@ public class GrantedReadOnAGoneHubTest(ITestOutputHelper output) : MonolithMeshT
         // Another sender's read is answered in a later turn, so the turn that admitted ours is over.
         await RequestHub.GetMeshNode(path).Where(n => n is not null)
             .Should().Within(TestTimeouts.Convergence).Emit("the hub has moved on to a later turn");
-        verdict.OnNext(Permission.All);
-        verdict.OnCompleted();
+        // Off this thread: the gate may act on the verdict inline, and the armed step then waits for a
+        // teardown that only this thread can start.
+        using var release = Observable.Return(Permission.All, TaskPoolScheduler.Default).Subscribe(verdict);
 
         await granted.Should().Within(TestTimeouts.Convergence).Emit("the read passed the access gate");
         if (teardown is not null)
@@ -212,14 +213,8 @@ public class GrantedReadOnAGoneHubTest(ITestOutputHelper output) : MonolithMeshT
         var path = await CreateActiveNode("granted-then-deleted");
 
         var (answer, failure) = await ReadAcross(path, Reference(false), ResolveOnceTheScopeIsClosed,
-            async () =>
-            {
-                await NodeFactory.DeleteNode(path)
-                    .Should().Within(TestTimeouts.Convergence).Emit("the node is deleted");
-                // The delete retires the hub as a best effort. This test is about the answer once the hub
-                // IS gone, so it makes sure of that; disposing it a second time does nothing.
-                Mesh.GetHostedHub(new Address(path), HostedHubCreation.Never)?.Dispose();
-            });
+            async () => await NodeFactory.DeleteNode(path)
+                .Should().Within(TestTimeouts.Convergence).Emit("the node is deleted"));
 
         answer.Should().Be($"nack:{ErrorType.NotFound}", "a deleted address does not come back");
         failure?.NodeAbsent.Should().BeTrue();
