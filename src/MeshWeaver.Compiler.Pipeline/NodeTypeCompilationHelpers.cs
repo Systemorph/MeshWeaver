@@ -324,10 +324,28 @@ internal static class NodeTypeCompilationHelpers
         // again) while the hub kept running. Transient stream faults re-establish; poisoned
         // own content (undeserializable NodeTypeDefinition) parks the type — the visible,
         // bounded sink — and stops instead of looping on the replayed emission.
+
+        // 🚨 #10356 — A BUILD THAT ARRIVED ENDS THE PARK. An adoption writes the record Ok, but the park
+        // is this process's memory: left behind, the short-circuit below answers the type's next Pending
+        // with the old refusal and turns a served type back into an error page. Read on the owner, where
+        // the park was made, so an adoption another replica ran lifts it here too, and inside the
+        // watcher's own stream, so it is done before any later Pending is judged.
+        void LiftParkOfAServedType(MeshNode? node)
+        {
+            if (parkRegistry?.IsParked(hubPath) != true
+                || node?.Content is not NodeTypeDefinition { CompilationStatus: CompilationStatus.Ok } served
+                || !HasUsableBuild(node, served, guards))
+                return;
+            parkRegistry.Unpark(hubPath);
+            logger?.LogInformation(
+                "Compile watcher: {HubPath} has a usable build again — its park is lifted (#10356).", hubPath);
+        }
+
         var watcherSub = ActivityControlPlaneExtensions.SubscribeHubWatcher(
             hub,
             () => ownStream
             .Where(node => node?.Content is NodeTypeDefinition)
+            .Do(LiftParkOfAServedType)
             .DistinctUntilChanged(node => ((NodeTypeDefinition)node!.Content!).CompilationStatus)
             .Where(node =>
             {
@@ -390,9 +408,10 @@ internal static class NodeTypeCompilationHelpers
                     // #7355 — `reasonText` is the reason's keyed form; it is stamped beside the English
                     // (BuildDeliveryHold.StampErrorText) so the page renders it in the viewer's language.
                     void SettleAsError(string? reason, bool formedUnderLiveInputs,
-                        System.Collections.Immutable.ImmutableList<KeyedText>? reasonText = null)
+                        System.Collections.Immutable.ImmutableList<KeyedText>? reasonText = null,
+                        bool awaitsBundle = false)
                         => SettlePending(parkedDef => BuildDeliveryHold.StampErrorText(ApplyGateSettle(
-                            parkedDef, reason, formedUnderLiveInputs, guards.ModulesHash), reason, reasonText));
+                            parkedDef, reason, formedUnderLiveInputs, guards.ModulesHash, awaitsBundle), reason, reasonText));
 
                     // 🚨 #3583 — A DELIVERY gate (no bundle for this identity, or a declined one)
                     // on a type that still names a usable build does NOT park it as an Error: the
@@ -448,7 +467,7 @@ internal static class NodeTypeCompilationHelpers
                                 parkedDef, HasUsableBuild(pendingNode!, parkedDef, guards), reason, staleBound);
                             if (held is null)
                                 return BuildDeliveryHold.StampErrorText(
-                                    ApplyGateSettle(parkedDef, reason, true, guards.ModulesHash), reason, reasonText, staleBound);
+                                    ApplyGateSettle(parkedDef, reason, true, guards.ModulesHash, awaitsBundle: true), reason, reasonText, staleBound);
                             if (BuildDeliveryHold.EventOf(parkedDef, held, staleBound) is { } evt)
                                 BuildDeliveryHold.Notify(hub, hubPath, held, evt, logger, staleBound);
                             return BuildDeliveryHold.StampErrorText(held, reason, reasonText, staleBound);
@@ -476,7 +495,7 @@ internal static class NodeTypeCompilationHelpers
                         SettlePending(parkedDef => BuildDeliveryHold.StampErrorText(
                             BuildDeliveryHold.SettleUnknownMembership(
                                 parkedDef, HasUsableBuild(pendingNode!, parkedDef, guards), reason)
-                            ?? ApplyGateSettle(parkedDef, reason, true, guards.ModulesHash), reason, reasonText));
+                            ?? ApplyGateSettle(parkedDef, reason, true, guards.ModulesHash, awaitsBundle: true), reason, reasonText));
                         return true;
                     }
 
@@ -895,7 +914,9 @@ internal static class NodeTypeCompilationHelpers
                             // The refusal genuinely IS formed under the live compile inputs — stamp
                             // them so the failed-verdict re-drive (#1793) doesn't treat this as
                             // "never attempted" and burn a needless automatic re-drive (#2264).
-                            SettleAsError(reason, formedUnderLiveInputs: true, reasonText);
+                            // A closed type set adopts nothing, so there is no bundle to wait for.
+                            SettleAsError(reason, formedUnderLiveInputs: true, reasonText,
+                                awaitsBundle: !closedTypeSet);
                             return;
                         }
 
@@ -1079,7 +1100,8 @@ internal static class NodeTypeCompilationHelpers
                                         hub, hubPath, reason, deterministic: true,
                                         recipientUserId: null, sources: pendingDefinition.CurrentSourceVersions,
                                         logger);
-                                    SettleAsError(reason, formedUnderLiveInputs: true, reasonText);
+                                    SettleAsError(reason, formedUnderLiveInputs: true, reasonText,
+                                        awaitsBundle: true);
                                 },
                                 ex =>
                                 {
@@ -5918,8 +5940,12 @@ internal static class NodeTypeCompilationHelpers
     /// <param name="formedUnderLiveInputs">Whether THIS settle is itself a decision formed under
     /// the live compile inputs (see above).</param>
     /// <param name="modulesHash">The installed-module fingerprint half of the compile inputs.</param>
+    /// <param name="awaitsBundle">Whether a prebuilt bundle would end this park (MeshWeaver#10356):
+    /// the reason is then kept in <see cref="NodeTypeDefinition.DeliveryHoldReason"/> too, which is
+    /// what puts the type in the set the registry reconcile asks a bundle for on every pass.</param>
     internal static NodeTypeDefinition ApplyGateSettle(
-        NodeTypeDefinition parkedDef, string? reason, bool formedUnderLiveInputs, string? modulesHash) =>
+        NodeTypeDefinition parkedDef, string? reason, bool formedUnderLiveInputs, string? modulesHash,
+        bool awaitsBundle = false) =>
         parkedDef with
         {
             // 🚨 The stamp describes a compile IN FLIGHT (#3390). A terminal status means there is
@@ -5966,6 +5992,13 @@ internal static class NodeTypeCompilationHelpers
             FailedPlatformVersion = formedUnderLiveInputs
                 ? FailureStamp(LivePlatformVersion)
                 : parkedDef.FailedPlatformVersion,
+            // 🚨 #10356 — a park for a missing bundle WAITS for one, exactly as a held type does. Without
+            // the reason here the reconcile's held-type lane never asked the registry for it, and the
+            // error page outlived the bundle's arrival. A new verdict that no bundle can end clears it;
+            // re-serving the remembered one leaves it alone.
+            DeliveryHoldReason = !formedUnderLiveInputs ? parkedDef.DeliveryHoldReason
+                : awaitsBundle ? reason
+                : null,
             // A forced release that ends in a park is spent too (#2818): under RequirePrebuilt the
             // compile it asked for is refused by design and the park names that; a bundle that
             // arrives later must be adoptable again, not refused by the stale force.
@@ -6555,6 +6588,9 @@ internal static class NodeTypeCompilationHelpers
             // EMPTY when the import bookkeeping answered and explains nothing, non-empty when it
             // does. "I could not look" must never render as "an import lost nothing".
             CompilationImportRefusals = importRefusals,
+            // #10356 — a compile ran, so the failure is the code's: a reason kept while the type
+            // waited for a bundle is no longer why it does not serve.
+            DeliveryHoldReason = null,
             LastCompilationActivityPath = activityPath,
             CompiledSources = null,
             // 🚨 THE STRUCTURED HALF of the same finding — null when it could not be determined,

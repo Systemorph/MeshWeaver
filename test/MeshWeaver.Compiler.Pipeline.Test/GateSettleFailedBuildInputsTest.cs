@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Immutable;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Mesh.Services;
@@ -105,5 +106,21 @@ public class GateSettleFailedBuildInputsTest
             def, reason: null, formedUnderLiveInputs: false, modulesHash: null);
 
         settled.CompilationError.Should().Be("original failure message");
+    }
+
+    /// <summary>#10356 — only a park a bundle can end is kept waiting for one; re-serving a verdict
+    /// leaves the record's own reason alone, and a new verdict no bundle can end clears it.</summary>
+    [Fact]
+    public void OnlyAParkThatABundleCanEnd_WaitsForOne()
+    {
+        NodeTypeDefinition Settle(NodeTypeDefinition def, bool live, bool awaits) =>
+            NodeTypeCompilationHelpers.ApplyGateSettle(def, "refused", live, modulesHash: null, awaitsBundle: awaits);
+
+        var waiting = Settle(Pending(), live: true, awaits: true);
+        waiting.DeliveryHoldReason.Should().Be("refused");
+        Settle(waiting, live: false, awaits: false).DeliveryHoldReason.Should().Be("refused");
+        Settle(waiting, live: true, awaits: false).DeliveryHoldReason.Should().BeNull();
+        NodeTypeCompilationHelpers.ApplyCompileFailure(waiting, result: null, new InvalidOperationException("x"), activityPath: null)
+            .DeliveryHoldReason.Should().BeNull("a compile ran, so the failure is the code's");
     }
 }
