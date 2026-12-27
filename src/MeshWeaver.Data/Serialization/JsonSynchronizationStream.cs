@@ -917,12 +917,16 @@ public static class JsonSynchronizationStream
         // step 3) has no ShutDown phase left to run in, and an owner never told to unsubscribe
         // keeps a per-subscriber stream alive until its heartbeat lapses. Registering on the
         // stream there preserves exactly today's behaviour for that case.
+        // Resolved now: the release can run while this hub's container is closing.
+        var tombstones = hub.ServiceProvider.GetService<IAddressTombstones>();
         var release = new AnonymousDisposable(
             () =>
             {
                 // A mirror ended by a terminal DeliveryFailure has no owner to tell, and posting
-                // would re-activate the address that just failed.
-                if (!reduced.OwnerFailed)
+                // would re-activate the address that just failed. Nor has one whose owner was deleted:
+                // the subscription went with the owner, and the router would only search the store for
+                // the address and report it as not found, once per deleted node somebody had read.
+                if (!reduced.OwnerFailed && tombstones?.IsDeleted(owner.Path) != true)
                     hub.Post(new UnsubscribeRequest(reduced.StreamId), o => o.WithTarget(owner));
             });
         if (reducedHub is not null)
