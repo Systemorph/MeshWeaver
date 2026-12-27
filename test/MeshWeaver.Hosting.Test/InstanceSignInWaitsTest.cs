@@ -79,6 +79,49 @@ public class InstanceSignInWaitsTest(ITestOutputHelper output) : MonolithMeshTes
         target.Sent.Should().HaveCount(2, "one request is told to wait, one gets the token for all");
     }
 
+    /// <summary>The target counts per registration, so callers that want DIFFERENT tokens take turns too: when
+    /// the first one after a pause is told to wait again, the others have not asked.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task CallersWithDifferentScopes_TakeTurns()
+    {
+        var target = new Target(n => n <= 2 ? Pause(new RetryConditionHeaderValue(TimeSpan.FromSeconds(1))) : Issued())
+        {
+            Latency = TimeSpan.FromMilliseconds(200),
+        };
+        var signIn = SignIn(target);
+
+        var answers = await new[] { "relay", "read", "write" }
+            .Select(scope => signIn.Token(Home, [scope])).Merge().ToList()
+            .Should().Within(TestTimeouts.Convergence)
+            .Emit("every caller is served", TestContext.Current.CancellationToken);
+
+        answers.Should().HaveCount(3);
+        target.MostAtOnce.Should().Be(1, "one exchange per registration at a time");
+        target.Sent.Should().HaveCount(5, "two requests are told to wait, then each token costs one");
+    }
+
+    /// <summary>A refusal belongs to the token it was asked for: a caller that only waited for its turn asks
+    /// for its own.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ARefusalOfOneToken_DoesNotReachTheNextCaller()
+    {
+        var target = new Target(n => n == 1 ? new HttpResponseMessage(HttpStatusCode.Forbidden) : Issued())
+        {
+            Latency = TimeSpan.FromMilliseconds(200),
+        };
+        var signIn = SignIn(target);
+
+        var answers = await new[] { "relay", "read" }
+            .Select(scope => signIn.Token(Home, [scope])
+                .Catch((InvalidOperationException _) => Observable.Return("refused")))
+            .Merge().ToList()
+            .Should().Within(TestTimeouts.Convergence)
+            .Emit("both callers are answered", TestContext.Current.CancellationToken);
+
+        answers.OrderBy(a => a, StringComparer.Ordinal).Should().Equal("mw_token", "refused");
+        target.MostAtOnce.Should().Be(1);
+    }
+
     /// <summary>A pause longer than a call may wait fails as a connection problem that names the wait, and no
     /// caller of that registration sends anything until it is over, whatever scopes it asks for.</summary>
     [Theory(Timeout = 60_000)]
@@ -130,6 +173,11 @@ public class InstanceSignInWaitsTest(ITestOutputHelper output) : MonolithMeshTes
     private sealed class Target(Func<int, HttpResponseMessage> answer) : HttpMessageHandler
     {
         private int count;
+        private int open;
+        private int mostAtOnce;
+
+        /// <summary>The most requests that were unanswered at the same moment.</summary>
+        public int MostAtOnce => Volatile.Read(ref mostAtOnce);
 
         public ConcurrentQueue<DateTimeOffset> Sent { get; } = new();
 
@@ -140,7 +188,11 @@ public class InstanceSignInWaitsTest(ITestOutputHelper output) : MonolithMeshTes
         {
             Sent.Enqueue(DateTimeOffset.UtcNow);
             var response = answer(Interlocked.Increment(ref count));
+            var now = Interlocked.Increment(ref open);
+            for (var seen = MostAtOnce; now > seen; seen = MostAtOnce)
+                Interlocked.CompareExchange(ref mostAtOnce, now, seen);
             await Task.Delay(Latency, cancellationToken);
+            Interlocked.Decrement(ref open);
             return response;
         }
     }
