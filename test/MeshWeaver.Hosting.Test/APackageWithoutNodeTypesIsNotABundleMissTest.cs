@@ -61,6 +61,34 @@ public class APackageWithoutNodeTypesIsNotABundleMissTest(ITestOutputHelper outp
     {
         var ct = TestContext.Current.CancellationToken;
         await Install(module: null, ct, new PackageFile($"{Package}/Guide.md", "# Guide"));
+        await CreateNodeType(ct);
+
+        (await Adopt(ct)).Kind.Should().Be(BundleAdoptionKind.NotAdvertised);
+    }
+
+    /// <summary>A node-repo package keeps its files' paths, so the partition is the folder's name and
+    /// not the id its manifest declares. The two may differ, if only in case.</summary>
+    [Theory(Timeout = 300_000)]
+    [InlineData(true, BundleAdoptionKind.NotAdvertised)]
+    [InlineData(false, BundleAdoptionKind.NothingToAdopt)]
+    public async Task TheFolderDecidesThePartition_NotTheDeclaredId(bool holdsNodeType, BundleAdoptionKind expected)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string declaredId = "pages-only";
+        await Install(
+            new PackageManifest { Id = declaredId, Kind = PackageKind.NodeRepo, SourceFolder = Package },
+            ct,
+            new PackageFile($"{Package}/index.json",
+                $$"""{"id":"{{Package}}","name":"Pages","nodeType":"Space"}"""),
+            new PackageFile($"{Package}/Guide.md", "# Guide"));
+        if (holdsNodeType)
+            await CreateNodeType(ct);
+
+        (await Adopt(ct, declaredId)).Kind.Should().Be(expected);
+    }
+
+    private async Task CreateNodeType(CancellationToken ct)
+    {
         await Service.CreateNode(new MeshNode("Widget", Package)
             {
                 NodeType = MeshNode.NodeTypePath,
@@ -73,8 +101,6 @@ public class APackageWithoutNodeTypesIsNotABundleMissTest(ITestOutputHelper outp
             .Where(change => change.Items.Any(node => node.Path == $"{Package}/Widget"))
             .Take(1)
             .Should().Within(TestTimeouts.Convergence).Emit("the listing shows the NodeType", ct);
-
-        (await Adopt(ct)).Kind.Should().Be(BundleAdoptionKind.NotAdvertised);
     }
 
     [Fact(Timeout = 300_000)]
@@ -94,28 +120,35 @@ public class APackageWithoutNodeTypesIsNotABundleMissTest(ITestOutputHelper outp
         return await Adopt(ct);
     }
 
-    private async Task Install(string? module, CancellationToken ct, params PackageFile[] files) =>
+    private Task Install(string? module, CancellationToken ct, params PackageFile[] files) =>
+        Install(
+            new PackageManifest
+            {
+                Id = Package,
+                Kind = PackageKind.Content,
+                TargetPartition = Package,
+                SourceFolder = Package,
+                Module = module,
+            },
+            ct, files);
+
+    private async Task Install(PackageManifest manifest, CancellationToken ct, params PackageFile[] files) =>
         await PackageInstaller.Install(
                 Mesh,
-                new PackageManifest
+                manifest with
                 {
-                    Id = Package,
-                    Name = Package,
-                    Kind = PackageKind.Content,
-                    TargetPartition = Package,
-                    SourceFolder = Package,
+                    Name = manifest.Id,
                     Version = "1.0.0",
                     ReleasedVersion = "1.0.0",
-                    Module = module,
                     InstalledFiles = files.ToImmutableSortedDictionary(f => f.RelativePath, _ => "hash"),
                 },
                 files,
                 "HEAD")
             .Should().Within(TestTimeouts.CrossSilo).Emit("the package installs", ct);
 
-    private async Task<BundleAdoptionOutcome> Adopt(CancellationToken ct)
+    private async Task<BundleAdoptionOutcome> Adopt(CancellationToken ct, string package = Package)
     {
-        var adopted = await new PluginBundleClient(Mesh, "https://registry.test", "mwi_test").Adopt(Package)
+        var adopted = await new PluginBundleClient(Mesh, "https://registry.test", "mwi_test").Adopt(package)
             .Should().Within(TestTimeouts.Convergence).Emit("the adoption answers", ct);
         adopted.Should().Be(0);
         return Mesh.ServiceProvider.GetRequiredService<BundleAdoptionLedger>()

@@ -613,14 +613,14 @@ internal class RoutingGrain(
                     + "surfacing a TERMINAL DeliveryFailure (NotFound, TargetUnserved) to the sender. "
                     + "{Suppressed} earlier refusal(s) of this address since the last such line were "
                     + "logged at Debug.",
-                    releasedReason, delivery.Message?.GetType().Name ?? "(null)", delivery.Id,
+                    releasedReason, DescribeType(delivery), delivery.Id,
                     delivery.Sender, suppressed);
             else
                 logger.LogDebug(
                     "[ROUTE] {Reason} Message {MessageType} ({DeliveryId}) from {Sender} was NOT posted; "
                     + "refusal windowed (see the Warning line for this address). Surfacing a TERMINAL "
                     + "DeliveryFailure to the sender.",
-                    releasedReason, delivery.Message?.GetType().Name ?? "(null)", delivery.Id,
+                    releasedReason, DescribeType(delivery), delivery.Id,
                     delivery.Sender);
             RoutingGrainTrace.Write(
                 $"RoutingGrain.RouteMessage POD_HUB_RELEASED_REFUSED addr={addressPath} id={delivery.Id} sender={delivery.Sender}");
@@ -643,14 +643,14 @@ internal class RoutingGrain(
                 + "publish into a wedged queue grain stalls for the sender's whole budget (#2320/#2322/"
                 + "#2406). Surfacing a transient DeliveryFailure to the sender instead. {Suppressed} "
                 + "earlier refusal(s) of this address since the last such line were logged at Debug.",
-                reason, delivery.Message?.GetType().Name ?? "(null)", delivery.Id, delivery.Sender,
+                reason, DescribeType(delivery), delivery.Id, delivery.Sender,
                 suppressedSincePriorReport);
         else
             logger.LogDebug(
                 "[ROUTE] {Reason} Message {MessageType} ({DeliveryId}) from {Sender} was NOT posted; "
                 + "refusal windowed (see the Warning line for this address). Surfacing a transient "
                 + "DeliveryFailure to the sender.",
-                reason, delivery.Message?.GetType().Name ?? "(null)", delivery.Id, delivery.Sender);
+                reason, DescribeType(delivery), delivery.Id, delivery.Sender);
         RoutingGrainTrace.Write(
             $"RoutingGrain.RouteMessage POD_HUB_NOT_HERE_REFUSED addr={addressPath} id={delivery.Id} sender={delivery.Sender}");
         postFailureToSender(reason, ErrorType.ShuttingDown, true);
@@ -735,6 +735,28 @@ internal class RoutingGrain(
         $"reply {DeliveryPayloadBounds.Quote(DeliveryPayloadBounds.Preview(reply))} ({reply.Id}) from '{reply.Sender}' "
         + $"to request {(reply.Properties.TryGetValue(PostOptions.RequestId, out var id) ? id : "(none)")} of "
         + $"'{reply.Target}'. Router's refusal: {refusal}";
+
+    /// <summary>
+    /// The message's own type, quoted for a log line. A routed payload is always packaged, so its CLR
+    /// type is <see cref="RawJson"/> on every line and names nothing (#10332).
+    /// </summary>
+    /// <param name="delivery">The delivery.</param>
+    /// <returns>The payload's <c>$type</c>, as a JSON string literal.</returns>
+    internal static string DescribeType(IMessageDelivery delivery) =>
+        DeliveryPayloadBounds.Quote(DeliveryPayloadBounds.Preview(delivery));
+
+    /// <summary>
+    /// What was refused when its sender could not be told either (#10332): the message by type, read
+    /// from the envelope because a routed payload is always packaged, and what the lost refusal costs.
+    /// The envelope does not say whether the sender awaits an answer, so the sentence names both cases
+    /// instead of claiming that every such sender waits.
+    /// </summary>
+    /// <param name="delivery">The refused delivery whose refusal is undeliverable too.</param>
+    /// <returns>One log-safe sentence, without its full stop.</returns>
+    internal static string DescribeUndeliveredOriginal(IMessageDelivery delivery) =>
+        $"The refused message was {DescribeType(delivery)} to "
+        + $"'{delivery.Target}': if its sender awaits an answer, it now waits out its own request budget; "
+        + "a message sent without awaiting one leaves nobody waiting";
 
     /// <summary>
     /// Tells the ASKER of a refused reply that its answer is lost (#7842) — see
@@ -1102,7 +1124,7 @@ internal class RoutingGrain(
         logger.LogError(
             "[ROUTE] {Reason} Message {MessageType} ({DeliveryId}) from {Sender} was NOT posted; surfacing "
             + "DeliveryFailure to the sender.",
-            reason, delivery.Message?.GetType().Name ?? "(null)", delivery.Id, delivery.Sender);
+            reason, DescribeType(delivery), delivery.Id, delivery.Sender);
         RoutingGrainTrace.Write(
             $"RoutingGrain.RouteMessage CLIENT_HOSTED_NO_STREAM addr={addressPath} id={delivery.Id} sender={delivery.Sender}");
         postFailureToSender(reason, ErrorType.Failed);
@@ -1146,13 +1168,13 @@ internal class RoutingGrain(
                 + "rather than observed. Surfacing DeliveryFailure to the sender. {Suppressed} earlier "
                 + "refusal(s) of this address since the last such line were logged at Debug; further ones "
                 + "inside the window will be too, while every one is still refused and NACKed.",
-                reason, delivery.Message?.GetType().Name ?? "(null)", delivery.Id, delivery.Sender,
+                reason, DescribeType(delivery), delivery.Id, delivery.Sender,
                 suppressedSincePriorReport);
         else
             logger.LogDebug(
                 "[ROUTE] {Reason} Message {MessageType} ({DeliveryId}) from {Sender} was NOT posted; "
                 + "refusal windowed (see the Error line for this address). Surfacing DeliveryFailure to the sender.",
-                reason, delivery.Message?.GetType().Name ?? "(null)", delivery.Id, delivery.Sender);
+                reason, DescribeType(delivery), delivery.Id, delivery.Sender);
         RoutingGrainTrace.Write(
             $"RoutingGrain.RouteMessage MEMORY_STREAM_NO_SUBSCRIBER addr={addressPath} id={delivery.Id} sender={delivery.Sender}");
         postFailureToSender(reason, ErrorType.NotFound);
@@ -1539,10 +1561,10 @@ internal class RoutingGrain(
                         logger.LogError(
                             "[ROUTE] Cannot deliver the {ErrorType} DeliveryFailure for {DeliveryId} to client-hosted sender {Sender}: "
                             + "no pod-hub activation claims that address AND its stream has no live subscriber, and a "
-                            + "NACK has no NACK of its own. The sender will wait out its own request budget — the "
+                            + "NACK has no NACK of its own. {Original}. The "
                             + "original failure was: {FailureMessage}. {Suppressed} earlier undeliverable NACK(s) to "
                             + "this sender since the last such line were logged at Debug.",
-                            errorType, delivery.Id, delivery.Sender, failureMessage, suppressedNacks);
+                            errorType, delivery.Id, delivery.Sender, DescribeUndeliveredOriginal(delivery), failureMessage, suppressedNacks);
                     else
                         logger.LogDebug(
                             "[ROUTE] Cannot deliver the {ErrorType} DeliveryFailure for {DeliveryId} to client-hosted sender {Sender} "
@@ -1572,10 +1594,10 @@ internal class RoutingGrain(
                 logger.LogInformation(ex,
                     "[ROUTE] Cannot deliver the {ErrorType} DeliveryFailure for {DeliveryId} to sender {Sender}: "
                     + "this process's service container is already disposed, so no transport can be "
-                    + "constructed. The sender will wait out its own request budget — the original "
+                    + "constructed. {Original}. The original "
                     + "failure was: {FailureMessage}. {Suppressed} earlier undeliverable NACK(s) to this "
                     + "sender since the last such line were logged at Debug.",
-                    errorType, delivery.Id, delivery.Sender, failureMessage, suppressedNacks);
+                    errorType, delivery.Id, delivery.Sender, DescribeUndeliveredOriginal(delivery), failureMessage, suppressedNacks);
             else
                 logger.LogDebug(ex,
                     "[ROUTE] Cannot deliver the {ErrorType} DeliveryFailure for {DeliveryId} to sender {Sender} "
@@ -1598,11 +1620,11 @@ internal class RoutingGrain(
             if (nackLog.ShouldReport(senderPath, out var suppressedNacks))
                 logger.LogError(ex,
                     "[ROUTE] Cannot deliver the {ErrorType} DeliveryFailure for {DeliveryId} to sender {Sender}: "
-                    + "no available transport carried it (see the exception for which leg failed). The "
-                    + "sender will wait out its own request budget — the original failure was: "
+                    + "no available transport carried it (see the exception for which leg failed). "
+                    + "{Original}. The original failure was: "
                     + "{FailureMessage}. {Suppressed} earlier undeliverable NACK(s) to this sender since the "
                     + "last such line were logged at Debug. The carrier leg that failed: {Leg}.",
-                    errorType, delivery.Id, delivery.Sender, failureMessage, suppressedNacks, leg);
+                    errorType, delivery.Id, delivery.Sender, DescribeUndeliveredOriginal(delivery), failureMessage, suppressedNacks, leg);
             else
                 logger.LogDebug(ex,
                     "[ROUTE] Cannot deliver the {ErrorType} DeliveryFailure for {DeliveryId} to sender {Sender} "
