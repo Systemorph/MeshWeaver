@@ -2611,7 +2611,7 @@ public partial class MeshOperations
                     return Observable.Return(
                         $"Error: cannot edit {resolvedPath}: its content is " +
                         $"{existing.Content?.GetType().Name ?? "empty"}, not editable text. EditContent works on " +
-                        "Markdown and Code nodes; for structured content use Patch with the full 'content' object.");
+                        "Markdown and Code nodes and on the body of a Space that has one; for structured content use Patch with the full 'content' object.");
 
                 var versionBefore = existing.Version;
                 var appliedCount = 0;
@@ -2770,17 +2770,50 @@ public partial class MeshOperations
     }
 
     /// <summary>
-    /// Extracts the node's primary editable text — the Markdown body, the Code source, or a raw
-    /// string — or <c>null</c> when the content is not editable text (structured content, a
+    /// Extracts the node's primary editable text — the Markdown body, the Code source, a Space's
+    /// body, or a raw string — or <c>null</c> when the content is not editable text (structured content, a
     /// degraded <c>JsonElement</c>, empty).
     /// </summary>
     internal static string? ExtractEditableText(MeshNode node) => node.Content switch
     {
         MarkdownContent md => md.Content,
         CodeConfiguration code => code.Code,
+        Space space => space.Body,
         string s => s,
-        _ => UntypedMarkdownSource(node)?.Text
+        _ => UntypedMarkdownSource(node)?.Text ?? UntypedSpaceBody(node)?.Text
     };
+
+    /// <summary>
+    /// Reads the body of a Space whose content arrived UNTYPED. A Space's page is its
+    /// <see cref="Space.Body"/> (Systemorph/MeshWeaver#9331). Answers null for any other node type
+    /// and when no body is stored: the welcome text shown then is not the Space's own.
+    /// </summary>
+    private static (string Key, string Text, JsonObject Payload)? UntypedSpaceBody(MeshNode node)
+    {
+        if (!string.Equals(node.NodeType, SpaceNodeType.NodeType, StringComparison.OrdinalIgnoreCase))
+            return null;
+        var raw = node.Content switch
+        {
+            JsonElement { ValueKind: JsonValueKind.Object } element => element.GetRawText(),
+            JsonObject obj => obj.ToJsonString(),
+            _ => null
+        };
+        if (raw is null || JsonNode.Parse(raw) is not JsonObject payload)
+            return null;
+        // The member keeps its stored spelling, so the edit replaces it instead of adding a second one.
+        var key = payload.Select(member => member.Key)
+            .FirstOrDefault(name => string.Equals(name, nameof(Space.Body), StringComparison.OrdinalIgnoreCase));
+        return key is not null && payload[key] is JsonValue value && value.TryGetValue<string>(out var text)
+            ? (key, text, payload)
+            : null;
+    }
+
+    /// <summary>The untyped Space with its body replaced; every other member stays as it was stored.</summary>
+    private static JsonElement WithUntypedSpaceBody((string Key, string Text, JsonObject Payload) source, string text)
+    {
+        source.Payload[source.Key] = text;
+        return JsonSerializer.SerializeToElement(source.Payload);
+    }
 
     /// <summary>
     /// The keys an untyped Markdown payload has been measured to carry its text under when it lacks
@@ -2885,10 +2918,13 @@ public partial class MeshOperations
         {
             MarkdownContent md => WithRerenderedMarkdown(live, md, newFull),
             CodeConfiguration code => live with { Content = code with { Code = newFull } },
+            Space space => live with { Content = space with { Body = newFull } },
             // An untyped Markdown payload (#9331) is written back TYPED, its text under the declared
             // member — so the edit also repairs the page the portal could not display.
             _ when UntypedMarkdownSource(live) is { } untyped
                 => WithRerenderedMarkdown(live, TypeUntypedMarkdown(untyped, newFull), newFull),
+            _ when UntypedSpaceBody(live) is { } space
+                => live with { Content = WithUntypedSpaceBody(space, newFull) },
             _ => live with { Content = newFull },
         };
     }
