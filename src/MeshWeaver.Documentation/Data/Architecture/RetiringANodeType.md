@@ -101,7 +101,8 @@ has instances:
   delete failed, was therefore never asked about again and stayed for good. The record now names those paths in
   `pendingRemovals`, every later update of the package asks for them again, and a path leaves the list when its
   node is gone, is claimed by a user, or ships again and its stamp is off.
-  An update that cannot read its record leaves the listed paths listed. A type held before this
+  A claimed type is the user's: no update removes it, so it is not stamped, and a stamp from before the claim
+  comes off (#10363). An update that cannot read its record leaves the listed paths listed. A type held before this
   change is not on the list, so a leftover from then still needs the runbook below. Pinned by
   `ADroppedTypeStaysListedUntilItIsGoneTest`.
 - **A stamped type is not parked for a missing bundle.** Where the mesh may not compile it (a partition that

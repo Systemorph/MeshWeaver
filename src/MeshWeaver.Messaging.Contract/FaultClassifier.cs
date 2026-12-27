@@ -56,7 +56,8 @@ public static class FaultLayer
 
     /// <summary>The store answered and the provider itself marked the fault transient
     /// (<see cref="DbException.IsTransient"/>) — a serialization conflict, a deadlock — without it
-    /// being a connect-class fault.</summary>
+    /// being a connect-class fault; or the server cancelled a statement whose reader had not asked for
+    /// it (SQLSTATE 57014, MeshWeaver#10368).</summary>
     public const string StoreContention = nameof(StoreContention);
 
     /// <summary>The query provider stalled as a whole (every query missing its Initial bound
@@ -515,6 +516,19 @@ public static class FaultClassifier
     private static bool IsUnreachableSqlState(Exception e)
         => e is DbException { SqlState: { } sqlState } && StoreUnreachableSqlStates.Contains(sqlState);
 
+    /// <summary>
+    /// The server cancelled the statement and nobody here asked it to (MeshWeaver#10368). The driver
+    /// reports a cancellation its own command requested as an <see cref="OperationCanceledException"/>,
+    /// which decides before this frame is reached, and its own command timeout as a driver exception over
+    /// a <see cref="TimeoutException"/>. What arrives as a bare <c>57014</c> is a cancel request that
+    /// reached the session late, meant for the statement before it, or one from outside. It says nothing
+    /// about this statement. The server's own <c>statement_timeout</c> shares the SQLSTATE and is
+    /// told apart by the server's text: running that statement again would only spend the limit again.
+    /// </summary>
+    private static bool IsUnrequestedCancellation(DbException e)
+        => string.Equals(e.SqlState, "57014", StringComparison.Ordinal)
+           && e.Message.Contains("due to user request", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>The verdict of ONE frame, or null when the frame does not decide.</summary>
     private static FaultClassification? Decide(Exception e, bool isHead, TeardownContext? context)
     {
@@ -541,7 +555,7 @@ public static class FaultClassifier
             // a flagged driver over an aggregate in which one branch is a permanent defect (a socket
             // reset beside a JsonException) carries that defect, and retrying it trades a latch for
             // a loop. With an aggregate below, every branch must be a transient frame.
-            if (db.IsTransient
+            if ((db.IsTransient || IsUnrequestedCancellation(db))
                 && (!ExceptionChain.Contains<AggregateException>(db.InnerException)
                     || EveryBranchReaches(db.InnerException, IsTransientDriverCause)))
                 return Leaf(FaultKind.Transient, FaultLayer.StoreContention);

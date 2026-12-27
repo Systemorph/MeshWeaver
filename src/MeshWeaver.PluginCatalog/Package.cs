@@ -622,9 +622,10 @@ public record PackageManifest
     /// install, so a later comparison no longer sees them as dropped. Every install asks for these again,
     /// and a path leaves the set when its node is gone, is claimed by a user, or ships
     /// again and its type carries no retirement mark any more.
-    /// <c>null</c> when nothing is pending.
+    /// <c>null</c> when nothing is pending. A list, not a set: a set read from JSON compares by culture and
+    /// would merge two paths that differ only in how an accent is written (MeshWeaver#10363).
     /// </summary>
-    public ImmutableSortedSet<string>? PendingRemovals { get; init; }
+    public ImmutableList<string>? PendingRemovals { get; init; }
 
     /// <summary>
     /// Opt IN to unattended updates for this installed package: when the source repo's CI goes

@@ -4559,14 +4559,12 @@ public static class PackageInstaller
         public static RemovalOutcome Untouched { get; } = new(
             ImmutableList<string>.Empty, ImmutableSortedSet<string>.Empty, ImmutableSortedSet<string>.Empty);
 
-        /// <summary>The set to record after this install; null when nothing is pending.</summary>
-        /// <param name="recorded">The set the install record holds.</param>
-        public ImmutableSortedSet<string>? AppliedTo(ImmutableSortedSet<string>? recorded) =>
-            (recorded ?? ImmutableSortedSet<string>.Empty)
-                .Except(Settled)
-                .Union(Pending)
-                .ToImmutableSortedSet(StringComparer.Ordinal) is { Count: > 0 } pending
-                ? pending
+        /// <summary>The paths to record after this install, in ordinal order; null when nothing is pending.</summary>
+        /// <param name="recorded">The paths the install record holds.</param>
+        public ImmutableList<string>? AppliedTo(ImmutableList<string>? recorded) =>
+            (recorded ?? []).ToImmutableSortedSet(StringComparer.Ordinal).Except(Settled).Union(Pending)
+                is { Count: > 0 } pending
+                ? [.. pending]
                 : null;
     }
 
@@ -4593,7 +4591,7 @@ public static class PackageInstaller
         IEnumerable<string> dropped, IReadOnlySet<string> shipped, string packageId,
         JsonSerializerOptions options, ILogger? logger)
     {
-        var pending = record?.PendingRemovals ?? ImmutableSortedSet<string>.Empty;
+        var pending = record?.PendingRemovals ?? [];
         var candidates = dropped.Concat(pending.Where(path => !shipped.Contains(path)))
             .ToImmutableHashSet(StringComparer.Ordinal);
         var shippedAgain = pending.Where(shipped.Contains).ToImmutableSortedSet(StringComparer.Ordinal);
@@ -4671,7 +4669,13 @@ public static class PackageInstaller
                 return NodeTypeInstanceProbe.Probe(hub, readNodes, logger).SelectMany(held =>
                 {
                     var heldPaths = held.Select(h => h.NodeTypePath).ToImmutableList();
-                    NodeTypeInstanceProbe.Report(held, logger);
+                    // 🚨 A CLAIMED type is the user's from here on (#10363): no update removes it, so it is
+                    // neither owed nor marked, and a mark from before the claim comes off. It still
+                    // counts as held above, so the sources its instances need stay while there are any.
+                    var claimed = readNodes.Where(n => n.SyncBehavior != SyncBehavior.Include).ToArray();
+                    var claimedTypes = NodeTypeInstanceProbe.NodeTypePathsAmong(claimed);
+                    var retiring = held.RemoveAll(h => claimedTypes.Contains(h.NodeTypePath));
+                    NodeTypeInstanceProbe.Report(retiring, logger);
                     var keep = NodeTypeInstanceProbe.WithoutHeld(readNodes, heldPaths)
                         .Select(n => n.Path)
                         .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
@@ -4700,15 +4704,14 @@ public static class PackageInstaller
                             .Where(d => d is not null)
                             .Select(d => d!)
                             .ToImmutableList());
-                    // A claimed node is the user's from here on, so it is not owed any more.
-                    var claimed = readNodes
-                        .Where(n => keep.Contains(n.Path) && n.SyncBehavior != SyncBehavior.Include)
-                        .Select(n => n.Path);
-                    return NodeTypeInstanceProbe.Hold(hub, held, retiredBy, logger)
-                        .SelectMany(_ => deletions)
-                        .SelectMany(deleted => StillStored(
-                                persistence, candidatePaths.Except(deleted).Except(claimed), logger)
-                            .Select(pending => new RemovalOutcome(deleted, pending, candidatePaths.Except(pending))));
+                    return NodeTypeInstanceProbe.Hold(hub, retiring, retiredBy, logger)
+                        .SelectMany(_ => NodeTypeInstanceProbe.Release(hub, claimedTypes, logger))
+                        // A claimed type whose mark could not be taken off is asked for again.
+                        .Select(released => claimed.Select(n => n.Path).Except(claimedTypes.Except(released)))
+                        .SelectMany(settled => deletions.Select(deleted => (deleted, settled)))
+                        .SelectMany(t => StillStored(
+                                persistence, candidatePaths.Except(t.deleted).Except(t.settled), logger)
+                            .Select(pending => new RemovalOutcome(t.deleted, pending, candidatePaths.Except(pending))));
                 });
             });
     }
