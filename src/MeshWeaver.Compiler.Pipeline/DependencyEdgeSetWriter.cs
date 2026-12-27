@@ -1,7 +1,9 @@
 using System.Reactive;
+using System.Reactive.Concurrency;
 using System.Reactive.Linq;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
+using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -141,18 +143,24 @@ internal static class DependencyEdgeSetWriter
     /// generation — so a later local compile (a higher stamp) always wins, and an adoption the owner
     /// refused (the record names another build) writes nothing. Idempotent across boots
     /// (<see cref="DescribesSameBuild"/>). Without a storage adapter there is no record to check
-    /// against, so nothing is written.
+    /// against, so nothing is written. A transient store fault is retried beside the caller
+    /// (<see cref="WithRetries"/>); each retry reads the record again, so a build adopted or compiled
+    /// meanwhile is never overwritten.
     /// </summary>
     /// <param name="hub">The seeding hub.</param>
     /// <param name="edges">The bundle's set for the adopted bytes.</param>
     /// <param name="logger">Diagnostics.</param>
-    internal static IObservable<Unit> WriteAdopted(IMessageHub hub, DependencyEdgeSet edges, ILogger? logger)
+    /// <param name="scheduler">Schedules the gaps between retries.</param>
+    internal static IObservable<Unit> WriteAdopted(
+        IMessageHub hub, DependencyEdgeSet edges, ILogger? logger, IScheduler? scheduler = null)
     {
         var storage = hub.ServiceProvider.GetService<IStorageAdapter>();
         if (storage is null || edges.BuildMvid is not { Length: > 0 })
             return Observable.Empty<Unit>();
         var options = hub.JsonSerializerOptions;
-        return storage.Read(edges.Source, options)
+        return WithRetries(hub, edges, logger, scheduler, AdoptOnce, AdoptOnce);
+
+        IObservable<Unit> AdoptOnce() => storage.Read(edges.Source, options)
             .Take(1)
             .SelectMany(record =>
             {
@@ -165,13 +173,7 @@ internal static class DependencyEdgeSetWriter
                         + "serves {Served}", edges.Source, edges.BuildMvid, definition?.LatestAssemblyMvid ?? "no build");
                     return Observable.Empty<Unit>();
                 }
-                return Write(hub, edges with { StampVersion = record.Version }, logger);
-            })
-            .Catch<Unit, Exception>(ex =>
-            {
-                logger?.LogError(ex,
-                    "Writing the adopted dependency edges of {Source} (build {BuildMvid}) failed", edges.Source, edges.BuildMvid);
-                return Observable.Empty<Unit>();
+                return CompareAndSet(hub, storage, edges with { StampVersion = record.Version }, logger, attempt: 1);
             });
     }
 
@@ -191,26 +193,82 @@ internal static class DependencyEdgeSetWriter
     /// row version just read. A refused write means another writer landed in between; it re-reads
     /// and decides again. Without a storage adapter (a host with no persistence) it falls back to
     /// a plain <c>CreateOrUpdateNode</c>.</para>
+    ///
+    /// <para>A transient store fault is retried beside the caller (<see cref="WithRetries"/>).</para>
     /// </summary>
     /// <param name="hub">A hub that outlives the compile's own activation (the settle hub).</param>
     /// <param name="edges">The edge set to store, stamped with its build and generation.</param>
     /// <param name="logger">Diagnostics.</param>
-    internal static IObservable<Unit> Write(IMessageHub hub, DependencyEdgeSet edges, ILogger? logger)
+    /// <param name="scheduler">Schedules the gaps between retries.</param>
+    internal static IObservable<Unit> Write(
+        IMessageHub hub, DependencyEdgeSet edges, ILogger? logger, IScheduler? scheduler = null)
     {
-        var storage = hub.ServiceProvider.GetService<IStorageAdapter>();
-        var write = storage is null
-            ? WriteThroughMesh(hub, edges)
-            : Observable.Defer(() => CompareAndSet(hub, storage, edges, logger, attempt: 1));
-        return write
+        if (hub.ServiceProvider.GetService<IStorageAdapter>() is not { } storage)
+            // No conditional write here, so a late retry could put an older set over a newer one: none is made.
+            return WriteThroughMesh(hub, edges)
+                .Take(1)
+                .Catch<Unit, Exception>(ex =>
+                {
+                    LogNotWritten(logger, ex, edges);
+                    return Observable.Empty<Unit>();
+                });
+        return WithRetries(hub, edges, logger, scheduler, WriteOnce, WriteIfTheTypeStillExists);
+
+        IObservable<Unit> WriteOnce() => CompareAndSet(hub, storage, edges, logger, attempt: 1);
+
+        // A retry runs seconds after the stamp: a type deleted meanwhile must not get a new edge row.
+        IObservable<Unit> WriteIfTheTypeStillExists() => storage.Read(edges.Source, hub.JsonSerializerOptions)
+            .Take(1)
+            .SelectMany(record => record is null ? Observable.Empty<Unit>() : WriteOnce());
+    }
+
+    /// <summary>
+    /// Runs <paramref name="first"/> for the caller; after a transient store fault
+    /// (<see cref="StartupStepRetry"/>) completes the caller at once and tries <paramref name="again"/>
+    /// beside it, at growing gaps.
+    ///
+    /// <para>🚨 Beside it, never inside it: an adoption at start, and a compile's publication, wait for
+    /// this observable. Holding them for the gaps would trade a missing edge set for a slow start. The
+    /// retries are owned by the mesh until its pools drain, and are ended there. A process that stops
+    /// before a retry lands leaves what a failed write always left: no edge set for the build.</para>
+    /// </summary>
+    private static IObservable<Unit> WithRetries(
+        IMessageHub hub, DependencyEdgeSet edges, ILogger? logger, IScheduler? scheduler,
+        Func<IObservable<Unit>> first, Func<IObservable<Unit>> again)
+    {
+        var clock = scheduler ?? DefaultScheduler.Instance;
+        return Observable.Defer(first)
             .Take(1)
             .Catch<Unit, Exception>(ex =>
             {
-                logger?.LogError(ex,
-                    "Writing the dependency edges of {Source} (build {BuildMvid}) failed — the "
-                    + "dependency graph has no edge set for this build", edges.Source, edges.BuildMvid);
+                if (!StartupStepRetry.IsWorthRetry(ex, retry: 1))
+                    LogNotWritten(logger, ex, edges);
+                else
+                    hub.SubscribeOwnedUntilIoDrain(
+                        After(ex, retry: 1), nameof(DependencyEdgeSetWriter),
+                        _ => { }, last => LogNotWritten(logger, last, edges));
                 return Observable.Empty<Unit>();
             });
+
+        IObservable<Unit> After(Exception fault, int retry)
+        {
+            var gap = StartupStepRetry.Gap(retry);
+            logger?.LogWarning(fault,
+                "Writing the dependency edges of {Source} (build {BuildMvid}) met a transient store fault — "
+                + "retry {Retry} of {MaxRetries} in {Gap}", edges.Source, edges.BuildMvid, retry,
+                StartupStepRetry.MaxRetries, gap);
+            return Observable.Timer(gap, clock)
+                .SelectMany(_ => Observable.Defer(again).Take(1))
+                .Catch<Unit, Exception>(next => StartupStepRetry.IsWorthRetry(next, retry + 1)
+                    ? After(next, retry + 1)
+                    : Observable.Throw<Unit>(next));
+        }
     }
+
+    private static void LogNotWritten(ILogger? logger, Exception fault, DependencyEdgeSet edges) =>
+        logger?.LogError(fault,
+            "Writing the dependency edges of {Source} (build {BuildMvid}) failed — the "
+            + "dependency graph has no edge set for this build", edges.Source, edges.BuildMvid);
 
     private static IObservable<Unit> WriteThroughMesh(IMessageHub hub, DependencyEdgeSet edges)
     {

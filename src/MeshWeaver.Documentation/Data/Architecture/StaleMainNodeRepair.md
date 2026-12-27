@@ -233,6 +233,12 @@ every one also has its own Warning line) — `SelfTypedDeclarationRepairReportsF
 pins both fault kinds, a faulted read lane and a refused retype, and the Information-vs-Error choice itself. If you are reading a pass's outcome, read that
 summary line. A Warning on its own is not the outcome.
 
+`SelfTypedDeclarationDurableRepair` also tries again before it gives up. A lane in which a step met a
+transient store fault (`InfrastructureFault.IsTransient`) is read again on the same start, after 2, 5,
+15, 30 and 60 seconds, once every other lane is through. The summary line is written after the last
+retry and names only what still failed. A fault that is not transient is reported at once and waits for
+the next start. `AStartupRepairStepIsRetriedTest` pins the gaps, the bound and both outcomes.
+
 🚨 **Restoring `MainNode == Path` is necessary but not sufficient** for a decentral node to be
 searchable again. A second, independent defect produces the identical symptom: a query union whose
 legacy single `Query` field carries only `list[0]`, so a static node matched by the *second* query is
