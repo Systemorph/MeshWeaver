@@ -524,7 +524,7 @@ public partial class MeshQuery : IMeshQueryCore
             p => p.Query(request, Options),
             MergeSnapshots,
             string.Join(" | ", request.EffectiveQueries),
-            request.UserId)));
+            request.UserId, request.Caller)));
 
     /// <summary>
     /// 🚨 NEW unified autocomplete — the same progressive combination as <see cref="Query"/>
@@ -577,12 +577,14 @@ public partial class MeshQuery : IMeshQueryCore
     /// <param name="merge">Combines the members' latest rows into one snapshot.</param>
     /// <param name="query">The query, for the stall terminal's attribution.</param>
     /// <param name="userId">The viewer, for the stall terminal's attribution.</param>
+    /// <param name="caller">Who asked (<see cref="MeshQueryRequest.Caller"/>), for the stall terminal's warning.</param>
     private IObservable<IReadOnlyCollection<QueryResult>> CombineAnswers(
         IReadOnlyList<IMeshQueryProvider> matched,
         Func<IMeshQueryProvider, IObservable<IReadOnlyCollection<QueryResult>>> leg,
         Func<IList<IReadOnlyCollection<QueryResult>>, IReadOnlyCollection<QueryResult>> merge,
         string? query,
-        string? userId)
+        string? userId,
+        string? caller = null)
     {
         IReadOnlyCollection<QueryResult> empty = Array.Empty<QueryResult>();
         if (matched.Count == 0)
@@ -668,7 +670,7 @@ public partial class MeshQuery : IMeshQueryCore
                     reportTermination();
                     emitter.OnError(stalled);
                 });
-            });
+            }, caller);
             return new System.Reactive.Disposables.CompositeDisposable(subscription, arm, emitter);
         });
     }
@@ -995,6 +997,7 @@ public partial class MeshQuery : IMeshQueryCore
             var singleProbeLogger = Logger;
             var singleProbeQuery = request.Query;
             var singleProbeUser = request.UserId;
+            var singleProbeCaller = request.Caller;
             var singleProviderName = observables[0].Provider;
             var singleBudget = OperationOptions.QueryInitialBudget;
             return Observable.Create<QueryResultChange<T>>(observer =>
@@ -1031,7 +1034,7 @@ public partial class MeshQuery : IMeshQueryCore
                             reportTermination();
                             singleEmitter.OnError(stalled);
                         });
-                    });
+                    }, singleProbeCaller);
                 var sub = single.Subscribe(
                     change =>
                     {
@@ -1454,7 +1457,7 @@ public partial class MeshQuery : IMeshQueryCore
                         reportTermination();
                         emitter.OnError(stalled);
                     });
-                }));
+                }, request.Caller));
 
             subscriptions.Add(emitter);
             return new System.Reactive.Disposables.CompositeDisposable(subscriptions);
@@ -1574,11 +1577,13 @@ public partial class MeshQuery : IMeshQueryCore
         /// <param name="onStalled">Delivers the terminal: given the exception and the action that
         /// reports the termination, which it invokes only when it accepts the terminal. Invoked at
         /// most once, on a timer thread.</param>
+        /// <param name="caller">Who asked (<see cref="MeshQueryRequest.Caller"/>), for the warning only.</param>
         public IDisposable Arm(
             TimeSpan delay, ILogger? logger, string? query, string? userId,
             Action<TimeoutTerminal> reportTimeout,
             MeshWeaver.Mesh.Threading.IoPoolRegistry? pools,
-            Action<QueryProviderStalledException, Action> onStalled)
+            Action<QueryProviderStalledException, Action> onStalled,
+            string? caller = null)
         {
             // The attribution below names the query's SHAPE, never the value of a personal
             // predicate. This text reaches the fault's message and Query, the timeout report and
@@ -1603,13 +1608,13 @@ public partial class MeshQuery : IMeshQueryCore
                         TimeoutTerminalKinds.QueryInitial, query ?? string.Empty, stalled.Message));
                     logger?.LogWarning(stalled,
                     "Query provider(s) [{Providers}] did not emit an Initial within {Delay}s for query "
-                    + "'{Query}' (user '{UserId}') — the query is stalled on its all-providers Initial "
+                    + "'{Query}' (user '{UserId}') asked by {Caller} — the query is stalled on its all-providers Initial "
                     + "gate and has NO snapshot to answer with, so it is TERMINATED as unavailable "
                     + "(retryable) rather than left hanging with no error. ThreadPool when this terminal "
                     + "ran: {ThreadPoolPending} queued over {ThreadPoolThreads} thread(s) — {Threshold} "
                     + "or more queued means the replica was backlogged, not the provider slow. I/O pools: "
                     + "{IoPools}. Stage reached: {Stages}. Fix the cause; never bump the consumer's timeout.",
-                    missing, delay.TotalSeconds, query, userId,
+                    missing, delay.TotalSeconds, query, userId, caller ?? "an unnamed caller",
                     stalled.ThreadPoolPending, stalled.ThreadPoolThreads,
                     QueryProviderStalledException.BackloggedPendingThreshold,
                     // An instant, with no baseline: a baseline would cost every query a snapshot. A
