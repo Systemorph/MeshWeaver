@@ -1156,7 +1156,7 @@ public sealed class ModuleLandingService : IDisposable
             // whole dependency set move together, or the dependent stays on the generation the mesh runs.
             var unmet = ModuleDependencyFloor.Unmet(installed ?? [], landed)
                 .AddRange(ModuleDependencyFloor.MissingOnLine(installed ?? [], landed, BundleLine.RunningLine(null), ShippedWithImage));
-            unmet = ModuleDependencyFloor.WithPlatformWait(unmet, installed ?? [], RunningPlatformVersion());
+            unmet = ModuleDependencyFloor.WithWhatEndsIt(unmet, installed ?? [], RunningPlatformVersion());
             // #9295 — an unmet requirement holds back its package and what depends on it, and no more: the
             // unrelated part of the wave is proposed (ModuleSetPlan states the rules).
             var unreadable = ImmutableList<string>.Empty;
@@ -1194,9 +1194,14 @@ public sealed class ModuleLandingService : IDisposable
                 Environment.MachineName);
             // After the set it explains, and only from a wave that judged: an unchecked proposal knows of no hold.
             if (!judged.IsEmpty)
+            {
                 ModuleHoldStore.Write(baseDirectory,
                     ModuleHoldStore.Of(plan, installed ?? [], landed, unmet, uncleared, versionOf, DateTimeOffset.UtcNow),
                     msg => logger?.LogWarning("[ModuleSet] {Message}", msg));
+                UnmetRequirementStore.Write(baseDirectory,
+                    UnmetRequirementStore.Of(unmet, DateTimeOffset.UtcNow),
+                    msg => logger?.LogWarning("[ModuleSet] {Message}", msg));
+            }
             if (proposed is not null)
                 logger?.LogInformation(
                     "[ModuleSet] landing wave complete — the mesh's module set is now {Sequence} "
@@ -1239,7 +1244,7 @@ public sealed class ModuleLandingService : IDisposable
     ///
     /// <para>A package that lands a module is a Warning: it joins the wave that lands its dependency. A
     /// content-only package is live already with a requirement nothing here meets, so it is an Error, unless
-    /// it is KNOWN to wait for the next platform (#10142). The templates differ on purpose: instance telemetry
+    /// it is KNOWN to wait for the next platform (#10142) or the next update pass (#10374). The templates differ on purpose: instance telemetry
     /// carries the template and never the sentence, so the signature alone says which case it is.</para>
     /// </summary>
     private void ReportHolds(
@@ -1263,6 +1268,16 @@ public sealed class ModuleLandingService : IDisposable
                     "[ModuleSet] WAITING for platform {Platform} — an installed package's requirement is not met, "
                     + "and only what depends on it is held back: {Unmet}",
                     floor.AwaitedPlatform, sentence);
+            else if (floor.AwaitedUpdate is not null)
+                Say(sentence, floor.Dependent, LogLevel.Warning,
+                    "[ModuleSet] WAITING for an update pass — an installed package's requirement is not met, "
+                    + "and only what depends on it is held back: {Unmet}",
+                    sentence);
+            else if (floor.ManualPolicy is not null)
+                Say(sentence, floor.Dependent, LogLevel.Error,
+                    "[ModuleSet] an installed package's dependency has to be UPDATED BY HAND, its update policy "
+                    + "keeps it from updating by itself: {Unmet}",
+                    sentence);
             else if (floor.NeedsADependentUpdate)
                 Say(sentence, floor.Dependent, LogLevel.Error,
                     "[ModuleSet] an installed package has to be UPDATED: no later dependency build meets its "
