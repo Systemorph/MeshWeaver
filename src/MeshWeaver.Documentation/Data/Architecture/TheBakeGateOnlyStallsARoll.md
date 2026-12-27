@@ -312,6 +312,13 @@ once the store recovers and the change feed declares the gap, through `StoreReac
 service held it before. That gate stays unready after the same recovery, while a fresh sweep on the
 same mesh passes. A third case shows a non-transient fault is not re-run.
 
+**The default boot has the same re-run** ([#10368](https://github.com/Systemorph/MeshWeaver/issues/10368)).
+A boot with `PreWarm:DynamicTypes` off compiles nothing; it adopts the prebuilt bundles and reads the
+NodeType catalog once to say what they covered. That read used to run once: a passing store fault lost
+the report, and an armed gate's readiness, until the next restart. It now goes through the same
+`StoreRecoveryRerun`. The gate of an unarmed host is still left untouched. The four cases of the test
+above also run on this boot (`AnAdoptOnlyBootMeasuresAgainWhenTheStoreRecoversTest`).
+
 The host's readiness message (`NodeTypeBakeHealthCheck`, in the MeshWeaver.Plugins host) still
 ends "A restart re-runs the sweep". For a transient fault the gate's own detail, which that
 message carries, now names the re-run that is actually pending.

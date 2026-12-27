@@ -77,6 +77,13 @@ owner's verdict (a standing watch) acts on it.
   is the evidence, so a driver over `Timeout(Aggregate(socket, JsonException))` is a fault (flagged
   or not), while one over `IO(socket)` or over a cause-free timeout is a store outage. The probe charges its budget once per DISTINCT node, so a graph that
   shares one child between many aggregates is judged, not cut off.
+- **A cancellation nobody here asked for is `StoreContention`.** Npgsql reports a cancellation its own
+  command requested as `OperationCanceledException`, and its own command timeout as a driver exception
+  over a `TimeoutException`. A bare SQLSTATE `57014` with the server's text "due to user request" is
+  therefore somebody else's: a cancel request that reached the session late, or one from outside. It
+  says nothing about the statement, so the read is worth taking again (#10368). The server's own
+  `statement_timeout` has the same SQLSTATE and the text "due to statement timeout"; it stays a `Fault`,
+  because the same statement would only run into the same limit.
 - **A driver frame that decides nothing by type is still read by its text.** An unflagged
   `DbException` with no recognised SQLSTATE and no deciding cause reaches the message markers, so
   "connection refused" is the same `ByMessage` store verdict whether it arrives typed or flattened.
