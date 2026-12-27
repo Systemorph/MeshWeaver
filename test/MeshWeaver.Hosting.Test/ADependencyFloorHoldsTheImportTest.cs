@@ -4,6 +4,7 @@ using System.Collections.Immutable;
 using System.Linq;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Data;
@@ -101,6 +102,59 @@ public class ADependencyFloorHoldsTheImportTest(ITestOutputHelper output) : Mono
         await Sync.ReimportAtCommit(Space, CommitB, UserId).Timeout(TestTimeouts.CrossSilo).Await(ct);
         (await SourceTextWhen(t => t.Contains("int group"), ct)).Should().Contain("int group",
             "a satisfying dependency is loaded, so the held sources arrive");
+        (await ConfigWhenOrCurrent(c => c.LastSyncCommitSha == CommitB, ct)).LastSyncCommitSha.Should().Be(CommitB);
+    }
+
+    /// <summary>
+    /// 🚨 MeshWeaver#9390: the same rule for a dependency that ships NO module. Nothing is ever loaded for
+    /// it, so the import wrote a package requiring <c>^4.3.0</c> while the mesh held 4.2, and every load of
+    /// its types was then refused by the NodeType floor. The import now judges it at the version the
+    /// dependency's package root declares on this mesh, records that version as the condition it waits for,
+    /// and lands once the dependency has moved.
+    /// </summary>
+    [Fact(Timeout = 300_000)]
+    public async Task APackageRequiringANewerContentOnlyDependency_KeepsItsSources_UntilTheDependencyLands()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        Space = "Floor" + suffix;
+        var dependency = "Content" + suffix;
+        var requirement = $"{dependency}@^4.3.0";
+        await NodeFactory.CreateNode(new MeshNode(dependency)
+        {
+            NodeType = "Space",
+            Name = "A content-only dependency",
+            State = MeshNodeState.Active,
+            Content = JsonSerializer.SerializeToElement(new { description = "content only", version = "4.2" }),
+        }).Timeout(TestTimeouts.Convergence).Await(ct);
+        repoClient.Stage(CommitA, Tree("class WidgetView { }", requires: null, moduleVersion: "aaaaaaaaaaaaaaaa"));
+        repoClient.Stage(CommitB, Tree("class WidgetView { int group; }", requirement, moduleVersion: "bbbbbbbbbbbbbbbb"));
+
+        await Armed(ct);
+        await Sync.ReimportAtCommit(Space, CommitA, UserId).Timeout(TestTimeouts.CrossSilo).Await(ct);
+        await ConfigWhenOrCurrent(c => c.LastSyncCommitSha == CommitA, ct);
+
+        // ── commit B requires ^4.3.0, and the mesh holds 4.2 ──
+        await Sync.ReimportAtCommit(Space, CommitB, UserId).Timeout(TestTimeouts.CrossSilo).Await(ct);
+        var declined = await ConfigWhenOrCurrent(c => c.LastSyncNote?.Contains(requirement) == true, ct);
+        Output.WriteLine($"after B: commit={declined.LastSyncCommitSha} under={declined.LastAttemptDeclinedUnder} note={declined.LastSyncNote}");
+        (await SourceText(ct)).Should().NotContain("int group",
+            "the mesh holds the dependency at 4.2 and would refuse to load what this import writes");
+        declined.LastSyncCommitSha.Should().Be(CommitA);
+        declined.LastSyncNote.Should().Contain(requirement).And.Contain("4.2");
+        declined.LastAttemptDeclinedUnder.Should().EndWith($"requires {dependency}=4.2",
+            "the triggers skip this commit exactly while the dependency stays at the version it was declined under");
+
+        // ── the dependency lands: the condition moved, so a trigger attempts again, and B arrives ──
+        await Mesh.GetWorkspace().GetMeshNodeStream(dependency)
+            .Update(n => n with { Content = JsonSerializer.SerializeToElement(new { description = "content only", version = "4.3" }) })
+            .Timeout(TestTimeouts.Convergence).Await(ct);
+        await Observable.Interval(TimeSpan.FromMilliseconds(100)).StartWith(0L)
+            .Select(_ => Sync.DeclineConditionNow([declined])).Concat()
+            .Where(now => now(declined.ModuleOutcomes)?.EndsWith($"requires {dependency}=4.3") == true)
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
+        await Sync.ReimportAtCommit(Space, CommitB, UserId).Timeout(TestTimeouts.CrossSilo).Await(ct);
+        (await SourceTextWhen(t => t.Contains("int group"), ct)).Should().Contain("int group");
         (await ConfigWhenOrCurrent(c => c.LastSyncCommitSha == CommitB, ct)).LastSyncCommitSha.Should().Be(CommitB);
     }
 

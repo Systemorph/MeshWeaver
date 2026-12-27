@@ -9,7 +9,16 @@ namespace MeshWeaver.GitSync;
 /// <param name="Module">The module's entry-assembly name (<c>MeshWeaver.AI</c>).</param>
 /// <param name="Version">The version of the LOADED generation — never the newest landed one, which
 /// does not run until a restart.</param>
-public sealed record LoadedPackageModule(string Module, string Version);
+public sealed record LoadedPackageModule(string Module, string Version)
+{
+    /// <summary>
+    /// True when the package ships no module: <see cref="Version"/> is then the version its package root
+    /// declares on this mesh (<see cref="ContentPackageVersions"/>), often a two-part series, and
+    /// <see cref="Module"/> is blank. <see cref="ILoadedPackageModules"/> never answers one; the import adds
+    /// them for the requirements it is judging.
+    /// </summary>
+    public bool ContentOnly { get; init; }
+}
 
 /// <summary>
 /// 🚨 What a GitSync import consults before it writes a package's sources: package id → the module
