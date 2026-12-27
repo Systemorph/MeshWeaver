@@ -1,9 +1,11 @@
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Net.Http;
 using System.Reactive.Linq;
 using System.Text.Json;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting;
+using MeshWeaver.Hosting.Persistence.Parsers;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
@@ -757,14 +759,20 @@ public sealed class PluginBundleClient
                 .OfType<PackageManifest>()
                 .FirstOrDefault(m => string.Equals(m.Id, pluginId, StringComparison.OrdinalIgnoreCase)))
             .SelectMany(record =>
-                record is not { InstalledFiles.Count: > 0 }
-                || !string.IsNullOrWhiteSpace(record.Module)
-                || !IsPlainName(PartitionOf(record))
-                || record.InstalledFiles.Keys.Any(file => file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+            {
+                if (record is not { InstalledFiles: { Count: > 0 } files }
+                    || !string.IsNullOrWhiteSpace(record.Module)
+                    || files.Keys.Any(file => file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)))
+                    return Observable.Return(false);
+
+                var roots = InstalledRootsOf(record, files.Keys);
+                return roots.Count == 0 || !roots.All(IsPlainName)
                     ? Observable.Return(false)
-                    : Listing($"path:{PartitionOf(record)} "
-                              + $"scope:subtree nodeType:{MeshNode.NodeTypePath}")
-                        .Select(types => types is { Count: 0 }))
+                    : roots.ToObservable()
+                        .SelectMany(root => Listing($"path:{root} scope:subtree nodeType:{MeshNode.NodeTypePath}")
+                            .DefaultIfEmpty(null))
+                        .All(types => types is { Count: 0 });
+            })
             .DefaultIfEmpty(false)
             .Timeout(InstalledReadBudget)
             .Catch((Exception ex) =>
@@ -776,9 +784,21 @@ public sealed class PluginBundleClient
             });
     }
 
-    /// <summary>The partition an install record says its package lives in.</summary>
-    private static string PartitionOf(PackageManifest record) =>
-        string.IsNullOrWhiteSpace(record.TargetPartition) ? record.Id : record.TargetPartition;
+    /// <summary>
+    /// The partitions the installed files were WRITTEN to, by the installer's own mapping. Not the
+    /// record's id or target: a node-repo package keeps the paths of its files, so a manifest whose id
+    /// differs from its folder, if only in case, names a partition that holds nothing.
+    /// </summary>
+    private ImmutableHashSet<string> InstalledRootsOf(PackageManifest record, IEnumerable<string> files)
+    {
+        var parsers = new FileFormatParserRegistry(
+            _hub.JsonSerializerOptions, _hub.ServiceProvider.GetServices<IFileFormatParser>());
+        return files
+            .Select(file => PackageInstaller.InstalledNodePathOf(record, file, parsers))
+            .OfType<string>()
+            .Select(path => path.Split('/')[0])
+            .ToImmutableHashSet(StringComparer.Ordinal);
+    }
 
     /// <summary>Whether a name can stand in a query term without changing what the query selects.</summary>
     private static bool IsPlainName(string name) =>
