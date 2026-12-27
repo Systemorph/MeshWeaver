@@ -278,12 +278,12 @@ public static class NodeTypeInstanceProbe
 
     /// <summary>
     /// Takes the <see cref="NodeTypeDefinition.PendingRetirement"/> mark off the types among
-    /// <paramref name="paths"/>: their source ships them again (MeshWeaver#10356). Best-effort like
-    /// <see cref="Hold"/>, and a node that carries no mark is not written; the answer says which paths
-    /// carry none any more, so a caller can ask again for the others.
+    /// <paramref name="paths"/>: their source ships them again (MeshWeaver#10356), or a user claimed them
+    /// (MeshWeaver#10363). Best-effort like <see cref="Hold"/>, and a node that carries no mark is not
+    /// written; the answer says which paths carry none any more, so a caller can ask again for the others.
     /// </summary>
     /// <param name="hub">The hub performing the import.</param>
-    /// <param name="paths">Paths once held as dropped and shipped again; those that are no NodeType are left alone.</param>
+    /// <param name="paths">Paths that are not pending retirement any more; those that are no NodeType are left alone.</param>
     /// <param name="logger">Optional logger.</param>
     /// <returns>One value when every path was asked: the paths that carry no mark now.</returns>
     public static IObservable<IReadOnlyCollection<string>> Release(IMessageHub hub, IReadOnlyCollection<string> paths, ILogger? logger)
@@ -305,8 +305,8 @@ public static class NodeTypeInstanceProbe
                 .Catch<string, Exception>(ex =>
                 {
                     logger?.LogWarning(ex,
-                        "[NodeTypeInstanceProbe] could not take the retirement mark off '{NodeType}', which its "
-                        + "source ships again. The next update asks again.", path);
+                        "[NodeTypeInstanceProbe] could not take the retirement mark off '{NodeType}', which is "
+                        + "not pending retirement any more. The next update asks again.", path);
                     return Observable.Empty<string>();
                 }))
             .ToObservable()
