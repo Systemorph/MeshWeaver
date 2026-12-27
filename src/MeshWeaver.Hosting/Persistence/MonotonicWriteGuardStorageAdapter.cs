@@ -6,6 +6,7 @@ using System.Text.Json;
 using MeshWeaver.Data;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
+using MeshWeaver.Mesh.Threading;
 using Microsoft.Extensions.Logging;
 using MeshWeaver.Messaging;
 
@@ -119,6 +120,17 @@ internal sealed class MonotonicWriteGuardStorageAdapter(
     private readonly ConcurrentDictionary<string, long> _highWater = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// The paths whose node this process has SEEN stored: read back, or written with the store's answer in
+    /// hand. Unlike <see cref="_highWater"/> it is never claimed ahead of a write, so a create in flight is
+    /// not in it. A write of one of these paths goes down as the save of an existing node
+    /// (<see cref="StoredRowSave"/>, MeshWeaver#9684).
+    /// </summary>
+    private readonly ConcurrentDictionary<string, byte> _stored = new(StringComparer.OrdinalIgnoreCase);
+
+    // Counts removals: a read that overlapped one may carry a row that is gone, and proves nothing.
+    private long _removals;
+
+    /// <summary>
     /// 🚨 Decorators MUST forward Changes — the interface default is
     /// <c>Observable.Empty</c>, and every synced query subscribed to
     /// <c>persistence.Changes</c> would silently stop receiving notifications
@@ -131,11 +143,11 @@ internal sealed class MonotonicWriteGuardStorageAdapter(
 
     /// <inheritdoc />
     public IObservable<MeshNode?> Read(string path, JsonSerializerOptions options)
-        => inner.Read(path, options).Do(Observe);
+        => SeeingStored(() => inner.Read(path, options).Do(Observe), node => node);
 
     /// <inheritdoc />
     public IObservable<MeshNode> ReadMany(IReadOnlyCollection<string> paths, JsonSerializerOptions options)
-        => inner.ReadMany(paths, options).Do(Observe);
+        => SeeingStored(() => inner.ReadMany(paths, options).Do(Observe), node => node);
 
     /// <inheritdoc />
     public IObservable<MeshNode?> Write(MeshNode node, JsonSerializerOptions options)
@@ -387,7 +399,8 @@ internal sealed class MonotonicWriteGuardStorageAdapter(
     private IObservable<MeshNode?> WriteAndRecord(MeshNode node, JsonSerializerOptions options)
     {
         Observe(node);
-        return inner.Write(node, options)
+        var write = SeeingStored(() => inner.Write(node, options), written => written);
+        return (_stored.ContainsKey(node.Path) ? StoredRowSave.Of(write, node.Path) : write)
             .SelectMany(written => written is not null && written.Version > node.Version
                 ? ResolveConflict(node, written, options)
                 : Observable.Return(written))
@@ -406,6 +419,25 @@ internal sealed class MonotonicWriteGuardStorageAdapter(
         var version = node.Version;
         _highWater.AddOrUpdate(node.Path, version, (_, current) => Math.Max(current, version));
     }
+
+    /// <summary>
+    /// Runs <paramref name="source"/> and records the path of every node it answers with as stored, unless a
+    /// removal overlapped it. Checked again AFTER recording: a removal counts first and forgets second, so
+    /// whichever comes later takes the record back.
+    /// </summary>
+    private IObservable<T> SeeingStored<T>(Func<IObservable<T>> source, Func<T, MeshNode?> nodeOf)
+        => Observable.Defer(() =>
+        {
+            var removals = Interlocked.Read(ref _removals);
+            return source().Do(value =>
+            {
+                if (nodeOf(value)?.Path is not { Length: > 0 } path || Interlocked.Read(ref _removals) != removals)
+                    return;
+                _stored[path] = 0;
+                if (Interlocked.Read(ref _removals) != removals)
+                    _stored.TryRemove(path, out _);
+            });
+        });
 
     /// <inheritdoc />
     /// <remarks>
@@ -488,8 +520,11 @@ internal sealed class MonotonicWriteGuardStorageAdapter(
     /// </summary>
     private void Forget(string? path)
     {
-        if (!string.IsNullOrEmpty(path))
-            _highWater.TryRemove(path, out _);
+        if (string.IsNullOrEmpty(path))
+            return;
+        Interlocked.Increment(ref _removals);
+        _stored.TryRemove(path, out _);
+        _highWater.TryRemove(path, out _);
     }
 
     /// <inheritdoc />
@@ -521,7 +556,7 @@ internal sealed class MonotonicWriteGuardStorageAdapter(
     /// <inheritdoc />
     public IObservable<(MeshNode? Node, int MatchedSegments)> FindBestPrefixMatch(
         string fullPath, JsonSerializerOptions options)
-        => inner.FindBestPrefixMatch(fullPath, options);
+        => SeeingStored(() => inner.FindBestPrefixMatch(fullPath, options), match => match.Node);
 
     /// <inheritdoc />
     /// <remarks>
@@ -531,7 +566,7 @@ internal sealed class MonotonicWriteGuardStorageAdapter(
     /// </remarks>
     public IObservable<(MeshNode? Node, int MatchedSegments)> ResolvePath(
         string fullPath, JsonSerializerOptions options)
-        => inner.ResolvePath(fullPath, options);
+        => SeeingStored(() => inner.ResolvePath(fullPath, options), match => match.Node);
 
     /// <inheritdoc />
     public IObservable<IEnumerable<string>> ListPartitionSubPaths(string nodePath)

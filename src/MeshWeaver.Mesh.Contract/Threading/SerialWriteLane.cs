@@ -32,7 +32,8 @@ namespace MeshWeaver.Mesh.Threading;
 /// process lives, waiting costs time. At its stop it costs the write: one statement the database took
 /// 15 s to answer left nine other nodes' accepted states queued behind it, and they were lost. A write
 /// says which path it is for (<see cref="Run{T}(Func{CancellationToken, Task{T}}, string, bool)"/>);
-/// one that does not say, and a delete, keep their place and everything behind them keeps its own.</para>
+/// one that does not say, and a delete, keep their place and everything behind them keeps its own. A node
+/// and its descendant are unrelated in this sense only when both exist already (<see cref="StoredRowSave"/>).</para>
 /// </summary>
 public sealed class SerialWriteLane : IDisposable
 {
@@ -145,7 +146,7 @@ public sealed class SerialWriteLane : IDisposable
             // deadline passed while the write still waited here can withdraw it with a TRUE
             // "nothing was written" (MeshWeaver#7464).
             var turn = StoreWriteTurn.Current is { } ambient && ambient.TryEnterQueue() ? ambient : null;
-            var pending = new PendingWrite(isDelete, path);
+            var pending = new PendingWrite(isDelete, path, path is not null && StoredRowSave.Covers(path));
             var cancel = new CancellationTokenSource();
             Interlocked.Increment(ref _waiting);
             if (isDelete)
@@ -224,9 +225,11 @@ public sealed class SerialWriteLane : IDisposable
     /// turn (MeshWeaver#9684). For a silo's stop: what is still queued when the stop ends is lost, so one
     /// slow statement must not decide over the other nodes that share its lane.
     ///
-    /// <para><b>What keeps its order.</b> Writes of one path, and of a path and its ancestors or
-    /// descendants. A delete and a write that names no path are overtaken by nothing. Each write still
-    /// takes a slot of the budget, so a stop asks no more of the store than the budget allows.</para>
+    /// <para><b>What keeps its order.</b> Writes of one path. Writes of a path and its ancestor or
+    /// descendant, unless both save nodes that exist already (<see cref="StoredRowSave"/>): those are two
+    /// rows, and neither save needs the other. A delete and a write that names no path are overtaken by
+    /// nothing. Each write still takes a slot of the budget, so a stop asks no more of the store than the
+    /// budget allows.</para>
     /// Idempotent.
     /// </summary>
     internal void AllowOvertaking()
@@ -241,14 +244,14 @@ public sealed class SerialWriteLane : IDisposable
         var ready = new List<PendingWrite>();
         lock (_publish)
         {
-            var ahead = new List<string>();
+            var ahead = new List<PendingWrite>();
             foreach (var write in _open)
             {
-                if (write.Path is not { } path || write.IsDelete)
+                if (write.Path is null || write.IsDelete)
                     break;
-                if (!write.IsClaimed && !ahead.Exists(other => Related(other, path)) && write.Claim())
+                if (!write.IsClaimed && !ahead.Exists(other => HoldsBack(other, write)) && write.Claim())
                     ready.Add(write);
-                ahead.Add(path);
+                ahead.Add(write);
             }
         }
         // Outside the lock: a write that is refused or skipped ends inside its own subscribe.
@@ -272,10 +275,14 @@ public sealed class SerialWriteLane : IDisposable
         }
     }
 
-    private static bool Related(string a, string b)
-        => a.Length == b.Length
-            ? string.Equals(a, b, StringComparison.OrdinalIgnoreCase)
-            : a.Length < b.Length ? IsAncestor(a, b) : IsAncestor(b, a);
+    private static bool HoldsBack(PendingWrite ahead, PendingWrite write)
+    {
+        var (a, b) = (ahead.Path!, write.Path!);
+        if (a.Length == b.Length)
+            return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        return !(ahead.SavesStoredRow && write.SavesStoredRow)
+            && (a.Length < b.Length ? IsAncestor(a, b) : IsAncestor(b, a));
+    }
 
     private static bool IsAncestor(string ancestor, string path)
         => path[ancestor.Length] == '/' && path.StartsWith(ancestor, StringComparison.OrdinalIgnoreCase);
@@ -508,13 +515,16 @@ public sealed class SerialWriteLane : IDisposable
     }
 
     /// <summary>One write's single transition out of the queue — by its turn or by its caller giving up.</summary>
-    private sealed class PendingWrite(bool isDelete, string? path)
+    private sealed class PendingWrite(bool isDelete, string? path, bool savesStoredRow)
     {
         private readonly AsyncSubject<Unit> _over = new();
         private int _claimed;
 
         /// <summary>The one path it writes, or null when its caller named none.</summary>
         public string? Path { get; } = path;
+
+        /// <summary>Whether it saves a node that exists already; <c>false</c> when nobody said so.</summary>
+        public bool SavesStoredRow { get; } = savesStoredRow;
 
         /// <summary>Runs the write; cold, and subscribed only by whoever <see cref="Claim"/>ed it.</summary>
         public IObservable<Unit> Turn { get; set; } = Observable.Empty<Unit>();
