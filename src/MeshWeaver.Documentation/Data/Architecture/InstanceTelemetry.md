@@ -88,7 +88,9 @@ every instance leaves, not a second inventory.
   These are identifiers fixed in code: the instance is the name the HTTP client was registered under. A value
   is accepted only as letters, digits, `-` and `_`, starting with a letter, at most 80 long; a host, an
   address, a path, an e-mail, a GUID or a sentence stays a placeholder (`ResilienceReport`). 🚨 So never build an HTTP
-  client's name from data: a bare word passes that shape. The operation key and the result are never read.
+  client's name from data: a bare word passes that shape. And never put a dot in one: a dotted name has the
+  shape of a host and is withheld, so a report reads `-standard/{PipelineInstance}/…` and names nobody
+  (MeshWeaver#10361). The operation key and the result are never read.
   Each pipeline and strategy is a signature of its own, and a signature filed before this change goes silent
   when the instance updates, whether or not anything was fixed.
 - **A refused compile names its cause and a digest of the package, and nothing else of itself.** When the
