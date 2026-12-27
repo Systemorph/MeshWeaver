@@ -54,7 +54,7 @@ public class StoredRowSaveTest
             else
             {
                 past.Should().Equal("other");
-                lane.HeldPaths().Should().Equal(slow == "a/p" && behind == "a/P" ? ["a/p"] : new[] { slow, behind });
+                lane.HeldPaths().Should().Equal(new[] { slow, behind }.Distinct(StringComparer.OrdinalIgnoreCase));
             }
         }
         finally
