@@ -429,10 +429,21 @@ sentence. The signature alone then says which case an instance nobody can read i
 | A module is held because it requires a held package | Warning | `[ModuleSet] HOLDING BACK module … too` | the other hold ends |
 | A dependency is held for something that keeps running | Warning | `[ModuleSet] HOLDING BACK module … stays on the build that runs now` | that package moves |
 | A package without a module; the dependency's install record holds a version that meets the requirement and needs a newer platform (`HeldUpdate`) | Warning | `[ModuleSet] WAITING for platform …` | the platform roll |
+| A package without a module; the dependency updates by itself, and its install record names a version that meets the requirement: held for a platform that runs by now, held for another reason, or installed while its module has not landed yet | Warning | `[ModuleSet] WAITING for an update pass` | the next update pass that brings that version in |
+| A package without a module; the dependency is behind and its update policy is not automatic | Error | `[ModuleSet] an installed package's dependency has to be UPDATED BY HAND` | somebody updates the dependency |
 | A package without a module; the dependency is ABOVE the required range | Error | `[ModuleSet] an installed package has to be UPDATED` | an update of that package |
-| A package without a module; the dependency is behind, and no record says why | Error | `[ModuleSet] an installed package's requirement is NOT met` | unknown here: the dependency has to land |
+| A package without a module; the dependency is behind, and no record says why | Error | `[ModuleSet] an installed package's requirement is NOT met` | somebody updates the dependency (or installs what it waits for), or uninstalls the package |
 
-A platform hold that the running platform already satisfies is stale and does not count as a wait.
+**After a roll the first wave always meets holds that the new platform has just ended** (MeshWeaver#10374): the
+records still say *"needs platform ≥ X"* until the next update pass installs those versions. Such a hold no longer
+waits for a platform, but it is a wait: until 2026-12-27 it was reported as an Error on every installation that
+rolled with a package behind it. The other waits of an update pass come from the registry handing a module over
+separately from its listing, so an install record can be ahead of the module that landed.
+
+A package without a module has no `ModuleHold`, so its unmet requirement is recorded in `modules/sets/unmet.json`
+and shown by the activation report (`ModuleActivationReport.UnmetRequirements`), with since when and what ends it,
+for a wait and for a real case. A wait that lasts is visible there by its start. A row counts while the landed
+version it was judged against is still the landed one.
 
 Pinned by `AnUnmetRequirementHoldsBackOnlyWhatDependsOnItTest` (each guarantee, and all of them over generated
 package graphs), `ADependentWhoseFloorIsUnmetHoldsItselfBackNotTheWaveTest`, `AModuleSetRefusalSaysWhatEndsItTest`

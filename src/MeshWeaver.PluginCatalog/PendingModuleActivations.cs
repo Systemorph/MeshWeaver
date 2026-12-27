@@ -220,6 +220,29 @@ public sealed record ModuleActivationReport(
     /// <summary>True when the state is KNOWN and a landed build is held back.</summary>
     public bool HasHeld => !IsUndetermined && !Held.IsEmpty;
 
+    /// <summary>
+    /// The installed packages without a module whose requirement the landed modules do not meet, each with what
+    /// ends it (#10374). <see cref="Held"/> cannot name them: no module is held for them. Init-only, for the same
+    /// binary-compatibility reason as the rows above.
+    /// </summary>
+    public ImmutableList<UnmetRequirement> UnmetRequirements { get; init; } = [];
+
+    /// <summary>True when the state is KNOWN and a package without a module has an unmet requirement.</summary>
+    public bool HasUnmetRequirements => !IsUndetermined && !UnmetRequirements.IsEmpty;
+
+    /// <summary>One line naming every unmet requirement, those somebody has to act on first.</summary>
+    /// <param name="unmet">The requirements.</param>
+    /// <param name="maxNamed">How many are named before the line truncates.</param>
+    /// <returns>The sentence.</returns>
+    public static string DescribeUnmetRequirements(IReadOnlyCollection<UnmetRequirement> unmet, int maxNamed = 10)
+    {
+        ArgumentNullException.ThrowIfNull(unmet);
+        return $"{unmet.Count} package requirement(s) are not met: "
+            + string.Join("; ", unmet.OrderBy(u => u.IsWait).ThenBy(u => u.Package, StringComparer.OrdinalIgnoreCase)
+                .Take(Math.Max(1, maxNamed)).Select(u => u.Describe()))
+            + (unmet.Count > maxNamed ? $"; …(+{unmet.Count - maxNamed})" : string.Empty);
+    }
+
     /// <summary>The hold on the module the install record at <paramref name="packagePath"/> landed, or null.
     /// Blank matches nothing.</summary>
     /// <param name="packagePath">The install record's mesh path.</param>
@@ -310,6 +333,7 @@ public sealed record ModuleActivationReport(
                 : ModuleActivationStatus.Describe(Pending))
               + (HasDeferred ? "; " + DescribeDeferred(Deferred) : string.Empty)
               + (HasHeld ? "; " + DescribeHeld(Held) : string.Empty)
+              + (HasUnmetRequirements ? "; " + DescribeUnmetRequirements(UnmetRequirements) : string.Empty)
               + (HasDeclined ? "; " + DescribeDeclined(Declined) : string.Empty)
               + (HasQuarantined ? "; " + DescribeQuarantined(Quarantined) : string.Empty)
               + (HasFallbacks ? "; " + DescribeFallbacks(Fallbacks) : string.Empty)
@@ -1291,6 +1315,11 @@ public sealed class PendingModuleActivations(string moduleRoot)
                     && string.Equals(e.Directory, hold.Generation, StringComparison.Ordinal))
                 && sets.Proposed is { } set
                 && !string.Equals(set.Generations.GetValueOrDefault(hold.Name), hold.Generation, StringComparison.Ordinal))],
+            // A row counts while the version it was judged against is still the landed one.
+            UnmetRequirements = [.. UnmetRequirementStore.Read(ModuleRootPath, holdNotes.Add).Where(row =>
+                activation.Entries.Any(e => e.Enabled
+                    && string.Equals(e.Name, row.Module, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(e.Version, row.LoadedVersion, StringComparison.OrdinalIgnoreCase)))],
             EarlierMajor = EarlierMajor?.Value?.Major,
             // An entry disabled here was uninstalled on this major: not missing.
             NotCarriedOver = [.. (EarlierMajor?.Value?.Generations.Keys ?? [])
