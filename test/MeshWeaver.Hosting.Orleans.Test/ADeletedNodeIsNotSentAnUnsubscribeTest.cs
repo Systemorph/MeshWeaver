@@ -10,7 +10,6 @@ using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 using Orleans.TestingHost;
 using Xunit;
 
@@ -27,7 +26,7 @@ namespace MeshWeaver.Hosting.Orleans.Test;
 public class ADeletedNodeIsNotSentAnUnsubscribeTest(ADeletedNodeIsNotSentAnUnsubscribeTest.Fixture fixture)
     : IClassFixture<ADeletedNodeIsNotSentAnUnsubscribeTest.Fixture>
 {
-    /// <summary>The delete is silent, and a message to a node that never existed is still reported.</summary>
+    /// <summary>The delete sends nothing to the node; a message the cache's hub does send is seen.</summary>
     [Fact]
     public async Task DeletingANodeThatWasRead_SendsNothingToItsAddress()
     {
@@ -36,7 +35,7 @@ public class ADeletedNodeIsNotSentAnUnsubscribeTest(ADeletedNodeIsNotSentAnUnsub
         var hub = silo.GetRequiredService<IMessageHub>();
         var access = silo.GetRequiredService<AccessService>();
         var mesh = silo.GetRequiredService<IMeshService>();
-        var refusals = silo.GetRequiredService<Refusals>();
+        var sent = silo.GetRequiredService<SentUnsubscribes>();
         var space = $"gone-{Guid.NewGuid():N}";
         var path = $"{space}/Read";
         var neverThere = $"{space}/NeverThere";
@@ -49,19 +48,31 @@ public class ADeletedNodeIsNotSentAnUnsubscribeTest(ADeletedNodeIsNotSentAnUnsub
         await access.RunAsSystem(() => silo.GetRequiredService<IMeshNodeStreamCache>().GetStream(path, hub.JsonSerializerOptions))
             .Should().Within(TestTimeouts.Convergence).Match(node => node is not null, "the shared cache holds the node's stream", ct);
 
+        var cacheHub = hub.GetHostedHub(
+                new Address(MeshNodeCacheIdentity.HubAddressType, hub.Address.Id), HostedHubCreation.Never)
+            ?? throw new InvalidOperationException("the read above created the cache's hub");
+        // Taken out and put straight back: only to learn which hub runs the stream's release.
+        var workspace = (Workspace)cacheHub.GetWorkspace();
+        var held = workspace.DetachRemoteStreams(new Address(path), new MeshNodeReference());
+        workspace.ParkRemoteStreams(held);
+        var streamHub = held.Should().ContainSingle("the cache reads the node over one stream").Subject.Hub;
+
         await access.RunAsSystem(() => mesh.DeleteNode(path))
             .Should().Within(TestTimeouts.Convergence).Emit("the node is deleted", ct);
 
-        // CONTROL, and the barrier: sent after the delete answered, it is refused and logged like the release was.
-        hub.StreamSubscribingHub().Post(new UnsubscribeRequest("none"), o => o.WithTarget(new Address(neverThere)));
-        await refusals.Lines.Should().Within(TestTimeouts.Convergence)
-            .Match(line => line.Contains($"'{neverThere}'", StringComparison.Ordinal), "a message to a missing node is reported", ct);
+        await streamHub.DisposalCompleted
+            .Should().Within(TestTimeouts.Convergence).Emit("the cache dropped the stream, and its release has run", ct);
 
-        refusals.Seen.Should().NotContain(line => line.Contains($"'{path}'", StringComparison.Ordinal),
+        // CONTROL, and the barrier: the release posts from this same hub, so this message follows it to the router.
+        cacheHub.Post(new UnsubscribeRequest("none"), o => o.WithTarget(new Address(neverThere)));
+        await sent.Targets.Should().Within(TestTimeouts.Convergence)
+            .Match(target => target == neverThere, "the router sees what the cache's hub sends", ct);
+
+        sent.Seen.Should().NotContain(path,
             "the owner and its subscriptions went with the node, so there is nobody to unsubscribe from");
     }
 
-    /// <summary>Two silos over one store that keep the router's refusals.</summary>
+    /// <summary>Two silos over one store that record the unsubscribes their routers see.</summary>
     public class Fixture : TwoSiloCacheUpdateFixture
     {
         /// <inheritdoc />
@@ -73,45 +84,38 @@ public class ADeletedNodeIsNotSentAnUnsubscribeTest(ADeletedNodeIsNotSentAnUnsub
     {
         /// <inheritdoc />
         protected override MeshBuilder ConfigureAdditional(MeshBuilder builder) =>
-            builder.ConfigureServices(services => services
-                .AddSingleton<Refusals>()
-                .AddSingleton<ILoggerProvider>(sp => sp.GetRequiredService<Refusals>()));
+            builder
+                .ConfigureServices(services => services.AddSingleton<SentUnsubscribes>())
+                .ConfigureHub(config => config.WithRoutes(routes => routes.WithHandler(delivery =>
+                {
+                    // An earlier route handler may have packaged the message for the wire already.
+                    var isUnsubscribe = delivery.Message is UnsubscribeRequest
+                        || delivery.Message is RawJson raw
+                        && raw.Content.Contains(nameof(UnsubscribeRequest), StringComparison.Ordinal);
+                    if (isUnsubscribe && delivery.Target is { } target)
+                        routes.Hub.ServiceProvider.GetRequiredService<SentUnsubscribes>().Record(target.Path);
+                    return Observable.Return(delivery);
+                })));
     }
 
-    /// <summary>The <c>[ROUTE] NotFound</c> lines of one silo.</summary>
-    public sealed class Refusals : ILoggerProvider, ILogger
+    /// <summary>The targets of the <see cref="UnsubscribeRequest"/>s one silo's router was handed.</summary>
+    public sealed class SentUnsubscribes
     {
         private readonly ConcurrentQueue<string> seen = new();
-        private readonly ReplaySubject<string> lines = new();
+        private readonly ReplaySubject<string> targets = new();
 
-        /// <summary>Every refusal, replayed.</summary>
-        public IObservable<string> Lines => lines.AsObservable();
+        /// <summary>Every target, replayed.</summary>
+        public IObservable<string> Targets => targets.AsObservable();
 
-        /// <summary>The refusals logged so far.</summary>
+        /// <summary>The targets so far, in order.</summary>
         public string[] Seen => seen.ToArray();
 
-        /// <inheritdoc />
-        public ILogger CreateLogger(string categoryName) => this;
-
-        /// <inheritdoc />
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-
-        /// <inheritdoc />
-        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
-
-        /// <inheritdoc />
-        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
-            Func<TState, Exception?, string> formatter)
+        /// <summary>Adds one target.</summary>
+        public void Record(string target)
         {
-            var line = formatter(state, exception);
-            if (!line.StartsWith("[ROUTE] NotFound", StringComparison.Ordinal))
-                return;
-            seen.Enqueue(line);
-            lock (lines)
-                lines.OnNext(line);
+            seen.Enqueue(target);
+            lock (targets)
+                targets.OnNext(target);
         }
-
-        /// <inheritdoc />
-        public void Dispose() { }
     }
 }
