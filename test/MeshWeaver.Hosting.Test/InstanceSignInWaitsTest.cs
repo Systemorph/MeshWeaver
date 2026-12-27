@@ -60,6 +60,25 @@ public class InstanceSignInWaitsTest(ITestOutputHelper output) : MonolithMeshTes
         gap.Should().BeGreaterThan(TimeSpan.FromSeconds(1.9), "the target asked for two seconds");
     }
 
+    /// <summary>Many callers that start together, and are paused together, cost one request each time: the
+    /// end of a pause is not a new burst at the target that asked for it.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task CallersThatWaitTogether_ShareOneExchange()
+    {
+        var target = new Target(n => n == 1 ? Pause(new RetryConditionHeaderValue(TimeSpan.FromSeconds(1))) : Issued())
+        {
+            Latency = TimeSpan.FromMilliseconds(200),
+        };
+        var signIn = SignIn(target);
+
+        var answers = await Enumerable.Range(0, 20).Select(_ => signIn.Token(Home)).Merge().ToList()
+            .Should().Within(TestTimeouts.Convergence)
+            .Emit("every caller is served", TestContext.Current.CancellationToken);
+
+        answers.Should().HaveCount(20).And.OnlyContain(token => token == "mw_token");
+        target.Sent.Should().HaveCount(2, "one request is told to wait, one gets the token for all");
+    }
+
     /// <summary>A pause longer than a call may wait fails as a connection problem that names the wait, and no
     /// caller of that registration sends anything until it is over, whatever scopes it asks for.</summary>
     [Theory(Timeout = 60_000)]
@@ -114,10 +133,15 @@ public class InstanceSignInWaitsTest(ITestOutputHelper output) : MonolithMeshTes
 
         public ConcurrentQueue<DateTimeOffset> Sent { get; } = new();
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        /// <summary>How long an answer takes; long enough for other callers to arrive meanwhile.</summary>
+        public TimeSpan Latency { get; init; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Sent.Enqueue(DateTimeOffset.UtcNow);
-            return Task.FromResult(answer(Interlocked.Increment(ref count)));
+            var response = answer(Interlocked.Increment(ref count));
+            await Task.Delay(Latency, cancellationToken);
+            return response;
         }
     }
 

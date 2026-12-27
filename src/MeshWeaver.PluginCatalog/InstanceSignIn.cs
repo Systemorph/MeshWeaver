@@ -45,6 +45,9 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
     // instance, whatever scopes were asked for.
     private readonly ConcurrentDictionary<string, DateTimeOffset> pauses = new(StringComparer.Ordinal);
 
+    // The exchange under way per token.
+    private readonly ConcurrentDictionary<string, Lazy<IObservable<string?>>> running = new(StringComparer.Ordinal);
+
     /// <summary>The clock a cached token is judged by; a test replaces it.</summary>
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
@@ -72,8 +75,8 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
         });
 
     /// <summary>
-    /// The cached token, else a new one, after any pause the target asked for. The cache is read again after
-    /// a wait, so of several callers that waited together the later ones reuse what the first obtained.
+    /// The cached token, else a new one, after any pause the target asked for. Callers that waited together
+    /// share one exchange (<see cref="ExchangeOnce"/>), so the end of a pause is not a burst.
     /// </summary>
     private IObservable<string> Obtain(
         string origin, string key, IReadOnlyCollection<string> scopes, string registration, TimeSpan patience) =>
@@ -94,23 +97,50 @@ public sealed class InstanceSignIn(IMessageHub hub, RegistryTokenResolver resolv
                     : Observable.Timer(wait).SelectMany(_ =>
                         Obtain(origin, key, scopes, registration, patience - wait));
             }
-            return Exchange(origin, key, scopes).SelectMany(outcome =>
-            {
-                // Expired entries go with every exchange, so a rotated key leaves nothing behind.
-                var answered = Clock.GetUtcNow();
-                foreach (var old in tokens.Where(t => t.Value.ExpiresAt <= answered))
-                    tokens.TryRemove(old);
-                foreach (var over in pauses.Where(p => p.Value <= answered))
-                    pauses.TryRemove(over);
-                if (outcome.Answer is not { } answer)
-                {
-                    pauses[registration] = answered + outcome.Pause;
-                    return Obtain(origin, key, scopes, registration, patience);
-                }
-                tokens[cacheKey] = (answer.AccessToken, answered.AddSeconds(answer.ExpiresIn));
-                return Observable.Return(answer.AccessToken);
-            });
+            return ExchangeOnce(origin, key, scopes, registration, cacheKey).SelectMany(token => token is null
+                ? Obtain(origin, key, scopes, registration, patience)
+                : Observable.Return(token));
         });
+
+    /// <summary>
+    /// One exchange per token at a time: everybody who needs it while it runs gets its answer. Emits the
+    /// token, or null when the target asked for a pause. Both are recorded before the exchange leaves
+    /// <see cref="running"/>, and looked up again when a new one starts, so nobody asks a second time for
+    /// what was just answered.
+    /// </summary>
+    private IObservable<string?> ExchangeOnce(
+        string origin, string key, IReadOnlyCollection<string> scopes, string registration, string cacheKey) =>
+        running.GetOrAdd(cacheKey, _ => new Lazy<IObservable<string?>>(() =>
+        {
+            var exchange = Observable.Defer(() =>
+            {
+                var now = Clock.GetUtcNow();
+                if (tokens.TryGetValue(cacheKey, out var hit) && hit.ExpiresAt - now > RefreshMargin)
+                    return Observable.Return<string?>(hit.Token);
+                if (pauses.TryGetValue(registration, out var until) && until > now)
+                    return Observable.Return<string?>(null);
+                return Exchange(origin, key, scopes).Select(outcome => Record(outcome, registration, cacheKey));
+            }).Finally(() => running.TryRemove(cacheKey, out var _)).PublishLast();
+            exchange.Connect();
+            return exchange;
+        })).Value;
+
+    private string? Record(Outcome outcome, string registration, string cacheKey)
+    {
+        // Expired entries go with every exchange, so a rotated key leaves nothing behind.
+        var now = Clock.GetUtcNow();
+        foreach (var old in tokens.Where(t => t.Value.ExpiresAt <= now))
+            tokens.TryRemove(old);
+        foreach (var over in pauses.Where(p => p.Value <= now))
+            pauses.TryRemove(over);
+        if (outcome.Answer is not { } answer)
+        {
+            pauses[registration] = now + outcome.Pause;
+            return null;
+        }
+        tokens[cacheKey] = (answer.AccessToken, now.AddSeconds(answer.ExpiresIn));
+        return answer.AccessToken;
+    }
 
     /// <summary>What <c>Retry-After</c> asks for, in either of its forms; at least a second, so an
     /// answer of "0" cannot make a loop.</summary>
