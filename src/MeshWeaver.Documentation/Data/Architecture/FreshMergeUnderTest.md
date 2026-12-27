@@ -121,10 +121,12 @@ Training/Tour*. Running `affected-modules.py` over the two bases reproduces the 
 | `node-repo-gate.yml` | `plan` | `plan` (the affected closure is computed on the merged tree), every gate shard (each asserts its tree equals the plan's `candidate-tree`) |
 | `node-repo-module-pack.yml` | `select` | `select` (the build keys hash the tested tree), `build-workspace`, every `pack` and `tests` leg |
 | `node-repo-compile-check.yml` | the job itself | the job itself |
+| `node-repo-validate.yml` | the caller, with `merge-main-sha` | `validate`, only when a tip is named; without one it reads GitHub's merge ref of the push, as before |
 | MeshWeaver.Plugins `ci.yml` | `admission`, as the run is ADMITTED (a held run's dispatch re-runs it) — for the portal hosts and the two shared lanes; the lighter legs that do not wait for admission resolve at their own start | `portal-hosts-build` + `portal-hosts-test`, `modules-floor` / `test-repos` (through the lanes' `merge-main-sha`), `compile-check-unit`, `compile-check-lanes`, `tests-ratchet`, `test-drift`, `rn-app`, `e2e-static`, `memex-template` |
 
 A caller may pass `merge-main-sha` to the three lanes; empty means the lane resolves the tip itself
-in its first job. Satellites need no change: they call the lanes at `@main`.
+in its first job. The validate lane is the exception: empty means no merge at all. It runs before a caller's
+admission names the tip, so a caller whose main moved in between calls it once more with that tip. Satellites need no change: they call the lanes at `@main`.
 
 **When is "now"?** When the suites START. For a caller that opts in to `review-before-suites: true` a run is held at the
 stage gate until its review is answered and then released by `rerun-failed-jobs`; the job that
