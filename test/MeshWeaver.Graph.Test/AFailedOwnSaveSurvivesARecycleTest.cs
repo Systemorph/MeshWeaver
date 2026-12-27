@@ -92,7 +92,7 @@ public class AFailedOwnSaveSurvivesARecycleTest(ITestOutputHelper output) : Mono
     /// OWNER's own data change (the sampler route, not a patch's post-commit flush), optionally with
     /// the store armed to fail that save once, and recycles the hub.
     /// </summary>
-    private async Task<string> ChangeThenRecycle(bool failTheSave)
+    private async Task<string> ChangeThenRecycle(bool failTheSave, int failures = 1)
     {
         var ct = TestContext.Current.CancellationToken;
         var (path, before) = await LivePage(ct);
@@ -102,7 +102,7 @@ public class AFailedOwnSaveSurvivesARecycleTest(ITestOutputHelper output) : Mono
         var fault = failTheSave
             ? Injector.FailOperations(path, StorageLegs.Write,
                 p => new InvalidOperationException($"injected store failure for {p} (AFailedOwnSaveSurvivesARecycleTest)"),
-                times: 1)
+                times: failures)
             : null;
 
         // The change is the OWNER's own write — the route the persistence sampler persists (a
@@ -118,7 +118,8 @@ public class AFailedOwnSaveSurvivesARecycleTest(ITestOutputHelper output) : Mono
         {
             await fault.Arrivals.Should().Within(60.Seconds())
                 .Emit("the sampled save reached the store and was failed once", cancellationToken: ct);
-            fault.IsClosed.Should().BeFalse("a one-shot fault releases itself with its one application");
+            if (failures == 1)
+                fault.IsClosed.Should().BeFalse("a one-shot fault releases itself with its one application");
         }
         else
         {
@@ -150,6 +151,23 @@ public class AFailedOwnSaveSurvivesARecycleTest(ITestOutputHelper output) : Mono
         await Mesh.GetWorkspace().GetMeshNodeStream(path)
             .Where(n => n is not null && TextOf(n) == "v2")
             .Should().Within(60.Seconds()).Emit("the re-activated hub serves the change, not the older row",
+                cancellationToken: TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>
+    /// 🚨 #9034: the store fails the save again WHILE the hub is closing. The hub holds the only copy and
+    /// nothing follows its last flush, so one attempt there is not enough: on control, 2026-12-27, a save
+    /// failed during a replica stop and the next activation continued from the older row.
+    /// </summary>
+    [Fact(Timeout = 240000)]
+    public async Task AStoreThatFailsTheClosingHubToo_IsAskedAgain_SoTheChangeIsKept()
+    {
+        var path = await ChangeThenRecycle(failTheSave: true, failures: 5);
+
+        await DurableRowCarries(path, "v2", "a closing hub attempts its last state until the store takes it");
+        await Mesh.GetWorkspace().GetMeshNodeStream(path)
+            .Where(n => n is not null && TextOf(n) == "v2")
+            .Should().Within(60.Seconds()).Emit("the re-activated hub serves the change",
                 cancellationToken: TestContext.Current.CancellationToken);
     }
 

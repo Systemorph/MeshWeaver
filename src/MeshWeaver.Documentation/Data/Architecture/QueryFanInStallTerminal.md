@@ -114,6 +114,7 @@ few field writes, plus one small object for each row checked, let go when the fi
 | where | what it says |
 |---|---|
 | **the log line**, `Stage reached:` | opening the change feeds, reading rows, or checking access: how many checks have not answered, their node type and validator, and the KINDS of permission input without a first answer (access assignments, access policies, group memberships, account locks, …) |
+| **the log line**, `asked by` | who asked: the constant name the caller put on its request with `MeshQueryRequest.AskedBy("…")`, or `an unnamed caller`. Several callers ask the same query text, and only this tells them apart |
 | **the exception** (`QueryProviderStalledException.Stage`) | the stage only, and one sentence for "reading" and "checking" |
 
 - 🚨 **The exception reaches the caller.** "Checking a row" would tell them that a row they may not read
