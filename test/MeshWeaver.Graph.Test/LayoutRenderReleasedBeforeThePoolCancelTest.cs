@@ -47,18 +47,27 @@ namespace MeshWeaver.Graph.Test;
 /// which pool goes first; in production it was caught mid-teardown, its <c>Switch</c> already disposed.
 /// With the fix the render, and the query under it, is released before ANY pool is cancelled, so the
 /// last assertion does not depend on that order — but it was not red in the measured negative run.</para>
+///
+/// <para><b>The data FEED bound to an area (#8430).</b> A control built with <c>BindMarkdown</c> or
+/// <c>BindGrid</c> returns at once, and the host subscribes its feed beside the render, not under it. The
+/// render legs were owned and the feeds were not, so every open area with bound data was still reported:
+/// <c>FeedbackMineFeed.Rows</c>, twice in production, its chain ending in the area's <c>Replay(1)</c>.
+/// <see cref="ASiloStop_FindsNoBoundFeedStillAttached_ButStillNamesAnUnownedRead"/> pins that shape.</para>
 /// </summary>
 public class LayoutRenderReleasedBeforeThePoolCancelTest(ITestOutputHelper output) : MonolithMeshTestBase(output)
 {
     private const string PageType = "PoolCancelLayoutProbeType";
     private const string Page = "PoolCancelLayoutProbe";
     private const string Area = "Live";
+    private const string BoundArea = "Bound";
+    private const string BoundId = "bound-count";
     private const string Query = $"namespace:{TestPartition} scope:children";
 
     private static TimeSpan Budget => TestTimeouts.Convergence;
 
     // Named selectors, so the leak line can be asserted to name (or not name) each read.
     private static QueryResultChange<MeshNode> AreaViewRead(QueryResultChange<MeshNode> change) => change;
+    private static QueryResultChange<MeshNode> BoundFeedRead(QueryResultChange<MeshNode> change) => change;
     private static QueryResultChange<MeshNode> UnownedControlRead(QueryResultChange<MeshNode> change) => change;
 
     /// <inheritdoc />
@@ -70,16 +79,60 @@ public class LayoutRenderReleasedBeforeThePoolCancelTest(ITestOutputHelper outpu
         => base.ConfigureMesh(builder).AddMeshNodes(
             new MeshNode(PageType)
             {
-                HubConfiguration = config => config.AddLayout(layout => layout.WithView<MarkdownControl>(Area,
-                    (host, _) => host.Hub.ServiceProvider.GetRequiredService<IMeshService>()
-                        .Query<MeshNode>(MeshQueryRequest.FromQuery(Query))
-                        .Select(AreaViewRead)
-                        .Select(change => Controls.Markdown($"live {change.Items.Count}"))))
+                HubConfiguration = config => config.AddLayout(layout => layout
+                    .WithView<MarkdownControl>(Area,
+                        (host, _) => host.Hub.ServiceProvider.GetRequiredService<IMeshService>()
+                            .Query<MeshNode>(MeshQueryRequest.FromQuery(Query))
+                            .Select(AreaViewRead)
+                            .Select(change => Controls.Markdown($"live {change.Items.Count}")))
+                    // The control is returned at once and its data arrives through the bound feed, shared the way
+                    // the pages share one query between their controls.
+                    .WithView(BoundArea,
+                        (host, _) => host.Hub.ServiceProvider.GetRequiredService<IMeshService>()
+                            .Query<MeshNode>(MeshQueryRequest.FromQuery(Query))
+                            .Select(BoundFeedRead)
+                            .Replay(1).RefCount()
+                            .Select(change => $"bound {change.Items.Count}")
+                            .BindMarkdown(BoundId, "", _ => "failed")))
             },
             new MeshNode(Page) { NodeType = PageType });
 
+    /// <summary>The render legs of an open area, and the query its view opened under them, are released first.</summary>
+    /// <returns>The test's completion.</returns>
     [Fact]
     public async Task ASiloStop_FindsNoLiveAreaRenderStillAttached_ButStillNamesAnUnownedRead()
+    {
+        var leaks = await UnownedAtTheStop(Area, stream => stream.GetControlStream(Area)
+            .Where(c => c is MarkdownControl).Select(_ => Unit.Default));
+
+        leaks.Should().NotContain(s => s.Contains(nameof(LayoutAreaHost), StringComparison.Ordinal),
+            "a layout area's render legs are owned until the IoPool drain, so the registry released them "
+            + "before cancelling the Layout pool, although the area's hub outlives it (#7992)");
+        leaks.Should().NotContain(s => s.Contains(nameof(AreaViewRead), StringComparison.Ordinal),
+            "the query the area's view opened under its render is torn down with that render, before the "
+            + "Query pool is cancelled (#7992)");
+    }
+
+    /// <summary>The data feed bound to an open area's control is released before the pools are cancelled.</summary>
+    /// <returns>The test's completion.</returns>
+    [Fact]
+    public async Task ASiloStop_FindsNoBoundFeedStillAttached_ButStillNamesAnUnownedRead()
+    {
+        var leaks = await UnownedAtTheStop(BoundArea, stream => stream
+            .GetDataStream<string>(new JsonPointerReference(LayoutAreaReference.GetDataPointer(BoundId)))
+            .Where(text => text?.StartsWith("bound ", StringComparison.Ordinal) == true).Select(_ => Unit.Default));
+
+        leaks.Should().NotContain(s => s.Contains(nameof(BoundFeedRead), StringComparison.Ordinal),
+            "the feed bound to an area's control is owned until the IoPool drain, like the area's render legs, "
+            + "although the area's hub outlives the stop (#8430)");
+    }
+
+    /// <summary>
+    /// Opens <paramref name="area"/>, waits until <paramref name="live"/> says it is, opens an unowned control read,
+    /// stops the pools in the silo's order and returns what the registry reports as unowned.
+    /// </summary>
+    private async Task<string[]> UnownedAtTheStop(
+        string area, Func<ISynchronizationStream<JsonElement>, IObservable<Unit>> live)
     {
         var ct = TestContext.Current.CancellationToken;
         var registry = Mesh.ServiceProvider.GetRequiredService<IoPoolRegistry>();
@@ -88,8 +141,8 @@ public class LayoutRenderReleasedBeforeThePoolCancelTest(ITestOutputHelper outpu
 
         // A live area: its view is a standing mesh query, so the area's render legs stay attached.
         var stream = GetClient().GetWorkspace().GetRemoteStream<JsonElement, LayoutAreaReference>(
-            new Address(Page), new LayoutAreaReference(Area));
-        await stream.GetControlStream(Area).Where(c => c is MarkdownControl).Should().Within(Budget)
+            new Address(Page), new LayoutAreaReference(area));
+        await live(stream).Should().Within(Budget)
             .Emit("precondition: the area rendered its live view", cancellationToken: ct);
 
         // The control: the same kind of standing mesh query, owned by nobody.
@@ -128,12 +181,7 @@ public class LayoutRenderReleasedBeforeThePoolCancelTest(ITestOutputHelper outpu
             leaks.Should().Contain(s => s.Contains(nameof(UnownedControlRead), StringComparison.Ordinal),
                 "precondition: the report sees a pooled query leg nobody owns — otherwise its silence about "
                 + "the area below would prove nothing");
-            leaks.Should().NotContain(s => s.Contains(nameof(LayoutAreaHost), StringComparison.Ordinal),
-                "a layout area's render legs are owned until the IoPool drain, so the registry released them "
-                + "before cancelling the Layout pool, although the area's hub outlives it (#7992)");
-            leaks.Should().NotContain(s => s.Contains(nameof(AreaViewRead), StringComparison.Ordinal),
-                "the query the area's view opened under its render is torn down with that render, before the "
-                + "Query pool is cancelled (#7992)");
+            return leaks;
         }
         finally
         {

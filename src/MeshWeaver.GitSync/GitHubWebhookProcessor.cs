@@ -1000,9 +1000,10 @@ public sealed class GitHubWebhookProcessor
         var retired = hub.ServiceProvider.GetService<RetiredPackageSyncGate>() is { } gate
             ? gate.Classifier()
             : Observable.Return<Func<string, GitHubSyncConfig?, RetiredSyncSource?>>((_, _) => null);
-        var needsDecline = configs.Any(c => c?.LastAttemptDeclinedUnder is { Length: > 0 });
+        var candidates = configs.ToList();
+        var needsDecline = candidates.Any(c => c?.LastAttemptDeclinedUnder is { Length: > 0 });
         var decline = needsDecline && hub.ServiceProvider.GetService<GitHubSyncService>() is { } sync
-            ? sync.DeclineConditionNow().Select(f => (Func<IEnumerable<ModuleSyncOutcome>?, string?>?)f)
+            ? sync.DeclineConditionNow(candidates).Select(f => (Func<IEnumerable<ModuleSyncOutcome>?, string?>?)f)
             : Observable.Return<Func<IEnumerable<ModuleSyncOutcome>?, string?>?>(null);
         return retired.Take(1).SelectMany(r => decline.Take(1).Select(d => new FanOutGate(r, d)));
     }

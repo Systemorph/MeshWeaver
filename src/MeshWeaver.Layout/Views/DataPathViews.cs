@@ -116,7 +116,7 @@ public static class DataPathViews
                 ? host.Localize("data.noDefaultReference")
                 : host.Localize("data.streamUnavailable", localPath)));
 
-        host.RegisterForDisposal(ctx.Area, projection
+        host.RegisterForDisposal(ctx.Area, host.OwnFeed(projection
             .StartWithInline(DataViewModel.Message(host.Localize("ui.mdLoading")))
             .Subscribe(
                 view => host.UpdateData(viewId, view),
@@ -125,7 +125,7 @@ public static class DataPathViews
                     host.Hub.ServiceProvider.GetRequiredService<ILogger<DataViewState>>()
                         .LogWarning(ex, "$Data could not read {Path}", localPath ?? "(default reference)");
                     host.UpdateData(viewId, DataViewModel.Message(host.Localize("data.failed", ex.Message)));
-                }));
+                })));
     }
 
     /// <summary>The referenced data: the default data reference for a self-reference, else the

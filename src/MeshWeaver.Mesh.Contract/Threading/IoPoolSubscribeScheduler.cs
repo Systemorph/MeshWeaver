@@ -32,4 +32,8 @@ public sealed class IoPoolSubscribeScheduler(IoPoolRegistry registry) : IPooledS
         return Observable.Create<T>(observer =>
             registry.OwnUntilDrain(pooled.Subscribe(observer), ownedUntilDrainBy));
     }
+
+    /// <inheritdoc />
+    public IDisposable OwnUntilDrain(IDisposable subscription, string ownedUntilDrainBy) =>
+        registry.OwnUntilDrain(subscription, ownedUntilDrainBy);
 }
