@@ -185,7 +185,9 @@ public sealed record NodeTypeLiveRecordCensus(
                 untyped++;
                 continue;
             }
-            if (!string.IsNullOrWhiteSpace(definition.DeliveryHoldReason) && !string.IsNullOrEmpty(path))
+            // A type its package dropped (#10356) waits for no bundle: none will name it again.
+            if (!string.IsNullOrWhiteSpace(definition.DeliveryHoldReason) && !string.IsNullOrEmpty(path)
+                && string.IsNullOrEmpty(definition.PendingRetirement))
                 awaiting.Add(path);
             // Memex#668 — a build the source moved past that still has coordinates is SERVING —
             // but only if THIS replica may load it. A record keyed to another framework serves
