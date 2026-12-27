@@ -173,6 +173,41 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
         registry.Requests.Should().Be(before);
     }
 
+    /// <summary>The registry did not offer the package when this process booted, and does now (it was
+    /// rolled, or it published): the next pass adopts it. Until then the miss stands and nothing is
+    /// downloaded, however many passes run.</summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(BundleAdoptionKind.NotAdvertised)]
+    [InlineData(BundleAdoptionKind.FrameworkDeclined)]
+    public async Task APackageTheIndexDidNotOffer_IsAdopted_OnceItDoes(BundleAdoptionKind atBoot)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await Install(ct);
+        await CreateType("Links", ct);
+        registry.Bundle = BundleOf(LinksType);
+        registry.Listed = atBoot != BundleAdoptionKind.NotAdvertised;
+        registry.Framework = atBoot == BundleAdoptionKind.FrameworkDeclined
+            ? "another-framework" : PrebuiltAssemblySeeder.LiveFrameworkMvid;
+        (await Client().Adopt(Package).FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct)).Should().Be(0);
+        Ledger.Misses.Should().ContainSingle().Which.Kind.Should().Be(atBoot);
+        Census((LinksType, Build("v1")));
+        var lane = new HeldNodeTypeBundleRetry();
+
+        await Pass(lane, ct);
+        await Pass(lane, ct);
+        Ledger.Misses.Should().ContainSingle("the index still does not offer it").Which.Kind.Should().Be(atBoot);
+        registry.Downloads.Should().Be(0);
+
+        registry.Listed = true;
+        registry.Framework = PrebuiltAssemblySeeder.LiveFrameworkMvid;
+        await Pass(lane, ct);
+        Ledger.Misses.Should().BeEmpty("the index offers the package now, and its bundle was adopted");
+
+        var before = registry.Requests;
+        await Pass(lane, ct);
+        registry.Requests.Should().Be(before, "nothing is due any more");
+    }
+
     /// <summary>An earlier attempt whose bytes WERE judged does not answer for a later one whose
     /// transfer failed: the failed one is still asked again, in the same state of the records.</summary>
     [Fact(Timeout = 120_000)]
@@ -220,9 +255,10 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
         Stamp((LinksType, Build("v1")), (NeedsNewerType, null)).Should().BeNull("an unread record decides nothing");
     }
 
-    /// <summary>Which misses are asked about: partial ones, of this registry, with settled records.</summary>
+    /// <summary>Which misses are asked about: partial ones and ones the index did not offer, of this
+    /// registry, with settled records.</summary>
     [Fact]
-    public void OnlyAPartialMissOfThisRegistry_IsAskedAbout()
+    public void OnlyAMissOfThisRegistryThatCanChange_IsAskedAbout()
     {
         var partial = new BundleAdoptionOutcome(Package, BundleAdoptionKind.Adopted, RegistryUrl + "/", Adopted: 1, Offered: 2);
         var settled = new Dictionary<string, string> { [Package] = "A" };
@@ -235,7 +271,9 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
         Due(partial, settled, new("A", Judged: false)).Should().Be(1);
         Due(partial, settled, new("B", Judged: true)).Should().Be(1);
         Due(partial with { Registry = "https://other.example.com" }, settled).Should().Be(0);
-        Due(new BundleAdoptionOutcome(Package, BundleAdoptionKind.NotAdvertised, RegistryUrl), settled).Should().Be(0);
+        Due(new BundleAdoptionOutcome(Package, BundleAdoptionKind.NotAdvertised, RegistryUrl), settled, new("A", Judged: true))
+            .Should().Be(1, "the index is what changes here, not the records");
+        Due(new BundleAdoptionOutcome(Package, BundleAdoptionKind.BundleDeclined, RegistryUrl), settled).Should().Be(0);
         Due(partial with { Adopted = 2, ModulesNotServed = ["module 'X': not served"] }, settled)
             .Should().Be(0, "a module that was not served is not resolved by a NodeType record");
     }
@@ -325,6 +363,10 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
         public byte[] Bundle { get; set; } = [];
         public HttpStatusCode Status { get; set; } = HttpStatusCode.OK;
         public int Requests => Volatile.Read(ref requests);
+        private int downloads;
+        public int Downloads => Volatile.Read(ref downloads);
+        public bool Listed { get; set; } = true;
+        public string Framework { get; set; } = PrebuiltAssemblySeeder.LiveFrameworkMvid;
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -335,10 +377,10 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
                 var host = request.RequestUri?.GetLeftPart(UriPartial.Authority) ?? "";
                 var body = JsonSerializer.Serialize(new
                 {
-                    frameworkMvid = PrebuiltAssemblySeeder.LiveFrameworkMvid,
+                    frameworkMvid = Framework,
                     bundles = new[]
                     {
-                        new { plugin = Package, version = Version, url = $"{host}{PluginBundleClient.RoutePrefix}/{Package}/{Version}" },
+                        new { plugin = Listed ? Package : "OtherPkg", version = Version, url = $"{host}{PluginBundleClient.RoutePrefix}/{Package}/{Version}" },
                     },
                 }, PluginRegistryPayloads.Json);
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
@@ -348,6 +390,7 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
             }
             if (!path.Contains($"/{Package}/", StringComparison.Ordinal))
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            Interlocked.Increment(ref downloads);
             return Task.FromResult(Status == HttpStatusCode.OK
                 ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Bundle) }
                 : new HttpResponseMessage(Status));
