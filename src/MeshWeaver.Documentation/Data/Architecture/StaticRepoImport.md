@@ -305,6 +305,24 @@ The SQL migration (`Memex.Database.Migration`) is a standalone process with **no
 
 In the **distributed (Orleans/PG) portal, routing does not consult the in-memory `EmbeddedResourceStorageAdapter`** — so a partition that is only served from the embedded overlay 404s / hangs. The static-repo import is what makes built-in partitions (Doc/Agent/Model) **served from the DB** there. The monolith (in-process embedded routing) works either way, so the cutover is gated by `Features:StaticRepoSync:Partitions` (default `["Doc","Agent","Model"]` for the distributed portal; monolith leaves it empty and keeps in-memory serving).
 
+## Two replicas that declare different content
+
+Most sources mirror a commit or an assembly. A source whose content comes from the RUNNING REPLICA, its settings or the modules it loaded, says so with `IStaticRepoSource.DeclaredByReplica`. During a roll, two such replicas declare different content for one partition, and "absent from my source" is then no evidence of a removal.
+
+**What went wrong (#10332).** A roll that changed only settings gave the new replicas another model list. Each import pruned the model only the other side declared. A watcher that restores missing models answered every prune with another import, so both sides imported about ten times a second for minutes, and every prune tore down a hub that still had messages in flight.
+
+**The order.** Before it writes or prunes, the import records in `{P}/_Activity/import-declarations` what this replica declares and since when. If another **live** replica declares different content since a later moment, this one yields: outcome `SupersededByNewerReplica`, nothing written, nothing pruned.
+
+| Case | Result |
+|---|---|
+| Old and new replica side by side | The one that started last wins. What only it dropped is still removed. |
+| Deliberate rollback | The rolled-back replicas started last, so they win. No build number is compared. |
+| An old replica's process restarts during the roll | Same host, same content: it keeps its earlier moment and stays the older one. |
+| Failed roll, new replicas gone | Only a replica the cluster positively knows to be running counts, so the remaining ones declare again. |
+| No cluster (monolith, tests) | No second replica, so no order and no record. |
+
+A record that cannot be read or written never stops an import; it warns and imports without an order. A replica from before this rule does not know it, so the first roll that brings the rule in is still unordered on the old side.
+
 ## Returning to a previously imported source
 
 A source can move **B → A → B** during a rollback or a change of sealed publication. The old

@@ -834,6 +834,9 @@ public sealed class BootProgress : IDisposable
         return Unit.Default;
     }
 
+    /// <summary>When this process started, by the operating system's own answer.</summary>
+    public static DateTimeOffset CurrentProcessStart() => ProcessStart(TimeProvider.System);
+
     private static DateTimeOffset ProcessStart(TimeProvider clock)
     {
         try

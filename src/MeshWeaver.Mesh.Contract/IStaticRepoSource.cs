@@ -40,6 +40,18 @@ public interface IStaticRepoSource
     PartitionSyncMode SyncMode => PartitionSyncMode.FullReplace;
 
     /// <summary>
+    /// Whether this source's content depends on the RUNNING REPLICA — its settings or the modules it
+    /// loaded — rather than on a commit every replica reads alike. Two replicas of one deployment then
+    /// declare different content while a roll runs, and the import orders them: the replica that
+    /// started last wins, and an older one writes and prunes nothing while it is running
+    /// (MeshWeaver#10332, policy <c>declared-not-derived</c>).
+    ///
+    /// <para>Defaults to <c>false</c>. Leave it so for a source that mirrors a repository: which
+    /// replica happens to import a commit says nothing about how new the commit is.</para>
+    /// </summary>
+    bool DeclaredByReplica => false;
+
+    /// <summary>
     /// Whether the import must ASSERT this source's catalog reached the cross-schema search index
     /// (#354). After the import, <c>StaticRepoImporter.ImportAll</c> verifies each asserting
     /// partition is registered, force-re-syncs one that is not, and raises a startup-failure
