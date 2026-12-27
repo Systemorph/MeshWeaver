@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Reactive.Concurrency;
 using System.Reactive.Linq;
 using System.Reactive.Disposables;
 using System.Text.Json;
@@ -81,8 +82,11 @@ namespace MeshWeaver.Graph.Security;
 /// when nothing matches, and idempotent when something does: the healed row no longer matches the
 /// predicate, and concurrent replicas retyping the same row write the same value under the
 /// backend's version-conditional upsert (#971). Fire-and-forget and failure-tolerant like
-/// <c>InstalledPackageRepairService</c> — a repair must never delay or fail startup; a skipped
-/// pass heals on the next boot.</para>
+/// <c>InstalledPackageRepairService</c> — a repair must never delay or fail startup.</para>
+///
+/// <para><b>A step that met a transient store fault is tried again on the same start</b>
+/// (<see cref="SweepLanes"/>, #8935), beside the start and at growing gaps. Only what still fails
+/// after that, or failed for a reason a retry cannot change, waits for the next boot.</para>
 /// </summary>
 public sealed class SelfTypedDeclarationDurableRepair : IHostedService
 {
@@ -98,6 +102,9 @@ public sealed class SelfTypedDeclarationDurableRepair : IHostedService
     /// <summary>Captures the hub — held only until <see cref="StartAsync"/> consumes it.</summary>
     /// <param name="hub">Hub supplying the service provider and serializer options.</param>
     public SelfTypedDeclarationDurableRepair(IMessageHub hub) => this.hub = hub;
+
+    /// <summary>Schedules the gaps between retries (a test drives them).</summary>
+    internal IScheduler Scheduler { get; init; } = DefaultScheduler.Instance;
 
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
@@ -139,9 +146,9 @@ public sealed class SelfTypedDeclarationDurableRepair : IHostedService
         var stats = new SweepStats();
 
         // Lane 1: the path-routed read — a fossil filed under its own first segment.
-        var lanes = new List<IObservable<MeshNode?>>
+        var lanes = new List<Func<SweepStats, IObservable<MeshNode?>>>
         {
-            Sweep(storage.ReadMany(declarationPaths, options), storage, "path routing", options, stats, logger),
+            lane => Sweep(storage.ReadMany(declarationPaths, options), storage, "path routing", options, lane, logger),
         };
         // Lane 2: one read per (pinned partition, writable provider) — a fossil filed in the
         // partition its instance query is pinned to, addressed through the provider's
@@ -151,9 +158,9 @@ public sealed class SelfTypedDeclarationDurableRepair : IHostedService
             foreach (var provider in providers)
             {
                 var scoped = provider.CreateAdapterForTable(definition, definition.Table);
-                lanes.Add(Sweep(
+                lanes.Add(lane => Sweep(
                     scoped.ReadMany(paths, options), scoped,
-                    $"partition '{definition.Namespace}' via {provider.Name}", options, stats, logger));
+                    $"partition '{definition.Namespace}' via {provider.Name}", options, lane, logger));
             }
         }
 
@@ -176,9 +183,7 @@ public sealed class SelfTypedDeclarationDurableRepair : IHostedService
 
         var gate = new SingleAssignmentDisposable();
         subscription = gate;
-        gate.Disposable = lanes
-            // Sequential, not merged: a later lane must observe an earlier lane's heal.
-            .Concat()
+        gate.Disposable = SweepLanes(lanes, stats, logger, Scheduler)
             // A finished one-shot has nothing left to cancel, so it drops its own handle rather
             // than keeping the sweep's closures (storage, options, and through them the hub)
             // reachable from the host's IHostedService[] for the rest of the process.
@@ -250,6 +255,57 @@ public sealed class SelfTypedDeclarationDurableRepair : IHostedService
               + $"; + {total - Math.Min(named.Count, RenderedFailureCap)} more (each on its own Warning line)";
 
     /// <summary>
+    /// Runs every lane in turn, then runs the lanes in which a step met a TRANSIENT store fault
+    /// (<see cref="StartupStepRetry"/>) again after a growing gap, at most
+    /// <see cref="StartupStepRetry.MaxRetries"/> times.
+    ///
+    /// <para>The healthy lanes never wait for a gap: retries start only once the whole pass is through.
+    /// A retried lane READS again rather than repeating a write, so a row somebody changed during the
+    /// gap is judged as it is now. Only a lane's last run counts its reads and failures; rows it
+    /// retyped count in every run.</para>
+    /// </summary>
+    /// <param name="lanes">One factory per lane, given the counters of that run.</param>
+    /// <param name="stats">The pass's counters, which the summary line renders.</param>
+    /// <param name="logger">Diagnostics.</param>
+    /// <param name="scheduler">Schedules the gaps.</param>
+    /// <param name="retry">0 for the first pass, else the retry's number.</param>
+    internal static IObservable<MeshNode?> SweepLanes(
+        IReadOnlyCollection<Func<SweepStats, IObservable<MeshNode?>>> lanes,
+        SweepStats stats, ILogger? logger, IScheduler scheduler, int retry = 0)
+        => Observable.Defer(() =>
+        {
+            // Written and read by this one sequential chain only.
+            var again = ImmutableList<Func<SweepStats, IObservable<MeshNode?>>>.Empty;
+            return lanes
+                .Select(lane => Observable.Defer(() =>
+                {
+                    var run = new SweepStats();
+                    return lane(run).Concat(Observable.Defer(() =>
+                    {
+                        var retried = run.TransientFault is { } fault && StartupStepRetry.IsWorthRetry(fault, retry + 1);
+                        if (retried)
+                            again = again.Add(lane);
+                        stats.Add(run, retried);
+                        return Observable.Empty<MeshNode?>();
+                    }));
+                }))
+                // Sequential, not merged: a later lane must observe an earlier lane's heal.
+                .Concat()
+                .Concat(Observable.Defer(() =>
+                {
+                    if (again.IsEmpty)
+                        return Observable.Empty<MeshNode?>();
+                    var gap = StartupStepRetry.Gap(retry + 1);
+                    logger?.LogWarning(
+                        "[SelfTypedDeclarationRepair] {Count} lane(s) met a transient store fault — "
+                        + "retry {Retry} of {MaxRetries} in {Gap}", again.Count, retry + 1,
+                        StartupStepRetry.MaxRetries, gap);
+                    return Observable.Timer(gap, scheduler)
+                        .SelectMany(_ => SweepLanes(again, stats, logger, scheduler, retry + 1));
+                }));
+        });
+
+    /// <summary>
     /// One lane of the sweep: every durable row <paramref name="source"/> yields is counted,
     /// filtered with the shared collision predicate, and — when it is a fossil — retyped through
     /// <paramref name="target"/>, the adapter it was read from, so the write lands where the row
@@ -285,23 +341,23 @@ public sealed class SelfTypedDeclarationDurableRepair : IHostedService
                 })
                 // Per-row tolerance: one path that cannot be written (a read-only claimant, a
                 // backend hiccup) must not stop the remaining rows from healing. Logged, and
-                // retried on the next boot — the fossil still matches the predicate.
+                // tried again by SweepLanes or the next boot — the fossil still matches the predicate.
                 .Catch<MeshNode?, Exception>(ex =>
                 {
-                    stats.RecordFailure($"retype '{fossil.Path}' ({lane}): {ex.GetType().Name}: {ex.Message}");
+                    stats.RecordFailure($"retype '{fossil.Path}' ({lane}): {ex.GetType().Name}: {ex.Message}", ex);
                     logger?.LogWarning(ex,
                         "[SelfTypedDeclarationRepair] retyping '{Path}' ({Lane}) failed; it stays "
-                        + "self-typed and will be retried on the next start", fossil.Path, lane);
+                        + "self-typed until a later attempt succeeds", fossil.Path, lane);
                     return Observable.Return<MeshNode?>(null);
                 }))
             // Per-lane tolerance: a read that faults ends THIS lane, not the sweep. Logged, and
-            // retried on the next boot — whatever it would have found still matches the predicate.
+            // tried again by SweepLanes or the next boot — whatever it would have found still matches the predicate.
             .Catch<MeshNode?, Exception>(ex =>
             {
-                stats.RecordFailure($"read by {lane}: {ex.GetType().Name}: {ex.Message}");
+                stats.RecordFailure($"read by {lane}: {ex.GetType().Name}: {ex.Message}", ex);
                 logger?.LogWarning(ex,
                     "[SelfTypedDeclarationRepair] reading declaration rows by {Lane} failed; any "
-                    + "self-typed row there stays unhealed until the next start", lane);
+                    + "self-typed row there stays unhealed until a later attempt succeeds", lane);
                 return Observable.Empty<MeshNode?>();
             });
 
@@ -369,6 +425,7 @@ public sealed class SelfTypedDeclarationDurableRepair : IHostedService
         private int read;
         private int retyped;
         private int failureCount;
+        private Exception? transientFault;
         private ImmutableList<string> failures = ImmutableList<string>.Empty;
 
         public int Read => Volatile.Read(ref read);
@@ -386,8 +443,29 @@ public sealed class SelfTypedDeclarationDurableRepair : IHostedService
         public void CountRead() => Interlocked.Increment(ref read);
         public void CountRetyped() => Interlocked.Increment(ref retyped);
 
-        public void RecordFailure(string step)
+        /// <summary>A transient store fault one of the steps met, or null: what makes the lane worth
+        /// running again.</summary>
+        public Exception? TransientFault => Volatile.Read(ref transientFault);
+
+        /// <summary>Folds one run of a lane into the pass. A run that will be repeated contributes only
+        /// the rows it retyped: its reads and failures are the repeat's to state.</summary>
+        /// <param name="run">The run's counters.</param>
+        /// <param name="willRepeat">Whether the lane runs again.</param>
+        public void Add(SweepStats run, bool willRepeat)
         {
+            Interlocked.Add(ref retyped, run.Retyped);
+            if (willRepeat)
+                return;
+            Interlocked.Add(ref read, run.Read);
+            Interlocked.Add(ref failureCount, run.FailureCount);
+            ImmutableInterlocked.Update(ref failures,
+                list => list.AddRange(run.Failures.Take(RenderedFailureCap - list.Count)));
+        }
+
+        public void RecordFailure(string step, Exception? fault = null)
+        {
+            if (InfrastructureFault.IsTransient(fault))
+                Interlocked.CompareExchange(ref transientFault, fault, null);
             Interlocked.Increment(ref failureCount);
             ImmutableInterlocked.Update(ref failures, list => list.Count < RenderedFailureCap ? list.Add(step) : list);
         }
