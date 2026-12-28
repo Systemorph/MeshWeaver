@@ -111,7 +111,7 @@ the pack-time lint's parity oracle.
 | Lane | On an unmet floor |
 |---|---|
 | Compiled module (`ModuleUpdateDecision`, via `PluginBundleClient.AdoptModule`) | `SkipPlatformBelowFloor`. The bundle is not even downloaded, and the landed generation keeps running. The floor applies to a `Land` answer only, so it never hides a more specific skip. |
-| Source content: an update (`PackageUpdateReconciler`, `CatalogLayoutAreas.InstallOrUpdate`) | Held before any file is fetched. The installed version keeps running. The install record carries `heldUpdate` (*"held: 1.16.0 needs platform ≥ 3.0.0-ci.9494, running 3.0.0-ci.9412 — updates when the platform rolls"*), and the update applies on the first reconcile after the platform rolls. A record already at the candidate's hash is not held: re-landing what is already there replaces nothing. |
+| Source content: an update (`PackageUpdateReconciler`, `CatalogLayoutAreas.InstallOrUpdate`) | Held before any file is fetched. The installed version keeps running. The install record carries `heldUpdate` (*"held: 1.16.0 needs platform ≥ 3.0.0-ci.9494, updates when the platform rolls to it"*), and the update applies on the first reconcile after the platform rolls. A record already at the candidate's hash is not held: re-landing what is already there replaces nothing. |
 | Source content: a fresh install (`InstallOrUpdate`, `PackageInstaller.Install`) | Refused with `PackagePlatformFloorException`, which names both versions. Nothing is fetched or written. |
 | Source content: any other caller of the installer over an EXISTING record (a maintenance `RefreshModules`) | Refused the same way unless it re-installs the content already recorded (`AllowedOverExistingRecord`, 2026-10-04). Before, an existing record waved any version through. |
 | GitSync (`ModuleSyncDecision`) | That one module is declined through the same `PlatformFloor` decision. Its siblings still sync. |
@@ -153,10 +153,16 @@ running version, the version that keeps running, and what unblocks it.
   AI ticket said 1.36.9, the record 4.5.2 and the loaded module 4.5.4 (Systemorph/Memex#1312). The
   deployment report's per-module `runningVersion` uses the same reading.
 
-- **One ticket per held state.** The key is `heldUpdate`, which names the package, the version, the
-  floor and the running platform. A ticket is re-sent only when that state changes, once a day while
-  it lasts, or when the last attempt was not accepted (`heldUpdateDispatchedAt` stays unset). A
-  reconcile tick never sends one on its own.
+- **One ticket per held state.** The state is the package, the version and the floor, which is what
+  `heldUpdate` names. A ticket is re-sent only when that state changes, once a day while it lasts, or
+  when the last attempt was not accepted (`heldUpdateDispatchedAt` stays unset). A reconcile tick
+  never sends one on its own.
+- 🚨 **The note never names the running platform** (MeshWeaver#10317). An instance has one install
+  record and, while it rolls, processes on two platforms. The note used to say *"running X"*, so each
+  process read the other's note as a changed hold, wrote its own over it and sent the ticket again,
+  past the once-a-day limit, until the roll ended. The ticket and the log name the platform of the
+  process that wrote them. A note in the old wording counts as the same hold and takes the new wording
+  with its next ticket. Pinned by `TwoPlatformsAgreeOnTheFloorHoldTest`.
 - **No route is a finding.** On an instance with no control inbox, or no dispatch registered, the
   record says `heldUpdateDispatch: "NOT dispatched: …"`, naming what is missing, and the log says
   it at Warning. Nothing crashes.
