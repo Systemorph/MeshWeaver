@@ -358,6 +358,11 @@ local:    install record = cache
 absent:   "ask upstream" — never "not entitled"
 ```
 
+The listing states each package's released version (`PackageManifest.ReleasedVersion`, from its
+`manifest.lock`). The anchor needs it: a package without one is not servable. Until 2026-12-28 the
+listing of a git source left it empty, so a package the registry does not install itself was never in
+the bundle index, although its sealed build was there, and every consumer read `NotAdvertised`.
+
 `PackageEntitlementAnchor.Resolve` is the whole rule, pure, with **three** outcomes:
 
 | the binding comes from | outcome |
