@@ -96,6 +96,31 @@ public class AClosingHubsSaveIsAttemptedAgainTest
         log.Written[0].Text.Should().Contain("Lost/Doc").And.Contain("version=7").And.Contain(disposition);
     }
 
+    /// <summary>
+    /// The stop cancels the write and closes the lane; the last flush then meets the closed lane. That
+    /// refusal does not prove that the write before it was not stored.
+    /// </summary>
+    [Fact]
+    public void AClosedLaneAfterACancelledWrite_IsNotCalledALoss_UnlessTheStateIsNewer()
+    {
+        var pending = new MeshDataSourceExtensions.PendingOwnSave();
+        var cutOff = new MeshNode("Doc", "Lost") { Name = "v7", NodeType = "Markdown", Version = 7 };
+        var log = new Lines();
+        var closed = new ObjectDisposedException("lane");
+
+        pending.Track(cutOff);
+        pending.NoteFailure(cutOff, new OperationCanceledException());
+        pending.NoteFailure(cutOff, closed);
+        MeshDataSourceExtensions.ReportUnsaved(pending, "Lost/Doc", true, closed, log);
+
+        pending.Track(cutOff with { Version = 8 });
+        MeshDataSourceExtensions.ReportUnsaved(pending, "Lost/Doc", true, closed, log);
+
+        log.Written.Count.Should().Be(2);
+        log.Written[0].Text.Should().Contain("version=7").And.Contain("NOT CONFIRMED");
+        log.Written[1].Text.Should().Contain("version=8").And.Contain("NOT SAVED");
+    }
+
     private sealed class Lines : ILogger
     {
         public List<(LogLevel Level, string Text)> Written { get; } = [];

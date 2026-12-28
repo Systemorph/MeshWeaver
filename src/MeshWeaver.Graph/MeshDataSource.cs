@@ -630,6 +630,7 @@ public static class MeshDataSourceExtensions
                     TimeSpan? retryIn = null;
                     if (pending is not null)
                     {
+                        pending.NoteFailure(sampled, ex);
                         if (!sealRefused)
                         {
                             // A store fault is retried on its own, paced.
@@ -1582,6 +1583,27 @@ public static class MeshDataSourceExtensions
             return l is null || ReferenceEquals(l, Volatile.Read(ref persisted)) ? null : l;
         }
 
+        private MeshNode? unanswered;
+
+        /// <summary>
+        /// Remembers that a write of <paramref name="node"/> ended before the store answered, so the store may
+        /// hold it. It stays true whatever a later attempt meets: a closed write lane says nothing about the
+        /// write that was cut off before it.
+        /// </summary>
+        /// <param name="node">The exact tracked instance that was being written.</param>
+        /// <param name="ex">How its write ended.</param>
+        public void NoteFailure(MeshNode node, Exception ex)
+        {
+            if (ex.LeavesTheOutcomeOpen())
+                Volatile.Write(ref unanswered, node);
+        }
+
+        /// <summary>Whether the store may hold <paramref name="node"/> although no write of it was confirmed.</summary>
+        /// <param name="node">The tracked instance, or null.</param>
+        /// <returns>True when an earlier write of it was cut off (<see cref="NoteFailure"/>).</returns>
+        public bool MayBeStored(MeshNode? node)
+            => node is not null && ReferenceEquals(node, Volatile.Read(ref unanswered));
+
         public MeshNode? TakeUnsaved()
         {
             var l = latest;
@@ -2484,22 +2506,24 @@ public static class MeshDataSourceExtensions
     /// <summary>
     /// Names the state a closing hub could not save. Error when nothing attempts it any more: the change was
     /// acknowledged, and this line is its only trace. It says NOT SAVED only when that is known, and
-    /// NOT CONFIRMED when the store may have committed the write (<see cref="LeavesTheOutcomeOpen"/>). Before the last flush it is a Warning, and
-    /// a deletion's refusal is no loss at all (<see cref="SaveFailureLevel"/>).
+    /// NOT CONFIRMED when the store may have committed this write or an earlier one of the same state
+    /// (<see cref="PendingOwnSave.MayBeStored"/>). Before the last flush it is a Warning, and a deletion's
+    /// refusal is no loss at all (<see cref="SaveFailureLevel"/>).
     /// </summary>
     internal static void ReportUnsaved(
         PendingOwnSave pending, string path, bool isLastFlush, Exception ex, ILogger? logger)
     {
         var refusedByDeletion = ex is SubtreeDeletionInFlightException;
+        var state = pending.TakeUnpersisted();
         var lost = !refusedByDeletion && (isLastFlush || !ex.IsWorthAnotherAttempt());
         logger?.Log(
             refusedByDeletion ? SaveFailureLevel(ex) : lost ? LogLevel.Error : LogLevel.Warning, ex,
             "[SaveMeshNode] the closing hub of {Path} could not save version={Version}. {Disposition}",
-            path, pending.TakeUnpersisted()?.Version,
+            path, state?.Version,
             refusedByDeletion ? "The node is being deleted."
-            : lost && ex.LeavesTheOutcomeOpen()
-                ? "NOT CONFIRMED: the write was cut off before the store answered, so the store may hold this "
-                  + "version or the one before. Nothing attempts it again."
+            : lost && (ex.LeavesTheOutcomeOpen() || pending.MayBeStored(state))
+                ? "NOT CONFIRMED: a write of it was cut off before the store answered, so the store may hold "
+                  + "this version or an older one."
             : lost ? "NOT SAVED: nothing attempts it again, the store keeps the older state."
             : "Its last flush attempts it once more.");
     }
@@ -2597,7 +2621,7 @@ public static class MeshDataSourceExtensions
                 logger?.LogDebug(
                     "[SaveMeshNode] dispose-flush persisted path={Path} version={Version}",
                     saved?.Path, saved?.Version);
-            })
+            }, ex => pending.NoteFailure(tracked, ex))
             .Select(_ => System.Reactive.Unit.Default);
     }
 

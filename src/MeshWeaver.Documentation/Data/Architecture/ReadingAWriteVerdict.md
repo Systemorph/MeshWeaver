@@ -177,8 +177,8 @@ than `ClosingSaveWindow` after the first failure, because the next activation ma
 attempts are part of the flush, so a silo stop, which waits for the flush, waits for them within its own
 limits. A write that meets a closed lane, or that a deletion refuses, is not attempted again. A state that
 is given up is an Error naming path and version: `the closing hub of … could not save version=N.` It ends
-in `NOT SAVED` when the store cannot hold the state, and in `NOT CONFIRMED` when the write was cancelled or
-timed out before the store answered: it may have committed first, so read the stored version before
+in `NOT SAVED` when the store cannot hold the state, and in `NOT CONFIRMED` when any write of it was
+cancelled or timed out before the store answered: it may have committed first, so read the stored version before
 counting a loss. Pinned by `AStoreThatFailsTheClosingHubToo_IsAskedAgain_SoTheChangeIsKept` and
 `AClosingHubsSaveIsAttemptedAgainTest`.
 
