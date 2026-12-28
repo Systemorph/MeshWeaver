@@ -274,6 +274,12 @@ No settlement is promised where a stored row could not be recognised: a creation
 the confirmation of a transient node, a host without a ledger, or a record that could not be written. The
 caller is then told to read the node first. The reason stays `Unavailable` in every case.
 
+**The additional nodes of a create** (`INodePostCreationHandler.GetAdditionalNodes`: a Space's partition
+definition, a new user's default settings) are written after the node itself and never fail the create. One
+the store could not be reached for is recorded as an intent of the platform (System) before the create is
+answered, and is created when the store answers again (#10411). Any other failure of such a write is logged
+and not repeated. Evidence: `AnExtraNodeOfACreateSurvivesAStoreOutageTest`.
+
 **Not covered yet:** the update, delete and move verbs. Each needs its own decision about what
 "the same request" means. A create whose write started but whose own DEADLINE passed answers "outcome
 unknown" and records nothing.
