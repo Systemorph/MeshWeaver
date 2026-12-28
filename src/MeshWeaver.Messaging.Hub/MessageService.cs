@@ -2192,18 +2192,17 @@ public class MessageService : IMessageService
                     shouldDefer = false;
                     bypassesGate = true;
                 }
-                // The same reply after its asker has let go (MeshWeaver#10132). It is never parked
-                // either: parking cannot give it back its callback, so it would only wait, count
-                // against MaxDeferredMessages, and push out real requests once 512 of them arrived.
-                // It runs the pipeline now instead of being dropped, because a rule after the
-                // callback dispatch may still want it.
-                else if (IsLateReplyToAnObservedRequest(delivery))
+                // The same reply after its asker has let go (MeshWeaver#10132), on a hub that has no
+                // handler for it: it ends here. Parking cannot give it back its callback, so it would
+                // only wait, count against MaxDeferredMessages, and push out real requests once 512
+                // of them arrived. No handler runs, so nothing passes the gate.
+                else if (IsReplyNobodyHereCanUse(delivery))
                 {
                     logger.LogDebug(
-                        "Allowing late reply {MessageType} (ID: {MessageId}) through gates for hub {Address}: nobody awaits it any more",
+                        "Late reply {MessageType} (ID: {MessageId}) ends at the gates of hub {Address}: nobody awaits it any more and no handler takes it",
                         delivery.Message.GetType().Name, delivery.Id, Address);
-                    shouldDefer = false;
-                    bypassesGate = true;
+                    fate?.Add("LATE_REPLY_ENDED_AT_GATE", Address);
+                    return Observable.Return(delivery.Processed());
                 }
                 else
                 {
@@ -2542,20 +2541,26 @@ public class MessageService : IMessageService
     }
 
     /// <summary>
-    /// True for a reply to a request that was made with <c>hub.Observe</c>. Asked only after
-    /// <c>MessageHub.IsAwaitedResponse</c> said that no callback waits for it, so here it means the
+    /// True for a reply to a <c>hub.Observe</c> request that has nothing left to do on this hub.
+    /// Asked only after <c>MessageHub.IsAwaitedResponse</c> said that no callback waits for it, so the
     /// asker has let go: it was disposed, timed out, or belonged to an earlier activation.
     ///
     /// <para><c>Observe</c> registers its callback BEFORE it posts and stamps the request
     /// <see cref="PostOptions.AcceptsProgress"/>, and <see cref="PostOptions.ResponseFor"/> copies
     /// that stamp onto the reply. So a stamped reply without a callback can never get one. A reply
-    /// to a plain <c>Post</c> carries no stamp: a handler or a later <c>Observe(delivery)</c> may
-    /// be meant to take it, and it keeps waiting for the gate.</para>
+    /// to a plain <c>Post</c> carries no stamp and keeps waiting: a later <c>Observe(delivery)</c>
+    /// may still take it.</para>
+    ///
+    /// <para>The stamp is set by the sender, so it decides nothing alone. A message this hub is
+    /// configured to handle keeps waiting for the gate, and so does a request, whose sender is owed
+    /// an answer. What is left ends without running anything: a false stamp only loses the message
+    /// that carries it.</para>
     /// </summary>
-    private static bool IsLateReplyToAnObservedRequest(IMessageDelivery delivery)
+    private bool IsReplyNobodyHereCanUse(IMessageDelivery delivery)
         => delivery.Message is not IRequest
            && delivery.Properties.ContainsKey(PostOptions.RequestId)
-           && delivery.Properties.ContainsKey(PostOptions.AcceptsProgress);
+           && delivery.Properties.ContainsKey(PostOptions.AcceptsProgress)
+           && !hub.Configuration.MessageHandlers.Any(handler => handler.MessageType.IsInstanceOfType(delivery.Message));
 
     /// <summary>
     /// The deferred backlog counted by message type and sender address type, largest group first.

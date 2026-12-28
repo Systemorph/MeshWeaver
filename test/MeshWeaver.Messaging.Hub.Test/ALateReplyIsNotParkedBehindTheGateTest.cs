@@ -28,9 +28,12 @@ public class ALateReplyIsNotParkedBehindTheGateTest(ITestOutputHelper output) : 
     private const int Cap = 512;
 
     /// <summary>Asked by the starting hub; answered only on <see cref="AnswerAll"/>.</summary>
-    private record Question(int N) : IRequest<Reply>;
+    private record Question(int N, bool ForAHandler = false) : IRequest<Reply>;
 
     private record Reply(int N);
+
+    /// <summary>A reply the starting hub has a handler for.</summary>
+    private record HandledReply(int N) : Reply(N);
 
     /// <summary>Tells the other hub to answer every question it holds, then to send <see cref="Plain"/>.</summary>
     private record AnswerAll;
@@ -47,9 +50,9 @@ public class ALateReplyIsNotParkedBehindTheGateTest(ITestOutputHelper output) : 
 
     protected override MessageHubConfiguration ConfigureHost(MessageHubConfiguration configuration)
         => configuration
-            .WithTypes(typeof(Question), typeof(Reply), typeof(AnswerAll), typeof(Plain), typeof(Ask), typeof(Answer))
+            .WithTypes(typeof(Question), typeof(Reply), typeof(HandledReply), typeof(AnswerAll), typeof(Plain), typeof(Ask), typeof(Answer))
             .WithInitializationGate(Gate, _ => false)
-            .WithHandler<Reply>((_, delivery) =>
+            .WithHandler<HandledReply>((_, delivery) =>
             {
                 handledReplies.OnNext(delivery.Message.N);
                 return delivery.Processed();
@@ -66,7 +69,7 @@ public class ALateReplyIsNotParkedBehindTheGateTest(ITestOutputHelper output) : 
         // Touched only by this hub's own turns, which run one at a time.
         var held = ImmutableList<IMessageDelivery<Question>>.Empty;
         return configuration
-            .WithTypes(typeof(Question), typeof(Reply), typeof(AnswerAll), typeof(Plain), typeof(Ask), typeof(Answer))
+            .WithTypes(typeof(Question), typeof(Reply), typeof(HandledReply), typeof(AnswerAll), typeof(Plain), typeof(Ask), typeof(Answer))
             .WithHandler<Question>((_, delivery) =>
             {
                 held = held.Add(delivery);
@@ -75,7 +78,8 @@ public class ALateReplyIsNotParkedBehindTheGateTest(ITestOutputHelper output) : 
             .WithHandler<AnswerAll>((hub, delivery) =>
             {
                 foreach (var question in held)
-                    hub.Post(new Reply(question.Message.N), o => o.ResponseFor(question));
+                    hub.Post(question.Message.ForAHandler ? new HandledReply(question.Message.N) : new Reply(question.Message.N),
+                        o => o.ResponseFor(question));
                 hub.Post(new Plain(), o => o.WithTarget(delivery.Sender));
                 return delivery.Processed();
             });
@@ -130,16 +134,21 @@ public class ALateReplyIsNotParkedBehindTheGateTest(ITestOutputHelper output) : 
     }
 
     /// <summary>
-    /// The other side of the rule. A request sent with a plain <c>Post</c> never registered a
-    /// callback, so its reply is ordinary traffic for a handler and still waits for the gate.
+    /// The other side of the rule: a reply that still has something to do waits for the gate. That is
+    /// one the hub has a handler for, whether its asker let go or never registered a callback.
     /// </summary>
-    [Fact]
-    public async Task AReplyToAPlainPost_StillWaitsForTheGate()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AReplyWithAHandler_StillWaitsForTheGate(bool askedWithObserve)
     {
         var ct = TestContext.Current.CancellationToken;
         var host = GetHost();
         var client = GetClient();
-        host.Post(new Question(7), o => o.WithTarget(client.Address));
+        if (askedWithObserve)
+            host.Observe<Reply>(new Question(7, true), o => o.WithTarget(client.Address)).Subscribe(_ => { }).Dispose();
+        else
+            host.Post(new Question(7, true), o => o.WithTarget(client.Address));
         host.Post(new AnswerAll(), o => o.WithTarget(client.Address));
 
         await WaitForDepth(host, 2);
@@ -148,5 +157,21 @@ public class ALateReplyIsNotParkedBehindTheGateTest(ITestOutputHelper output) : 
         host.OpenGate(Gate).Should().BeTrue();
         await handledReplies.Where(n => n == 7).Should().Within(TestTimeouts.Quick)
             .Emit("the handler sees the reply once the gate is open", ct);
+    }
+
+    /// <summary>
+    /// A reply to a plain <c>Post</c> waits even without a handler: whoever posted may still start to
+    /// observe the request.
+    /// </summary>
+    [Fact]
+    public async Task AReplyToAPlainPost_StillWaitsForTheGate()
+    {
+        var host = GetHost();
+        var client = GetClient();
+        host.Post(new Question(7), o => o.WithTarget(client.Address));
+        host.Post(new AnswerAll(), o => o.WithTarget(client.Address));
+
+        await WaitForDepth(host, 2);
+        DeferredDepth(host).Should().Be(2, "the reply and the plain message both wait for the gate");
     }
 }
