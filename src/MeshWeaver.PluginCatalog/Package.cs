@@ -738,7 +738,7 @@ public record PackageManifest
     /// 🚨 Why the newest version the source serves is NOT installed here — set on the INSTALL
     /// RECORD when that candidate's declared <see cref="MinMeshVersion"/> is above the running
     /// platform (policy <c>package-min-mesh-version</c>, <see cref="PackagePlatformFloorGate"/>):
-    /// <c>"held: {candidate} needs platform ≥ X, running Y — updates when the platform rolls"</c>.
+    /// <c>"held: {candidate} needs platform ≥ X, updates when the platform rolls to it"</c>.
     /// The installed version keeps running. Diagnostic copy for the record page and the log, not a
     /// UI string. Null when nothing is held — every successful install re-stamps the record from the
     /// candidate manifest and clears it.
@@ -759,7 +759,7 @@ public record PackageManifest
     /// <summary>
     /// When the blocking ticket for the CURRENT <see cref="HeldUpdate"/> was last ACCEPTED by the
     /// control inbox — the de-duplication key: a ticket is sent once per held state
-    /// (package, version, floor, running) and re-sent only when that state changes, after
+    /// (package, version, floor) and re-sent only when that state changes, after
     /// <see cref="PackagePlatformFloorGate.RedispatchInterval"/>, or when the last attempt was not
     /// accepted (null). Never set by a failed attempt.
     /// </summary>
@@ -768,8 +768,8 @@ public record PackageManifest
 
     /// <summary>
     /// When the CURRENT hold began — stamped the first time <see cref="HeldUpdate"/> is set and kept
-    /// while it stays set, whatever the sentence says (it names the running platform, so it changes
-    /// on every roll while the package stays held). Cleared with the hold. The fleet version view's
+    /// while it stays set, whatever the sentence says (a newer version can be held in place of the one
+    /// before). Cleared with the hold. The fleet version view's
     /// "held since" and the "not in prod for too long" rule read it (maintainer, 2026-10-04: a hold
     /// on the control instance went unseen from 09-18 until a manual refresh on 10-03).
     /// </summary>
