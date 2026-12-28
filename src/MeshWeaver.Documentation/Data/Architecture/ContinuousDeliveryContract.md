@@ -521,16 +521,16 @@ most of its coverage. The job must **conclude**, not decline to conclude.
 verdict time, and answers with a third verdict:
 
 ```bash
-gh api "repos/$REPO/actions/runs?head_sha=$SHA&per_page=50" \
-  --jq "[.workflow_runs[] | select(.name == \"$WORKFLOW_NAME\" and .id != $RUN_ID
-                                   and (.status == \"in_progress\" or .status == \"queued\"))]
-        | sort_by(.id) | .[0] // empty
-        | \"\(.id) \(.status) \(.run_started_at) \(.html_url)\""
+python3 .github/scripts/cd-live-publisher.py --sha "$SHA" --run-id "$RUN_ID" --line "$LINE"   # its `live=` answer
 ```
+
+The first version asked `actions/runs?head_sha=$SHA`. That question could not see most publishers; see
+[The CD Ledger Records a Failure](../CdLedgerRecordsFailures) → *The question that could not see the
+publisher*.
 
 | finding | verdict |
 |---|---|
-| a run of this workflow is `queued`/`in_progress` on this exact commit | **incomplete because a publication is in flight** — green, naming the run, its status and its start |
+| a run of this workflow publishes this commit, or a later state containing it, or waits on it | **incomplete because a publication is in flight** — green, naming the run, its status and its start |
 | no such run | **incomplete and nobody is fixing it** — the original red, now carrying the negative finding that makes it a measurement |
 | the probe could not be answered | **red, fail-closed** — an unanswered probe is never reassurance |
 
@@ -540,15 +540,14 @@ Four properties are load-bearing, and each closes a way this could have become a
   been shorter and would have repeated the defect one level along — the gate's reading is *also* a
   snapshot, taken before any leg ran. The probe is the freshest reading available at the moment the
   claim is made, and the claim is exactly as narrow as the reading.
-- **It is self-limiting without a timer.** No sleep, no retry, no widened window. Suppression lasts
-  precisely as long as a run is *observably live*, and a run cannot be live indefinitely: every job
-  in this repo carries a literal `timeout-minutes` ≤ 45, so GitHub itself terminates a hung
-  publication, after which the next hourly tick finds nothing in flight and reds. **The bound is
-  GitHub's, enforced by GitHub** — never a number written here to make a red go away.
-- **`.id != $RUN_ID` excludes this run and nothing else.** Dropping it is the catastrophic edit:
+- **It is self-limiting.** No sleep, no retry. Suppression lasts only while a run is *observably* on
+  the commit, and never more than two hours after that run's gate started (or, while it waits, after it
+  was created). The next hourly tick after that finds nothing in flight and reds.
+- **This run is excluded, and nothing else is.** Dropping that is the catastrophic edit:
   every reconcile would find *itself* "in flight" and the alarm would be silenced forever, with a
-  green tick — strictly worse than the false red. `gate`'s #3376 probe looks only at **older** runs
-  because it must break a tie between two runs that would otherwise both defer; this step decides
+  green tick — strictly worse than the false red. `gate` stands down for a run that
+  **publishes**, and among undecided runs only for an **older** one, because it must break a tie between
+  two runs that would otherwise both defer; this step decides
   nothing and acts on nothing, so **any** live run on the commit — older or newer, push lane or
   reconcile lane — is a fact that falsifies "nobody is publishing it".
 - **The probe sits inside one branch.** Every other verdict (red main, empty gate output, cancelled

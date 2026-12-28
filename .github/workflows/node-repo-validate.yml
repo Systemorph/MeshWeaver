@@ -87,6 +87,16 @@ on:
         required: false
         type: boolean
         default: false
+      merge-main-sha:
+        description: >-
+          Pull requests only (policy suites-test-fresh-merge, Doc/Architecture/FreshMergeUnderTest): the
+          base tip the head is merged onto before anything here reads the tree. Empty (the default) =
+          GitHub's merge ref of the push, as before. A caller that names its base tip only after this
+          lane ran (its admission) calls the lane a second time with that tip when main moved in between,
+          so the static checks have read the same tree as the suites.
+        required: false
+        type: string
+        default: ''
 
 jobs:
   validate:
@@ -132,6 +142,12 @@ jobs:
           fi
           [ "$(git rev-parse --is-shallow-repository)" = "false" ] || { echo "::error::the repository is still SHALLOW after the history fetch — every selector that reads a tag, a publication baseline or a merge-base would now narrow silently. Refusing to continue."; exit 1; }
           echo "full history: $(git rev-list --count HEAD) commit(s), $(git tag | wc -l | tr -d ' ') tag(s)"
+      # A caller that names a base tip tests THAT merge (see the input); without one nothing changes.
+      - name: Merge the head onto the named base tip
+        if: ${{ inputs.merge-main-sha != '' }}
+        uses: Systemorph/MeshWeaver/.github/actions/fresh-merge@main
+        with:
+          main-sha: ${{ inputs.merge-main-sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

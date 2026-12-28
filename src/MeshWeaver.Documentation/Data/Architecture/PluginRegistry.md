@@ -636,6 +636,9 @@ beside `lastSeenAt` and reads nothing of it for authentication or authorization;
 predates the field is served exactly as before. What is collected, what is not, and the error digest
 that uses the same credential: [Instance Telemetry](../InstanceTelemetry).
 
+One registration may exchange its key only so often; past that the route answers `429` with `Retry-After`. The
+numbers and where they come from: [Instance Identity](../InstanceIdentity), *How often a machine may ask*.
+
 Three properties, and each is what makes the token safe to hand out:
 
 - **Identity and scope, never authority.** The live grant is re-read on every request, so revoking a

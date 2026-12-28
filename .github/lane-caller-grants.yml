@@ -60,13 +60,11 @@ repos:
   Systemorph/MeshWeaver.Plugins:
     asserted-by: node-repo-validate
     callers:
-      # ── Derive dependency floors (MeshWeaver#8735, 2026-12-01) — ARRIVING: the lane landed first; this
-      # repository's derive-floors.yml caller spends the marker when it merges.
+      # ── Derive dependency floors (MeshWeaver#8735, 2026-12-01) — LANDED (MeshWeaver.Plugins#6214).
       - workflow: derive-floors.yml
         job: derive
         lane: node-repo-derive-floors.yml
         grants: {contents: read}
-        pending: "the caller pull request (derive-floors.yml) lands after MeshWeaver#8735"
       - workflow: ci.yml
         job: stage-gate
         lane: node-repo-stage-gate.yml
@@ -120,6 +118,12 @@ repos:
         job: validate
         lane: node-repo-validate.yml
         grants: {contents: read}
+      # ── The validate lane a second time, on the main a pull request was ADMITTED on. It runs only when main
+      # moved between the run's start and its admission (Doc/Architecture/FreshMergeUnderTest).
+      - workflow: ci.yml
+        job: admitted-validate
+        lane: node-repo-validate.yml
+        grants: {contents: read}
       # ── Publication-lag ledger (MeshWeaver.Plugins#5205, 2026-11-08) — ARRIVING. An hourly reading of merged
       # packages the registry was never handed (scripts/publication-lag.py) files its own `ci-publication-lag`
       # ledger through this lane, under its own label so it never shares the "main is red" issue.
@@ -159,36 +163,32 @@ repos:
         job: gate-follow
         lane: build-follow.yml
         grants: {contents: read, id-token: write}
-      # ── The module-pack lane on the build host (H7) — ARRIVING. The follow job whose result the
+      # ── The module-pack lane on the build host (H7) — LANDED (MeshWeaver.Plugins#4683). The follow job whose result the
       # `modules-floor` call takes as `host-verdict` (node-repo-module-pack.yml `executor`/`host-verdict`).
       - workflow: ci.yml
         job: modules-follow
         lane: build-follow.yml
         grants: {contents: read, id-token: write}
-        pending: lands with this repository's module-pack host adoption (draft), after core's node-repo-module-pack.yml executor/host-verdict inputs are on main
-      # ── The portal-host lane on the build host (H7) — ARRIVING. The follow job whose verdict
+      # ── The portal-host lane on the build host (H7) — LANDED (MeshWeaver.Plugins#4489). The follow job whose verdict
       # `Build + test the portal hosts` carries when the build host ran the `portal-hosts` stage.
       - workflow: ci.yml
         job: portal-hosts-follow
         lane: build-follow.yml
         grants: {contents: read, id-token: write}
-        pending: lands with Systemorph/MeshWeaver.Plugins#4489 (the portal-hosts stage on the build host)
-      # ── Store-artifact reader (MeshWeaver#7032) — ARRIVING. A workflow_dispatch caller that prints a
+      # ── Store-artifact reader (MeshWeaver#7032) — LANDED (MeshWeaver.Plugins#4713). A workflow_dispatch caller that prints a
       # run's own-store artifacts (a killed leg's teardown trail) into a job log; the lane demands nothing
       # beyond the caller's grant. Same shape as MeshWeaver.Education's caller.
       - workflow: read-store-artifact.yml
         job: read
         lane: read-store-artifact.yml
         grants: {contents: read}
-        pending: Systemorph/MeshWeaver.Plugins#4713 lands the caller (MeshWeaver.Plugins#4424)
-      # ── Staged module publishing (MeshWeaver.Plugins#4478 slice 2) — ARRIVING. `host-publication`
+      # ── Staged module publishing (MeshWeaver.Plugins#4478 slice 2) — LANDED (MeshWeaver.Plugins#4842). `host-publication`
       # stages a host-executed run's modules (the lane's `stage` job needs the run's OIDC token as the
       # build API bearer); `publish-modules` hands the validated bundles to the registry.
       - workflow: ci.yml
         job: host-publication
         lane: build-host-publication.yml
         grants: {contents: read, id-token: write}
-        pending: Systemorph/MeshWeaver.Plugins#4842 lands the caller (MeshWeaver.Plugins#4478 slice 2)
       - workflow: ci.yml
         job: publish-modules
         lane: node-repo-module-publish.yml

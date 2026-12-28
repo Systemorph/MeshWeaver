@@ -44,7 +44,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ghrest  # noqa: E402
 
 WORKFLOW = "main-cd.yml"
-# Job names in main-cd.yml. The self-test reads the workflow and fails when either is renamed.
+# Job names in main-cd.yml. The self-test reads the workflow and fails when either is renamed. The second
+# ends in the commit it publishes, ` (for <short sha>)`, which `cd-live-publisher.py` reads.
 GATE = "Resolve the target commit and decide whether to publish"
 PUBLISHES = "Ensure the portal-ai base this tree describes"
 MAX_RENUMBERED = 3
@@ -52,7 +53,7 @@ PAGES = 3
 
 
 def job(jobs: list[dict], name: str) -> dict | None:
-    return next((j for j in jobs if j.get("name") == name), None)
+    return next((j for j in jobs if str(j.get("name", "")).startswith(name)), None)
 
 
 def chose_first(own_gate_start: str, jobs: list[dict]) -> bool:
@@ -186,10 +187,12 @@ def self_test() -> int:
     with open(os.path.join(here, "..", "workflows", WORKFLOW), encoding="utf-8") as fh:
         text = fh.read()
     for name in (GATE, PUBLISHES):
-        check(f"main-cd.yml has one job named {name!r}", text.count(f'    name: "{name}"\n'), 1)
-    at = text.find(f'    name: "{PUBLISHES}"\n')
+        check(f"main-cd.yml has one job named {name!r}", text.count(f'\n    name: "{name}'), 1)
+    at = text.find(f'    name: "{PUBLISHES}')
     check("...and the second one runs exactly when the gate publishes",
-          "needs: gate\n    if: needs.gate.outputs.publish == 'true'\n" in text[at:at + 200], True)
+          "needs: gate\n    if: needs.gate.outputs.publish == 'true'\n" in text[at:at + 250], True)
+    check("...and is found with the commit it publishes in its name",
+          ask(10, "13:34:43", {11: [*jobs("13:31:55", None), {"name": f"{PUBLISHES} (for 9a723ed)", "conclusion": "skipped"}]}), None)
     print(f"\n{'✗' if failures else '✓'} {failures} self-test failure(s)")
     return 1 if failures else 0
 
