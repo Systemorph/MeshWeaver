@@ -83,6 +83,26 @@ public class RetireSourceTest(ITestOutputHelper output) : MonolithMeshTestBase(o
         plan.Delete.Should().BeEmpty("unknown is not none");
     }
 
+    /// <summary>
+    /// A path the query grammar reads as something else asks about another type, and "none" of that one says
+    /// nothing about this one.
+    /// </summary>
+    [Theory]
+    [InlineData("Old Widget")]
+    [InlineData("Widget|Gadget")]
+    [InlineData("Widget*")]
+    [InlineData("Widget limit:1")]
+    [InlineData("Widget OR nodeType:Pkg/Gadget")]
+    public async Task ATypeWhosePathIsNotOneQueryValue_IsHeld(string id)
+    {
+        var held = await NodeTypeInstanceProbe.Probe(Mesh, [TypeNode("Pkg", id), TypeNode("Pkg", "Widget")], null)
+            .FirstAsync().Timeout(30.Seconds()).Await(TestContext.Current.CancellationToken);
+
+        held.Select(h => h.NodeTypePath).Should().Equal([$"Pkg/{id}"],
+            "the ordinary path was asked about and has no instances; the other one was never asked about");
+        held.Should().OnlyContain(h => h.Truncated && h.Count == 0);
+    }
+
     [Fact]
     public void AnInstanceKeptUnderAHeldType_HoldsItsOwnTypeToo()
     {
