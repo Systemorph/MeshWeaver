@@ -96,7 +96,7 @@ public class RetireSourceTest(ITestOutputHelper output) : MonolithMeshTestBase(o
     public async Task ATypeWhosePathIsNotOneQueryValue_IsHeld(string id)
     {
         var held = await NodeTypeInstanceProbe.Probe(Mesh, [TypeNode("Pkg", id), TypeNode("Pkg", "Widget")], null)
-            .FirstAsync().Timeout(30.Seconds()).Await(TestContext.Current.CancellationToken);
+            .FirstAsync().Timeout(MeshWeaver.Fixture.TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
 
         held.Select(h => h.NodeTypePath).Should().Equal([$"Pkg/{id}"],
             "the ordinary path was asked about and has no instances; the other one was never asked about");
