@@ -832,7 +832,7 @@ public sealed class PendingModuleActivations(string moduleRoot)
     /// omission.</param>
     public ModuleActivationReport Read(CancellationToken cancellationToken) => Read(
         ModuleActivationStatus.LoadedAssemblyNames(),
-        WithCurrentModuleGenerations(ModuleActivationStatus.LoadedModuleGenerations()),
+        ModuleActivationStatus.ServedModuleGenerations(ModuleContexts),
         cancellationToken);
 
     /// <summary>
@@ -845,20 +845,6 @@ public sealed class PendingModuleActivations(string moduleRoot)
     /// Null = no registry (a bare reader), which keeps the AppDomain-only answer.
     /// </summary>
     public MeshWeaver.Mesh.ModuleContexts? ModuleContexts { get; init; }
-
-    private IReadOnlyDictionary<string, string> WithCurrentModuleGenerations(IReadOnlyDictionary<string, string> fromDomain)
-    {
-        if (ModuleContexts is not { } contexts)
-            return fromDomain;
-        var held = contexts.Generations;
-        if (held.Count == 0)
-            return fromDomain;
-        var map = new Dictionary<string, string>(fromDomain, StringComparer.OrdinalIgnoreCase);
-        foreach (var generation in held)
-            if (Path.GetFileName(Path.GetDirectoryName(generation.Location)) is { Length: > 0 } leaf)
-                map[generation.Name] = leaf;
-        return map;
-    }
 
     /// <summary>
     /// How many times this instance has actually read the activation state off the volume — the
