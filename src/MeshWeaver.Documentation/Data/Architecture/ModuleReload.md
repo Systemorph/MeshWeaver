@@ -115,6 +115,15 @@ a step. Pinned by `AModuleReloadStepHoldsItsActivationTest` (MeshWeaver.Hosting.
    (monolith, no cluster) the counted reports are all there is. A running member that never reports
    leaves the request open — visible on the node, never silently `Done`.
    A failed live swap leaves the previous generation serving and falls back to the one restart.
+   🚨 **A live swap also answers a request that is waiting for its restart.** The self-updater's own
+   check swaps what is pending in its process, usually minutes after the reload asked for a restart.
+   That process then loads every target version, so it reports, and its report counts although it
+   started before the restart was requested. Without that report the request read `AwaitingRestart`
+   until the process was replaced, for a module that was already serving. An older process that does
+   NOT load every target still reports nothing. What a process loads is read from the module registry
+   (`ModuleActivationStatus.ServedModuleGenerations`): right after a swap the app domain holds two
+   generations of the module and cannot say which one serves, which also left the instance report's
+   `runningVersion` empty. Pinned by `ALiveSwapAnswersAReloadWaitingForItsRestartTest`.
    🚨 **The agent reads the commit the feed ANNOUNCED, never whatever its mirror holds.** It hears a
    request on the invalidation feed, which fires post-commit, while this process's mirror of the node
    receives the owner's echo on its own path — under load AFTER the feed. An unfloored `Take(1)` then
