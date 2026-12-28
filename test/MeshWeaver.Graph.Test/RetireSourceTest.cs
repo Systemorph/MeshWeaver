@@ -114,8 +114,8 @@ public class RetireSourceTest(ITestOutputHelper output) : MonolithMeshTestBase(o
         var answer = NodeTypeInstanceProbe.Judge("Pkg/Widget",
             [Answer(null, own) with { OmittedRows = omittedRows }, Answer(null)], null);
 
-        answer!.Truncated.Should().Be(isHeld, "the count is a floor as soon as one row is missing");
-        StaticRepoImporter.PlanRetirement([type, own], [answer]).Held.Should().HaveCount(isHeld ? 1 : 0,
+        (answer?.Truncated).Should().Be(isHeld, "the count is a floor as soon as one row is missing");
+        StaticRepoImporter.PlanRetirement([type, own], answer is null ? [] : [answer]).Held.Should().HaveCount(isHeld ? 1 : 0,
             "the package's own instance alone does not hold the type");
     }
 
@@ -128,7 +128,7 @@ public class RetireSourceTest(ITestOutputHelper output) : MonolithMeshTestBase(o
     {
         NodeTypeInstanceProbe.Judge("Pkg/Coupon", [Answer([]), Answer(["admin"])], null).Should().BeNull("Admin was read and holds none");
         NodeTypeInstanceProbe.Judge("Pkg/Coupon", [Answer(null), Answer(null)], null).Should().BeNull("a store without partitions reports none");
-        NodeTypeInstanceProbe.Judge("Pkg/Coupon", [Answer([]), Answer([])], null)!.Truncated.Should().BeTrue("a refused reader reads nothing at all");
+        (NodeTypeInstanceProbe.Judge("Pkg/Coupon", [Answer([]), Answer([])], null)?.Truncated).Should().Be(true, "a refused reader reads nothing at all");
     }
 
     private static QueryResultChange<MeshNode> Answer(IReadOnlyList<string>? partitions, params MeshNode[] items) =>

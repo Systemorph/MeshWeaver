@@ -1020,9 +1020,10 @@ public sealed class GitHubWebhookProcessor
         var none = ImmutableDictionary.Create<string, string>(StringComparer.Ordinal);
         return sources
             .Where(s => GitHubSyncService.WaitsForAWholeListAt(s.Config, commit))
-            .Select(s => (s.Node.Path, Space: ToPushTarget(s.Node)?.SpacePath))
-            .Where(s => s.Space is not null)
-            .GroupBy(s => s.Space!.Split('/')[0], StringComparer.Ordinal)
+            .SelectMany(s => ToPushTarget(s.Node) is { } target
+                ? new[] { (s.Node.Path, Partition: target.SpacePath.Split('/')[0]) }
+                : [])
+            .GroupBy(s => s.Partition, StringComparer.Ordinal)
             .Select(waiting => StaticRepoImporter.PartitionListGapNow(hub, waiting.Key)
                 .Select(gap => gap is null ? [] : waiting.Select(s => KeyValuePair.Create(s.Path, gap)).ToArray()))
             .ToObservable()
