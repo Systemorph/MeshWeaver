@@ -68,18 +68,28 @@ public class AClosingHubsSaveIsAttemptedAgainTest
     }
 
     [Theory]
-    [InlineData(true, false, LogLevel.Error, "NOT SAVED")]
-    [InlineData(false, false, LogLevel.Warning, "attempts it once more")]
-    [InlineData(false, true, LogLevel.Error, "NOT SAVED")]
+    [InlineData(true, "refused", LogLevel.Error, "NOT SAVED")]
+    [InlineData(false, "refused", LogLevel.Warning, "attempts it once more")]
+    [InlineData(false, "lane closed", LogLevel.Error, "NOT SAVED")]
+    // The store may have committed before the answer was cut off: seen live, reported as lost and stored.
+    [InlineData(true, "cancelled", LogLevel.Error, "NOT CONFIRMED")]
+    [InlineData(false, "cancelled", LogLevel.Error, "NOT CONFIRMED")]
+    [InlineData(true, "timed out", LogLevel.Error, "NOT CONFIRMED")]
     public void WhatCouldNotBeSaved_IsNamedWithItsVersion(
-        bool isLastFlush, bool laneClosed, LogLevel level, string disposition)
+        bool isLastFlush, string cause, LogLevel level, string disposition)
     {
         var pending = new MeshDataSourceExtensions.PendingOwnSave();
         pending.Track(new MeshNode("Doc", "Lost") { Name = "v7", NodeType = "Markdown", Version = 7 });
         var log = new Lines();
 
         MeshDataSourceExtensions.ReportUnsaved(pending, "Lost/Doc", isLastFlush,
-            laneClosed ? new ObjectDisposedException("lane") : new TimeoutException("store"), log);
+            cause switch
+            {
+                "lane closed" => new ObjectDisposedException("lane"),
+                "cancelled" => new OperationCanceledException(),
+                "timed out" => new TimeoutException("store"),
+                _ => new InvalidOperationException("store"),
+            }, log);
 
         log.Written.Count.Should().Be(1);
         log.Written[0].Level.Should().Be(level);
