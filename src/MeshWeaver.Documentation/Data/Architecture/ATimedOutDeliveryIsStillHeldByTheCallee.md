@@ -79,6 +79,12 @@ These faults arrive through Rx `Catch` arms and two-transport `AggregateExceptio
 sits at index 0 is a race, so a walker that only followed `InnerException` would re-send or not
 depending on the ordering.
 
+### The one timeout the callee does not hold
+
+A PLACEMENT timeout is raised before the call is addressed to a silo, so nothing holds it. A NACK is
+sent once more after one (`OrleansRoutingService.IsPlacementTimeout`, #9473); every other delivery is
+not. See [Peer Death Is Dated by Its Exception Class](../PeerDeathIsDatedByItsExceptionClass).
+
 ### The one caller that keeps the wider predicate
 
 `OrleansRoutingService.AttachWithBoundedRetry`'s `IPodHubGrain.Attach` claim is **idempotent** — it
