@@ -107,6 +107,7 @@ has instances:
   answer, a read was cut short or failed, or a dropped node could not be read at all, the type stays. The log line
   and the stamp then say *"an unknown number of instances"*, and the next update or sync asks again. The probe also
   asks the Admin partition on its own, because a mesh-wide read leaves the system partitions out.
+  A type whose path the query grammar reads as something else (a space, a `|`, a `*`) stays for the same reason.
 - **A leftover from before that list is found by the package's next update** (2026-12-28, #10356). The update looks
   through the package's partition for types that none of its files name and that once took a delivered build
   (`adoptedSourceFingerprint`, or a `buildProvenance` other than `Compiled`). They are treated like any dropped type:

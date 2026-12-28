@@ -188,7 +188,10 @@ public static class NodeTypeInstanceProbe
             return Observable.Return(types.Select(type => Unknown(type, "there is no query service", null, logger)).ToImmutableList());
 
         return types
-            .Select(type => InstanceReads(type)
+            .Select(type => !InstanceReads(type).All(read => AsksAbout(read, type))
+                ? Observable.Return<StrandedInstances?>(
+                    Unknown(type, "the query grammar reads its path as something else", null, logger))
+                : InstanceReads(type)
                 .Select(read => meshService
                     .Query<MeshNode>(MeshQueryRequest.FromQuery(read).AsSystem() with { Limit = ProbeLimit })
                     .Take(1)
@@ -218,6 +221,20 @@ public static class NodeTypeInstanceProbe
         MeshWideQuery.OfType(nodeType),
         $"namespace:{SecurityQueries.AdminPartition} scope:descendants nodeType:{nodeType}",
     ];
+
+    /// <summary>
+    /// Whether the parser reads <paramref name="read"/> as "nodeType is exactly this path" and nothing more.
+    /// The path is a package's own text: one with a space, a <c>|</c> or a <c>*</c> asks about another type,
+    /// and "none" of that one is no answer about this one.
+    /// </summary>
+    private static bool AsksAbout(string read, string nodeType) =>
+        new QueryParser().Parse(read) is
+        {
+            TextSearch: null,
+            Filter: QueryComparison { Condition: { Operator: QueryOperator.Equal, Values: [var value] } condition },
+        }
+        && condition.Selector.Equals("nodeType", StringComparison.OrdinalIgnoreCase)
+        && value.Equals(nodeType, StringComparison.Ordinal);
 
     /// <summary>
     /// What the reads establish: null for "no instances", which takes a whole answer to every one of them.
