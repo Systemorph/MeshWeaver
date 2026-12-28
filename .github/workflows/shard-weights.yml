@@ -5,14 +5,18 @@ name: Shard weights stay measured
 # from the newest green runs' per-unit markers. A stale table is INVISIBLE: the LPT loop balances the
 # numbers, not the clock, so it keeps printing eight even loads while one runner carries the long pole
 # (Doc/Architecture/CiProfile2026-11, section 4: printed 389-396 s on every shard while the shards ran
-# 4.8-9.6 min). This lane re-measures once a week and goes RED, naming every drifted unit, when the
-# committed table no longer matches the clock (>= 25 % AND > 30 s). The fix is one command:
-#   python3 .github/scripts/shard-weights.py refresh      # then commit .github/scripts/shard-weights.txt
+# 4.8-9.6 min). It drifted within a week after every hand refresh, so this lane does the refresh itself:
+#   * main: re-measures once a week; when a unit drifted (>= 25 % AND > 30 s) it writes the table and opens
+#     or updates ONE pull request with it, which gets the normal review and checks. Drift is not a red. RED is
+#     what a refresh cannot fix: a unit over the headroom line (split the project), a dropped or duplicated
+#     assignment, a run that measured nothing, or a pull request that could not be opened.
+#   * main3: compared only, red on drift, as before. Its checkout carries its own copy of the script.
 #
 # Deliberately NOT a pull-request check: a green shard must never go red because a project got slower.
 # Its state lives in ONE standing issue (the sentinel pattern of issue-taxonomy.yml), opened or updated
-# when a run did not pass and closed when one passes again. Its only input is the run's own
-# GITHUB_TOKEN (actions: read on this public repository), so there is nothing to preflight.
+# when a run did not pass and closed when one passes again. Measuring needs only the run's own GITHUB_TOKEN;
+# the pull request needs the App (release.yml's credential and scopes), because GitHub starts no workflow
+# for one opened with GITHUB_TOKEN. A missing App secret fails that job, and with it the run.
 
 on:
   schedule:
@@ -28,13 +32,104 @@ concurrency:
 
 jobs:
   check:
-    name: The shard weight table matches the measured runs (${{ matrix.line }})
+    name: The shard weight table matches the measured runs (main)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      drifted: ${{ steps.measure.outputs.drifted }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - name: Self-test the tools
+        run: python3 .github/scripts/shard-weights.py --self-test
+      - name: Every test project runs on exactly one shard
+        run: python3 .github/scripts/shard-weights.py check-assignment
+      - name: Measure the newest green runs and refresh the table if a unit drifted
+        id: measure
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/shard-weights.py refresh --if-drifted --repo "${{ github.repository }}" --runs 40 --line main
+          if git diff --quiet -- .github/scripts/shard-weights.txt; then
+            echo "drifted=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "drifted=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Every test project still runs on exactly one shard
+        run: python3 .github/scripts/shard-weights.py check-assignment
+      # Before the headroom check: a unit over the line is red, and the refreshed table is still proposed.
+      - name: Hand the refreshed table to the pull request job
+        if: steps.measure.outputs.drifted == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-weights
+          path: .github/scripts/shard-weights.txt
+          if-no-files-found: error
+      - name: No unit runs close to its cap
+        run: python3 .github/scripts/shard-weights.py check-headroom
+
+  # The App token exists only here, in a job that runs no repository script.
+  propose:
+    name: Propose the refreshed table
+    needs: [check]
+    if: ${{ !cancelled() && needs.check.outputs.drifted == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Mint an installation token whose pull request starts the normal checks
+        id: token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.MESHWEAVER_APP_ID }}
+          private-key: ${{ secrets.MESHWEAVER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          token: ${{ steps.token.outputs.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: shard-weights
+          path: .github/scripts
+      - name: Open or update the pull request
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          BRANCH: ci/weekly-shard-weights
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          CHANGED=$(git status --porcelain)
+          if [ "$CHANGED" != " M .github/scripts/shard-weights.txt" ]; then
+            echo "::error::expected the weight table alone to change, got: ${CHANGED:-nothing}"
+            exit 1
+          fi
+          git config user.name "meshweaver-cloud[bot]"
+          git config user.email "meshweaver-cloud[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -qam "ci: refresh the shard weight table from the newest green main runs"
+          # The branch is this lane's own and holds one generated file, so last week's unmerged table is replaced.
+          git push --force origin "$BRANCH"
+          printf 'The weekly measurement found test units that drifted from the committed shard weights. This is the table `shard-weights.py refresh` wrote from the newest green main runs. The run log names each unit that moved: %s\n\nGenerated by `.github/workflows/shard-weights.yml`. Pairs-with: none.\n' "$RUN_URL" > "$RUNNER_TEMP/body.md"
+          NUM=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$NUM" ]; then
+            gh pr edit "$NUM" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --base main --head "$BRANCH" \
+              --title "ci: refresh the shard weight table" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+  check-main3:
+    name: The shard weight table matches the measured runs (main3)
     # Each delivery line keeps its own table, measured from its own runs (pushes to it, pull requests into it).
-    # A scheduled workflow runs on the default branch only, so this lane checks every line from here.
-    strategy:
-      fail-fast: false
-      matrix:
-        line: [main, main3]
+    # A scheduled workflow runs on the default branch only, so this lane checks the other line from here.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -43,7 +138,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.line }}
+          ref: main3
       - name: Self-test the tools
         run: python3 .github/scripts/shard-weights.py --self-test
       - name: Every test project runs on exactly one shard
@@ -51,11 +146,11 @@ jobs:
       - name: The committed weights match the newest green runs
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/shard-weights.py check-current --repo "${{ github.repository }}" --runs 40 --line "${{ matrix.line }}"
+        run: python3 .github/scripts/shard-weights.py check-current --repo "${{ github.repository }}" --runs 40 --line main3
 
   report:
     name: Publish the standing state
-    needs: [check]
+    needs: [check, propose, check-main3]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -75,7 +170,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          RESULT_CHECK: ${{ needs.check.result }}
+          RESULT_MAIN: ${{ needs.check.result }}
+          RESULT_PROPOSE: ${{ needs.propose.result }}
+          RESULT_MAIN3: ${{ needs.check-main3.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           LABEL: shard-weights-sentinel
         run: |
@@ -85,10 +182,12 @@ jobs:
                      --description "The ONE standing issue shard-weights.yml updates in place — do not remove")
           NUM=$(printf '%s' "$LOOKUP" | jq -r '.number // empty')
           ISSUE_STATE=$(printf '%s' "$LOOKUP" | jq -r '.state // empty')
-          if [ "$RESULT_CHECK" = "success" ]; then
+          # `propose` is skipped when nothing drifted; any other result than success or that skip is a red.
+          if [ "$RESULT_MAIN" = "success" ] && [ "$RESULT_MAIN3" = "success" ] \
+             && { [ "$RESULT_PROPOSE" = "success" ] || [ "$RESULT_PROPOSE" = "skipped" ]; }; then
             if [ -n "$NUM" ] && [ "$ISSUE_STATE" = "open" ]; then
               gh api "repos/$REPO/issues/$NUM/comments" --silent \
-                -f body="The shard weight table matches the measured runs again as of $RUN_URL — closing. It reopens on the next run that does not pass."
+                -f body="The weekly shard weight run passes again as of $RUN_URL — closing. It reopens on the next run that does not pass."
               gh api -X PATCH "repos/$REPO/issues/$NUM" -f state=closed --silent
               echo "closed #$NUM"
             else
@@ -96,8 +195,8 @@ jobs:
             fi
             exit 0
           fi
-          TITLE="Shard weights: the committed table no longer matches the measured runs (check=${RESULT_CHECK})"
-          BODY=$(printf '**State: not passing** — last run %s ([run](%s)).\n\nThe run log names every unit whose measured weight drifted from `.github/scripts/shard-weights.txt` (>= 25 %% and > 30 s), a dropped or duplicated shard assignment, or why the run could not measure. A stale table puts the long pole on one shard while the printed loads still look even (Doc/Architecture/CiProfile2026-11, section 4).\n\nThe fix: `python3 .github/scripts/shard-weights.py refresh`, review the diff, commit the table (split a project whose unit passes the headroom line first — the SPLIT RULE in `.github/scripts/shard-assign.sh`).\n\n---\nMaintained automatically by `.github/workflows/shard-weights.yml`; closed automatically when a run passes again.\n' \
+          TITLE="Shard weights: the weekly run did not pass (main=${RESULT_MAIN}, pull request=${RESULT_PROPOSE}, main3=${RESULT_MAIN3})"
+          BODY=$(printf '**State: not passing** — last run %s ([run](%s)).\n\nDrift on main is not a red: the run refreshes the table and opens a pull request itself. What needs a person is named in the run log:\n\n- **main**: a unit over the headroom line (60 %% of its cap; split the project, the SPLIT RULE in `.github/scripts/shard-assign.sh`), a dropped or duplicated shard assignment, or why the run could not measure.\n- **pull request**: why the refreshed table could not be proposed.\n- **main3**: compared only. `python3 .github/scripts/shard-weights.py refresh --line main3` on that line refreshes its table.\n\n---\nMaintained automatically by `.github/workflows/shard-weights.yml`; closed automatically when a run passes again.\n' \
             "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$RUN_URL")
           if [ -n "$NUM" ]; then
             gh api -X PATCH "repos/$REPO/issues/$NUM" -f title="$TITLE" -f body="$BODY" -f state=open --silent
