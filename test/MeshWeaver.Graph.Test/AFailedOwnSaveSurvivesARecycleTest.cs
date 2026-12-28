@@ -16,6 +16,7 @@ using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using MeshWeaver.Testing.FaultInjection;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace MeshWeaver.Graph.Test;
@@ -44,7 +45,10 @@ public class AFailedOwnSaveSurvivesARecycleTest(ITestOutputHelper output) : Mono
     /// <remarks>The injector wraps the OUTERMOST storage registration (the whole production chain),
     /// so the per-node hub's own save is the call that faults.</remarks>
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
-        => base.ConfigureMesh(builder).AddFaultInjectingStorageOverTheChain();
+        => base.ConfigureMesh(builder).AddFaultInjectingStorageOverTheChain()
+            .ConfigureServices(services => services.AddSingleton<ILoggerProvider>(closingLines));
+
+    private readonly ClosingLines closingLines = new();
 
     private FaultInjectingStorageAdapter Injector => Mesh.ServiceProvider.GetRequiredService<FaultInjectingStorageAdapter>();
 
@@ -169,6 +173,52 @@ public class AFailedOwnSaveSurvivesARecycleTest(ITestOutputHelper output) : Mono
             .Where(n => n is not null && TextOf(n) == "v2")
             .Should().Within(60.Seconds()).Emit("the re-activated hub serves the change",
                 cancellationToken: TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>
+    /// The sampled write is cut off without an answer, and every write after it meets a closed lane. The
+    /// closing hub must not call the state lost: the first write may have been stored. Through a real hub,
+    /// because this holds only while the saved instance IS the tracked one (#10393).
+    /// </summary>
+    [Fact(Timeout = 240000)]
+    public async Task ASampledWriteCutOffBeforeTheHubCloses_IsReportedAsNotConfirmed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (path, hub) = await LivePage(ct);
+        var writes = 0;
+        using var fault = Injector.FailOperations(path, StorageLegs.Write,
+            _ => Interlocked.Increment(ref writes) == 1
+                ? new OperationCanceledException()
+                : new ObjectDisposedException("write lane"));
+
+        await hub.GetWorkspace().GetMeshNodeStream()
+            .Update(n => n with { Content = new MarkdownContent { Content = "v2" } })
+            .Take(1).Should().Within(60.Seconds()).Emit("the owner commits its own change", cancellationToken: ct);
+        await fault.Arrivals.Should().Within(60.Seconds())
+            .Emit("the sampled save reached the store and was cut off", cancellationToken: ct);
+        hub.Dispose();
+
+        await closingLines.Of(path).Should().Within(60.Seconds()).Match(
+            line => line.Contains("NOT CONFIRMED"), "the write cut off first may have been stored", ct);
+        writes.Should().BeGreaterThan(1, "the closing hub's own attempt met the closed lane");
+    }
+
+    private sealed class ClosingLines : ILoggerProvider, ILogger
+    {
+        private readonly ReplaySubject<string> lines = new();
+        public IObservable<string> Of(string path) => lines.Where(l => l.Contains($"the closing hub of {path} "));
+        public ILogger CreateLogger(string categoryName) => this;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            var line = formatter(state, exception);
+            if (line.Contains("the closing hub of "))
+                lock (lines)
+                    lines.OnNext(line);
+        }
+        public void Dispose() { }
     }
 
     /// <summary>
