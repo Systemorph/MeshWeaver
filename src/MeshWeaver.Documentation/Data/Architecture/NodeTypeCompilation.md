@@ -354,6 +354,13 @@ decides `AlreadyUpToDate` through the same gate, and then waits for the compile 
 AGAIN before deciding, so it never acts on a compile that entered `Pending`/`Compiling` during the
 wait.
 
+**One request reads its sources once (#10132).** The watcher runs for every emission of the type's own
+node while a request stands, and each run used to read every source again: a type with 283 sources sent
+283 more requests for each change of its node. A repeat of a request that is already being decided now
+starts nothing. It only makes the watcher look at the current node once more when that decision has
+ended, so a decision that ended without a commit is still taken up again. A recycle during the wait
+still drops the reads, and the next activation asks once itself.
+
 What it does NOT cover: a source ADDED in the window. The live read only asks for paths the record
 already names — a point read of an absent path is the storm shape — so discovering a new source is
 still the source query's job.

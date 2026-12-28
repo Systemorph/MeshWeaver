@@ -405,8 +405,9 @@ registered. When the caller has let go in the meantime (disposed, timed out, or 
 of the same address) and the hub has no handler for the reply, it ends at the gate: it cannot get its
 callback back, so parking it only used up the limit. On 2026-12-26 a starting NodeType hub held 510
 such `GetDataResponse` deliveries out of 512 and refused real requests. A reply the hub has a handler
-for still waits for the gate, and so does every reply to a plain `Post`. Pinned by
-`ALateReplyIsNotParkedBehindTheGateTest`.
+for still waits for the gate, and so does every reply to a plain `Post`. "Has a handler" is asked of
+the chain that dispatch itself runs, so a handler added to the running hub with `Register` counts like
+a configured one (#10408). Pinned by `ALateReplyIsNotParkedBehindTheGateTest`.
 
 **Reading `GATE-STUCK`.** It says 512 deliveries were parked at that moment. It does not prove that
 the gate never opened. The Warning that follows it, `Deferred backlog of hub … by message type and

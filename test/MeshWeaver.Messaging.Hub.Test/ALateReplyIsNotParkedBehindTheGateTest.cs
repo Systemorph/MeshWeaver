@@ -160,6 +160,61 @@ public class ALateReplyIsNotParkedBehindTheGateTest(ITestOutputHelper output) : 
     }
 
     /// <summary>
+    /// A handler added to the running hub counts like a configured one, in every form the hub offers
+    /// (MeshWeaver#10408): dispatch reaches it, so its reply must wait. Once it is removed, the next
+    /// late reply of that type ends at the gate again.
+    ///
+    /// <para><b>Fail-without:</b> only the configured handlers are asked, and the reply is lost.</para>
+    /// </summary>
+    [Theory]
+    [InlineData("typed")]
+    [InlineData("by type")]
+    [InlineData("inherited")]
+    [InlineData("base type")]
+    [InlineData("every message")]
+    public async Task AReplyWithAHandlerAddedAtRunTime_StillWaitsForTheGate(string form)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var host = GetHost();
+        var client = GetClient();
+        var taken = new ReplaySubject<int>();
+        IMessageDelivery Take(IMessageDelivery delivery)
+        {
+            if (delivery.Message is Reply reply) taken.OnNext(reply.N);
+            return delivery;
+        }
+        IDisposable Register() => form switch
+        {
+            "typed" => host.Register<Reply>(delivery => Take(delivery)),
+            "by type" => host.Register(typeof(Reply), (delivery, _) => Observable.Return(Take(delivery))),
+            "inherited" => host.RegisterInherited<Reply>(delivery => Take(delivery)),
+            "base type" => host.Register<object>(delivery => Take(delivery)),
+            _ => host.Register(Take),
+        };
+        void AskAndLetGo(int n)
+        {
+            host.Observe<Reply>(new Question(n), o => o.WithTarget(client.Address)).Subscribe(_ => { }).Dispose();
+            host.Post(new AnswerAll(), o => o.WithTarget(client.Address));
+        }
+
+        // Removed again before the first reply: that reply has no handler and ends at the gate.
+        Register().Dispose();
+        AskAndLetGo(1);
+        await WaitForDepth(host, 1);
+        DeferredDepth(host).Should().Be(1, "a removed handler takes nothing; only the plain message waits");
+
+        // The other hub answers every question it holds, so the first one is answered twice.
+        using var handler = Register();
+        AskAndLetGo(7);
+        await WaitForDepth(host, 4);
+        DeferredDepth(host).Should().Be(4, "both replies and both plain messages wait");
+
+        host.OpenGate(Gate).Should().BeTrue();
+        await taken.Where(n => n == 7).Should().Within(TestTimeouts.Quick)
+            .Emit("the handler sees the reply once the gate is open", ct);
+    }
+
+    /// <summary>
     /// A reply to a plain <c>Post</c> waits even without a handler: whoever posted may still start to
     /// observe the request.
     /// </summary>

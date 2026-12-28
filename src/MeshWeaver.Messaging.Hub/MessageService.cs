@@ -2551,8 +2551,9 @@ public class MessageService : IMessageService
     /// to a plain <c>Post</c> carries no stamp and keeps waiting: a later <c>Observe(delivery)</c>
     /// may still take it.</para>
     ///
-    /// <para>The stamp is set by the sender, so it decides nothing alone. A message this hub is
-    /// configured to handle keeps waiting for the gate, and so does a request, whose sender is owed
+    /// <para>The stamp is set by the sender, so it decides nothing alone. A message this hub has a
+    /// handler for, configured or added while it runs, keeps waiting for the gate
+    /// (<see cref="MessageHub.HasHandlerFor"/>), and so does a request, whose sender is owed
     /// an answer. What is left ends without running anything: a false stamp only loses the message
     /// that carries it.</para>
     /// </summary>
@@ -2560,7 +2561,8 @@ public class MessageService : IMessageService
         => delivery.Message is not IRequest
            && delivery.Properties.ContainsKey(PostOptions.RequestId)
            && delivery.Properties.ContainsKey(PostOptions.AcceptsProgress)
-           && !hub.Configuration.MessageHandlers.Any(handler => handler.MessageType.IsInstanceOfType(delivery.Message));
+           && hub is MessageHub own
+           && !own.HasHandlerFor(delivery.Message);
 
     /// <summary>
     /// The deferred backlog counted by message type and sender address type, largest group first.
