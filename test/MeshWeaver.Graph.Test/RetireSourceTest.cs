@@ -64,6 +64,25 @@ public class RetireSourceTest(ITestOutputHelper output) : MonolithMeshTestBase(o
             .Held.Should().HaveCount(1, "a truncated probe reached no verdict, and unknown holds");
     }
 
+    /// <summary>The partitioned store leaves Admin out of a mesh-wide read, so the probe asks it on its own.</summary>
+    [Fact]
+    public void TheProbeAlsoAsksTheAdminPartition() =>
+        NodeTypeInstanceProbe.InstanceReads("Pkg/Widget").Should().Equal(
+            MeshWideQuery.OfType("Pkg/Widget"), "namespace:Admin scope:descendants nodeType:Pkg/Widget");
+
+    /// <summary>What the probe answers when a provider failed or gave no answer: no paths and no count.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ATypeWhoseInstancesCouldNotBeCounted_IsHeld(bool truncated)
+    {
+        var plan = StaticRepoImporter.PlanRetirement([TypeNode("Pkg", "Widget")],
+            [new NodeTypeInstanceProbe.StrandedInstances("Pkg/Widget", [], 0, truncated)]);
+
+        plan.Held.Select(h => h.NodeTypePath).Should().Equal("Pkg/Widget");
+        plan.Delete.Should().BeEmpty("unknown is not none");
+    }
+
     [Fact]
     public void AnInstanceKeptUnderAHeldType_HoldsItsOwnTypeToo()
     {
