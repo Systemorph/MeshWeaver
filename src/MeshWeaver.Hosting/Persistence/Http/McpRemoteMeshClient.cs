@@ -333,6 +333,8 @@ public sealed partial class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDispo
     /// <summary>
     /// The write tools report a refusal as the text of an otherwise successful result, and only one start of the
     /// answer means that the page was written. Anything else was taken for a delivered page (MeshWeaver.Plugins#6902).
+    /// Each call sends one page, and the tools write that start only after the owner committed it: what follows can
+    /// only be the note on dead links.
     /// </summary>
     private static void ThrowUnlessWritten(CallToolResult result, string written, string operation)
     {

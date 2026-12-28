@@ -83,7 +83,7 @@ public class McpRemoteMeshClientRefusalTest
         remote.CalledTool.Should().Be(tool);
         (fault is not null).Should().Be(refused);
         if (refused)
-            fault?.Message.Should().Contain($"{tool}({Path})").And.Contain(answer);
+            fault?.Message.Should().Contain($"{tool}({Path})").And.Contain(answer.Length == 0 ? "(empty answer)" : answer);
     }
 
     private static async Task<Exception?> Fault<T>(IObservable<T> call) =>
