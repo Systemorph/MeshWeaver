@@ -1181,8 +1181,10 @@ public class OrleansRoutingService : IRoutingService, IDisposable
     /// <summary>
     /// Orleans' own wording for a placement that ran out of its budget (<c>PlacementService</c>). There
     /// is no typed discriminator: the exception is a bare <see cref="TimeoutException"/>, exactly like a
-    /// response timeout. Pinned against the shipped <c>Orleans.Runtime</c> by
-    /// <c>ANackIsSentAgainAfterAPlacementTimeoutTest</c>.
+    /// response timeout. The WORDING is pinned against the shipped <c>Orleans.Runtime</c> by
+    /// <c>ANackIsSentAgainAfterAPlacementTimeoutTest</c>. That it reaches the caller as a bare, unwrapped
+    /// <see cref="TimeoutException"/> is read from Orleans 10.4.2 and pinned by nothing: if an update
+    /// wraps it, the NACK is silently back to one attempt.
     /// </summary>
     internal const string PlacementTimeoutMarker = "Grain placement operation timed out for grain ";
 
@@ -1202,10 +1204,19 @@ public class OrleansRoutingService : IRoutingService, IDisposable
     /// <param name="ex">The exception the grain call faulted with.</param>
     /// <param name="grainKey">The key of the grain that was called.</param>
     /// <returns><c>true</c> when placing the called grain timed out.</returns>
-    internal static bool IsPlacementTimeout(Exception ex, string grainKey) =>
-        ex is TimeoutException
-        && ex.Message.Contains(PlacementTimeoutMarker, StringComparison.OrdinalIgnoreCase)
-        && ex.Message.TrimEnd('.').EndsWith("/" + grainKey, StringComparison.Ordinal);
+    internal static bool IsPlacementTimeout(Exception ex, string grainKey)
+    {
+        if (ex is not TimeoutException)
+            return false;
+        var marker = ex.Message.IndexOf(PlacementTimeoutMarker, StringComparison.OrdinalIgnoreCase);
+        if (marker < 0)
+            return false;
+        // What follows is the grain id, "{type}/{key}", and one full stop. Keys are node paths and hold
+        // slashes themselves, so the key is compared WHOLE: "Sub/Mesh/Node" is not "Mesh/Node".
+        var grain = ex.Message[(marker + PlacementTimeoutMarker.Length)..];
+        var key = grain.IndexOf('/') + 1;
+        return key > 0 && string.Equals(grain[key..], grainKey + ".", StringComparison.Ordinal);
+    }
 
     /// <summary>
     /// Orleans could not ADDRESS the call because its own grain directory is mid-handoff — a silo is

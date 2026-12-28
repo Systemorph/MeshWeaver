@@ -79,6 +79,7 @@ public class ANackIsSentAgainAfterAPlacementTimeoutTest
     [Theory]
     [InlineData(ResponseTimeoutText)]
     [InlineData("Grain placement operation timed out for grain messagehub/Some/Other/Node.")]
+    [InlineData("Grain placement operation timed out for grain messagehub/Sub/" + GrainKey + ".")] // only ENDS in our key
     public async Task ANackTheCalleeMayHold_IsStillSentExactlyOnce(string timeoutText)
     {
         var sends = 0;
@@ -115,7 +116,7 @@ public class ANackIsSentAgainAfterAPlacementTimeoutTest
 
     /// <summary>
     /// The marker is Orleans' prose, and a reworded message would silently switch the re-send off. So it
-    /// is read out of the shipped assembly. Repair the marker if this fails; do not delete the test.
+    /// is read out of the shipped assembly. This pins the wording only, not the exception's type or wrapping. Repair the marker if this fails; do not delete the test.
     /// </summary>
     [Fact]
     public void ThePlacementTimeoutMarker_IsStillTheShippedOrleansWording()
