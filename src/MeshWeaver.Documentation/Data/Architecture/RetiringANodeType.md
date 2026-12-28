@@ -102,8 +102,17 @@ has instances:
   `pendingRemovals`, every later update of the package asks for them again, and a path leaves the list when its
   node is gone, is claimed by a user, or ships again and its stamp is off.
   A claimed type is the user's: no update removes it, so it is not stamped, and a stamp from before the claim
-  comes off (#10363). An update that cannot read its record leaves the listed paths listed. A type held before this
-  change is not on the list, so a leftover from then still needs the runbook below. Pinned by
+  comes off (#10363). An update that cannot read its record leaves the listed paths listed.
+- **Unknown is not none** (2026-12-28, #10356). "No instances" needs a whole answer. When a provider gave no
+  answer, a read was cut short or failed, or a dropped node could not be read at all, the type stays. The log line
+  and the stamp then say *"an unknown number of instances"*, and the next update or sync asks again. The probe also
+  asks the Admin partition on its own, because a mesh-wide read leaves the system partitions out.
+  A type whose path the query grammar reads as something else (a space, a `|`, a `*`) stays for the same reason.
+- **A leftover from before that list is found by the package's next update** (2026-12-28, #10356). The update looks
+  through the package's partition for types that none of its files name and that once took a delivered build
+  (`adoptedSourceFingerprint`, or a `buildProvenance` other than `Compiled`). They are treated like any dropped type:
+  removed, or held and marked while they have instances. A type written on this mesh never took a delivered build and
+  is not touched, nor is anything in a partition that more than one package installs into. Pinned by
   `ADroppedTypeStaysListedUntilItIsGoneTest`.
 - **A stamped type is not parked for a missing bundle.** Where the mesh may not compile it (a partition that
   tracks no source, `Modules:RequirePrebuilt`), no bundle will ever name it again. It keeps the build it has.

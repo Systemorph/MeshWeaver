@@ -58,8 +58,8 @@ public static class NodeTypeInstanceProbe
     /// <param name="NodeTypePath">The NodeType definition node the source no longer carries.</param>
     /// <param name="InstancePaths">Up to <see cref="NamedInstanceLimit"/> instance paths, named.</param>
     /// <param name="Count">How many instances the probe saw (capped at <see cref="ProbeLimit"/>).</param>
-    /// <param name="Truncated">True when the probe hit <see cref="ProbeLimit"/>, so
-    /// <paramref name="Count"/> is a floor rather than a total.</param>
+    /// <param name="Truncated">True when the probe hit <see cref="ProbeLimit"/> or an answer had a gap, so
+    /// <paramref name="Count"/> is a floor rather than a total. With a count of 0: nobody knows.</param>
     public sealed record StrandedInstances(
         string NodeTypePath,
         ImmutableList<string> InstancePaths,
@@ -167,7 +167,8 @@ public static class NodeTypeInstanceProbe
     /// worse than none — it would read as a clean bill of health. Costs one query per NodeType
     /// actually being deleted, which for the overwhelming majority of imports is zero.</para>
     ///
-    /// <para>🚨 A probe that FAULTS is answered as "held", never as "no instances" (the direction
+    /// <para>🚨 A probe that FAULTS, or whose answer has a gap (a provider that did not answer, a read that
+    /// was cut short, no answer at all), is answered as "held", never as "no instances" (the direction
     /// changed on 2026-09-08 together with the refusal): the deletion this decides is irreversible
     /// and the instances it would strand are a client's data, so a read that reached no verdict
     /// must fail towards keeping the type. The next sync asks again.</para>
@@ -180,48 +181,106 @@ public static class NodeTypeInstanceProbe
     public static IObservable<ImmutableList<StrandedInstances>> Probe(
         IMessageHub hub, IEnumerable<MeshNode> pruning, ILogger? logger)
     {
-        var none = ImmutableList<StrandedInstances>.Empty;
         var types = NodeTypePathsAmong(pruning);
-        var meshService = hub.ServiceProvider.GetService<IMeshService>();
-        if (types.Count == 0 || meshService is null)
-            return Observable.Return(none);
+        if (types.Count == 0)
+            return Observable.Return(ImmutableList<StrandedInstances>.Empty);
+        if (hub.ServiceProvider.GetService<IMeshService>() is not { } meshService)
+            return Observable.Return(types.Select(type => Unknown(type, "there is no query service", null, logger)).ToImmutableList());
 
         return types
-            .Select(type => meshService
-                .Query<MeshNode>(MeshQueryRequest
-                    // A stranded instance may sit in any partition — the probe is mesh-wide by
-                    // nature and says so (#3202 — fan-out is opt-in).
-                    .FromQuery(MeshWideQuery.OfType(type))
-                    .AsSystem() with { Limit = ProbeLimit })
-                .Take(1)
-                .Select(change =>
-                {
-                    var items = change.Items;
-                    if (items.Count == 0)
-                        return null;
-                    return new StrandedInstances(
-                        type,
-                        items.Take(NamedInstanceLimit).Select(n => n.Path).ToImmutableList(),
-                        items.Count,
-                        items.Count >= ProbeLimit);
-                })
+            .Select(type => !InstanceReads(type).All(read => AsksAbout(read, type))
+                ? Observable.Return<StrandedInstances?>(
+                    Unknown(type, "the query grammar reads its path as something else", null, logger))
+                : InstanceReads(type)
+                .Select(read => meshService
+                    .Query<MeshNode>(MeshQueryRequest.FromQuery(read).AsSystem() with { Limit = ProbeLimit })
+                    .Take(1)
+                    // A query that ends without a word is no "none" either.
+                    .Select(change => (QueryResultChange<MeshNode>?)change)
+                    .DefaultIfEmpty(null))
+                .ToObservable()
+                .Concat()
+                .ToList()
+                .Select(answers => Judge(type, answers, logger))
                 .Catch<StrandedInstances?, Exception>(ex =>
-                {
-                    logger?.LogWarning(ex,
-                        "[NodeTypeInstanceProbe] could not check whether NodeType '{NodeType}' still "
-                        + "has instances before pruning it; the type is HELD (not pruned) until a "
-                        + "probe answers — a deletion must not proceed on a read that reached no verdict.",
-                        type);
-                    return Observable.Return<StrandedInstances?>(new StrandedInstances(
-                        type, ImmutableList<string>.Empty, 0, Truncated: false));
-                }))
+                    Observable.Return<StrandedInstances?>(Unknown(type, "a read failed", ex, logger))))
             .ToObservable()
             .Concat()
             .ToList()
-            .Select(results => results
-                .Where(r => r is not null)
-                .Select(r => r!)
-                .ToImmutableList());
+            .Select(results => results.OfType<StrandedInstances>().ToImmutableList());
+    }
+
+    /// <summary>
+    /// The reads that together cover the instances of a type. An instance may sit in any partition, so the
+    /// first is mesh-wide and says so (#3202 — fan-out is opt-in). The partitioned store leaves its system
+    /// partitions out of such a read, and Admin holds instances of package types (coupons, for one), so
+    /// Admin is asked on its own, as <see cref="SecurityQueries.MembershipReads"/> does.
+    /// </summary>
+    internal static IReadOnlyList<string> InstanceReads(string nodeType) =>
+    [
+        MeshWideQuery.OfType(nodeType),
+        $"namespace:{SecurityQueries.AdminPartition} scope:descendants nodeType:{nodeType}",
+    ];
+
+    /// <summary>
+    /// Whether the parser reads <paramref name="read"/> as "nodeType is exactly this path" and nothing more.
+    /// The path is a package's own text: one with a space, a <c>|</c> or a <c>*</c> asks about another type,
+    /// and "none" of that one is no answer about this one.
+    /// </summary>
+    private static bool AsksAbout(string read, string nodeType) =>
+        new QueryParser().Parse(read) is
+        {
+            TextSearch: null,
+            Filter: QueryComparison { Condition: { Operator: QueryOperator.Equal, Values: [var value] } condition },
+        }
+        && condition.Selector.Equals("nodeType", StringComparison.OrdinalIgnoreCase)
+        && value.Equals(nodeType, StringComparison.Ordinal);
+
+    /// <summary>
+    /// What the reads establish: null for "no instances", which takes a whole answer to every one of them.
+    /// Instances found by a read with gaps are a floor, so the result says <see cref="StrandedInstances.Truncated"/>.
+    /// </summary>
+    private static StrandedInstances? Judge(
+        string type, IEnumerable<QueryResultChange<MeshNode>?> answers, ILogger? logger)
+    {
+        var paths = ImmutableSortedSet.Create<string>(StringComparer.OrdinalIgnoreCase);
+        string? gap = null;
+        var atLimit = false;
+        foreach (var answer in answers)
+        {
+            gap ??= GapOf(answer);
+            if (answer is null)
+                continue;
+            paths = paths.Union(answer.Items.Select(n => n.Path));
+            atLimit |= answer.Items.Count + answer.OmittedRows >= ProbeLimit;
+        }
+
+        if (paths.IsEmpty)
+            return gap is null ? null : Unknown(type, gap, null, logger);
+        return new StrandedInstances(
+            type, paths.Take(NamedInstanceLimit).ToImmutableList(), paths.Count, atLimit || gap is not null);
+    }
+
+    /// <summary>Why an answer may leave instances out, or null when it is whole.</summary>
+    private static string? GapOf(QueryResultChange<MeshNode>? answer) => answer switch
+    {
+        null => "a read ended without an answer",
+        { SilentProviders: { Count: > 0 } silent } => $"no answer from {string.Join(", ", silent)}",
+        { SnapshotIncomplete: true } => "a provider could not complete its read",
+        { PartiallyReadPartitions: { Count: > 0 } partial } => $"read only in part: {string.Join(", ", partial)}",
+        { Partitions.Count: 0 } => "no partition was read",
+        { Items.Count: 0, OmittedRows: > 0 } => "the answer left rows out",
+        _ => null,
+    };
+
+    /// <summary>The answer "nobody knows": no count, no paths, and marked as not the whole picture.</summary>
+    private static StrandedInstances Unknown(string type, string why, Exception? ex, ILogger? logger)
+    {
+        logger?.LogWarning(ex,
+            "[NodeTypeInstanceProbe] could not check whether NodeType '{NodeType}' still has instances ({Why}). "
+            + "The type is kept until a probe answers: a deletion must not proceed on a read that reached no verdict.",
+            type, why);
+        return new StrandedInstances(type, ImmutableList<string>.Empty, 0, Truncated: true);
     }
 
     /// <summary>
