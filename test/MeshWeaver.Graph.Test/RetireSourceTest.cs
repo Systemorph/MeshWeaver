@@ -92,7 +92,7 @@ public class RetireSourceTest(ITestOutputHelper output) : MonolithMeshTestBase(o
     [InlineData("Widget|Gadget")]
     [InlineData("Widget*")]
     [InlineData("Widget limit:1")]
-    [InlineData("(Widget)")]
+    [InlineData("Widget OR nodeType:Pkg/Gadget")]
     public async Task ATypeWhosePathIsNotOneQueryValue_IsHeld(string id)
     {
         var held = await NodeTypeInstanceProbe.Probe(Mesh, [TypeNode("Pkg", id), TypeNode("Pkg", "Widget")], null)
