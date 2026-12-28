@@ -234,6 +234,14 @@ names another build, or when the transfer failed (one request per pass, no furth
 both in memory, so a pass with nothing due reads neither the database nor the index. Pinned by
 `AMissAnotherReplicaResolvedTest`.
 
+**A package the index did not offer is held against the index again** (2026-12-28, #9874). `NotAdvertised`
+and `FrameworkDeclined` are answers about the REGISTRY, not about the package: they change when the registry
+is rolled or publishes. A consumer that booted before its registry was rolled kept the miss until its own
+restart, although the registry listed the package by then. Each pass now looks for such a package (settled
+records, as above) in the index and adopts it as soon as the index offers it. Until then it stays a miss,
+nothing is downloaded, and nothing is recorded, so the next pass looks again. Pinned by
+`AMissAnotherReplicaResolvedTest.APackageTheIndexDidNotOffer_IsAdopted_OnceItDoes`.
+
 **A held type asks for the SEALED bake first** (2026-11-30). On the registry's own framework
 identity, the ordinary bundle route serves the registry's OWN build of each NodeType: no source
 fingerprint, labelled with the module version the registry built it at. A `StaleAdopted` hold lifts
