@@ -251,6 +251,31 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
     }
 
     /// <summary>
+    /// The list of installed packages shows whether another one shares the partition. A list with a gap may
+    /// leave that one out, so the type stays until the list is whole (MeshWeaver#10405).
+    /// </summary>
+    [Fact]
+    public async Task ATypeDroppedBeforeThereWasAList_StaysWhileTheListOfPackagesIsIncomplete()
+    {
+        await Install("v1", withOldType: false);
+        await LeaveBehind(delivered: true);
+
+        var other = MeshNode.FromPath($"{PackageInstaller.InstalledPartition}/{package}Elsewhere") with
+        {
+            NodeType = PackageInstaller.PackageNodeType,
+            Content = Manifest("v1") with { Id = package + "Elsewhere", TargetPartition = package + "Elsewhere" },
+        };
+        instances.Rows = [other, MeshNode.FromPath(other.Path.ToLowerInvariant()) with { NodeType = other.NodeType, Content = other.Content }];
+        instances.Of = (PackageInstaller.PackageNodeType, Answer.TwoRowsOnOnePath);
+        await Update("v2", incremental: true, dropped: []);
+        (await Stored(OldType)).Should().NotBeNull("it may be another package's");
+
+        instances.Of = null;
+        await Update("v3", incremental: true, dropped: []);
+        (await Stored(OldType)).Should().BeNull("this time the list was whole and names no other package");
+    }
+
+    /// <summary>
     /// "No instances" counts only when every provider answered. Otherwise the type
     /// stays, says why, and goes with the first update that gets a whole answer without instances.
     /// </summary>
@@ -437,12 +462,15 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
             .Take(1)
             .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: TestContext.Current.CancellationToken);
 
-    public enum Answer { Incomplete, None, Fault }
+    public enum Answer { Incomplete, None, Fault, TwoRowsOnOnePath }
 
     /// <summary>One more query provider. For the instances of one type it does not give a whole answer.</summary>
     private sealed class AnswersInPart : IMeshQueryProvider
     {
         public (string Type, Answer Answer)? Of { get; set; }
+
+        /// <summary>What <see cref="Answer.TwoRowsOnOnePath"/> returns.</summary>
+        public IReadOnlyList<MeshNode> Rows { get; set; } = [];
 
         public string Name => nameof(AnswersInPart);
 
@@ -456,6 +484,7 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
             return of.Answer switch
             {
                 Answer.Incomplete => Observable.Return(whole with { SnapshotIncomplete = true }),
+                Answer.TwoRowsOnOnePath => Observable.Return(whole with { Items = Rows.OfType<T>().ToList() }),
                 Answer.None => Observable.Empty<QueryResultChange<T>>(),
                 _ => Observable.Throw<QueryResultChange<T>>(new InvalidOperationException("the test's provider fails")),
             };

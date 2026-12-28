@@ -449,6 +449,14 @@ source is attempted once more and records it. The test is
 the same push of the declined commit triggers nothing, and its control changes the newer platform and
 sees the same push re-attempt.
 
+**A gap in the Space's node list is the same case** (#10356). Such a pass leaves its deletions out, and the
+gap can last: two paths that differ only in letter case always leave a row out. The attempt records it as
+`lastAttemptListGap`. While it is recorded for the delivered commit, the triggers first list the Space's
+nodes, once per pass, and skip the commit while the list still has a gap
+(`GitHubSyncService.WaitsForAWholeListAt`). No fetch, no import, no activity and no new warning; the reason
+stays in `lastSyncNote`. When the list is whole, the next pass imports the commit once and deletes what was
+owed. The test is `ASyncedPartitionDoesNotGrowWithoutBoundTest.ALastingGapInTheNodeList_IsNotImportedAgain_UntilTheListIsWhole`.
+
 ## 8. Why the cron probe stays in the allow-list
 
 A third of core's deliveries come from one workflow that compiles nothing —

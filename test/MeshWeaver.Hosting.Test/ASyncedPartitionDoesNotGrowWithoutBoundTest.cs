@@ -62,6 +62,7 @@ public class ASyncedPartitionDoesNotGrowWithoutBoundTest(ITestOutputHelper outpu
 
     private readonly ScriptedRepoClient repoClient = new();
     private readonly FakeNewerPlatform newer = new();
+    private readonly TwoRowsOnOnePath twins = new();
 
     /// <summary>Fixed per test instance, so the flag declaration can name it before the mesh starts.</summary>
     private readonly string retiredSpace = "Retired" + Guid.NewGuid().ToString("N")[..8];
@@ -79,6 +80,7 @@ public class ASyncedPartitionDoesNotGrowWithoutBoundTest(ITestOutputHelper outpu
                 services.AddGitHubSyncServices();
                 services.AddSingleton<IGitHubRepoClient>(repoClient);
                 services.AddSingleton<INewerPlatformReading>(newer);
+                services.AddSingleton<IMeshQueryProvider>(twins);
                 // Layer the declaration ONTO the host configuration (replacing it takes every other
                 // key with it — see HeldSourceSaysItIsHeldTest), and keep the root so the test can
                 // flip the flag and RELOAD, exactly as a reloaded values file does.
@@ -295,6 +297,47 @@ public class ASyncedPartitionDoesNotGrowWithoutBoundTest(ITestOutputHelper outpu
         ComboCommitOf(space, settled).Should().Be(CommitC);
     }
 
+    // ══════════════════════════════════════════════════════════════════════════
+    //  5. A lasting gap in the Space's node list costs one import, not one per pass
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// <summary>
+    /// (#10356) Two paths of the Space differ only in letter case, so its list always leaves a row out, and
+    /// commit B, which drops a page, cannot delete it. The commit stays open. The passes after that must not
+    /// fetch and import B again for as long as the list stays that way, and the source keeps saying why.
+    /// NEGATIVE CONTROL: with a whole list the same delivery imports once more and the page goes.
+    /// </summary>
+    [Fact(Timeout = 300_000)]
+    public async Task ALastingGapInTheNodeList_IsNotImportedAgain_UntilTheListIsWhole()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (space, _) = await Arrange("Gap", ct);
+        repoClient.Stage(CommitA, [Page("Lesson"), Page("Dropped")]);
+        repoClient.Stage(CommitB, [Page("Lesson"), Page("Added")]);
+        await Sync.ReimportAtCommit(space, CommitA, UserId).Timeout(TestTimeouts.CrossSilo).Await(ct);
+        await ConfigWhen(space, c => c.LastSyncCommitSha == CommitA, ct);
+        await QueryShows(space, c => c.LastSyncCommitSha == CommitA, ct);
+
+        twins.In = space;
+        (await DeliverPush(CommitB, ct)).Should().Be(1, "a new commit is always imported");
+        await ConfigWhen(space, c => c.LastAttemptedCommitSha == CommitB, ct);
+        await QueryShows(space, c => c.LastAttemptedCommitSha == CommitB, ct);
+        await QueryFinds($"path:{space}/Added", present: true, ct);
+        await QueryFinds($"path:{space}/Dropped", present: true, ct);
+
+        for (var pass = 0; pass < 3; pass++)
+            (await DeliverPush(CommitB, ct)).Should().Be(0, "the list still has the gap, so another import deletes nothing either");
+        repoClient.FetchCount(CommitB).Should().Be(1);
+        var waiting = await ConfigWhen(space, _ => true, ct);
+        waiting.LastSyncCommitSha.Should().Be(CommitA, "the deletion is still owed");
+        waiting.LastSyncNote.Should().Contain("letter case", "the source keeps saying what is in the way");
+
+        twins.In = null;
+        (await DeliverPush(CommitB, ct)).Should().Be(1, "the list is whole now");
+        (await ConfigWhen(space, c => c.LastSyncCommitSha == CommitB, ct)).LastSyncNote.Should().BeNull();
+        await QueryFinds($"path:{space}/Dropped", present: false, ct);
+    }
+
     private static string? ComboCommitOf(string space, GitHubSyncConfig config) =>
         MeshWeaver.PluginCatalog.InstanceComboReader.FoldSyncEntries(
             [new(space, GitHubSyncService.ConfigId, GitHubSyncService.ConfigPath(space), config)])
@@ -446,6 +489,40 @@ public class ASyncedPartitionDoesNotGrowWithoutBoundTest(ITestOutputHelper outpu
             {code}
             """),
     ];
+
+    /// <summary>One more query provider: the node list of one Space holds two paths that differ only in letter case.</summary>
+    private sealed class TwoRowsOnOnePath : IMeshQueryProvider
+    {
+        public string? In { get; set; }
+
+        public string Name => nameof(TwoRowsOnOnePath);
+
+        public bool Matches(IReadOnlyList<string> queryNamespaces) => true;
+
+        public IObservable<QueryResultChange<T>> Query<T>(MeshQueryRequest request, JsonSerializerOptions options)
+        {
+            var rows = In is { } space && request.EffectiveQueries.Any(q => q.StartsWith($"path:{space} scope:descendants", StringComparison.Ordinal))
+                ? new[] { Row(space, "Twin"), Row(space, "twin") }
+                : [];
+            return Observable.Return(new QueryResultChange<T>
+            {
+                ChangeType = QueryChangeType.Initial, Items = rows.OfType<T>().ToList(), Timestamp = DateTimeOffset.UtcNow,
+            });
+        }
+
+        // Claimed, so that the import never tries to delete a row that is in no store.
+        private static MeshNode Row(string space, string id) => new(id, space)
+        {
+            NodeType = "Markdown", Name = id, State = MeshNodeState.Active, SyncBehavior = SyncBehavior.ExcludeThisOnly,
+        };
+
+        public IObservable<IReadOnlyCollection<QueryResult>> Autocomplete(
+            string basePath, string prefix, JsonSerializerOptions options, AutocompleteMode mode = AutocompleteMode.RelevanceFirst,
+            int limit = 10, string? contextPath = null, string? context = null) =>
+            Observable.Return<IReadOnlyCollection<QueryResult>>([]);
+
+        public IObservable<T?> Select<T>(string path, string property, JsonSerializerOptions options) => Observable.Return<T?>(default);
+    }
 
     /// <summary>The newer-platform reading, set by the test.</summary>
     private sealed class FakeNewerPlatform : INewerPlatformReading
