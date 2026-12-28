@@ -64,6 +64,45 @@ public class RetireSourceTest(ITestOutputHelper output) : MonolithMeshTestBase(o
             .Held.Should().HaveCount(1, "a truncated probe reached no verdict, and unknown holds");
     }
 
+    /// <summary>The partitioned store leaves Admin out of a mesh-wide read, so the probe asks it on its own.</summary>
+    [Fact]
+    public void TheProbeAlsoAsksTheAdminPartition() =>
+        NodeTypeInstanceProbe.InstanceReads("Pkg/Widget").Should().Equal(
+            MeshWideQuery.OfType("Pkg/Widget"), "namespace:Admin scope:descendants nodeType:Pkg/Widget");
+
+    /// <summary>What the probe answers when a provider failed or gave no answer: no paths and no count.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ATypeWhoseInstancesCouldNotBeCounted_IsHeld(bool truncated)
+    {
+        var plan = StaticRepoImporter.PlanRetirement([TypeNode("Pkg", "Widget")],
+            [new NodeTypeInstanceProbe.StrandedInstances("Pkg/Widget", [], 0, truncated)]);
+
+        plan.Held.Select(h => h.NodeTypePath).Should().Equal("Pkg/Widget");
+        plan.Delete.Should().BeEmpty("unknown is not none");
+    }
+
+    /// <summary>
+    /// A path the query grammar reads as something else asks about another type, and "none" of that one says
+    /// nothing about this one.
+    /// </summary>
+    [Theory]
+    [InlineData("Old Widget")]
+    [InlineData("Widget|Gadget")]
+    [InlineData("Widget*")]
+    [InlineData("Widget limit:1")]
+    [InlineData("Widget OR nodeType:Pkg/Gadget")]
+    public async Task ATypeWhosePathIsNotOneQueryValue_IsHeld(string id)
+    {
+        var held = await NodeTypeInstanceProbe.Probe(Mesh, [TypeNode("Pkg", id), TypeNode("Pkg", "Widget")], null)
+            .FirstAsync().Timeout(MeshWeaver.Fixture.TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+
+        held.Select(h => h.NodeTypePath).Should().Equal([$"Pkg/{id}"],
+            "the ordinary path was asked about and has no instances; the other one was never asked about");
+        held.Should().OnlyContain(h => h.Truncated && h.Count == 0);
+    }
+
     [Fact]
     public void AnInstanceKeptUnderAHeldType_HoldsItsOwnTypeToo()
     {
