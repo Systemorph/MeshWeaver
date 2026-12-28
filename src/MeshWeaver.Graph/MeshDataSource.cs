@@ -2475,8 +2475,16 @@ public static class MeshDataSourceExtensions
         => ex is not (SubtreeDeletionInFlightException or ObjectDisposedException or OperationCanceledException);
 
     /// <summary>
+    /// True when the write was asked for and the answer never came: a stop that cancels an executing write
+    /// or a timeout may come after the store has committed.
+    /// </summary>
+    private static bool LeavesTheOutcomeOpen(this Exception ex)
+        => ex is OperationCanceledException or TimeoutException;
+
+    /// <summary>
     /// Names the state a closing hub could not save. Error when nothing attempts it any more: the change was
-    /// acknowledged and is gone, and this line is its only trace. Before the last flush it is a Warning, and
+    /// acknowledged, and this line is its only trace. It says NOT SAVED only when that is known, and
+    /// NOT CONFIRMED when the store may have committed the write (<see cref="LeavesTheOutcomeOpen"/>). Before the last flush it is a Warning, and
     /// a deletion's refusal is no loss at all (<see cref="SaveFailureLevel"/>).
     /// </summary>
     internal static void ReportUnsaved(
@@ -2489,6 +2497,9 @@ public static class MeshDataSourceExtensions
             "[SaveMeshNode] the closing hub of {Path} could not save version={Version}. {Disposition}",
             path, pending.TakeUnpersisted()?.Version,
             refusedByDeletion ? "The node is being deleted."
+            : lost && ex.LeavesTheOutcomeOpen()
+                ? "NOT CONFIRMED: the write was cut off before the store answered, so the store may hold this "
+                  + "version or the one before. Nothing attempts it again."
             : lost ? "NOT SAVED: nothing attempts it again, the store keeps the older state."
             : "Its last flush attempts it once more.");
     }
