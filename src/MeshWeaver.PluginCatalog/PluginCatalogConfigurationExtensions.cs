@@ -542,7 +542,11 @@ public static class PluginCatalogConfigurationExtensions
         builder.AddAutocompleteExcludedTypes(ModuleReloadRequest.NodeType);
         builder.AddAutocompleteExcludedTypes(PackageUninstallRequest.NodeType);
         builder.AddAutocompleteExcludedTypes(PackageRestartCoordinator.NodeType);
-        builder.ConfigureServices(services => services.AddSingleton<ModuleReloadAgent>());
+        builder.ConfigureServices(services => services.AddSingleton(sp =>
+        {
+            var contexts = sp.GetService<MeshWeaver.Mesh.ModuleContexts>();
+            return new ModuleReloadAgent { LoadedGenerations = () => ModuleActivationStatus.ServedModuleGenerations(contexts) };
+        }));
         builder.ConfigureHub(config => AddModuleReloadTypes(config)
             .WithInitialization(hub => hub.ServiceProvider.GetRequiredService<ModuleReloadAgent>().Arm(hub)));
         builder.ConfigureDefaultNodeHub(AddModuleReloadTypes);

@@ -368,6 +368,25 @@ public static class ModuleActivationStatus
     public static IReadOnlyDictionary<string, string> LoadedModuleGenerations() =>
         LoadedModuleGenerations(AppDomain.CurrentDomain);
 
+    /// <summary>
+    /// What this process SERVES: the app domain's reading, with the answer of the mesh's module
+    /// registry winning for every module it holds. After a live swap the process holds two
+    /// generations of one name until the old one is collected, and the app domain alone then reads
+    /// that name as unknown.
+    /// </summary>
+    /// <param name="contexts">The mesh's module registry, or null for the app domain's reading alone.</param>
+    public static IReadOnlyDictionary<string, string> ServedModuleGenerations(Mesh.ModuleContexts? contexts)
+    {
+        var fromDomain = LoadedModuleGenerations();
+        if (contexts is null || contexts.Generations is not { Count: > 0 } held)
+            return fromDomain;
+        var map = new Dictionary<string, string>(fromDomain, StringComparer.OrdinalIgnoreCase);
+        foreach (var generation in held)
+            if (Path.GetFileName(Path.GetDirectoryName(generation.Location)) is { Length: > 0 } leaf)
+                map[generation.Name] = leaf;
+        return map;
+    }
+
     /// <summary>The containing directory's leaf, or null when the assembly has no readable
     /// on-disk location (loaded from bytes, or a single-file bundle).</summary>
     private static string? GenerationLeafOf(Assembly assembly)
