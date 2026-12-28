@@ -397,7 +397,8 @@ public interface INodePostCreationHandler
     /// swallowing that error (the old <c>.Catch(Observable.Empty)</c>) is exactly the band-aid
     /// that shipped ownerless spaces. Default <c>false</c> keeps best-effort seeds
     /// (composer/settings defaults) log-and-continue. Only <see cref="Handle"/> is gated;
-    /// <see cref="GetAdditionalNodes"/> writes stay best-effort regardless.
+    /// <see cref="GetAdditionalNodes"/> writes never fail the create: one the store could not be reached for
+    /// is written when the store answers again (<see cref="PendingWriteLedger"/>), any other failure is logged.
     /// </summary>
     bool FailsCreateOnError => false;
 

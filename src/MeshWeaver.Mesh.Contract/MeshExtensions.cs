@@ -1117,6 +1117,38 @@ public static class MeshExtensions
     }
 
     /// <summary>
+    /// #10411 — an additional node of a create (<see cref="INodePostCreationHandler.GetAdditionalNodes"/>) that
+    /// the store could not be reached for: recorded as a pending write, so <see cref="PendingWriteRecovery"/>
+    /// creates it once when the store answers again. Written as System, like the write it stands in for. The
+    /// re-issue is an insert: a node somebody stored at the path meanwhile stands. Completes once the record is
+    /// in, so the create is answered after it, and never faults: these writes do not decide the create.
+    /// </summary>
+    private static IObservable<MeshNode> RecordPendingAdditionalNode(
+        IMessageHub hub, MeshNode additional, Exception fault, ILogger logger)
+    {
+        if (hub.ServiceProvider.GetService<PendingWriteLedger>() is not { } ledger)
+        {
+            logger.LogWarning(
+                "[CreateNode] {Path}: no PendingWriteLedger on this host, so nothing writes this additional node again",
+                additional.Path);
+            return Observable.Empty<MeshNode>();
+        }
+        return ledger.Record(
+                new PendingWrite(additional with { State = MeshNodeState.Active }, WellKnownUsers.System,
+                    WellKnownUsers.SystemContext, DateTimeOffset.UtcNow, $"{fault.GetType().Name}: {fault.Message}"),
+                hub.JsonSerializerOptions)
+            .IgnoreElements()
+            .Select(_ => additional)
+            .Catch<MeshNode, Exception>(recordFault =>
+            {
+                logger.LogError(recordFault,
+                    "[CreateNode] {Path}: the additional node could NOT be recorded as a pending write, so nothing "
+                    + "writes it again", additional.Path);
+                return Observable.Empty<MeshNode>();
+            });
+    }
+
+    /// <summary>
     /// #9926 — a SINGLE create that lost the store after its write had started: recorded with the stamp of
     /// this attempt, so <see cref="PendingWriteRecovery"/> creates the node if it is missing and completes
     /// it if this attempt stored it. The caller is answered after the record is in, and is promised a
@@ -8977,7 +9009,10 @@ public static class MeshExtensions
                             logger.LogWarning(ex,
                                 "Failed to persist post-creation additional node from {Handler} for {Path}",
                                 ModuleServiceProxy.Label(handler), node.Path);
-                            return Observable.Empty<MeshNode>();
+                            // An outage is not a refusal: the create answers success, so the node is still owed (#10411).
+                            return StoreReachability.IsStoreUnreachable(ex)
+                                ? RecordPendingAdditionalNode(hub, extra, ex, logger)
+                                : Observable.Empty<MeshNode>();
                         })
                         .Select(_ => System.Reactive.Unit.Default))
                     .Concat();
