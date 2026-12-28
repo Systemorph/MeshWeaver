@@ -193,6 +193,80 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
         (await Listed()).Should().Contain(composed).And.Contain(decomposed);
     }
 
+    /// <summary>A type dropped before the record kept a list of what is still to be removed: no list and no file
+    /// comparison names it, only the delivered build it once took tells whose it was.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ATypeDroppedBeforeThereWasAList_IsRemovedByTheNextUpdate(bool incremental)
+    {
+        await Install("v1", withOldType: false);
+        await LeaveBehind(delivered: true);
+
+        await Update("v2", incremental, dropped: []);
+        (await Stored(OldType)).Should().BeNull("the package ships it no more and nothing uses it");
+        (await Stored($"{package}/Kept")).Should().NotBeNull("the package ships it");
+    }
+
+    /// <summary>With instances it is kept and marked, so it is no longer reported as a missing build.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ATypeDroppedBeforeThereWasAList_IsMarkedWhileItHasInstances(bool incremental)
+    {
+        await Install("v1", withOldType: false);
+        await LeaveBehind(delivered: true);
+        var instance = await CreateInstance();
+
+        await Update("v2", incremental, dropped: []);
+        (await Definition(d => d.PendingRetirement is not null, "it still has an instance"))
+            .PendingRetirement.Should().Contain(instance);
+        (await Listed()).Should().Contain(OldType);
+    }
+
+    /// <summary>What did not come with the package, was claimed, or may be another package's stays untouched.</summary>
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public async Task ATypeThatIsNotThisPackagesToRemove_Stays(bool delivered, bool claimed, bool sharedPartition)
+    {
+        await Install("v1", withOldType: false);
+        await LeaveBehind(delivered);
+        if (claimed)
+            await Claim(OldType);
+        if (sharedPartition)
+            await CreateAsSystem(MeshNode.FromPath($"{PackageInstaller.InstalledPartition}/{package}Two") with
+            {
+                NodeType = PackageInstaller.PackageNodeType,
+                Content = Manifest("v1") with { Id = package + "Two" },
+            });
+
+        await Update("v2", incremental: true, dropped: []);
+        await Update("v3", incremental: false, dropped: []);
+        (await Stored(OldType)).Should().NotBeNull();
+        (await StoredMark()).Should().BeNull();
+        (await Listed()).Should().NotContain(OldType);
+    }
+
+    private Task LeaveBehind(bool delivered) =>
+        CreateAsSystem(MeshNode.FromPath(OldType) with
+        {
+            Name = "Old",
+            NodeType = MeshNode.NodeTypePath,
+            Content = new NodeTypeDefinition
+            {
+                Configuration = "config => config",
+                AdoptedSourceFingerprint = delivered ? "from-an-earlier-version" : null,
+            },
+        });
+
+    private Task CreateAsSystem(MeshNode node) =>
+        Mesh.ServiceProvider.GetRequiredService<AccessService>()
+            .RunAsSystem(() => NodeFactory.CreateNode(node))
+            .Take(1)
+            .Should().Within(TestTimeouts.Convergence).Emit("the node is written", cancellationToken: TestContext.Current.CancellationToken);
+
     private Task Claim(string path) =>
         Mesh.ServiceProvider.GetRequiredService<AccessService>()
             .RunAsSystem(() => Mesh.GetMeshNodeStream(path).Update(n => n with { SyncBehavior = SyncBehavior.ExcludeThisOnly }))
