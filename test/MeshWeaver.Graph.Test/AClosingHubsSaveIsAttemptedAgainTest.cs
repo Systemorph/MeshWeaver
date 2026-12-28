@@ -68,22 +68,57 @@ public class AClosingHubsSaveIsAttemptedAgainTest
     }
 
     [Theory]
-    [InlineData(true, false, LogLevel.Error, "NOT SAVED")]
-    [InlineData(false, false, LogLevel.Warning, "attempts it once more")]
-    [InlineData(false, true, LogLevel.Error, "NOT SAVED")]
+    [InlineData(true, "refused", LogLevel.Error, "NOT SAVED")]
+    [InlineData(false, "refused", LogLevel.Warning, "attempts it once more")]
+    [InlineData(false, "lane closed", LogLevel.Error, "NOT SAVED")]
+    // The store may have committed before the answer was cut off: seen live, reported as lost and stored.
+    [InlineData(true, "cancelled", LogLevel.Error, "NOT CONFIRMED")]
+    [InlineData(false, "cancelled", LogLevel.Error, "NOT CONFIRMED")]
+    [InlineData(true, "timed out", LogLevel.Error, "NOT CONFIRMED")]
     public void WhatCouldNotBeSaved_IsNamedWithItsVersion(
-        bool isLastFlush, bool laneClosed, LogLevel level, string disposition)
+        bool isLastFlush, string cause, LogLevel level, string disposition)
     {
         var pending = new MeshDataSourceExtensions.PendingOwnSave();
         pending.Track(new MeshNode("Doc", "Lost") { Name = "v7", NodeType = "Markdown", Version = 7 });
         var log = new Lines();
 
         MeshDataSourceExtensions.ReportUnsaved(pending, "Lost/Doc", isLastFlush,
-            laneClosed ? new ObjectDisposedException("lane") : new TimeoutException("store"), log);
+            cause switch
+            {
+                "lane closed" => new ObjectDisposedException("lane"),
+                "cancelled" => new OperationCanceledException(),
+                "timed out" => new TimeoutException("store"),
+                _ => new InvalidOperationException("store"),
+            }, log);
 
         log.Written.Count.Should().Be(1);
         log.Written[0].Level.Should().Be(level);
         log.Written[0].Text.Should().Contain("Lost/Doc").And.Contain("version=7").And.Contain(disposition);
+    }
+
+    /// <summary>
+    /// The stop cancels the write and closes the lane; the last flush then meets the closed lane. That
+    /// refusal does not prove that the write before it was not stored.
+    /// </summary>
+    [Fact]
+    public void AClosedLaneAfterACancelledWrite_IsNotCalledALoss_UnlessTheStateIsNewer()
+    {
+        var pending = new MeshDataSourceExtensions.PendingOwnSave();
+        var cutOff = new MeshNode("Doc", "Lost") { Name = "v7", NodeType = "Markdown", Version = 7 };
+        var log = new Lines();
+        var closed = new ObjectDisposedException("lane");
+
+        pending.Track(cutOff);
+        pending.NoteFailure(cutOff, new OperationCanceledException());
+        pending.NoteFailure(cutOff, closed);
+        MeshDataSourceExtensions.ReportUnsaved(pending, "Lost/Doc", true, closed, log);
+
+        pending.Track(cutOff with { Version = 8 });
+        MeshDataSourceExtensions.ReportUnsaved(pending, "Lost/Doc", true, closed, log);
+
+        log.Written.Count.Should().Be(2);
+        log.Written[0].Text.Should().Contain("version=7").And.Contain("NOT CONFIRMED");
+        log.Written[1].Text.Should().Contain("version=8").And.Contain("NOT SAVED");
     }
 
     private sealed class Lines : ILogger
