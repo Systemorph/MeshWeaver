@@ -411,7 +411,7 @@ public static class NodeTypeRecycleCascade
                 var recycle = RecycleRequest(nodeTypePath, network.Dependents, origin);
                 return recycle.NodeTypes.IsEmpty
                     ? Observable.Return((Network: network, Request: recycle, Ticket: (ActivationRecycleTicket?)null))
-                    : ActivationRecycle.Request(mesh, recycle)
+                    : ActivationRecycle.RequestAsking(ActivationRecycle.CascadeWriteAttempts, mesh, recycle)
                         .Select(ticket => (Network: network, Request: recycle, Ticket: (ActivationRecycleTicket?)ticket));
             })
             .Subscribe(

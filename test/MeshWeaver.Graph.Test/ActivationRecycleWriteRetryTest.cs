@@ -24,7 +24,10 @@ public class ActivationRecycleWriteRetryTest
 
     /// <summary>Runs the retry over a scripted sequence of attempt outcomes; returns what it delivered.</summary>
     private static (int Calls, string? Value, Exception? Error, List<TimeSpan> CallTimes, List<int> Retries) Run(
-        params Func<IObservable<string>>[] script)
+        params Func<IObservable<string>>[] script) => Run(ActivationRecycle.WriteAttempts, null, script);
+
+    private static (int Calls, string? Value, Exception? Error, List<TimeSpan> CallTimes, List<int> Retries) Run(
+        int attempts, Func<TimeSpan, bool>? abandon, params Func<IObservable<string>>[] script)
     {
         var clock = new HistoricalScheduler(DateTimeOffset.Parse("2026-12-15T09:30:00Z"));
         var start = clock.Now;
@@ -39,9 +42,10 @@ public class ActivationRecycleWriteRetryTest
                     times.Add(clock.Now - start);
                     return script[Math.Min(calls++, script.Length - 1)]();
                 },
-                ActivationRecycle.WriteAttempts, clock, (_, attempt) => retries.Add(attempt))
+                attempts, clock, (_, attempt) => retries.Add(attempt),
+                abandon is null ? null : () => abandon(clock.Now - start))
             .Subscribe(v => value = v, e => error = e);
-        clock.AdvanceBy(TimeSpan.FromMinutes(5));
+        clock.AdvanceBy(TimeSpan.FromMinutes(30));
         return (calls, value, error, times, retries);
     }
 
@@ -69,6 +73,37 @@ public class ActivationRecycleWriteRetryTest
         run.Calls.Should().Be(ActivationRecycle.WriteAttempts, "the store is asked at most WriteAttempts times");
         var error = run.Error.Should().BeOfType<InvalidOperationException>("a store that stays unavailable still faults the request, loudly").Subject;
         ActivationRecycle.IsRetryableWriteFailure(error).Should().BeTrue("the error that propagates is the store's own");
+    }
+
+    /// <summary>
+    /// 2026-12-22: the store's write lane stayed held through all three attempts, and the cascade left every live
+    /// activation on its old build. Nobody waits for a cascade, so it outlasts a lane held for minutes.
+    /// </summary>
+    [Fact]
+    public void A_cascade_outlasts_a_write_lane_held_for_minutes()
+    {
+        Func<IObservable<string>> refused = () => Observable.Throw<string>(Refused(NodeCreationRejectionReason.Unavailable));
+        Func<IObservable<string>>[] script = [refused, refused, refused, refused, refused, () => Observable.Return("Admin/_Recycle/x")];
+
+        Run(ActivationRecycle.WriteAttempts, null, script).Error.Should().NotBeNull(
+            "control: a caller that waits for the answer still gets it after three attempts");
+        var cascade = Run(ActivationRecycle.CascadeWriteAttempts, null, script);
+
+        cascade.Error.Should().BeNull();
+        cascade.Value.Should().Be("Admin/_Recycle/x");
+        cascade.CallTimes.Should().Equal(
+            [TimeSpan.Zero, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(80), TimeSpan.FromSeconds(140), TimeSpan.FromSeconds(200)],
+            "a longer wait asks once a minute, it does not press on a held lane");
+    }
+
+    [Fact]
+    public void A_mesh_that_stops_ends_the_wait_with_the_stores_own_error()
+    {
+        var run = Run(ActivationRecycle.CascadeWriteAttempts, elapsed => elapsed > TimeSpan.FromMinutes(1),
+            () => Observable.Throw<string>(Refused(NodeCreationRejectionReason.Unavailable)));
+
+        run.Calls.Should().Be(3, "the pause that ended after the stop asks nobody");
+        ActivationRecycle.IsRetryableWriteFailure(run.Error!).Should().BeTrue();
     }
 
     [Theory]

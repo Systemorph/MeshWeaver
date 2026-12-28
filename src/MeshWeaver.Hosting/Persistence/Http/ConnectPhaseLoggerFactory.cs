@@ -8,7 +8,8 @@ namespace MeshWeaver.Hosting.Persistence.Http;
 /// written at <see cref="LogLevel.Debug"/>: a failed connect is reported by the client itself, once, at Warning,
 /// with the exception (Plugins#7427, #7428, #7711 — the SDK's own record made one unreachable remote an Error
 /// signature per failing frame). Once <see cref="EndConnect"/> is called every record passes through unchanged,
-/// so an Error the SDK logs later in the session stays an Error.
+/// so an Error the SDK logs later in the session stays an Error. A connect that FAILED never ends the phase:
+/// there is no session, and a record the SDK writes late still belongs to the failure already reported.
 /// </summary>
 /// <param name="inner">The factory the records go to. Not owned: disposing this wrapper does not dispose it.</param>
 internal sealed class ConnectPhaseLoggerFactory(ILoggerFactory inner) : ILoggerFactory
@@ -17,6 +18,14 @@ internal sealed class ConnectPhaseLoggerFactory(ILoggerFactory inner) : ILoggerF
 
     /// <summary>Ends the connect phase: from now on every record keeps its level.</summary>
     public void EndConnect() => connecting = false;
+
+    /// <summary>Runs one connect and ends the phase when, and only when, it succeeds.</summary>
+    public async Task<T> EndAfter<T>(Func<Task<T>> connect)
+    {
+        var connected = await connect().ConfigureAwait(false);
+        EndConnect();
+        return connected;
+    }
 
     /// <inheritdoc />
     public ILogger CreateLogger(string categoryName) => new Phased(inner.CreateLogger(categoryName), this);

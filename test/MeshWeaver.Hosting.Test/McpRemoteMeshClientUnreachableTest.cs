@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Reactive.Linq;
 using System.Text.Json;
@@ -90,6 +91,71 @@ public class McpRemoteMeshClientUnreachableTest
         sdk.Log(written, new EventId(2), "a protocol error in the session");
 
         logs.Records.Should().ContainSingle().Which.Level.Should().Be(written);
+    }
+
+    /// <summary>#9723: a refused token is not an unreachable remote; the Warning must not send the reader to the network.</summary>
+    [Fact]
+    public async Task ARefusedToken_IsNotCalledUnreachable()
+    {
+        var port = RefusedPort();
+        using var remote = new HttpListener();
+        remote.Prefixes.Add($"http://127.0.0.1:{port}/");
+        remote.Start();
+        var refusing = RefuseEveryCall(remote);
+        var logs = new RecordingLoggerProvider();
+        using var factory = LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Trace).AddProvider(logs));
+        await using var client = new McpRemoteMeshClient($"http://127.0.0.1:{port}", "token", new JsonSerializerOptions(), factory);
+
+        await client.Get("a/b").Select(_ => 0).Catch((Exception _) => Observable.Return(1)).Should().Emit();
+        remote.Stop();
+        await refusing;
+
+        var warning = logs.Records.Where(r => r.Category == typeof(McpRemoteMeshClient).FullName && r.Level == LogLevel.Warning)
+            .Should().ContainSingle().Subject;
+        warning.Message.Should().Contain("401");
+        warning.Message.Should().NotContain("reached");
+        logs.Records.Where(r => r.Level >= LogLevel.Error).Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// #9723: a record the SDK writes AFTER a failed connect belongs to the failure the client already reported.
+    /// The control is the connect that succeeded: there the record is about the session.
+    /// </summary>
+    [Theory]
+    [InlineData(true, LogLevel.Debug)]
+    [InlineData(false, LogLevel.Error)]
+    public async Task AnSdkErrorWrittenAfterTheConnect_KeepsItsLevelOnlyWhenTheConnectSucceeded(bool fails, LogLevel recorded)
+    {
+        var logs = new RecordingLoggerProvider();
+        using var inner = LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Trace).AddProvider(logs));
+        var phase = new ConnectPhaseLoggerFactory(inner);
+        var sdk = phase.CreateLogger("ModelContextProtocol.Client.McpClient");
+
+        var connect = phase.EndAfter(() => fails ? Task.FromException<int>(new HttpRequestException("refused")) : Task.FromResult(1));
+        if (fails)
+            await Assert.ThrowsAsync<HttpRequestException>(() => connect);
+        else
+            await connect;
+        sdk.Log(LogLevel.Error, new EventId(3), "written late");
+
+        logs.Records.Should().ContainSingle().Which.Level.Should().Be(recorded);
+    }
+
+    private static async Task RefuseEveryCall(HttpListener remote)
+    {
+        try
+        {
+            while (true)
+            {
+                var call = await remote.GetContextAsync();
+                call.Response.StatusCode = (int)HttpStatusCode.Unauthorized;
+                call.Response.Close();
+            }
+        }
+        catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException)
+        {
+            // Stopped by the test.
+        }
     }
 
     private static int RefusedPort()
