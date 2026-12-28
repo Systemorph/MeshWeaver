@@ -120,13 +120,12 @@ repos:
         job: validate
         lane: node-repo-validate.yml
         grants: {contents: read}
-      # ── The validate lane a second time, on the main a pull request was ADMITTED on — ARRIVING. It runs only when main
+      # ── The validate lane a second time, on the main a pull request was ADMITTED on. It runs only when main
       # moved between the run's start and its admission (Doc/Architecture/FreshMergeUnderTest).
       - workflow: ci.yml
         job: admitted-validate
         lane: node-repo-validate.yml
         grants: {contents: read}
-        pending: Systemorph/MeshWeaver.Plugins#8997 lands the caller, after the lane's merge-main-sha input (MeshWeaver#10384)
       # ── Publication-lag ledger (MeshWeaver.Plugins#5205, 2026-11-08) — ARRIVING. An hourly reading of merged
       # packages the registry was never handed (scripts/publication-lag.py) files its own `ci-publication-lag`
       # ledger through this lane, under its own label so it never shares the "main is red" issue.
