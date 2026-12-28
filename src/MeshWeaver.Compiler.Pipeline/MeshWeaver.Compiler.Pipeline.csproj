@@ -21,6 +21,7 @@
     <!-- Grants carried over from MeshWeaver.Graph with the pipeline's internals. -->
     <InternalsVisibleTo Include="MeshWeaver.Graph" />
     <InternalsVisibleTo Include="MeshWeaver.Hosting" />
+    <InternalsVisibleTo Include="MeshWeaver.PluginCatalog" />
     <InternalsVisibleTo Include="MeshWeaver.Graph.Test" />
     <InternalsVisibleTo Include="MeshWeaver.Compiler.Pipeline.Test" />
     <InternalsVisibleTo Include="MeshWeaver.Query.Test" />

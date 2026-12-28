@@ -4529,9 +4529,12 @@ public static class PackageInstaller
                     .Select(p => p!)
                     .ToImmutableHashSet(StringComparer.Ordinal);
 
+                // A file this install could not parse is still shipped.
+                var shipped = currentNodePaths.Union(moduleManifest.Files.Keys
+                    .Select(f => NodePathForFile(f, parsers)).OfType<string>());
                 return RetireDroppedNodes(
-                        hub, meshService, persistence, previous, removedNodePaths, currentNodePaths,
-                        manifest.Id, options, logger)
+                        hub, meshService, persistence, previous, removedNodePaths, shipped,
+                        manifest, options, logger)
                     .Do(removal =>
                     {
                         if (removal.Pruned.Count > 0)
@@ -4588,24 +4591,88 @@ public static class PackageInstaller
     /// </summary>
     private static IObservable<RemovalOutcome> RetireDroppedNodes(
         IMessageHub hub, IMeshService? meshService, IStorageAdapter persistence, PackageManifest? record,
-        IEnumerable<string> dropped, IReadOnlySet<string> shipped, string packageId,
+        IEnumerable<string> dropped, IReadOnlySet<string> shipped, PackageManifest manifest,
         JsonSerializerOptions options, ILogger? logger)
     {
         var pending = record?.PendingRemovals ?? [];
-        var candidates = dropped.Concat(pending.Where(path => !shipped.Contains(path)))
+        var known = dropped.Concat(pending.Where(path => !shipped.Contains(path)))
             .ToImmutableHashSet(StringComparer.Ordinal);
         var shippedAgain = pending.Where(shipped.Contains).ToImmutableSortedSet(StringComparer.Ordinal);
         // A row that is not there carries no mark (a closed type set withholds it).
         return StillStored(persistence, shippedAgain, logger)
             .SelectMany(stored => NodeTypeInstanceProbe.Release(hub, stored, logger)
                 .Select(released => stored.Except(released)))
-            .SelectMany(stillMarked => PruneRemovedNodes(
-                    hub, meshService, persistence, candidates, packageId, options, logger)
+            .SelectMany(stillMarked => LeftoverTypes(hub, meshService, persistence, shipped, manifest, options, logger)
+                .SelectMany(leftover => PruneRemovedNodes(
+                    hub, meshService, persistence, known.Union(leftover), manifest.Id, options, logger))
                 .Select(removal => removal with
                 {
                     Pending = removal.Pending.Union(stillMarked),
                     Settled = removal.Settled.Union(shippedAgain.Except(stillMarked)),
                 }));
+    }
+
+    /// <summary>
+    /// The types of the package's partition that came with the package and are in none of its files any more:
+    /// dropped before the record kept <see cref="PackageManifest.PendingRemovals"/>, so no list names them
+    /// (MeshWeaver#10356). Only a type that once took a delivered build counts, because a type somebody
+    /// wrote here never did. A partition that several packages install into is left alone: the type may be
+    /// another one's. A read without an answer finds nothing, and the next update looks again.
+    /// </summary>
+    private static IObservable<ImmutableHashSet<string>> LeftoverTypes(
+        IMessageHub hub, IMeshService? meshService, IStorageAdapter persistence, IReadOnlySet<string> shipped,
+        PackageManifest manifest, JsonSerializerOptions options, ILogger? logger)
+    {
+        var none = ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal);
+        if (meshService is null)
+            return Observable.Return(none);
+        var partition = manifest.TargetPartition ?? manifest.Id;
+        // A path that differs only in case counts as shipped: when in doubt, the type stays.
+        var shippedPaths = shipped.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // The first change is the whole result, unless it names providers that gave no answer. A package
+        // missing from such a list would make a shared partition look like this package's own.
+        IObservable<IReadOnlyList<MeshNode>> Listed(string query) =>
+            meshService.Query<MeshNode>(MeshQueryRequest.FromQuery(query).AsSystem()).Take(1)
+                .Select(change => change.SilentProviders is { Count: > 0 } silent
+                    ? throw new InvalidOperationException($"No answer from {string.Join(", ", silent)}.")
+                    : change.Items);
+
+        bool InstallsHere(MeshNode record) =>
+            record.ContentAs<PackageManifest>(options, logger) is not { } other
+            || !string.Equals(other.Id, manifest.Id, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(other.TargetPartition ?? other.Id, partition, StringComparison.OrdinalIgnoreCase);
+
+        return Listed($"namespace:{partition} scope:descendants nodeType:{MeshNode.NodeTypePath}")
+            .Select(types => types.Select(t => t.Path)
+                .Where(path => path.StartsWith(partition + "/", StringComparison.Ordinal) && !shippedPaths.Contains(path))
+                .ToImmutableList())
+            .SelectMany(unshipped => unshipped.IsEmpty
+                ? Observable.Return(none)
+                : Listed($"path:{InstalledPartition} scope:children nodeType:{PackageNodeType}")
+                    .SelectMany(records => records.Any(InstallsHere)
+                        ? Observable.Return(none)
+                        // The stored row decides, not the listing: it may be older than the row.
+                        : unshipped.Select(path => persistence.Read(path, options).Take(1))
+                            .ToObservable().Concat()
+                            .OfType<MeshNode>()
+                            .Where(node => node.ContentAs<NodeTypeDefinition>(options, logger) is { } definition
+                                && NodeTypeCompilationHelpers.IsModuleContent(definition, offeredByBundle: false))
+                            .Select(node => node.Path)
+                            .ToList()
+                            .Select(paths => none.Union(paths))))
+            .Do(leftover =>
+            {
+                if (leftover.Count > 0)
+                    logger?.LogInformation(
+                        "[PackageInstaller] {Id}: {Count} type(s) came with an earlier version and are not shipped any more: {Types}.",
+                        manifest.Id, leftover.Count, string.Join(", ", leftover.Order(StringComparer.Ordinal)));
+            })
+            .Catch<ImmutableHashSet<string>, Exception>(ex =>
+            {
+                logger?.LogWarning(ex, "Whether {Partition} holds types {Id} no longer ships could not be read.", partition, manifest.Id);
+                return Observable.Return(none);
+            });
     }
 
     /// <summary>
@@ -4876,7 +4943,7 @@ public static class PackageInstaller
                         .Select(f => NodePathForFile(f, parsers))
                         .OfType<string>()
                         .ToImmutableHashSet(StringComparer.Ordinal),
-                    manifest.Id, options, logger));
+                    manifest, options, logger));
 
         // 🚨 The declared access is re-asserted BEFORE the delta's writes, not after them (#1758).
         // An UPDATE re-asserts it at all so a package that only just flipped its declaration (or
