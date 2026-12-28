@@ -83,10 +83,39 @@ public class AStandingReleaseRequestReadsItsSourcesOnceTest(ITestOutputHelper ou
         Output.WriteLine($"reads: {string.Join(", ", reads.Values.GroupBy(p => p).Select(g => $"{g.Count()}x {g.Key}"))}");
         reads.Count.Should().Be(Sources, "a change of the type's node is no reason to read the sources again");
 
+        AnswerTheReads();
+        await Settled(d => d.LastReleaseRequestHandledAt >= d.RequestedReleaseAt, "the request is decided once the owners answer");
+    }
+
+    /// <summary>
+    /// The other side: a decision that ends without a commit gives the request back. Here a compile
+    /// starts while the request is being decided, so the decision finds the type in flight. The
+    /// request must be decided after all, once that compile has settled.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task ARequestOvertakenByACompile_IsDecidedOnceTheCompileHasSettled()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await CreateType();
+        await Settled(d => d.LatestAssemblyPath is not null && !d.IsDirty && d.CurrentSourceVersions?.Count == Sources,
+            "the type is built from all its sources");
+
+        Volatile.Write(ref armed, 1);
+        await Request();
+        await ReadCount.Should().Within(TestTimeouts.Convergence).Match(count => count >= Sources, "the request asks every source's owner", ct);
+        await Mesh.GetMeshNodeStream(typePath)
+            .Update<NodeTypeDefinition>(d => d with { CompilationStatus = CompilationStatus.Pending })
+            .Should().Within(TestTimeouts.Convergence).Emit("a compile starts meanwhile", ct);
+
+        AnswerTheReads();
+        await Settled(d => d.LastReleaseRequestHandledAt >= d.RequestedReleaseAt, "the request is not lost");
+    }
+
+    private void AnswerTheReads()
+    {
         Volatile.Write(ref armed, 0);
         for (var i = 0; i < Sources; i++)
             Mesh.GetHostedHub(new Address(SourcePath(i)), HostedHubCreation.Never)!.OpenGate(Hold);
-        await Settled(d => d.LastReleaseRequestHandledAt >= d.RequestedReleaseAt, "the request is decided once the owners answer");
     }
 
     private Task Request() => Mesh.GetMeshNodeStream(typePath)
