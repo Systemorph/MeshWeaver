@@ -397,6 +397,14 @@ def over_limit(weights: dict[str, int], scheduled: list[str], cap: int) -> list[
             for u in sorted(set(scheduled)) if weights.get(u, 0) > limit]
 
 
+def name_over_limit(problems: list[str], output: str) -> None:
+    """Hands the units over the line to later workflow steps as `over`. Nothing over, or a run cancelled
+    before this check, leaves it unset, so no reader can take another red for a headroom red."""
+    if problems and output:
+        with open(output, "a", encoding="utf-8") as fh:
+            fh.write(f"over={'; '.join(problems)}\n")
+
+
 def refresh_if_drifted(table: str, measured: dict[str, int], scheduled: list[str], runs: list[str],
                        now: str, line: str) -> list[str]:
     """Rewrites the table only when a unit drifted, and returns what drifted (empty = file untouched),
@@ -487,6 +495,12 @@ def self_test() -> int:
                "one part over 60 % of the cap is named, although its project's average (195 s) is under it")
         expect(over_limit(dict(weights, **{"B.Test#2/2": 288}), scheduled, cap) == [],
                "a unit exactly on the headroom line passes")
+        output = os.path.join(t, "github-output")
+        name_over_limit([], output)
+        expect(not os.path.exists(output), "with nothing over the line, no headroom reason is handed on")
+        name_over_limit(over_limit(weights, scheduled, cap), output)
+        expect(open(output).read() == "over=B.Test#2/2: 290 s, over 288 s (60% of the 480 s cap)\n",
+               "the unit over the line is handed on by name")
 
         # A synthetic repository for the assignment check, with the REAL shard-assign.sh.
         repo = os.path.join(t, "repo")
@@ -587,6 +601,7 @@ def main(argv: list[str]) -> int:
         problems = over_limit(unit_weights(*read_table(a.table)), scheduled, cap)
         for p in problems:
             print(f"::error::shard headroom: {p}. Split the project (SPLIT RULE in shard-assign.sh)")
+        name_over_limit(problems, os.environ.get("GITHUB_OUTPUT", ""))
         if not scheduled:
             print("::error::shard headroom: found no scheduled unit — refusing to pass having checked nothing")
         print(f"shard-weights: {len(scheduled)} units against {cap * MAX_CAP_FRACTION:.0f} s; {len(problems)} over")
