@@ -53,6 +53,9 @@ internal sealed class ChatCompletionOrchestrator(
     private const int SubtreeRelevanceRankTop = 9;     // Source B — top vector/subtree hit (decreases by rank)
     private const int BroadeningRelevanceRank = 2;     // Source C — cross-namespace broadening
 
+    // How many partitions one list offers.
+    private const int PartitionListLength = 100;
+
     // Once primary sources (A+B) yield this many items, broadening is skipped.
     private const int BroadeningThreshold = 10;
 
@@ -200,11 +203,9 @@ internal sealed class ChatCompletionOrchestrator(
     /// </summary>
     private IObservable<CompletionBatch> ProducePartitionList(string filter, AccessContext caller)
     {
-        var request = new MeshQueryRequest
-        {
-            Query = "namespace:Admin/Partition nodeType:Partition",
-            Limit = 100
-        };
+        // Every partition, then the filter, then the length of the list: a limit on the read dropped names
+        // before they were compared with what was typed.
+        var request = MeshQueryRequest.FromQuery("namespace:Admin/Partition nodeType:Partition").Complete();
         return ReadAs(caller, () => meshService.Query<MeshNode>(request))
             .Take(1)
             .Select(change =>
@@ -213,6 +214,7 @@ internal sealed class ChatCompletionOrchestrator(
                     .Select(n => n.Path?.Split('/').LastOrDefault())
                     .Where(seg => !string.IsNullOrEmpty(seg) && MatchesPartitionFilter(seg!, filter))
                     .OrderBy(seg => seg, StringComparer.OrdinalIgnoreCase)
+                    .Take(PartitionListLength)
                     .Select(seg => new AutocompleteItem(
                         Label: seg!,
                         InsertText: $"@/{seg}/",
