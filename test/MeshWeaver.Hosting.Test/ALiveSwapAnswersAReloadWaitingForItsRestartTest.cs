@@ -4,8 +4,10 @@ using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Reactive.Linq;
+using System.Reactive.Subjects;
 using System.Threading;
 using System.Threading.Tasks;
+using MeshWeaver.Data;
 using MeshWeaver.Fixture;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting.Monolith.TestBase;
@@ -37,8 +39,22 @@ public class ALiveSwapAnswersAReloadWaitingForItsRestartTest(ITestOutputHelper o
         Directory.CreateDirectory(moduleRoot);
         return base.ConfigureMesh(builder)
             .AddPluginCatalog()
-            .ConfigureServices(services => services.AddSingleton(new ModuleLandingService(null, moduleRoot, null)));
+            .ConfigureServices(services => services.AddSingleton(new ModuleLandingService(null, moduleRoot, null)))
+            .ConfigureDefaultNodeHub(config => config.AddDeliveryPipeline(pipeline => pipeline.AddPipeline((delivery, ct, next) =>
+            {
+                if (delivery.Message is not PatchDataRequest
+                    || !pipeline.Hub.Address.ToString().StartsWith(ModuleReloadRequest.Namespace + "/", StringComparison.OrdinalIgnoreCase)
+                    || Interlocked.Decrement(ref writesToRefuse) < 0)
+                    return next(delivery, ct);
+                refused.OnNext(pipeline.Hub.Address.ToString());
+                pipeline.Hub.Post(new PatchDataResponse(false, 0) { Error = "refused by the test" }, o => o.ResponseFor(delivery));
+                return Observable.Return(delivery.Processed());
+            })));
     }
+
+    // How many writes a request's owner still refuses, and where it refused one.
+    private int writesToRefuse;
+    private readonly ReplaySubject<string> refused = new();
 
     private ModuleContexts Contexts => Mesh.ServiceProvider.GetRequiredService<ModuleContexts>();
     private AccessService Access => Mesh.ServiceProvider.GetRequiredService<AccessService>();
@@ -66,14 +82,9 @@ public class ALiveSwapAnswersAReloadWaitingForItsRestartTest(ITestOutputHelper o
             .Where(until)
             .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
 
-    [Fact(Timeout = 240_000)]
-    public async Task AModuleSwappedInWhileTheRequestWaits_CompletesIt()
+    /// <summary>A request for 2.0.0 that waits for the restart it asked for.</summary>
+    private async Task<string> WaitingForRestart(string id, CancellationToken ct)
     {
-        var ct = TestContext.Current.CancellationToken;
-        Serve(await Land("1.0.0", 1, ct));
-        var next = await Land("2.0.0", 2, ct);
-        const string id = "waiting-for-restart";
-        const string path = ModuleReloadRequest.Namespace + "/" + id;
         await Access.RunAsSystem(() => NodeFactory.CreateNode(new MeshNode(id, ModuleReloadRequest.Namespace)
         {
             Name = "Reload", NodeType = ModuleReloadRequest.NodeType, State = MeshNodeState.Active,
@@ -85,6 +96,41 @@ public class ALiveSwapAnswersAReloadWaitingForItsRestartTest(ITestOutputHelper o
                 Items = [new ModuleReloadItem { Module = Module, RunningVersion = "1.0.0", TargetVersion = "2.0.0" }],
             },
         })).Timeout(TestTimeouts.Convergence).Await(ct);
+        return ModuleReloadRequest.Namespace + "/" + id;
+    }
+
+    /// <summary>The report's write is refused once: the replica reports again at the next change it hears.</summary>
+    [Fact(Timeout = 240_000)]
+    public async Task AReportThatCouldNotBeWritten_IsSentAgain()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var before = await Land("1.0.0", 1, ct);
+        Serve(before);
+        var next = await Land("2.0.0", 2, ct);
+        var path = await WaitingForRestart("report-refused-once", ct);
+
+        Volatile.Write(ref writesToRefuse, 1);
+        Serve(next);
+        Assert.Equal(path, await refused.FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct));
+        // Control: the refused report is not on the request.
+        Assert.Empty((await Request(path, _ => true, ct)).Replicas);
+
+        // The next changes this process hears. It ends on 2.0.0, and the owner takes writes again.
+        Serve(before);
+        Serve(next);
+
+        var done = await Request(path, r => ModuleReloadStatus.IsTerminal(r.Status), ct);
+        Assert.Equal(ModuleReloadStatus.Done, done.Status);
+        Assert.Equal("2.0.0", Assert.Single(done.Replicas.Values).Loaded[Module]);
+    }
+
+    [Fact(Timeout = 240_000)]
+    public async Task AModuleSwappedInWhileTheRequestWaits_CompletesIt()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        Serve(await Land("1.0.0", 1, ct));
+        var next = await Land("2.0.0", 2, ct);
+        var path = await WaitingForRestart("waiting-for-restart", ct);
 
         // Control: another change of the served modules, this one still on 1.0.0, answers nothing.
         Serve(ModuleActivationSidecar.Read(moduleRoot).Entries.Single(e => e.Name == Module).PreviousDirectory!);
