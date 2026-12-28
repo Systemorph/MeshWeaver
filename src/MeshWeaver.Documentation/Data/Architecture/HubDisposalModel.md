@@ -906,7 +906,10 @@ logged "NOTHING in its dependency network was recycled", which happened twice on
 logs each retry at `Warning`. Every attempt re-reads whether the request already exists at its id first, so a
 create that landed without a verdict is answered rather than written twice (an `already exists` on our own id
 is the same answer). A refusal of the request itself (validation, access, an unknown type) is never retried,
-and a store that stays unavailable still faults the cascade at `Error`. Pinned by
+and a store that stays unavailable still faults the cascade at `Error`. A CASCADE asks up to
+`CascadeWriteAttempts` (10) times, a minute apart after the second retry: nobody waits for its answer, and on
+2026-12-22 the write lane stayed held through all three attempts, which left the old build running
+(MeshWeaver#8868). A mesh that is stopping ends the wait. Pinned by
 `ActivationRecycleWriteRetryTest` (Graph.Test, on a virtual clock).
 
 What this does NOT do, deliberately: it recompiles nothing (the Recycle tool's forced release stamp on

@@ -129,8 +129,16 @@ public static class ActivationRecycle
     /// </summary>
     public const int WriteAttempts = 3;
 
-    /// <summary>The pause before write attempt <c>n + 1</c> (n = 1, 2, …): 5 s, then 15 s.</summary>
-    public static TimeSpan WriteRetryDelay(int failedAttempts) => TimeSpan.FromSeconds(failedAttempts <= 1 ? 5 : 15);
+    /// <summary>
+    /// How often a recycle CASCADE writes its request. Nobody waits for that answer, and giving up leaves every live
+    /// activation of the type on its old build until a person recycles it. On 2026-12-22 the store's write lane stayed
+    /// held through all <see cref="WriteAttempts"/> attempts (110 s), so the cascade asks for about twelve minutes.
+    /// </summary>
+    internal const int CascadeWriteAttempts = 10;
+
+    /// <summary>The pause before write attempt <c>n + 1</c> (n = 1, 2, …): 5 s, then 15 s, then a minute each.</summary>
+    public static TimeSpan WriteRetryDelay(int failedAttempts) =>
+        TimeSpan.FromSeconds(failedAttempts switch { <= 1 => 5, 2 => 15, _ => 60 });
 
     /// <summary>
     /// Whether writing a request failed in a way that says NOTHING about the request, so asking again is the right
@@ -147,14 +155,16 @@ public static class ActivationRecycle
     /// Runs <paramref name="attempt"/> up to <paramref name="attempts"/> times while it fails with a
     /// <see cref="IsRetryableWriteFailure">retryable</see> error, pausing <see cref="WriteRetryDelay"/> on
     /// <paramref name="scheduler"/> between attempts, and reporting each retry through <paramref name="onRetry"/>. Any
-    /// other error, and the last retryable one, propagate unchanged. Cold.
+    /// other error, and the last retryable one, propagate unchanged; so does the last error once
+    /// <paramref name="abandon"/> says after a pause that asking again is pointless. Cold.
     ///
     /// <para>🚨 Each attempt must be IDEMPOTENT. <see cref="Request"/>'s is: it re-reads whether the request already
     /// exists at its id before it writes, so a create that DID land but reached no verdict in time is answered by the
     /// next attempt's read instead of being written twice.</para>
     /// </summary>
     internal static IObservable<T> RetryingUnavailableWrites<T>(
-        Func<IObservable<T>> attempt, int attempts, IScheduler scheduler, Action<Exception, int>? onRetry = null)
+        Func<IObservable<T>> attempt, int attempts, IScheduler scheduler, Action<Exception, int>? onRetry = null,
+        Func<bool>? abandon = null)
     {
         IObservable<T> From(int number) =>
             Observable.Defer(attempt).Catch<T, Exception>(error =>
@@ -162,7 +172,8 @@ public static class ActivationRecycle
                 if (number >= attempts || !IsRetryableWriteFailure(error))
                     return Observable.Throw<T>(error);
                 onRetry?.Invoke(error, number);
-                return Observable.Timer(WriteRetryDelay(number), scheduler).SelectMany(_ => From(number + 1));
+                return Observable.Timer(WriteRetryDelay(number), scheduler).SelectMany(_ =>
+                    abandon?.Invoke() == true ? Observable.Throw<T>(error) : From(number + 1));
             });
         return From(1);
     }
@@ -252,7 +263,12 @@ public static class ActivationRecycle
     /// path is answered and nothing is written again. Letters, digits and '-' only, at most
     /// <see cref="MaxIdLength"/>; any other id is refused rather than rewritten, so two ids never
     /// collapse onto one request.</param>
-    public static IObservable<ActivationRecycleTicket> Request(IMessageHub hub, ActivationRecycleRequest request, string? id = null)
+    public static IObservable<ActivationRecycleTicket> Request(IMessageHub hub, ActivationRecycleRequest request, string? id = null) =>
+        RequestAsking(writeAttempts: WriteAttempts, hub, request, id);
+
+    /// <summary><see cref="Request"/> for a caller that states how often the store may be asked while it is unavailable.</summary>
+    internal static IObservable<ActivationRecycleTicket> RequestAsking(
+        int writeAttempts, IMessageHub hub, ActivationRecycleRequest request, string? id = null)
     {
         if (Validate(request) is { } refusal)
             return Observable.Return(new ActivationRecycleTicket(null, refusal));
@@ -299,10 +315,11 @@ public static class ActivationRecycle
                                 ? Observable.Return(new ActivationRecycleTicket(path, null))
                                 : Observable.Throw<ActivationRecycleTicket>(error)));
                 var logger = hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(ActivationRecycle));
-                return RetryingUnavailableWrites(WriteOnce, WriteAttempts, Scheduler.Default,
+                return RetryingUnavailableWrites(WriteOnce, writeAttempts, Scheduler.Default,
                     (error, attempt) => logger?.LogWarning(
                         "[ActivationRecycle] writing {Path} was refused as unavailable (attempt {Attempt} of {Attempts}: {Reason}) — asking again in {Delay}",
-                        path, attempt, WriteAttempts, error.Message, WriteRetryDelay(attempt)));
+                        path, attempt, writeAttempts, error.Message, WriteRetryDelay(attempt)),
+                    () => hub.IsDisposing);
             })
             .Take(1);
     }

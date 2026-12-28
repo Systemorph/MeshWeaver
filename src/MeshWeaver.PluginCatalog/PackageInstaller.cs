@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Reactive;
+using System.Reactive.Concurrency;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Text.Json;
@@ -1055,6 +1056,10 @@ public static class PackageInstaller
     /// <c>_Policy</c> storm). One call site writes; this one only looks, and it cannot schedule
     /// another pass because it never writes anything.</para>
     ///
+    /// <para>🚨 "Absent" is said only when the store ANSWERED so. A store that did not answer used to be
+    /// reported as a partition nobody can read (#9417); it is a Warning now, because the shape may be there.
+    /// </para>
+    ///
     /// <para>Never fatal — the content is committed by the time this runs, and failing the install
     /// would trade an unreadable partition for no partition at all. LOUD is the point: before this,
     /// "published nothing" and "published correctly" were the same silent success. The poll is the
@@ -1070,28 +1075,75 @@ public static class PackageInstaller
         if (marker is null || persistence is null)
             return Observable.Return(Unit.Default);
 
-        return Observable
-            .Interval(TimeSpan.FromMilliseconds(100)).StartWithInline(0L)
-            .SelectMany(_ => persistence.Exists(marker))
-            .Where(exists => exists)
-            .FirstAsync()
-            .Timeout(DeclaredAccessVerifyBudget)
-            .Select(_ => Unit.Default)
-            .Catch((Exception exception) =>
+        return AwaitMarker(() => persistence.Exists(marker), Scheduler.Default)
+            .Do(reading =>
             {
-                logger?.LogError(exception,
-                    "[PackageInstaller] {Id} finished installing into {Partition} but its declared "
-                    + "access never converged — {Marker} is absent, so the partition is unreadable "
-                    + "to everyone the manifest declares may read it.",
-                    manifest.Id, partition, marker);
-                return Observable.Return(Unit.Default);
+                if (reading.Verdict == MarkerVerdict.Absent)
+                    logger?.LogError(
+                        "[PackageInstaller] {Id} finished installing into {Partition} but its declared "
+                        + "access never converged — {Marker} is absent, so the partition is unreadable "
+                        + "to everyone the manifest declares may read it.",
+                        manifest.Id, partition, marker);
+                else if (reading.Verdict == MarkerVerdict.Unread)
+                    logger?.LogWarning(reading.Fault,
+                        "[PackageInstaller] {Id} finished installing into {Partition}, but whether its "
+                        + "declared access landed is NOT known: the store did not answer for {Marker} "
+                        + "within {Seconds}s. The next start asserts the declared access again.",
+                        manifest.Id, partition, marker, DeclaredAccessVerifyBudget.TotalSeconds);
+            })
+            .Select(_ => Unit.Default);
+    }
+
+    /// <summary>What the store said about the declared-access marker.</summary>
+    internal enum MarkerVerdict { Present, Absent, Unread }
+
+    /// <summary>The verdict, and for <see cref="MarkerVerdict.Unread"/> the last fault of the store, if it gave one.</summary>
+    internal readonly record struct MarkerReading(MarkerVerdict Verdict, Exception? Fault = null);
+
+    /// <summary>
+    /// Asks <paramref name="exists"/> until it answers <c>true</c> or <see cref="DeclaredAccessVerifyBudget"/>
+    /// is spent. ONE question at a time: the next is asked only after the last was answered, so a store that
+    /// stalls is not also given ten more reads a second. Emits once, never errors. Cold.
+    /// </summary>
+    /// <param name="exists">One read of the marker.</param>
+    /// <param name="scheduler">The clock of the pauses and of the budget.</param>
+    internal static IObservable<MarkerReading> AwaitMarker(Func<IObservable<bool>> exists, IScheduler scheduler)
+    {
+        IObservable<(bool? Found, Exception? Fault, DateTimeOffset At)> Ask() =>
+            Observable.Defer(exists)
+                .Take(1)
+                .Select(found => (Found: (bool?)found, Fault: (Exception?)null))
+                .Catch((Exception fault) => Observable.Return((Found: (bool?)null, Fault: (Exception?)fault)))
+                .Select(answer => (answer.Found, answer.Fault, scheduler.Now));
+
+        IObservable<(bool? Found, Exception? Fault, DateTimeOffset At)> From() =>
+            Ask().Concat(Observable.Defer(() =>
+                Observable.Timer(DeclaredAccessProbeInterval, scheduler).SelectMany(_ => From())));
+
+        return From()
+            .TakeUntil(answer => answer.Found == true)
+            .TakeUntil(Observable.Timer(DeclaredAccessVerifyBudget, scheduler))
+            .Select(answer => ((bool? Found, Exception? Fault, DateTimeOffset At)?)answer)
+            .LastOrDefaultAsync()
+            .Select(last => last switch
+            {
+                { Found: true } => new MarkerReading(MarkerVerdict.Present),
+                // An old "no" says nothing about a store that has gone silent since.
+                { Found: false } no when scheduler.Now - no.At <= DeclaredAccessAnswerAge => new MarkerReading(MarkerVerdict.Absent),
+                _ => new MarkerReading(MarkerVerdict.Unread, last?.Fault),
             });
     }
 
+    /// <summary>The pause between an answer about the marker and the next question.</summary>
+    private static readonly TimeSpan DeclaredAccessProbeInterval = TimeSpan.FromMilliseconds(100);
+
+    /// <summary>How old the store's last "no" may be, when the budget ends, to still count as its answer.</summary>
+    private static readonly TimeSpan DeclaredAccessAnswerAge = TimeSpan.FromSeconds(5);
+
     /// <summary>Bound on the declared-access post-condition poll. Its expiry is a DIAGNOSIS (the
-    /// error above), never a retry and never a delay anything waits on in the healthy case — the
+    /// line above), never a retry and never a delay anything waits on in the healthy case — the
     /// marker is normally already there on the first probe.</summary>
-    private static readonly TimeSpan DeclaredAccessVerifyBudget = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan DeclaredAccessVerifyBudget = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Establishes the access a package's MANIFEST declares — the ONE access-establishment step of
