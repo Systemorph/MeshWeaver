@@ -258,24 +258,24 @@ public sealed partial class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDispo
             sdkLogs);
         try
         {
-            return await McpClient.CreateAsync(
+            // 🚨 Only a SUCCESSFUL connect ends the phase. The factory belongs to this one attempt, so whatever
+            // the SDK still writes after a failure (its transport closing, a background read) is about the
+            // connect that was reported below, never about a session (#9723).
+            return await sdkLogs.EndAfter(() => McpClient.CreateAsync(
                 transport,
                 new McpClientOptions { ClientInfo = new Implementation { Name = ClientName, Version = ClientVersion } },
                 sdkLogs,
-                ct).ConfigureAwait(false);
+                ct)).ConfigureAwait(false);
         }
         // The CALLER's cancellation is not a failure to report; an HttpClient timeout surfaces as a
         // TaskCanceledException with the caller's token untouched, and that IS an unreachable remote.
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
+            // "Failed", not "could not be reached": a refused token and a protocol error end here too (#9723).
             _loggerFactory.CreateLogger<McpRemoteMeshClient>().LogWarning(ex,
-                "[RemoteMesh] the remote mesh {Endpoint} could not be reached ({Error}: {Message}); the next call dials again",
+                "[RemoteMesh] the connect to the remote mesh {Endpoint} failed ({Error}: {Message}); the next call dials again",
                 _endpoint.GetLeftPart(UriPartial.Authority), ex.GetType().Name, ex.Message);
             throw;
-        }
-        finally
-        {
-            sdkLogs.EndConnect();
         }
     }
 
