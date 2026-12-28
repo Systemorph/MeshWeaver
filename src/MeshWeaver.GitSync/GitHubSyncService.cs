@@ -668,9 +668,10 @@ public sealed class GitHubSyncService
                                 // either. When the declines are the ONLY thing keeping this verdict
                                 // from being final, the condition they wait for is recorded, and the
                                 // triggers skip this commit until it changes (or the repo moves).
-                                attemptDeclinedUnder: x.Result.VerdictIsFinal && anyDeclined
+                                attemptDeclinedUnder: FinalButForTheList(x.Result) && anyDeclined
                                     ? ModuleSyncDecision.AttemptDeclineCondition(x.Modules)
                                     : null,
+                                attemptListGap: FinalButForTheList(x.Result) ? x.Result.PartitionListGap : null,
                                 // 🚨 The hold is on the RECORD, not only in the log (#4063's lesson
                                 // one level down): a held source that says nothing is
                                 // indistinguishable from one that is up to date, and this list is
@@ -808,7 +809,22 @@ public sealed class GitHubSyncService
            && string.Equals(recorded, currentCondition, StringComparison.Ordinal)
            && AttemptedUnderCurrentConfig(config, commitSha);
 
-    /// <summary>The commit + configuration half both verdict predicates share: the last attempt read
+    /// <summary>Whether the run would have reached a final verdict if the list of the Space's nodes had been
+    /// whole. Pure.</summary>
+    private static bool FinalButForTheList(StaticRepoImportResult result)
+        => (result.PartitionListGap is null ? result : result with { PruneRefused = false }).VerdictIsFinal;
+
+    /// <summary>
+    /// Whether the last attempt at <paramref name="commitSha"/> left nothing undone but its deletions, because
+    /// the list of the Space's nodes had a gap (<see cref="GitHubSyncConfig.LastAttemptListGap"/>). While the
+    /// gap is there, a trigger skips the commit: fetching and importing it again would leave the same
+    /// deletions out. Pure.
+    /// </summary>
+    internal static bool WaitsForAWholeListAt(GitHubSyncConfig? config, string? commitSha)
+        => config is { LastAttemptListGap: { Length: > 0 } }
+           && AttemptedUnderCurrentConfig(config, commitSha);
+
+    /// <summary>The commit + configuration half the verdict predicates share: the last attempt read
     /// <paramref name="commitSha"/> (prefix match, ≥ 7 hex) under the configuration the source
     /// carries now.</summary>
     private static bool AttemptedUnderCurrentConfig(GitHubSyncConfig config, string? commitSha)
@@ -934,7 +950,7 @@ public sealed class GitHubSyncService
         => result.PartitionListGap is not { } gap
             ? null
             : $"Nothing was deleted on this pass: the list of the Space's nodes was incomplete ({gap}). "
-              + "The next sync tries the deletions again.";
+              + "They follow as soon as the list is whole.";
 
     /// <summary>
     /// The <see cref="GitHubSyncConfig.LastSyncNote"/> an import earns when it HELD one or more
@@ -1933,6 +1949,7 @@ public sealed class GitHubSyncService
         string? attemptedCommitSha = null, bool attemptWasFinal = false,
         GitHubSyncConfig? attemptedConfig = null,
         string? attemptDeclinedUnder = null,
+        string? attemptListGap = null,
         ImmutableList<BundleHeldNodeType>? bundleHeld = null,
         ImmutableList<ModuleSyncOutcome>? modules = null,
         ImmutableDictionary<string, string>? moduleVersions = null,
@@ -1980,6 +1997,7 @@ public sealed class GitHubSyncService
                     // 🚨 MeshWeaver#8020 — what a decline-only verdict waits for, cleared with the
                     // pair: a condition attached to no attempt would licence a skip of nothing.
                     LastAttemptDeclinedUnder = attemptedCommitSha is { Length: > 0 } ? attemptDeclinedUnder : null,
+                    LastAttemptListGap = attemptedCommitSha is { Length: > 0 } ? attemptListGap : null,
                     // 🚨 #3845 hole 4 — the NodeTypes whose sources this attempt held back, with the
                     // fingerprint each waits for. Written on EVERY conclusion like the attempt pair
                     // above (null clears it), because it describes the LAST attempt: a stale entry

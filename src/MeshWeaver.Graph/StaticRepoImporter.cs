@@ -984,6 +984,30 @@ public static class StaticRepoImporter
     public const string RetiredOutcome = "Retired";
 
     /// <summary>
+    /// The nodes of <paramref name="partition"/> as one answer, or null when the read ended without one. The
+    /// enumeration every deletion of this class is decided on.
+    /// </summary>
+    private static IObservable<QueryResultChange<MeshNode>?> NodesOf(IMeshService meshService, string partition) =>
+        meshService.Query<MeshNode>(MeshQueryRequest.FromQuery($"path:{partition} scope:descendants").Complete())
+            .Take(1)
+            .Select(change => (QueryResultChange<MeshNode>?)change)
+            .DefaultIfEmpty(null);
+
+    /// <summary>
+    /// The gap the list of <paramref name="partition"/>'s nodes has right now, or null when it is whole: the
+    /// question of <see cref="StaticRepoImportResult.PartitionListGap"/> without an import around it. A read
+    /// that fails is a gap too.
+    /// </summary>
+    /// <param name="hub">The hub whose query service answers. The read runs as System, as an import does.</param>
+    /// <param name="partition">The partition to list.</param>
+    /// <returns>One value.</returns>
+    public static IObservable<string?> PartitionListGapNow(IMessageHub hub, string partition) =>
+        hub.ServiceProvider.GetService<AccessService>()
+            .RunAsSystem(() => NodesOf(hub.ServiceProvider.GetRequiredService<IMeshService>(), partition))
+            .Select(NodeTypeInstanceProbe.GapOf)
+            .Catch((Exception ex) => Observable.Return<string?>(ex.Message));
+
+    /// <summary>
     /// 🚨 <b>The source DELETED the whole folder this partition mirrors</b> — retire what the source
     /// put here, exactly as a per-file deletion prunes one node (<c>Doc/Architecture/SourceRetirement</c>).
     ///
@@ -1030,11 +1054,7 @@ public static class StaticRepoImporter
         return ProvisionPartitions(hub, [partition])
             .SelectMany(_ => Observable.Zip(
                 // An ENUMERATION gating a delete — .Complete(), for the reason Run gives.
-                meshService.Query<MeshNode>(
-                        MeshQueryRequest.FromQuery($"path:{partition} scope:descendants").Complete())
-                    .Take(1)
-                    .Select(change => (QueryResultChange<MeshNode>?)change)
-                    .DefaultIfEmpty(null),
+                NodesOf(meshService, partition),
                 ReadClaimedRoots(hub, [partition]),
                 ReadNodeManifest(hub, partition),
                 (existing, claimed, manifest) => (existing, claimed, manifest)))
@@ -1765,12 +1785,7 @@ public static class StaticRepoImporter
         // point: no future limit may quietly turn this subtree read into a page.
         var existingSubtrees = partitions.Length == 0
             ? Observable.Return((Items: (IEnumerable<MeshNode>)Array.Empty<MeshNode>(), Gap: (string?)null))
-            : Observable.Zip(partitions.Select(p =>
-                    meshService.Query<MeshNode>(
-                            MeshQueryRequest.FromQuery($"path:{p} scope:descendants").Complete())
-                        .Take(1)
-                        .Select(change => (QueryResultChange<MeshNode>?)change)
-                        .DefaultIfEmpty(null)))
+            : Observable.Zip(partitions.Select(p => NodesOf(meshService, p)))
                 .Select(lists => (
                     Items: lists.SelectMany(list => list?.Items ?? []),
                     Gap: lists.Select(NodeTypeInstanceProbe.GapOf).FirstOrDefault(gap => gap is not null)));
