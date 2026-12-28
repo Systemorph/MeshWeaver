@@ -40,6 +40,7 @@ jobs:
       actions: read
     outputs:
       table: ${{ steps.handover.outcome }}   # success = a refreshed table that passed the assignment check
+      over: ${{ steps.headroom.outputs.over }}   # the units over the headroom line, by name; empty for any other red
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,6 +73,7 @@ jobs:
           path: .github/scripts/shard-weights.txt
           if-no-files-found: error
       - name: No unit runs close to its cap
+        id: headroom
         run: python3 .github/scripts/shard-weights.py check-headroom
 
   # The App token exists only here, in a job that runs no repository script.
@@ -104,7 +106,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           BRANCH: ci/weekly-shard-weights
-          RESULT_MAIN: ${{ needs.check.result }}
+          OVER: ${{ needs.check.outputs.over }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -119,11 +121,10 @@ jobs:
           git commit -qam "ci: refresh the shard weight table from the newest green main runs"
           # The branch is this lane's own and holds one generated file, so last week's unmerged table is replaced.
           git push --force origin "$BRANCH"
-          # The table passed the assignment check before it was handed over, so a red here is the headroom check.
-          # A pull request's own guard averages a project's parts and would not say so.
+          # A pull request's own guard averages a project's parts, so a single part over the line is said here.
           NOTE=""
-          if [ "$RESULT_MAIN" != "success" ]; then
-            NOTE="**The run that wrote this table is red: a unit is over the headroom line.** The table is still right to merge, but it does not fix that: split the project named in the run log (the SPLIT RULE in .github/scripts/shard-assign.sh)."
+          if [ -n "$OVER" ]; then
+            NOTE="**Over the headroom line: $OVER.** The table is still right to merge, but it does not fix that: split the project (the SPLIT RULE in .github/scripts/shard-assign.sh)."
           fi
           cat > "$RUNNER_TEMP/body.md" <<EOF
           The weekly measurement found test units that drifted from the committed shard weights. This is the table shard-weights.py refresh wrote from the newest green main runs. The run log names each unit that moved: $RUN_URL
