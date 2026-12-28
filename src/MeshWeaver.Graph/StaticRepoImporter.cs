@@ -219,6 +219,15 @@ public sealed record StaticRepoImportResult(string Partition, string Fingerprint
     public bool PruneRefused { get; init; }
 
     /// <summary>
+    /// Why the list of the PARTITION's nodes had gaps, or null when it was whole. A delete takes everything
+    /// below a node with it, so a pass that does not know what is there deletes nothing
+    /// (<see cref="PruneRefused"/> is then true as well; MeshWeaver#10356). Creates and updates still land.
+    /// Unlike a truncated source this is about the store at that moment, so the same commit is worth
+    /// another try.
+    /// </summary>
+    public string? PartitionListGap { get; init; }
+
+    /// <summary>
     /// 🚨 <b>Issue #3589 — the ONE question the content-addressed import marker answers.</b> True
     /// when this run left the partition EQUAL to the source content it hashed.
     ///
@@ -975,6 +984,30 @@ public static class StaticRepoImporter
     public const string RetiredOutcome = "Retired";
 
     /// <summary>
+    /// The nodes of <paramref name="partition"/> as one answer, or null when the read ended without one. The
+    /// enumeration every deletion of this class is decided on.
+    /// </summary>
+    private static IObservable<QueryResultChange<MeshNode>?> NodesOf(IMeshService meshService, string partition) =>
+        meshService.Query<MeshNode>(MeshQueryRequest.FromQuery($"path:{partition} scope:descendants").Complete())
+            .Take(1)
+            .Select(change => (QueryResultChange<MeshNode>?)change)
+            .DefaultIfEmpty(null);
+
+    /// <summary>
+    /// The gap the list of <paramref name="partition"/>'s nodes has right now, or null when it is whole: the
+    /// question of <see cref="StaticRepoImportResult.PartitionListGap"/> without an import around it. A read
+    /// that fails is a gap too.
+    /// </summary>
+    /// <param name="hub">The hub whose query service answers. The read runs as System, as an import does.</param>
+    /// <param name="partition">The partition to list.</param>
+    /// <returns>One value.</returns>
+    public static IObservable<string?> PartitionListGapNow(IMessageHub hub, string partition) =>
+        hub.ServiceProvider.GetService<AccessService>()
+            .RunAsSystem(() => NodesOf(hub.ServiceProvider.GetRequiredService<IMeshService>(), partition))
+            .Select(NodeTypeInstanceProbe.GapOf)
+            .Catch((Exception ex) => Observable.Return<string?>(ex.Message));
+
+    /// <summary>
     /// 🚨 <b>The source DELETED the whole folder this partition mirrors</b> — retire what the source
     /// put here, exactly as a per-file deletion prunes one node (<c>Doc/Architecture/SourceRetirement</c>).
     ///
@@ -1021,17 +1054,27 @@ public static class StaticRepoImporter
         return ProvisionPartitions(hub, [partition])
             .SelectMany(_ => Observable.Zip(
                 // An ENUMERATION gating a delete — .Complete(), for the reason Run gives.
-                meshService.Query<MeshNode>(
-                        MeshQueryRequest.FromQuery($"path:{partition} scope:descendants").Complete())
-                    .Take(1)
-                    .Select(change => (IReadOnlyList<MeshNode>)change.Items.ToArray()),
+                NodesOf(meshService, partition),
                 ReadClaimedRoots(hub, [partition]),
                 ReadNodeManifest(hub, partition),
                 (existing, claimed, manifest) => (existing, claimed, manifest)))
             .Take(1)
             .SelectMany(read =>
             {
-                var candidates = RetirementCandidates(partition, read.existing, read.manifest.Keys, read.claimed);
+                var gap = NodeTypeInstanceProbe.GapOf(read.existing);
+                if (read.existing is not { } existing || gap is not null)
+                {
+                    logger?.LogWarning(
+                        "[StaticRepoImport] {Partition}: the source folder was deleted, but the list of the "
+                        + "partition's nodes is incomplete ({Gap}). Nothing is retired on this pass; the next one asks again.",
+                        partition, gap);
+                    return Observable.Return(new StaticRepoImportResult(partition, "retired", RetiredOutcome)
+                    {
+                        PruneRefused = true,
+                        PartitionListGap = gap,
+                    });
+                }
+                var candidates = RetirementCandidates(partition, existing.Items, read.manifest.Keys, read.claimed);
                 logger?.LogInformation(
                     "[StaticRepoImport] {Partition}: the source folder was deleted — retiring {Count} "
                     + "node(s) the source imported ({Types} NodeType(s) among them).",
@@ -1741,13 +1784,11 @@ public static class StaticRepoImporter
         // a bound from anywhere pages a set the caller iterates as complete. Declaring it is the
         // point: no future limit may quietly turn this subtree read into a page.
         var existingSubtrees = partitions.Length == 0
-            ? Observable.Return((IEnumerable<MeshNode>)Array.Empty<MeshNode>())
-            : Observable.Zip(partitions.Select(p =>
-                    meshService.Query<MeshNode>(
-                            MeshQueryRequest.FromQuery($"path:{p} scope:descendants").Complete())
-                        .Take(1)
-                        .Select(c => (IEnumerable<MeshNode>)c.Items)))
-                .Select(lists => lists.SelectMany(x => x));
+            ? Observable.Return((Items: (IEnumerable<MeshNode>)Array.Empty<MeshNode>(), Gap: (string?)null))
+            : Observable.Zip(partitions.Select(p => NodesOf(meshService, p)))
+                .Select(lists => (
+                    Items: lists.SelectMany(list => list?.Items ?? []),
+                    Gap: lists.Select(NodeTypeInstanceProbe.GapOf).FirstOrDefault(gap => gap is not null)));
 
         return provision
             // Root-first: ensure the Space partition root exists (standard import step) before the
@@ -1759,7 +1800,7 @@ public static class StaticRepoImporter
             // (a claimed root is left untouched, and an "already exists" applied nothing).
             .SelectMany(_ => EnsureRoot(hub, source, root, activityPath, logger))
             .SelectMany(rootWrites => existingSubtrees.Take(1)
-                .Select(items => (Items: items, RootWritten: rootWrites > 0)))
+                .Select(listed => (listed.Items, listed.Gap, RootWritten: rootWrites > 0)))
             .Take(1)
             // Authoritatively read each partition ROOT's claim (GetMeshNodeStream, NOT the lagged query
             // snapshot above): a just-set "sync: none" (ExcludeThisAndChildren) must be honoured even
@@ -1781,7 +1822,7 @@ public static class StaticRepoImporter
                     // partition now that updates recompile what they change).
                     ReadNodeManifest(hub, source.Partition),
                     (claimedRoots, previousContentPaths, nodeManifest) =>
-                        (existingItems: rooted.Items, rootWritten: rooted.RootWritten,
+                        (existingItems: rooted.Items, listGap: rooted.Gap, rootWritten: rooted.RootWritten,
                             claimedRoots, previousContentPaths, nodeManifest)))
             .SelectMany(snapshot =>
             {
@@ -2327,6 +2368,9 @@ public static class StaticRepoImporter
                     // enumerate itself in full (a TRUNCATED GitHub tree — HTTP 200, partial body), the
                     // prune's premise is gone and nothing is removed at all (issue #3589).
                     var sourceListingIsComplete = source.ListingIsComplete;
+                    // …and the other half: the partition's own list. With a gap in it nobody knows what
+                    // lies below a candidate, and its delete would take that along (MeshWeaver#10356).
+                    var partitionListGap = snapshot.listGap;
                     // 🚨 #7611: a node the source's own DECLARED rules now exclude (a GitSync Ignore
                     // pattern added after it was imported) is no longer spared as never-mirrored. The
                     // provenance guard inside ComputePrunableNodes still has to pass, so only a node
@@ -2339,7 +2383,7 @@ public static class StaticRepoImporter
                     var toPrune = ComputePrunableNodes(
                         existing.Values, nodes.Select(n => n.Path), manifest.Keys, excludedRoots, syncMode,
                         SparedAsNeverMirrored(source, manifest),
-                        sourceListingIsComplete);
+                        sourceListingIsComplete && partitionListGap is null);
                     // 🚨 The retired-ancestor guard (WithoutRetiredAncestorsOfSurvivors) runs AFTER
                     // the conflict policy below, never before it (review on #7641): a retired node the
                     // guard keeps because of a surviving child must still reach the policy, or a
@@ -2499,6 +2543,17 @@ public static class StaticRepoImporter
                                     .WithKey("activity.import.pruneRefusedBound",
                                         ("partition", source.Partition)),
                             }
+                            : partitionListGap is not null
+                            ? new[]
+                            {
+                                new LogMessage(
+                                    $"⛔ Pruned nothing in {source.Partition}: the list of its nodes is incomplete "
+                                    + $"({partitionListGap}), so nobody knows what a deletion would take along. "
+                                    + "Creates and updates were made; the next import tries the deletions again.",
+                                    Microsoft.Extensions.Logging.LogLevel.Warning)
+                                    .WithKey("activity.import.pruneRefusedPartitionList",
+                                        ("partition", source.Partition), ("reason", partitionListGap)),
+                            }
                             : sourceListingIsComplete
                             ? Array.Empty<LogMessage>()
                             : new[]
@@ -2512,6 +2567,11 @@ public static class StaticRepoImporter
                                     .WithKey("activity.import.pruneRefusedIncompleteListing",
                                         ("partition", source.Partition)),
                             };
+                        if (partitionListGap is not null)
+                            logger?.LogWarning(
+                                "[StaticRepoImport] {Partition}: prune REFUSED — the list of the partition's nodes is "
+                                + "incomplete ({Gap}). Nothing was deleted; the next import tries again.",
+                                source.Partition, partitionListGap);
                         if (!sourceListingIsComplete)
                             logger?.LogWarning(
                                 "[StaticRepoImport] {Partition}: prune REFUSED — the source listing is "
@@ -2680,6 +2740,8 @@ public static class StaticRepoImporter
                             // to be told the prune was refused, not that it looked and found nothing.
                             var prunedNote = prunedPaths.Count > 0
                                 ? $"pruned {prunedPaths.Count} ({string.Join(", ", prunedPaths)})"
+                                : partitionListGap is not null
+                                    ? $"pruned 0 (REFUSED — the list of the partition's nodes was incomplete: {partitionListGap})"
                                 : sourceListingIsComplete
                                     ? "pruned 0"
                                     : "pruned 0 (REFUSED — the source listing was incomplete)";
@@ -2759,7 +2821,8 @@ public static class StaticRepoImporter
                                 // separate "looked and found nothing" from "could not look", and the
                                 // second is not convergence: a run that could not ask the prune's
                                 // question must not licence the next one to skip asking it too.
-                                PruneRefused = !sourceListingIsComplete,
+                                PruneRefused = !sourceListingIsComplete || partitionListGap is not null,
+                                PartitionListGap = partitionListGap,
                             };
                         });
                         }));

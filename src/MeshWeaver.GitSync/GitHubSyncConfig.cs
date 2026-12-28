@@ -309,6 +309,19 @@ public record GitHubSyncConfig
     public string? LastAttemptDeclinedUnder { get; init; }
 
     /// <summary>
+    /// Why the attempt at <see cref="LastAttemptedCommitSha"/> left its deletions out: the gap in the list of
+    /// the Space's nodes (<c>StaticRepoImportResult.PartitionListGap</c>; MeshWeaver#10356). Null when
+    /// the list was whole, or when something else kept the verdict open as well.
+    ///
+    /// <para>Such a gap can last (two paths that differ only in letter case), and importing the commit again
+    /// then changes nothing. So the triggers read the list first and skip the commit while the gap is there
+    /// (<c>GitHubSyncService.WaitsForAWholeListAt</c>). Cleared with the attempt pair. Set by the sync
+    /// operation; not user-editable.</para>
+    /// </summary>
+    [Browsable(false)]
+    public string? LastAttemptListGap { get; init; }
+
+    /// <summary>
     /// WHY the last attempt did not move the source — the hold reason of the sealed-publication
     /// gate ("built at X, not sealed for this instance …"), or the reconciler's finding — so an
     /// operator reading the config sees the cause rather than only the outcome. Cleared by the

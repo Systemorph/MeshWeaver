@@ -665,7 +665,7 @@ public sealed class GitHubWebhookProcessor
             .Select(match => (Match: match, Parsed: match.Configs
                 .Select(node => (Node: node, Config: SyncedConfig(node)))
                 .ToList()))
-            .SelectMany(read => GateInputs(read.Parsed.Select(p => p.Config)).Select(gate => (read.Match, read.Parsed, gate)))
+            .SelectMany(read => GateInputs(read.Parsed, headSha).Select(gate => (read.Match, read.Parsed, gate)))
             // 🚨 The seal walk is BLOCKING file I/O on the bundle share (MeshWeaver#8791): it runs on a
             // cancellable FileSystem leaf, never inline here. Inline, it ran on whichever thread
             // delivered the config query — inside ANOTHER leaf's admission region, with no token —
@@ -761,7 +761,7 @@ public sealed class GitHubWebhookProcessor
                     // over). A source ALREADY at the sealed commit must still say why the build did
                     // not arrive (#4063); a final verdict is deliberately NOT recorded as a hold,
                     // because a hold clears the attempt pair that licences this very skip.
-                    if (CommitSkipReason(cfg, plan.Commit!, gate.DeclineConditionNow) is { } landingReason)
+                    if (CommitSkipReason(cfg, plan.Commit!, gate.DeclineConditionNow, gate.ListGaps.GetValueOrDefault(node.Path)) is { } landingReason)
                     {
                         if (plan.Redirected)
                         {
@@ -936,7 +936,7 @@ public sealed class GitHubWebhookProcessor
     /// (<c>GitHubSyncService.ReimportAtCommit</c>) never consults this predicate at all.</para>
     /// </summary>
     private static string? SkipReason(GitHubSyncConfig? cfg, string branch, string headSha)
-        => ConfigurationSkipReason(cfg, branch) ?? CommitSkipReason(cfg, headSha, declineConditionNow: null);
+        => ConfigurationSkipReason(cfg, branch) ?? CommitSkipReason(cfg, headSha, declineConditionNow: null, listGapNow: null);
 
     /// <summary>
     /// What one fan-out reads ONCE besides the configs: the retired-package classifier
@@ -947,9 +947,12 @@ public sealed class GitHubWebhookProcessor
     /// <param name="Retired">Config path + content → the retirement, or null.</param>
     /// <param name="DeclineConditionNow">Recorded outcomes → the condition recomputed under the current
     /// inputs; null when no candidate needed it.</param>
+    /// <param name="ListGaps">Config path → the gap the Space's node list has now, for the sources that wait
+    /// for a whole list at the delivered commit (<see cref="GitHubSyncService.WaitsForAWholeListAt"/>).</param>
     private sealed record FanOutGate(
         Func<string, GitHubSyncConfig?, RetiredSyncSource?> Retired,
-        Func<IEnumerable<ModuleSyncOutcome>?, string?>? DeclineConditionNow);
+        Func<IEnumerable<ModuleSyncOutcome>?, string?>? DeclineConditionNow,
+        ImmutableDictionary<string, string> ListGaps);
 
     /// <summary>What this instance's identity has sealed, and the newest line above it — read once per
     /// delivery.</summary>
@@ -995,17 +998,37 @@ public sealed class GitHubWebhookProcessor
                 SealedPublicationIndex.NewerLineThan(publishedRoot, identity, ct, logger)));
     }
 
-    private IObservable<FanOutGate> GateInputs(IEnumerable<GitHubSyncConfig?> configs)
+    private IObservable<FanOutGate> GateInputs(
+        IReadOnlyCollection<(MeshNode Node, GitHubSyncConfig? Config)> sources, string commit)
     {
         var retired = hub.ServiceProvider.GetService<RetiredPackageSyncGate>() is { } gate
             ? gate.Classifier()
             : Observable.Return<Func<string, GitHubSyncConfig?, RetiredSyncSource?>>((_, _) => null);
-        var candidates = configs.ToList();
+        var candidates = sources.Select(s => s.Config).ToList();
         var needsDecline = candidates.Any(c => c?.LastAttemptDeclinedUnder is { Length: > 0 });
         var decline = needsDecline && hub.ServiceProvider.GetService<GitHubSyncService>() is { } sync
             ? sync.DeclineConditionNow(candidates).Select(f => (Func<IEnumerable<ModuleSyncOutcome>?, string?>?)f)
             : Observable.Return<Func<IEnumerable<ModuleSyncOutcome>?, string?>?>(null);
-        return retired.Take(1).SelectMany(r => decline.Take(1).Select(d => new FanOutGate(r, d)));
+        return retired.Take(1).SelectMany(r => decline.Take(1)
+            .SelectMany(d => ListGapsNow(sources, commit).Select(gaps => new FanOutGate(r, d, gaps))));
+    }
+
+    /// <summary>One list per Space that waits for a whole one at this commit, and none for any other source.</summary>
+    private IObservable<ImmutableDictionary<string, string>> ListGapsNow(
+        IEnumerable<(MeshNode Node, GitHubSyncConfig? Config)> sources, string commit)
+    {
+        var none = ImmutableDictionary.Create<string, string>(StringComparer.Ordinal);
+        return sources
+            .Where(s => GitHubSyncService.WaitsForAWholeListAt(s.Config, commit))
+            .SelectMany(s => ToPushTarget(s.Node) is { } target
+                ? new[] { (s.Node.Path, Partition: target.SpacePath.Split('/')[0]) }
+                : [])
+            .GroupBy(s => s.Partition, StringComparer.Ordinal)
+            .Select(waiting => StaticRepoImporter.PartitionListGapNow(hub, waiting.Key)
+                .Select(gap => gap is null ? [] : waiting.Select(s => KeyValuePair.Create(s.Path, gap)).ToArray()))
+            .ToObservable()
+            .Concat()
+            .Aggregate(none, (gaps, found) => gaps.AddRange(found));
     }
 
     /// <summary>
@@ -1033,7 +1056,8 @@ public sealed class GitHubWebhookProcessor
     /// </summary>
     private static string? CommitSkipReason(
         GitHubSyncConfig? cfg, string commit,
-        Func<IEnumerable<ModuleSyncOutcome>?, string?>? declineConditionNow)
+        Func<IEnumerable<ModuleSyncOutcome>?, string?>? declineConditionNow,
+        string? listGapNow)
         => cfg is null ? "config content could not be read"
             : IsAlreadyAt(cfg, commit)
                 ? "already at this commit"
@@ -1047,16 +1071,27 @@ public sealed class GitHubWebhookProcessor
                 ? $"already attempted at this commit with a final verdict ('{cfg.LastSyncOutcome}') — "
                   + "re-reading the same bytes under the same configuration re-derives it; a new "
                   + "commit or an edit of the source re-attempts"
+            // MeshWeaver#10356 — the deletions of this commit wait for a whole list. While it has a gap, another
+            // import would fetch the repository and leave them out again. Once it is whole, one import makes
+            // up for them; so does one that may land a declined module.
+            : GitHubSyncService.WaitsForAWholeListAt(cfg, commit)
+                ? listGapNow is { } gap && (cfg.LastAttemptDeclinedUnder is null || DeclineStillHolds(cfg, commit, declineConditionNow))
+                    ? $"already imported at this commit but for its deletions, and the list of the Space's nodes is still incomplete ({gap})"
+                    : null
             // 🚨 MeshWeaver#8020 — a decline waits for what blocks it, never for the next pass. The
             // reconcile used to re-fetch a declined commit (and mint an Activity) every 10 minutes
             // on every replica; it is re-attempted only once the condition it was declined under
             // (the running platform, the newer platform, a dependency's loaded version) changes.
-            : declineConditionNow is not null
-              && GitHubSyncService.HasDeclineVerdictAt(cfg, commit, declineConditionNow(cfg.ModuleOutcomes))
+            : DeclineStillHolds(cfg, commit, declineConditionNow)
                 ? $"already declined at this commit under the condition that still holds "
                   + $"('{cfg.LastAttemptDeclinedUnder}') — a roll, a dependency activation, a new commit "
                   + "or an edit of the source re-attempts"
             : null;
+
+    private static bool DeclineStillHolds(
+        GitHubSyncConfig cfg, string commit, Func<IEnumerable<ModuleSyncOutcome>?, string?>? declineConditionNow)
+        => declineConditionNow is not null
+           && GitHubSyncService.HasDeclineVerdictAt(cfg, commit, declineConditionNow(cfg.ModuleOutcomes));
 
     /// <summary>Whether a source already holds the content of <paramref name="commit"/> — the
     /// "already at this commit" half of <see cref="CommitSkipReason"/>, named so the loop can ask the
