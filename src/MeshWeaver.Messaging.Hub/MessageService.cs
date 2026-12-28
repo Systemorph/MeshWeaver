@@ -2192,6 +2192,19 @@ public class MessageService : IMessageService
                     shouldDefer = false;
                     bypassesGate = true;
                 }
+                // The same reply after its asker has let go (MeshWeaver#10132). It is never parked
+                // either: parking cannot give it back its callback, so it would only wait, count
+                // against MaxDeferredMessages, and push out real requests once 512 of them arrived.
+                // It runs the pipeline now instead of being dropped, because a rule after the
+                // callback dispatch may still want it.
+                else if (IsLateReplyToAnObservedRequest(delivery))
+                {
+                    logger.LogDebug(
+                        "Allowing late reply {MessageType} (ID: {MessageId}) through gates for hub {Address}: nobody awaits it any more",
+                        delivery.Message.GetType().Name, delivery.Id, Address);
+                    shouldDefer = false;
+                    bypassesGate = true;
+                }
                 else
                 {
                     lock (gateStateLock)
@@ -2527,6 +2540,22 @@ public class MessageService : IMessageService
             delivery.Message?.GetType().Name, delivery.Id, Address, position);
         return true;
     }
+
+    /// <summary>
+    /// True for a reply to a request that was made with <c>hub.Observe</c>. Asked only after
+    /// <c>MessageHub.IsAwaitedResponse</c> said that no callback waits for it, so here it means the
+    /// asker has let go: it was disposed, timed out, or belonged to an earlier activation.
+    ///
+    /// <para><c>Observe</c> registers its callback BEFORE it posts and stamps the request
+    /// <see cref="PostOptions.AcceptsProgress"/>, and <see cref="PostOptions.ResponseFor"/> copies
+    /// that stamp onto the reply. So a stamped reply without a callback can never get one. A reply
+    /// to a plain <c>Post</c> carries no stamp: a handler or a later <c>Observe(delivery)</c> may
+    /// be meant to take it, and it keeps waiting for the gate.</para>
+    /// </summary>
+    private static bool IsLateReplyToAnObservedRequest(IMessageDelivery delivery)
+        => delivery.Message is not IRequest
+           && delivery.Properties.ContainsKey(PostOptions.RequestId)
+           && delivery.Properties.ContainsKey(PostOptions.AcceptsProgress);
 
     /// <summary>
     /// The deferred backlog counted by message type and sender address type, largest group first.
