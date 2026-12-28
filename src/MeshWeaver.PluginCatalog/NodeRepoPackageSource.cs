@@ -249,6 +249,9 @@ public sealed class NodeRepoPackageSource : IPackageSource
                         Version = moduleManifests.TryGetValue(id, out var mm) && mm.Version is { } semver
                             ? semver
                             : snapshot.CommitSha,
+                        // The same version, stated as the release it is: the registry's anchor offers only
+                        // a package that has one, and an install record without it keeps an old one.
+                        ReleasedVersion = mm?.Version,
                         ModuleVersion = mm?.ModuleVersion,
                         // The candidate file set at this ref. Diffed against the install record's
                         // InstalledFiles to produce the added/modified/removed list; null when the

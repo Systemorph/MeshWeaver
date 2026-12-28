@@ -137,7 +137,7 @@ public sealed partial class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDispo
                     "create",
                     new Dictionary<string, object?> { ["node"] = nodeJson }!,
                     progress: null, options: null, cancellationToken: ct).ConfigureAwait(false);
-                ThrowIfError(result, $"create({node.Path})");
+                ThrowUnlessWritten(result, "Created: ", $"create({node.Path})");
                 return Unit.Default;
             }));
 
@@ -151,7 +151,7 @@ public sealed partial class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDispo
                     "update",
                     new Dictionary<string, object?> { ["nodes"] = nodesJson }!,
                     progress: null, options: null, cancellationToken: ct).ConfigureAwait(false);
-                ThrowIfError(result, $"update({node.Path})");
+                ThrowUnlessWritten(result, "Updated: ", $"update({node.Path})");
                 return Unit.Default;
             }));
 
@@ -328,6 +328,21 @@ public sealed partial class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDispo
                 text += t.Text;
         }
         return text;
+    }
+
+    /// <summary>
+    /// The write tools report a refusal as the text of an otherwise successful result, and only one start of the
+    /// answer means that the page was written. Anything else was taken for a delivered page (MeshWeaver.Plugins#6902).
+    /// Each call sends one page, and the tools write that start only after the owner committed it: what follows can
+    /// only be the note on dead links.
+    /// </summary>
+    private static void ThrowUnlessWritten(CallToolResult result, string written, string operation)
+    {
+        ThrowIfError(result, operation);
+        var text = ExtractText(result);
+        if (!text.StartsWith(written, StringComparison.Ordinal))
+            throw new InvalidOperationException($"Remote MeshWeaver MCP call failed ({operation}): "
+                + (string.IsNullOrWhiteSpace(text) ? "(empty answer)" : Excerpt(text)));
     }
 
     private static void ThrowIfError(CallToolResult result, string operation)
