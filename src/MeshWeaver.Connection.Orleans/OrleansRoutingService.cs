@@ -1179,6 +1179,46 @@ public class OrleansRoutingService : IRoutingService, IDisposable
         !IsResponseTimeout(ex) && IsTransientFailure(ex);
 
     /// <summary>
+    /// Orleans' own wording for a placement that ran out of its budget (<c>PlacementService</c>). There
+    /// is no typed discriminator: the exception is a bare <see cref="TimeoutException"/>, exactly like a
+    /// response timeout. The WORDING is pinned against the shipped <c>Orleans.Runtime</c> by
+    /// <c>ANackIsSentAgainAfterAPlacementTimeoutTest</c>. That it reaches the caller as a bare, unwrapped
+    /// <see cref="TimeoutException"/> is read from Orleans 10.4.2 and pinned by nothing: if an update
+    /// wraps it, the NACK is silently back to one attempt.
+    /// </summary>
+    internal const string PlacementTimeoutMarker = "Grain placement operation timed out for grain ";
+
+    /// <summary>
+    /// <b>The call was never ADDRESSED, so no callee holds it (issue #9473).</b> Orleans raises this
+    /// while it is still looking for a silo to put the target grain on. The message has no target silo
+    /// at that point and is not sent, which is the opposite of <see cref="IsResponseTimeout"/>'s
+    /// premise: sending it again cannot duplicate it.
+    ///
+    /// <para>Read on the exception ITSELF, never down its chain, and only when it names
+    /// <paramref name="grainKey"/>. A callee that did run and then failed to place some OTHER grain
+    /// answers with the same text for that other grain, and that delivery must not be sent twice.</para>
+    ///
+    /// <para>🚨 It is not part of <see cref="IsResendableDeliveryFailure"/>: each attempt costs the whole
+    /// placement budget (30 s) and holds a dispatch slot, so a caller must bound it separately.</para>
+    /// </summary>
+    /// <param name="ex">The exception the grain call faulted with.</param>
+    /// <param name="grainKey">The key of the grain that was called.</param>
+    /// <returns><c>true</c> when placing the called grain timed out.</returns>
+    internal static bool IsPlacementTimeout(Exception ex, string grainKey)
+    {
+        if (ex is not TimeoutException)
+            return false;
+        var marker = ex.Message.IndexOf(PlacementTimeoutMarker, StringComparison.OrdinalIgnoreCase);
+        if (marker < 0)
+            return false;
+        // What follows is the grain id, "{type}/{key}", and one full stop. Keys are node paths and hold
+        // slashes themselves, so the key is compared WHOLE: "Sub/Mesh/Node" is not "Mesh/Node".
+        var grain = ex.Message[(marker + PlacementTimeoutMarker.Length)..];
+        var key = grain.IndexOf('/') + 1;
+        return key > 0 && string.Equals(grain[key..], grainKey + ".", StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// Orleans could not ADDRESS the call because its own grain directory is mid-handoff — a silo is
     /// joining or leaving and the directory partition that owns the target's entry has not settled.
     /// Every rolling deploy produces this window, and it is over in seconds.

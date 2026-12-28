@@ -1459,7 +1459,7 @@ internal class RoutingGrain(
         // to re-assert, not ours), and for a declared client-hosted type it is the one case the stream
         // still carries.
         IObservable<Unit> DeliverNackOverPodHub() =>
-            DeliverToGrainObservable(
+            DeliverNackToGrainObservable(
                     () => grainFactory.GetGrain<IPodHubGrain>(senderPath).Deliver(failureDelivery),
                     senderPath, delivery.Id, logger)
                 .Select(_ =>
@@ -1518,7 +1518,7 @@ internal class RoutingGrain(
                                 : $"(closest node '{resolution.Prefix}', remainder '{resolution.Remainder}')")
                             + ", so no directed transport reaches it — forward traffic to it is answered NotFound too."),
                             "the sender's path resolution (no node, so no grain call was made)");
-                    return DeliverToGrainObservable(
+                    return DeliverNackToGrainObservable(
                             () => grainFactory.GetGrain<IMessageHubGrain>(resolution.Prefix)
                                 .DeliverMessage(failureDelivery),
                             resolution.Prefix, delivery.Id, logger)
@@ -2012,7 +2012,8 @@ internal class RoutingGrain(
         ILogger logger,
         int maxRetries = 6,
         Func<int, TimeSpan>? backoff = null,
-        IScheduler? scheduler = null)
+        IScheduler? scheduler = null,
+        int placementTimeoutResends = 0)
     {
         var sch = scheduler ?? Scheduler.Default;
         var delay = backoff ?? (attempt => TimeSpan.FromMilliseconds(Math.Min(250 * Math.Pow(2, attempt), 3_000)));
@@ -2021,7 +2022,12 @@ internal class RoutingGrain(
         // reference → fresh activation). Never Observable.FromAsync — see AsynchronousCalls.md.
         return Observable.Defer(() => grainCall().ToObservable())
             .RetryWhen(errors => errors
-                .Select((ex, i) => (Exception: ex, Attempt: i))
+                .Select((ex, i) => (Exception: ex, Attempt: i,
+                    PlacementTimeouts: OrleansRoutingService.IsPlacementTimeout(ex, grainKey) ? 1 : 0))
+                .Scan((previous, next) => next with
+                {
+                    PlacementTimeouts = previous.PlacementTimeouts + next.PlacementTimeouts
+                })
                 .SelectMany(t =>
                 {
                     // 🚨 IsResendableDeliveryFailure, NOT IsTransientFailure — issue #1172. The
@@ -2029,7 +2035,13 @@ internal class RoutingGrain(
                     // one that decides whether the fault is transient, by exactly the response-timeout
                     // class, because neither grain call below carries an idempotency key. See
                     // OrleansRoutingService.IsResendableDeliveryFailure for the whole argument.
-                    if (t.Attempt >= maxRetries || !IsResendableDeliveryFailure(t.Exception))
+                    // The one timeout that IS safe to send again is a PLACEMENT timeout: the call never
+                    // left this silo (#9473). It costs 30 s per attempt, so it has its own small
+                    // budget, and that is zero unless the caller asked for one.
+                    var mayResend = OrleansRoutingService.IsPlacementTimeout(t.Exception, grainKey)
+                        ? t.PlacementTimeouts <= placementTimeoutResends
+                        : IsResendableDeliveryFailure(t.Exception);
+                    if (t.Attempt >= maxRetries || !mayResend)
                         return Observable.Throw<long>(t.Exception);
                     var d = delay(t.Attempt);
                     RoutingGrainTrace.Write($"RoutingGrain.RouteMessage GRAIN_CALL_RETRY id={deliveryId} grainKey={grainKey} attempt={t.Attempt + 1} delayMs={d.TotalMilliseconds}");
@@ -2039,6 +2051,30 @@ internal class RoutingGrain(
                     return Observable.Timer(d, sch);
                 }));
     }
+
+    /// <summary>
+    /// <see cref="DeliverToGrainObservable"/> for a NACK: it is also sent once more after a PLACEMENT
+    /// timeout (issue #9473).
+    ///
+    /// <para>There is no NACK for a NACK. When one is dropped, the sender hears nothing and waits out
+    /// its whole request budget. A placement timeout happens before the message is addressed to any silo
+    /// (<see cref="OrleansRoutingService.IsPlacementTimeout"/>), typically because the directory lookup
+    /// hung on a silo that was leaving, so a second attempt cannot duplicate anything and usually finds
+    /// the membership settled. ONE, because each attempt can take the full 30 s placement budget; a
+    /// second placement timeout is reported at Error like any other undeliverable NACK.</para>
+    ///
+    /// <para>Forward deliveries keep a budget of zero: their sender gets a verdict either way.</para>
+    /// </summary>
+    internal static IObservable<IMessageDelivery> DeliverNackToGrainObservable(
+        Func<Task<IMessageDelivery>> grainCall,
+        string grainKey,
+        string deliveryId,
+        ILogger logger,
+        Func<int, TimeSpan>? backoff = null,
+        IScheduler? scheduler = null) =>
+        DeliverToGrainObservable(
+            grainCall, grainKey, deliveryId, logger, backoff: backoff, scheduler: scheduler,
+            placementTimeoutResends: 1);
 
     /// <summary>
     /// 🚨 <b>May this DELIVERY be sent again? — issue #1172.</b> The gate on
