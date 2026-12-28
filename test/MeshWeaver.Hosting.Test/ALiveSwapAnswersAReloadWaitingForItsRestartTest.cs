@@ -1,0 +1,121 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.IO;
+using System.Linq;
+using System.Reactive.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using MeshWeaver.Fixture;
+using MeshWeaver.Graph.Configuration;
+using MeshWeaver.Hosting.Monolith.TestBase;
+using MeshWeaver.Mesh;
+using MeshWeaver.Mesh.Services;
+using MeshWeaver.Messaging;
+using MeshWeaver.Plugin.Packaging;
+using MeshWeaver.PluginCatalog;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace MeshWeaver.Hosting.Test;
+
+/// <summary>
+/// A module reload that asked for a restart must notice when the module goes live without it. The
+/// self-updater's own check swaps what is pending in its process, which writes nothing on the request:
+/// the module was serving on every replica while the request went on reading <c>AwaitingRestart</c>.
+/// Real mesh, landing service, module registry, executor and agent; only the request's restart stamp is
+/// written by the test.
+/// </summary>
+public class ALiveSwapAnswersAReloadWaitingForItsRestartTest(ITestOutputHelper output) : MonolithMeshTestBase(output)
+{
+    private static readonly string Module = typeof(BundleReader).Assembly.GetName().Name!;
+
+    private readonly string moduleRoot = Path.Combine(Path.GetTempPath(), "mw-live-" + Guid.NewGuid().ToString("N")[..8]);
+
+    protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
+    {
+        Directory.CreateDirectory(moduleRoot);
+        return base.ConfigureMesh(builder)
+            .AddPluginCatalog()
+            .ConfigureServices(services => services.AddSingleton(new ModuleLandingService(null, moduleRoot, null)));
+    }
+
+    private ModuleContexts Contexts => Mesh.ServiceProvider.GetRequiredService<ModuleContexts>();
+    private AccessService Access => Mesh.ServiceProvider.GetRequiredService<AccessService>();
+
+    /// <summary>Lands the module at <paramref name="version"/> and answers its generation leaf. A trailing
+    /// byte keeps the assembly loadable and gives each version its own generation.</summary>
+    private async Task<string> Land(string version, byte trailer, CancellationToken ct)
+    {
+        byte[] bytes = [.. File.ReadAllBytes(typeof(BundleReader).Assembly.Location), trailer];
+        await Mesh.ServiceProvider.GetRequiredService<ModuleLandingService>()
+            .LandModule(Module, [(Module + ".dll", bytes)], version: version)
+            .Timeout(TestTimeouts.Convergence).Await(ct);
+        var head = ModuleActivationSidecar.Read(moduleRoot).Entries.Single(e => e.Name == Module);
+        Assert.Equal(version, head.Version);
+        return head.Directory!;
+    }
+
+    private void Serve(string leaf) =>
+        Contexts.Commit(Contexts.Load(Path.Combine(moduleRoot, "modules", leaf, Module + ".dll")));
+
+    private Task<ModuleReloadRequest> Request(string path, Func<ModuleReloadRequest, bool> until, CancellationToken ct) =>
+        Access.RunAsSystem(() => Mesh.GetMeshNodeStream(path))
+            .Select(n => n.ContentAs<ModuleReloadRequest>(Mesh.JsonSerializerOptions))
+            .OfType<ModuleReloadRequest>()
+            .Where(until)
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
+
+    [Fact(Timeout = 240_000)]
+    public async Task AModuleSwappedInWhileTheRequestWaits_CompletesIt()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        Serve(await Land("1.0.0", 1, ct));
+        var next = await Land("2.0.0", 2, ct);
+        const string id = "waiting-for-restart";
+        const string path = ModuleReloadRequest.Namespace + "/" + id;
+        await Access.RunAsSystem(() => NodeFactory.CreateNode(new MeshNode(id, ModuleReloadRequest.Namespace)
+        {
+            Name = "Reload", NodeType = ModuleReloadRequest.NodeType, State = MeshNodeState.Active,
+            Content = new ModuleReloadRequest
+            {
+                Module = Module, Reason = "test", RequestedBy = "test",
+                Status = ModuleReloadStatus.AwaitingRestart, Activation = ModuleReloadActivation.Restart,
+                RestartRequestedAt = DateTimeOffset.UtcNow,
+                Items = [new ModuleReloadItem { Module = Module, RunningVersion = "1.0.0", TargetVersion = "2.0.0" }],
+            },
+        })).Timeout(TestTimeouts.Convergence).Await(ct);
+
+        // Control: another change of the served modules, this one still on 1.0.0, answers nothing.
+        Serve(ModuleActivationSidecar.Read(moduleRoot).Entries.Single(e => e.Name == Module).PreviousDirectory!);
+        Assert.Empty((await Request(path, _ => true, ct)).Replicas);
+
+        Serve(next);
+
+        var done = await Request(path, r => ModuleReloadStatus.IsTerminal(r.Status), ct);
+        Assert.Equal(ModuleReloadStatus.Done, done.Status);
+        Assert.Equal("2.0.0", Assert.Single(done.Replicas.Values).Loaded[Module]);
+        // The instance report reads the same source, and the domain alone cannot name the version now.
+        Assert.Equal(next, Mesh.ServiceProvider.GetRequiredService<ModuleReloadAgent>().LoadedGenerations()[Module]);
+    }
+
+    [Fact]
+    public void AnOlderProcess_CountsOnlyOnceItLoadsEveryTarget()
+    {
+        var restart = DateTimeOffset.UtcNow;
+        ModuleReloadRequest With(string loaded, DateTimeOffset reportedAt) => new()
+        {
+            Reason = "r", Status = ModuleReloadStatus.AwaitingRestart, RestartRequestedAt = restart,
+            Items = [new ModuleReloadItem { Module = "M", TargetVersion = "2.0.0" }],
+            Replicas = ImmutableDictionary<string, ModuleReloadReplica>.Empty.Add("old", new ModuleReloadReplica
+            {
+                Process = "old", StartedAt = restart.AddHours(-1), ReportedAt = reportedAt,
+                Loaded = ImmutableDictionary<string, string>.Empty.Add("M", loaded),
+            }),
+        };
+
+        Assert.True(ModuleReload.Evaluate(With("2.0.0", restart.AddMinutes(2)), _ => true, ["old"])!.Loaded);
+        Assert.Null(ModuleReload.Evaluate(With("1.0.0", restart.AddMinutes(2)), _ => true, ["old"]));
+        Assert.Null(ModuleReload.Evaluate(With("2.0.0", restart.AddMinutes(2)), _ => true, ["old", "another"]));
+    }
+}

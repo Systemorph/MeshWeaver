@@ -318,11 +318,24 @@ public static partial class ModuleReload
             .Take(1);
     }
 
+    /// <summary>Whether <paramref name="loaded"/> states the target version of every module
+    /// <paramref name="items"/> activates; false when they activate none.</summary>
+    /// <param name="loaded">Module → the version a process has loaded.</param>
+    /// <param name="items">The request's rows.</param>
+    internal static bool LoadsEveryTarget(IReadOnlyDictionary<string, string> loaded, IEnumerable<ModuleReloadItem> items)
+    {
+        var targets = items.Where(i => i.Failure is null && !string.IsNullOrWhiteSpace(i.TargetVersion)).ToImmutableList();
+        return !targets.IsEmpty && targets.All(i => loaded.TryGetValue(i.Module, out var version)
+            && string.Equals(version, i.TargetVersion, StringComparison.OrdinalIgnoreCase));
+    }
+
     /// <summary>
     /// The verdict over the replica reports present — pure, so the rule is pinned without a mesh.
     /// Considers only reports from processes <paramref name="isLive"/> says are still members and,
     /// after a restart, only processes STARTED after it was requested (an old pod reporting the old
-    /// version on its way out is not evidence). Answers null while no counted report exists yet.
+    /// version on its way out is not evidence) — or an older one that has since reported EVERY target
+    /// version: it swapped them in live and no longer needs the restart. Answers null while no
+    /// counted report exists yet.
     /// <para>🚨 <b>Loaded is a verdict over the WHOLE roster, never over the first report</b> (#6124
     /// review): when <paramref name="aliveMembers"/> names the running processes, a Loaded verdict
     /// waits until every one of them has a COUNTED report — so a second pod that is still booting,
@@ -342,7 +355,8 @@ public static partial class ModuleReload
             .ToImmutableList();
         var counted = request.Replicas.Values
             .Where(r => isLive(r.Process))
-            .Where(r => request.RestartRequestedAt is not { } restart || r.StartedAt > restart)
+            .Where(r => request.RestartRequestedAt is not { } restart || r.StartedAt > restart
+                || (r.ReportedAt >= restart && LoadsEveryTarget(r.Loaded, targets)))
             .Where(r => request.LiveSwapRequestedAt is not { } swap || r.ReportedAt >= swap)
             .OrderBy(r => r.Process, StringComparer.Ordinal)
             .ToImmutableList();
