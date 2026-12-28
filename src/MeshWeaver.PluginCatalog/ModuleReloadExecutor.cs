@@ -609,7 +609,8 @@ public static class ModuleReloadExecutor
 /// The per-PROCESS half of a module reload: every replica hears each request (the invalidation
 /// feed, and a listing at boot), and reports — under its OWN key of
 /// <see cref="ModuleReloadRequest.Replicas"/> — what it has LOADED: after a restart when it booted
-/// after the restart was requested, and after a live swap once it has swapped. The report is read
+/// after the restart was requested, and after a live swap once it has swapped — also a swap that ran
+/// while the request was waiting for its restart. The report is read
 /// off this process (<see cref="ModuleActivationStatus.LoadedModuleGenerations()"/> against the
 /// activation record), never off the request's own claims. A mesh-scoped singleton: its handled set
 /// and its start instant are instance state that dies with the mesh.
@@ -695,7 +696,21 @@ public sealed class ModuleReloadAgent
         // CQRS-sanctioned shape), never a point read. No commit is announced, so no version floor.
         var open = started.SelectMany(_ => OpenRequests(meshHub)).SelectMany(paths => paths)
             .Select(path => (Path: path, Committed: 0L));
-        meshHub.RegisterForDisposal(started.SelectMany(_ => heard).MergeInline(open)
+        // 🚨 A live swap that ran OUTSIDE the request (the self-updater's own check swaps what is
+        // pending here) announces no commit on it. Without this the request kept waiting for a
+        // restart no process needed any more.
+        var swapped = started.SelectMany(_ => meshHub.ServiceProvider.GetService<ModuleContexts>()?.VersionChanged
+                ?? Observable.Empty<long>())
+            .Select(_ => Observable.Defer(() => OpenRequests(meshHub)).Catch((Exception ex) =>
+            {
+                logger?.LogWarning(ex, "[ModuleReload] the open requests could not be listed after a live swap; "
+                    + "the next swap or restart reports on them");
+                return Observable.Empty<ImmutableList<string>>();
+            }))
+            .Switch()
+            .SelectMany(paths => paths)
+            .Select(path => (Path: path, Committed: 0L));
+        meshHub.RegisterForDisposal(started.SelectMany(_ => heard).MergeInline(open).MergeInline(swapped)
             .Select(heardOf => Handle(meshHub, heardOf.Path, logger, heardOf.Committed)
                 .Catch((Exception ex) =>
                 {
@@ -768,10 +783,28 @@ public sealed class ModuleReloadAgent
                     return SwapThenReport(meshHub, path, request, process, logger);
                 if (request.Status == ModuleReloadStatus.AwaitingRestart && request.RestartRequestedAt is { } restart
                     && StartedAt > restart && handled.TryAdd($"{path}|restart|{restart:O}", 0))
-                    return Report(meshHub, path, request, process, swapFailure: null);
+                    return ReportOnce($"{path}|restart|{restart:O}");
+                if (request.Status == ModuleReloadStatus.AwaitingRestart && request.RestartRequestedAt is { } waiting
+                    && StartedAt <= waiting)
+                    return Loaded(meshHub, request)
+                        .Where(loaded => ModuleReload.LoadsEveryTarget(loaded, request.Items)
+                            && handled.TryAdd($"{path}|live|{waiting:O}", 0))
+                        .SelectMany(_ => ReportOnce($"{path}|live|{waiting:O}"));
                 return Observable.Empty<Unit>();
+
+                // A report that could not be written is not a report: its key is given back, so the
+                // next change announced to this process reports again.
+                IObservable<Unit> ReportOnce(string key) =>
+                    Report(meshHub, path, request, process, swapFailure: null)
+                        .Do(_ => { }, _ => handled.TryRemove(key, out byte _));
             });
     }
+
+    /// <summary>What this process serves of the request's modules, read against the activation record.</summary>
+    private IObservable<ImmutableDictionary<string, string>> Loaded(IMessageHub meshHub, ModuleReloadRequest request) =>
+        (meshHub.ServiceProvider.GetService<ModuleLandingService>()?.GetActivation().Take(1)
+            ?? Observable.Return(new ModuleActivationList()))
+        .Select(record => LoadedVersions(request.Items.Select(i => i.Module), record, LoadedGenerations(), LoadedNames()));
 
     private IObservable<Unit> SwapThenReport(IMessageHub meshHub, string path, ModuleReloadRequest request, string process, ILogger? logger)
     {
@@ -797,17 +830,14 @@ public sealed class ModuleReloadAgent
     /// <summary>Writes THIS process's report under its own key — what it has loaded, measured here.</summary>
     internal IObservable<Unit> Report(IMessageHub meshHub, string path, ModuleReloadRequest request, string process, string? swapFailure)
     {
-        var landing = meshHub.ServiceProvider.GetService<ModuleLandingService>();
         var access = meshHub.ServiceProvider.GetService<AccessService>();
-        var modules = request.Items.Select(i => i.Module).ToImmutableList();
-        var activation = landing?.GetActivation().Take(1) ?? Observable.Return(new ModuleActivationList());
-        return activation
-            .Select(record => new ModuleReloadReplica
+        return Loaded(meshHub, request)
+            .Select(loaded => new ModuleReloadReplica
             {
                 Process = process,
                 StartedAt = StartedAt,
                 ReportedAt = DateTimeOffset.UtcNow,
-                Loaded = LoadedVersions(modules, record, LoadedGenerations(), LoadedNames()),
+                Loaded = loaded,
                 SwapFailure = swapFailure,
             })
             .SelectMany(report => access.RunAsSystem(() => meshHub.GetMeshNodeStream(path)
