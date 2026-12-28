@@ -3429,8 +3429,8 @@ internal static class NodeTypeCompilationHelpers
         // step with the on-node stamp, so a bailed trigger stays live and
         // re-fires on the next settled emission — the recovery the settled-gate
         // comment below promises. Cost: between dispatch and commit, a duplicate
-        // or flapped-back emission can re-enter the Subscribe and queue a
-        // redundant Update — which then bails on the `triggerAt <= handled` /
+        // emission is turned away by ReleaseDecisionsInFlight, and a flapped-back
+        // one can queue a redundant Update — which then bails on the `triggerAt <= handled` /
         // status guards (no double compile, no stale stamp: the carried-trigger
         // + monotonic-stamp write is what handles flap-back correctness; the
         // data-layer guard DataExtensions.DropStaleMonotonicTriggers additionally
@@ -3467,236 +3467,253 @@ internal static class NodeTypeCompilationHelpers
         // trigger replayed by the fresh subscription fails the IsPast gate — no double compile.
         // Poisoned own content stops loudly (the compile watcher parks the type on the same
         // emission — the visible sink).
+        // One decision per request at a time (#10132). Each one reads every source from its owner, and
+        // the callback runs for every emission of the own node while the request stands.
+        var deciding = new ReleaseDecisionsInFlight();
+
         return ActivityControlPlaneExtensions.SubscribeHubWatcher(
-            hub,
-            () => ownStream
-            // ContentAs, never a type test: a definition that arrives as a JsonObject/JsonElement reads
-            // as ABSENT to `is NodeTypeDefinition`, and a watcher that never matches never says so.
-            .Where(node => (node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions) is { } heldDef
-                    && declines.IsDue(heldDef, BuildInputsToken(ModulesHashOf(hub), heldDef.CurrentSourceVersions)))
-                || (node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions) is { } def
-                && def.RequestedReleaseAt is { } req
-                // Strictly past our process-local COMMIT high-water — a flapped-back
-                // older value (or a duplicate emission of an already-committed
-                // trigger) never matches.
-                && dispatchHighWater.IsPast(req)
-                // …and strictly past the on-node last-handled stamp (cross-silo /
-                // restart consistency; owner-written via UpdateOwn, so it never flaps).
-                && (def.LastReleaseRequestHandledAt is null
-                    || req > def.LastReleaseRequestHandledAt.Value)
-                // Settled, OR in flight for longer than any real compile (InFlightCompileIsStale):
-                // a request must never be filtered out for good by a status that will not settle.
-                // Whether the stale status is really abandoned is decided in the callback, from the
-                // compile's own activity — age is only the floor.
-                && (def.CompilationStatus is not CompilationStatus.Pending
-                                          and not CompilationStatus.Compiling
-                    || InFlightCompileIsStale(def, req) is not null))),
-                node =>
+            hub, () => ownStream.Where(Stands), Decide, logger, "ReleaseRequestWatcher");
+
+        // ContentAs, never a type test: a definition that arrives as a JsonObject/JsonElement reads
+        // as ABSENT to `is NodeTypeDefinition`, and a watcher that never matches never says so.
+        bool Stands(MeshNode? node) => (node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions) is { } heldDef
+                && declines.IsDue(heldDef, BuildInputsToken(ModulesHashOf(hub), heldDef.CurrentSourceVersions)))
+            || (node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions) is { } def
+            && def.RequestedReleaseAt is { } req
+            // Strictly past our process-local COMMIT high-water — a flapped-back
+            // older value (or a duplicate emission of an already-committed
+            // trigger) never matches.
+            && dispatchHighWater.IsPast(req)
+            // …and strictly past the on-node last-handled stamp (cross-silo /
+            // restart consistency; owner-written via UpdateOwn, so it never flaps).
+            && (def.LastReleaseRequestHandledAt is null
+                || req > def.LastReleaseRequestHandledAt.Value)
+            // Settled, OR in flight for longer than any real compile (InFlightCompileIsStale):
+            // a request must never be filtered out for good by a status that will not settle.
+            // Whether the stale status is really abandoned is decided in the callback, from the
+            // compile's own activity — age is only the floor.
+            && (def.CompilationStatus is not CompilationStatus.Pending
+                                      and not CompilationStatus.Compiling
+                || InFlightCompileIsStale(def, req) is not null));
+
+        void Decide(MeshNode? node)
+        {
+            // 🚨 The trigger value OBSERVED by the Where for THIS emission.
+            // Everything below uses this CAPTURED value — never a fresh
+            // def.RequestedReleaseAt re-read, which can have flapped back to
+            // an older value by the time the Update lambda runs on the
+            // action block (see the high-water comment above).
+            var observed = node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions);
+            var liveInputs = BuildInputsToken(ModulesHashOf(hub), observed?.CurrentSourceVersions);
+            // The re-judgement of a held type whose decline inputs moved. A genuine request
+            // (past both gates) is always an ordinary request; only a held record with no
+            // request standing, or one already handled, is a re-judgement.
+            var askedAt = observed?.RequestedReleaseAt;
+            var kind = declines.Classify(
+                observed, liveInputs, askedAt is { } at && dispatchHighWater.IsPast(at));
+            if (kind == ReleaseTrigger.None) return;
+            var rejudge = kind == ReleaseTrigger.Rejudge;
+            var triggerAt = rejudge ? DateTimeOffset.UtcNow : askedAt ?? DateTimeOffset.UtcNow;
+            void AdvanceHighWater()
+            {
+                // A re-judgement carries no request: advancing the mark to "now" would drop
+                // a genuine request stamped a moment earlier but delivered later.
+                if (!rejudge) dispatchHighWater.Advance(triggerAt);
+            }
+            // 🚨 NO high-water advance here. The mark advances ONLY on the
+            // Update's COMMIT path below — where LastReleaseRequestHandledAt
+            // is actually stamped. Advancing eagerly at dispatch time lost
+            // any trigger whose Update bailed (issue #185; see the
+            // high-water comment above).
+            // 🅿️ Deliberate retry → un-park so the explicit rebuild is allowed through
+            // the compile watcher's parked short-circuit (and the attempt budget resets).
+            parkRegistry?.Unpark(hubPath);
+            // …and refund the AUTOMATIC re-drive budget (#1793): a human asking for a build
+            // is the strongest signal that a give-up should be reconsidered, so a type that
+            // exhausted its automatic attempts is eligible again after an explicit Compile.
+            parkRegistry?.ResetFailureRedrives(hubPath);
+            logger?.LogInformation(
+                "[ReleaseRequestWatcher] {HubPath}: handling RequestedReleaseAt={Req} (force={Force}, lastHandled={Handled})",
+                hubPath, triggerAt,
+                node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions)?.RequestedReleaseForce,
+                node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions)?.LastReleaseRequestHandledAt);
+            // 🚨 Decide only against a source snapshot at least as new as THIS REQUEST.
+            // CurrentSourceVersions is published from a synced query that trails a source
+            // write, so "edit, then Compile" could be judged "satisfied" against the
+            // pre-edit snapshot and stamped handled with nothing dispatched — the edit was
+            // then never built (PlatformCompatibilityLadderTest rung 4). The versions the
+            // request is made against are read from each source's OWNER, and the decision
+            // below waits until the published snapshot shows them. See
+            // AwaitSourceSnapshotCurrent.
+            var requestedAgainst = node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions)!;
+            if (requestedAgainst.CompilationStatus is CompilationStatus.Pending or CompilationStatus.Compiling)
+            {
+                // Only reachable past the age floor (the Where above). Never silent, and never
+                // a clobber of a compile that is genuinely running.
+                SettleAbandonedInFlight(hub, workspace, requestedAgainst, triggerAt, hubPath, logger);
+                return;
+            }
+            // The decision under way for this request sees every later state of the node itself: it
+            // waits on the own stream and decides on the current node. So this emission only asks for
+            // one more look once that decision has ended, in case it ended without a commit.
+            if (!rejudge && !deciding.TryBegin(triggerAt)) return;
+            AwaitSourceSnapshotCurrent(hub, ownStream, requestedAgainst, hubPath, logger)
+            .SelectMany(snapshot => workspace.GetMeshNodeStream().Update(curr =>
+            {
+                if (curr.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions) is not { } def) return curr;
+                // 🚨 #1834 — fulfil a pending adoption stamp BEFORE the satisfied-branch
+                // reads IsDirty, in the same write. This is the last ordering in which the
+                // adoption could still be thrown away: the sources watcher has published
+                // CurrentSourceVersions, the standalone stamp watcher's write has not
+                // committed yet, and the release request arrives in between — the node then
+                // reads dirty and recompiles the build that was just adopted. Reading the
+                // owner's own pair here is authoritative, so nothing is widened: the branch
+                // still requires a genuinely non-dirty definition.
+                //
+                // 🚨 #2813 — …but ONLY when the three-way can actually be answered. An
+                // adopted fingerprint whose live counterpart the owner has not published
+                // yet is inconclusive, and the request is one-shot: fulfilling it here
+                // would spend the refusal on an absence and record AdoptedUnverified
+                // permanently. Leaving it standing costs a recompile of a type that may
+                // have been adoptable — the safe direction, and the one #1834 was
+                // optimising away, not the one it was preventing.
+                //
+                // 🚨 #4208 — and the same rule for a live fingerprint computed over an
+                // EMPTY source set, which is a well-formed value that establishes nothing.
+                // CanJudgeAdoption is the one place both absences are named.
+                if (def.RequestedSourceStampAt is not null
+                    && def.CurrentSourceVersions is { } liveSources
+                    && CanJudgeAdoption(def, liveSources))
+                    def = ApplyAdoptedSourceStampAndReport(def, liveSources, hub, hubPath, logger);
+                // 🚨 Gate on the CARRIED triggerAt, NOT def.RequestedReleaseAt
+                // (which may have flapped back to an older value). Already
+                // handled at or beyond this trigger? bail.
+                if (def.LastReleaseRequestHandledAt is { } handled
+                    && triggerAt <= handled)
+                    return curr;
+                // Double-check status inside the lambda — OWN's state may have
+                // transitioned to Pending/Compiling between the outer Where
+                // matching and this lambda running (an earlier trigger's commit
+                // in the same burst, or a concurrent kickoff). Returning `curr`
+                // unchanged is safe BECAUSE the high-water was not advanced for
+                // this trigger: it stays strictly above both gates, so the next
+                // settled emission (Status = Ok / Error after the in-flight
+                // compile) re-fires it and drives a fresh Pending flip → fresh
+                // compile with the user's latest edits.
+                if (def.CompilationStatus is CompilationStatus.Pending
+                                          or CompilationStatus.Compiling)
                 {
-                    // 🚨 The trigger value OBSERVED by the Where for THIS emission.
-                    // Everything below uses this CAPTURED value — never a fresh
-                    // def.RequestedReleaseAt re-read, which can have flapped back to
-                    // an older value by the time the Update lambda runs on the
-                    // action block (see the high-water comment above).
-                    var observed = node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions);
-                    var liveInputs = BuildInputsToken(ModulesHashOf(hub), observed?.CurrentSourceVersions);
-                    // The re-judgement of a held type whose decline inputs moved. A genuine request
-                    // (past both gates) is always an ordinary request; only a held record with no
-                    // request standing, or one already handled, is a re-judgement.
-                    var askedAt = observed?.RequestedReleaseAt;
-                    var kind = declines.Classify(
-                        observed, liveInputs, askedAt is { } at && dispatchHighWater.IsPast(at));
-                    if (kind == ReleaseTrigger.None) return;
-                    var rejudge = kind == ReleaseTrigger.Rejudge;
-                    var triggerAt = rejudge ? DateTimeOffset.UtcNow : askedAt ?? DateTimeOffset.UtcNow;
-                    void AdvanceHighWater()
+                    // 🚨 CONSUME a trigger the in-flight compile already satisfies (#2544).
+                    // Parking every such trigger is what turned one logical event into N
+                    // sequential compiles: the high-water is deliberately not advanced, so
+                    // the trigger re-fires on the FIRST COMPILE'S OWN terminal write-back —
+                    // the compile does not re-trigger itself, it is the clock that releases
+                    // the next queued one. Measured in production as pairs 65 ms apart and
+                    // seven compiles for one merge.
+                    //
+                    // When the in-flight compile was dispatched for exactly these inputs it
+                    // will produce byte-for-byte what this request asks for, so re-running
+                    // it buys nothing and costs an instance-hub invalidation plus a
+                    // "newer build available" adornment. Force still always compiles, and
+                    // an UNSTAMPED in-flight compile (a direct Pending flip from one of the
+                    // kickoff paths, which never sets the token) parks exactly as before —
+                    // absorbing against an unknown input set would be a guess.
+                    var requestedToken = BuildInputsToken(
+                        GuardsOf(hub).ModulesHash, def.CurrentSourceVersions);
+                    if (snapshot.Established && IsSatisfiedByInFlightCompile(def, requestedToken))
                     {
-                        // A re-judgement carries no request: advancing the mark to "now" would drop
-                        // a genuine request stamped a moment earlier but delivered later.
-                        if (!rejudge) dispatchHighWater.Advance(triggerAt);
-                    }
-                    // 🚨 NO high-water advance here. The mark advances ONLY on the
-                    // Update's COMMIT path below — where LastReleaseRequestHandledAt
-                    // is actually stamped. Advancing eagerly at dispatch time lost
-                    // any trigger whose Update bailed (issue #185; see the
-                    // high-water comment above).
-                    // 🅿️ Deliberate retry → un-park so the explicit rebuild is allowed through
-                    // the compile watcher's parked short-circuit (and the attempt budget resets).
-                    parkRegistry?.Unpark(hubPath);
-                    // …and refund the AUTOMATIC re-drive budget (#1793): a human asking for a build
-                    // is the strongest signal that a give-up should be reconsidered, so a type that
-                    // exhausted its automatic attempts is eligible again after an explicit Compile.
-                    parkRegistry?.ResetFailureRedrives(hubPath);
-                    logger?.LogInformation(
-                        "[ReleaseRequestWatcher] {HubPath}: handling RequestedReleaseAt={Req} (force={Force}, lastHandled={Handled})",
-                        hubPath, triggerAt,
-                        node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions)?.RequestedReleaseForce,
-                        node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions)?.LastReleaseRequestHandledAt);
-                    // 🚨 Decide only against a source snapshot at least as new as THIS REQUEST.
-                    // CurrentSourceVersions is published from a synced query that trails a source
-                    // write, so "edit, then Compile" could be judged "satisfied" against the
-                    // pre-edit snapshot and stamped handled with nothing dispatched — the edit was
-                    // then never built (PlatformCompatibilityLadderTest rung 4). The versions the
-                    // request is made against are read from each source's OWNER, and the decision
-                    // below waits until the published snapshot shows them. See
-                    // AwaitSourceSnapshotCurrent.
-                    var requestedAgainst = node.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions)!;
-                    if (requestedAgainst.CompilationStatus is CompilationStatus.Pending or CompilationStatus.Compiling)
-                    {
-                        // Only reachable past the age floor (the Where above). Never silent, and never
-                        // a clobber of a compile that is genuinely running.
-                        SettleAbandonedInFlight(hub, workspace, requestedAgainst, triggerAt, hubPath, logger);
-                        return;
-                    }
-                    AwaitSourceSnapshotCurrent(hub, ownStream, requestedAgainst, hubPath, logger)
-                    .SelectMany(snapshot => workspace.GetMeshNodeStream().Update(curr =>
-                    {
-                        if (curr.ContentAs<NodeTypeDefinition>(hub.JsonSerializerOptions) is not { } def) return curr;
-                        // 🚨 #1834 — fulfil a pending adoption stamp BEFORE the satisfied-branch
-                        // reads IsDirty, in the same write. This is the last ordering in which the
-                        // adoption could still be thrown away: the sources watcher has published
-                        // CurrentSourceVersions, the standalone stamp watcher's write has not
-                        // committed yet, and the release request arrives in between — the node then
-                        // reads dirty and recompiles the build that was just adopted. Reading the
-                        // owner's own pair here is authoritative, so nothing is widened: the branch
-                        // still requires a genuinely non-dirty definition.
-                        //
-                        // 🚨 #2813 — …but ONLY when the three-way can actually be answered. An
-                        // adopted fingerprint whose live counterpart the owner has not published
-                        // yet is inconclusive, and the request is one-shot: fulfilling it here
-                        // would spend the refusal on an absence and record AdoptedUnverified
-                        // permanently. Leaving it standing costs a recompile of a type that may
-                        // have been adoptable — the safe direction, and the one #1834 was
-                        // optimising away, not the one it was preventing.
-                        //
-                        // 🚨 #4208 — and the same rule for a live fingerprint computed over an
-                        // EMPTY source set, which is a well-formed value that establishes nothing.
-                        // CanJudgeAdoption is the one place both absences are named.
-                        if (def.RequestedSourceStampAt is not null
-                            && def.CurrentSourceVersions is { } liveSources
-                            && CanJudgeAdoption(def, liveSources))
-                            def = ApplyAdoptedSourceStampAndReport(def, liveSources, hub, hubPath, logger);
-                        // 🚨 Gate on the CARRIED triggerAt, NOT def.RequestedReleaseAt
-                        // (which may have flapped back to an older value). Already
-                        // handled at or beyond this trigger? bail.
-                        if (def.LastReleaseRequestHandledAt is { } handled
-                            && triggerAt <= handled)
-                            return curr;
-                        // Double-check status inside the lambda — OWN's state may have
-                        // transitioned to Pending/Compiling between the outer Where
-                        // matching and this lambda running (an earlier trigger's commit
-                        // in the same burst, or a concurrent kickoff). Returning `curr`
-                        // unchanged is safe BECAUSE the high-water was not advanced for
-                        // this trigger: it stays strictly above both gates, so the next
-                        // settled emission (Status = Ok / Error after the in-flight
-                        // compile) re-fires it and drives a fresh Pending flip → fresh
-                        // compile with the user's latest edits.
-                        if (def.CompilationStatus is CompilationStatus.Pending
-                                                  or CompilationStatus.Compiling)
-                        {
-                            // 🚨 CONSUME a trigger the in-flight compile already satisfies (#2544).
-                            // Parking every such trigger is what turned one logical event into N
-                            // sequential compiles: the high-water is deliberately not advanced, so
-                            // the trigger re-fires on the FIRST COMPILE'S OWN terminal write-back —
-                            // the compile does not re-trigger itself, it is the clock that releases
-                            // the next queued one. Measured in production as pairs 65 ms apart and
-                            // seven compiles for one merge.
-                            //
-                            // When the in-flight compile was dispatched for exactly these inputs it
-                            // will produce byte-for-byte what this request asks for, so re-running
-                            // it buys nothing and costs an instance-hub invalidation plus a
-                            // "newer build available" adornment. Force still always compiles, and
-                            // an UNSTAMPED in-flight compile (a direct Pending flip from one of the
-                            // kickoff paths, which never sets the token) parks exactly as before —
-                            // absorbing against an unknown input set would be a guess.
-                            var requestedToken = BuildInputsToken(
-                                GuardsOf(hub).ModulesHash, def.CurrentSourceVersions);
-                            if (snapshot.Established && IsSatisfiedByInFlightCompile(def, requestedToken))
-                            {
-                                logger?.LogInformation(
-                                    "[ReleaseRequestWatcher] {HubPath}: release request absorbed — a "
-                                    + "compile is already in flight for these exact inputs, so it "
-                                    + "produces what this request asks for", hubPath);
-                                AdvanceHighWater();
-                                return curr with
-                                {
-                                    Content = def with
-                                    {
-                                        LastReleaseRequestHandledAt =
-                                            def.LastReleaseRequestHandledAt is { } a && a > triggerAt
-                                                ? def.LastReleaseRequestHandledAt
-                                                : triggerAt,
-                                        RequestedReleaseBy = null,
-                                    }
-                                };
-                            }
-                            return curr;
-                        }
-                        // #1707 slice 3 — "if yes, we take it; if no, we generate": a release
-                        // request arriving while the CURRENT state already holds a VALID build of
-                        // the CURRENT sources (typically just ADOPTED from a prebuilt bundle by
-                        // the install/push consumption, or compiled by another replica) is
-                        // SATISFIED, not recompiled — the trigger is consumed on the same commit
-                        // path a compile dispatch would use, so it can never re-fire, and the
-                        // request's outcome is byte-for-byte what a recompile would have produced.
-                        // RequestedReleaseForce stays the user's escape hatch: an explicit force
-                        // always compiles.
-                        if (!def.RequestedReleaseForce
-                            // A snapshot whose currency could not be established never satisfies
-                            // a request — compiling is the safe direction (AwaitSourceSnapshotCurrent).
-                            && snapshot.Established
-                            && def.CompilationStatus is CompilationStatus.Ok
-                            && !def.IsDirty
-                            && !ContradictsLiveSource(def)
-                            && HasUsableBuild(curr, def, GuardsOf(hub)))
-                        {
-                            logger?.LogInformation(
-                                "[ReleaseRequestWatcher] {HubPath}: release request satisfied by the "
-                                + "existing current build (adopted or already compiled) — no compile "
-                                + "dispatched", hubPath);
-                            AdvanceHighWater();
-                            return curr with
-                            {
-                                Content = def with
-                                {
-                                    LastReleaseRequestHandledAt =
-                                        def.LastReleaseRequestHandledAt is { } sat && sat > triggerAt
-                                            ? sat
-                                            : triggerAt,
-                                    RequestedReleaseBy = null,
-                                }
-                            };
-                        }
-                        // COMMIT: this is the one path that stamps
-                        // LastReleaseRequestHandledAt — advance the in-memory
-                        // high-water in the same breath so the two marks never diverge.
+                        logger?.LogInformation(
+                            "[ReleaseRequestWatcher] {HubPath}: release request absorbed — a "
+                            + "compile is already in flight for these exact inputs, so it "
+                            + "produces what this request asks for", hubPath);
                         AdvanceHighWater();
-                        // Stamp WHAT this dispatch is for, on the same commit that flips to
-                        // Pending, so a later trigger for the same inputs can be recognised as
-                        // already satisfied instead of queued behind it. Since #3390 that is the
-                        // ONE Pending door every flipper goes through, not a courtesy this one
-                        // site pays.
                         return curr with
                         {
-                            Content = DispatchPending(def, GuardsOf(hub).ModulesHash) with
+                            Content = def with
                             {
-                                // Stamp the CARRIED trigger value, never the
-                                // (possibly flapped-back) live value, and never
-                                // below the existing stamp — the on-node stamp is
-                                // monotonic too.
                                 LastReleaseRequestHandledAt =
-                                    def.LastReleaseRequestHandledAt is { } h && h > triggerAt
+                                    def.LastReleaseRequestHandledAt is { } a && a > triggerAt
                                         ? def.LastReleaseRequestHandledAt
-                                        : triggerAt
+                                        : triggerAt,
+                                RequestedReleaseBy = null,
                             }
                         };
-                    })).Subscribe(
-                        _ => { },
-                        ex => logger?.LogWarning(ex,
-                            "[ReleaseRequestWatcher] {HubPath}: failed to dispatch release", hubPath));
-                },
-            logger,
-            "ReleaseRequestWatcher");
+                    }
+                    return curr;
+                }
+                // #1707 slice 3 — "if yes, we take it; if no, we generate": a release
+                // request arriving while the CURRENT state already holds a VALID build of
+                // the CURRENT sources (typically just ADOPTED from a prebuilt bundle by
+                // the install/push consumption, or compiled by another replica) is
+                // SATISFIED, not recompiled — the trigger is consumed on the same commit
+                // path a compile dispatch would use, so it can never re-fire, and the
+                // request's outcome is byte-for-byte what a recompile would have produced.
+                // RequestedReleaseForce stays the user's escape hatch: an explicit force
+                // always compiles.
+                if (!def.RequestedReleaseForce
+                    // A snapshot whose currency could not be established never satisfies
+                    // a request — compiling is the safe direction (AwaitSourceSnapshotCurrent).
+                    && snapshot.Established
+                    && def.CompilationStatus is CompilationStatus.Ok
+                    && !def.IsDirty
+                    && !ContradictsLiveSource(def)
+                    && HasUsableBuild(curr, def, GuardsOf(hub)))
+                {
+                    logger?.LogInformation(
+                        "[ReleaseRequestWatcher] {HubPath}: release request satisfied by the "
+                        + "existing current build (adopted or already compiled) — no compile "
+                        + "dispatched", hubPath);
+                    AdvanceHighWater();
+                    return curr with
+                    {
+                        Content = def with
+                        {
+                            LastReleaseRequestHandledAt =
+                                def.LastReleaseRequestHandledAt is { } sat && sat > triggerAt
+                                    ? sat
+                                    : triggerAt,
+                            RequestedReleaseBy = null,
+                        }
+                    };
+                }
+                // COMMIT: this is the one path that stamps
+                // LastReleaseRequestHandledAt — advance the in-memory
+                // high-water in the same breath so the two marks never diverge.
+                AdvanceHighWater();
+                // Stamp WHAT this dispatch is for, on the same commit that flips to
+                // Pending, so a later trigger for the same inputs can be recognised as
+                // already satisfied instead of queued behind it. Since #3390 that is the
+                // ONE Pending door every flipper goes through, not a courtesy this one
+                // site pays.
+                return curr with
+                {
+                    Content = DispatchPending(def, GuardsOf(hub).ModulesHash) with
+                    {
+                        // Stamp the CARRIED trigger value, never the
+                        // (possibly flapped-back) live value, and never
+                        // below the existing stamp — the on-node stamp is
+                        // monotonic too.
+                        LastReleaseRequestHandledAt =
+                            def.LastReleaseRequestHandledAt is { } h && h > triggerAt
+                                ? def.LastReleaseRequestHandledAt
+                                : triggerAt
+                    }
+                };
+            }))
+            .Finally(() =>
+            {
+                if (rejudge || !deciding.End(triggerAt)) return;
+                ownStream.Take(1).Where(Stands).TakeUntil(hub.ShuttingDown).Subscribe(
+                    Decide,
+                    ex => logger?.LogWarning(ex,
+                        "[ReleaseRequestWatcher] {HubPath}: the own node could not be read again after a decision",
+                        hubPath));
+            })
+            .Subscribe(
+                _ => { },
+                ex => logger?.LogWarning(ex,
+                    "[ReleaseRequestWatcher] {HubPath}: failed to dispatch release", hubPath));
+        }
     }
 
     /// <summary>
@@ -3992,6 +4009,36 @@ internal static class NodeTypeCompilationHelpers
                    && System.Threading.Interlocked.CompareExchange(ref utcTicks, c, seen) != seen)
             {
             }
+        }
+    }
+
+    /// <summary>
+    /// The release requests <see cref="InstallReleaseRequestWatcher"/> is deciding right now, by the
+    /// request's timestamp. A repeat of one under way starts nothing; it is only noted, so the watcher
+    /// looks at the current node once more when that decision ends. Instance per watcher install.
+    /// </summary>
+    private sealed class ReleaseDecisionsInFlight
+    {
+        // Request -> whether it was seen again while under way. The note and the removal must exclude
+        // each other, or a repeat that arrives as the decision ends would be lost.
+        private readonly Dictionary<DateTimeOffset, bool> seenAgain = [];
+
+        /// <summary>True when no decision for <paramref name="request"/> is under way; it is now.</summary>
+        public bool TryBegin(DateTimeOffset request)
+        {
+            lock (seenAgain)
+            {
+                if (seenAgain.TryAdd(request, false)) return true;
+                seenAgain[request] = true;
+                return false;
+            }
+        }
+
+        /// <summary>Ends the decision; true when the request was seen again meanwhile.</summary>
+        public bool End(DateTimeOffset request)
+        {
+            lock (seenAgain)
+                return seenAgain.Remove(request, out var again) && again;
         }
     }
 
