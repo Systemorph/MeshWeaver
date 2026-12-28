@@ -4627,10 +4627,16 @@ public static class PackageInstaller
         if (meshService is null)
             return Observable.Return(none);
         var partition = manifest.TargetPartition ?? manifest.Id;
+        // A path that differs only in case counts as shipped: when in doubt, the type stays.
         var shippedPaths = shipped.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
 
+        // The first change is the whole result, unless it names providers that gave no answer. A package
+        // missing from such a list would make a shared partition look like this package's own.
         IObservable<IReadOnlyList<MeshNode>> Listed(string query) =>
-            meshService.Query<MeshNode>(MeshQueryRequest.FromQuery(query).AsSystem()).Take(1).Select(change => change.Items);
+            meshService.Query<MeshNode>(MeshQueryRequest.FromQuery(query).AsSystem()).Take(1)
+                .Select(change => change.SilentProviders is { Count: > 0 } silent
+                    ? throw new InvalidOperationException($"No answer from {string.Join(", ", silent)}.")
+                    : change.Items);
 
         bool InstallsHere(MeshNode record) =>
             record.ContentAs<PackageManifest>(options, logger) is not { } other
@@ -4638,7 +4644,9 @@ public static class PackageInstaller
             && string.Equals(other.TargetPartition ?? other.Id, partition, StringComparison.OrdinalIgnoreCase);
 
         return Listed($"namespace:{partition} scope:descendants nodeType:{MeshNode.NodeTypePath}")
-            .Select(types => types.Select(t => t.Path).Where(path => !shippedPaths.Contains(path)).ToImmutableList())
+            .Select(types => types.Select(t => t.Path)
+                .Where(path => path.StartsWith(partition + "/", StringComparison.Ordinal) && !shippedPaths.Contains(path))
+                .ToImmutableList())
             .SelectMany(unshipped => unshipped.IsEmpty
                 ? Observable.Return(none)
                 : Listed($"path:{InstalledPartition} scope:children nodeType:{PackageNodeType}")
@@ -4647,9 +4655,10 @@ public static class PackageInstaller
                         // The stored row decides, not the listing: it may be older than the row.
                         : unshipped.Select(path => persistence.Read(path, options).Take(1))
                             .ToObservable().Concat()
-                            .Where(node => node?.ContentAs<NodeTypeDefinition>(options, logger) is { } definition
+                            .OfType<MeshNode>()
+                            .Where(node => node.ContentAs<NodeTypeDefinition>(options, logger) is { } definition
                                 && NodeTypeCompilationHelpers.IsModuleContent(definition, offeredByBundle: false))
-                            .Select(node => node!.Path)
+                            .Select(node => node.Path)
                             .ToList()
                             .Select(paths => none.Union(paths))))
             .Do(leftover =>
