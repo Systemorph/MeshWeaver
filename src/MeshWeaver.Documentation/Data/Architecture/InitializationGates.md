@@ -400,6 +400,13 @@ Until MeshWeaver#10132 a copy of every such frame was parked as well. The mirror
 frame, but the copy counted against the limit of 512 parked deliveries. A hub that started slowly
 while many frames arrived logged `GATE-STUCK`, and requests that arrived after that were refused.
 
+**A late reply is not parked either.** A reply to `hub.Observe` passes the gate while its callback is
+registered. When the caller has let go in the meantime (disposed, timed out, or an earlier activation
+of the same address), the reply passes too: it cannot get its callback back, so parking it only used up
+the limit. On 2026-12-26 a starting NodeType hub held 510 such `GetDataResponse` deliveries out of 512
+and refused real requests. A reply to a plain `Post` still waits for the gate, because a handler may be
+meant to take it. Pinned by `ALateReplyIsNotParkedBehindTheGateTest`.
+
 **Reading `GATE-STUCK`.** It says 512 deliveries were parked at that moment. It does not prove that
 the gate never opened. The Warning that follows it, `Deferred backlog of hub … by message type and
 sender type`, says what was parked. Requests refused at the limit are answered at once with
