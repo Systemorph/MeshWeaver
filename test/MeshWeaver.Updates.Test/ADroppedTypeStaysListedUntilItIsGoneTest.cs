@@ -123,7 +123,7 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
         await Update("v2", incremental, dropped: [OldType]);
         await Definition(d => d.PendingRetirement is not null, "the premise: kept and marked");
 
-        using (var failed = Store.FailOperations($"{PackageInstaller.InstalledPartition}/{package}", StorageLegs.Read, times: 2))
+        using (var failed = Store.FailOperations($"{PackageInstaller.InstalledPartition}/{package}", StorageLegs.Read, times: 1))
         {
             await Update("v3", incremental, dropped: []);
             failed.ArrivalCount.Should().Be(1, "the premise: the update met the failed read");
@@ -278,19 +278,22 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
     [Fact]
     public async Task ATypeThatCouldNotBeRead_IsKeptAndAskedForAgain()
     {
-        await Install("v1", withOldType: true);
+        var below = $"{OldType}/Below";
+        await Install("v1", withOldType: true, TypeFile("Old/Below"));
         var instance = await CreateInstance();
 
         using (var failed = Store.FailOperations(OldType, StorageLegs.Read, times: 2))
         {
-            await Update("v2", incremental: true, dropped: [OldType]);
+            await Update("v2", incremental: true, dropped: [OldType, below]);
             failed.ArrivalCount.Should().Be(2, "the premise: the update reads the type twice before it decides, and both failed");
         }
         (await Stored(OldType)).Should().NotBeNull("it has an instance, and the read that would have shown it is a type failed");
+        (await Stored(below)).Should().NotBeNull("what lies under it may be what it is built from");
 
         await DeleteInstance(instance);
         await Update("v3", incremental: true, dropped: []);
         (await Stored(OldType)).Should().BeNull();
+        (await Stored(below)).Should().BeNull();
     }
 
     private Task LeaveBehind(bool delivered) =>

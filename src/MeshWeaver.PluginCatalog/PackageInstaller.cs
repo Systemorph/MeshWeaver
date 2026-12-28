@@ -4709,11 +4709,11 @@ public static class PackageInstaller
             .Select(path => (persistence is not null
                     ? persistence.Read(path, options).Take(1)
                     : Observable.Return<MeshNode?>(null))
-                .Select(current => (Path: path, Node: current))
-                .Catch<(string Path, MeshNode? Node), Exception>(ex =>
+                .Select(current => (Path: path, Node: current, Unread: false))
+                .Catch<(string Path, MeshNode? Node, bool Unread), Exception>(ex =>
                 {
                     logger?.LogWarning(ex, "Reading removed node {Path} before pruning it failed. It is kept, and the next update asks again.", path);
-                    return Observable.Return<(string Path, MeshNode? Node)>((path, null));
+                    return Observable.Return<(string Path, MeshNode? Node, bool Unread)>((path, null, true));
                 }))
             .ToObservable().Concat().ToList()
             .SelectMany(candidates =>
@@ -4743,7 +4743,10 @@ public static class PackageInstaller
                     var claimedTypes = NodeTypeInstanceProbe.NodeTypePathsAmong(claimed);
                     var retiring = held.RemoveAll(h => claimedTypes.Contains(h.NodeTypePath));
                     NodeTypeInstanceProbe.Report(retiring, logger);
-                    var keep = NodeTypeInstanceProbe.WithoutHeld(readNodes, heldPaths)
+                    // What lies under a node that could not be read stays with it: that node may be a type,
+                    // and these its sources.
+                    var unread = candidates.Where(c => c.Unread).Select(c => c.Path);
+                    var keep = NodeTypeInstanceProbe.WithoutHeld(readNodes, heldPaths.AddRange(unread))
                         .Select(n => n.Path)
                         .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
                     var deletions = candidates
