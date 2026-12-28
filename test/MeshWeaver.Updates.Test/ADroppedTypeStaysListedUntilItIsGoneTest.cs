@@ -31,6 +31,7 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
 {
     private readonly string package = "Drop" + Guid.NewGuid().ToString("N")[..8];
     private readonly RefusesOneDelete refusal = new();
+    private readonly AnswersInPart instances = new();
 
     private string OldType => $"{package}/Old";
 
@@ -38,7 +39,7 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
         base.ConfigureMesh(builder)
             .AddPluginCatalog()
             .AddFaultInjectingStorageOverTheChain()
-            .ConfigureServices(services => services.AddSingleton<INodeValidator>(refusal));
+            .ConfigureServices(services => services.AddSingleton<INodeValidator>(refusal).AddSingleton<IMeshQueryProvider>(instances));
 
     private FaultInjectingStorageAdapter Store => Mesh.ServiceProvider.GetRequiredService<FaultInjectingStorageAdapter>();
 
@@ -122,7 +123,7 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
         await Update("v2", incremental, dropped: [OldType]);
         await Definition(d => d.PendingRetirement is not null, "the premise: kept and marked");
 
-        using (var failed = Store.FailOperations($"{PackageInstaller.InstalledPartition}/{package}", StorageLegs.Read, times: 1))
+        using (var failed = Store.FailOperations($"{PackageInstaller.InstalledPartition}/{package}", StorageLegs.Read, times: 2))
         {
             await Update("v3", incremental, dropped: []);
             failed.ArrivalCount.Should().Be(1, "the premise: the update met the failed read");
@@ -247,6 +248,49 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
         (await Stored(OldType)).Should().NotBeNull();
         (await StoredMark()).Should().BeNull();
         (await Listed()).Should().NotContain(OldType);
+    }
+
+    /// <summary>
+    /// "No instances" counts only when every provider answered. Otherwise the type
+    /// stays, says why, and goes with the first update that gets a whole answer without instances.
+    /// </summary>
+    [Theory]
+    [InlineData(Answer.Incomplete, false)]
+    [InlineData(Answer.Incomplete, true)]
+    [InlineData(Answer.None, false)]
+    [InlineData(Answer.Fault, false)]
+    public async Task ATypeWhoseInstancesCouldNotBeCounted_IsKept(Answer answer, bool incremental)
+    {
+        await Install("v1", withOldType: true);
+
+        instances.Of = (OldType, answer);
+        await Update("v2", incremental, dropped: [OldType]);
+        (await Stored(OldType)).Should().NotBeNull("nobody knows whether it still has instances");
+        (await Definition(d => d.PendingRetirement is not null, "it is kept and says why"))
+            .PendingRetirement.Should().Contain("an unknown number of instances");
+
+        instances.Of = null;
+        await Update("v3", incremental, dropped: []);
+        (await Stored(OldType)).Should().BeNull("this time every provider answered, and there are none");
+    }
+
+    /// <summary>A node that could not be read may be a type with instances, so it is not deleted unseen.</summary>
+    [Fact]
+    public async Task ATypeThatCouldNotBeRead_IsKeptAndAskedForAgain()
+    {
+        await Install("v1", withOldType: true);
+        var instance = await CreateInstance();
+
+        using (var failed = Store.FailOperations(OldType, StorageLegs.Read, times: 2))
+        {
+            await Update("v2", incremental: true, dropped: [OldType]);
+            failed.ArrivalCount.Should().Be(2, "the premise: the update reads the type twice before it decides, and both failed");
+        }
+        (await Stored(OldType)).Should().NotBeNull("it has an instance, and the read that would have shown it is a type failed");
+
+        await DeleteInstance(instance);
+        await Update("v3", incremental: true, dropped: []);
+        (await Stored(OldType)).Should().BeNull();
     }
 
     private Task LeaveBehind(bool delivered) =>
@@ -389,6 +433,38 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
             .DefaultIfEmpty()
             .Take(1)
             .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: TestContext.Current.CancellationToken);
+
+    public enum Answer { Incomplete, None, Fault }
+
+    /// <summary>One more query provider. For the instances of one type it does not give a whole answer.</summary>
+    private sealed class AnswersInPart : IMeshQueryProvider
+    {
+        public (string Type, Answer Answer)? Of { get; set; }
+
+        public string Name => nameof(AnswersInPart);
+
+        public bool Matches(IReadOnlyList<string> queryNamespaces) => true;
+
+        public IObservable<QueryResultChange<T>> Query<T>(MeshQueryRequest request, JsonSerializerOptions options)
+        {
+            var whole = new QueryResultChange<T> { ChangeType = QueryChangeType.Initial, Items = [], Timestamp = DateTimeOffset.UtcNow };
+            if (Of is not { } of || !request.EffectiveQueries.Any(q => q.Contains($"nodeType:{of.Type}", StringComparison.Ordinal)))
+                return Observable.Return(whole);
+            return of.Answer switch
+            {
+                Answer.Incomplete => Observable.Return(whole with { SnapshotIncomplete = true }),
+                Answer.None => Observable.Empty<QueryResultChange<T>>(),
+                _ => Observable.Throw<QueryResultChange<T>>(new InvalidOperationException("the test's provider fails")),
+            };
+        }
+
+        public IObservable<IReadOnlyCollection<QueryResult>> Autocomplete(
+            string basePath, string prefix, JsonSerializerOptions options, AutocompleteMode mode = AutocompleteMode.RelevanceFirst,
+            int limit = 10, string? contextPath = null, string? context = null) =>
+            Observable.Return<IReadOnlyCollection<QueryResult>>([]);
+
+        public IObservable<T?> Select<T>(string path, string property, JsonSerializerOptions options) => Observable.Return<T?>(default);
+    }
 
     private sealed class RefusesOneDelete : INodeValidator
     {

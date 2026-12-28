@@ -1087,6 +1087,8 @@ public static class StaticRepoImporter
             bool Gone(string path) => deleted.Any(d => IsAtOrUnder(path, d.Path));
             var next = probed
                 .Where(p => p.Truncated
+                            // Nothing named is the probe's "nobody knows", never its "none".
+                            || p.InstancePaths.IsEmpty
                             || p.Count > p.InstancePaths.Count
                             || p.InstancePaths.Any(instance => !Gone(instance)))
                 .ToImmutableList();

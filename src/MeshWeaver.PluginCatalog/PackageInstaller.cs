@@ -4712,7 +4712,7 @@ public static class PackageInstaller
                 .Select(current => (Path: path, Node: current))
                 .Catch<(string Path, MeshNode? Node), Exception>(ex =>
                 {
-                    logger?.LogWarning(ex, "Reading removed node {Path} before pruning it failed.", path);
+                    logger?.LogWarning(ex, "Reading removed node {Path} before pruning it failed. It is kept, and the next update asks again.", path);
                     return Observable.Return<(string Path, MeshNode? Node)>((path, null));
                 }))
             .ToObservable().Concat().ToList()
@@ -4747,9 +4747,9 @@ public static class PackageInstaller
                         .Select(n => n.Path)
                         .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
                     var deletions = candidates
-                        // A node this pass could not read is still deleted by path (the prior
-                        // behaviour): a read failure is not evidence the node is a type.
-                        .Where(c => c.Node is null || keep.Contains(c.Path))
+                        // A node this pass could not read is not deleted: it may be a type, and nobody
+                        // asked for its instances. While it is stored it stays on the list below.
+                        .Where(c => keep.Contains(c.Path))
                         .Select(c => c.Node is { } current && current.SyncBehavior != SyncBehavior.Include
                             // Read-before-delete: a CLAIMED node is the user's, not the repo's.
                             ? Observable.Return<string?>(null)
