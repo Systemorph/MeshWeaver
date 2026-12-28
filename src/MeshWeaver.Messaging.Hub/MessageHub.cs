@@ -579,7 +579,32 @@ public sealed class MessageHub : IMessageHub
         }
     }
 
-    private readonly ThreadSafeLinkedList<AsyncDelivery> rules = new();
+    private readonly ThreadSafeLinkedList<Rule> rules = new();
+
+    /// <summary>
+    /// One entry of the chain every delivery runs through, with the message type it takes.
+    /// </summary>
+    /// <param name="Handle">Runs the entry.</param>
+    /// <param name="Takes">The type of message the entry takes: <see cref="object"/> when it sees every
+    /// delivery and decides itself, <c>null</c> for the hub's own bookkeeping, which is no handler.</param>
+    private sealed record Rule(AsyncDelivery Handle, Type? Takes);
+
+    /// <summary>
+    /// Whether an entry of the dispatch chain takes <paramref name="message"/>, however it was added:
+    /// configured, or registered on the running hub (MeshWeaver#10408). By type only. A filter may
+    /// still turn the delivery away, and may decide differently later.
+    /// </summary>
+    /// <param name="message">The message.</param>
+    internal bool HasHandlerFor(object message)
+        => rules.Snapshot().Any(rule => rule.Takes?.IsInstanceOfType(message) == true);
+
+    private IDisposable AddRule(Rule rule, bool last = false)
+    {
+        var node = new LinkedListNode<Rule>(rule);
+        if (last) rules.AddLast(node);
+        else rules.AddFirst(node);
+        return new AnonymousDisposable(() => rules.Remove(node));
+    }
     private readonly Lock messageHandlerRegistrationLock = new();
     private readonly Lock typeRegistryLock = new();
     /// <summary>
@@ -663,8 +688,8 @@ public sealed class MessageHub : IMessageHub
                     (d, c) => messageHandler.AsyncDelivery.Invoke(this, d, c)
                 );
         }
-        Register(ExecuteRequest);
-        Register(HandleCallbacks);
+        AddRule(new Rule(ExecuteRequest, Takes: null));
+        AddRule(new Rule(HandleCallbacks, Takes: null));
 
         // Note: messageService.Start() is called from MessageHubConfiguration.Build()
         // AFTER SyncBuildupActions complete, to ensure services like Workspace/DataContext
@@ -1089,7 +1114,7 @@ public sealed class MessageHub : IMessageHub
 
     private IObservable<IMessageDelivery> HandleMessageAsync(
         IMessageDelivery delivery,
-        AsyncDelivery[] ruleChain,
+        Rule[] ruleChain,
         CancellationToken cancellationToken
     )
     {
@@ -1112,7 +1137,7 @@ public sealed class MessageHub : IMessageHub
             throw new InvalidOperationException($"HandleMessageAsync rule count exceeded 500 in hub {Address} for {delivery.Message.GetType().Name}");
         IObservable<IMessageDelivery> result = Observable.Return(delivery);
         foreach (var rule in ruleChain)
-            result = result.SelectMany(d => rule.Invoke(d, cancellationToken));
+            result = result.SelectMany(d => rule.Handle(d, cancellationToken));
         return result;
     }
 
@@ -5576,14 +5601,14 @@ public sealed class MessageHub : IMessageHub
         DeliveryFilter<TMessage>? filter = null
     )
     {
-        var node = new LinkedListNode<AsyncDelivery>(
-            (d, c) =>
-                d is IMessageDelivery<TMessage> md && (filter?.Invoke(md) ?? true)
-                    ? action(md, c)
-                    : Observable.Return(d)
-        );
-        rules.AddLast(node);
-        return new AnonymousDisposable(() => rules.Remove(node));
+        return AddRule(
+            new Rule(
+                (d, c) =>
+                    d is IMessageDelivery<TMessage> md && (filter?.Invoke(md) ?? true)
+                        ? action(md, c)
+                        : Observable.Return(d),
+                typeof(TMessage)),
+            last: true);
     }
 
     /// <summary>
@@ -5601,12 +5626,7 @@ public sealed class MessageHub : IMessageHub
     /// </summary>
     /// <param name="delivery">The reactive delivery handler.</param>
     /// <returns>A disposable that unregisters the handler.</returns>
-    public IDisposable Register(AsyncDelivery delivery)
-    {
-        var node = new LinkedListNode<AsyncDelivery>(delivery);
-        rules.AddFirst(node);
-        return new AnonymousDisposable(() => rules.Remove(node));
-    }
+    public IDisposable Register(AsyncDelivery delivery) => AddRule(new Rule(delivery, typeof(object)));
 
     /// <summary>
     /// Synchronous overload of the inherited registration: registers an end-of-chain handler for
@@ -5636,7 +5656,8 @@ public sealed class MessageHub : IMessageHub
     )
     {
         WithTypeAndRelatedTypesFor(typeof(TMessage));
-        return Register(
+        return AddFiltered(
+            typeof(TMessage),
             (d, c) => action((IMessageDelivery<TMessage>)d, c),
             d =>
             {
@@ -5657,7 +5678,7 @@ public sealed class MessageHub : IMessageHub
     public IDisposable Register(Type tMessage, AsyncDelivery action)
     {
         WithTypeAndRelatedTypesFor(tMessage);
-        return Register(action, d => tMessage.IsInstanceOfType(d.Message));
+        return AddFiltered(tMessage, action, d => tMessage.IsInstanceOfType(d.Message));
     }
 
     /// <summary>
@@ -5667,18 +5688,11 @@ public sealed class MessageHub : IMessageHub
     /// <param name="action">The reactive delivery handler.</param>
     /// <param name="filter">Predicate selecting which deliveries the handler receives.</param>
     /// <returns>A disposable that unregisters the handler.</returns>
-    public IDisposable Register(AsyncDelivery action, DeliveryFilter filter)
-    {
-        IObservable<IMessageDelivery> Rule
-            (IMessageDelivery delivery, CancellationToken cancellationToken)
-            => WrapFilter(delivery, action, filter, cancellationToken);
-        var node = new LinkedListNode<AsyncDelivery>(Rule);
-        rules.AddFirst(node);
-        return new AnonymousDisposable(() =>
-        {
-            rules.Remove(node);
-        });
-    }
+    public IDisposable Register(AsyncDelivery action, DeliveryFilter filter) =>
+        AddFiltered(typeof(object), action, filter);
+
+    private IDisposable AddFiltered(Type takes, AsyncDelivery action, DeliveryFilter filter) =>
+        AddRule(new Rule((delivery, ct) => WrapFilter(delivery, action, filter, ct), takes));
 
     private IObservable<IMessageDelivery> WrapFilter(
         IMessageDelivery delivery,
@@ -5732,10 +5746,7 @@ public sealed class MessageHub : IMessageHub
     public IDisposable Register(Type tMessage, AsyncDelivery action, DeliveryFilter filter)
     {
         WithTypeAndRelatedTypesFor(tMessage);
-        return Register(
-            (d, c) => action(d, c),
-            d => tMessage.IsInstanceOfType(d.Message) && filter(d)
-        );
+        return AddFiltered(tMessage, action, d => tMessage.IsInstanceOfType(d.Message) && filter(d));
     }
     #endregion
 }
