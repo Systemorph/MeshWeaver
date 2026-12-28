@@ -245,7 +245,7 @@ public static class NodeTypeInstanceProbe
     }
 
     /// <summary>Why an answer may leave instances out, or null when it is whole.</summary>
-    private static string? GapOf(QueryResultChange<MeshNode>? answer) => answer switch
+    internal static string? GapOf(QueryResultChange<MeshNode>? answer) => answer switch
     {
         null => "a read ended without an answer",
         { SilentProviders: { Count: > 0 } silent } => $"no answer from {string.Join(", ", silent)}",

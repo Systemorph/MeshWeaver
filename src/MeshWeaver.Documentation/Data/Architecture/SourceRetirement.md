@@ -76,6 +76,12 @@ source — `ComputePrunableNodes` with every guard intact:
 - A **NodeType that still has instances** anywhere on the mesh is **held** and stamped
   `PendingRetirement` (`NodeTypeInstanceProbe`), exactly as in an ordinary import.
 
+🚨 **A list with gaps deletes nothing** (2026-12-28, #10356). Both the ordinary prune and the retirement list the
+partition's nodes first, and a delete takes everything below a node with it. When a query provider gave no answer,
+or only part of one, the pass leaves its deletions out, says why in the activity log and in `lastSyncNote`, and does
+not advance `lastSyncCommitSha`, so the next sync tries again at the same commit. Creates and updates still land.
+Pinned by `AnIncompleteNodeListNeverDeletesTest`.
+
 Two differences, both deliberate:
 
 1. **The partition root stays.** Deleting it is recursive and would take the sync source, the access

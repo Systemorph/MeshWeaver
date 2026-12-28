@@ -645,7 +645,7 @@ public sealed class GitHubSyncService
                                 // wait for their bundle — both are drift the sync cannot close by
                                 // itself, stated where the settings tab and the status surface read
                                 // it rather than only in the activity log.
-                                note: Notes(RetiredNote(x.Result), HeldNote(x.Result), BundleHeldNote(x.Hold), ModuleDeclinedNote(x.Modules)),
+                                note: Notes(RetiredNote(x.Result), PartitionListNote(x.Result), HeldNote(x.Result), BundleHeldNote(x.Hold), ModuleDeclinedNote(x.Modules)),
                                 // 🚨 #3945 — the SECOND, weaker pointer, and the whole reason it is
                                 // a second one. "We have already looked at exactly these bytes" is
                                 // not "the mesh holds this commit", and one field answering both is
@@ -698,7 +698,7 @@ public sealed class GitHubSyncService
     /// (<c>LastSyncedAt</c> + <c>LastSyncCommitSha</c>). Pure — the whole decision in one place, so
     /// it can be stated as a fact rather than re-derived inside a reactive chain.
     ///
-    /// <para>Three reasons to hold the baseline where it is:</para>
+    /// <para>Four reasons to hold the baseline where it is:</para>
     /// <list type="bullet">
     ///   <item><b>Preserved &gt; 0</b> — a two-way import kept server-newer nodes, so the mesh is
     ///     AHEAD of the repo. Advancing past them makes the NEXT diff overwrite the very edits
@@ -712,6 +712,9 @@ public sealed class GitHubSyncService
     ///     date" throughout. The canonical case is a repo shipping an instance of a type it
     ///     introduces: the instance is refused <c>NodeType 'X' is not registered</c> on the pass
     ///     that also writes the type node, so the retry that would land it never ran.</item>
+    ///   <item><b>A gap in the partition's own node list</b>
+    ///     (<see cref="StaticRepoImportResult.PartitionListGap"/>, #10356) — the deletions were left out.
+    ///     Past this commit no trigger would try them again.</item>
     ///   <item><b>Outcome "Failed"</b> — the whole import failed; it carries no per-file tally to
     ///     read, so the literal is still the signal for that one.</item>
     /// </list>
@@ -736,6 +739,7 @@ public sealed class GitHubSyncService
     internal static bool MayAdvanceBaseline(StaticRepoImportResult result)
         => result.Preserved == 0
            && result.Failed == 0
+           && result.PartitionListGap is null
            && !string.Equals(result.Outcome, "Failed", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
@@ -920,6 +924,17 @@ public sealed class GitHubSyncService
               + string.Join(", ", result.HeldNodeTypePaths)
               + ". Retype or delete the instances in the mesh, or restore the type in the repository; "
               + "the next sync completes whichever you chose.";
+
+    /// <summary>
+    /// The <see cref="GitHubSyncConfig.LastSyncNote"/> of a pass that deleted nothing because the list of the
+    /// partition's nodes had gaps (<see cref="StaticRepoImportResult.PartitionListGap"/>). <c>null</c> otherwise. Pure.
+    /// </summary>
+    /// <param name="result">The import's outcome.</param>
+    internal static string? PartitionListNote(StaticRepoImportResult result)
+        => result.PartitionListGap is not { } gap
+            ? null
+            : $"Nothing was deleted on this pass: the list of the Space's nodes was incomplete ({gap}). "
+              + "The next sync tries the deletions again.";
 
     /// <summary>
     /// The <see cref="GitHubSyncConfig.LastSyncNote"/> an import earns when it HELD one or more
@@ -1306,7 +1321,7 @@ public sealed class GitHubSyncService
             + "nodes this source imported.", spaceId, folder, Short(commitSha));
         return StaticRepoImporter.RetireSource(hub, spaceId, $"{spaceId} source retired at {Short(commitSha)}", logger)
             .Do(result => progress?.Invoke(
-                $"The repository no longer carries '{folder}' at {Short(commitSha)}: retired "
+                PartitionListNote(result) ?? $"The repository no longer carries '{folder}' at {Short(commitSha)}: retired "
                 + $"{result.PrunedPaths.Count} node(s) this source had imported"
                 + (result.HeldNodeTypePaths.Count > 0
                     ? $", holding {result.HeldNodeTypePaths.Count} NodeType(s) that still have instances."
@@ -2105,7 +2120,7 @@ public sealed class GitHubSyncService
     /// </summary>
     /// <param name="result">The import's outcome.</param>
     internal static string? RetiredNote(StaticRepoImportResult result)
-        => !string.Equals(result.Outcome, RetiredOutcome, StringComparison.Ordinal)
+        => !string.Equals(result.Outcome, RetiredOutcome, StringComparison.Ordinal) || result.PartitionListGap is not null
             ? null
             : $"The repository no longer carries this source's folder: {result.PrunedPaths.Count} node(s) "
               + "it had imported were retired on this pass. The partition root and this sync source remain — "
