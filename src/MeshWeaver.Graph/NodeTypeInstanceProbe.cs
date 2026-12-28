@@ -240,20 +240,25 @@ public static class NodeTypeInstanceProbe
     /// What the reads establish: null for "no instances", which takes a whole answer to every one of them.
     /// Instances found by a read with gaps are a floor, so the result says <see cref="StrandedInstances.Truncated"/>.
     /// </summary>
-    private static StrandedInstances? Judge(
-        string type, IEnumerable<QueryResultChange<MeshNode>?> answers, ILogger? logger)
+    internal static StrandedInstances? Judge(
+        string type, IList<QueryResultChange<MeshNode>?> answers, ILogger? logger)
     {
         var paths = ImmutableSortedSet.Create<string>(StringComparer.OrdinalIgnoreCase);
         string? gap = null;
         var atLimit = false;
         foreach (var answer in answers)
         {
-            gap ??= GapOf(answer);
+            gap ??= GapIn(answer);
             if (answer is null)
                 continue;
             paths = paths.Union(answer.Items.Select(n => n.Path));
             atLimit |= answer.Items.Count + answer.OmittedRows >= ProbeLimit;
         }
+
+        // One read on no partition is no gap: a type may declare that its instances live in Admin alone, and
+        // the mesh-wide read then has none to run on. When every read had none, nothing was asked.
+        if (gap is null && answers.All(RanOnNoPartition))
+            gap = NoPartitionRead;
 
         if (paths.IsEmpty)
             return gap is null ? null : Unknown(type, gap, null, logger);
@@ -261,15 +266,22 @@ public static class NodeTypeInstanceProbe
             type, paths.Take(NamedInstanceLimit).ToImmutableList(), paths.Count, atLimit || gap is not null);
     }
 
-    /// <summary>Why an answer may leave instances out, or null when it is whole.</summary>
-    internal static string? GapOf(QueryResultChange<MeshNode>? answer) => answer switch
+    private const string NoPartitionRead = "no partition was read";
+
+    private static bool RanOnNoPartition(QueryResultChange<MeshNode>? answer) => answer is { Partitions.Count: 0 };
+
+    /// <summary>Why the one answer to a question may leave rows out, or null when it is whole.</summary>
+    internal static string? GapOf(QueryResultChange<MeshNode>? answer) =>
+        GapIn(answer) ?? (RanOnNoPartition(answer) ? NoPartitionRead : null);
+
+    private static string? GapIn(QueryResultChange<MeshNode>? answer) => answer switch
     {
         null => "a read ended without an answer",
         { SilentProviders: { Count: > 0 } silent } => $"no answer from {string.Join(", ", silent)}",
         { SnapshotIncomplete: true } => "a provider could not complete its read",
         { PartiallyReadPartitions: { Count: > 0 } partial } => $"read only in part: {string.Join(", ", partial)}",
-        { Partitions.Count: 0 } => "no partition was read",
-        { Items.Count: 0, OmittedRows: > 0 } => "the answer left rows out",
+        { OmittedRows: > 0 and var omitted } =>
+            $"{omitted} row(s) left out, because another row has the same path in other letter case or the row was just removed",
         _ => null,
     };
 

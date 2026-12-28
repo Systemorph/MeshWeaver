@@ -4602,7 +4602,7 @@ public static class PackageInstaller
         return StillStored(persistence, shippedAgain, logger)
             .SelectMany(stored => NodeTypeInstanceProbe.Release(hub, stored, logger)
                 .Select(released => stored.Except(released)))
-            .SelectMany(stillMarked => LeftoverTypes(hub, meshService, persistence, shipped, manifest, options, logger)
+            .SelectMany(stillMarked => LeftoverTypes(meshService, persistence, shipped, manifest, options, logger)
                 .SelectMany(leftover => PruneRemovedNodes(
                     hub, meshService, persistence, known.Union(leftover), manifest.Id, options, logger))
                 .Select(removal => removal with
@@ -4620,7 +4620,7 @@ public static class PackageInstaller
     /// another one's. A read without an answer finds nothing, and the next update looks again.
     /// </summary>
     private static IObservable<ImmutableHashSet<string>> LeftoverTypes(
-        IMessageHub hub, IMeshService? meshService, IStorageAdapter persistence, IReadOnlySet<string> shipped,
+        IMeshService? meshService, IStorageAdapter persistence, IReadOnlySet<string> shipped,
         PackageManifest manifest, JsonSerializerOptions options, ILogger? logger)
     {
         var none = ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal);
@@ -4630,12 +4630,12 @@ public static class PackageInstaller
         // A path that differs only in case counts as shipped: when in doubt, the type stays.
         var shippedPaths = shipped.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
 
-        // The first change is the whole result, unless it names providers that gave no answer. A package
-        // missing from such a list would make a shared partition look like this package's own.
+        // The first change is the whole result, unless it has a gap. A package missing from such a list would
+        // make a shared partition look like this package's own.
         IObservable<IReadOnlyList<MeshNode>> Listed(string query) =>
             meshService.Query<MeshNode>(MeshQueryRequest.FromQuery(query).AsSystem()).Take(1)
-                .Select(change => change.SilentProviders is { Count: > 0 } silent
-                    ? throw new InvalidOperationException($"No answer from {string.Join(", ", silent)}.")
+                .Select(change => NodeTypeInstanceProbe.GapOf(change) is { } gap
+                    ? throw new InvalidOperationException($"The list is incomplete: {gap}.")
                     : change.Items);
 
         bool InstallsHere(MeshNode record) =>

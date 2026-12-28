@@ -103,6 +103,37 @@ public class RetireSourceTest(ITestOutputHelper output) : MonolithMeshTestBase(o
         held.Should().OnlyContain(h => h.Truncated && h.Count == 0);
     }
 
+    /// <summary>A row the answer left out is an instance nobody named, however short the answer is (MeshWeaver#10405).</summary>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(0, false)]
+    public void ATypeWithAnInstanceTheAnswerLeftOut_IsHeld(int omittedRows, bool isHeld)
+    {
+        var type = TypeNode("Pkg", "Widget");
+        var own = Instance("Pkg", "MyWidget", "Pkg/Widget");
+        var answer = NodeTypeInstanceProbe.Judge("Pkg/Widget",
+            [Answer(null, own) with { OmittedRows = omittedRows }, Answer(null)], null);
+
+        answer!.Truncated.Should().Be(isHeld, "the count is a floor as soon as one row is missing");
+        StaticRepoImporter.PlanRetirement([type, own], [answer]).Held.Should().HaveCount(isHeld ? 1 : 0,
+            "the package's own instance alone does not hold the type");
+    }
+
+    /// <summary>
+    /// A type that declares its instances in Admin leaves the mesh-wide read no partition to run on. That is no
+    /// gap while the Admin read ran; only reads that all ran on nothing say nothing (MeshWeaver#10405).
+    /// </summary>
+    [Fact]
+    public void NoPartitionRead_IsAGap_OnlyWhenNoReadHadOne()
+    {
+        NodeTypeInstanceProbe.Judge("Pkg/Coupon", [Answer([]), Answer(["admin"])], null).Should().BeNull("Admin was read and holds none");
+        NodeTypeInstanceProbe.Judge("Pkg/Coupon", [Answer(null), Answer(null)], null).Should().BeNull("a store without partitions reports none");
+        NodeTypeInstanceProbe.Judge("Pkg/Coupon", [Answer([]), Answer([])], null)!.Truncated.Should().BeTrue("a refused reader reads nothing at all");
+    }
+
+    private static QueryResultChange<MeshNode> Answer(IReadOnlyList<string>? partitions, params MeshNode[] items) =>
+        new() { ChangeType = QueryChangeType.Initial, Items = items, Partitions = partitions };
+
     [Fact]
     public void AnInstanceKeptUnderAHeldType_HoldsItsOwnTypeToo()
     {
