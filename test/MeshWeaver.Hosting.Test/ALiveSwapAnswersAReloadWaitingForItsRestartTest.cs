@@ -124,6 +124,30 @@ public class ALiveSwapAnswersAReloadWaitingForItsRestartTest(ITestOutputHelper o
         Assert.Equal("2.0.0", Assert.Single(done.Replicas.Values).Loaded[Module]);
     }
 
+    /// <summary>The module changes right after the reading that decided to report: the report states that reading.</summary>
+    [Fact(Timeout = 240_000)]
+    public async Task AReport_StatesTheReadingItWasDecidedOn()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var before = await Land("1.0.0", 1, ct);
+        Serve(before);
+        var next = await Land("2.0.0", 2, ct);
+        var path = await WaitingForRestart("changed-after-the-reading", ct);
+        var readings = 0;
+        var agent = new ModuleReloadAgent
+        {
+            StartedAt = DateTimeOffset.UtcNow.AddHours(-1),
+            LoadedGenerations = () => ImmutableDictionary<string, string>.Empty
+                .Add(Module, Interlocked.Increment(ref readings) == 1 ? next : before),
+        };
+
+        await agent.Handle(Mesh, path, null).DefaultIfEmpty().Timeout(TestTimeouts.Convergence).Await(ct);
+
+        var done = await Request(path, r => ModuleReloadStatus.IsTerminal(r.Status), ct);
+        Assert.Equal(ModuleReloadStatus.Done, done.Status);
+        Assert.Equal("2.0.0", Assert.Single(done.Replicas.Values).Loaded[Module]);
+    }
+
     [Fact(Timeout = 240_000)]
     public async Task AModuleSwappedInWhileTheRequestWaits_CompletesIt()
     {

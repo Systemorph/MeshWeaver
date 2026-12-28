@@ -783,19 +783,21 @@ public sealed class ModuleReloadAgent
                     return SwapThenReport(meshHub, path, request, process, logger);
                 if (request.Status == ModuleReloadStatus.AwaitingRestart && request.RestartRequestedAt is { } restart
                     && StartedAt > restart && handled.TryAdd($"{path}|restart|{restart:O}", 0))
-                    return ReportOnce($"{path}|restart|{restart:O}");
+                    return Loaded(meshHub, request).SelectMany(loaded => ReportOnce($"{path}|restart|{restart:O}", loaded));
                 if (request.Status == ModuleReloadStatus.AwaitingRestart && request.RestartRequestedAt is { } waiting
                     && StartedAt <= waiting)
                     return Loaded(meshHub, request)
                         .Where(loaded => ModuleReload.LoadsEveryTarget(loaded, request.Items)
                             && handled.TryAdd($"{path}|live|{waiting:O}", 0))
-                        .SelectMany(_ => ReportOnce($"{path}|live|{waiting:O}"));
+                        .SelectMany(loaded => ReportOnce($"{path}|live|{waiting:O}", loaded));
                 return Observable.Empty<Unit>();
 
                 // A report that could not be written is not a report: its key is given back, so the
-                // next change announced to this process reports again.
-                IObservable<Unit> ReportOnce(string key) =>
-                    Report(meshHub, path, request, process, swapFailure: null)
+                // next change announced to this process reports again. It states the reading it was
+                // decided on: read a second time, a module changed in between would be reported at a
+                // version that does not answer the request, with its key already taken.
+                IObservable<Unit> ReportOnce(string key, ImmutableDictionary<string, string> loaded) =>
+                    WriteReport(meshHub, path, process, loaded, swapFailure: null)
                         .Do(_ => { }, _ => handled.TryRemove(key, out byte _));
             });
     }
@@ -828,20 +830,23 @@ public sealed class ModuleReloadAgent
     }
 
     /// <summary>Writes THIS process's report under its own key — what it has loaded, measured here.</summary>
-    internal IObservable<Unit> Report(IMessageHub meshHub, string path, ModuleReloadRequest request, string process, string? swapFailure)
+    internal IObservable<Unit> Report(IMessageHub meshHub, string path, ModuleReloadRequest request, string process, string? swapFailure) =>
+        Loaded(meshHub, request).SelectMany(loaded => WriteReport(meshHub, path, process, loaded, swapFailure));
+
+    private IObservable<Unit> WriteReport(
+        IMessageHub meshHub, string path, string process, ImmutableDictionary<string, string> loaded, string? swapFailure)
     {
         var access = meshHub.ServiceProvider.GetService<AccessService>();
-        return Loaded(meshHub, request)
-            .Select(loaded => new ModuleReloadReplica
-            {
-                Process = process,
-                StartedAt = StartedAt,
-                ReportedAt = DateTimeOffset.UtcNow,
-                Loaded = loaded,
-                SwapFailure = swapFailure,
-            })
-            .SelectMany(report => access.RunAsSystem(() => meshHub.GetMeshNodeStream(path)
-                .Update<ModuleReloadRequest>(current => current with { Replicas = current.Replicas.SetItem(process, report) })))
+        var report = new ModuleReloadReplica
+        {
+            Process = process,
+            StartedAt = StartedAt,
+            ReportedAt = DateTimeOffset.UtcNow,
+            Loaded = loaded,
+            SwapFailure = swapFailure,
+        };
+        return access.RunAsSystem(() => meshHub.GetMeshNodeStream(path)
+                .Update<ModuleReloadRequest>(current => current with { Replicas = current.Replicas.SetItem(process, report) }))
             .Take(1)
             .Select(_ => Unit.Default);
     }
