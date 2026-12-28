@@ -479,6 +479,8 @@ def self_test() -> int:
         expect([d.split(":")[0] for d in named] == ["A.Test", "B.Test#2/2"] and weights["A.Test"] == 80
                and "source-runs (main): 3" in open(path).read(),
                "drift rewrites the table from the measurement and names what moved")
+        cap = cap_seconds(open(WORKFLOW, encoding="utf-8").read())
+        expect(cap > 0, f"the per-unit cap is read from the real dotnet-test.yml ({cap} s)")
         cap = cap_seconds('timeout --signal=TERM --kill-after=30s 8m \\')
         scheduled = ["A.Test", "B.Test#1/2", "B.Test#2/2"]
         expect(cap == 480 and [o.split(":")[0] for o in over_limit(weights, scheduled, cap)] == ["B.Test#2/2"],
@@ -585,6 +587,8 @@ def main(argv: list[str]) -> int:
         problems = over_limit(unit_weights(*read_table(a.table)), scheduled, cap)
         for p in problems:
             print(f"::error::shard headroom: {p}. Split the project (SPLIT RULE in shard-assign.sh)")
+        if not scheduled:
+            print("::error::shard headroom: found no scheduled unit — refusing to pass having checked nothing")
         print(f"shard-weights: {len(scheduled)} units against {cap * MAX_CAP_FRACTION:.0f} s; {len(problems)} over")
         return 1 if problems or not scheduled else 0
 
