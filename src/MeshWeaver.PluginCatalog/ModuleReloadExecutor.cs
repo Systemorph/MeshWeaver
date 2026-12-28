@@ -783,14 +783,20 @@ public sealed class ModuleReloadAgent
                     return SwapThenReport(meshHub, path, request, process, logger);
                 if (request.Status == ModuleReloadStatus.AwaitingRestart && request.RestartRequestedAt is { } restart
                     && StartedAt > restart && handled.TryAdd($"{path}|restart|{restart:O}", 0))
-                    return Report(meshHub, path, request, process, swapFailure: null);
+                    return ReportOnce($"{path}|restart|{restart:O}");
                 if (request.Status == ModuleReloadStatus.AwaitingRestart && request.RestartRequestedAt is { } waiting
                     && StartedAt <= waiting)
                     return Loaded(meshHub, request)
                         .Where(loaded => ModuleReload.LoadsEveryTarget(loaded, request.Items)
                             && handled.TryAdd($"{path}|live|{waiting:O}", 0))
-                        .SelectMany(_ => Report(meshHub, path, request, process, swapFailure: null));
+                        .SelectMany(_ => ReportOnce($"{path}|live|{waiting:O}"));
                 return Observable.Empty<Unit>();
+
+                // A report that could not be written is not a report: its key is given back, so the
+                // next change announced to this process reports again.
+                IObservable<Unit> ReportOnce(string key) =>
+                    Report(meshHub, path, request, process, swapFailure: null)
+                        .Do(_ => { }, _ => handled.TryRemove(key, out byte _));
             });
     }
 

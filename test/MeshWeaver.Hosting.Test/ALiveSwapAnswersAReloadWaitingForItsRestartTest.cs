@@ -88,6 +88,9 @@ public class ALiveSwapAnswersAReloadWaitingForItsRestartTest(ITestOutputHelper o
 
         // Control: another change of the served modules, this one still on 1.0.0, answers nothing.
         Serve(ModuleActivationSidecar.Read(moduleRoot).Entries.Single(e => e.Name == Module).PreviousDirectory!);
+        // The agent is asked directly and to its end, so the reading is not of a change it has yet to hear.
+        await Mesh.ServiceProvider.GetRequiredService<ModuleReloadAgent>().Handle(Mesh, path, null)
+            .DefaultIfEmpty().Timeout(TestTimeouts.Convergence).Await(ct);
         Assert.Empty((await Request(path, _ => true, ct)).Replicas);
 
         Serve(next);
