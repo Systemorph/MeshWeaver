@@ -83,7 +83,7 @@ depending on the ordering.
 
 A PLACEMENT timeout is raised before the call is addressed to a silo, so nothing holds it. A NACK is
 sent once more after one (`OrleansRoutingService.IsPlacementTimeout`, #9473); every other delivery is
-not. See [Peer Death Is Dated by Its Exception Class](PeerDeathIsDatedByItsExceptionClass).
+not. See [Peer Death Is Dated by Its Exception Class](../PeerDeathIsDatedByItsExceptionClass).
 
 ### The one caller that keeps the wider predicate
 
