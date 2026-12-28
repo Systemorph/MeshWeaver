@@ -237,14 +237,17 @@ happen, depending on the exception:
   Once that runs out, `IsDepartedSiloRejection` classifies the failure as `ShuttingDown`. Consumers
   that resubscribe (`SynchronizationStream`, `MeshNodeStreamCache`) ride it out instead of tearing
   down.
-- **A placement `TimeoutException` is NOT re-sent.** `IsResendableDeliveryFailure` is false,
-  because `IsResponseTimeout` matches every `TimeoutException` in the chain.
-  `ClassifyDeliveryException` has no arm for it, so the sender gets a terminal `Failed`. The
-  rationale documented on `IsResponseTimeout` is that "the callee already holds the request". That
-  is **not true** for a placement timeout: the message was never addressed, so re-sending it cannot
-  duplicate it. The decision not to re-send therefore rests only on #1172's second argument, that
-  every attempt costs the full 30 s. Whether a placement timeout should be re-sent, or classified
-  as transient, is an open design question. It is not settled here.
+- **A placement `TimeoutException` is re-sent ONCE for a NACK, and not at all for a forward
+  delivery** (#9473). The message was never addressed to a silo, so sending it again cannot duplicate
+  it. That makes it the opposite of a response timeout, where the callee may already hold the request
+  (#1172). `OrleansRoutingService.IsPlacementTimeout` tells the two apart by Orleans' own message, and
+  only when that message names the grain that was called.
+  - **NACK:** `RoutingGrain.DeliverNackToGrainObservable` allows one more attempt. A dropped NACK is
+    silent for its sender, which then waits out its whole request budget. The limit is one because an
+    attempt can take the full 30 s placement budget while it holds a dispatch slot. A second placement
+    timeout is reported at Error as an undeliverable NACK.
+  - **Forward delivery:** the sender gets a terminal `Failed` after the first attempt. Whether that
+    verdict should be transient is still an open design question.
 
 ### What is NOT established
 
