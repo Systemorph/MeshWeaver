@@ -20,6 +20,14 @@ Modes:
       every-Nth class split is uneven and a total ÷ N weight lets two heavy parts stack on one
       shard. Writes the table with its provenance (the runs it read and when).
 
+  refresh --if-drifted
+      The weekly lane's form: writes the table only when a unit drifted (the check-current rule), so a
+      quiet week proposes nothing.
+
+  check-headroom [--table FILE]
+      Fails, naming the unit, when one scheduled unit's own weight passes 60 % of the per-unit cap.
+      A refresh cannot fix that; the project needs a split (the SPLIT RULE in shard-assign.sh).
+
   check-assignment [--shards N]
       Runs `shard-assign.sh` for every shard under TEST_SELECTION=all and under an incremental
       selection, and fails unless every discovered test project (every part of a split one) is
@@ -370,6 +378,38 @@ def scheduled_units(root: str, table: str) -> list[str]:
     return out
 
 
+# The share of the per-unit cap one unit may fill: ShardWeightHeadroomGuard's line and shard-assign.sh's SPLIT RULE (2).
+MAX_CAP_FRACTION = 0.6
+
+
+def cap_seconds(workflow: str) -> int:
+    """The `timeout … 8m` that wraps each unit's test host. Read from the workflow, never restated."""
+    m = re.search(r"timeout\s+--signal=TERM\s+--kill-after=30s\s+(\d+)([smh])", workflow)
+    if not m:
+        raise SystemExit("shard-weights: the per-unit `timeout` was not found in dotnet-test.yml")
+    return int(m[1]) * {"s": 1, "m": 60, "h": 3600}[m[2]]
+
+
+def over_limit(weights: dict[str, int], scheduled: list[str], cap: int) -> list[str]:
+    """Every scheduled unit whose own weight passes the headroom line. No table can fix that: the project needs a split."""
+    limit = cap * MAX_CAP_FRACTION
+    return [f"{u}: {weights[u]} s, over {limit:.0f} s ({MAX_CAP_FRACTION:.0%} of the {cap} s cap)"
+            for u in sorted(set(scheduled)) if weights.get(u, 0) > limit]
+
+
+def refresh_if_drifted(table: str, measured: dict[str, int], scheduled: list[str], runs: list[str],
+                       now: str, line: str) -> list[str]:
+    """Rewrites the table only when a unit drifted, and returns what drifted (empty = file untouched),
+    so a week without drift proposes nothing."""
+    drifted = drift(table, measured, scheduled)
+    if drifted:
+        totals, parts, _ = read_table(table)
+        text = render_table(measured, parts, runs, now, totals, line)
+        with open(table, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    return drifted
+
+
 def shard_total() -> int:
     m = re.search(r"\n\s*CI_SHARD_TOTAL:\s*(\d+)", open(WORKFLOW, encoding="utf-8").read())
     if not m:
@@ -428,6 +468,25 @@ def self_test() -> int:
                "drift fires on >=25 % and >30 s, and not on a small move")
         expect(drift(path, {"New.Test": 50}, ["New.Test"]) == ["New.Test: measured 50 s, no row in the table"],
                "a measured unit with no row is drift")
+
+        # The weekly lane's half: write only on drift, and red only for what a refresh cannot fix.
+        before = open(path).read()
+        expect(refresh_if_drifted(path, {"A.Test": 45}, ["A.Test"], ["3"], "2026-11-16T00:00:00Z", "main") == []
+               and open(path).read() == before, "a week without drift leaves the table untouched")
+        named = refresh_if_drifted(path, {"A.Test": 80, "B.Test#1/2": 100, "B.Test#2/2": 290},
+                                   ["A.Test", "B.Test#1/2", "B.Test#2/2"], ["3"], "2026-11-16T00:00:00Z", "main")
+        weights = unit_weights(*read_table(path))
+        expect([d.split(":")[0] for d in named] == ["A.Test", "B.Test#2/2"] and weights["A.Test"] == 80
+               and "source-runs (main): 3" in open(path).read(),
+               "drift rewrites the table from the measurement and names what moved")
+        cap = cap_seconds(open(WORKFLOW, encoding="utf-8").read())
+        expect(cap > 0, f"the per-unit cap is read from the real dotnet-test.yml ({cap} s)")
+        cap = cap_seconds('timeout --signal=TERM --kill-after=30s 8m \\')
+        scheduled = ["A.Test", "B.Test#1/2", "B.Test#2/2"]
+        expect(cap == 480 and [o.split(":")[0] for o in over_limit(weights, scheduled, cap)] == ["B.Test#2/2"],
+               "one part over 60 % of the cap is named, although its project's average (195 s) is under it")
+        expect(over_limit(dict(weights, **{"B.Test#2/2": 288}), scheduled, cap) == [],
+               "a unit exactly on the headroom line passes")
 
         # A synthetic repository for the assignment check, with the REAL shard-assign.sh.
         repo = os.path.join(t, "repo")
@@ -515,9 +574,23 @@ def main(argv: list[str]) -> int:
                        help="the delivery line whose runs are measured (pushes to it, pull requests into it); '' for every run")
         if name == "refresh":
             s.add_argument("--out", default=TABLE)
+            s.add_argument("--if-drifted", action="store_true", help="write only when a unit drifted")
+    s = sub.add_parser("check-headroom")
+    s.add_argument("--table", default=TABLE)
     s = sub.add_parser("check-assignment")
     s.add_argument("--shards", type=int, default=0)
     a = ap.parse_args(argv)
+
+    if a.mode == "check-headroom":
+        scheduled = scheduled_units(ROOT, a.table)
+        cap = cap_seconds(open(WORKFLOW, encoding="utf-8").read())
+        problems = over_limit(unit_weights(*read_table(a.table)), scheduled, cap)
+        for p in problems:
+            print(f"::error::shard headroom: {p}. Split the project (SPLIT RULE in shard-assign.sh)")
+        if not scheduled:
+            print("::error::shard headroom: found no scheduled unit — refusing to pass having checked nothing")
+        print(f"shard-weights: {len(scheduled)} units against {cap * MAX_CAP_FRACTION:.0f} s; {len(problems)} over")
+        return 1 if problems or not scheduled else 0
 
     if a.mode == "check-assignment":
         total = a.shards or shard_total()
@@ -536,6 +609,14 @@ def main(argv: list[str]) -> int:
     if not measured:
         print(f"::error::shard-weights: read {a.runs} runs and measured NOTHING — refusing to treat that as current")
         return 1
+    if a.mode == "refresh" and a.if_drifted:
+        now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        drifted = refresh_if_drifted(a.out, measured, scheduled_units(ROOT, a.out), runs, now, a.line)
+        for d in drifted:
+            print(f"::notice::shard weight drift: {d}")
+        print(f"shard-weights: compared {len(measured)} units over {len(runs)} runs; {len(drifted)} drifted; "
+              + (f"wrote {a.out}" if drifted else "table left as it is"))
+        return 0
     if a.mode == "refresh":
         totals, parts, _ = read_table(a.out) if os.path.exists(a.out) else ({}, {}, {})
         now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

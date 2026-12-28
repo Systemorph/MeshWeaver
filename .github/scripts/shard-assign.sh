@@ -30,8 +30,8 @@
 # from the newest green runs' per-unit markers (`[CI] HH:MM:SS ▶ <label> starting` paired
 # with `[CI] <name> exit=0 elapsed=<s>s`): the MAX of each unit's newest three green
 # observations, so the table is sized for the bad case. The file records the runs it read
-# and when. `shard-weights.py check-current` re-measures and reds on drift (weekly, in
-# shard-weights.yml); `check-assignment` proves every project runs exactly once (CI's own
+# and when. shard-weights.yml re-measures weekly and proposes the refreshed table as a pull
+# request; `check-headroom` reds there on a unit that needs a split; `check-assignment` proves every project runs exactly once (CI's own
 # shell, every PR). The history below is why the table stopped being hand-edited.
 #
 # The 2026-10-23 re-measure (the previous table was from 2026-10-08). The table had

@@ -4,8 +4,8 @@ Category: Architecture
 Description: >-
   How core's eight test shards are balanced: a weight table generated from measured runs
   (.github/scripts/shard-weights.txt, by shard-weights.py refresh), per-part weights for split
-  projects, a per-PR check that every test project lands on exactly one shard, and a weekly check
-  that the table still matches the clock. Why the table stopped being hand-edited, and what it does
+  projects, a per-PR check that every test project lands on exactly one shard, and a weekly run
+  that refreshes the table and proposes it as a pull request. Why the table stopped being hand-edited, and what it does
   not see.
 Icon: <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="4" height="16"/><rect x="10" y="8" width="4" height="12"/><rect x="17" y="6" width="4" height="14"/></svg>
 ---
@@ -40,10 +40,13 @@ So the table is now a file a script writes.
 | `shard-assign.sh` | Schedules a split project's parts at their own measured weight. The every-Nth class split is uneven (one part of `Graph.Test` measured 360 s beside 143 s), and a total ÷ N weight let two heavy parts land on one shard. A part with no row for the current parts count falls back to total ÷ N. |
 | `shard-weights.py check-assignment` | Runs on every PR, in the whole-tree guards job (never path-selected: adding any test project moves the assignment). It runs `shard-assign.sh` for all eight shards under `TEST_SELECTION=all` and under an incremental selection, and reds unless every test project, and every part of a split one, is assigned **exactly once**. |
 | `shard-weights.py --self-test` | Proves the parser, the aggregation and both checks can fail: a script that drops a project and one that duplicates one are both named, and an empty tree is not a pass. |
-| `.github/workflows/shard-weights.yml` | Weekly. Re-measures and reds when a unit drifted by ≥ 25 % **and** > 30 s, keeping one standing issue labelled `shard-weights-sentinel`. Never a PR check: a green shard must not go red because a project got slower. |
+| `shard-weights.py check-headroom` | Reds when one scheduled unit's own weight passes 60 % of the per-unit cap (288 s). A refresh cannot fix that; the project needs a split. |
+| `.github/workflows/shard-weights.yml` | Weekly. On `main` it re-measures, and when a unit drifted by ≥ 25 % **and** > 30 s it writes the table and opens or updates one pull request with it (App token, normal review and checks). It reds only on what a refresh cannot fix: a unit over the headroom line, a broken assignment, a run that measured nothing, or a pull request that could not be opened. `main3` is compared only and reds on drift. One standing issue, labelled `shard-weights-sentinel`, carries the state. Never a PR check: a green shard must not go red because a project got slower. |
 | `ShardWeightHeadroomGuard` | Unchanged rules, now reading the table file: no project's total ÷ parts may pass 60 % of the 8-minute per-unit cap, and the ideal load must fit the shard job's cap. |
 
 ## Refreshing
+
+`main` refreshes itself every Monday: merge the pull request from `ci/weekly-shard-weights`. By hand:
 
 ```bash
 python3 .github/scripts/shard-weights.py refresh          # writes .github/scripts/shard-weights.txt
@@ -74,9 +77,8 @@ branch.
 
 ## What it does not see
 
-- **Per-part headroom.** The headroom guard still divides a project's total by its parts. On `main`,
-  `Graph.Test` part 2/4 measured 323 s on its own, past 288 s. Holding the guard to per-part weights
-  would force that split. That is left for a separate decision.
+- **Per-part headroom on a pull request.** The headroom guard divides a project's total by its parts, so
+  one heavy part does not red a pull request. The weekly run looks at each part and reds on it.
 - **Max of three is noisy.** One slow runner raises a unit until three newer observations replace
   it.
 - **New parts are unmeasured.** A re-split project is scheduled at its carried total ÷ N until a
