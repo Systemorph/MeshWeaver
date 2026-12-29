@@ -401,9 +401,10 @@ over a pod's first minute drops from about 90 lines to the types the pass could 
 The registry learns a NEW build of a type it already holds from one event only: an instance activating
 in this process on that build. The pass runs once per process, and `EnsureRegistered` is satisfied by
 any build it finds. So a replica where no instance has activated since the release keeps answering
-with the older record.
+with the older record for as long as anything there still uses that build. (Once nothing does, the
+runtime collects it and the registry holds no build, which the import handles by keeping the JSON.)
 
-For a read that costs a warning (see the member section below). For a repository import it was a
+For a read that costs a warning (see "A type that cannot carry every member" below). For a repository import it was a
 refusal: the import rejects a member the type does not declare, so a file using a property the new
 build added was imported or refused depending on which replica ran it (#10438).
 
