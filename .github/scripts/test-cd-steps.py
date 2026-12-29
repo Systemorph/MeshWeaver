@@ -35,6 +35,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -94,26 +95,32 @@ argv = sys.argv[1:]
 if argv[:3] == ["acr", "repository", "show-tags"]:
     repo = None
     query = None
+    top = None      # honoured as az does: the fixtures are newest first
     for i, a in enumerate(argv):
+        if a == "--top":
+            top = int(argv[i + 1])
         if a == "--repository":
             repo = argv[i + 1]
         if a == "--query":
             query = argv[i + 1]
-    # A listing WITHOUT --query is Phase D's never-backwards read (`--orderby time_desc --top 200
-    # -o tsv`): every tag, one per line. Without --repository nothing is modelled.
+    # A listing WITHOUT --query is Phase D's never-backwards read (`-o tsv`): every tag, one per line. Without --repository nothing is modelled.
     if repo is None:
         sys.stderr.write("stub az: show-tags without --repository\n")
         sys.exit(97)
     if repo in os.environ.get("AZ_TAGS_FAIL", "").split(","):
         sys.stderr.write("ERROR: (ResponseError) the request could not be completed\n")
         sys.exit(1)
+    if "--detail" in argv and query is None:       # one row per TAG, with the digest it is on
+        rows = json.load(open(os.environ["AZ_FIXTURE"]))
+        print(json.dumps([{"name": t, "digest": r["digest"]} for r in rows for t in r["tags"] or []][:top]))
+        sys.exit(0)
     tags = []
     for entry in os.environ.get("AZ_TAGS", "").split(";"):
         if not entry:
             continue
         name, _, values = entry.partition("=")
         if name == repo:
-            tags = [v for v in values.split(",") if v]
+            tags = [v for v in values.split(",") if v][:top]
     try:
         result = tags if query is None else jmespath.compile(query).search(tags)
     except JMESPathError as e:
@@ -128,14 +135,17 @@ if argv[:3] != ["acr", "manifest", "list-metadata"]:
     sys.exit(97)
 
 query = None
+top = None
 for i, a in enumerate(argv):
     if a == "--query":
         query = argv[i + 1]
-if query is None:
-    sys.stderr.write("stub az: no --query\n")
-    sys.exit(97)
+    if a == "--top":
+        top = int(argv[i + 1])
 
-data = json.load(open(os.environ["AZ_FIXTURE"]))
+data = json.load(open(os.environ["AZ_FIXTURE"]))[:top]
+if query is None:
+    print(json.dumps(data))
+    sys.exit(0)
 try:
     result = jmespath.compile(query).search(data)
 except JMESPathError as e:
@@ -2750,6 +2760,85 @@ def run_release_bump_cases(root, case) -> None:
          mutated != body and rc != 0, f"rc={rc} changed={changed}")
 
 
+# ── The armed set of a QUIET line, behind another line's output (#10419) ─────────────────────────
+# main-cd run 52449923127: line 3's set was armed on 12-26; three days of line 4 later it was no longer
+# among the newest 300 manifests, so `arm` read "no set of major 3 has been armed yet", armed the same
+# set again and died in Phase D, whose newest 200 tags did not hold it either. notify then fed jq the
+# notice printed in front of the JSON. The real steps are EXECUTED here on such a registry.
+QUIET_SET = "3.1.17038"
+QUIET_ARMED = [QUIET_SET, "staging-c18214d-51933202073", "3-latest", "3.1-latest", f"arm-complete-{QUIET_SET}"]
+
+
+def quiet_line_registry(builds: int = 200, quiet: bool = True) -> list[dict]:
+    """memex-portal-ai newest first: `builds` sets of line 4 (each with its untagged children), then line 3's."""
+    rows: list[dict] = []
+    for n in range(builds, 0, -1):
+        rows += [{"digest": f"sha256:4{n:05d}{c}", "tags": None} for c in range(3)]
+        rows.append({"digest": f"sha256:4{n:05d}", "tags": [f"4.0.{17038 + n}", f"staging-{n:07x}-{n}"]})
+    return rows + ([{"digest": "sha256:3", "tags": QUIET_ARMED}] if quiet else [])
+
+
+def run_armed_set_reader(root: Path, step_id: str, job: str, rows: list[dict]) -> tuple[int, dict[str, str], str]:
+    body = workflow_yaml.step_run(root / WORKFLOW, step_id, job_name=job, expressions={})
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        shutil.copytree(root / ".github", tmp / "tree/.github", ignore=shutil.ignore_patterns("__pycache__"))
+        (tmp / "bin").mkdir()
+        (tmp / "bin/az").write_text(AZ_STUB)
+        (tmp / "bin/az").chmod(0o755)
+        (tmp / "rows.json").write_text(json.dumps(rows))
+        (tmp / "out").touch()
+        e = dict(os.environ)
+        for knob in ("AZ_FAIL", "AZ_TAGS_FAIL"):
+            e.pop(knob, None)
+        e.update({"PATH": f"{tmp / 'bin'}:{e['PATH']}", "AZ_FIXTURE": str(tmp / "rows.json"), "RUNNER_TEMP": str(tmp),
+                  "GITHUB_OUTPUT": str(tmp / "out"), "MAJOR": "3", "DELIVERY_LINE": "main3", "V_SELF": QUIET_SET})
+        p = subprocess.run(["bash", "-c", body], env=e, cwd=tmp / "tree", capture_output=True, text=True)
+        outputs = dict(line.split("=", 1) for line in (tmp / "out").read_text().splitlines() if "=" in line)
+        return p.returncode, outputs, p.stdout + p.stderr
+
+
+def run_quiet_line_cases(root, case) -> None:
+    rows = quiet_line_registry()
+    rc, out, log = run_armed_set_reader(root, "armed", "arm", rows)
+    case("arm finds a quiet line's armed set behind 200 newer sets of another line (never a cold start)",
+         rc == 0 and out.get("version") == QUIET_SET and out.get("complete") == "true" and out.get("cold_start") == "false",
+         f"rc={rc} out={out} log={log[-600:]}")
+    rc, out, log = run_armed_set_reader(root, "current", "notify-platform-update", rows)
+    case("notify reads that set as still the newest of its line", rc == 0 and out.get("superseded") == "false",
+         f"rc={rc} out={out} log={log[-600:]}")
+
+    never = quiet_line_registry(quiet=False)
+    rc, out, log = run_armed_set_reader(root, "armed", "arm", never)
+    case("control: a major that really was never armed is still a cold start",
+         rc == 0 and out.get("cold_start") == "true" and out.get("max") == "0", f"rc={rc} out={out} log={log[-600:]}")
+    rc, out, log = run_armed_set_reader(root, "current", "notify-platform-update", never)
+    case("notify without an armed set of its line refuses and SAYS so (no jq parse error, nothing announced)",
+         rc != 0 and "superseded" not in out and "refusing to announce" in log and "parse error" not in log,
+         f"rc={rc} out={out} log={log[-600:]}")
+    rc, out, log = run_armed_set_reader(root, "armed", "arm", [{"digest": "sha256:0", "tags": ["main"]}])
+    case("control: a registry without any armed set is still refused", rc != 0 and not out, f"rc={rc} out={out} log={log[-600:]}")
+
+    body = line_pointer_step(root)
+    newer_other = [f"4.0.{20000 + n}" for n in range(300)]
+    rc, log, docker, _ = run_line_pointer_step(root, body, newer_other + [LP_VERSION])
+    case("Phase D sees its own set behind 300 newer tags of another line and moves its pointers",
+         rc == 0 and any("/memex-portal-ai:3-latest" in c for c in docker), f"rc={rc} docker={docker} log={log[-600:]}")
+    rc, log, docker, _ = run_line_pointer_step(root, body, newer_other + ["3.1.10401", LP_VERSION])
+    case("...and a newer set of its OWN line there still holds them back", rc == 0 and not docker and "newer set" in log,
+         f"rc={rc} docker={docker} log={log[-600:]}")
+    rc, log, docker, mirror = run_line_pointer_step(root, body, newer_other)
+    case("...and a listing without its own set still moves nothing", rc != 0 and not docker and not mirror,
+         f"rc={rc} docker={docker} log={log[-600:]}")
+
+    joined = (root / WORKFLOW).read_text().replace("\\\n", " ")
+    listings = [line.strip()[:200] for line in joined.splitlines()
+                if re.search(r"(?:-n|--name|--repository) memex-portal-ai ", line) and "portal-manifests.json" in line]
+    case("every listing the armed set is read from is of all tags (promote, arm, notify)",
+         len(listings) == 3 and all("show-tags" in line and "--detail" in line and "--top" not in line for line in listings),
+         str(listings))
+
+
 def main() -> int:
     root = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()
     try:
@@ -3153,6 +3242,7 @@ def main() -> int:
     print()
     print(f"── step `{LINE_POINTERS_STEP_ID}` (arm, Phase D: line pointers + `latest`) ──")
     run_line_pointer_cases(root, case)
+    run_quiet_line_cases(root, case)
 
     print()
     print(f"── release.yml step `{RELEASE_POINTERS_STEP_ID}` (legacy line pointers, never backwards) ──")
