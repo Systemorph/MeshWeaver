@@ -2839,6 +2839,57 @@ def run_quiet_line_cases(root, case) -> None:
          str(listings))
 
 
+# ── The compatibility baseline of a quiet line ───────────────────────────────────────────────────
+# The baseline was looked up among the newest 100 manifests of mw-plugin-test. A day of another line's
+# builds hides line 3's label there, and the next 3.x set was published unjudged (main-cd run
+# 51880660789). Both gate steps are EXECUTED here, in their order, on such a registry.
+def run_baseline(root: Path, rows: list[dict], az_fail: bool = False) -> tuple[int, dict[str, str], str]:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        shutil.copytree(root / ".github", tmp / "tree/.github", ignore=shutil.ignore_patterns("__pycache__"))
+        (tmp / "bin").mkdir()
+        for name, text in (("az", AZ_STUB), ("gh", GH_STUB)):
+            (tmp / "bin" / name).write_text(text)
+            (tmp / "bin" / name).chmod(0o755)
+        (tmp / "rows.json").write_text(json.dumps(rows))
+        e = {k: v for k, v in os.environ.items() if k not in ("AZ_FAIL", "AZ_TAGS_FAIL", "GH_TOKEN", "GITHUB_TOKEN")}
+        e.update({"PATH": f"{tmp / 'bin'}:{e['PATH']}", "AZ_FIXTURE": str(tmp / "rows.json"), "RUNNER_TEMP": str(tmp),
+                  "GH_CALLS": str(tmp / "gh"), "GITHUB_REPOSITORY": "o/r", "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
+                  "SHA": "c18214d" + "0" * 33, "TIP": "c18214d" + "0" * 33, "MAJOR": "3", "LABEL": "main3"})
+        if az_fail:
+            e["AZ_FAIL"] = "1"
+        log = ""
+        for step in ("relevance", "baseline"):
+            out = tmp / f"out-{step}"
+            out.touch()
+            p = subprocess.run(["bash", "-c", workflow_yaml.step_run(root / WORKFLOW, step, job_name="gate", expressions={})],
+                               env={**e, "GITHUB_OUTPUT": str(out)}, cwd=tmp / "tree", capture_output=True, text=True)
+            log += p.stdout + p.stderr
+        return p.returncode, dict(x.split("=", 1) for x in out.read_text().splitlines() if "=" in x), log
+
+
+def run_baseline_cases(root, case) -> None:
+    import yaml
+
+    steps = yaml.safe_load((root / WORKFLOW).read_text())["jobs"]["gate"]["steps"]
+    pair = [(s["id"], s.get("if")) for s in steps if s.get("id") in ("relevance", "baseline")]
+    case("the listing is written before the baseline is read, by steps of one job that always run",
+         pair == [("relevance", None), ("baseline", None)], str(pair))
+    others = quiet_line_registry(quiet=False)
+    line3 = {"digest": "sha256:3", "tags": [QUIET_SET, "c18214d", "staging-c18214d-51933202073", "3-latest"]}
+    rc, out, log = run_baseline(root, others + [{**line3, "tags": line3["tags"] + ["main3"]}])
+    case("a quiet line's baseline is found behind 200 newer sets of another line",
+         rc == 0 and out == {"digest": "sha256:3", "version": QUIET_SET, "run_number": "17038"}, f"rc={rc} out={out} log={log[-600:]}")
+    rc, out, log = run_baseline(root, others + [line3])
+    case("control: a line whose label is on no set has NO baseline, and says so (never judged against another)",
+         rc == 0 and "digest" not in out and "carries the main3 tag" in out.get("reason", "") and "::warning::" in log,
+         f"rc={rc} out={out} log={log[-600:]}")
+    rc, out, log = run_baseline(root, others + [line3], az_fail=True)
+    case("control: tags that could not be listed are NO baseline either, for that reason",
+         rc == 0 and "digest" not in out and "relevance step" in out.get("reason", "") and "::warning::" in log,
+         f"rc={rc} out={out} log={log[-600:]}")
+
+
 def main() -> int:
     root = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()
     try:
@@ -3243,6 +3294,7 @@ def main() -> int:
     print(f"── step `{LINE_POINTERS_STEP_ID}` (arm, Phase D: line pointers + `latest`) ──")
     run_line_pointer_cases(root, case)
     run_quiet_line_cases(root, case)
+    run_baseline_cases(root, case)
 
     print()
     print(f"── release.yml step `{RELEASE_POINTERS_STEP_ID}` (legacy line pointers, never backwards) ──")
