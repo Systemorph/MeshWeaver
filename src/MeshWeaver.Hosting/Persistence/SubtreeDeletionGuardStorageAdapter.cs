@@ -4,6 +4,7 @@ using System.Reactive.Linq;
 using System.Text.Json;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
+using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.Logging;
 
@@ -215,7 +216,8 @@ internal sealed class SubtreeDeletionGuardStorageAdapter(
         Func<IObservable<T>> write)
         => Observable.Create<T>(observer =>
         {
-            var admission = registry!.AdmitWrite(paths);
+            var place = new StoreWritePlace();
+            var admission = registry!.AdmitWrite(paths, place);
             foreach (var path in paths)
                 // A write its owner ADMITTED AT COMMIT before the scope opened is let through (#7346):
                 // the deletion behind the scope waits for it, so it lands before the deletion — and
@@ -229,7 +231,8 @@ internal sealed class SubtreeDeletionGuardStorageAdapter(
             IObservable<T> inner;
             try
             {
-                inner = write();
+                // Tracked, so a deletion waiting for it can tell "queued" from "stuck" (#10447).
+                inner = place.Track(write());
             }
             catch (Exception ex)
             {

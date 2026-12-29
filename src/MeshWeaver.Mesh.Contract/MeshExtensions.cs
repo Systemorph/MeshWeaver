@@ -4627,18 +4627,52 @@ public static class MeshExtensions
     /// <para>A row-only delete (<paramref name="rowOnly"/>, <c>KeepDescendants</c>) waits for writes to
     /// the ROW alone — it guards and removes only that row, so writes to the descendants it keeps stay
     /// admitted and must neither hold it up nor time it out.</para>
+    /// <para>🚨 The bound measures a write that does NOT MOVE, not the wait (#10447). While every pending
+    /// write is only queued in write lanes that keep serving others, each sample restarts the bound and is
+    /// reported to the caller, for at most <see cref="SettleCreditBudgets"/> budgets of wall-clock time. One
+    /// write that is running or parked without moving still fails the delete after one budget. A shutdown
+    /// of <paramref name="issuingHub"/> ends the wait at once.</para>
     /// </summary>
     private static IObservable<System.Reactive.Unit> AdmittedWritesSettled(
-        RecentlyDeletedRegistry? registry, string path, bool rowOnly, TimeSpan budget)
-        => registry is null
-            ? Observable.Return(System.Reactive.Unit.Default)
-            : registry.AdmittedWritesSettled(path, rowOnly)
+        IMessageHub issuingHub, RecentlyDeletedRegistry? registry, string path, bool rowOnly, TimeSpan budget,
+        Action<string> reportProgress)
+        => Observable.Defer(() =>
+        {
+            if (registry is null || registry.AdmittedWritesUnder(path, rowOnly).Count == 0)
+                return Observable.Return(System.Reactive.Unit.Default);
+
+            var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            var first = registry.ReadAdmittedWrites(path, rowOnly);
+            // The latest sample and the one before it: what "moving" means in the failure text.
+            var samples = (Previous: first, Current: first);
+            var interval = TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(100).Ticks, budget.Ticks / 10));
+            var moving = Observable.Interval(interval)
+                .TakeUntil(Observable.Timer(TimeSpan.FromTicks(budget.Ticks * SettleCreditBudgets)))
+                .Scan(samples, (last, _) => (last.Current, registry.ReadAdmittedWrites(path, rowOnly)))
+                .Do(pair => samples = pair)
+                .Where(pair => pair.Current.AdvancedSince(pair.Previous))
+                .Do(_ => reportProgress("waiting for earlier writes that are queued in the store"))
+                .Select(_ => false);
+            var shutdown = issuingHub.ShuttingDown
+                .SelectMany(_ => Observable.Throw<bool>(new ObjectDisposedException(
+                    issuingHub.Address.ToString(),
+                    $"The delete of '{path}' stopped waiting for earlier writes because the process is shutting "
+                    + "down. Nothing was deleted.")));
+
+            return registry.AdmittedWritesSettled(path, rowOnly)
+                .Select(_ => true)
+                .MergeInline(moving)
+                .MergeInline(shutdown)
                 .TimeoutAtStage(budget, () => DeleteStageTimeout(
                     DeleteStage.SettleAdmittedWrites,
                     $"write(s) admitted {(rowOnly ? "to" : "under")} '{path}' before the delete began did not "
-                    + $"settle within {budget.TotalSeconds:0}s: "
-                    + $"{string.Join(", ", registry.AdmittedWritesUnder(path, rowOnly).Take(10))}. "
-                    + "Nothing was deleted."));
+                    + $"settle within {System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalSeconds:0}s: "
+                    + $"{registry.ReadAdmittedWrites(path, rowOnly).Describe(samples.Previous)}. "
+                    + "Nothing was deleted."))
+                .Where(settled => settled)
+                .Take(1)
+                .Select(_ => System.Reactive.Unit.Default);
+        });
 
     /// <summary>
     /// The asker's reading of the owner's answer to a version-guarded <see cref="ValidateDeleteRequest"/>
@@ -5410,7 +5444,9 @@ public static class MeshExtensions
                                                 deletionScope,
                                                 recentlyDeleted.BeginVersionGuardedDeletion(path));
                                     },
-                                    subtreeScope => AdmittedWritesSettled(recentlyDeleted, path, capturedRequest.KeepDescendants, budget)
+                                    subtreeScope => AdmittedWritesSettled(
+                                        issuingHub, recentlyDeleted, path, capturedRequest.KeepDescendants, budget,
+                                        requestProgress.OnNext)
                                     .SelectMany(_ => ExpectedVersionHoldsOnTheOwner(
                                         issuingHub, persistence, hub.JsonSerializerOptions, path,
                                         capturedRequest.ExpectedVersion, sealLease, request.AccessContext, budget, logger,
@@ -6340,6 +6376,13 @@ public static class MeshExtensions
     /// queued for longer than this still fails, naming the pools (IoPoolQueueReport).
     /// </summary>
     private const int QueueCreditBudgets = 4;
+
+    /// <summary>
+    /// For how many stage budgets a delete keeps waiting for earlier writes that are only queued (#10447).
+    /// With the one budget that then still runs, the wait ends within three: 90 s at the default, inside the
+    /// two minutes the importers give a whole delete, a bound that progress reports do not extend.
+    /// </summary>
+    private const int SettleCreditBudgets = 2;
 
     /// <summary>
     /// Ticks for the commit stage's no-progress watchdog while its work is QUEUED behind a write lane that is

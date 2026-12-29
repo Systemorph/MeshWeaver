@@ -97,6 +97,15 @@ internal sealed class LatentDeleteStorageAdapter(InMemoryStorageAdapter inner) :
     /// </summary>
     public bool HangInsideLane { get; set; }
 
+    /// <summary>
+    /// When set, every write under <see cref="LatencyRoot"/> takes its turn in THIS lane before it reaches the
+    /// store, the way the Postgres backend writes (#10447).
+    /// </summary>
+    public SerialWriteLane? WriteLane { get; set; }
+
+    /// <summary>What a write does once it has its turn in <see cref="WriteLane"/>; it reaches the store after.</summary>
+    public Func<CancellationToken, Task<int>> InWriteLane { get; set; } = _ => Task.FromResult(0);
+
     private long _laneAsked;
 
     private long _laneAdmittedAt;
@@ -278,7 +287,9 @@ internal sealed class LatentDeleteStorageAdapter(InMemoryStorageAdapter inner) :
 
     /// <inheritdoc />
     public IObservable<MeshNode?> Write(MeshNode node, JsonSerializerOptions options)
-        => inner.Write(node, options);
+        => WriteLane is { } lane && UnderLatencyRoot(node.Path)
+            ? lane.Run(InWriteLane).SelectMany(_ => inner.Write(node, options))
+            : inner.Write(node, options);
 
     /// <inheritdoc />
     public IObservable<bool?> WriteIfVersion(
