@@ -393,6 +393,7 @@ public static class MeshDataSourceExtensions
             var pending = flushed?.PendingClaim(node.Path);
             if (pending is null)
             {
+                MarkStored();
                 logger?.LogDebug(
                     "[SaveMeshNode] skip {Path} at version={Version} — the post-commit flush already "
                     + "persisted version={PersistedVersion}", node.Path, node.Version, alreadyFlushed);
@@ -422,9 +423,12 @@ public static class MeshDataSourceExtensions
                 persisted =>
                 {
                     if (persisted)
+                    {
+                        MarkStored();
                         logger?.LogDebug(
                             "[SaveMeshNode] drop deferred {Path} at version={Version} — the flush persisted it",
                             node.Path, node.Version);
+                    }
                     else
                     {
                         logger?.LogDebug(
@@ -440,6 +444,16 @@ public static class MeshDataSourceExtensions
         }
         WriteSampledNode(persistence, hub, node, sampled, pendingSave, logger);
         return request.Processed();
+
+        // 🚨 The tracker must learn that another write stored this state (MeshWeaver#9684). The registry
+        // forgets it after 30 s; a hub that closed later then wrote the state again, and called it lost when
+        // the write lane was already closed. Only on the store's own answer: a mark raised by a claim proves
+        // nothing, and the state stays pending for the dispose flush.
+        void MarkStored()
+        {
+            if (flushed?.IsStored(node.Path, node.Version) == true)
+                pendingSave?.MarkPersisted(sampled);
+        }
     }
 
     /// <summary>
@@ -2497,11 +2511,22 @@ public static class MeshDataSourceExtensions
         => ex is not (SubtreeDeletionInFlightException or ObjectDisposedException or OperationCanceledException);
 
     /// <summary>
-    /// True when the write was asked for and the answer never came: a stop that cancels an executing write
-    /// or a timeout may come after the store has committed.
+    /// True when the write was asked for and the answer never came: a stop that cancels an executing write,
+    /// a timeout or a connection lost while waiting may come after the store has committed. A database driver
+    /// reports the last two as a <see cref="System.Data.Common.DbException"/> around the cause.
+    ///
+    /// <para>False whenever the outcome IS known: the write never started
+    /// (<see cref="WriteNotStartedException"/>, a closed lane, a refused connection), or the server answered
+    /// with an error, which a <see cref="System.Data.Common.DbException.SqlState"/> shows.</para>
     /// </summary>
-    private static bool LeavesTheOutcomeOpen(this Exception ex)
-        => ex is OperationCanceledException or TimeoutException;
+    internal static bool LeavesTheOutcomeOpen(this Exception ex) => ex switch
+    {
+        WriteNotStartedException => false,
+        OperationCanceledException or TimeoutException => true,
+        System.Data.Common.DbException { SqlState: null, InnerException: { } cause }
+            => cause is IOException || cause.LeavesTheOutcomeOpen(),
+        _ => false,
+    };
 
     /// <summary>
     /// Names the state a closing hub could not save. Error when nothing attempts it any more: the change was
@@ -2522,8 +2547,8 @@ public static class MeshDataSourceExtensions
             path, state?.Version,
             refusedByDeletion ? "The node is being deleted."
             : lost && (ex.LeavesTheOutcomeOpen() || pending.MayBeStored(state))
-                ? "NOT CONFIRMED: a write of it was cut off before the store answered, so the store may hold "
-                  + "this version or an older one."
+                ? "NOT CONFIRMED: a write of it was cut off before the store answered, so the store may or may "
+                  + "not hold this version."
             : lost ? "NOT SAVED: nothing attempts it again, the store keeps the older state."
             : "Its last flush attempts it once more.");
     }

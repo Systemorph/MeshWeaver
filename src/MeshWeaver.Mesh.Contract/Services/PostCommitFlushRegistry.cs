@@ -91,9 +91,10 @@ public sealed class PostCommitFlushRegistry
     /// <summary>
     /// One entry per patched path. <paramref name="Pending"/> is non-null exactly while a
     /// <see cref="Claim"/> is unresolved; it emits true when the flush persisted the version and
-    /// false when it did not, then completes.
+    /// false when it did not, then completes. <paramref name="Stored"/> is the highest version the store
+    /// itself answered for; <paramref name="Version"/> can be ahead of it by a claim.
     /// </summary>
-    private readonly record struct Entry(long Version, DateTimeOffset At, AsyncSubject<bool>? Pending);
+    private readonly record struct Entry(long Version, DateTimeOffset At, AsyncSubject<bool>? Pending, long Stored);
 
     private readonly ConcurrentDictionary<string, Entry> highWater =
         new(StringComparer.OrdinalIgnoreCase);
@@ -118,12 +119,12 @@ public sealed class PostCommitFlushRegistry
             return;
         var pending = new AsyncSubject<bool>();
         var now = DateTimeOffset.UtcNow;
-        highWater.AddOrUpdate(path, new Entry(version, now, pending), (_, current) =>
+        highWater.AddOrUpdate(path, new Entry(version, now, pending, 0L), (_, current) =>
             // A claim never lowers the mark, and never displaces an EARLIER unresolved claim —
             // whoever is already waiting on that one must still be answered.
             current.Pending is not null
                 ? current
-                : new Entry(Math.Max(current.Version, version), now, pending));
+                : new Entry(Math.Max(current.Version, version), now, pending, current.Stored));
     }
 
     /// <summary>
@@ -151,10 +152,10 @@ public sealed class PostCommitFlushRegistry
             return;
         var now = DateTimeOffset.UtcNow;
         AsyncSubject<bool>? resolved = null;
-        highWater.AddOrUpdate(path, new Entry(version, now, null), (_, current) =>
+        highWater.AddOrUpdate(path, new Entry(version, now, null, version), (_, current) =>
         {
             resolved = current.Pending;
-            return new Entry(Math.Max(current.Version, version), now, null);
+            return new Entry(Math.Max(current.Version, version), now, null, Math.Max(current.Stored, version));
         });
         ClearRefused(path);
         Resolve(resolved, persisted: true);
@@ -245,10 +246,10 @@ public sealed class PostCommitFlushRegistry
         if (string.IsNullOrEmpty(path) || version <= 0)
             return;
         var now = DateTimeOffset.UtcNow;
-        highWater.AddOrUpdate(path, new Entry(version, now, null), (_, current) =>
+        highWater.AddOrUpdate(path, new Entry(version, now, null, version), (_, current) =>
             current.Pending is not null || current.Version >= version
                 ? current
-                : new Entry(version, now, null));
+                : new Entry(version, now, null, version));
         // This path ADDS entries — one per node activation — and a mirror-only process never calls
         // Record, so the sweep has to run from here too or nothing ever bounds the map.
         PruneExpired(now);
@@ -286,6 +287,17 @@ public sealed class PostCommitFlushRegistry
         highWater.TryRemove(path, out _);
         return 0L;
     }
+
+    /// <summary>
+    /// Whether the STORE has answered for <paramref name="version"/> of <paramref name="path"/> or a newer one
+    /// (MeshWeaver#9684). Stricter than <see cref="HighWater"/>, which a claim raises before its write has
+    /// landed: only this proves that nothing is left to save. False when the entry has expired.
+    /// </summary>
+    /// <param name="path">The node path.</param>
+    /// <param name="version">The version of the state in question.</param>
+    /// <returns>True when a write or a read of the store proved it.</returns>
+    public bool IsStored(string? path, long version)
+        => !string.IsNullOrEmpty(path) && highWater.TryGetValue(path, out var entry) && entry.Stored >= version;
 
     /// <summary>
     /// Drops the mark for a deleted path, so a same-id recreate — which legitimately restarts at
