@@ -185,8 +185,13 @@ public static class DynamicContentTypeRegistrar
     /// <param name="types">An enumeration holding the type's record.</param>
     /// <param name="path">The NodeType path.</param>
     /// <param name="logger">Diagnostics.</param>
+    /// <param name="replaceOlderBuild">
+    /// Also register when the registry holds the type from ANOTHER build than the one its record
+    /// publishes (MeshWeaver#10438). False: any held build counts as registered.
+    /// </param>
     internal static IObservable<ContentTypeRegistrationOutcome> RegisterType(
-        IMessageHub mesh, DynamicTypePreWarmer.DynamicTypes types, string path, ILogger? logger)
+        IMessageHub mesh, DynamicTypePreWarmer.DynamicTypes types, string path, ILogger? logger,
+        bool replaceOlderBuild = false)
         => Observable.Defer(() =>
         {
             var registry = mesh.ServiceProvider.GetService<IMeshContentTypeRegistry>();
@@ -195,7 +200,11 @@ public static class DynamicContentTypeRegistrar
                 return Observable.Return(new ContentTypeRegistrationOutcome(
                     path, ContentTypeRegistrationStatus.NotBaked,
                     "no content-type registry or compilation service on this mesh"));
-            if (registry.TryResolveByNodeType(path, out _))
+            var isHeld = registry.TryResolveByNodeType(path, out var held);
+            if (isHeld && !(replaceOlderBuild
+                            && types.Definitions.TryGetValue(path, out var published)
+                            && published is not null
+                            && IsOtherBuild(held, published.LatestAssemblyMvid)))
                 return Observable.Return(new ContentTypeRegistrationOutcome(
                     path, ContentTypeRegistrationStatus.AlreadyRegistered));
             if (!types.Nodes.TryGetValue(path, out var node))
@@ -211,6 +220,17 @@ public static class DynamicContentTypeRegistrar
                        ?? IoPool.Unbounded;
             return RegisterOne(mesh, registry, compilation, pool, path, node, def, logger);
         });
+
+    /// <summary>
+    /// Whether <paramref name="held"/> is a compiled build other than the published one. A type that
+    /// is not a compiled build, and a record that names no build identity, compare nothing: false.
+    /// </summary>
+    private static bool IsOtherBuild(Type held, string? publishedAssemblyMvid) =>
+        held.Assembly.IsCollectible
+        && !string.IsNullOrEmpty(publishedAssemblyMvid)
+        && !string.Equals(
+            held.Assembly.ManifestModule.ModuleVersionId.ToString("N"),
+            publishedAssemblyMvid, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The pass's order: types a read here already degraded first, then the rest, each
     /// group in path order (ordinal, case-insensitive). Pure.</summary>
