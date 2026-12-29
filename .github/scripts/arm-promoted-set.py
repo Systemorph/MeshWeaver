@@ -259,6 +259,23 @@ def arming_cursor(manifests: object, major: int | None = None) -> dict | None:
     return {"max": str(st[0]), "version": st[1], "complete": "true" if st[2] else "false", "cold_start": "false"}
 
 
+def by_manifest(rows: object) -> object:
+    """The registry listing as one row per MANIFEST, `{"digest", "tags"}`. A tag listing (`az acr repository
+    show-tags --detail -o json`: one row per tag, `{"name", "digest"}`) is grouped by digest; a manifest
+    listing passes through. main-cd lists the TAGS, and all of them: the newest N manifests of a repository
+    two lines share do not hold a quiet line's armed set (MeshWeaver#10419). A tag row without its digest
+    is refused, never skipped. Pure."""
+    if not isinstance(rows, list) or not any(isinstance(r, dict) and "name" in r for r in rows):
+        return rows
+    tags: dict[str, list[str]] = {}
+    for r in rows:
+        name, digest = (r.get("name"), r.get("digest")) if isinstance(r, dict) else (None, None)
+        if not name or not digest:
+            raise ValueError(f"a row of the tag listing names no tag or no digest: {r!r}")
+        tags.setdefault(str(digest), []).append(str(name))
+    return [{"digest": d, "tags": t} for d, t in tags.items()]
+
+
 def armed_commit(manifests: object, require_sha: bool = True, major: int | None = None) -> tuple[str, str] | None:
     """(the newest ARMED version, its seven-character core sha) from memex-portal-ai's manifest
     metadata (`az acr manifest list-metadata -o json`), or None when no manifest carries a version
@@ -2052,6 +2069,16 @@ def self_test() -> int:
           armed_commit(mixed) == ("4.0.11005", "4444444"))
     check("armed-state: a major with no armed set is None (main-cd reds it, never 'arm anything')",
           armed_state(mixed, major=5) is None)
+    as_tags = [{"name": t, "digest": f"sha256:{i}"} for i, r in enumerate(mixed) for t in r["tags"]]
+    check("a listing of the TAGS reads as the listing of the manifests does (#10419)",
+          arming_cursor(by_manifest(as_tags), major=3) == arming_cursor(mixed, major=3)
+          and armed_commit(by_manifest(as_tags), major=3) == armed_commit(mixed, major=3) and by_manifest(mixed) is mixed)
+    try:
+        by_manifest(as_tags + [{"name": "3.1.11099"}])
+        refused = False
+    except ValueError:
+        refused = True
+    check("a tag row without its digest is refused, never skipped", refused)
     # COLD START of a line's major: the fleet is armed on 3.x only, and main has moved to 4.x.
     only3 = [r for r in mixed if not any(str(t).startswith("4.") for t in r["tags"])]
     cur = arming_cursor(only3, major=4)
@@ -2277,7 +2304,8 @@ def main() -> int:
     ap.add_argument("command", nargs="?",
                     choices=("select", "armed-base", "armed-state", "control-first", "control-announcement", "control-line",
                              "control-lag", "first-instance"))
-    ap.add_argument("--manifests", type=Path, help="armed-base/armed-state: memex-portal-ai manifest metadata (JSON list)")
+    ap.add_argument("--manifests", type=Path,
+                    help="armed-base/armed-state: every tag of memex-portal-ai (`show-tags --detail -o json`), or its manifest metadata")
     ap.add_argument("--control-manifests", type=Path, help="control-first: memex-control manifest metadata (JSON list)")
     ap.add_argument("--version", default="", help="control-first/control-announcement: THIS run's accepted platform version")
     ap.add_argument("--image-repository", default="",
@@ -2323,17 +2351,19 @@ def main() -> int:
     if a.command == "armed-state":
         if a.manifests is None:
             ap.error("armed-state needs --manifests")
+        # Annotations go to stderr (the runner reads both streams): a caller captures stdout as JSON, and
+        # a notice in front of it broke the parser instead of being read (MeshWeaver#10419).
         try:
-            rows = arming_cursor(json.loads(a.manifests.read_text()), major=a.major)
+            rows = arming_cursor(by_manifest(json.loads(a.manifests.read_text())), major=a.major)
         except (OSError, ValueError) as e:
-            print(f"::error::the arming cursor cannot be read: {e}")
+            print(f"::error::the arming cursor cannot be read: {e}", file=sys.stderr)
             return 1
         if rows is None:
-            print("::error::memex-portal-ai carries no version tag at all — refusing to treat that as 'nothing armed' (it would arm anything)")
+            print("::error::memex-portal-ai carries no version tag at all — refusing to treat that as 'nothing armed' (it would arm anything)", file=sys.stderr)
             return 1
         if rows["cold_start"] == "true":
             print(f"::notice title=Cold start of major {a.major}::no set of major {a.major} has been armed yet (the fleet is "
-                  f"armed on another major) — the newest green {a.major}.x set is armed through the ordinary verdict")
+                  f"armed on another major) — the newest green {a.major}.x set is armed through the ordinary verdict", file=sys.stderr)
         _write_rows(rows)
         print(json.dumps(rows))
         return 0
@@ -2408,9 +2438,9 @@ def main() -> int:
         if a.manifests is None:
             ap.error("armed-base needs --manifests")
         try:
-            got = armed_commit(json.loads(a.manifests.read_text()), major=a.major)
+            got = armed_commit(by_manifest(json.loads(a.manifests.read_text())), major=a.major)
         except (OSError, ValueError) as e:
-            print(f"::error::the newest armed set cannot be named: {e}")
+            print(f"::error::the newest armed set cannot be named: {e}", file=sys.stderr)
             return 1
         rows = {"armed_version": got[0], "armed_short": got[1]} if got else {"armed_version": "", "armed_short": ""}
         _write_rows(rows)
