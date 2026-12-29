@@ -37,12 +37,23 @@ internal sealed class ParkedWriteStorageAdapter(InMemoryStorageAdapter inner) : 
 
     private string? _silentReadPath;
     private readonly AsyncSubject<Unit> _readSilent = new();
+    private readonly AsyncSubject<Unit> _answerReads = new();
 
-    /// <summary>From now on a read of <paramref name="path"/> reaches the store and is never answered.</summary>
-    public void NeverAnswerReadsOf(string path) => Volatile.Write(ref _silentReadPath, path);
+    /// <summary>From now on a read of <paramref name="path"/> gets no answer until <see cref="AnswerReads"/>.</summary>
+    public void LeaveReadsUnanswered(string path) => Volatile.Write(ref _silentReadPath, path);
 
-    /// <summary>Completes once a read that will never be answered has reached the store.</summary>
+    /// <summary>Completes once a read that gets no answer has reached the store.</summary>
     public IObservable<Unit> ReadSilent => _readSilent;
+
+    /// <summary>
+    /// Answers every waiting read, on the calling thread, with what the store holds now. Idempotent.
+    /// </summary>
+    public void AnswerReads()
+    {
+        Volatile.Write(ref _silentReadPath, null);
+        _answerReads.OnNext(Unit.Default);
+        _answerReads.OnCompleted();
+    }
 
     /// <summary>Completes once a write to the parked path has reached the store and is parked.</summary>
     public IObservable<Unit> WriteParked => _writeParked;
@@ -104,7 +115,7 @@ internal sealed class ParkedWriteStorageAdapter(InMemoryStorageAdapter inner) : 
                 return inner.Read(path, options);
             _readSilent.OnNext(Unit.Default);
             _readSilent.OnCompleted();
-            return Observable.Never<MeshNode?>();
+            return _answerReads.SelectMany(_ => inner.Read(path, options));
         });
 
     /// <inheritdoc />

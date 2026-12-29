@@ -479,7 +479,8 @@ source; it is separately present where the source can starve:
 read of the stored node, everything before the choice between create and update. A store that goes
 quiet there used to leave the caller waiting out its own request timeout behind a trail that ended at
 `HANDLER_EXIT` (MeshWeaver#9563). Now the trail says `UPSERT_READ started`, then
-`UPSERT_READ no verdict`, and the caller is told which step was silent and that nothing was written
+`UPSERT_READ no verdict`, and the caller is told which step was silent and that nothing was written.
+The refusal also ends the wait: a store answer that arrives later finds nobody listening, so it cannot start a write
 (`AnUpsertWhoseReadIsNeverAnsweredIsRefusedTest`). Both upsert bounds run on the same clock:
 `InnerCreateVerdictBound` is timed on the mesh's `CreateVerdictClock` — the real clock unless a
 mesh registers one — so a test pins the "outcome is unknown" refusal by advancing a virtual
