@@ -167,7 +167,7 @@ internal sealed class ServedLoadedPackageModuleReader(ModuleLandingService landi
 {
     /// <inheritdoc />
     public IObservable<ImmutableDictionary<string, LoadedPackageModule>> Read() =>
-        landing.GetServedActivation().Take(1)
+        landing.GetServedActivationAfterOwnWrites().Take(1)
             // The image-seed reads stay off the caller's thread, on the same read lane the
             // authoritative reading resolved them on.
             // atomic-blocking-leaf: the in-process load map and the image copies' seed stamps

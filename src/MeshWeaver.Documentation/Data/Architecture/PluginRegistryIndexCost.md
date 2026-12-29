@@ -185,8 +185,13 @@ busy registry reached the zero-byte 180 s stalls of #4963.
 `ModuleLandingService.GetServedActivation()` holds the last derivation and answers from it:
 
 - a landing, shelving, uninstall or removal made by **this** process invalidates the snapshot
-  **before** it is announced, so the replica that took a publish serves it on its very next index
-  read;
+  **before** it is announced. The write starts one re-derivation, and until that is done the registry
+  answers the list from before the write (`ServesPreviousListWhileReading`, MeshWeaver.Plugins#7719).
+  Before this, the next poll waited for the derivation, and a poll that waited past the 25 s answer
+  deadline got a 503. So the replica that took a publish advertises it a few seconds later instead of
+  on its very next read. Writes that arrive during a derivation share one further derivation. The
+  compile half of the dependency floor still waits for the new list, and a bundle download whose
+  version is not in the list yet still reads the volume;
 - a record **another replica** wrote on the shared volume is absorbed within
   `ServedActivationFreshness` (30 s): the first read past the bound still answers at once from the
   snapshot and starts ONE re-derivation that every concurrent reader shares;
