@@ -906,6 +906,9 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// </summary>
     private readonly ISubject<string?> _foldInputCommits = Subject.Synchronize(new Subject<string?>());
 
+    /// <summary>What following the open reads costs (#5388). Counts only; nothing here reads it.</summary>
+    private readonly ReadRecheckCounters _readRechecks;
+
     /// <summary>
     /// <see cref="_foldInputCommits"/> as a read-only signal: what an OPEN secured query re-decides its
     /// rows on (MeshWeaver#7365, <see cref="Persistence.Query.SecuredQueryAccessFollow"/>), exactly as
@@ -938,11 +941,14 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
     /// after. Pure counter operations on the emitting thread — no I/O, nothing re-subscribed; the next
     /// read simply re-evaluates. See <see cref="ReadAccessGeneration"/> for why both phases are needed.
     /// </summary>
-    private sealed class FoldInputReplay<T>(FoldInputCounters counters, Action committed) : ISubject<T>
+    private sealed class FoldInputReplay<T>(FoldInputCounters counters, Action committed, ReadRecheckCounters rechecks) : ISubject<T>
     {
         // O(1) subscribe and dispose — the global fold inputs are the most widely shared chains there are.
         private readonly LatestValueSubject<T> buffer = new();
         private bool answered;
+
+        /// <summary>The query behind this input, asked only whether its snapshot repeated the data before (#5388).</summary>
+        public global::MeshWeaver.Graph.SyncedQueryMeshNodes? Source { get; set; }
 
         /// <summary><c>true</c> while this input has been asked for and has not given its first answer.</summary>
         public bool IsAwaited => !Volatile.Read(ref answered) && buffer.ObserverCount > 0;
@@ -963,7 +969,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             }
             // Announced only once the commit has ENDED, so a follow that re-decides on it reads the
             // new snapshot and may cache what it reads (see FollowStandingRead).
-            committed();
+            rechecks.Snapshot(Source?.RepeatedLastSnapshot ?? false, committed);
         }
 
         public void OnError(Exception error) => buffer.OnError(error);
@@ -983,6 +989,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         // Resolved while the mesh hub is alive; the bounds below fire later
         // (timeout == error, Doc/Architecture/TimeoutIsError).
         reportTimeout = meshHub.ServiceProvider.TimeoutTerminalReporter();
+        _readRechecks = meshHub.ServiceProvider.GetService<ReadRecheckCounters>() ?? new ReadRecheckCounters();
         contentTypeRegistry = meshHub.ServiceProvider.GetService<MeshWeaver.Mesh.Services.IMeshContentTypeRegistry>();
         degradations = meshHub.ServiceProvider.GetService<ContentDegradationRegistry>();
         var onDemand = meshHub.ServiceProvider.GetService<ContentTypeOnDemandRegistration>();
@@ -3068,7 +3075,11 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                     .Where(change => DeclaredPointRead.AffectsRead(change, inputs.Scopes))
                     .Select(_ => true);
             var gaps = feed is null ? Observable.Never<bool>() : feed.Gaps.Select(_ => true);
-            var signals = InlineRxOperators.MergeInline(foldCommits, accessCommits, gaps);
+            var signals = InlineRxOperators.MergeInline(
+                foldCommits.Do(_ => _readRechecks.OnSnapshotSignal()),
+                accessCommits.Do(_ => _readRechecks.OnCommitSignal()),
+                gaps.Do(_ => _readRechecks.OnCommitSignal()));
+            _readRechecks.QueuedOnOpen();
 
             var lifetime = new CompositeDisposable();
             // 🚨 The admission's verdict is NOT where the follow starts: a revocation that committed
@@ -3078,6 +3089,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             // read — and every revision holds until that answer.
             var standing = ReDecisionTriggers(signals)
                 .Select(bypassCache => Observable.Defer(() => ProbeEffectivePermissions(path, captured, bypassCache))
+                    .MeasuredBy(_readRechecks)
                     .Take(1)
                     .Select(probe => new StandingRead(
                         probe.Permissions.HasFlag(Permission.Read)
@@ -4515,7 +4527,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             // SubscribeOn), constructs the SyncedQueryMeshNodes, and the
             // Replay(1) caches its emissions for all later subscribers.
             var foldInput = SecurityQueries.IsFoldInput(id)
-                ? new FoldInputReplay<IEnumerable<MeshNode>>(FoldInputCountersFor(id), FoldInputCommitAnnouncer(id))
+                ? new FoldInputReplay<IEnumerable<MeshNode>>(FoldInputCountersFor(id), FoldInputCommitAnnouncer(id), _readRechecks)
                 : null;
             var stream = Observable.Defer(() =>
                 {
@@ -4537,6 +4549,8 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                     var typeSource = new global::MeshWeaver.Graph.SyncedQueryMeshNodes(
                         cacheHub.GetWorkspace(), id, queries, WellKnownUsers.System,
                         platformProvidersOnly: SecurityQueries.IsPlatformProvidersOnly(id));
+                    if (foldInput is not null)
+                        foldInput.Source = typeSource;
                     // 🚨 A FRAME NOBODY ANSWERED IS NOT AN ANSWER, SO IT MUST NOT BE THE CACHED ONE
                     // (MeshWeaver#4557). `MeshQuery` counts a provider that completes without an
                     // Initial as an EMPTY Initial — deliberately, because the alternative starved
