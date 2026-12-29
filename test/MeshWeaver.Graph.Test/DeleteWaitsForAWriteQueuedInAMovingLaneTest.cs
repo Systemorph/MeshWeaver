@@ -4,7 +4,6 @@ using System.Linq;
 using System.Reactive;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
-using System.Reactive.Threading.Tasks;
 using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
@@ -62,7 +61,11 @@ public abstract class DeleteWaitsForAnEarlierWriteTestBase(ITestOutputHelper out
     /// <summary>Queues <paramref name="count"/> writes that each hold the lane for <paramref name="each"/>.</summary>
     protected static IDisposable Occupy(SerialWriteLane lane, int count, TimeSpan each)
         => new CompositeDisposable(Enumerable.Range(0, count).Select(_ => lane
-            .Run(ct => Observable.Timer(each).Select(_ => 0).ToTask(ct)).Subscribe(_ => { }, _ => { })));
+            .Run(async ct =>
+            {
+                await Task.Delay(each, ct);
+                return 0;
+            }).Subscribe(_ => { }, _ => { })));
 
     /// <summary>A stored node whose further writes go through <paramref name="lane"/>.</summary>
     protected async Task<MeshNode> Seed(string id, SerialWriteLane lane)
