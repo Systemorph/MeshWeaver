@@ -462,6 +462,19 @@ teardown classification in part 2 covers all five. The create, upsert, move and 
 on the node-operation execution hub, which outlives the operation, so they do not have this
 exposure.
 
+### 🚨 A commit leg discarded while it was still parked (#10432)
+
+The commit marks every path as deleted **before** it sends the leaf requests, so that a starting leaf hub
+cannot save its row back. A leaf hub torn down with the request still behind its initialization gates
+therefore read that mark as "my node is gone" and answered the final `DeletedAddressNack`, not
+`ShuttingDown`. `RideOutRecyclingLeaf` did not re-ask, the row was still stored, and the whole delete was
+refused as `Node not found` with nothing removed.
+
+The commit leg now checks the store on that answer (`AsRecyclingWhenStillStored`). While the row is
+there, the answer counts as a recycle and the leaf is asked again. The leg also declares the re-ask
+(`PostOptions.ReasksOnShutdown`), so the discard is logged at Debug. Pinned by
+`DeleteLegDiscardedByATeardownIsReaskedTest`.
+
 ### 🚨 A validator that swallows its own hub's teardown (#9863)
 
 Part 2's teardown classification only works if the fault **reaches** it. `RlsNodeValidator` is
