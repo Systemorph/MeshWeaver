@@ -132,6 +132,7 @@ public class ThreadPoolPauseWatchTest
             .AddProcessLivenessHeartbeat()
             .BuildServiceProvider();
         var heartbeat = host.GetServices<IHostedService>().Single();
+        host.GetRequiredService<ReadRecheckCounters>().QueuedOnOpen();
         var released = 0;
         await heartbeat.StartAsync(ct);
         try
@@ -147,8 +148,9 @@ public class ThreadPoolPauseWatchTest
             await lines.Where(line => line.StartsWith("[POOLPAUSE]", StringComparison.Ordinal))
                 .Take(1)
                 .Should().Within(TestTimeouts.Convergence).Match(
-                    line => line.Contains("its threads were blocked or in long work", StringComparison.Ordinal),
-                    "every worker was parked while the heartbeat thread ran on time", ct);
+                    line => line.Contains("its threads were blocked or in long work", StringComparison.Ordinal)
+                        && line.Contains("[READRECHECK] since start:", StringComparison.Ordinal),
+                    "every worker was parked while the heartbeat thread ran on time, and the read re-checks are printed beside it", ct);
         }
         finally
         {

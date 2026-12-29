@@ -407,6 +407,18 @@ In the last two cases the line ends with the census of what was queued, at most 
 The line does not name the blocked frame: that needs a dump, which stops the process, and stays with
 `[POOLSTALL]`. `ThreadPoolPauseWatchTest` pins each cause.
 
+The last row is `[READRECHECK]`: what re-deciding the open per-user reads has cost since the process
+started. Subtract two lines to read a period.
+
+| Field | What it counts |
+|---|---|
+| `snapshots`, `repeated` | snapshots the permission queries announced, and those whose changed rows held the same content, type, main node and state as before |
+| `queued: open`, `bySnapshot`, `byRepeat`, `byCommit` | re-checks queued when a read opened, by a snapshot, by a repeated one of those, and by an access commit |
+| `ran`, `answeredLater` | re-checks that started (a newer signal replaces a queued one), and those whose answer came after the thread was free again |
+| `busy`, `longest` | how long the re-checks held a pool thread, in total and at most |
+
+It is a measurement and changes nothing about when a read is re-decided. It names no path and no user.
+
 ### The stall that made this necessary
 
 memex-cloud, pod `6997ff97bc-5q8t2`, image `3.1.12401`, 2026-11-02. Read through governed `Logs`

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -30,10 +31,12 @@ namespace MeshWeaver.Hosting;
 /// <param name="loggerFactory">The logger factory; the heartbeat logs under this type's category.</param>
 /// <param name="services">Where the optional <see cref="IThreadPoolWorkerStacks"/> reader is resolved —
 /// a host without one still gets the <c>[POOLSTALL]</c> line, saying it cannot name the frame.</param>
+/// <param name="rechecks">What re-deciding the open reads costs, printed beside each <c>[POOLPAUSE]</c> line.</param>
 internal sealed class ProcessLivenessHeartbeatService(
     IConfiguration configuration,
     ILoggerFactory loggerFactory,
-    IServiceProvider services) : IHostedService
+    IServiceProvider services,
+    ReadRecheckCounters? rechecks = null) : IHostedService
 {
     /// <summary>How often the loop wakes to notice <see cref="stopped"/>, so shutdown is not held by the cadence.</summary>
     private static readonly TimeSpan StopCheckSlice = TimeSpan.FromMilliseconds(250);
@@ -175,7 +178,7 @@ internal sealed class ProcessLivenessHeartbeatService(
         {
             var wait = probe.Poll(now);
             if (pauseWatch.Observe(ProcessLiveness.Probe(tick, now), wait, probe.FinishedWait) is { } pause)
-                logger.LogWarning("{PoolPause}", pause);
+                logger.LogWarning("{PoolPause}", pause + rechecks?.Render());
             if (!ThreadPoolStall.ShouldCaptureQueueDelay(wait, now, lastStallCapture))
                 return;
             // Sampled BEFORE the in-flight flag is taken: a throwing sample must not leave the flag
@@ -333,6 +336,7 @@ public static class ProcessLivenessRegistration
     public static IServiceCollection AddProcessLivenessHeartbeat(this IServiceCollection services)
     {
         ArgumentNullException.ThrowIfNull(services);
+        services.TryAddSingleton<ReadRecheckCounters>();
         services.AddHostedService<ProcessLivenessHeartbeatService>();
         return services;
     }

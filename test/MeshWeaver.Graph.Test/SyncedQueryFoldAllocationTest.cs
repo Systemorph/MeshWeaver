@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Immutable;
 using System.Linq;
+using System.Text.Json;
 using MeshWeaver.Mesh;
 using Xunit;
 
@@ -93,6 +94,44 @@ public class SyncedQueryFoldAllocationTest(ITestOutputHelper output)
         output.WriteLine($"Derived: {perFrame:N0} bytes per Updated frame on a {ResultCount:N0}-entry snapshot.");
         perFrame.Should().BeGreaterThan(BytesPerFrameBound * 10,
             "the instrument must be able to see the per-frame rebuild it exists to catch");
+    }
+
+    private static MeshNode Grant(string role) => new("grant", "Synced/_Access")
+    {
+        NodeType = "AccessAssignment",
+        Content = JsonDocument.Parse($"{{\"role\":\"{role}\"}}").RootElement,
+    };
+
+    private static QueryResultChange<MeshNode> Frame(QueryChangeType type, params MeshNode[] items) =>
+        new() { ChangeType = type, Items = items };
+
+    /// <summary>The count of repeated permission snapshots (MeshWeaver#5388) rests on this comparison.</summary>
+    [Fact]
+    public void AFrame_RepeatsTheSnapshot_OnlyWhenNothingAPermissionReadsHasChanged()
+    {
+        var seed = SyncedQueryFold.Seed(seenInitial: false);
+        var held = SyncedQueryFold.Apply(seed, Frame(QueryChangeType.Initial, Grant("Viewer")));
+
+        SyncedQueryFold.Repeats(seed, Frame(QueryChangeType.Initial, Grant("Viewer"))).Should().BeFalse("the first snapshot repeats nothing");
+        SyncedQueryFold.Repeats(held, Frame(QueryChangeType.Updated, Grant("Viewer") with { Version = 7, LastModified = DateTimeOffset.UtcNow }))
+            .Should().BeTrue("only the version and the timestamp moved");
+        SyncedQueryFold.Repeats(held, Frame(QueryChangeType.Updated, Grant("Editor"))).Should().BeFalse("the content changed");
+        SyncedQueryFold.Repeats(held, Frame(QueryChangeType.Updated, Grant("Viewer") with { State = MeshNodeState.Deleted })).Should().BeFalse("the state changed");
+        SyncedQueryFold.Repeats(held, Frame(QueryChangeType.Updated, Grant("Viewer") with { MainNode = "Other" })).Should().BeFalse("the main node changed");
+        SyncedQueryFold.Repeats(held, Frame(QueryChangeType.Added, Grant("Viewer"), Node(1))).Should().BeFalse("one item is new");
+        SyncedQueryFold.Repeats(held, Frame(QueryChangeType.Removed, Grant("Viewer"))).Should().BeFalse("a removal is a change");
+    }
+
+    /// <summary>The comparison runs inside the permission query, so a content it cannot read must not end that query.</summary>
+    [Fact]
+    public void AContentThatCannotBeCompared_CountsAsAChange_AndDoesNotThrow()
+    {
+        var document = JsonDocument.Parse("{\"role\":\"Viewer\"}");
+        var held = SyncedQueryFold.Apply(SyncedQueryFold.Seed(seenInitial: false),
+            Frame(QueryChangeType.Initial, Grant("Viewer") with { Content = document.RootElement }));
+        document.Dispose();
+
+        SyncedQueryFold.Repeats(held, Frame(QueryChangeType.Updated, Grant("Viewer") with { Version = 7 })).Should().BeFalse();
     }
 
     [Fact]
