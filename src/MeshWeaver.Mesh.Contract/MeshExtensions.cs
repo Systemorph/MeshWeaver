@@ -9447,6 +9447,19 @@ public static class MeshExtensions
 
         var inboundCtx = request.AccessContext;
 
+        // 🚨 THE READ LEG'S DEADLINE (MeshWeaver#9563). Everything up to the decision "create or update"
+        // — the write guards and the read of the stored node — waits on the store, and a store that
+        // goes quiet emits nothing, so none of the three arms below ran: the caller waited out its own
+        // 60 s request timeout behind a trail ending at HANDLER_EXIT, and could not tell whether
+        // anything had been written. The create has bounded the same leg since #6149. The bound is the
+        // ladder's rung below the whole operation, so it fires before the caller gives up; at that
+        // point nothing has been written, and the refusal says so.
+        var readBound = (hub.ServiceProvider.GetService<MeshOperationOptions>() ?? new MeshOperationOptions())
+            .NestedTimeout;
+        var reportReadTimeout = hub.ServiceProvider.TimeoutTerminalReporter();
+        var readStage = "the check of the write guards";
+        var answered = false;
+
         // Same rule as the create path: a SYSTEM-OWNED space grants nobody write access. Guarding
         // only the create would leave the hole open through the UPDATE branch below — an existing
         // Viewer grant could simply be upserted up to Admin, which is the identical ownership claim
@@ -9469,12 +9482,30 @@ public static class MeshExtensions
             .SelectMany(grantRejection =>
             {
                 if (grantRejection is null)
+                {
+                    readStage = "the read of the stored node";
+                    hub.NoteRequestStage(request.Id, "UPSERT_READ started");
                     return existingObs;
+                }
+                // The caller is answered here, so the empty completion below is not a missing answer.
+                answered = true;
                 logger.LogError("[UpsertNode] REFUSED grant {Path}: {Reason}",
                     node.Path, grantRejection.English);
                 PostFail(grantRejection, NodeUpsertRejectionReason.ValidationFailed);
                 return Observable.Empty<MeshNode?>();
-            });
+            })
+            // Take(1) BEFORE Timeout: one answer is all this leg needs, and the bound covers the wait
+            // for it — not a gap between emissions.
+            .Take(1)
+            .Timeout(readBound, Observable.Defer(() =>
+            {
+                hub.NoteRequestStage(request.Id, "UPSERT_READ no verdict");
+                var stalled = $"{readStage} gave no answer for '{node.Path}' within "
+                              + $"{readBound.TotalSeconds:0.###}s; nothing was written, so the write can be retried";
+                reportReadTimeout(new TimeoutTerminal(
+                    TimeoutTerminalKinds.LifecycleStalled, $"UpsertNode {node.Path}", stalled));
+                return Observable.Throw<MeshNode?>(new TimeoutException(stalled));
+            }), CreateVerdictClock.For(hub.ServiceProvider));
 
         // 🚨 THREE terminal states, not two (MeshWeaver#2454). A two-arm Subscribe answers the
         // caller on a value and on a fault — and says NOTHING when the source COMPLETES EMPTY. The
@@ -9492,7 +9523,6 @@ public static class MeshExtensions
         // Same idiom as SelfUpdateHostedService's `.DefaultIfEmpty(SelfUpdateVerdict.NoOutcome())`
         // and for the same stated reason: "the only thing that stops a third one being added is
         // making 'produced nothing' itself an outcome that gets reported."
-        var answered = false;
         gatedExisting.Subscribe(
             existing =>
             {

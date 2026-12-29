@@ -35,7 +35,7 @@ The terminals that report today:
 | `WriteVerdict` | `MeshNodeStreamHandle.UpdateRemote` `VERDICT_TIMEOUT` — no owner verdict within the write verdict bound |
 | `WriteTeardownJoin` | `UpdateRemote` `TEARDOWN_JOIN_TIMEOUT` — a shutting-down owner's teardown did not settle within the caller's bound |
 | `CreateVerdict` | the upsert's inner `CreateNodeRequest` got no verdict within `InnerCreateVerdictBound` (derived from `MeshOperationOptions.Timeout`) |
-| `LifecycleStalled` | a create, move or copy did not reach a verdict within `MeshOperationOptions.Timeout` (`LifecycleVerdictStalledException`) |
+| `LifecycleStalled` | a create, move or copy did not reach a verdict within `MeshOperationOptions.Timeout` (`LifecycleVerdictStalledException`); or an upsert's write guards and read of the stored node gave no answer within `MeshOperationOptions.NestedTimeout`, so nothing was written |
 | `CreatePostCreation` | a create's row was written but a post-creation step had not finished within `MeshOperationOptions.Timeout` — "outcome unknown" |
 | `DeleteStage` | a delete stage (pre-flight, validators, children, cascade, commit …) ran out of its budget and its stage-tagged `TimeoutException` became the delete's verdict (`HandleDeleteNodeRequest`'s error sink) |
 | `PermissionEstablishment` | a permission check reached no verdict within `MeshOperationOptions.PermissionEstablishmentBudget` and was answered Undetermined (`NodeTypeAccessRuleGate.CheckFor` / `ReconsiderPointRead`, `RlsNodeValidator`, the stream cache's standing-Read re-decision) |
