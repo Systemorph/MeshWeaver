@@ -474,7 +474,13 @@ a value*, `Catch` substitutes a sequence but only *after a fault*, `DefaultIfEmp
 a completion*. From a source that has produced nothing, none of them can fire. The one
 **clock**-driven operator is `Timeout`, which is why it — and only it — can terminate a silent
 source; it is separately present where the source can starve:
-`InnerCreateVerdictBound` on the inner create, `NodeOpForwardTimeout` inside the no-op probe.
+`InnerCreateVerdictBound` on the inner create, `NodeOpForwardTimeout` inside the no-op probe, and
+`MeshOperationOptions.NestedTimeout` on the read leg. The read leg covers the write guards and the
+read of the stored node, everything before the choice between create and update. A store that goes
+quiet there used to leave the caller waiting out its own request timeout behind a trail that ended at
+`HANDLER_EXIT` (MeshWeaver#9563). Now the trail says `UPSERT_READ started`, then
+`UPSERT_READ no verdict`, and the caller is told which step was silent and that nothing was written
+(`AnUpsertWhoseReadIsNeverAnsweredIsRefusedTest`). Both upsert bounds run on the same clock:
 `InnerCreateVerdictBound` is timed on the mesh's `CreateVerdictClock` — the real clock unless a
 mesh registers one — so a test pins the "outcome is unknown" refusal by advancing a virtual
 scheduler by exactly the production bound rather than waiting it out (`CreateTimeoutOutcomeTest`).

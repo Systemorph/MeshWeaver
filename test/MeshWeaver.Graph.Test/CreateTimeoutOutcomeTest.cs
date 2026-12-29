@@ -1,6 +1,5 @@
 using System;
 using System.Reactive;
-using System.Reactive.Concurrency;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using System.Threading.Tasks;
@@ -10,7 +9,6 @@ using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Reactive.Testing;
 using Xunit;
 
 namespace MeshWeaver.Graph.Test;
@@ -77,57 +75,6 @@ public class CreateTimeoutOutcomeTest(ITestOutputHelper output) : MonolithMeshTe
             handler.Release.OnNext(Unit.Default);
             handler.Release.OnCompleted();
         }
-    }
-
-    /// <summary>
-    /// A <see cref="TestScheduler"/> made safe to share with a running mesh: every inner create in
-    /// this mesh schedules its verdict bound here, from whichever thread handles it, while the test
-    /// thread advances the clock — and a virtual-time scheduler's queue is not thread-safe on its
-    /// own. Every call is serialised on one monitor; nothing here awaits, and the actions run under
-    /// it only post (non-blocking), so it cannot park a hub.
-    /// </summary>
-    private sealed class SerializedVirtualClock : IScheduler
-    {
-        private readonly TestScheduler inner = new();
-        private readonly object gate = new();
-
-        public DateTimeOffset Now
-        {
-            get { lock (gate) return inner.Now; }
-        }
-
-        public void AdvanceBy(TimeSpan time)
-        {
-            lock (gate)
-                inner.AdvanceBy(time.Ticks);
-        }
-
-        public IDisposable Schedule<TState>(TState state, Func<IScheduler, TState, IDisposable> action)
-        {
-            lock (gate)
-                return Guard(inner.Schedule(state, (_, s) => action(this, s)));
-        }
-
-        public IDisposable Schedule<TState>(TState state, TimeSpan dueTime,
-            Func<IScheduler, TState, IDisposable> action)
-        {
-            lock (gate)
-                return Guard(inner.Schedule(state, dueTime, (_, s) => action(this, s)));
-        }
-
-        public IDisposable Schedule<TState>(TState state, DateTimeOffset dueTime,
-            Func<IScheduler, TState, IDisposable> action)
-        {
-            lock (gate)
-                return Guard(inner.Schedule(state, dueTime, (_, s) => action(this, s)));
-        }
-
-        private IDisposable Guard(IDisposable scheduled)
-            => System.Reactive.Disposables.Disposable.Create(() =>
-            {
-                lock (gate)
-                    scheduled.Dispose();
-            });
     }
 
     private sealed class HeldPostCreation : INodePostCreationHandler
