@@ -115,6 +115,12 @@ public class NoOpImportAttemptLeavesNoTrailTest(ITestOutputHelper output) : Mono
         StaticRepoImporter.AttemptChangedNothing(clean with { PruneRefused = true }).Should().BeFalse();
         StaticRepoImporter.AttemptChangedNothing(clean with { PrunedPaths = ["P/x"] }).Should().BeFalse();
         StaticRepoImporter.AttemptChangedNothing(clean with { HeldNodeTypePaths = ["P/T"] }).Should().BeFalse();
+        var held = clean with { HeldNodeTypePaths = ["P/T"], Preserved = 1 };
+        StaticRepoImporter.AttemptChangedNothing(held).Should().BeFalse("the first hold is news");
+        StaticRepoImporter.AttemptChangedNothing(held with { HeldAgainNodeTypePaths = ["P/T"] }).Should().BeTrue();
+        StaticRepoImporter.AttemptChangedNothing(held with { HeldAgainNodeTypePaths = ["P/T"], Preserved = 2 })
+            .Should().BeFalse("a kept local change beside the hold is a finding");
+        StaticRepoImporter.AttemptChangedNothing(clean with { ContentFilesChanged = true }).Should().BeFalse();
         StaticRepoImporter.AttemptChangedNothing(clean with { BlockedCreatePaths = ["P/y"] }).Should().BeFalse();
     }
 

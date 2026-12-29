@@ -263,6 +263,28 @@ public class ImportDanglingNodeTypeTest(ITestOutputHelper output) : MonolithMesh
             + "they had before — the instances are the actionable half");
         report.Should().NotContain("STRANDED");
 
+        // 3b. MeshWeaver#9588 — the next push meets the same hold and has nothing new to say: the
+        //     type still carries the mark and the first attempt keeps its log, so no second one stays.
+        await Observable.Interval(200.Milliseconds()).StartWith(0L)
+            .SelectMany(_ => meshService
+                .Query<MeshNode>(MeshQueryRequest.FromQuery($"path:{typePath}").AsSystem()).Take(1))
+            .Where(c => c.Items.Any(n => n.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)
+                ?.PendingRetirement is { Length: > 0 }))
+            .FirstAsync().Timeout(120.Seconds()).Await(TestContext.Current.CancellationToken);
+        var storage = Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>();
+        async Task<string> StoredActivities() => string.Join("\n",
+            (await storage.ListChildPaths($"{partition}/_Activity").FirstAsync()
+                .Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken))
+            .NodePaths.Order(StringComparer.Ordinal));
+        var storedBefore = await StoredActivities();
+        storedBefore.Should().Contain("/import-", "the control: the store shows the attempt that held first");
+        var again = await StaticRepoImporter.ImportSource(Mesh, retired)
+            .FirstAsync().Timeout(180.Seconds()).Await(TestContext.Current.CancellationToken);
+        again.HeldNodeTypePaths.Should().Contain(typePath, "the instance is still there");
+        again.HeldAgainNodeTypePaths.Should().Equal(again.HeldNodeTypePaths);
+        again.Converged.Should().BeFalse("a standing hold still has to be asked again");
+        (await StoredActivities()).Should().Be(storedBefore, "the same hold again leaves no attempt behind");
+
         // 4. The instance is retyped/deleted — here, deleted — and the SAME content completes the
         //    retirement on the next run. The prior run's marker was not green, so nothing skips.
         await meshService.DeleteNode(instancePath)
