@@ -456,7 +456,7 @@ internal class RoutingGrain(
             {
                 if (IsPodHubNotHere(ex) && !WasReleased(ex)
                                         && !meshConfig.ClientHostedAddressTypes.Contains(address.Type))
-                    AuditUnservedAddress(delivery, address, addressPath, PostVerdictToSender);
+                    AuditUnservedAddress(delivery, address, addressPath, streamProvider, grainFactory);
             })
             .Catch<Unit, Exception>(ex => IsPodHubNotHere(ex)
                 ? AnswerPodHubNotHere(
@@ -877,20 +877,25 @@ internal class RoutingGrain(
     /// <param name="delivery">The refused delivery.</param>
     /// <param name="address">Its host address.</param>
     /// <param name="addressPath">That address, as a path.</param>
-    /// <param name="postVerdict">Posts a failure to the sender of a delivery.</param>
+    /// <param name="streamProvider">The provider the failure is posted with.</param>
+    /// <param name="grainFactory">The factory the failure is posted with.</param>
     private void AuditUnservedAddress(
-        IMessageDelivery delivery, Address address, string addressPath, Action<string, ErrorType, bool> postVerdict)
+        IMessageDelivery delivery, Address address, string addressPath,
+        IStreamProvider? streamProvider, IGrainFactory grainFactory)
     {
         if (UnservedAudit is not { } audit)
             return;
+        // Held until the round concludes, so it holds the envelope only: the sender needs the target and
+        // the request id, never its own payload back.
+        var refused = DeliveryPayloadBounds.WithoutEchoedPayload(delivery);
         var round = audit.Refused(
             addressPath,
             delivery.Sender is { } sender && delivery.MayAnswer() ? sender.ToString() : null,
-            () => postVerdict(
+            () => PostFailure(refused, address, streamProvider, grainFactory,
                 $"Directed delivery to pod hub '{addressPath}' was refused, and every member process of the "
                 + "cluster answered that it does not host that hub: its process is gone. This is a TERMINAL "
                 + "verdict, so the sender ends the subscription it was still serving (#10443).",
-                ErrorType.NotFound, true));
+                ErrorType.NotFound, targetUnserved: true));
         if (round is null)
             return;
         // Owned by the silo's routing gauge, so that a stop ends a waiting round. NOT tracked: a stop must
@@ -925,8 +930,8 @@ internal class RoutingGrain(
                 // just joined, and that process may host the address.
                 () => routingPool.Invoke(ct => membership.Refresh(default, ct).AsTask())
                     .Select(_ => ViewOf(membership.CurrentSnapshot)),
-                (silo, addresses) => routingPool.Invoke(_ => localDelivery.On(silo).HostedAmong(addresses)),
-                (silo, addresses) => routingPool.Invoke(_ => localDelivery.On(silo).ReassertClaims(addresses)),
+                (silo, addresses) => routingPool.Invoke(ct => localDelivery.On(silo).HostedAmong(addresses).WaitAsync(ct)),
+                (silo, addresses) => routingPool.Invoke(ct => localDelivery.On(silo).ReassertClaims(addresses).WaitAsync(ct)),
                 meshHub.ServiceProvider.GetService<UnservedAddressAuditOptions>() ?? new UnservedAddressAuditOptions(),
                 logger), null);
             return Volatile.Read(ref unservedAudit);

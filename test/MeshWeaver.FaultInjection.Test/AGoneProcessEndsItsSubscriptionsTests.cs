@@ -236,7 +236,7 @@ public class ALiveSubscriberDroppedByMistakeResubscribesTest(ALiveSubscriberDrop
 public class ALiveUnreachableProcessKeepsItsSubscriptionsTest(ALiveUnreachableProcessKeepsItsSubscriptionsTest.Cluster mesh)
     : IClassFixture<ALiveUnreachableProcessKeepsItsSubscriptionsTest.Cluster>
 {
-    [Fact(Timeout = 240_000)]
+    [Fact(Timeout = 180_000)]
     public async Task ALiveSubscriberThatStaysUnreachable_IsAskedAbout_AndNeverDropped()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -250,7 +250,7 @@ public class ALiveUnreachableProcessKeepsItsSubscriptionsTest(ALiveUnreachablePr
         var entry = GoneProcessCase.LoseTheHoldersEntry(mesh);
         using var writing = GoneProcessCase.KeepWriting(mesh, held);
         await verdicts.Where(v => v == UnservedAddressVerdict.Hosted).Skip(2)
-            .Should().Within(TimeSpan.FromSeconds(60))
+            .Should().Within(TestTimeouts.Convergence)
             .Emit("three rounds ask about the refused address, and its live process says it hosts it", ct);
         workspace.ClientSubscriptionsEvicted.Should().Be(0, "it was asked about, and left alone");
         entry.Release();
@@ -281,7 +281,7 @@ public class ALiveUnreachableProcessKeepsItsSubscriptionsTest(ALiveUnreachablePr
 public class ALostEntryIsRestoredByTheQuestionTest(ALostEntryIsRestoredByTheQuestionTest.Cluster mesh)
     : IClassFixture<ALostEntryIsRestoredByTheQuestionTest.Cluster>
 {
-    [Fact(Timeout = 120_000)]
+    [Fact(Timeout = 180_000)]
     public async Task PushesToALiveHubWhoseEntryIsLost_ArriveAgain_WithNoMembershipChange()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -308,7 +308,7 @@ public class ALostEntryIsRestoredByTheQuestionTest(ALostEntryIsRestoredByTheQues
             .Concat()
             .Subscribe();
 
-        await arrived.Take(1).Should().Within(TimeSpan.FromSeconds(30))
+        await arrived.Take(1).Should().Within(TestTimeouts.Convergence)
             .Emit("the hub's process said it hosts the address, so it must have claimed it again", ct);
         entry.Refused.Should().BeGreaterThan(0, "or the entry was never missed");
     }
@@ -330,10 +330,7 @@ public class ALostEntryIsRestoredByTheQuestionTest(ALostEntryIsRestoredByTheQues
 public class AGoneProcessEndsItsSubscriptionsTest(AGoneProcessEndsItsSubscriptionsTest.Cluster mesh)
     : IClassFixture<AGoneProcessEndsItsSubscriptionsTest.Cluster>
 {
-    /// <summary>Long against the grace, one question round and the next push.</summary>
-    private static readonly TimeSpan Ended = TimeSpan.FromSeconds(60);
-
-    [Fact(Timeout = 240_000)]
+    [Fact(Timeout = 180_000)]
     public async Task ASubscriberWhoseProcessWasKilled_IsDroppedByTheOwner()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -348,7 +345,7 @@ public class AGoneProcessEndsItsSubscriptionsTest(AGoneProcessEndsItsSubscriptio
 
         await Observable.Interval(TimeSpan.FromMilliseconds(250))
             .Where(_ => workspace.ClientSubscriptionsEvicted > 0)
-            .Should().Within(Ended)
+            .Should().Within(TestTimeouts.Convergence)
             .Emit("the owner must drop the stream of a subscriber no process hosts any more, instead of "
                   + "pushing every change to it for ever (#10443)", ct);
     }
