@@ -34,8 +34,9 @@ internal static class GoneProcessCase
     internal static Workspace OwnerWorkspace(FaultInjectionCluster mesh, HeldRead held)
     {
         var hub = mesh.Hub(Owner).GetHostedHub(new Address(held.Path), HostedHubCreation.Never);
-        hub.Should().NotBeNull("the node's owner is activated on the owner silo");
-        return hub!.GetWorkspace().Should().BeOfType<Workspace>().Subject;
+        if (hub is null)
+            throw new InvalidOperationException("The node's owner is not activated on the owner silo.");
+        return hub.GetWorkspace().Should().BeOfType<Workspace>().Subject;
     }
 
     /// <summary>Writes the node on its owner's silo once a second.</summary>

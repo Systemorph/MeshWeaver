@@ -112,6 +112,10 @@ and 2·R table reads per 30 s: for three of each, 18 calls and 6 reads, whether 
 500 are. More than 500 take further rounds, so 800 are settled in two. Nothing runs while nothing is
 refused.
 
+**The memory has a bound too.** A router tracks at most 5,000 addresses and remembers at most 20,000
+refused senders, each without its payload. What does not fit is refused transiently, as before, and is
+taken up by a later refusal once there is room.
+
 **The safety net.** If the verdict were ever wrong, the live subscriber would lose only its server-side
 stream. It asks again by itself, through the change feed or through the answer to its next heartbeat,
 and catches up.

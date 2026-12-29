@@ -99,6 +99,16 @@ internal sealed class UnservedAddressAudit(
     /// <summary>Past this many addresses, those not refused for an hour are forgotten.</summary>
     internal const int SweepThreshold = 512;
 
+    /// <summary>
+    /// The most addresses ever tracked: ten rounds' worth. Past it a further address is not recorded, so
+    /// its refusals stay transient, and it is taken up by a later refusal once there is room.
+    /// </summary>
+    internal const int MaxAddresses = 10 * MaxAddressesPerRound;
+
+    /// <summary>The most senders remembered over all addresses. A sender not remembered learns the
+    /// verdict from a later refusal.</summary>
+    internal const int MaxSenders = 20_000;
+
     private static readonly TimeSpan ForgetAfter = TimeSpan.FromHours(1);
 
     private sealed class Entry(DateTimeOffset now)
@@ -115,19 +125,32 @@ internal sealed class UnservedAddressAudit(
     private readonly IScheduler clock = scheduler ?? Scheduler.Default;
     private readonly Func<double> nextOffset = offset ?? Random.Shared.NextDouble;
     private DateTimeOffset? lastRoundEnded;
+    private DateTimeOffset nextSweep = DateTimeOffset.MinValue;
+    private int rememberedSenders;
     private bool roundOwed;
+
+    /// <summary>How many addresses are tracked. For tests.</summary>
+    internal int Tracked
+    {
+        get
+        {
+            lock (gate)
+                return entries.Count;
+        }
+    }
 
     /// <summary>
     /// Records one transient refusal of <paramref name="address"/>.
     /// </summary>
     /// <param name="address">The refused address.</param>
     /// <param name="sender">Who was refused, or null when that sender may not be answered.</param>
-    /// <param name="tellGone">Tells that sender that the address is gone. Runs only on that verdict.</param>
+    /// <param name="tellGone">Builds what tells that sender that the address is gone. Called only when the
+    /// sender is remembered; what it builds runs only on that verdict.</param>
     /// <returns>
     /// The question round this refusal makes due, for the caller to subscribe to and to own, or null
     /// when none is due or one is already owed.
     /// </returns>
-    public IObservable<System.Reactive.Unit>? Refused(string address, string? sender, Action tellGone)
+    public IObservable<System.Reactive.Unit>? Refused(string address, string? sender, Func<Action> tellGone)
     {
         lock (gate)
         {
@@ -135,6 +158,8 @@ internal sealed class UnservedAddressAudit(
             if (!entries.TryGetValue(address, out var entry))
             {
                 SweepIfCrowded(now);
+                if (entries.Count >= MaxAddresses)
+                    return null;
                 entries[address] = entry = new Entry(now);
             }
             entry.LastRefused = now;
@@ -142,8 +167,13 @@ internal sealed class UnservedAddressAudit(
                 return null;
             entry.Due = true;
             if (sender is not null
-                && (entry.TellGone.ContainsKey(sender) || entry.TellGone.Count < MaxSendersPerAddress))
-                entry.TellGone[sender] = tellGone;
+                && !entry.TellGone.ContainsKey(sender)
+                && entry.TellGone.Count < MaxSendersPerAddress
+                && rememberedSenders < MaxSenders)
+            {
+                entry.TellGone.Add(sender, tellGone());
+                rememberedSenders++;
+            }
             return OweRound(now);
         }
     }
@@ -153,7 +183,8 @@ internal sealed class UnservedAddressAudit(
     public void Served(string address)
     {
         lock (gate)
-            entries.Remove(address);
+            if (entries.Remove(address, out var entry))
+                rememberedSenders -= entry.TellGone.Count;
     }
 
     /// <summary>
@@ -193,6 +224,14 @@ internal sealed class UnservedAddressAudit(
                 return Observable.Return(RoundAnswers.None);
             })
             .SelectMany(answers => Conclude(asked, answers))
+            // A fault ends THIS round and nothing else, so exactly one NextRound follows every round and
+            // two can never run side by side.
+            .Catch<System.Reactive.Unit, Exception>(ex =>
+            {
+                logger.LogWarning(ex, "[ROUTE] A question round about {Count} refused address(es) failed; the next one "
+                                      + "asks again", addresses.Length);
+                return Observable.Empty<System.Reactive.Unit>();
+            })
             .Concat(Observable.Defer(NextRound));
     });
 
@@ -293,6 +332,7 @@ internal sealed class UnservedAddressAudit(
                         }
                         break;
                 }
+                rememberedSenders -= entry.TellGone.Count;
                 entry.TellGone.Clear();
             }
         }
@@ -345,9 +385,13 @@ internal sealed class UnservedAddressAudit(
 
     private void SweepIfCrowded(DateTimeOffset now)
     {
-        if (entries.Count < SweepThreshold)
+        // At most one pass per grace: a storm of new addresses must not walk the table for each of them.
+        if (entries.Count < SweepThreshold || now < nextSweep)
             return;
-        foreach (var idle in entries.Where(e => !e.Value.Due && now - e.Value.LastRefused > ForgetAfter)
+        nextSweep = now + options.Grace;
+        // A full table forgets sooner: whatever was not refused during the last grace makes room.
+        var forgetAfter = entries.Count >= MaxAddresses ? options.Grace : ForgetAfter;
+        foreach (var idle in entries.Where(e => !e.Value.Due && now - e.Value.LastRefused > forgetAfter)
                      .Select(e => e.Key).ToArray())
             entries.Remove(idle);
     }

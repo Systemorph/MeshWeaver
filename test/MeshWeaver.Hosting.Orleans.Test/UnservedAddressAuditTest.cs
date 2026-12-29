@@ -27,6 +27,7 @@ public class UnservedAddressAuditTest
     private readonly List<(SiloAddress Silo, string[] Addresses)> questions = [];
     private readonly List<(SiloAddress Silo, string[] Addresses)> reasserted = [];
     private readonly List<string> told = [];
+    private bool faultWhileConcluding;
     private Func<MembershipView> membership = () => new MembershipView(1, [A, B], false);
     private Func<SiloAddress, string[], IObservable<string[]>> answer = (_, _) => Observable.Return(Array.Empty<string>());
 
@@ -42,11 +43,16 @@ public class UnservedAddressAuditTest
             reasserted.Add((silo, addresses));
             return Observable.Return(Unit.Default);
         },
-        new UnservedAddressAuditOptions { OnVerdict = (a, v) => verdicts.Add((a, v)) },
+        new UnservedAddressAuditOptions { OnVerdict = (a, v) =>
+        {
+            verdicts.Add((a, v));
+            if (faultWhileConcluding)
+                throw new InvalidOperationException("a fault in the middle of a round");
+        } },
         NullLogger.Instance, time, () => offset);
 
     private void Refuse(UnservedAddressAudit audit, string address, string sender = "owner") =>
-        audit.Refused(address, sender, () => told.Add($"{sender}:{address}"))?.Subscribe();
+        audit.Refused(address, sender, () => () => told.Add($"{sender}:{address}"))?.Subscribe();
 
     private void Advance(double seconds) => time.AdvanceBy(TimeSpan.FromSeconds(seconds).Ticks);
 
@@ -219,5 +225,36 @@ public class UnservedAddressAuditTest
         questions.Should().BeEmpty("half of the ten seconds have not passed");
         Advance(2);
         questions.Should().HaveCount(2);
+    }
+
+    /// <summary>The memory bound: a storm of distinct addresses is not recorded without end.</summary>
+    [Fact]
+    public void AStormOfDistinctAddresses_IsTrackedUpToTheCap_AndRoomComesBack()
+    {
+        var audit = Audit();
+        for (var i = 0; i < UnservedAddressAudit.MaxAddresses + 1000; i++)
+            Refuse(audit, $"cache/{i}");
+        audit.Tracked.Should().Be(UnservedAddressAudit.MaxAddresses);
+
+        Advance(61);
+        Refuse(audit, "cache/late");
+        audit.Tracked.Should().Be(1, "addresses that are no longer refused make room for one that is");
+    }
+
+    [Fact]
+    public void ARoundThatFails_IsFollowedByExactlyOneMore()
+    {
+        faultWhileConcluding = true;
+        var audit = Audit();
+        RefusePastTheGrace(audit);
+        var afterTheFailure = questions.Count;
+        told.Should().BeEmpty("the round failed before it could tell anybody");
+        faultWhileConcluding = false;
+        Refuse(audit, "cache/x");
+        Refuse(audit, "cache/y");
+        Advance(31);
+
+        questions.Should().HaveCount(afterTheFailure + 2, "one round asks each of the two members once");
+        told.Should().Equal("owner:cache/x");
     }
 }

@@ -885,17 +885,20 @@ internal class RoutingGrain(
     {
         if (UnservedAudit is not { } audit)
             return;
-        // Held until the round concludes, so it holds the envelope only: the sender needs the target and
-        // the request id, never its own payload back.
-        var refused = DeliveryPayloadBounds.WithoutEchoedPayload(delivery);
         var round = audit.Refused(
             addressPath,
             delivery.Sender is { } sender && delivery.MayAnswer() ? sender.ToString() : null,
-            () => PostFailure(refused, address, streamProvider, grainFactory,
-                $"Directed delivery to pod hub '{addressPath}' was refused, and every member process of the "
-                + "cluster answered that it does not host that hub: its process is gone. This is a TERMINAL "
-                + "verdict, so the sender ends the subscription it was still serving (#10443).",
-                ErrorType.NotFound, targetUnserved: true));
+            () =>
+            {
+                // Held until the round concludes, so it holds the envelope only: the sender needs the
+                // target and the request id, never its own payload back.
+                var refused = DeliveryPayloadBounds.WithoutEchoedPayload(delivery);
+                return () => PostFailure(refused, address, streamProvider, grainFactory,
+                    $"Directed delivery to pod hub '{addressPath}' was refused, and every member process of the "
+                    + "cluster answered that it does not host that hub: its process is gone. This is a TERMINAL "
+                    + "verdict, so the sender ends the subscription it was still serving (#10443).",
+                    ErrorType.NotFound, targetUnserved: true);
+            });
         if (round is null)
             return;
         // Owned by the silo's routing gauge, so that a stop ends a waiting round. NOT tracked: a stop must
@@ -911,11 +914,7 @@ internal class RoutingGrain(
             .Finally(() => owned?.Dispose())
             .Subscribe(
                 _ => { },
-                ex =>
-                {
-                    audit.RoundAbandoned();
-                    logger.LogWarning(ex, "[ROUTE] The question round about refused address {Address} failed", address);
-                });
+                ex => logger.LogWarning(ex, "[ROUTE] The question round about refused address {Address} failed", address));
     }
 
     private UnservedAddressAudit? UnservedAudit
