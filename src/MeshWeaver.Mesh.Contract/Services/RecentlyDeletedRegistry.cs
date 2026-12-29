@@ -4,6 +4,7 @@ using System.Reactive.Concurrency;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using System.Threading;
+using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Messaging;
 
 namespace MeshWeaver.Mesh.Services;
@@ -213,7 +214,7 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
     /// still-disposing hub (routing short-circuits on a hosted address), which asks this method and
     /// answers the authoritative, non-retryable "the node was deleted, so this address will not
     /// reactivate" for a node the store already holds again. The reader stops, by contract, and
-    /// nothing ever tells it otherwise. A write the guard ADMITTED (<see cref="AdmitWrite"/>) is
+    /// nothing ever tells it otherwise. A write the guard ADMITTED (<see cref="AdmitWrite(IReadOnlyCollection{string}, StoreWritePlace)"/>) is
     /// registered before it reaches the store and stays registered until it terminates, i.e. past the
     /// supersede — so from the moment a recreate can be visible to anyone until the tombstone is
     /// superseded, the dying hub answers the transient "shutting down" instead, which the reader rides
@@ -402,7 +403,7 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
     // least one side sees the other — the write is refused, or the delete waits
     // for it. A write that registers and is then refused unregisters at once.
 
-    private readonly ConcurrentDictionary<long, IReadOnlyCollection<string>> _admittedWrites = new();
+    private readonly ConcurrentDictionary<long, Admission> _admittedWrites = new();
     private long _nextAdmittedWrite;
 
     // Signals that an admitted write settled. Synchronized: writes settle on whatever thread the
@@ -420,12 +421,21 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
     /// </summary>
     /// <param name="paths">The node paths the admitted write will commit.</param>
     /// <returns>The registration; disposing it twice is harmless.</returns>
-    public IDisposable AdmitWrite(IReadOnlyCollection<string> paths)
+    public IDisposable AdmitWrite(IReadOnlyCollection<string> paths) => AdmitWrite(paths, new StoreWritePlace());
+
+    /// <summary>
+    /// <see cref="AdmitWrite(IReadOnlyCollection{string})"/>, saying where the write stands in the store's
+    /// write lanes, so a deletion that waits for it can tell a queued write from a stuck one (#10447).
+    /// </summary>
+    /// <param name="paths">The node paths the admitted write will commit.</param>
+    /// <param name="place">The place the write is subscribed under (<see cref="StoreWritePlace.Track{T}"/>).</param>
+    /// <returns>The registration; disposing it twice is harmless.</returns>
+    public IDisposable AdmitWrite(IReadOnlyCollection<string> paths, StoreWritePlace place)
     {
         if (paths.Count == 0)
             return EmptyScope.Instance;
         var id = Interlocked.Increment(ref _nextAdmittedWrite);
-        _admittedWrites[id] = paths;
+        _admittedWrites[id] = new(paths, place);
         return new AdmittedWrite(this, id);
     }
 
@@ -439,7 +449,7 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
     /// <returns>The pending paths, possibly empty.</returns>
     public IReadOnlyList<string> AdmittedWritesUnder(string rootPath, bool rowOnly = false)
         => _admittedWrites.Values
-            .SelectMany(paths => paths)
+            .SelectMany(admission => admission.Paths)
             .Where(path => Covers(path, rootPath, rowOnly))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -479,11 +489,58 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
         // before the add and reach the old one's after the remove, see neither, and let the deletion
         // run while the newer write was still on its way to the store. The new entry is always
         // added before the old one is removed, so a snapshot holds at least one of them.
-        foreach (var paths in _admittedWrites.Values)
-            foreach (var path in paths)
+        foreach (var admission in _admittedWrites.Values)
+            foreach (var path in admission.Paths)
                 if (Covers(path, rootPath, rowOnly))
                     return true;
         return false;
+    }
+
+    /// <param name="Paths">The paths the write commits.</param>
+    /// <param name="Place">Where it stands; null for a write admitted at its commit, which the guard
+    /// registers a second time, with its place, once it reaches the store.</param>
+    private sealed record Admission(IReadOnlyCollection<string> Paths, StoreWritePlace? Place);
+
+    /// <summary>
+    /// Every write a deletion of <paramref name="rootPath"/> waits for, at one sample (#10447).
+    /// </summary>
+    internal AdmittedWritesReading ReadAdmittedWrites(string rootPath, bool rowOnly)
+        => new(_admittedWrites
+            .Where(entry => entry.Value.Paths.Any(path => Covers(path, rootPath, rowOnly)))
+            .ToImmutableDictionary(
+                entry => entry.Key,
+                entry => (entry.Value.Paths, Place: entry.Value.Place?.Read())));
+
+    /// <summary>The writes a deletion waits for, at one sample.</summary>
+    internal sealed record AdmittedWritesReading(
+        ImmutableDictionary<long, (IReadOnlyCollection<string> Paths, StoreWritePlace.Reading? Place)> Writes)
+    {
+        /// <summary>
+        /// Whether EVERY write still pending came closer to its end since <paramref name="previous"/>, so one
+        /// stuck write is never hidden by others that move. A write known only from its commit counts through
+        /// the storage write of the same path; before that exists it has not moved.
+        /// </summary>
+        public bool AdvancedSince(AdmittedWritesReading previous)
+            => Writes.Count > 0 && Writes.All(entry => entry.Value.Place is { } now
+                ? !previous.Writes.TryGetValue(entry.Key, out var was) || was.Place is not { } before
+                  || now.AdvancedSince(before)
+                : ReachedTheStore(entry.Value.Paths));
+
+        /// <summary>The pending writes in words, at most ten.</summary>
+        public string Describe(AdmittedWritesReading previous)
+            => string.Join(", ", Writes
+                .Where(entry => entry.Value.Place is not null || !ReachedTheStore(entry.Value.Paths))
+                .Take(10)
+                .Select(entry => $"{string.Join(" + ", entry.Value.Paths.Take(3))} ("
+                    + (entry.Value.Place is { } now
+                        ? now.Describe(previous.Writes.TryGetValue(entry.Key, out var was) && was.Place is { } before
+                            ? before : now)
+                        : "committed by its owner, has not reached the store")
+                    + ")"));
+
+        private bool ReachedTheStore(IReadOnlyCollection<string> paths)
+            => paths.All(path => Writes.Values.Any(other =>
+                other.Place is not null && other.Paths.Contains(path, StringComparer.OrdinalIgnoreCase)));
     }
 
     private static bool Covers(string path, string root, bool rowOnly)
@@ -528,7 +585,7 @@ public sealed class RecentlyDeletedRegistry : IAddressTombstones, IActiveDeletio
         // Register FIRST, then test — the order that makes a deletion opening concurrently either
         // refuse this write here or wait for it.
         var id = Interlocked.Increment(ref _nextAdmittedWrite);
-        _admittedWrites[id] = [path];
+        _admittedWrites[id] = new([path], null);
         if (IsUnderActiveDeletion(path, out deletionRoot))
         {
             SettleAdmittedWrite(id);

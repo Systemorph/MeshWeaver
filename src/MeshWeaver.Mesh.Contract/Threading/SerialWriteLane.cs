@@ -146,7 +146,10 @@ public sealed class SerialWriteLane : IDisposable
             // deadline passed while the write still waited here can withdraw it with a TRUE
             // "nothing was written" (MeshWeaver#7464).
             var turn = StoreWriteTurn.Current is { } ambient && ambient.TryEnterQueue() ? ambient : null;
-            var pending = new PendingWrite(isDelete, path, path is not null && StoredRowSave.Covers(path));
+            var pending = new PendingWrite(isDelete, path, path is not null && StoredRowSave.Covers(path))
+            {
+                Place = StoreWritePlace.Enter(this),
+            };
             var cancel = new CancellationTokenSource();
             Interlocked.Increment(ref _waiting);
             if (isDelete)
@@ -300,6 +303,7 @@ public sealed class SerialWriteLane : IDisposable
                 return;
             overtaking = _overtaking;
         }
+        pending.Place?.Leave();
         if (overtaking)
             Overtake();
     }
@@ -409,6 +413,7 @@ public sealed class SerialWriteLane : IDisposable
                         Interlocked.Increment(ref _executingDeletes);
                     Interlocked.Increment(ref _inFlight);
                     Volatile.Write(ref executing, true);
+                    pending.Place?.Start();
                     LeaveBudgetWait(pending.IsDelete);
                     // The caller's cancellation linked into the leaf, disposed when the turn ends —
                     // no awaited helper outside the pool.
@@ -493,6 +498,14 @@ public sealed class SerialWriteLane : IDisposable
         => (Interlocked.Read(ref _admitted),
             Math.Min(Interlocked.Read(ref _finished), Interlocked.Read(ref _closedAfter)));
 
+    /// <summary>
+    /// Changes whenever a write queued here comes closer to its turn: a turn started or ended, or the write
+    /// whose turn it is waits for a budget slot while the budget admits others.
+    /// </summary>
+    internal (long Admitted, long Finished, long BudgetAdmissions) QueueMark
+        => (Interlocked.Read(ref _admitted),
+            Interlocked.Read(ref _finished),
+            Volatile.Read(ref _awaitingBudget) > 0 && _budget is IoPool pool ? pool.AdmissionsCompleted : 0);
 
     private void LeaveQueue(bool isDelete)
     {
@@ -524,6 +537,9 @@ public sealed class SerialWriteLane : IDisposable
 
         /// <summary>The one path it writes, or null when its caller named none.</summary>
         public string? Path { get; } = path;
+
+        /// <summary>Tells a delete that waits for this write where it stands; null when nobody tracks it.</summary>
+        public StoreWritePlace.Entry? Place { get; init; }
 
         /// <summary>Whether it saves a node that exists already; <c>false</c> when nobody said so.</summary>
         public bool SavesStoredRow { get; } = savesStoredRow;
