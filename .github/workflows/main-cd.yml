@@ -1108,7 +1108,8 @@ jobs:
           # line writes the same repositories, so the newest commit tag can be another line's, and a
           # compare against that says `diverged` about every commit (#10114). Fails OPEN here, with the
           # script's error on the log: `promote` asks again before it tags anything, and fails closed.
-          newest=$(python3 .github/scripts/cd-superseded.py --newest-set --repository mw-plugin-test --major "$MAJOR") || newest=""
+          newest=$(python3 .github/scripts/cd-superseded.py --newest-set --repository mw-plugin-test --major "$MAJOR" \
+            --listing-out "${RUNNER_TEMP:-/tmp}/tester-tags.json") || newest=""
           newest_short=$(sed -n 's/^newest_short=//p' <<<"$newest")
           printf '%s\n' "$newest"
           if [ -n "$newest_short" ] && [ "$newest_short" != "$(printf '%s' "$SHA" | cut -c1-7)" ]; then
@@ -1328,6 +1329,9 @@ jobs:
       # fetches those). A read that fails, or a `main` that carries no version tag, is recorded as
       # "no baseline" with the reason — never fatal here, because the judge downstream treats an
       # unestablished baseline as a REFUSAL to judge, which is the only honest reading of it.
+      # 🚨 EVERY TAG, NEVER THE NEWEST N: a quiet line's label falls behind any window of the repository
+      # the lines share. `relevance` above has just listed all of them (over a minute), so that listing is
+      # read here instead of asking again; without it the baseline is "could not be read".
       # 🚨 PER LINE: the set THIS LINE's floating label names (`main`, `main3`) — the line's own
       # previous set, never another major's.
       - name: "Record the set the fleet is on (satellite-compat's baseline)"
@@ -1337,7 +1341,7 @@ jobs:
         run: |
           set -euo pipefail
           row=""
-          if rows=$(python3 .github/scripts/az_read.py acr manifest list-metadata --registry meshweaver --name mw-plugin-test --top 100 --orderby time_desc -o json --only-show-errors); then
+          if rows=$(cat "${RUNNER_TEMP:-/tmp}/tester-tags.json"); then
             row=$(printf '%s' "$rows" | jq -c --arg label "$LABEL" '[.[] | select(.tags != null) | select(.tags | index($label))] | .[0] // empty')
           else
             echo "reason=ACR manifest metadata for mw-plugin-test could not be read" >> "$GITHUB_OUTPUT"

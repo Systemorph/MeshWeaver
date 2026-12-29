@@ -301,7 +301,7 @@ def tagged(repository: str) -> list[dict]:
     if code:
         raise OSError(f"the tags of {repository} could not be listed (az exit {code})")
     for tag in json.loads(listing):
-        rows.setdefault(tag["digest"], {"tags": []})["tags"].append(tag["name"])
+        rows.setdefault(tag["digest"], {"digest": tag["digest"], "tags": []})["tags"].append(tag["name"])
     return list(rows.values())
 
 
@@ -326,6 +326,7 @@ def main() -> int:
     ap.add_argument("--admit", action="store_true")
     ap.add_argument("--repository")
     ap.add_argument("--major")
+    ap.add_argument("--listing-out", help="also write the complete listing here (JSON: digest, tags), for a later step of the job")
     ap.add_argument("--run-number", type=int)
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
@@ -337,7 +338,11 @@ def main() -> int:
         if args.admit and not (args.target and args.run_number):
             ap.error("--admit needs --target and --run-number")
         try:
-            sets = sets_of_line(tagged(args.repository), args.major)
+            listing = tagged(args.repository)
+            if args.listing_out:
+                with open(args.listing_out, "w", encoding="utf-8") as handle:
+                    json.dump(listing, handle)
+            sets = sets_of_line(listing, args.major)
             if args.newest_set:
                 print(f"newest set of line {args.major}.x in {args.repository}: {sets[0][1] if sets else '<none>'}")
                 print(f"newest_short={commit_of(sets[0]) if sets else ''}")
