@@ -63,8 +63,12 @@ public class AnImportReadsThePublishedContentTypeTest(ITestOutputHelper output) 
     public async Task APropertyTheNewBuildAdded_IsImported_AndAnUnknownOneIsStillRefused()
     {
         var ct = TestContext.Current.CancellationToken;
-        await HoldTheOldBuildWhileTheRecordNamesTheNew(ct);
+        // Something here still uses the first build, as a node read earlier or a hub bound to it does
+        // on a portal. Without a user the runtime collects it, and the registry then holds no build.
+        var inUse = await HoldTheOldBuildWhileTheRecordNamesTheNew(ct);
         var space = await ArmedSpace(ct);
+        Registry.TryResolveByNodeType(TypePath, out var before).Should().BeTrue();
+        before.Should().BeSameAs(inUse, "CONTROL: the import starts with the first build registered");
 
         repoClient.Files = [PageFile("\"heroImage\":\"hero.png\"")];
         var imported = await Import(space, ct);
@@ -76,6 +80,7 @@ public class AnImportReadsThePublishedContentTypeTest(ITestOutputHelper output) 
         var refused = await Import(space, ct);
         refused.Exception.Should().NotBeNull("no build of the type has this property");
         refused.Exception!.Message.Should().Contain("heroImag");
+        GC.KeepAlive(inUse);
     }
 
     private RepoFile PageFile(string member) => new("Home.json",
@@ -85,7 +90,7 @@ public class AnImportReadsThePublishedContentTypeTest(ITestOutputHelper output) 
         Sync.ReimportAtCommit(space, HeadSha, UserId).Materialize().FirstAsync()
             .Timeout(TestTimeouts.Convergence).Await(ct);
 
-    private async Task HoldTheOldBuildWhileTheRecordNamesTheNew(CancellationToken ct)
+    private async Task<Type> HoldTheOldBuildWhileTheRecordNamesTheNew(CancellationToken ct)
     {
         await MeshService.CreateNode(new MeshNode(TypeId, TestPartition)
         {
@@ -100,6 +105,7 @@ public class AnImportReadsThePublishedContentTypeTest(ITestOutputHelper output) 
         var first = await Bake(null, ct);
         (await OnDemand.EnsureRegistered(Mesh, TypePath).Timeout(PerTypeBudget).Await(ct))
             .Status.Should().Be(ContentTypeRegistrationStatus.Registered);
+        Registry.TryResolveByNodeType(TypePath, out var held).Should().BeTrue();
 
         await Mesh.GetWorkspace().GetMeshNodeStream($"{TypePath}/Source/Main")
             .Update(node => node with { Content = Source("public string? HeroImage { get; init; }") })
@@ -107,9 +113,11 @@ public class AnImportReadsThePublishedContentTypeTest(ITestOutputHelper output) 
         var second = await Bake(first, ct);
         second.Should().NotBe(first);
 
-        Registry.TryResolveByNodeType(TypePath, out var held).Should().BeTrue();
+        Registry.TryResolveByNodeType(TypePath, out var current).Should().BeTrue();
+        current.Should().BeSameAs(held);
         held.GetProperty("HeroImage").Should().BeNull(
             "CONTROL: a release alone does not reach the registry, so this process holds the first build");
+        return held;
     }
 
     private CodeConfiguration Source(string added) => new()
