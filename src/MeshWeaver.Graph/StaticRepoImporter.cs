@@ -82,6 +82,31 @@ public sealed record StaticRepoImportResult(string Partition, string Fingerprint
     public ImmutableList<string> HeldNodeTypePaths { get; init; } = ImmutableList<string>.Empty;
 
     /// <summary>
+    /// The part of <see cref="HeldNodeTypePaths"/> that an earlier import of the same partition had
+    /// already held: the type carried that import's <see cref="NodeTypeDefinition.PendingRetirement"/>
+    /// mark before this run began. The first attempt that held it keeps its log; a later one that finds
+    /// only the same hold again has nothing new to say (<see cref="FoundNothingNew"/>, MeshWeaver#9588).
+    /// </summary>
+    public ImmutableList<string> HeldAgainNodeTypePaths { get; init; } = ImmutableList<string>.Empty;
+
+    /// <summary>
+    /// Whether the inline content files this import mirrored differ from the ones the previous import
+    /// mirrored. The mirror writes every file on every run, so the number written cannot say this. True
+    /// as well when no earlier import recorded its files: unknown is reported as changed.
+    /// </summary>
+    public bool ContentFilesChanged { get; init; }
+
+    /// <summary>
+    /// Whether the import found nothing a person has not been told already: every node it kept is a
+    /// NodeType an earlier import had already held, and the source's content files are unchanged. The
+    /// part the two "leave no trail" rules share (MeshWeaver#9588, MeshWeaver#8020).
+    /// </summary>
+    public bool FoundNothingNew =>
+        !ContentFilesChanged
+        && HeldNodeTypePaths.Count == HeldAgainNodeTypePaths.Count
+        && Preserved == HeldAgainNodeTypePaths.Count;
+
+    /// <summary>
     /// 🚨 The NodeType paths whose SOURCES this import held back because no bundle for this
     /// instance's framework identity carries the fingerprint they would produce — adopt-then-sync per
     /// NodeType (MeshWeaver#3845 hole 4; <c>Doc/Architecture/AdoptThenSyncPerNodeType</c>).
@@ -1821,16 +1846,16 @@ public static class StaticRepoImporter
                     // read would ask for a node that does not exist on every import (#10279).
                     source.EnumerateInlineContentSyncs().Count > 0
                         ? ReadContentManifest(hub, source.Partition)
-                        : Observable.Return<IReadOnlyList<string>>([]),
+                        : Observable.Return(PreviousContent.None),
                     // The per-node import manifest gets the SAME authoritative read: parsed from the
                     // lagged query snapshot it can miss the map a just-completed import wrote, which
                     // silently degraded the NEXT import to "everything changed" — a full re-write of
                     // every node (churn versions, and a release request for every type in the
                     // partition now that updates recompile what they change).
                     ReadNodeManifest(hub, source.Partition),
-                    (claimedRoots, previousContentPaths, nodeManifest) =>
+                    (claimedRoots, previousContent, nodeManifest) =>
                         (existingItems: rooted.Items, listGap: rooted.Gap, rootWritten: rooted.RootWritten,
-                            claimedRoots, previousContentPaths, nodeManifest)))
+                            claimedRoots, previousContent, nodeManifest)))
             .SelectMany(snapshot =>
             {
                 var existing = snapshot.existingItems
@@ -1861,7 +1886,7 @@ public static class StaticRepoImporter
                 // authoritatively above from {partition}/_Activity/content-manifest). The inline content
                 // mirror prunes ONLY these, so a user upload the source never tracked survives a boot
                 // re-import (issue #435). Empty on first import / any parse failure → prune nothing.
-                var previousContentPaths = snapshot.previousContentPaths;
+                var previousContent = snapshot.previousContent;
 
                 // Subtrees claimed wholesale — nothing at or under these paths is synced. A claimed
                 // partition ROOT (authoritative read above) decouples its WHOLE subtree; a child claimed
@@ -2484,6 +2509,10 @@ public static class StaticRepoImporter
                     return NodeTypeInstanceProbe.Probe(hub, toPrune, logger).SelectMany(heldTypes =>
                     {
                         var heldPaths = heldTypes.Select(h => h.NodeTypePath).ToImmutableList();
+                        // Read from the nodes as they were BEFORE Hold stamps them below. A snapshot that
+                        // trails the last import's stamp reads as "new", which keeps one log too many.
+                        var heldAgainPaths = NodeTypeInstanceProbe.AlreadyHeldBy(
+                            toPrune, heldPaths, $"{source.Partition} import", hub.JsonSerializerOptions, logger);
                         // …and once more over the HELD types: a held NodeType (and its subtree) stays,
                         // so a retired ancestor of it must stay too (review on #7641).
                         var toPruneAfterHold = WithoutRetiredAncestorsOfSurvivors(
@@ -2612,7 +2641,7 @@ public static class StaticRepoImporter
                         // supplies. Binary-safe + mirroring (writes what the repo has, prunes what the
                         // SOURCE dropped) so committed course videos/posters land and stop getting wiped,
                         // while user uploads the source never tracked are preserved (issue #435).
-                        SyncInlineContent(hub, source, previousContentPaths, logger).SelectMany(inlineContent =>
+                        SyncInlineContent(hub, source, previousContent, logger).SelectMany(inlineContent =>
                         {
                         var content = embedContent.Add(inlineContent);
                         var contentCount = content.Written;
@@ -2808,6 +2837,8 @@ public static class StaticRepoImporter
                                 WrittenPaths = count.Written,
                                 PrunedPaths = prunedPaths,
                                 HeldNodeTypePaths = heldPaths,
+                                HeldAgainNodeTypePaths = heldAgainPaths,
+                                ContentFilesChanged = content.Changed,
                                 // 🚨 Carried to the CALLER, not just to the activity's ⚠ lines: the
                                 // last-sync guard has to know a node did not land, or it advances
                                 // the baseline past it and the miss is permanent (#2229 item C).
@@ -3033,6 +3064,9 @@ public static class StaticRepoImporter
         ImmutableList<RefusedContentSync> Refused,
         ImmutableList<(string NodePath, int Written)> Synced)
     {
+        /// <summary>Whether the source's inline files differ from the previous import's.</summary>
+        public bool Changed { get; init; }
+
         public static readonly ContentSyncCount None =
             new(0, ImmutableList<RefusedContentSync>.Empty,
                 ImmutableList<(string, int)>.Empty);
@@ -3050,7 +3084,8 @@ public static class StaticRepoImporter
         public ContentSyncCount Add(ContentSyncCount other) =>
             new(Written + other.Written,
                 Refused.AddRange(other.Refused),
-                Synced.AddRange(other.Synced));
+                Synced.AddRange(other.Synced))
+            { Changed = Changed || other.Changed };
     }
 
     private static IObservable<ContentSyncCount> SyncContentImports(IMessageHub hub, IStaticRepoSource source, ILogger? logger)
@@ -3102,7 +3137,7 @@ public static class StaticRepoImporter
     /// (via <see cref="ContentImportExtensions.SyncContentFiles"/>) under System to the owning node's hub,
     /// which writes the bytes and — mirroring — prunes files the SOURCE no longer carries.
     /// <para>🚨 issue #435: the mirror prunes ONLY files the source PREVIOUSLY owned
-    /// (<paramref name="previouslyOwnedContentPaths"/> = the prior content manifest), so a user upload the
+    /// (<paramref name="previous"/> = the prior content manifest), so a user upload the
     /// source never tracked survives a boot re-import — the content-file analogue of the per-node
     /// <c>Additive</c>/<c>SyncBehavior</c> prune protection. After the mirror, the CURRENT source-owned
     /// paths are persisted as the content manifest so the next import knows what it owns.</para>
@@ -3110,7 +3145,7 @@ public static class StaticRepoImporter
     /// </summary>
     private static IObservable<ContentSyncCount> SyncInlineContent(
         IMessageHub hub, IStaticRepoSource source,
-        IReadOnlyList<string> previouslyOwnedContentPaths, ILogger? logger)
+        PreviousContent previous, ILogger? logger)
     {
         var syncs = source.EnumerateInlineContentSyncs();
         if (syncs.Count == 0)
@@ -3127,6 +3162,8 @@ public static class StaticRepoImporter
             .Where(p => p.Length > 0)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
+        // What the source ships now, to be compared with what the last import recorded.
+        var contentFingerprint = PartitionSourceFingerprint.Compute([], versioned: false, null, syncs);
 
         return syncs
             .Select(sync => AsSystem(hub, () => hub.SyncContentFiles(sync.NodePath)
@@ -3134,7 +3171,7 @@ public static class StaticRepoImporter
                     .Add(sync.Files)
                     .Mirror(true)
                     // Prune only files the source PREVIOUSLY owned — preserves user uploads (#435).
-                    .SourceOwned(previouslyOwnedContentPaths)
+                    .SourceOwned(previous.OwnedPaths)
                     .Post())
                 // 🚨 #3101 — a REFUSED sync is not "zero files". This is the arm that made
                 // AgenticEngineering's 106 MB of assets stop syncing silently: the oversized-delivery
@@ -3171,8 +3208,11 @@ public static class StaticRepoImporter
             // Persist the current source-owned content set LAST (after the mirror) so the next import's
             // prune preserves user uploads. Best-effort: a failed write only makes the next import prune
             // nothing (conservative), never wrong.
-            .SelectMany(written => WriteContentManifest(hub, source.Partition, currentOwned, logger)
-                .Select(_ => written));
+            // A refused file did not land, so the set is recorded without its fingerprint: the import
+            // that finally delivers it then reads as a change.
+            .SelectMany(written => WriteContentManifest(hub, source.Partition, currentOwned,
+                    written.Refused.IsEmpty ? contentFingerprint : null, logger)
+                .Select(_ => written with { Changed = previous.Fingerprint != contentFingerprint }));
     }
 
     /// <summary>
@@ -3429,8 +3469,9 @@ public static class StaticRepoImporter
     /// <summary>
     /// 🚨 <b>Whether an import attempt changed NOTHING and found nothing a person must read</b>
     /// (MeshWeaver#9588): a clean <c>Imported</c> outcome with no node written or pruned, no write
-    /// request issued, no failure, no preserved, blocked or refused node, no refused prune and no held
-    /// NodeType. The import-level half of GitSync's <c>IsNoOpAttempt</c> (MeshWeaver#8020), which
+    /// request issued, no failure, no preserved, blocked or refused node, no refused prune, no changed
+    /// content file and no NodeType held for the first time
+    /// (<see cref="StaticRepoImportResult.FoundNothingNew"/>). The import-level half of GitSync's <c>IsNoOpAttempt</c> (MeshWeaver#8020), which
     /// additionally reads the module-level holds its caller sets after the import. Pure.
     /// </summary>
     /// <param name="result">The run's result.</param>
@@ -3442,11 +3483,10 @@ public static class StaticRepoImporter
            && result.WriteRequests == 0
            && result.Failed == 0
            && result.FailedPaths.IsEmpty
-           && result.Preserved == 0
            && result.BlockedCreatePaths.IsEmpty
            && result.RefusedContent.IsEmpty
            && !result.PruneRefused
-           && result.HeldNodeTypePaths.IsEmpty;
+           && result.FoundNothingNew;
 
     /// <summary>
     /// Removes the per-attempt node of a run that changed nothing — the model GitSync uses for its own
@@ -3714,6 +3754,17 @@ public static class StaticRepoImporter
 
     private const string ContentManifestId = "content-manifest";
 
+    /// <summary>The category of the manifest's one message: the fingerprint of the files it names.</summary>
+    private const string ContentFingerprintCategory = "content-fingerprint";
+
+    /// <summary>What the previous import recorded about the source's inline content files.</summary>
+    /// <param name="OwnedPaths">The collection-relative paths the source owned.</param>
+    /// <param name="Fingerprint">The fingerprint of the files, or null when none was recorded.</param>
+    private sealed record PreviousContent(IReadOnlyList<string> OwnedPaths, string? Fingerprint)
+    {
+        public static readonly PreviousContent None = new([], null);
+    }
+
     /// <summary>
     /// Path of a partition's content-file manifest — an <c>_Activity</c> node (survives prune, exempt
     /// from governance pruning) whose <see cref="ActivityLog.ReturnValue"/> holds the collection-relative
@@ -3729,7 +3780,7 @@ public static class StaticRepoImporter
     /// <see cref="ReadClaimedRoots"/>). Absent (first import) or any read failure resolves promptly to an
     /// empty set, so the next mirror prunes nothing rather than wrongly (issue #435).
     /// </summary>
-    private static IObservable<IReadOnlyList<string>> ReadContentManifest(IMessageHub hub, string partition)
+    private static IObservable<PreviousContent> ReadContentManifest(IMessageHub hub, string partition)
         => hub.GetMeshNode(ContentManifestPath(partition), TimeSpan.FromSeconds(10))
             .Catch((Exception _) => Observable.Return<MeshNode?>(null))
             .Take(1)
@@ -3757,19 +3808,20 @@ public static class StaticRepoImporter
     /// manifest node's <see cref="ActivityLog.ReturnValue"/>. Empty on absence / any parse failure → the
     /// next import's mirror prunes nothing (conservative — never wipes a user upload), never wrong.
     /// </summary>
-    private static IReadOnlyList<string> ParseContentManifest(MeshNode? manifestNode, JsonSerializerOptions opts)
+    private static PreviousContent ParseContentManifest(MeshNode? manifestNode, JsonSerializerOptions opts)
     {
-        if (manifestNode is null) return Array.Empty<string>();
+        if (manifestNode is null) return PreviousContent.None;
         try
         {
             var log = manifestNode.ContentAs<ActivityLog>(opts);
-            if (log?.ReturnValue is not { } rv) return Array.Empty<string>();
-            var list = rv.Deserialize<List<string>>(opts);
-            return list is null ? Array.Empty<string>() : list;
+            if (log?.ReturnValue is not { } rv) return PreviousContent.None;
+            return new PreviousContent(
+                rv.Deserialize<List<string>>(opts) ?? [],
+                log.Messages.FirstOrDefault(m => m.CategoryName == ContentFingerprintCategory)?.Message);
         }
         catch
         {
-            return Array.Empty<string>();
+            return PreviousContent.None;
         }
     }
 
@@ -3781,7 +3833,7 @@ public static class StaticRepoImporter
     /// mirror prune nothing, never a user upload.
     /// </summary>
     private static IObservable<int> WriteContentManifest(
-        IMessageHub hub, string partition, IReadOnlyList<string> ownedPaths, ILogger? logger)
+        IMessageHub hub, string partition, IReadOnlyList<string> ownedPaths, string? fingerprint, ILogger? logger)
     {
         var node = new MeshNode(ContentManifestId, $"{partition}/_Activity")
         {
@@ -3793,6 +3845,11 @@ public static class StaticRepoImporter
             {
                 Status = ActivityStatus.Succeeded,
                 ReturnValue = JsonSerializer.SerializeToElement(ownedPaths, hub.JsonSerializerOptions),
+                // Beside the list, not in it: a replica of an older build reads ReturnValue as paths.
+                Messages = fingerprint is null
+                    ? []
+                    : [new LogMessage(fingerprint, Microsoft.Extensions.Logging.LogLevel.Information)
+                        { CategoryName = ContentFingerprintCategory }],
             },
         };
 
