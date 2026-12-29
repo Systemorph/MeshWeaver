@@ -18,6 +18,28 @@ internal enum UnservedAddressVerdict
     Gone,
 }
 
+/// <summary>Why a round could not decide about an address. Counted in the one warning about it.</summary>
+internal enum UndecidedReason
+{
+    /// <summary>A member was not reachable, or did not answer within the time it has.</summary>
+    NoAnswer,
+
+    /// <summary>A member answered with an error, which is also how a build without the question answers.</summary>
+    AnsweredWithError,
+
+    /// <summary>A process is still joining.</summary>
+    Joining,
+
+    /// <summary>The membership changed while the question was out.</summary>
+    MembershipMoved,
+
+    /// <summary>The membership table could not be read, or named no member.</summary>
+    MembershipUnreadable,
+
+    /// <summary>Two processes host the address.</summary>
+    HostedTwice,
+}
+
 /// <summary>The cluster membership as one question round saw it.</summary>
 /// <param name="Version">The membership version. A different version is a different membership.</param>
 /// <param name="Members">The processes that may host an address: every member that is not dead.</param>
@@ -71,6 +93,10 @@ internal sealed record UnservedAddressAuditOptions
 /// up to <see cref="MaxAddressesPerRound"/> addresses, whatever number of deliveries was refused.
 /// Nothing runs while nothing is refused.</para>
 ///
+/// <para><b>What an operator sees.</b> A single undecided round is ordinary and is logged at Debug. An
+/// address undecided for longer than <see cref="LongUndecided"/> is reported by one Warning per router and
+/// <see cref="WarningInterval"/>, with counts and reasons (#10448).</para>
+///
 /// <para>No verdict is kept. A gone address that is claimed again later is delivered to, and an address
 /// that was delivered to while its round was running (<see cref="Served"/>) is not reported gone.</para>
 /// </summary>
@@ -109,6 +135,17 @@ internal sealed class UnservedAddressAudit(
     /// verdict from a later refusal.</summary>
     internal const int MaxSenders = 20_000;
 
+    /// <summary>
+    /// How long an address must have been undecided, without a verdict and without a pause of the same
+    /// length, before it is reported. One step of a rollout is shorter, and so is the longest time between
+    /// two questions about one address: a full table (<see cref="MaxAddresses"/>) takes ten rounds, under
+    /// ten minutes with every offset and timeout used up.
+    /// </summary>
+    internal static readonly TimeSpan LongUndecided = TimeSpan.FromMinutes(15);
+
+    /// <summary>The shortest time between two warnings about undecided addresses.</summary>
+    internal static readonly TimeSpan WarningInterval = TimeSpan.FromHours(1);
+
     private static readonly TimeSpan ForgetAfter = TimeSpan.FromHours(1);
 
     private sealed class Entry(DateTimeOffset now)
@@ -116,7 +153,17 @@ internal sealed class UnservedAddressAudit(
         public DateTimeOffset FirstRefused { get; } = now;
         public DateTimeOffset LastRefused { get; set; } = now;
         public bool Due { get; set; }
+        public DateTimeOffset LastAsked { get; set; } = DateTimeOffset.MinValue;
         public bool ReportedTwice { get; set; }
+        public (DateTimeOffset Since, DateTimeOffset Last, UndecidedReason Reason)? Undecided { get; private set; }
+
+        public void StaysUndecided(DateTimeOffset now, UndecidedReason reason) =>
+            Undecided = (Undecided is { } u && now - u.Last <= LongUndecided ? u.Since : now, now, reason);
+
+        public void Decided() => Undecided = null;
+
+        public bool IsLongUndecided(DateTimeOffset now) =>
+            Undecided is { } u && now - u.Last <= LongUndecided && now - u.Since >= LongUndecided;
         public Dictionary<string, Action> TellGone { get; } = new(StringComparer.Ordinal);
     }
 
@@ -125,6 +172,7 @@ internal sealed class UnservedAddressAudit(
     private readonly IScheduler clock = scheduler ?? Scheduler.Default;
     private readonly Func<double> nextOffset = offset ?? Random.Shared.NextDouble;
     private DateTimeOffset? lastRoundEnded;
+    private DateTimeOffset? lastWarned;
     private DateTimeOffset nextSweep = DateTimeOffset.MinValue;
     private int rememberedSenders;
     private bool roundOwed;
@@ -212,7 +260,13 @@ internal sealed class UnservedAddressAudit(
     {
         KeyValuePair<string, Entry>[] asked;
         lock (gate)
-            asked = entries.Where(e => e.Value.Due).Take(MaxAddressesPerRound).ToArray();
+        {
+            // Longest unasked first: addresses refused again before every round must not keep the others out.
+            asked = entries.Where(e => e.Value.Due).OrderBy(e => e.Value.LastAsked)
+                .Take(MaxAddressesPerRound).ToArray();
+            foreach (var (_, entry) in asked)
+                entry.LastAsked = clock.Now;
+        }
         var addresses = asked.Select(a => a.Key).ToArray();
         return (asked.Length == 0
                 ? Observable.Empty<RoundAnswers>()
@@ -221,7 +275,7 @@ internal sealed class UnservedAddressAudit(
             {
                 logger.LogDebug(ex, "[ROUTE] The question about {Count} refused address(es) could not be asked",
                     addresses.Length);
-                return Observable.Return(RoundAnswers.None);
+                return Observable.Return(RoundAnswers.None(UndecidedReason.MembershipUnreadable));
             })
             .SelectMany(answers => Conclude(asked, answers))
             // A fault ends THIS round and nothing else, so exactly one NextRound follows every round and
@@ -252,45 +306,61 @@ internal sealed class UnservedAddressAudit(
     }
 
     /// <summary>The answers of one round.</summary>
-    /// <param name="Complete">Every member answered, and the membership did not move meanwhile.</param>
+    /// <param name="Gap">Why the answers are not complete, or null when every member answered and the
+    /// membership did not move meanwhile.</param>
     /// <param name="Hosts">Which processes host which address.</param>
-    private sealed record RoundAnswers(bool Complete, ILookup<string, SiloAddress> Hosts)
+    private sealed record RoundAnswers(UndecidedReason? Gap, ILookup<string, SiloAddress> Hosts)
     {
-        public static readonly RoundAnswers None =
-            new(false, Array.Empty<(string Address, SiloAddress Silo)>().ToLookup(h => h.Address, h => h.Silo));
+        public static RoundAnswers None(UndecidedReason gap) =>
+            new(gap, Array.Empty<(string Address, SiloAddress Silo)>().ToLookup(h => h.Address, h => h.Silo));
     }
+
+    /// <summary>One process's answer: the addresses it hosts, or why it gave none.</summary>
+    private sealed record MemberAnswer(SiloAddress Silo, string[] Hosted, UndecidedReason? Gap);
 
     private IObservable<RoundAnswers> Ask(string[] addresses) =>
         readMembership().Take(1).SelectMany(before =>
             before.Joining || before.Members.Count == 0
-                ? Observable.Return(RoundAnswers.None)
+                ? Observable.Return(RoundAnswers.None(
+                    before.Joining ? UndecidedReason.Joining : UndecidedReason.MembershipUnreadable))
                 : before.Members.ToObservable()
-                    .SelectMany(silo => AskOne(silo, addresses).Select(hosted => (Silo: silo, Hosted: hosted)))
+                    .SelectMany(silo => AskOne(silo, addresses))
                     .ToArray()
                     .SelectMany(answers => readMembership().Take(1).Select(after => new RoundAnswers(
-                        !after.Joining && after.Version == before.Version
-                                       && answers.Length == before.Members.Count
-                                       && answers.All(a => a.Hosted is not null),
-                        answers.SelectMany(a => (a.Hosted ?? []).Select(address => (Address: address, a.Silo)))
+                        GapOf(before, after, answers),
+                        answers.SelectMany(a => a.Hosted.Select(address => (Address: address, a.Silo)))
                             .ToLookup(h => h.Address, h => h.Silo)))));
 
-    /// <summary>One process's answer, or null when it gave none.</summary>
-    private IObservable<string[]?> AskOne(SiloAddress silo, string[] addresses) =>
+    /// <summary>
+    /// What keeps these answers from being complete. A member's own failure comes first: a membership
+    /// that moves explains one round, a member that never answers explains all of them.
+    /// </summary>
+    private static UndecidedReason? GapOf(MembershipView before, MembershipView after, MemberAnswer[] answers) =>
+        answers.Any(a => a.Gap == UndecidedReason.AnsweredWithError) ? UndecidedReason.AnsweredWithError
+        : answers.Any(a => a.Gap is not null) || answers.Length != before.Members.Count ? UndecidedReason.NoAnswer
+        : after.Joining ? UndecidedReason.Joining
+        : after.Version != before.Version ? UndecidedReason.MembershipMoved
+        : null;
+
+    private IObservable<MemberAnswer> AskOne(SiloAddress silo, string[] addresses) =>
         Observable.Defer(() => askHosted(silo, addresses))
             .Take(1)
-            .Select(hosted => (string[]?)hosted)
+            .Select(hosted => new MemberAnswer(silo, hosted, null))
             .Timeout(options.AnswerTimeout, clock)
-            .Catch<string[]?, Exception>(ex =>
+            .Catch<MemberAnswer, Exception>(ex =>
             {
                 // Stopped, unreachable, or a build without the question. It may host the address, so the
                 // round concludes nothing from its silence.
                 logger.LogDebug(ex, "[ROUTE] {Silo} did not say which refused addresses it hosts", silo);
-                return Observable.Return<string[]?>(null);
+                return Observable.Return(new MemberAnswer(silo, [],
+                    ex is TimeoutException or OrleansMessageRejectionException or OperationCanceledException
+                        ? UndecidedReason.NoAnswer
+                        : UndecidedReason.AnsweredWithError));
             })
-            .DefaultIfEmpty(null);
+            .DefaultIfEmpty(new MemberAnswer(silo, [], UndecidedReason.NoAnswer));
 
     private static UnservedAddressVerdict Judge(string address, RoundAnswers answers) =>
-        !answers.Complete ? UnservedAddressVerdict.Undecided
+        answers.Gap is not null ? UnservedAddressVerdict.Undecided
         : answers.Hosts[address].Count() switch
         {
             0 => UnservedAddressVerdict.Gone,
@@ -300,13 +370,15 @@ internal sealed class UnservedAddressAudit(
 
     private IObservable<System.Reactive.Unit> Conclude(KeyValuePair<string, Entry>[] asked, RoundAnswers answers)
     {
-        var gone = new List<string>();
+        var gone = new List<(string Address, Entry Entry, Action[] Tell)>();
         var hosted = new List<(SiloAddress Silo, string Address)>();
         var twice = new List<string>();
-        var tell = new List<Action>();
         var verdicts = new List<(string Address, UnservedAddressVerdict Verdict)>();
+        string? longUndecided = null;
+        var longUndecidedCount = 0;
         lock (gate)
         {
+            var now = clock.Now;
             foreach (var (address, entry) in asked)
             {
                 // Delivered to while the question was out: it is served, whatever the answers say.
@@ -318,14 +390,19 @@ internal sealed class UnservedAddressAudit(
                 switch (verdict)
                 {
                     case UnservedAddressVerdict.Gone:
-                        gone.Add(address);
-                        tell.AddRange(entry.TellGone.Values);
+                        entry.Decided();
+                        gone.Add((address, entry, entry.TellGone.Values.ToArray()));
                         break;
                     case UnservedAddressVerdict.Hosted:
+                        entry.Decided();
                         hosted.Add((answers.Hosts[address].Single(), address));
                         break;
                     default:
-                        if (answers.Hosts[address].Count() > 1 && !entry.ReportedTwice)
+                        var hosts = answers.Hosts[address].Count();
+                        entry.StaysUndecided(now, hosts > 1 || answers.Gap is not { } gap
+                            ? UndecidedReason.HostedTwice
+                            : gap);
+                        if (hosts > 1 && !entry.ReportedTwice)
                         {
                             entry.ReportedTwice = true;
                             twice.Add(address);
@@ -334,6 +411,16 @@ internal sealed class UnservedAddressAudit(
                 }
                 rememberedSenders -= entry.TellGone.Count;
                 entry.TellGone.Clear();
+            }
+            if ((lastWarned is not { } warned || now - warned >= WarningInterval)
+                && asked.Any(a => a.Value.IsLongUndecided(now)))
+            {
+                lastWarned = now;
+                var waiting = entries.Values.Where(e => e.IsLongUndecided(now)).ToArray();
+                longUndecidedCount = waiting.Length;
+                longUndecided = string.Join("; ", waiting.GroupBy(e => e.Undecided?.Reason)
+                    .OrderByDescending(g => g.Count())
+                    .Select(g => $"{g.Count()} because {Describe(g.Key)}"));
             }
         }
 
@@ -345,17 +432,52 @@ internal sealed class UnservedAddressAudit(
                 "[ROUTE] {Address} is refused although {Silos} BOTH host it. Two processes must never host one "
                 + "address, so neither claim is touched and its refusals stay transient (#10443).",
                 address, string.Join(" and ", answers.Hosts[address]));
-        if (gone.Count > 0)
-            logger.LogInformation(
-                "[ROUTE] No member process hosts {Count} refused address(es): {Addresses}. Their process is gone, so "
-                + "{Senders} sender(s) are told terminally and end their subscriptions (#10443).",
-                gone.Count, Name(gone), tell.Count);
+        if (longUndecidedCount > 0)
+            logger.LogWarning(
+                "[ROUTE] {Count} refused address(es) have stayed undecided for {Minutes} minutes or longer: {Reasons}. "
+                + "Their refusals stay transient, so their senders keep sending. Repeated at most once an hour (#10448).",
+                longUndecidedCount, (int)LongUndecided.TotalMinutes, longUndecided);
         if (hosted.Count > 0)
             logger.LogInformation(
                 "[ROUTE] {Count} refused address(es) are hosted by a running process that lost their directory "
                 + "entries: {Addresses}. Their subscriptions stay, and the process asserts its claims again (#10443).",
                 hosted.Count, Name(hosted.Select(h => h.Address).ToList()));
 
+        // The repair of a live process comes first. Both go through the routing pool, and a full round of
+        // refusals queued ahead of it would use up the time the repair has.
+        return hosted.GroupBy(h => h.Silo, h => h.Address).ToObservable()
+            .SelectMany(bySilo => Observable.Defer(() => reassertClaims(bySilo.Key, bySilo.ToArray()))
+                .Timeout(options.AnswerTimeout, clock)
+                .Catch<System.Reactive.Unit, Exception>(ex =>
+                {
+                    logger.LogDebug(ex, "[ROUTE] {Silo} could not be asked to assert its claims; the next round asks again",
+                        bySilo.Key);
+                    return Observable.Empty<System.Reactive.Unit>();
+                }))
+            .Concat(Observable.Defer(() =>
+            {
+                TellGone(gone);
+                return Observable.Empty<System.Reactive.Unit>();
+            }));
+    }
+
+    /// <summary>
+    /// Tells the senders of gone addresses. In one go: each call only builds the failure and hands it to
+    /// the routing pool, which resolves and sends it on its own threads, a bounded number at a time.
+    /// </summary>
+    private void TellGone(IReadOnlyList<(string Address, Entry Entry, Action[] Tell)> gone)
+    {
+        // Delivered to while a live process was being repaired: it is served after all.
+        lock (gate)
+            gone = gone.Where(g => entries.TryGetValue(g.Address, out var current) && ReferenceEquals(current, g.Entry))
+                .ToArray();
+        if (gone.Count == 0)
+            return;
+        var tell = gone.SelectMany(g => g.Tell).ToArray();
+        logger.LogInformation(
+            "[ROUTE] No member process hosts {Count} refused address(es): {Addresses}. Their process is gone, so "
+            + "{Senders} sender(s) are told terminally and end their subscriptions (#10443).",
+            gone.Count, Name(gone.Select(g => g.Address).ToArray()), tell.Length);
         foreach (var action in tell)
         {
             try
@@ -369,16 +491,19 @@ internal sealed class UnservedAddressAudit(
                 logger.LogDebug(ex, "[ROUTE] A sender could not be told that its subscriber is gone");
             }
         }
-        return hosted.GroupBy(h => h.Silo, h => h.Address).ToObservable()
-            .SelectMany(bySilo => Observable.Defer(() => reassertClaims(bySilo.Key, bySilo.ToArray()))
-                .Timeout(options.AnswerTimeout, clock)
-                .Catch<System.Reactive.Unit, Exception>(ex =>
-                {
-                    logger.LogDebug(ex, "[ROUTE] {Silo} could not be asked to assert its claims; the next round asks again",
-                        bySilo.Key);
-                    return Observable.Empty<System.Reactive.Unit>();
-                }));
     }
+
+    private static string Describe(UndecidedReason? reason) => reason switch
+    {
+        UndecidedReason.NoAnswer => "a member process did not answer in time or was not reachable",
+        UndecidedReason.AnsweredWithError =>
+            "a member process answered with an error, as a build without the question does",
+        UndecidedReason.Joining => "a process was still joining",
+        UndecidedReason.MembershipMoved => "the membership changed while the question was out",
+        UndecidedReason.HostedTwice => "two processes host it",
+        UndecidedReason.MembershipUnreadable => "the membership table could not be read",
+        _ => $"of {reason}",
+    };
 
     private static string Name(IReadOnlyList<string> addresses) =>
         string.Join(", ", addresses.Take(5)) + (addresses.Count > 5 ? $" and {addresses.Count - 5} more" : "");
