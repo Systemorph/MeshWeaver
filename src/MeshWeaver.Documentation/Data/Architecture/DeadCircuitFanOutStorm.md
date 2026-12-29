@@ -127,8 +127,10 @@ and catches up.
 - `UnservedAddressAuditTest` — every row of the table above, and the load bound, on virtual time.
 - `AGoneProcessEndsItsSubscriptionsTest` (two silos, one killed) — the owner drops the stream. Without
   the question it was still pushing after 60 s.
-- `ALiveUnreachableProcessKeepsItsSubscriptionsTest` — a live process whose claim is stranded is asked
-  about in three rounds, loses nothing, and is reached again without a membership change.
+- `ALiveUnreachableProcessKeepsItsSubscriptionsTest` — a live process whose directory entry is lost is
+  asked about in three rounds and loses nothing.
+- `ALostEntryIsRestoredByTheQuestionTest` — pushes to a live hub whose entry is lost arrive again without
+  a membership change. Without the re-claim none arrived in 30 s.
 - `ALiveSubscriberDroppedByMistakeResubscribesTest` — the safety net.
 
 ## What this does NOT explain, recorded honestly

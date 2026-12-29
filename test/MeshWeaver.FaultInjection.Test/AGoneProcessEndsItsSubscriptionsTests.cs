@@ -56,9 +56,12 @@ internal static class GoneProcessCase
     /// throw-away activation refuses it, until the holder attaches its address again. The holder's own
     /// attach is held until the returned entry is released.
     /// </summary>
-    internal static LostDirectoryEntry LoseTheHoldersEntry(FaultInjectionCluster mesh)
+    internal static LostDirectoryEntry LoseTheHoldersEntry(FaultInjectionCluster mesh) =>
+        LoseTheEntryOf(mesh, Subscriber(mesh).ToString());
+
+    /// <summary>The same for any address the holder's silo hosts.</summary>
+    internal static LostDirectoryEntry LoseTheEntryOf(FaultInjectionCluster mesh, string address)
     {
-        var address = Subscriber(mesh).ToString();
         var entry = new LostDirectoryEntry(address);
         mesh.Silo(Owner).GetRequiredService<LostEntrySlot>().Entry = entry;
         mesh.Silo(Holder).GetRequiredService<LostEntrySlot>().Entry = entry;
@@ -227,8 +230,8 @@ public class ALiveSubscriberDroppedByMistakeResubscribesTest(ALiveSubscriberDrop
 /// <b>#10443, the other half: a LIVE process that cannot be reached keeps its subscriptions.</b> Its
 /// directory entry is lost and its re-attach is held, so every push is refused exactly like a push to a
 /// gone process (#2756, #2938, #8891). The router asks, that process answers that it hosts the address,
-/// and nothing is dropped. The same answer makes it claim its address again: once the hold is released
-/// the pushes arrive, with no membership change.
+/// and nothing is dropped. Once it can attach again, the pushes arrive. (That the ANSWER makes it attach
+/// is <see cref="ALostEntryIsRestoredByTheQuestionTest"/>: here a refused reply does it as well.)
 /// </summary>
 public class ALiveUnreachableProcessKeepsItsSubscriptionsTest(ALiveUnreachableProcessKeepsItsSubscriptionsTest.Cluster mesh)
     : IClassFixture<ALiveUnreachableProcessKeepsItsSubscriptionsTest.Cluster>
@@ -254,7 +257,7 @@ public class ALiveUnreachableProcessKeepsItsSubscriptionsTest(ALiveUnreachablePr
 
         await held.Stream.Where(n => n.Name?.StartsWith('w') == true)
             .Should().Within(TestTimeouts.Convergence)
-            .Emit("the answer also made the process claim its address again, so the pushes arrive", ct);
+            .Emit("the process attaches again and the pushes reach the same subscription", ct);
         workspace.ClientSubscriptionsEvicted.Should().Be(0,
             "a live process that is only unreachable must never lose its subscriptions (#2756)");
         (await verdicts.TakeUntil(Observable.Timer(TimeSpan.FromMilliseconds(100))).ToList().Await(ct))
@@ -262,6 +265,55 @@ public class ALiveUnreachableProcessKeepsItsSubscriptionsTest(ALiveUnreachablePr
     }
 
     /// <summary>Its own cluster: the case strands a claim.</summary>
+    public class Cluster : FaultInjectionCluster
+    {
+        /// <inheritdoc />
+        protected override Type SiloConfiguratorType => typeof(QuickAuditConfigurator);
+    }
+}
+
+/// <summary>
+/// <b>#10443: the question restores a lost entry that only PUSHES run into.</b> A refused reply makes the
+/// hub that waits for it claim its address again (#8891). Nobody waits for a push, so an entry that only
+/// pushes missed stayed lost until the next membership change. The process that answers "I host it" now
+/// claims it.
+/// </summary>
+public class ALostEntryIsRestoredByTheQuestionTest(ALostEntryIsRestoredByTheQuestionTest.Cluster mesh)
+    : IClassFixture<ALostEntryIsRestoredByTheQuestionTest.Cluster>
+{
+    [Fact(Timeout = 120_000)]
+    public async Task PushesToALiveHubWhoseEntryIsLost_ArriveAgain_WithNoMembershipChange()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var target = new Address(OrleansTestMeshExtensions.SiloHostedStreamRoutedType, $"pushed-{Guid.NewGuid():N}");
+        var sender = new Address(OrleansTestMeshExtensions.SiloHostedStreamRoutedType, $"pusher-{Guid.NewGuid():N}");
+        var arrived = new Subject<IMessageDelivery>();
+        var routing = GoneProcessCase.HolderRouting(mesh);
+        using var registration = routing.RegisterStream(target, (d, _) =>
+        {
+            arrived.OnNext(d);
+            return Observable.Return(d.Processed());
+        });
+        await (routing.PodHubClaimSettled(target) ?? Observable.Return(System.Reactive.Unit.Default))
+            .Take(1).Should().Within(TestTimeouts.Convergence).Emit("the hub's claim lands", ct);
+
+        var entry = GoneProcessCase.LoseTheEntryOf(mesh, target.ToString());
+        entry.Release();
+        var pusher = mesh.Hub(GoneProcessCase.Owner).ServiceProvider.GetRequiredService<IRoutingService>();
+        using var pushing = Observable.Interval(TimeSpan.FromMilliseconds(250))
+            .Select(_ => pusher.DeliverMessage(new MessageDelivery<PingRequest>(
+                    new PingRequest(), new PostOptions(sender).WithTarget(target),
+                    System.Text.Json.JsonSerializerOptions.Default).Package())
+                .Catch<IMessageDelivery, Exception>(_ => Observable.Empty<IMessageDelivery>()))
+            .Concat()
+            .Subscribe();
+
+        await arrived.Take(1).Should().Within(TimeSpan.FromSeconds(30))
+            .Emit("the hub's process said it hosts the address, so it must have claimed it again", ct);
+        entry.Refused.Should().BeGreaterThan(0, "or the entry was never missed");
+    }
+
+    /// <summary>Its own cluster: the case loses an entry.</summary>
     public class Cluster : FaultInjectionCluster
     {
         /// <inheritdoc />
