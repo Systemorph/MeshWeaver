@@ -4455,7 +4455,7 @@ public static class MeshExtensions
             .Defer(() =>
             {
                 sealLease?.MarkAsked();
-                return issuingHub.Observe(ask, o => ValidateDeleteOptions(o, path, callerAccessContext));
+                return issuingHub.Observe(ask, o => ReaskedDeleteLegOptions(o, path, callerAccessContext));
             })
             .Take(1);
 
@@ -6946,10 +6946,11 @@ public static class MeshExtensions
                                     Path = path, Recursive = false, CascadeRootPath = rootPath,
                                     ExpectedVersion = null,
                                 },
-                                o => callerAccessContext is null
-                                    ? o.WithTarget(new Address(path))
-                                    : o.WithTarget(new Address(path)).WithAccessContext(callerAccessContext))
-                            .Take(1),
+                                o => ReaskedDeleteLegOptions(o, path, callerAccessContext))
+                            .Take(1)
+                            .Catch<IMessageDelivery<DeleteNodeResponse>, Exception>(ex =>
+                                AsRecyclingWhenStillStored<IMessageDelivery<DeleteNodeResponse>>(
+                                    ex, storage, path, absenceProbeBudget, logger)),
                         path, "commit", logger)
                     .SelectMany(delivery =>
                     {
@@ -7280,12 +7281,13 @@ public static class MeshExtensions
     }
 
     /// <summary>
-    /// The post options of a <see cref="ValidateDeleteRequest"/> leg: targeted at <paramref name="path"/>
-    /// and stamped <see cref="PostOptions.ReasksOnShutdown"/>, because both producers re-ask a
-    /// <c>ShuttingDown</c> answer on the address's next activation, so the discard is teardown-normal
-    /// (#8645).
+    /// The post options of a delete leg sent to a node's own hub: a <see cref="ValidateDeleteRequest"/>
+    /// (#8645) or the commit's <see cref="DeleteNodeRequest"/> to a descendant (#10432). Targeted at
+    /// <paramref name="path"/> and stamped <see cref="PostOptions.ReasksOnShutdown"/>, because every
+    /// producer runs inside <see cref="RideOutRecyclingLeaf{T}"/>, which re-asks a <c>ShuttingDown</c>
+    /// answer on the address's next activation. So the discard is teardown-normal.
     /// </summary>
-    internal static PostOptions ValidateDeleteOptions(PostOptions o, string path, AccessContext? callerAccessContext)
+    internal static PostOptions ReaskedDeleteLegOptions(PostOptions o, string path, AccessContext? callerAccessContext)
     {
         o = o.WithTarget(new Address(path)).ReaskingOnShutdown();
         return callerAccessContext is null ? o : o.WithAccessContext(callerAccessContext);
@@ -7340,6 +7342,27 @@ public static class MeshExtensions
                 : Observable.Timer(MeshNodeStreamExtensions.RecyclingReProbePace)
                     .SelectMany(_ => RideOutRecyclingLeaf(ask, path, stage, logger, onRecycling, reAsks + 1));
         });
+
+    /// <summary>
+    /// Reads "the node was deleted" from a leaf of a running commit as what it is while the leaf's row is
+    /// still stored: an activation that went down, to be asked again (#10432).
+    ///
+    /// <para>The commit marks every path as deleted BEFORE its fan-out (see <c>RunDeletePass</c>), so a
+    /// leaf hub torn down with the request still parked answers <see cref="DeletedAddressNack"/>, the
+    /// final form, instead of <see cref="ErrorType.ShuttingDown"/>. The mark is this delete's own; the row
+    /// decides. Any other fault, and a row that is gone, keep the original answer. A store that cannot
+    /// say counts as "not gone", so the leaf is asked again within the commit's own bound.</para>
+    /// </summary>
+    private static IObservable<T> AsRecyclingWhenStillStored<T>(
+        Exception fault, IStorageAdapter storage, string path, TimeSpan probeBudget, ILogger logger)
+    {
+        if (fault is not DeliveryFailureException { Failure: { ErrorType: ErrorType.NotFound } failure }
+            || !string.Equals(failure.Message, DeletedAddressNack.Message(path), StringComparison.OrdinalIgnoreCase))
+            return Observable.Throw<T>(fault);
+        return ConfirmDescendantGone(storage, path, probeBudget, logger)
+            .SelectMany(gone => Observable.Throw<T>(
+                gone ? fault : new HubDisposingException(new Address(path), nameof(DeleteNodeRequest), fault)));
+    }
 
     /// <summary>
     /// Whether a leg's fault is the transient "this LEAF's activation is going away" answer — typed
@@ -7479,7 +7502,7 @@ public static class MeshExtensions
                 // owner's [RequiresPermission(Delete)] gate denies. The original
                 // request's AccessContext carries the caller's full identity + roles,
                 // captured at handler entry where AsyncLocal was correct.
-                .Observe(new ValidateDeleteRequest(p, rootPath), o => ValidateDeleteOptions(o, p, callerAccessContext)))
+                .Observe(new ValidateDeleteRequest(p, rootPath), o => ReaskedDeleteLegOptions(o, p, callerAccessContext)))
             .Take(1);
 
         var perPath = descendants.Select(p =>

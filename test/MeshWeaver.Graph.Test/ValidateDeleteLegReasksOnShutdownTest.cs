@@ -16,7 +16,7 @@ public class ValidateDeleteLegReasksOnShutdownTest
     [Fact]
     public void TheLegIsStampedAndTargetedAtTheLeaf()
     {
-        var o = MeshExtensions.ValidateDeleteOptions(new PostOptions(new Address("portal", "nodeops")).WithTarget(new Address("portal", "nodeops")), "A/B/C", null);
+        var o = MeshExtensions.ReaskedDeleteLegOptions(new PostOptions(new Address("portal", "nodeops")).WithTarget(new Address("portal", "nodeops")), "A/B/C", null);
 
         o.Properties.ContainsKey(PostOptions.ReasksOnShutdown).Should().BeTrue(
             "the producer re-asks on ShuttingDown, so the discard has no stranded waiter");
