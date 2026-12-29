@@ -69,6 +69,9 @@ public sealed class ContentTypeOnDemandRegistration : IDisposable
     // Replaced as a whole when the feed declares a gap; every use works on the instance it read.
     private volatile PromiseCache<string, ContentTypeRegistrationOutcome> attempts = NewAttempts();
 
+    // Attempts of EnsurePublishedBuild in flight; each is released with its outcome.
+    private readonly PromiseCache<string, ContentTypeRegistrationOutcome> refreshes = NewAttempts();
+
     /// <summary>Creates the service and listens for changes to the records its answers were read from.</summary>
     /// <param name="logger">Where each attempt's one line goes.</param>
     /// <param name="invalidations">
@@ -127,7 +130,35 @@ public sealed class ContentTypeOnDemandRegistration : IDisposable
         });
     }
 
-    private IObservable<ContentTypeRegistrationOutcome> Attempt(IMessageHub mesh, string path)
+    /// <summary>
+    /// Registers the build of <paramref name="nodeTypePath"/>'s content type that its record publishes
+    /// NOW, replacing an older one this process still holds (MeshWeaver#10438).
+    ///
+    /// <para>A release does not reach the registry by itself: only an instance activating here on the
+    /// new build registers it, and <see cref="EnsureRegistered"/> is satisfied by any build it finds.
+    /// So a process where no instance has activated since the release keeps answering with the older
+    /// record. A caller that must know the CURRENT members (a repository import, which refuses a
+    /// member the type lacks) asks here.</para>
+    ///
+    /// <para>The same route and the same limits as <see cref="EnsureRegistered"/>: no compile, no
+    /// record write, one outcome, no error. Concurrent callers share one attempt; its answer is not
+    /// kept, because an older build may be registered again.</para>
+    /// </summary>
+    /// <param name="mesh">The mesh hub whose registry, store and compilation service are used.</param>
+    /// <param name="nodeTypePath">The NodeType whose published content type is wanted.</param>
+    /// <returns><see cref="ContentTypeRegistrationStatus.Registered"/> when the registry's answer was
+    /// replaced; <see cref="ContentTypeRegistrationStatus.AlreadyRegistered"/> when it was current.</returns>
+    public IObservable<ContentTypeRegistrationOutcome> EnsurePublishedBuild(IMessageHub mesh, string nodeTypePath) =>
+        Observable.Defer(() =>
+        {
+            var attempt = refreshes.GetOrAdd(nodeTypePath, path => Attempt(mesh, path, replaceOlderBuild: true)
+                .Replay(1)
+                .AutoConnectOwnedBy(mesh, nameof(ContentTypeOnDemandRegistration)));
+            return attempt.Do(_ => refreshes.Release(nodeTypePath, attempt));
+        });
+
+    private IObservable<ContentTypeRegistrationOutcome> Attempt(
+        IMessageHub mesh, string path, bool replaceOlderBuild = false)
     {
         // 🚨 The record is read from the STORE — the authority — never from a query (eventually
         // consistent: a stale or incomplete snapshot would be cached here as a NotBaked verdict until
@@ -150,7 +181,7 @@ public sealed class ContentTypeOnDemandRegistration : IDisposable
                 : DynamicContentTypeRegistrar.RegisterType(
                     mesh,
                     DynamicTypePreWarmer.DynamicTypesOf(record is null ? [] : [record], mesh.JsonSerializerOptions, logger),
-                    path, logger))
+                    path, logger, replaceOlderBuild))
             .Take(1)
             .DefaultIfEmpty(new ContentTypeRegistrationOutcome(
                 path, ContentTypeRegistrationStatus.Faulted, "the NodeType record read completed without an answer"))

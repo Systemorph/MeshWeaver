@@ -1604,11 +1604,18 @@ public sealed class GitHubSyncService
         var contentSyncs = ContentAssetMapper.ToContentSyncs(
             spaceId, classified.Where(c => c.Asset is not null).Select(c => c.Asset!));
 
-        return classified
-            .Where(c => c.Asset is null)
-            .Select(c => ParseFile(c.File, spaceId, readmePolicy.IsDeclaredNode))
+        var nodeFiles = classified.Where(c => c.Asset is null).Select(c => c.File).ToArray();
+        var parse = Observable.Defer(() => nodeFiles
+            .Select(file => ParseFile(file, spaceId, readmePolicy.IsDeclaredNode)
+                .Select(parsed => (parsed.Node, parsed.IsRoot, parsed.Problem, File: file)))
             .MergeBounded(8)
-            .ToList()
+            .ToList());
+
+        return parse
+            // A refusal may rest on a build of the content type this process has not caught up with:
+            // read the files once more when a newer one could be registered (#10438).
+            .SelectMany(list => RegisterPublishedTypesOf([.. list.Where(x => x.Problem is not null).Select(x => x.File)])
+                .SelectMany(replaced => replaced ? parse : Observable.Return(list)))
             .Select(list =>
             {
                 // 🚨 ONE write for every parse problem, not one per failing file. Each progress call
@@ -1634,6 +1641,53 @@ public sealed class GitHubSyncService
                 var children = parsedNodes.Where(x => !x.IsRoot).Select(x => x.Node!).ToList();
                 return (root, (IReadOnlyList<MeshNode>)children, contentSyncs);
             });
+    }
+
+    /// <summary>
+    /// Registers the PUBLISHED build of every content type the refused files name, where this process
+    /// still holds an older one, and answers whether any was replaced. An older build does not know
+    /// the members a newer one added, so without this the outcome of an import depended on whether an
+    /// instance of the type happened to be active on the process that ran it (#10438).
+    /// </summary>
+    private IObservable<bool> RegisterPublishedTypesOf(IReadOnlyCollection<RepoFile> refused)
+    {
+        var registration = hub.ServiceProvider.GetService<ContentTypeOnDemandRegistration>();
+        if (registration is null || refused.Count == 0)
+            return Observable.Return(false);
+        return refused
+            .Select(file => DeclaredNodeType(file.Content))
+            .OfType<string>()
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(nodeType => registration.EnsurePublishedBuild(hub, nodeType))
+            .Concat()
+            .ToList()
+            .Select(outcomes => outcomes.Any(o => o.Status is ContentTypeRegistrationStatus.Registered));
+    }
+
+    /// <summary>The <c>nodeType</c> a JSON node file declares, or null. Only JSON files carry content
+    /// that is read against its type; every other format is refused for reasons no build changes.</summary>
+    private static string? DeclaredNodeType(string content)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(content, new JsonDocumentOptions
+            {
+                AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip,
+            });
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+                return null;
+            foreach (var member in document.RootElement.EnumerateObject())
+                if (string.Equals(member.Name, nameof(MeshNode.NodeType), StringComparison.OrdinalIgnoreCase)
+                    && member.Value.ValueKind == JsonValueKind.String
+                    && member.Value.GetString() is { Length: > 0 } nodeType)
+                    return nodeType;
+            return null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
