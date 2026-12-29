@@ -46,7 +46,8 @@ public class AFailedOwnSaveSurvivesARecycleTest(ITestOutputHelper output) : Mono
     /// so the per-node hub's own save is the call that faults.</remarks>
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
         => base.ConfigureMesh(builder).AddFaultInjectingStorageOverTheChain()
-            .ConfigureServices(services => services.AddSingleton<ILoggerProvider>(closingLines));
+            .ConfigureServices(services => services.AddSingleton<ILoggerProvider>(closingLines)
+                .AddLogging(logging => logging.AddFilter("MeshWeaver.Graph.SaveMeshNodeHandler", LogLevel.Debug)));
 
     private readonly ClosingLines closingLines = new();
 
@@ -203,20 +204,141 @@ public class AFailedOwnSaveSurvivesARecycleTest(ITestOutputHelper output) : Mono
         writes.Should().BeGreaterThan(1, "the closing hub's own attempt met the closed lane");
     }
 
+    /// <summary>
+    /// 🚨 #9684, control 2026-12-28 12:42Z: a remote update is stored by its own write, so the hub's second save
+    /// of the same state is dropped. Minutes later the replica stops, the lanes are closed, and the closing hub
+    /// wrote that state again and reported it as NOT SAVED although the store had held it all along.
+    /// </summary>
+    [Fact(Timeout = 240000)]
+    public async Task AStateTheStoreTookLongBeforeTheStop_IsNeitherWrittenAgainNorCalledALoss()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (path, hub) = await LivePage(ct);
+
+        await Mesh.GetWorkspace().GetMeshNodeStream(path)
+            .Update(n => n with { Content = new MarkdownContent { Content = "v2" } })
+            .Take(1).Should().Within(60.Seconds()).Emit("a remote update, answered once it is stored", cancellationToken: ct);
+        await DurableRowCarries(path, "v2", "the update's own write stored it");
+        await closingLines.Skipped(path).Should().Within(60.Seconds())
+            .Match(_ => true, "the hub's second save of the stored state is dropped", ct);
+
+        // Time passes: the registry forgets a stored version after 30 s.
+        Mesh.ServiceProvider.GetRequiredService<PostCommitFlushRegistry>().Forget(path);
+        var refused = 0;
+        using var closedLane = Injector.FailOperations(path, StorageLegs.Write, _ =>
+        {
+            Interlocked.Increment(ref refused);
+            return new ObjectDisposedException("write lane");
+        });
+        hub.Dispose();
+        await ((MessageHub)hub).DisposeActionsSettled.Should().Within(60.Seconds())
+            .Emit("the closing hub's last flush has ended", cancellationToken: ct);
+
+        refused.Should().Be(0, "the store already holds this state, so there is nothing left to write");
+        closingLines.Seen(path).Should().BeEmpty("nothing was lost");
+    }
+
+    /// <summary>The counterpart: a state the store never took is still written, and still named when it is lost.</summary>
+    [Fact(Timeout = 240000)]
+    public async Task AStateNewerThanTheStoredOne_IsStillCalledALossWhenTheLaneIsClosed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (path, hub) = await LivePage(ct);
+        await Mesh.GetWorkspace().GetMeshNodeStream(path)
+            .Update(n => n with { Content = new MarkdownContent { Content = "v2" } })
+            .Take(1).Should().Within(60.Seconds()).Emit("a remote update, answered once it is stored", cancellationToken: ct);
+        await closingLines.Skipped(path).Should().Within(60.Seconds())
+            .Match(_ => true, "the hub's second save of the stored state is dropped", ct);
+
+        using var closedLane = Injector.FailOperations(path, StorageLegs.Write,
+            _ => new ObjectDisposedException("write lane"));
+        await hub.GetWorkspace().GetMeshNodeStream()
+            .Update(n => n with { Content = new MarkdownContent { Content = "v3" } })
+            .Take(1).Should().Within(60.Seconds()).Emit("the owner commits a newer state", cancellationToken: ct);
+        hub.Dispose();
+
+        await closingLines.Of(path).Should().Within(60.Seconds()).Match(
+            line => line.Contains("NOT SAVED"), "the store never took v3", ct);
+    }
+
+    /// <summary>
+    /// 🚨 #9684: a hub can stay open longer than a stopping replica waits, because a hosted hub holds it, while
+    /// no write is running or queued. A state that commits in that time must not wait for the last flush, which
+    /// then meets a closed write lane: it is stored at once, while the hub is still held open.
+    /// </summary>
+    [Fact(Timeout = 240000)]
+    public async Task AStateCommittedWhileAHostedHubHoldsTheCloseOpen_IsStoredBeforeTheHubHasClosed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (path, hub) = await LivePage(ct);
+        var workspace = hub.GetWorkspace();
+        var store = workspace.DataContext.GetDataSourceForType(typeof(MeshNode))!.GetStreamForPartition(null)!;
+        var ownNode = workspace.GetStream(new MeshNodeReference())!;
+        // The handlers spin on a flag with a budget, so an assertion that throws first cannot strand their threads.
+        int releaseStore = 0, releaseHosted = 0, held = 0;
+        try
+        {
+            var hosted = hub.GetHostedHub(new Address("held", "1"), c => c.WithHandler<Hold>((_, request) =>
+            {
+                Interlocked.Increment(ref held);
+                SpinWait.SpinUntil(() => Volatile.Read(ref releaseHosted) == 1, HeldAtMost);
+                return request.Processed();
+            }))!;
+            hosted.Post(new Hold(), o => o.WithTarget(hosted.Address));
+            Func<EntityStore?, ChangeItem<EntityStore>?> busy = _ =>
+            {
+                Interlocked.Increment(ref held);
+                SpinWait.SpinUntil(() => Volatile.Read(ref releaseStore) == 1, HeldAtMost);
+                return null;
+            };
+            store.Update(busy, _ => { });
+            await Observable.Interval(TimeSpan.FromMilliseconds(20)).Where(_ => Volatile.Read(ref held) == 2)
+                .Should().Within(60.Seconds()).Emit("both hubs are busy", cancellationToken: ct);
+
+            // Queued behind the running write, so it commits only once that one is released.
+            using var update = workspace.GetMeshNodeStream()
+                .Update(n => n with { Content = new MarkdownContent { Content = "v2" } })
+                .Subscribe(_ => { }, _ => { });
+            hub.Dispose();
+            await ownNode.Hub.DisposalCompleted.Should().Within(60.Seconds())
+                .Emit("the own-node stream is gone", cancellationToken: ct);
+            Volatile.Write(ref releaseStore, 1);
+
+            await DurableRowCarries(path, "v2", "the state is stored while the hub is still closing");
+            hub.RunLevel.Should().Be(MessageHubRunLevel.DisposeHostedHubs, "the hosted hub still holds the close open");
+        }
+        finally
+        {
+            Volatile.Write(ref releaseStore, 1);
+            Volatile.Write(ref releaseHosted, 1);
+        }
+    }
+
+    private static readonly TimeSpan HeldAtMost = TimeSpan.FromMinutes(3);
+
+    private sealed record Hold;
+
     private sealed class ClosingLines : ILoggerProvider, ILogger
     {
         private readonly ReplaySubject<string> lines = new();
+        private System.Collections.Immutable.ImmutableList<string> seen = [];
         public IObservable<string> Of(string path) => lines.Where(l => l.Contains($"the closing hub of {path} "));
-        public ILogger CreateLogger(string categoryName) => this;
+        public IObservable<string> Skipped(string path) => lines.Where(l => l.Contains($"[SaveMeshNode] skip {path} "));
+        public IEnumerable<string> Seen(string path) => seen.Where(l => l.Contains($"the closing hub of {path} "));
+        public ILogger CreateLogger(string categoryName)
+            => categoryName == "MeshWeaver.Graph.SaveMeshNodeHandler" ? this : Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+        public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
             var line = formatter(state, exception);
-            if (line.Contains("the closing hub of "))
+            if (line.Contains("the closing hub of ") || line.Contains("[SaveMeshNode] skip "))
                 lock (lines)
+                {
+                    seen = seen.Add(line);
                     lines.OnNext(line);
+                }
         }
         public void Dispose() { }
     }
@@ -377,5 +499,50 @@ public class SupersededOwnWritesAreSkippedTest
         inFlight.OnCompleted();
 
         probe.Started.Should().Equal(["hold", "flush", "v7"], "the flush is never supersedable");
+    }
+}
+
+/// <summary>
+/// #9684: only the store's own answer proves that a state is stored. The high-water mark is raised by a claim
+/// before its write has landed, so it must never be what declares a state saved.
+/// </summary>
+public class OnlyTheStoresAnswerProvesAStateStoredTest
+{
+    private readonly PostCommitFlushRegistry registry = new();
+
+    [Fact]
+    public void AClaim_RaisesTheMark_AndProvesNothing()
+    {
+        registry.Claim("a/b", 7);
+
+        registry.HighWater("a/b").Should().Be(7);
+        registry.IsStored("a/b", 7).Should().BeFalse("its write is still running");
+
+        registry.Release("a/b", 7);
+        registry.IsStored("a/b", 7).Should().BeFalse("its write stored nothing");
+    }
+
+    [Fact]
+    public void AnOlderWriteThatLandsUnderANewerClaim_ProvesOnlyItself()
+    {
+        registry.Record("a/b", 5);
+        registry.Claim("a/b", 7);
+        registry.IsStored("a/b", 5).Should().BeTrue("a claim does not take back what was stored");
+
+        registry.Record("a/b", 6);
+
+        registry.HighWater("a/b").Should().Be(7);
+        registry.IsStored("a/b", 6).Should().BeTrue();
+        registry.IsStored("a/b", 7).Should().BeFalse("the write of version 7 has not been answered");
+    }
+
+    [Fact]
+    public void AReadOfTheStore_IsProof_UntilTheNodeIsDeleted()
+    {
+        registry.RecordObservedDurable("a/b", 3);
+        registry.IsStored("A/B", 3).Should().BeTrue();
+
+        registry.Forget("a/b");
+        registry.IsStored("a/b", 3).Should().BeFalse();
     }
 }

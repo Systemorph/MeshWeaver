@@ -340,7 +340,7 @@ public sealed class SerialWriteLane : IDisposable
         // Subscribed after a drain began (mesh teardown): refused like any call a draining pool
         // will not admit; the writes queued BEFORE the drain still run (CloseForDrain).
         if (pending.Ticket > Interlocked.Read(ref _closedAfter))
-            return Refuse(observer, context, new OperationCanceledException(
+            return Refuse(observer, context, new WriteNotStartedException(
                 $"Write lane '{Name}' is draining; a write subscribed after the drain began does not run."));
 
         Interlocked.Increment(ref _admitted);

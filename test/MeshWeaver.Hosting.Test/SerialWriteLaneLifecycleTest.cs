@@ -285,7 +285,7 @@ public class SerialWriteLaneLifecycleTest
                 .Emit($"🚨 write {i}, queued before the drain, must FINISH — not be refused when the pool closes"))
                 .Should().Be(i == 0 ? 1 : i);
         (await Fault(late).Should().Within(Bound).Emit("a write subscribed after the drain began is refused, not run"))
-            .Should().BeOfType<OperationCanceledException>();
+            .Should().BeOfType<WriteNotStartedException>("the caller must see that nothing was written");
         foreach (var write in writes)
             write.Dispose();
     }
@@ -442,7 +442,7 @@ public class SerialWriteLaneLifecycleTest
             var outcome = new ReplaySubject<int>();
             writes.Add(late.Run(_ => Task.FromResult(1)).Subscribe(outcome));
             (await Fault(outcome).Should().Within(Bound).Emit("its writes are refused"))
-                .Should().BeOfType<OperationCanceledException>();
+                .Should().BeOfType<WriteNotStartedException>("the caller must see that nothing was written");
         }
         finally
         {

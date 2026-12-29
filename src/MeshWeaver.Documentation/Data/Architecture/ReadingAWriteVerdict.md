@@ -178,9 +178,25 @@ attempts are part of the flush, so a silo stop, which waits for the flush, waits
 limits. A write that meets a closed lane, or that a deletion refuses, is not attempted again. A state that
 is given up is an Error naming path and version: `the closing hub of … could not save version=N.` It ends
 in `NOT SAVED` when the store cannot hold the state, and in `NOT CONFIRMED` when any write of it was
-cancelled or timed out before the store answered: it may have committed first, so read the stored version before
-counting a loss. Pinned by `AStoreThatFailsTheClosingHubToo_IsAskedAgain_SoTheChangeIsKept` and
+cancelled, timed out or lost its connection before the store answered: it may have committed first, so read the
+stored version before counting a loss. A database driver wraps the last two in its own exception, and they count
+too. An answer from the server, a refused connection and a write that never started leave no doubt, and stay
+`NOT SAVED`. A search for losses must look for BOTH texts. Pinned by `AStoreThatFailsTheClosingHubToo_IsAskedAgain_SoTheChangeIsKept` and
 `AClosingHubsSaveIsAttemptedAgainTest`.
+
+**A state the store already holds is not written again, and never called lost (#9684).** A remote update is
+stored by its own write, so the hub drops its second save of the same state. It used to drop it without telling
+its tracker, and `PostCommitFlushRegistry` forgets a stored version after 30 s. A hub that closed later then
+wrote the state once more, and when a stopping replica had already closed the write lane the line said
+`NOT SAVED` about a version stored minutes earlier. The dropped save now counts as persisted, but only when the
+store itself answered for that version (`PostCommitFlushRegistry.IsStored`): a claim, whose write may still
+fail, is no proof. Pinned by `AStateTheStoreTookLongBeforeTheStop_IsNeitherWrittenAgainNorCalledALoss`, with
+`AStateNewerThanTheStoredOne_IsStillCalledALossWhenTheLaneIsClosed` as the counterpart.
+
+A hub can also stay open longer than the replica waits while no write is running or queued, for example because a
+hosted hub holds it. A state that commits in that time is stored at once and does not wait for the last flush
+(`AStateCommittedWhileAHostedHubHoldsTheCloseOpen_IsStoredBeforeTheHubHasClosed`). What remains is a state that
+commits after the lanes have closed: nothing can store it, and `NOT SAVED` is then true.
 
 **A refusal by an in-flight deletion is not a store fault, and is logged at Information.** When the
 write fails with `SubtreeDeletionInFlightException`, the node or a subtree containing it is being
