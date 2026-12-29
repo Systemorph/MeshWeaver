@@ -67,14 +67,39 @@ public static class PackagePlatformFloorGate
 
     /// <summary>
     /// The sentence an install record carries while an update is held (pure). It names the held
-    /// version, the floor and the running platform, so it changes exactly when the held STATE
-    /// does — which is what makes it the de-duplication key of the blocking ticket.
+    /// version and the floor, and nothing about the process that writes it.
+    ///
+    /// <para>🚨 <b>Never the running platform</b> (MeshWeaver#10317). One record is shared by every
+    /// process of an instance, and while the instance rolls they run different platforms: each read the
+    /// other's "running X" as a changed hold, wrote its own sentence over it and sent the blocking
+    /// ticket again, for as long as the roll lasted. The running platform is in the ticket
+    /// (<see cref="PackageHoldTicket.Running"/>) and in the log.</para>
     /// </summary>
     /// <param name="candidate">The held candidate.</param>
     /// <param name="verdict">Its <see cref="PlatformFloorKind.Held"/> verdict.</param>
     public static string HeldSentence(PackageManifest candidate, PlatformFloorVerdict verdict) =>
-        $"held: {VersionOf(candidate)} {FloorHoldMarker} {verdict.Floor}, running {verdict.Running} — "
-        + "updates when the platform rolls";
+        $"held: {VersionOf(candidate)} {FloorHoldMarker} {verdict.Floor}, updates when the platform rolls to it";
+
+    /// <summary>
+    /// Whether two notes state the SAME floor hold — the same version held for the same floor (pure).
+    /// Notes written before MeshWeaver#10317 also name a running platform after the floor; that part is
+    /// not the held state, so such a note equals today's sentence for the same version and floor.
+    /// </summary>
+    /// <param name="heldUpdate">The record's hold sentence, or null.</param>
+    /// <param name="sentence">The current <see cref="HeldSentence"/>.</param>
+    internal static bool StatesTheSameHold(string? heldUpdate, string sentence) =>
+        string.Equals(heldUpdate, sentence, StringComparison.Ordinal)
+        || (HeldStateOf(heldUpdate) is { } state
+            && string.Equals(state, HeldStateOf(sentence), StringComparison.Ordinal));
+
+    /// <summary>"held: {version} needs platform ≥ {floor}" — the note up to the comma after the floor.</summary>
+    private static string? HeldStateOf(string? heldUpdate)
+    {
+        if (heldUpdate is null || !IsFloorHold(heldUpdate))
+            return null;
+        var end = heldUpdate.IndexOf(',', heldUpdate.IndexOf(FloorHoldMarker, StringComparison.Ordinal));
+        return end < 0 ? null : heldUpdate[..end];
+    }
 
     /// <summary>
     /// Whether <paramref name="heldUpdate"/> is a FLOOR hold (<see cref="HeldSentence"/>) — the only hold
@@ -246,15 +271,16 @@ public static class PackagePlatformFloorGate
     private static readonly TimeSpan LoadedModuleReadBudget = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// Whether this reconcile sends the blocking ticket (pure): when the held state changed (a new
-    /// sentence), when the last attempt was not accepted, or when the last accepted ticket is older
-    /// than <see cref="RedispatchInterval"/>. Never once per tick.
+    /// Whether this reconcile sends the blocking ticket (pure): when another version is held or
+    /// another floor holds it (<see cref="StatesTheSameHold"/>), when the last attempt was not accepted,
+    /// or when the last accepted ticket is older than <see cref="RedispatchInterval"/>. Never once per
+    /// tick, and never because a process on another platform reads the same hold.
     /// </summary>
     /// <param name="record">The install record as read.</param>
     /// <param name="sentence">The current <see cref="HeldSentence"/>.</param>
     /// <param name="now">Now.</param>
     public static bool ShouldDispatch(PackageManifest record, string sentence, DateTimeOffset now) =>
-        !string.Equals(record.HeldUpdate, sentence, StringComparison.Ordinal)
+        !StatesTheSameHold(record.HeldUpdate, sentence)
         || record.HeldUpdateDispatchedAt is not { } at
         || now - at >= RedispatchInterval;
 
@@ -312,12 +338,12 @@ public static class PackagePlatformFloorGate
             return Observable.Return(Unit.Default);
         }
 
-        var stateChanged = !string.Equals(record.HeldUpdate, sentence, StringComparison.Ordinal);
+        var stateChanged = !StatesTheSameHold(record.HeldUpdate, sentence);
         if (stateChanged)
             logger?.LogWarning(
-                "Package {Id}: update {Held} — installed {Installed} keeps running (policy "
-                + "package-min-mesh-version).",
-                candidate.Id, sentence, installed);
+                "Package {Id}: update {Held}; this process runs platform {Running} — installed "
+                + "{Installed} keeps running (policy package-min-mesh-version).",
+                candidate.Id, sentence, verdict.Running, installed);
 
         var dispatch = hub.ServiceProvider.GetService<IPackageHoldDispatch>();
         var sent = dispatch is null
@@ -352,9 +378,11 @@ public static class PackagePlatformFloorGate
                     // RunAsSystem, never Observable.Using (#1790): the install-records partition is
                     // System-owned, and Rx would otherwise leave the subscribing thread latched.
                     : accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
-                            // Re-checked on the owner's current value: another pass may have stated a hold for a
-                            // newer version since this one read the record.
+                            // Re-checked on the owner's current value: since this pass read the record, another
+                            // pass may have stated a hold for a newer version, or another process this very hold
+                            // with a ticket that was accepted.
                             .Update<PackageManifest>(current => PackageHoldAuthority.AnotherPassHolds(current, candidate, heldFrom)
+                                                                || !ShouldDispatch(current, sentence, now)
                                 ? current
                                 : current with
                                 {
