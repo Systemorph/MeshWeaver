@@ -794,8 +794,8 @@ public static class GitHubActivityExtensions
 
     /// <summary>
     /// Whether an import attempt changed NOTHING and found nothing a person must read: no node
-    /// written or pruned, no write request issued, no failure, no preserved or refused node, no held
-    /// NodeType, no declined module. The fingerprint short-circuit (<c>Skipped</c>) and a module tree
+    /// written or pruned, no write request issued, no failure, no preserved or refused node, no changed
+    /// content file, no NodeType held for the first time, no declined module. The fingerprint short-circuit (<c>Skipped</c>) and a module tree
     /// whose every module is unchanged are the usual shapes. Pure.
     /// </summary>
     /// <param name="result">The import's result.</param>
@@ -806,11 +806,10 @@ public static class GitHubActivityExtensions
            && result.WriteRequests == 0
            && result.Failed == 0
            && result.FailedPaths.IsEmpty
-           && result.Preserved == 0
            && result.BlockedCreatePaths.IsEmpty
            && result.RefusedContent.IsEmpty
            && !result.PruneRefused
-           && result.HeldNodeTypePaths.IsEmpty
+           && result.FoundNothingNew
            && result.BundleHeldNodeTypePaths.IsEmpty
            && result.DeclinedModules.IsEmpty
            && result.UnmetRequirementModules.IsEmpty
