@@ -72,6 +72,18 @@ Controls.Text("#2563eb").WithLabel("Accent").WithColorPicker()
 
 ---
 
+# Theme Switch
+
+`AppearanceControl` lets the visitor choose how the site looks. On its own it is the whole settings panel (light, dark or system, accent colour, text direction). For a page header, `WithToggleOnly()` draws a single icon button:
+
+```csharp
+new AppearanceControl().WithToggleOnly()
+```
+
+The button shows a sun while the page is dark and a moon while it is light, and one click shows the opposite of what is on screen, also for a visitor who follows the system setting. The choice is kept in the visitor's browser and shared with every other theme switch of the site, so the area holds no state for it.
+
+---
+
 # Date and Time
 
 `DateTimeControl` renders a date picker bound to a `DateTime` value. The `Editor` macro selects it
