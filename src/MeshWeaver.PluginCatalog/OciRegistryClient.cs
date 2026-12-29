@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -215,6 +216,13 @@ public sealed class OciRegistryClient
                ?? SharedHttp;
     }
 
+    /// <summary>
+    /// How long a response body may send NOTHING before the read fails. Every byte that arrives restarts it,
+    /// so a slow transfer that is still moving finishes, however long it takes
+    /// (<c>Doc/Architecture/BundleTransferBudget</c>). A test sets it low.
+    /// </summary>
+    internal TimeSpan SilenceLimit { get; init; } = PluginBundleClient.TransferStallBudget;
+
     /// <summary>The host this client talks to, as given.</summary>
     public string Registry => registry;
 
@@ -321,7 +329,8 @@ public sealed class OciRegistryClient
             // registry answers 404 NAME_UNKNOWN for an unknown repository — the fleet registry also
             // uses it to conceal a refused /v2 read. Only MANIFEST_UNKNOWN is an established
             // absence; every other 404 (no body, another code) stays a plain refusal.
-            var codes = ErrorCodesOf(await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false));
+            var codes = ErrorCodesOf(await ReadBodyAsync(
+                response.Content, $"The refusal of manifest {reference} in {repository}", ct).ConfigureAwait(false));
             if (codes.Contains(ManifestUnknownCode))
                 throw new RegistryManifestUnknownException(
                     $"{registry} has no manifest {reference} in {repository} (MANIFEST_UNKNOWN) — the "
@@ -338,7 +347,7 @@ public sealed class OciRegistryClient
 
         var bytes = maxBytes is { } bound
             ? await ReadBoundedAsync(response.Content, bound, $"the manifest {reference} in {repository}", ct).ConfigureAwait(false)
-            : await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+            : await ReadBodyAsync(response.Content, $"The manifest {reference} in {repository}", ct).ConfigureAwait(false);
         var digest = OciDigest.Of(bytes);
 
         // 🚨 Verified against what was ASKED for first, and against what the registry STATES
@@ -356,14 +365,59 @@ public sealed class OciRegistryClient
 
     /// <summary>The body, copied into a <see cref="BoundedBuffer"/>: refused on a stated length
     /// over <paramref name="bound"/>, and otherwise the moment the bytes read exceed it.</summary>
-    private static async Task<byte[]> ReadBoundedAsync(HttpContent content, long bound, string what, CancellationToken ct)
+    private async Task<byte[]> ReadBoundedAsync(HttpContent content, long bound, string what, CancellationToken ct)
     {
         if (content.Headers.ContentLength is > 0 and var stated && stated > bound)
             throw new InvalidDataException($"{what} states {stated} byte(s), more than the {bound} accepted");
         using var buffer = new BoundedBuffer(bound, what);
-        await using (var body = await content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-            await body.CopyToAsync(buffer, ct).ConfigureAwait(false);
+        await ReceiveAsync(content, what, (chunk, token) => buffer.WriteAsync(chunk, token), ct).ConfigureAwait(false);
         return buffer.ToArray();
+    }
+
+    /// <summary>A whole body in memory, received under <see cref="SilenceLimit"/>.</summary>
+    private async Task<byte[]> ReadBodyAsync(HttpContent content, string what, CancellationToken ct)
+    {
+        using var buffer = new MemoryStream();
+        await ReceiveAsync(content, what, (chunk, token) => buffer.WriteAsync(chunk, token), ct).ConfigureAwait(false);
+        return buffer.ToArray();
+    }
+
+    /// <summary>
+    /// The ONE place a response body is read. Every request here returns at the headers, so the HTTP client's
+    /// timeout and the retry policy are over by now, and a registry that stops sending would hold the read for
+    /// ever (#10452). The limit is on silence: each chunk that arrives restarts it. It does not run while the
+    /// chunk is handed on, so a slow disk is never reported as a silent registry.
+    /// </summary>
+    /// <returns>The bytes received.</returns>
+    /// <exception cref="BundleTransferException">Nothing arrived for <see cref="SilenceLimit"/>.</exception>
+    private async Task<long> ReceiveAsync(
+        HttpContent content, string what, Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> take,
+        CancellationToken ct)
+    {
+        var started = Stopwatch.GetTimestamp();
+        long received = 0;
+        using var silence = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try
+        {
+            silence.CancelAfter(SilenceLimit);
+            await using var body = await content.ReadAsStreamAsync(silence.Token).ConfigureAwait(false);
+            var buffer = new byte[81920];
+            int read;
+            while ((read = await body.ReadAsync(buffer, silence.Token).ConfigureAwait(false)) > 0)
+            {
+                silence.CancelAfter(Timeout.InfiniteTimeSpan);
+                await take(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                received += read;
+                silence.CancelAfter(SilenceLimit);
+            }
+            return received;
+        }
+        catch (OperationCanceledException) when (silence.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            throw new BundleTransferException(
+                BundleTransferStage.StalledMidBody, what, registry, Stopwatch.GetElapsedTime(started),
+                received, content.Headers.ContentLength, (long)SilenceLimit.TotalSeconds);
+        }
     }
 
     private async Task<OciBlobReceipt> GetBlobAsync(
@@ -385,20 +439,16 @@ public sealed class OciRegistryClient
                 $"{registry} answered {(int)response.StatusCode} for blob {digest} in {repository}.",
                 null, response.StatusCode);
 
-        await using var source = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        long total = 0;
+        long total;
         var destination = openDestination();
         try
         {
-            var buffer = new byte[81920];
-            int read;
-            while ((read = await source.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            total = await ReceiveAsync(response.Content, $"The blob {digest} in {repository}", (chunk, token) =>
             {
-                hash.AppendData(buffer, 0, read);
-                await destination.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                total += read;
-            }
+                hash.AppendData(chunk.Span);
+                return destination.WriteAsync(chunk, token);
+            }, ct).ConfigureAwait(false);
             await destination.FlushAsync(ct).ConfigureAwait(false);
         }
         finally
@@ -521,7 +571,8 @@ public sealed class OciRegistryClient
         if (!anonymous)
             request.Headers.Authorization = new AuthenticationHeaderValue("Basic",
                 Convert.ToBase64String(Encoding.UTF8.GetBytes($"{username}:{key}")));
-        using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
+        using var response = await http
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (anonymous && response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             throw new RegistryRefusedException(
                 $"{realmUri.Host} refused an ANONYMOUS pull token for {repository} at its token endpoint "
@@ -537,7 +588,10 @@ public sealed class OciRegistryClient
                 $"{realmUri.Host} answered {(int)response.StatusCode} at its token endpoint.",
                 null, response.StatusCode);
 
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        // Parsed as a stream, which accepts the byte order mark a string read would have removed.
+        using var body = new MemoryStream(await ReadBodyAsync(
+            response.Content, $"The pull token for {repository}", ct).ConfigureAwait(false));
+        using var doc = JsonDocument.Parse(body);
         var token = doc.RootElement.TryGetProperty("token", out var t) && t.ValueKind == JsonValueKind.String
             ? t.GetString()
             : doc.RootElement.TryGetProperty("access_token", out var a) && a.ValueKind == JsonValueKind.String
@@ -560,8 +614,9 @@ public sealed class OciRegistryClient
                 $"{registry} answered {(int)response.StatusCode} listing {repository}.",
                 null, response.StatusCode);
 
-        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+        using var body = new MemoryStream(await ReadBodyAsync(
+            response.Content, $"The tags of {repository}", ct).ConfigureAwait(false));
+        using var doc = JsonDocument.Parse(body);
         if (!doc.RootElement.TryGetProperty("tags", out var arr) || arr.ValueKind != JsonValueKind.Array)
             throw new RegistryRefusedException(
                 $"{registry} answered a tags/list body for {repository} with no \"tags\" array.");
