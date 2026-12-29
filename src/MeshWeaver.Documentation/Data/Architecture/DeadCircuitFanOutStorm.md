@@ -129,7 +129,8 @@ time, at most one per 30 s, and starts it up to 10 s later at random so that rou
 together. A round is one call to each member with up to 500 addresses, two reads of the membership
 table, and at most one claim call per member. With R routers and S members that is at most 2·R·S calls
 and 2·R table reads per 30 s: for three of each, 18 calls and 6 reads, whether one address is refused or
-500 are. More than 500 take further rounds, so 800 are settled in two. Nothing runs while nothing is
+500 are. More than 500 take further rounds, so 800 are settled in two. The address
+that has waited longest is asked first, so none is kept out by others that are refused again. Nothing runs while nothing is
 refused.
 
 **The memory has a bound too.** A router tracks at most 5,000 addresses and remembers at most 20,000

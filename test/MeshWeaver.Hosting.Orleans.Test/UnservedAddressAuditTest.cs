@@ -353,6 +353,18 @@ public class UnservedAddressAuditTest
         warning.Should().Contain("2 refused address(es)").And.Contain(reason).And.NotContain("cache/");
     }
 
+    /// <summary>More than one round holds, all refused again before each round: every one gets its turn.</summary>
+    [Fact]
+    public void AddressesPastOneRound_TakeTurns()
+    {
+        answer = (_, _) => Observable.Never<string[]>();
+        var addresses = Enumerable.Range(0, 2 * UnservedAddressAudit.MaxAddressesPerRound + 1)
+            .Select(i => $"cache/{i}").ToArray();
+        KeepRefusing(Audit(), 20, addresses);
+
+        questions.SelectMany(q => q.Addresses).Distinct().Should().HaveCount(addresses.Length);
+    }
+
     [Fact]
     public void TheWarning_ComesAtMostOnceAnHour()
     {

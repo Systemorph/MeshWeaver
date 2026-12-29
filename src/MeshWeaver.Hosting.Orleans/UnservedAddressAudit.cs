@@ -137,7 +137,9 @@ internal sealed class UnservedAddressAudit(
 
     /// <summary>
     /// How long an address must have been undecided, without a verdict and without a pause of the same
-    /// length, before it is reported. One step of a rollout is shorter.
+    /// length, before it is reported. One step of a rollout is shorter, and so is the longest time between
+    /// two questions about one address: a full table (<see cref="MaxAddresses"/>) takes ten rounds, under
+    /// ten minutes with every offset and timeout used up.
     /// </summary>
     internal static readonly TimeSpan LongUndecided = TimeSpan.FromMinutes(15);
 
@@ -151,6 +153,7 @@ internal sealed class UnservedAddressAudit(
         public DateTimeOffset FirstRefused { get; } = now;
         public DateTimeOffset LastRefused { get; set; } = now;
         public bool Due { get; set; }
+        public DateTimeOffset LastAsked { get; set; } = DateTimeOffset.MinValue;
         public bool ReportedTwice { get; set; }
         public (DateTimeOffset Since, DateTimeOffset Last, UndecidedReason Reason)? Undecided { get; private set; }
 
@@ -257,7 +260,13 @@ internal sealed class UnservedAddressAudit(
     {
         KeyValuePair<string, Entry>[] asked;
         lock (gate)
-            asked = entries.Where(e => e.Value.Due).Take(MaxAddressesPerRound).ToArray();
+        {
+            // Longest unasked first: addresses refused again before every round must not keep the others out.
+            asked = entries.Where(e => e.Value.Due).OrderBy(e => e.Value.LastAsked)
+                .Take(MaxAddressesPerRound).ToArray();
+            foreach (var (_, entry) in asked)
+                entry.LastAsked = clock.Now;
+        }
         var addresses = asked.Select(a => a.Key).ToArray();
         return (asked.Length == 0
                 ? Observable.Empty<RoundAnswers>()
@@ -492,7 +501,8 @@ internal sealed class UnservedAddressAudit(
         UndecidedReason.Joining => "a process was still joining",
         UndecidedReason.MembershipMoved => "the membership changed while the question was out",
         UndecidedReason.HostedTwice => "two processes host it",
-        _ => "the membership table could not be read",
+        UndecidedReason.MembershipUnreadable => "the membership table could not be read",
+        _ => $"of {reason}",
     };
 
     private static string Name(IReadOnlyList<string> addresses) =>
