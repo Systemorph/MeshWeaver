@@ -600,10 +600,15 @@ newer than the leave).
 
 ## What this does not fix
 
-Re-assertion repairs a lost mapping at the next membership change, or at the first refused REPLY to
-the owner (#8891, above). A mapping that loses only uncorrelated pushes is still repaired at the next
-membership change. Nobody is waiting for a push, so the router tells only its sender, and the owner
-hears nothing.
+Re-assertion repairs a lost mapping at the next membership change, at the first refused REPLY to the
+owner (#8891, above), or, for a mapping that loses only uncorrelated pushes, when the router asks who
+hosts the address (#10443). That question is asked once pushes have been refused for 30 s, so a push
+lost before then is not sent again; the stream's own recovery makes up for it.
+
+The question never moves an address away from a host. It re-asserts a claim only when exactly one
+member hosts the address and every other member said it does not. The claim itself is
+`IPodHubGrain.Attach`, which steps aside only from a silo that has no route for the address. The rules
+and the load bound are in [Dead-Circuit Fan-Out Storm](../DeadCircuitFanOutStorm).
 
 The claim's placement during **silo startup** is now ordered on the same
 `OrleansStreamingReadiness` signal as the stream subscription (lifecycle stage `Active`). Before

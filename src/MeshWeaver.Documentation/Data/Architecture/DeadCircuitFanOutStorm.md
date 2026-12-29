@@ -80,8 +80,45 @@ away. Now:
    never to a wrong eviction.
 
 After the tombstone expires a later delivery re-creates the activation on the caller and gets the
-transient shape again — exactly the pre-existing behaviour. The tombstone narrows the window; the
-eviction it makes reachable is what closes the loop.
+transient shape again. The tombstone narrows the window; the eviction it makes reachable is what
+closes the loop.
+
+## #10443: a process that stops takes its tombstones with it
+
+The tombstone is a field in the memory of one process. When that process stops, or never said goodbye,
+nobody holds the fact, and every push to its hubs was refused transiently for ever. After one rollout,
+refusals of a single node-cache address were read over more than an hour, from every routing process.
+
+The refusal alone cannot say more. An address like `cache/{id}` does not name its process, so
+membership cannot be compared with it. A time limit cannot decide either: a LIVE hub that lost its
+directory entry is refused in the same words, once for almost two hours (#8891), and evicting that one
+is #2756 again. So the router asks (`UnservedAddressAudit`): when an address has been refused for 30 s,
+it asks every member process whether its local route table holds the address.
+
+| Answers | Verdict | Effect |
+|---|---|---|
+| Every member says no, and the membership is the same before and after | gone | Each sender refused since the last round gets `NotFound` + `TargetUnserved`, the shape a release has, and the owner evicts |
+| Exactly one says yes, and every other one says no | hosted | Nothing is dropped. That process asserts its claim again (see [Pod-Hub Claim Re-assertion](../PodHubClaimReassertion)) |
+| Two say yes | undecided | One warning. No claim is touched |
+| One does not answer in 5 s, fails, or runs a build without the question; a process is still joining; the membership changed; the table cannot be read | undecided | The refusal stays transient, as before |
+
+No verdict is kept, so an address that is claimed again later is simply delivered to.
+
+**The load has a bound that does not depend on how much is refused.** Each router runs one round at a
+time, at most one per 30 s, and starts it up to 10 s later at random so that routers do not ask
+together. A round is one call to each member with up to 500 addresses, two reads of the membership
+table, and at most one claim call per member. With R routers and S members that is at most 2·R·S calls
+and 2·R table reads per 30 s: for three of each, 18 calls and 6 reads, whether one address is refused or
+500 are. More than 500 take further rounds, so 800 are settled in two. Nothing runs while nothing is
+refused.
+
+**The memory has a bound too.** A router tracks at most 5,000 addresses and remembers at most 20,000
+refused senders, each without its payload. What does not fit is refused transiently, as before, and is
+taken up by a later refusal once there is room.
+
+**The safety net.** If the verdict were ever wrong, the live subscriber would lose only its server-side
+stream. It asks again by itself, through the change feed or through the answer to its next heartbeat,
+and catches up.
 
 ## Where this is pinned
 
@@ -91,6 +128,14 @@ eviction it makes reachable is what closes the loop.
   silos: register, claim, dispose, and the sender's `Observe` reads `NotFound` + `TargetUnserved`
   across the wire, with the never-claimed control arm still reading `ShuttingDown`.
 - `UnservedVerdictEvictionTest.ATerminalUnservedVerdict_StillEvicts` — the owner evicts on that pair.
+- `UnservedAddressAuditTest` — every row of the table above, and the load bound, on virtual time.
+- `AGoneProcessEndsItsSubscriptionsTest` (two silos, one killed) — the owner drops the stream. Without
+  the question it was still pushing after 60 s.
+- `ALiveUnreachableProcessKeepsItsSubscriptionsTest` — a live process whose directory entry is lost is
+  asked about in three rounds and loses nothing.
+- `ALostEntryIsRestoredByTheQuestionTest` — pushes to a live hub whose entry is lost arrive again without
+  a membership change. Without the re-claim none arrived in 30 s.
+- `ALiveSubscriberDroppedByMistakeResubscribesTest` — the safety net.
 
 ## What this does NOT explain, recorded honestly
 

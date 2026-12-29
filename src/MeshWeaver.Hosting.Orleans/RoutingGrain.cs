@@ -138,6 +138,12 @@ internal class RoutingGrain(
     private readonly DeadTargetRefusalLog podHubRefusalLog = new(DeadTargetRefusalLog.DefaultWindow);
 
     /// <summary>
+    /// Asks the member processes about an address that stays refused, so that the subscriptions of a
+    /// stopped process end (#10443). Built on first use; null where there is no membership to ask.
+    /// </summary>
+    private UnservedAddressAudit? unservedAudit;
+
+    /// <summary>
     /// Probes whether this process's DI container still resolves — the positive half of
     /// <see cref="IsScopeTeardown"/> (issue #2638). On a live container this is a cheap lookup of an
     /// already-materialised singleton with no side effects; once the host has disposed its root
@@ -443,7 +449,14 @@ internal class RoutingGrain(
             .Select(_ =>
             {
                 RoutingGrainTrace.Write($"RoutingGrain.RouteMessage POD_HUB_OK addr={addressPath} id={delivery.Id}");
+                Volatile.Read(ref unservedAudit)?.Served(addressPath);
                 return Unit.Default;
+            })
+            .Do(_ => { }, ex =>
+            {
+                if (IsPodHubNotHere(ex) && !WasReleased(ex)
+                                        && !meshConfig.ClientHostedAddressTypes.Contains(address.Type))
+                    AuditUnservedAddress(delivery, address, addressPath, streamProvider, grainFactory);
             })
             .Catch<Unit, Exception>(ex => IsPodHubNotHere(ex)
                 ? AnswerPodHubNotHere(
@@ -853,6 +866,85 @@ internal class RoutingGrain(
                 return Observable.Return(false);
             });
     }
+
+    /// <summary>
+    /// Reports one transient refusal of a pod-hub address to <see cref="UnservedAddressAudit"/>, and runs
+    /// the question round it makes due (#10443). The refusal itself is answered at once, transiently, as
+    /// always; the terminal verdict follows only when every member process says it does not host the
+    /// address, and then has the shape a release has (<see cref="ErrorType.NotFound"/> and
+    /// <see cref="DeliveryFailure.TargetUnserved"/>), which the owner-side eviction acts on.
+    /// </summary>
+    /// <param name="delivery">The refused delivery.</param>
+    /// <param name="address">Its host address.</param>
+    /// <param name="addressPath">That address, as a path.</param>
+    /// <param name="streamProvider">The provider the failure is posted with.</param>
+    /// <param name="grainFactory">The factory the failure is posted with.</param>
+    private void AuditUnservedAddress(
+        IMessageDelivery delivery, Address address, string addressPath,
+        IStreamProvider? streamProvider, IGrainFactory grainFactory)
+    {
+        if (UnservedAudit is not { } audit)
+            return;
+        var round = audit.Refused(
+            addressPath,
+            delivery.Sender is { } sender && delivery.MayAnswer() ? sender.ToString() : null,
+            () =>
+            {
+                // Held until the round concludes, so it holds the envelope only: the sender needs the
+                // target and the request id, never its own payload back.
+                var refused = DeliveryPayloadBounds.WithoutEchoedPayload(delivery);
+                return () => PostFailure(refused, address, streamProvider, grainFactory,
+                    $"Directed delivery to pod hub '{addressPath}' was refused, and every member process of the "
+                    + "cluster answered that it does not host that hub: its process is gone. This is a TERMINAL "
+                    + "verdict, so the sender ends the subscription it was still serving (#10443).",
+                    ErrorType.NotFound, targetUnserved: true);
+            });
+        if (round is null)
+            return;
+        // Owned by the silo's routing gauge, so that a stop ends a waiting round. NOT tracked: a stop must
+        // never wait for a question whose answer only matters to a process that goes on.
+        var leg = new SingleAssignmentDisposable();
+        var owned = quiescence?.Own(leg);
+        if (quiescence is not null && owned is null)
+        {
+            audit.RoundAbandoned();
+            return;
+        }
+        leg.Disposable = round
+            .Finally(() => owned?.Dispose())
+            .Subscribe(
+                _ => { },
+                ex => logger.LogWarning(ex, "[ROUTE] The question round about refused address {Address} failed", address));
+    }
+
+    private UnservedAddressAudit? UnservedAudit
+    {
+        get
+        {
+            var existing = Volatile.Read(ref unservedAudit);
+            if (existing is not null || membership is null || localDelivery is null)
+                return existing;
+            Interlocked.CompareExchange(ref unservedAudit, new UnservedAddressAudit(
+                // A FORCED read of the membership table: the local view may not know a process that has
+                // just joined, and that process may host the address.
+                () => routingPool.Invoke(ct => membership.Refresh(default, ct).AsTask())
+                    .Select(_ => ViewOf(membership.CurrentSnapshot)),
+                (silo, addresses) => routingPool.Invoke(ct => localDelivery.On(silo).HostedAmong(addresses).WaitAsync(ct)),
+                (silo, addresses) => routingPool.Invoke(ct => localDelivery.On(silo).ReassertClaims(addresses).WaitAsync(ct)),
+                meshHub.ServiceProvider.GetService<UnservedAddressAuditOptions>() ?? new UnservedAddressAuditOptions(),
+                logger), null);
+            return Volatile.Read(ref unservedAudit);
+        }
+    }
+
+    private static MembershipView ViewOf(ClusterMembershipSnapshot snapshot) => new(
+        snapshot.Version.Value,
+        // A stopping member still serves its hubs, so it is asked as well.
+        snapshot.Members.Values
+            .Where(m => m.Status is not (SiloStatus.Dead or SiloStatus.None))
+            .Select(m => m.SiloAddress)
+            .ToArray(),
+        snapshot.Members.Values.Any(m => m.Status is SiloStatus.Created or SiloStatus.Joining));
 
     /// <summary>
     /// What a refused NACK means when its sender is a POD-PROCESS hub — issue #7001.

@@ -41,19 +41,17 @@ internal sealed class SiloLocalDeliveryService : GrainService, ISiloLocalDeliver
     /// <inheritdoc />
     public Task<bool> DeliverToLocalRoute(IMessageDelivery delivery)
     {
-        localRoutes ??= services.GetService<IMessageHub>()?.ServiceProvider.GetService<IRoutingService>()
-            as OrleansRoutingService;
         if (delivery.Target is not { } target)
             return Task.FromResult(false);
         var host = RoutingGrain.GetHostAddress(target);
-        if (localRoutes?.TryGetLocalRoute(host) is not { } route)
+        if (LocalRoutes?.TryGetLocalRoute(host) is not { } route)
             return Task.FromResult(false);
 
         // #8891: this carrier is called ONLY for a reply a router refused because the grain directory
         // did not lead to this hub. So the claim of the address is not what the directory holds, and
         // the owner re-asserts it now rather than at the next membership change (which, on
         // 2026-12-16, came 1 h 52 min later). Bounded per address by the claim itself.
-        localRoutes.ReportRefusedReply(host);
+        LocalRoutes?.ReportRefusedReply(host);
 
         // HAND OFF, DO NOT AWAIT THE HUB — PodHubGrain.Deliver's rule and reasons. A faulted hand-off
         // is a lost message, so it is loud.
@@ -65,6 +63,28 @@ internal sealed class SiloLocalDeliveryService : GrainService, ISiloLocalDeliver
                     DeliveryPayloadBounds.Quote(DeliveryPayloadBounds.Preview(delivery)), delivery.Id, delivery.Target));
         return Task.FromResult(true);
     }
+
+    /// <inheritdoc />
+    public Task<string[]> HostedAmong(string[] addressPaths)
+    {
+        // Without the route table this silo does not KNOW. "None" would end live subscriptions.
+        if (LocalRoutes is not { } routes)
+            return Task.FromException<string[]>(new InvalidOperationException(
+                "This silo's route table is not available, so it cannot say which addresses it hosts."));
+        return Task.FromResult(addressPaths.Where(path => routes.TryGetLocalRoute(new Address(path)) is not null).ToArray());
+    }
+
+    /// <inheritdoc />
+    public Task ReassertClaims(string[] addressPaths)
+    {
+        foreach (var path in addressPaths)
+            LocalRoutes?.ReportRefusedReply(new Address(path));
+        return Task.CompletedTask;
+    }
+
+    private OrleansRoutingService? LocalRoutes =>
+        localRoutes ??= services.GetService<IMessageHub>()?.ServiceProvider.GetService<IRoutingService>()
+            as OrleansRoutingService;
 }
 
 /// <summary>
