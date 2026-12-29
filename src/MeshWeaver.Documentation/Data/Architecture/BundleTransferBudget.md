@@ -162,6 +162,15 @@ was one per package, and a stalled registry was paid for by every package in tur
 precisely the 180 s per-package period the incident showed. It now holds a `pool.Run(...)`: hot,
 replayed to every package of the pass, evicted on a fault so the next package asks again.
 
+### The registry client reads under the same limit
+
+`OciRegistryClient` also returns at the headers, and until #10452 nothing bounded what followed: a registry
+that sent headers and then stopped held a tag listing, and with it an update check, for ever. All its body
+reads (tag page, manifest, blob, pull token) now go through one method, `ReceiveAsync`, with the same 120 s
+of silence. It fails as `StalledMidBody`, which callers treat like any other failed read, so the next check
+runs. `ARegistryBodyThatGoesQuietFailsTheReadTest` proves each read against a real socket, and that a slow
+body that keeps moving arrives.
+
 ### The inverted budgets, resolved by derivation
 
 `RegistryUpdateReconciler.PerPackageAdoptBudget` is no longer a second number authored beside the
