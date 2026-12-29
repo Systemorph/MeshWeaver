@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using MeshWeaver.Data;
 using MeshWeaver.Fixture;
 using MeshWeaver.Graph.Configuration;
+using MeshWeaver.Hosting;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Layout;
 using MeshWeaver.Layout.Client;
@@ -79,6 +80,7 @@ public class OpenSubscriptionEndsWithTheReadTest(ITestOutputHelper output) : Mon
         })
         // A declared type whose OWN Read rule faults: every standard Read of it is UNDETERMINED.
         .ConfigureServices(services => services
+            .AddSingleton<ReadRecheckCounters>()
             .AddSingleton<INodeTypeAccessRule>(new FaultingReadRule(FaultyType))
             // A satellite type read through its MainNode (the shipped SatelliteAccessRule), whose next
             // answer a test can hold.
@@ -522,6 +524,17 @@ public class OpenSubscriptionEndsWithTheReadTest(ITestOutputHelper output) : Mon
         await FirstNode(grace, doc, "grace's standing grant admits her cache read", ct);
         await FirstNode(henry, doc, "henry's standing grant admits his cache read", ct);
 
+        // The follow is counted (#5388) and still decides as before: the assertions below are unchanged.
+        var rechecks = Mesh.ServiceProvider.GetRequiredService<ReadRecheckCounters>();
+        var (snapshots, repeated, queued, byRepeat) =
+            (rechecks.Snapshots, rechecks.RepeatedSnapshots, rechecks.QueuedBySnapshot, rechecks.QueuedByRepeat);
+        // A new display name leaves the grant's data as it was: a repeat, and both reads re-check.
+        await AsSystemRename(graceGrant, "the same grant, renamed", ct);
+        await Observable.Interval(TimeSpan.FromMilliseconds(20)).Select(_ => rechecks.QueuedByRepeat)
+            .Should().Within(TestTimeouts.Convergence).Match(n => n >= byRepeat + 2,
+                "a permission snapshot with unchanged data re-checks every open read it reaches", cancellationToken: ct);
+        Assert.True(rechecks.RepeatedSnapshots > repeated);
+
         // POSITIVE CONTROL 1: an unrelated grant on the same node re-decides grace's read and keeps it.
         await AsSystem(AssignmentNodeFactory.UserRole("ivy", "Viewer", doc), ct);
         await WaitForRead("ivy", doc, granted: true, ct);
@@ -533,6 +546,9 @@ public class OpenSubscriptionEndsWithTheReadTest(ITestOutputHelper output) : Mon
         await access.RunAsSystem(() => NodeFactory.DeleteNode(graceGrant))
             .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
         await WaitForRead(Grace.ObjectId, doc, granted: false, ct);
+        Assert.True(rechecks.Snapshots - snapshots > rechecks.RepeatedSnapshots - repeated,
+            "a grant added or removed is not a repeat");
+        Assert.True(rechecks.QueuedBySnapshot > queued && rechecks.Ran > 0 && rechecks.Busy > TimeSpan.Zero);
         await AsSystemRename(doc, "v3", ct);
 
         var end = await grace.Should().Within(TestTimeouts.Convergence)

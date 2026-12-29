@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using System.Text.Json;
 using MeshWeaver.Data;
 using MeshWeaver.Data.Serialization;
 using MeshWeaver.Mesh;
@@ -141,7 +142,7 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
         Subject<QueryResultChange<MeshNode>> externalChanges,
         string? collectionName
     ) : this(workspace, dataSourceId, queries, userIdentity, platformProvidersOnly, pathSet, externalChanges,
-        new Subject<IReadOnlyList<string>>(), collectionName)
+        new Subject<IReadOnlyList<string>>(), new SnapshotRepeat(SecurityQueries.IsFoldInput(dataSourceId)), collectionName)
     {
     }
 
@@ -154,9 +155,10 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
         BehaviorSubject<ImmutableHashSet<string>> pathSet,
         Subject<QueryResultChange<MeshNode>> externalChanges,
         Subject<IReadOnlyList<string>> unanswered,
+        SnapshotRepeat repeat,
         string? collectionName
     ) : base(workspace, dataSourceId,
-            ws => BuildReadStream(ws, queries, userIdentity, platformProvidersOnly, pathSet, externalChanges, unanswered),
+            ws => BuildReadStream(ws, queries, userIdentity, platformProvidersOnly, pathSet, externalChanges, unanswered, repeat),
             collectionName)
     {
         Queries = queries;
@@ -165,6 +167,7 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
         _pathSet = pathSet;
         _externalChanges = externalChanges;
         _unanswered = unanswered;
+        _repeat = repeat;
     }
 
     /// <summary>User identity used to open the upstream query. Cache key
@@ -194,6 +197,23 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
     /// every consumer, which is the outage the counted-as-empty rule was introduced for.</para>
     /// </summary>
     public IObservable<IReadOnlyList<string>> Unanswered => _unanswered;
+
+    /// <summary>
+    /// Whether the snapshot being emitted right now holds the same data as the one before, only written
+    /// again. Read it inside the emission. Known for permission inputs only
+    /// (<see cref="SecurityQueries.IsFoldInput"/>), and false for every other collection. For counting
+    /// (MeshWeaver#5388); the snapshot is emitted either way.
+    /// </summary>
+    public bool RepeatedLastSnapshot => _repeat.Last;
+
+    private readonly SnapshotRepeat _repeat;
+
+    /// <summary>The reading behind <see cref="RepeatedLastSnapshot"/>, written just before each emission.</summary>
+    private sealed class SnapshotRepeat(bool measured)
+    {
+        public bool Measured => measured;
+        public bool Last { get; set; }
+    }
 
     // Synchronous side-channel for synthetic Removed events pushed by the
     // delete handler (see <see cref="NotifyDeleted"/>). Merged into the per-query
@@ -289,7 +309,8 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
         bool platformProvidersOnly,
         BehaviorSubject<ImmutableHashSet<string>> pathSet,
         Subject<QueryResultChange<MeshNode>> externalChanges,
-        Subject<IReadOnlyList<string>> unanswered)
+        Subject<IReadOnlyList<string>> unanswered,
+        SnapshotRepeat repeat)
     {
         // Defer everything to subscribe-time: any DI resolution failure
         // (missing IMeshQueryCore registration on this hub, etc.) becomes an
@@ -299,7 +320,7 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
         // never the StreamUpdates() / GetQuery() call site that triggered
         // the build.
         return Observable.Defer(() => BuildReadStreamCore(
-            workspace, queries, userIdentity, platformProvidersOnly, pathSet, externalChanges, unanswered));
+            workspace, queries, userIdentity, platformProvidersOnly, pathSet, externalChanges, unanswered, repeat));
     }
 
     private static IObservable<IEnumerable<MeshNode>> BuildReadStreamCore(
@@ -309,7 +330,8 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
         bool platformProvidersOnly,
         BehaviorSubject<ImmutableHashSet<string>> pathSet,
         Subject<QueryResultChange<MeshNode>> externalChanges,
-        Subject<IReadOnlyList<string>> unanswered)
+        Subject<IReadOnlyList<string>> unanswered,
+        SnapshotRepeat repeat)
     {
         // Single IMeshQueryCore — the unsecured query surface. Has no
         // SecurityService dependency, so SecurityService can consume a
@@ -447,7 +469,12 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
         // Observable.Empty and would never emit Initial, so the side-channels
         // must stay observable (as before) instead of wedging forever.
         return allChanges
-            .Scan(SyncedQueryFold.Seed(seenInitial: queryCore == null), SyncedQueryFold.Apply)
+            .Scan(SyncedQueryFold.Seed(seenInitial: queryCore == null), (state, change) =>
+            {
+                if (repeat.Measured)
+                    repeat.Last = SyncedQueryFold.Repeats(state, change);
+                return SyncedQueryFold.Apply(state, change);
+            })
             .Where(state => state.SeenInitial)
             // The path set is folded ALONGSIDE the dictionary (SyncedQueryFold), never re-derived
             // from it: dict.Keys.ToImmutableHashSet() on every frame cost O(N log N) tree nodes per
@@ -536,6 +563,51 @@ internal static class SyncedQueryFold
             QueryChangeType.Removed => Remove(state, change.Items),
             _ => state,
         };
+
+    /// <summary>
+    /// Whether <paramref name="change"/> only writes again what <paramref name="state"/> already holds:
+    /// every item is there with the same content, type, main node and state, whatever its version and
+    /// timestamps say. Compares the frame's items, never the snapshot, and allocates nothing.
+    /// </summary>
+    /// <param name="state">The state before the frame.</param>
+    /// <param name="change">The frame.</param>
+    /// <returns>True for a repeat; false for the first snapshot and whenever a comparison is not possible.</returns>
+    internal static bool Repeats(State state, QueryResultChange<MeshNode> change)
+    {
+        if (!state.SeenInitial || change.ChangeType is not
+                (QueryChangeType.Initial or QueryChangeType.Reset or QueryChangeType.Added or QueryChangeType.Updated))
+            return false;
+        for (var i = 0; i < change.Items.Count; i++)
+        {
+            var node = change.Items[i];
+            var path = node.Path;
+            if (string.IsNullOrEmpty(path))
+                continue;
+            if (!state.Dict.TryGetValue(path, out var held)
+                || held.State != node.State
+                || held.NodeType != node.NodeType
+                || held.MainNode != node.MainNode
+                || !SameContent(held.Content, node.Content))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool SameContent(object? held, object? next)
+    {
+        try
+        {
+            return held is JsonElement heldJson && next is JsonElement nextJson
+                ? JsonElement.DeepEquals(heldJson, nextJson)
+                : held.HasSameDataAs(next);
+        }
+        catch (Exception)
+        {
+            // Only a count rests on this. A content that cannot be compared (its JSON document was disposed,
+            // its own equality threw) is counted as a change; thrown from here it would end the query.
+            return false;
+        }
+    }
 
     private static State Upsert(State state, IReadOnlyList<MeshNode> items)
     {
