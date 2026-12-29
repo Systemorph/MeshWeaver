@@ -79,7 +79,7 @@ public class AnImportReadsThePublishedContentTypeTest(ITestOutputHelper output) 
     }
 
     private RepoFile PageFile(string member) => new("Home.json",
-        $$"""{"id":"Home","nodeType":"{{TypePath}}","content":{"$type":"{{ContentTypeName}}","label":"x",{{member}}}}""");
+        $$$"""{"id":"Home","nodeType":"{{{TypePath}}}","content":{"$type":"{{{ContentTypeName}}}","label":"x",{{{member}}} }}""");
 
     private Task<System.Reactive.Notification<StaticRepoImportResult>> Import(string space, CancellationToken ct) =>
         Sync.ReimportAtCommit(space, HeadSha, UserId).Materialize().FirstAsync()
