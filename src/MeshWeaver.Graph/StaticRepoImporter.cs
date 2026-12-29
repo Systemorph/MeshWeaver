@@ -1814,7 +1814,12 @@ public static class StaticRepoImporter
                     // to the eventually-consistent query, which would leave prune with an empty owned set
                     // and silently NOT prune a genuinely-removed source file. Same freshness guard as
                     // ReadClaimedRoots; absent (first import) resolves promptly to an empty set (#435).
-                    ReadContentManifest(hub, source.Partition),
+                    // Only for a source that ships content files: the mirror is the manifest's one
+                    // reader and does not run without them, and nothing else ever writes it, so the
+                    // read would ask for a node that does not exist on every import (#10279).
+                    source.EnumerateInlineContentSyncs().Count > 0
+                        ? ReadContentManifest(hub, source.Partition)
+                        : Observable.Return<IReadOnlyList<string>>([]),
                     // The per-node import manifest gets the SAME authoritative read: parsed from the
                     // lagged query snapshot it can miss the map a just-completed import wrote, which
                     // silently degraded the NEXT import to "everything changed" — a full re-write of
