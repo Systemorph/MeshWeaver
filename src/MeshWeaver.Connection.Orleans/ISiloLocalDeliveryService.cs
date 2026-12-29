@@ -39,4 +39,24 @@ public interface ISiloLocalDeliveryService : IGrainService
     /// silo hosts no route for the target.
     /// </returns>
     Task<bool> DeliverToLocalRoute(IMessageDelivery delivery);
+
+    /// <summary>
+    /// Which of the given pod-hub addresses this silo hosts, read from its local route table (#10443).
+    /// The table is the authority: a registration enters it before it claims anything. A silo whose
+    /// route table is not available yet FAILS the call; it never answers "none", because the asker
+    /// ends subscriptions on that answer.
+    /// </summary>
+    /// <param name="addressPaths">The addresses, as paths.</param>
+    /// <returns>The addresses of <paramref name="addressPaths"/> this silo hosts.</returns>
+    Task<string[]> HostedAmong(string[] addressPaths);
+
+    /// <summary>
+    /// Makes this silo assert its claim again on those of the given addresses it hosts (#10443): a
+    /// router found that the directory does not lead to them. It restores a lost directory entry and
+    /// never takes an address from another host: the claim reaches whatever activation the directory
+    /// names, and only an activation on a silo that does NOT host the address steps aside for it.
+    /// </summary>
+    /// <param name="addressPaths">The addresses, as paths.</param>
+    /// <returns>Completes when the claims have been told to assert themselves.</returns>
+    Task ReassertClaims(string[] addressPaths);
 }
