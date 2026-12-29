@@ -5,6 +5,8 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="MeshWeaver.Hosting.Orleans.Test" />
+    <!-- Shortens the times of the refused-address question round and hears its verdicts (#10443). -->
+    <InternalsVisibleTo Include="MeshWeaver.FaultInjection.Test" />
     <!-- FaultInjectionCluster.HandOffTarget computes the production hand-off rule (DrainHandOffTarget). -->
     <InternalsVisibleTo Include="MeshWeaver.Hosting.Orleans.TestBase" />
   </ItemGroup>

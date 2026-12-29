@@ -7,6 +7,9 @@ using MeshWeaver.Messaging;
 [assembly: InternalsVisibleTo("MeshWeaver.Hosting")]
 [assembly: InternalsVisibleTo("MeshWeaver.Hosting.Monolith")]
 [assembly: InternalsVisibleTo("MeshWeaver.Hosting.Orleans")]
+// The fault-injection cluster has no Orleans client, so its #10443 cases remove the rig's client-hosted
+// declarations and route like production, which declares none.
+[assembly: InternalsVisibleTo("MeshWeaver.FaultInjection.Test")]
 
 namespace MeshWeaver.Mesh;
 
