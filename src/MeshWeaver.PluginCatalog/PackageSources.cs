@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Reactive.Linq;
 using MeshWeaver.GitSync;
 using MeshWeaver.Mesh.Threading;
@@ -371,6 +372,28 @@ public static class PackageSources
             config["PluginCatalog:SourceAutoDiscover"],
             config["PluginCatalog:SourceAutoSync"]);
         return legacy is null ? [] : [legacy.ForLine(ownLine)];
+    }
+
+    /// <summary>
+    /// The install origins (<see cref="InstallOrigin.ForRepo"/>) of the repositories the configuration
+    /// DECLARES as package sources, from the same keys <see cref="FromConfiguration"/> reads. A declared
+    /// repository counts even when its source cannot be built here, for example without a git client: the
+    /// registry pass leaves its packages alone (MeshWeaver#9447), and an instance that cannot reach its
+    /// own mount for a while must not lose those packages to the registry.
+    /// </summary>
+    /// <param name="config">Configuration (section <c>PluginCatalog</c>).</param>
+    /// <returns>The declared origins; empty when none is declared.</returns>
+    internal static ImmutableHashSet<string> DeclaredOrigins(IConfiguration config)
+    {
+        var listed = config.GetSection("PluginCatalog:Sources").GetChildren()
+            .Select(s => InstallOrigin.ForRepo(s["RepoPath"], s["Subdir"]))
+            .OfType<string>()
+            .ToImmutableHashSet(StringComparer.Ordinal);
+        return !listed.IsEmpty
+            || InstallOrigin.ForRepo(config["PluginCatalog:SourceRepoPath"],
+                config["PluginCatalog:SourceSubdir"] ?? "catalog") is not { } legacy
+            ? listed
+            : [legacy];
     }
 
     /// <summary>
