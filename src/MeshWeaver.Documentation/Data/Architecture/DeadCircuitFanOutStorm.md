@@ -104,6 +104,26 @@ it asks every member process whether its local route table holds the address.
 
 No verdict is kept, so an address that is claimed again later is simply delivered to.
 
+**The repair comes before the refusals** (#10448). A round first asks the live processes to assert their
+claims, and tells the senders of gone addresses once that has ended or has used up its 5 s. An address
+delivered to in between is not reported gone. The refusals themselves are not spread over the interval,
+because each one is only an enqueue: `PostFailure` builds the message and hands it to the `Routing` pool
+through `SubscribeThroughPool`, which resolves the sender and sends on its own threads, at most 256 at a
+time. The repair uses the same pool, so up to 20,000 refusals queued ahead of it could use up its 5 s.
+
+**An address that stays undecided is reported.** One undecided round is ordinary and is logged at Debug.
+When an address has been undecided for 15 minutes, without a verdict and without a pause that long, the
+router logs one Warning, at most once an hour: how many addresses, and how many for which reason. It names
+no address.
+
+| Reason in the warning | What to look at |
+|---|---|
+| a member did not answer in time or was not reachable | a process that hangs or is cut off but still counts as a member |
+| a member answered with an error | a process that still runs a build without the question; the Debug line has the error |
+| a process was still joining, or the membership changed | a process that keeps restarting |
+| the membership table could not be read | the clustering store |
+| two processes host it | the separate warning that names both |
+
 **The load has a bound that does not depend on how much is refused.** Each router runs one round at a
 time, at most one per 30 s, and starts it up to 10 s later at random so that routers do not ask
 together. A round is one call to each member with up to 500 addresses, two reads of the membership
@@ -128,7 +148,8 @@ and catches up.
   silos: register, claim, dispose, and the sender's `Observe` reads `NotFound` + `TargetUnserved`
   across the wire, with the never-claimed control arm still reading `ShuttingDown`.
 - `UnservedVerdictEvictionTest.ATerminalUnservedVerdict_StillEvicts` — the owner evicts on that pair.
-- `UnservedAddressAuditTest` — every row of the table above, and the load bound, on virtual time.
+- `UnservedAddressAuditTest` — every row of the table above, the load bound, the
+  order of repair and refusal, and the hourly warning, on virtual time.
 - `AGoneProcessEndsItsSubscriptionsTest` (two silos, one killed) — the owner drops the stream. Without
   the question it was still pushing after 60 s.
 - `ALiveUnreachableProcessKeepsItsSubscriptionsTest` — a live process whose directory entry is lost is
