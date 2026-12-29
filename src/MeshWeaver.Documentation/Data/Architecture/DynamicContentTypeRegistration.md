@@ -396,6 +396,29 @@ patches a record of a type it does not compile reads the record first, which doe
 **Acceptance on a portal:** after the roll that carries this, `|~ "NOT registered in this \\(receiving\\) hub"`
 over a pod's first minute drops from about 90 lines to the types the pass could not register.
 
+## A release does not reach the registry by itself
+
+The registry learns a NEW build of a type it already holds from one event only: an instance activating
+in this process on that build. The pass runs once per process, and `EnsureRegistered` is satisfied by
+any build it finds. So a replica where no instance has activated since the release keeps answering
+with the older record.
+
+For a read that costs a warning (see the member section below). For a repository import it was a
+refusal: the import rejects a member the type does not declare, so a file using a property the new
+build added was imported or refused depending on which replica ran it (#10438).
+
+**The import now asks for the published build before it refuses.** When files cannot be read,
+`GitHubSyncService` calls `ContentTypeOnDemandRegistration.EnsurePublishedBuild` for the NodeTypes they
+name. It compares the held build's MVID with the record's `LatestAssemblyMvid`, and when they differ it
+registers the published build by the route above: no compile, no record write. If any type was replaced,
+the files are read once more; whatever still fails is refused as before. An import with nothing to
+refuse asks nothing.
+
+Two limits. A build this replica cannot obtain (`BytesMissing`, `StaleBytes`) leaves the refusal in
+place. And one commit that carries both a type's new source and content using its new property is still
+refused, because no build with that property is published yet. Pinned by
+`AnImportReadsThePublishedContentTypeTest`.
+
 ## Two packages may use the same record name
 
 A content record's `$type` is its bare CLR name, which is unique only inside its own package. When two
