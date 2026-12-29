@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Data.Common;
+using System.IO;
+using System.Net.Sockets;
 using System.Reactive;
 using System.Reactive.Linq;
 using MeshWeaver.Mesh;
+using MeshWeaver.Mesh.Threading;
 using Microsoft.Extensions.Logging;
 using Microsoft.Reactive.Testing;
 using Xunit;
@@ -75,6 +79,13 @@ public class AClosingHubsSaveIsAttemptedAgainTest
     [InlineData(true, "cancelled", LogLevel.Error, "NOT CONFIRMED")]
     [InlineData(false, "cancelled", LogLevel.Error, "NOT CONFIRMED")]
     [InlineData(true, "timed out", LogLevel.Error, "NOT CONFIRMED")]
+    [InlineData(true, "database timeout", LogLevel.Error, "NOT CONFIRMED")]
+    [InlineData(true, "connection lost while waiting", LogLevel.Error, "NOT CONFIRMED")]
+    // The outcome is known: nothing was written.
+    [InlineData(true, "connection refused", LogLevel.Error, "NOT SAVED")]
+    [InlineData(true, "the server answered with an error", LogLevel.Error, "NOT SAVED")]
+    [InlineData(true, "a full disk", LogLevel.Error, "NOT SAVED")]
+    [InlineData(true, "never started", LogLevel.Error, "NOT SAVED")]
     public void WhatCouldNotBeSaved_IsNamedWithItsVersion(
         bool isLastFlush, string cause, LogLevel level, string disposition)
     {
@@ -88,6 +99,12 @@ public class AClosingHubsSaveIsAttemptedAgainTest
                 "lane closed" => new ObjectDisposedException("lane"),
                 "cancelled" => new OperationCanceledException(),
                 "timed out" => new TimeoutException("store"),
+                "database timeout" => new DriverException(null, new TimeoutException("reading from the stream")),
+                "connection lost while waiting" => new DriverException(null, new EndOfStreamException()),
+                "connection refused" => new DriverException(null, new SocketException()),
+                "the server answered with an error" => new DriverException("57014", new TimeoutException()),
+                "a full disk" => new IOException("no space left"),
+                "never started" => new WriteNotStartedException("lane"),
                 _ => new InvalidOperationException("store"),
             }, log);
 
@@ -119,6 +136,12 @@ public class AClosingHubsSaveIsAttemptedAgainTest
         log.Written.Count.Should().Be(2);
         log.Written[0].Text.Should().Contain("version=7").And.Contain("NOT CONFIRMED");
         log.Written[1].Text.Should().Contain("version=8").And.Contain("NOT SAVED");
+    }
+
+    /// <summary>The shape a database driver reports: its own exception around the cause.</summary>
+    private sealed class DriverException(string? sqlState, Exception cause) : DbException("driver", cause)
+    {
+        public override string? SqlState => sqlState;
     }
 
     private sealed class Lines : ILogger
