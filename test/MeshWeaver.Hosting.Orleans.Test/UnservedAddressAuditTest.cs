@@ -5,7 +5,7 @@ using System.Net;
 using System.Reactive;
 using System.Reactive.Linq;
 using MeshWeaver.Fixture;
-using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Reactive.Testing;
 using Orleans.Runtime;
 using Xunit;
@@ -27,7 +27,9 @@ public class UnservedAddressAuditTest
     private readonly List<(SiloAddress Silo, string[] Addresses)> questions = [];
     private readonly List<(SiloAddress Silo, string[] Addresses)> reasserted = [];
     private readonly List<string> told = [];
+    private readonly WarningLog log = new();
     private bool faultWhileConcluding;
+    private Func<IObservable<Unit>> reassert = () => Observable.Return(Unit.Default);
     private Func<MembershipView> membership = () => new MembershipView(1, [A, B], false);
     private Func<SiloAddress, string[], IObservable<string[]>> answer = (_, _) => Observable.Return(Array.Empty<string>());
 
@@ -41,7 +43,7 @@ public class UnservedAddressAuditTest
         (silo, addresses) =>
         {
             reasserted.Add((silo, addresses));
-            return Observable.Return(Unit.Default);
+            return reassert();
         },
         new UnservedAddressAuditOptions { OnVerdict = (a, v) =>
         {
@@ -49,7 +51,7 @@ public class UnservedAddressAuditTest
             if (faultWhileConcluding)
                 throw new InvalidOperationException("a fault in the middle of a round");
         } },
-        NullLogger.Instance, time, () => offset);
+        log, time, () => offset);
 
     private void Refuse(UnservedAddressAudit audit, string address, string sender = "owner") =>
         audit.Refused(address, sender, () => () => told.Add($"{sender}:{address}"))?.Subscribe();
@@ -256,5 +258,144 @@ public class UnservedAddressAuditTest
 
         questions.Should().HaveCount(afterTheFailure + 2, "one round asks each of the two members once");
         told.Should().Equal("owner:cache/x");
+    }
+
+    /// <summary>One gone address and one that only lost its directory entry, concluded by one round.</summary>
+    private UnservedAddressAudit ConcludeOneGoneAndOneHosted()
+    {
+        answer = (silo, _) => Observable.Return(silo.Equals(B) ? new[] { "cache/alive" } : []);
+        var audit = Audit();
+        Refuse(audit, "cache/gone");
+        Refuse(audit, "cache/alive");
+        Advance(31);
+        Refuse(audit, "cache/gone");
+        Refuse(audit, "cache/alive");
+        Advance(1);
+        return audit;
+    }
+
+    /// <summary>Both go through the routing pool, so refusals sent first would queue ahead of the repair (#10448).</summary>
+    [Fact]
+    public void ALiveProcessIsRepaired_BeforeTheSendersOfAGoneOneAreTold()
+    {
+        reassert = () => Observable.Timer(TimeSpan.FromSeconds(3), time).Select(_ => Unit.Default);
+        ConcludeOneGoneAndOneHosted();
+        reasserted.Should().ContainSingle().Which.Addresses.Should().Equal("cache/alive");
+        told.Should().BeEmpty("the claim is still being asserted");
+        Advance(3);
+        told.Should().Equal("owner:cache/gone");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARepairThatFailsOrHangs_DoesNotKeepTheVerdictBack(bool hangs)
+    {
+        reassert = () => hangs
+            ? Observable.Never<Unit>()
+            : Observable.Throw<Unit>(new InvalidOperationException("the process stopped"));
+        ConcludeOneGoneAndOneHosted();
+        reasserted.Should().ContainSingle();
+        Advance(5);
+        told.Should().Equal("owner:cache/gone");
+    }
+
+    [Fact]
+    public void AnAddressServedWhileAnotherIsRepaired_IsNotReportedGone()
+    {
+        reassert = () => Observable.Timer(TimeSpan.FromSeconds(3), time).Select(_ => Unit.Default);
+        ConcludeOneGoneAndOneHosted().Served("cache/gone");
+        Advance(5);
+        told.Should().BeEmpty("it was claimed again and delivered to before its senders were told");
+    }
+
+    /// <summary>Refuses the addresses every 40 s for that long, so that each round asks about them.</summary>
+    private void KeepRefusing(UnservedAddressAudit audit, int minutes, params string[] addresses)
+    {
+        for (var passed = 0; passed < minutes * 60; passed += 40)
+        {
+            foreach (var address in addresses)
+                Refuse(audit, address);
+            Advance(40);
+        }
+    }
+
+    [Theory]
+    [InlineData("failed", "answered with an error")]
+    [InlineData("silent", "did not answer in time")]
+    [InlineData("unavailable", "did not answer in time")]
+    [InlineData("joining", "still joining")]
+    [InlineData("moved", "membership changed")]
+    [InlineData("unreadable", "could not be read")]
+    [InlineData("twice", "two processes host it")]
+    public void AnAddressThatStaysUndecided_IsReportedWithCountAndReason_AndWithoutItsName(string cause, string reason)
+    {
+        var version = 0;
+        membership = cause switch
+        {
+            "joining" => () => new MembershipView(1, [A, B], true),
+            "moved" => () => new MembershipView(++version, [A, B], false),
+            "unreadable" => () => throw new InvalidOperationException("the table is not readable"),
+            _ => membership,
+        };
+        answer = (silo, addresses) => cause switch
+        {
+            "twice" => Observable.Return(addresses),
+            _ when silo.Equals(A) => Observable.Return(Array.Empty<string>()),
+            "failed" => Observable.Throw<string[]>(new NotSupportedException("no such method")),
+            "silent" => Observable.Never<string[]>(),
+            "unavailable" => Observable.Throw<string[]>(new SiloUnavailableException("the process is not reachable")),
+            _ => Observable.Return(Array.Empty<string>()),
+        };
+        KeepRefusing(Audit(), 20, "cache/x", "cache/y");
+
+        var warning = log.Warnings.Where(w => w.Contains("undecided")).Should().ContainSingle().Which;
+        warning.Should().Contain("2 refused address(es)").And.Contain(reason).And.NotContain("cache/");
+    }
+
+    [Fact]
+    public void TheWarning_ComesAtMostOnceAnHour()
+    {
+        answer = (_, _) => Observable.Never<string[]>();
+        var audit = Audit();
+        KeepRefusing(audit, 70, "cache/x");
+        log.Warnings.Should().ContainSingle();
+        KeepRefusing(audit, 60, "cache/x");
+        log.Warnings.Should().HaveCount(2);
+    }
+
+    /// <summary>A rollout step leaves rounds undecided for a while, and a verdict or a pause ends the phase.</summary>
+    [Fact]
+    public void ShortUndecidedPhases_AreNotReported()
+    {
+        var audit = Audit();
+        for (var phase = 0; phase < 3; phase++)
+        {
+            answer = (_, _) => Observable.Never<string[]>();
+            KeepRefusing(audit, 10, "cache/x");
+            answer = (silo, addresses) => Observable.Return(silo.Equals(B) ? addresses : []);
+            KeepRefusing(audit, 2, "cache/x");
+        }
+        answer = (_, _) => Observable.Never<string[]>();
+        KeepRefusing(audit, 10, "cache/y");
+        Advance(3600);
+        KeepRefusing(audit, 10, "cache/y");
+
+        verdicts.Should().Contain(("cache/x", UnservedAddressVerdict.Undecided))
+            .And.Contain(("cache/y", UnservedAddressVerdict.Undecided));
+        log.Warnings.Should().BeEmpty();
+    }
+
+    private sealed class WarningLog : ILogger
+    {
+        public List<string> Warnings { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel >= LogLevel.Warning)
+                Warnings.Add(formatter(state, exception));
+        }
     }
 }
