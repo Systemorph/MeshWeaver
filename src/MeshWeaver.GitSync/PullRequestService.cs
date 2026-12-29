@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Reactive.Linq;
 using MeshWeaver.Data;
 using MeshWeaver.Graph;
@@ -42,6 +43,11 @@ public sealed class PullRequestService
     private readonly GitHubCredentialService credentials;
     private readonly GitHubSyncService sync;
     private readonly IPullRequestDraftService draftService;
+    private readonly GitHubAppTokenService? appTokens;
+
+    /// <summary>What the App's token may do when it proposes a change: nothing but that.</summary>
+    private static readonly ImmutableDictionary<string, string> PullRequestScope =
+        ImmutableDictionary<string, string>.Empty.Add("pull_requests", "write").Add("contents", "read");
     private readonly ILogger? logger;
 
     /// <summary>Initializes a new instance of the <c>PullRequestService</c> class.</summary>
@@ -52,6 +58,7 @@ public sealed class PullRequestService
     /// <param name="sync">The sync service providing repo config and the import/mirror pipeline.</param>
     /// <param name="draftService">The AI-backed service that drafts the PR title and body.</param>
     /// <param name="logger">Optional logger.</param>
+    /// <param name="appTokens">The GitHub App identity a pull request is opened under, when the deployment configures one.</param>
     public PullRequestService(
         IMessageHub hub,
         IMeshService meshService,
@@ -59,7 +66,8 @@ public sealed class PullRequestService
         GitHubCredentialService credentials,
         GitHubSyncService sync,
         IPullRequestDraftService draftService,
-        ILogger<PullRequestService>? logger = null)
+        ILogger<PullRequestService>? logger = null,
+        GitHubAppTokenService? appTokens = null)
     {
         this.hub = hub;
         this.meshService = meshService;
@@ -68,6 +76,7 @@ public sealed class PullRequestService
         this.sync = sync;
         this.draftService = draftService;
         this.logger = logger;
+        this.appTokens = appTokens;
     }
 
     /// <summary>The satellite namespace under a Space that holds PR nodes.</summary>
@@ -203,6 +212,10 @@ public sealed class PullRequestService
     /// <c>stream.Update</c> (read-modify-write — only the handle changes, so a concurrent
     /// Title/Body edit is never clobbered). The lifecycle <b>status is NOT stored</b> — it is
     /// asked live from GitHub via <see cref="AskStatus"/>. Emits the opened-PR info.
+    ///
+    /// <para>The pull request is opened under the deployment's GitHub App when that App is installed
+    /// on the repository's account, so nobody needs a GitHub account of their own to propose a
+    /// change. On any other account it is opened as the person, with their connected credential.</para>
     /// </summary>
     public IObservable<GitHubPullRequestInfo> Submit(string spacePath, string prPath, string userId)
     {
@@ -218,7 +231,7 @@ public sealed class PullRequestService
                 return Observable.Throw<GitHubPullRequestInfo>(new InvalidOperationException(
                     "The pull request has no head branch."));
 
-            return WithRepoAndToken(spacePath, userId, (repoUrl, _, token) =>
+            return WithRepoAndToken(spacePath, userId, preferApp: true, (repoUrl, _, token) =>
                 repoClient.OpenPullRequest(new GitHubOpenPullRequestRequest
                 {
                     RepositoryUrl = repoUrl,
@@ -246,7 +259,7 @@ public sealed class PullRequestService
                 // Not opened yet — the only state we own is "Draft"; no GitHub call.
                 return Observable.Return(new GitHubPullRequestInfo(0, pr?.Url ?? "", PullRequestStatus.Draft));
 
-            return WithRepoAndToken(spacePath, userId, (repoUrl, _, token) =>
+            return WithRepoAndToken(spacePath, userId, preferApp: true, (repoUrl, _, token) =>
                 repoClient.GetPullRequestStatus(repoUrl, number, token));
         });
     }
@@ -356,9 +369,18 @@ public sealed class PullRequestService
         return (name, summary);
     }
 
-    /// <summary>Resolves (repo URL, config, token) for the Space + user, then runs the operation.</summary>
+    /// <summary>Resolves (repo URL, config, the person's token) for the Space + user, then runs the operation.</summary>
     private IObservable<T> WithRepoAndToken<T>(
         string spacePath, string userId, Func<string, GitHubSyncConfig, string, IObservable<T>> op)
+        => WithRepoAndToken(spacePath, userId, preferApp: false, op);
+
+    /// <summary>
+    /// Resolves (repo URL, config, token) for the Space + user, then runs the operation.
+    /// <paramref name="preferApp"/> is for opening a pull request and reading its state ONLY:
+    /// merging and commenting are a person's decision and always need that person's credential.
+    /// </summary>
+    private IObservable<T> WithRepoAndToken<T>(
+        string spacePath, string userId, bool preferApp, Func<string, GitHubSyncConfig, string, IObservable<T>> op)
     {
         return sync.ReadConfig(spacePath).Take(1).SelectMany(config =>
         {
@@ -373,14 +395,48 @@ public sealed class PullRequestService
                 return Observable.Throw<T>(refusal.ToException());
             if (provider is not null)
                 return provider.GetAccessToken().SelectMany(token => op(repoUrl, config, token));
-            return credentials.Get(userId).Take(1).SelectMany(cred =>
-            {
-                if (cred?.AccessToken is not { Length: > 0 } token)
-                    return Observable.Throw<T>(new InvalidOperationException(
-                        "Connect your GitHub account first (GitHub Sync settings → Connect)."));
-                return op(repoUrl, config, token);
-            });
+            return (preferApp ? AppTokenFor(repoUrl) : Observable.Return<string?>(null))
+                .SelectMany(appToken => appToken is not null
+                    ? Observable.Return(appToken)
+                    : credentials.Get(userId).Take(1).SelectMany(cred =>
+                        cred?.AccessToken is { Length: > 0 } token
+                            ? Observable.Return(token)
+                            : Observable.Throw<string>(new InvalidOperationException(
+                                "Connect your GitHub account first (GitHub Sync settings → Connect)."))))
+                .SelectMany(token => op(repoUrl, config, token));
         });
+    }
+
+    /// <summary>
+    /// The token of the DEPLOYMENT's GitHub App when its installation is on the account that owns
+    /// <paramref name="repositoryUrl"/>; null when it is not, and the person's credential decides.
+    /// The instance's own App never counts: it is read-only. The token reaches this one repository
+    /// and its pull requests only, so GitHub refuses it here, and not at the opening, when the
+    /// installation leaves the repository out or lacks the permission. A refusal is logged and
+    /// answers null, so a person who is connected can still propose a change.
+    /// </summary>
+    private IObservable<string?> AppTokenFor(string repositoryUrl)
+    {
+        if (appTokens is not { IsDeploymentConfigured: true }
+            || GitHubRepoIdentityResolver.Parse(repositoryUrl) is not { } repository)
+            return Observable.Return<string?>(null);
+        return appTokens.GetInstallation()
+            // An installation pinned by its id names no account, so the account's own one is asked.
+            .SelectMany(own => own.Account is { } account
+                ? Observable.Return(string.Equals(account, repository.Owner, StringComparison.OrdinalIgnoreCase))
+                : appTokens.GetInstallation(repository.Owner).Select(named => named.Id == own.Id))
+            .SelectMany(isOnTheAccount =>
+                isOnTheAccount
+                    ? appTokens.GetScopedInstallationToken(repository.Owner, [repository.Repo], PullRequestScope)
+                        .Select(token => (string?)token)
+                    : Observable.Return<string?>(null))
+            .Catch((GitHubAppTokenMintException ex) =>
+            {
+                logger?.LogWarning(ex,
+                    "The GitHub App could not authenticate for {Repository}; using the person's own credential.",
+                    repositoryUrl);
+                return Observable.Return<string?>(null);
+            });
     }
 
     // ContentAs (tolerant): typed → as-is, degraded JsonElement → recovered, otherwise
