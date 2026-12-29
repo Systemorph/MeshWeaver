@@ -99,6 +99,8 @@ Two importer rules make a root claim **durable** (`StaticRepoImporter`):
 - **`EnsureRoot` leaves a claimed root untouched** — it never re-materialises a root whose `SyncBehavior != Include` (re-materialising would reset the claim to `Include` and re-enable sync).
 - **The root claim is read authoritatively.** `ReadClaimedRoots` reads each partition root via `GetMeshNodeStream` (the authoritative single-node read), **not** the eventually-consistent snapshot query — a claim set moments before an import would otherwise read back as `Include` and the partition would be re-synced. This is the [CQRS rule](/Doc/Architecture/CqrsAndContentAccess): never decide on a single node's content from `Query`. (The lagged snapshot reading the claim is exactly what re-synced `Provider` and clobbered the admin's Anthropic key, 2026-06-25.)
 
+**An edit on the root is kept in a two-way sync.** The root follows the same rule as every other node (`ImportConflictPolicy.PreservesServerCopyOf`, #10438): what a person changed there since the last sync stays, the import's log says so (`activity.import.keptLocalChange`), and it counts as preserved, so the last-sync time does not move past it. A one-way sync and a forced import write the repository's root, as before.
+
 ### 🚨 A claim protects a node from being OVERWRITTEN — never from being CREATED
 
 **Claim the narrowest thing that carries the edit.** `ExcludeThisOnly` claims the node an admin
