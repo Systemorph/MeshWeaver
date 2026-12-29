@@ -57,8 +57,7 @@ public class ACascadeAsksAgainWhenTheStoreIsBusyTest(ITestOutputHelper output) :
         return await Observable.Interval(TimeSpan.FromMilliseconds(50)).StartWith(0L)
             .Select(_ => hosted.Hubs.FirstOrDefault(h =>
                 ActivationRecycle.PathOf(h) == path && h.RunLevel == MessageHubRunLevel.Started))
-            .Where(h => h is not null)
-            .Select(h => h!)
+            .OfType<IMessageHub>()
             .Should().Within(TestTimeouts.Convergence)
             .Emit($"{path} must appear among the mesh hub's hosted hubs as Started", ct);
     }
