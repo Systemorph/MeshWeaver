@@ -467,7 +467,9 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
                 .FirstAsync()
                 .Timeout(TestTimeouts.Convergence)
                 .Await(ct);
-            refused.Exception.Should().BeOfType<OperationCanceledException>("acquisition used the whole half-hold");
+            // #9212: not a host stop. Its own end, so the pass is recorded and logged at Warning.
+            refused.Exception.Should().BeOfType<PrebuiltBundleRetentionPassStoppedException>("acquisition used the whole half-hold")
+                .Which.End.Should().Be(PrebuiltBundleRetentionPassStoppedException.AcquisitionOutlastedHold);
             late.Entries.Should().Be(0, "a pass with no deadline left must not touch the store");
             // The skipped pass leaves its lease to lapse; free it here so the other tests' epochs are not held.
             var left = await Sees(hub, lease => lease.Replica == "silo-late", ct);
@@ -486,6 +488,44 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
                 .Await(ct);
             ran.Should().Be(0, "NEGATIVE CONTROL: with the deadline still ahead the pass runs");
             onTime.Entries.Should().Be(1);
+            passed = true;
+        }
+        finally
+        {
+            await LeaveLapsed(passed, ct);
+        }
+    }
+
+    /// <summary>
+    /// #9212 — a pass that outlives its deadline is stopped with an end of its own, not with the plain
+    /// cancellation the hosted service reads as the host stopping, and it still leaves its lease to lapse.
+    /// The clock leaves one second of the half-hold; the pass is parked and never finishes.
+    /// </summary>
+    [Fact]
+    public async Task APassThatOutlivesItsDeadline_IsStoppedAsReachingTheDeadline_AndKeepsTheLease()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var passed = false;
+        try
+        {
+            var hub = SiloMeshHub(0);
+            var t = new DateTimeOffset(2506, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            var parked = new ControlledPass(0);
+
+            var ended = await PrebuiltBundleRetentionLease
+                .RunLeased(hub, new SteppingClock(t, t + PrebuiltBundleRetentionLease.PassDeadline(Hold) - TimeSpan.FromSeconds(1)),
+                    Hold, "silo-parked", parked.Run,
+                    verdict => throw new InvalidOperationException($"PRECONDITION: the lease is free at a fresh epoch: {verdict}"),
+                    NoReleaseFault)
+                .Materialize()
+                .FirstAsync()
+                .Timeout(TestTimeouts.Convergence)
+                .Await(ct);
+
+            ended.Exception.Should().BeOfType<PrebuiltBundleRetentionPassStoppedException>("the pass never finished on its own")
+                .Which.End.Should().Be(PrebuiltBundleRetentionPassStoppedException.DeadlineReached);
+            var left = await Sees(hub, lease => lease.Replica == "silo-parked", ct);
+            left.IsLapsed.Should().BeFalse("a pass that was cut leaves its lease to lapse, it does not release it");
             passed = true;
         }
         finally
@@ -538,8 +578,9 @@ public class PrebuiltBundleRetentionLeaseAcrossSilosTest : IClassFixture<Retenti
                 .FirstAsync()
                 .Timeout(TestTimeouts.Convergence)
                 .Await(ct);
-            ended.Exception.Should().BeOfType<OperationCanceledException>(
-                "a holder whose claim is gone must stop — two replicas sweeping one store is what the lease exists to prevent");
+            ended.Exception.Should().BeOfType<PrebuiltBundleRetentionPassStoppedException>(
+                    "a holder whose claim is gone must stop — two replicas sweeping one store is what the lease exists to prevent")
+                .Which.End.Should().Be(PrebuiltBundleRetentionPassStoppedException.LeaseLost);
             await holder.Ended.Timeout(TestTimeouts.Convergence).Await(ct);
             holder.Entries.Should().Be(1);
 

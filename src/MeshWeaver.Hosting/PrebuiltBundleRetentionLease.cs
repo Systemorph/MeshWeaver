@@ -14,6 +14,36 @@ using Microsoft.Extensions.DependencyInjection;
 namespace MeshWeaver.Hosting;
 
 /// <summary>
+/// The lease ended a retention pass before it produced a result (#9212): taking the lease used up half its
+/// hold, the pass outlived its deadline, or the lease was lost.
+///
+/// <para>It IS an <see cref="OperationCanceledException"/>, because everything about the lease must go on
+/// reading it as a cancellation: the pass may still be winding down its leaf, so the lease is left to lapse
+/// and never released (<see cref="PrebuiltBundleRetentionLease.ReleasedAtTerminal"/>). It is a type of its own
+/// because it is NOT the host stopping: the process lives on, and an operator must be able to read that the
+/// pass did not finish. The hosted service records it on <see cref="PrebuiltBundleRetentionStatus.LastStop"/>
+/// and logs it at Warning.</para>
+/// </summary>
+/// <param name="end">Which end this is: one of the constants of this class.</param>
+/// <param name="message">What happened, for the operator.</param>
+/// <param name="innerException">The fault behind it, when there is one.</param>
+public sealed class PrebuiltBundleRetentionPassStoppedException(string end, string message, Exception? innerException = null)
+    : OperationCanceledException(message, innerException)
+{
+    /// <summary>Taking the lease used up half its hold, so the pass did not start.</summary>
+    public const string AcquisitionOutlastedHold = "ACQUISITION OUTLASTED HALF THE HOLD";
+
+    /// <summary>The pass was still running, or still waiting to see its own claim, at half its hold.</summary>
+    public const string DeadlineReached = "DEADLINE REACHED";
+
+    /// <summary>The live lease no longer carries this pass's claim, or can no longer be followed.</summary>
+    public const string LeaseLost = "LEASE LOST";
+
+    /// <summary>Which end this is.</summary>
+    public string End { get; } = end;
+}
+
+/// <summary>
 /// The content of the prebuilt-bundle retention pass lease (<see cref="PrebuiltBundleRetentionLease.LeasePath"/>).
 ///
 /// <para>🚨 <b>The decision is ONE number, on purpose.</b> A remote <c>Update</c> reaches the lease
@@ -516,7 +546,11 @@ public static class PrebuiltBundleRetentionLease
     /// (<see cref="Fenced"/>), and the holder watches the live lease while its pass runs (<see cref="Lost"/>): once its own claim has
     /// been seen there, any later state that does not carry it (lapsed, unreadable, or another pass's claim)
     /// — and a lease stream that faults or ends — ends the pass with an <see cref="OperationCanceledException"/>, cancelling the pool leaf at its next step
-    /// boundary — the same cooperative bound as the deadline — and leaves the lease alone. COLD.</para>
+    /// boundary — the same cooperative bound as the deadline — and leaves the lease alone.</para>
+    ///
+    /// <para><b>The three ends that are this method's own (#9212)</b> — the take used half the hold, the
+    /// deadline, a lost lease — are a <see cref="PrebuiltBundleRetentionPassStoppedException"/>, so a caller
+    /// can tell them from the host's own stop. COLD.</para>
     /// </summary>
     /// <typeparam name="TResult">The pass's result.</typeparam>
     /// <param name="hub">The hub to write the lease from.</param>
@@ -548,8 +582,8 @@ public static class PrebuiltBundleRetentionLease
             return Take(hub, now, hold, nonce, replica)
                 // The take spends from the same half-hold: its stamp waits for the echo of its own
                 // claim (StampOnceSeen), which a claim the owner lost before it persisted never sends.
-                // 🚨 A TimeoutException, never an OperationCanceledException: the hosted service reports an
-                // OCE as the pool's teardown, at Information (PassLedger.ReportTerminal), so a take whose
+                // 🚨 A TimeoutException, never a plain OperationCanceledException: the hosted service reports
+                // that as the pool's teardown, at Information (PassLedger.ReportTerminal), so a take whose
                 // echo never came would end the pass with nothing on record at the level that ships. As a
                 // fault it is recorded on the pass status and logged at Warning as a pass that collected
                 // nothing, which is what happened.
@@ -568,7 +602,8 @@ public static class PrebuiltBundleRetentionLease
                     if (deadline <= TimeSpan.Zero)
                         // Acquisition used the whole half-hold: the pass does not start, and the lease is
                         // left to lapse like a cut pass's — say so; this pass is skipped, not cut.
-                        return Observable.Throw<TResult>(new OperationCanceledException(
+                        return Observable.Throw<TResult>(new PrebuiltBundleRetentionPassStoppedException(
+                            PrebuiltBundleRetentionPassStoppedException.AcquisitionOutlastedHold,
                             $"taking the prebuilt-bundle retention lease outlasted half its hold ({PassDeadline(hold)}), "
                             + "so the pass did not start — its sweep could have overlapped the next holder's; "
                             + "the lease is left to lapse and the next pass re-plans"));
@@ -576,7 +611,8 @@ public static class PrebuiltBundleRetentionLease
                         WhileHeld(hub, verdict.Lease!.Claim, verdict.Lease.Generation, Observable.Defer(pass))
                             // Unsubscribing cancels the pool leaf, so a pass past its deadline stops at
                             // its next step boundary — with the other half of the hold to reach it.
-                            .Timeout(deadline, Observable.Throw<TResult>(new OperationCanceledException(
+                            .Timeout(deadline, Observable.Throw<TResult>(new PrebuiltBundleRetentionPassStoppedException(
+                                PrebuiltBundleRetentionPassStoppedException.DeadlineReached,
                                 $"the prebuilt-bundle retention pass outlived half its lease hold ({deadline}) "
                                 + "and was stopped, so no other replica's pass can overlap it; the lease is left "
                                 + "to lapse and the next pass re-plans what this one did not reach"))),
@@ -714,17 +750,20 @@ public static class PrebuiltBundleRetentionLease
         return live
             .SkipWhile(lease => !Ours(lease) && !Superseded(lease))
             .Where(lease => !Ours(lease))
-            .Select(lease => new OperationCanceledException(
+            .Select(OperationCanceledException (lease) => new PrebuiltBundleRetentionPassStoppedException(
+                PrebuiltBundleRetentionPassStoppedException.LeaseLost,
                 "the prebuilt-bundle retention lease this pass held no longer names it (now: "
                 + (lease is null ? "unreadable" : lease.Claim <= 0 ? "lapsed" : $"pass {lease.Holder}")
                 + (lease is null ? "" : $" at generation {lease.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture)}")
                 + $"; this pass took generation {generation.ToString(System.Globalization.CultureInfo.InvariantCulture)}"
                 + ") — its owner lost the claim or another replica took it, so this pass stops at its next "
                 + "step boundary rather than sweep beside another; the next pass re-plans what it did not reach"))
-            .Catch<OperationCanceledException, Exception>(fault => Observable.Return(new OperationCanceledException(
+            .Catch<OperationCanceledException, Exception>(fault => Observable.Return<OperationCanceledException>(new PrebuiltBundleRetentionPassStoppedException(
+                PrebuiltBundleRetentionPassStoppedException.LeaseLost,
                 "the prebuilt-bundle retention lease this pass held can no longer be followed, so a loss could not be "
                 + "seen — the pass stops at its next step boundary and leaves the lease to lapse", fault)))
-            .Concat(Observable.Defer(() => Observable.Return(new OperationCanceledException(
+            .Concat(Observable.Defer(() => Observable.Return<OperationCanceledException>(new PrebuiltBundleRetentionPassStoppedException(
+                PrebuiltBundleRetentionPassStoppedException.LeaseLost,
                 "the prebuilt-bundle retention lease this pass held stopped being followed (its stream ended), so a "
                 + "loss could not be seen — the pass stops at its next step boundary and leaves the lease to lapse"))))
             .Take(1);

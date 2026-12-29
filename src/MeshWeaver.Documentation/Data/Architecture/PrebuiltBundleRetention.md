@@ -113,6 +113,17 @@ The rest of the plan stays on the share for the next pass. An interruption never
 collectable, only how much of it one pass reaches
 ([Controlled I/O Pooling — a blocking leaf that WALKS](../ControlledIoPooling)).
 
+**A pass the lease ends says so too** (#9212). Three ends are the pass's own and not a shutdown:
+taking the lease used up half its hold, the pass reached its deadline, or the lease was lost. Each is a
+`PrebuiltBundleRetentionPassStoppedException`. While the host runs on, the service records it on
+`PrebuiltBundleRetentionStatus.LastStop` and logs one Warning, `PrebuiltBundleRetention: pass STOPPED —`,
+followed by `ACQUISITION OUTLASTED HALF THE HOLD`, `DEADLINE REACHED` or `LEASE LOST`. It is not a `pass
+outcome` line: a sweep that had already started writes its own `INTERRUPTED` outcome with what it removed,
+and one that never started has no outcome. When the host is stopping (`ApplicationStopping`) nothing is
+recorded and the line stays at Information, because the teardown also ends the lease stream a pass
+follows. All three used to be reported as a shutdown, so a sweep that never completed looked like one
+that was not due.
+
 **Reading it today is break-glass.** `PrebuiltBundleRetentionStatus` is written and has no reader:
 the ledger is a file on the data volume and the log line is in Loki — since #6991 as one
 `PrebuiltBundleRetention: pass outcome` Warning per pass, carrying the denominator and the kept
@@ -521,8 +532,8 @@ replica that had released 24 minutes earlier.
 
 | Pinned by | What it fails on |
 |---|---|
-| `PrebuiltBundleRetentionLeaseAcrossSilosTest` (`MeshWeaver.Hosting.Orleans.Test`) | two silos passing at one instant where both sweep or neither is told who does; a finished pass that keeps the lease; a dead pass's lease that never lapses, or one released by a token that no longer holds it; a lease shape the owner's merge can tear, or a lapsed value it omits from the base; a hold dated from when the pass was queued rather than started; a claimant that sweeps although its stamp found another replica's claim; a holder that keeps sweeping after the lease it held was reloaded lapsed and taken by another replica |
-| `PrebuiltBundleRetentionLeaseTerminalTest` (`MeshWeaver.Hosting.Test`) | a release per result instead of once at the terminal; an empty pass that never releases; a release fault that replaces a successful sweep's result or a faulted pass's own fault; a cancelled pass that releases; a stamp that decides "not held" on a mirror still carrying the lease from before its own take |
+| `PrebuiltBundleRetentionLeaseAcrossSilosTest` (`MeshWeaver.Hosting.Orleans.Test`) | two silos passing at one instant where both sweep or neither is told who does; a finished pass that keeps the lease; a dead pass's lease that never lapses, or one released by a token that no longer holds it; a lease shape the owner's merge can tear, or a lapsed value it omits from the base; a hold dated from when the pass was queued rather than started; a claimant that sweeps although its stamp found another replica's claim; a holder that keeps sweeping after the lease it held was reloaded lapsed and taken by another replica; a pass cut at its deadline, at a used-up acquisition or by a lost lease that ends as a plain cancellation |
+| `PrebuiltBundleRetentionLeaseTerminalTest` (`MeshWeaver.Hosting.Test`) | a release per result instead of once at the terminal; an empty pass that never releases; a release fault that replaces a successful sweep's result or a faulted pass's own fault; a cancelled pass that releases; a pass the lease ended that leaves nothing on the status or below Warning, or a host stop that is reported as one; a stamp that decides "not held" on a mirror still carrying the lease from before its own take |
 
 ## Rolling it out
 

@@ -18,6 +18,7 @@ public sealed class PrebuiltBundleRetentionStatus
 {
     private PrebuiltBundleSweepResult? last;
     private string? lastFault;
+    private string? lastStop;
 
     /// <summary>The last pass's result, or null when none has run yet.</summary>
     public PrebuiltBundleSweepResult? Last => Volatile.Read(ref last);
@@ -25,14 +26,31 @@ public sealed class PrebuiltBundleRetentionStatus
     /// <summary>Why the last pass faulted before producing a result, or null.</summary>
     public string? LastFault => Volatile.Read(ref lastFault);
 
+    /// <summary>
+    /// Why the lease ended the last pass before it produced a result (#9212) — one of the ends
+    /// <see cref="PrebuiltBundleRetentionPassStoppedException"/> names, and what happened — or null.
+    /// A host that is stopping records nothing here.
+    /// </summary>
+    public string? LastStop => Volatile.Read(ref lastStop);
+
     internal void Record(PrebuiltBundleSweepResult result)
     {
         Volatile.Write(ref last, result);
         Volatile.Write(ref lastFault, null);
+        Volatile.Write(ref lastStop, null);
     }
 
-    internal void RecordFault(Exception exception) =>
+    internal void RecordFault(Exception exception)
+    {
         Volatile.Write(ref lastFault, $"{exception.GetType().Name}: {exception.Message}");
+        Volatile.Write(ref lastStop, null);
+    }
+
+    internal void RecordStop(PrebuiltBundleRetentionPassStoppedException stop)
+    {
+        Volatile.Write(ref lastStop, $"{stop.End}: {stop.Message}");
+        Volatile.Write(ref lastFault, null);
+    }
 }
 
 /// <summary>
@@ -116,19 +134,8 @@ public sealed class PrebuiltBundleRetentionHostedService(
         var ticks = bake.Take(1).Concat(Observable.Timer(retention.Interval, retention.Interval).Select(_ => Unit.Default));
 
         schedule = ticks
-            .Select(_ => GuardedPass(Observable.Defer(() => RunPass(root, pool)), status.Record, ex =>
-            {
-                status.RecordFault(ex);
-                PassLedger.ReportTerminal(PrebuiltBundleStore.PassName, logger, ex,
-                    ": the pass over {Root} faulted — nothing was collected; the next pass plans it again",
-                    root);
-            }, cancelled =>
-                // Not a fault and not "nothing was collected": the pool ended the pass (teardown).
-                // The pass has already recorded its INTERRUPTED outcome (and, during collection,
-                // written what it removed to the ledger); this line adds no second verdict.
-                PassLedger.ReportTerminal(PrebuiltBundleStore.PassName, logger, cancelled,
-                    ": the pass over {Root} faulted — nothing was collected; the next pass plans it again",
-                    root)))
+            .Select(_ => ReportedPass(
+                Observable.Defer(() => RunPass(root, pool)), status, logger, root, lifetime.ApplicationStopping))
             .Concat()
             .Subscribe(
                 _ => { },
@@ -207,12 +214,62 @@ public sealed class PrebuiltBundleRetentionHostedService(
         stamps.Zip(pinned, (s, p) => (s, p)).SelectMany(refs => sweep(refs.s, refs.p));
 
     /// <summary>
+    /// One pass of the schedule, its end reported: a result or a fault goes to <paramref name="status"/>
+    /// (a fault also to the log), and an <see cref="OperationCanceledException"/> is told apart (#9212):
+    /// <list type="bullet">
+    ///   <item><description>The lease ended the pass (<see cref="PrebuiltBundleRetentionPassStoppedException"/>)
+    ///     while the host runs on: recorded on the status and logged at Warning. It used to be reported as a
+    ///     teardown, at Information, which does not ship, so a sweep that never completes read like one that
+    ///     was not due.</description></item>
+    ///   <item><description>The host is stopping (<paramref name="stopping"/>), or the pool cancelled the pass:
+    ///     Information, and nothing on the status. The token is asked even for a pass the lease ended, because
+    ///     a stopping host tears down the lease stream the pass follows, which reads as a lost
+    ///     lease.</description></item>
+    /// </list>
+    /// </summary>
+    /// <param name="pass">One pass.</param>
+    /// <param name="status">Where the pass's end is recorded.</param>
+    /// <param name="logger">Where the pass's end is logged.</param>
+    /// <param name="root">The store's root, for the log line.</param>
+    /// <param name="stopping">The host's stopping token.</param>
+    /// <returns>One <see cref="Unit"/> per pass, however it ended.</returns>
+    internal static IObservable<Unit> ReportedPass(
+        IObservable<PrebuiltBundleSweepResult> pass, PrebuiltBundleRetentionStatus status, ILogger logger, string root,
+        CancellationToken stopping) =>
+        GuardedPass(pass, status.Record, ex =>
+        {
+            status.RecordFault(ex);
+            PassLedger.ReportTerminal(PrebuiltBundleStore.PassName, logger, ex,
+                ": the pass over {Root} faulted — nothing was collected; the next pass plans it again",
+                root);
+        }, cancelled =>
+        {
+            if (cancelled is PrebuiltBundleRetentionPassStoppedException stop && !stopping.IsCancellationRequested)
+            {
+                status.RecordStop(stop);
+                // Deliberately not a "pass outcome" line: a sweep that had started writes its own
+                // INTERRUPTED outcome, with what it removed, and one pass reports one outcome (PassLedger).
+                logger.LogWarning(stop,
+                    "{Pass}: pass STOPPED — {End}: the pass over {Root} ended without a result: {Reason}. What a sweep "
+                    + "that had started removed is on its own INTERRUPTED outcome line",
+                    PrebuiltBundleStore.PassName, stop.End, root, stop.Message);
+                return;
+            }
+            // Not a fault and not "nothing was collected": teardown ended the pass. The pass has already
+            // recorded its INTERRUPTED outcome (and, during collection, written what it removed to the
+            // ledger); this line adds no second verdict.
+            PassLedger.ReportTerminal(PrebuiltBundleStore.PassName, logger, cancelled,
+                ": the pass over {Root} faulted — nothing was collected; the next pass plans it again",
+                root);
+        });
+
+    /// <summary>
     /// Bounds a pass's failure to THAT pass: a faulted pass is reported to <paramref name="fault"/>
     /// (surfaced — log + status — never swallowed) and completes, so the schedule's next tick
     /// re-reads everything from scratch instead of the subscription dying on the error.
     ///
-    /// <para>🚨 A pass the I/O pool CANCELLED (an <see cref="OperationCanceledException"/> — the
-    /// drain at silo teardown, MeshWeaver#7049) goes to <paramref name="cancelled"/>, never to
+    /// <para>🚨 A pass that was CANCELLED (an <see cref="OperationCanceledException"/> — the I/O pool's
+    /// drain at silo teardown, MeshWeaver#7049, or the lease ending the pass, #9212) goes to <paramref name="cancelled"/>, never to
     /// <paramref name="fault"/>: it is not a fault, and the fault report's "nothing was collected"
     /// would contradict an interrupted pass that had already removed something.</para>
     /// </summary>
@@ -220,7 +277,7 @@ public sealed class PrebuiltBundleRetentionHostedService(
     /// <param name="pass">One pass.</param>
     /// <param name="record">Receives a completed pass's result.</param>
     /// <param name="fault">Receives a faulted pass's error.</param>
-    /// <param name="cancelled">Receives the cancellation of a pass the pool ended.</param>
+    /// <param name="cancelled">Receives the cancellation of a pass the pool or the lease ended.</param>
     /// <returns>One <see cref="Unit"/> per pass, faulted, cancelled or not.</returns>
     internal static IObservable<Unit> GuardedPass<TResult>(
         IObservable<TResult> pass, Action<TResult> record, Action<Exception> fault,

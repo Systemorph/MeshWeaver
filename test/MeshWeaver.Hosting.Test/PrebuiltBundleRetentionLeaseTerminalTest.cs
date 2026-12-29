@@ -136,11 +136,12 @@ public class PrebuiltBundleRetentionLeaseTerminalTest
         var release = new CountingRelease();
         var outcome = new Outcome<int>();
         outcome.Observe(PrebuiltBundleRetentionLease.ReleasedAtTerminal(
-            Observable.Throw<int>(new OperationCanceledException("deadline")), release.Release, _ => { }));
+            Observable.Throw<int>(new PrebuiltBundleRetentionPassStoppedException(
+                PrebuiltBundleRetentionPassStoppedException.DeadlineReached, "deadline")), release.Release, _ => { }));
 
         release.Subscriptions.Should().Be(0,
             "a cancelled pass may still be winding down its leaf — handing the store over under it would overlap two sweeps");
-        outcome.Error.Should().BeOfType<OperationCanceledException>();
+        outcome.Error.Should().BeOfType<PrebuiltBundleRetentionPassStoppedException>();
     }
 
     // ── Lost: when the holder must stop (review of #7515) ─────────────────────────────────────────────
@@ -304,7 +305,7 @@ public class PrebuiltBundleRetentionLeaseTerminalTest
 
         live.OnCompleted();
         pass.Subscriptions.Should().Be(0);
-        outcome.Error.Should().BeOfType<OperationCanceledException>(
+        outcome.Error.Should().BeOfType<PrebuiltBundleRetentionPassStoppedException>(
             "a lease that can no longer be followed stops the holder before it starts, and leaves the lease to lapse");
     }
 
@@ -323,7 +324,7 @@ public class PrebuiltBundleRetentionLeaseTerminalTest
         outcome.Values.Should().Equal(1);
 
         live.OnNext(Claimed(ClaimedAt, 9, OurGeneration - 1));
-        outcome.Error.Should().BeOfType<OperationCanceledException>("once seen, any state without the claim is a loss");
+        outcome.Error.Should().BeOfType<PrebuiltBundleRetentionPassStoppedException>("once seen, any state without the claim is a loss");
     }
 
     [Fact]
@@ -359,7 +360,7 @@ public class PrebuiltBundleRetentionLeaseTerminalTest
         live.OnError(fault);
 
         pass.Subscriptions.Should().Be(0);
-        outcome.Error.Should().BeOfType<OperationCanceledException>(
+        outcome.Error.Should().BeOfType<PrebuiltBundleRetentionPassStoppedException>(
             "never an ordinary fault, which would release the lease").Which.InnerException.Should().BeSameAs(fault);
     }
 
