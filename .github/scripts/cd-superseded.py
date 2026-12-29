@@ -334,8 +334,9 @@ def main() -> int:
         try:
             listing = retried(lambda: tagged(args.repository))
             if args.listing_out:
-                with open(args.listing_out, "w", encoding="utf-8") as handle:
+                with open(f"{args.listing_out}.part", "w", encoding="utf-8") as handle:
                     json.dump(listing, handle)
+                os.replace(handle.name, args.listing_out)       # the whole listing, or no file
             sets = sets_of_line(listing, args.major)
             if args.newest_set:
                 print(f"newest set of line {args.major}.x in {args.repository}: {sets[0][1] if sets else '<none>'}")

@@ -2869,6 +2869,12 @@ def run_baseline(root: Path, rows: list[dict], az_fail: bool = False) -> tuple[i
 
 
 def run_baseline_cases(root, case) -> None:
+    import yaml
+
+    steps = yaml.safe_load((root / WORKFLOW).read_text())["jobs"]["gate"]["steps"]
+    pair = [(s["id"], s.get("if")) for s in steps if s.get("id") in ("relevance", "baseline")]
+    case("the listing is written before the baseline is read, by steps of one job that always run",
+         pair == [("relevance", None), ("baseline", None)], str(pair))
     others = quiet_line_registry(quiet=False)
     line3 = {"digest": "sha256:3", "tags": [QUIET_SET, "c18214d", "staging-c18214d-51933202073", "3-latest"]}
     rc, out, log = run_baseline(root, others + [{**line3, "tags": line3["tags"] + ["main3"]}])
@@ -2880,7 +2886,7 @@ def run_baseline_cases(root, case) -> None:
          f"rc={rc} out={out} log={log[-600:]}")
     rc, out, log = run_baseline(root, others + [line3], az_fail=True)
     case("control: tags that could not be listed are NO baseline either, for that reason",
-         rc == 0 and "digest" not in out and "could not be read" in out.get("reason", "") and "::warning::" in log,
+         rc == 0 and "digest" not in out and "relevance step" in out.get("reason", "") and "::warning::" in log,
          f"rc={rc} out={out} log={log[-600:]}")
 
 
