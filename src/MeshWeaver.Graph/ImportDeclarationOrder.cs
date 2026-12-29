@@ -181,6 +181,10 @@ internal static class ImportDeclarationExtensions
     /// another replica has and this one lacks is a Warning. A record that stays unreadable or
     /// unwritable after <see cref="Waits"/> makes the replica yield, unless the cluster knows it to be
     /// the only member: then nobody can disagree with it.
+    ///
+    /// <para>A record whose owner is RECYCLING is a state that passes, and a roll can cause it: a Warning,
+    /// and whoever owns the source asks again (Systemorph/MeshWeaver.Plugins#9070). Any other fault of
+    /// the record is an Error.</para>
     /// </summary>
     /// <param name="hub">The import hub.</param>
     /// <param name="source">The source being imported.</param>
@@ -228,16 +232,26 @@ internal static class ImportDeclarationExtensions
             })
             .Catch<string?, Exception>(ex =>
             {
-                var yields = !replica.IsAlone;
-                logger?.LogError(ex,
+                // A leaving process is refused every read and write until it is gone, so it imports
+                // nothing, not even as the last member. Its successor does.
+                var leaving = hub.IsLeaving();
+                var yields = leaving || !replica.IsAlone;
+                logger?.Log(leaving || ex.IsRecyclingRecord() ? LogLevel.Warning : LogLevel.Error, ex,
                     "[StaticRepoImport] {Partition}: the record of what each replica declares could not be "
                     + "read or written. {Consequence}", source.Partition,
-                    yields
-                        ? "Other replicas may be running, so this one imports nothing and prunes nothing "
-                          + "until the cluster's membership changes."
-                        : "This is the only replica, so it imports.");
+                    leaving
+                        ? "This process is stopping, so it imports nothing and prunes nothing."
+                        : yields
+                            ? "Other replicas may be running, so this one imports nothing and prunes nothing "
+                              + "until its source's owner asks again."
+                            : "This is the only replica, so it imports.");
                 return Observable.Return(yields ? StaticRepoImportResult.OrderUnknownOutcome : null);
             });
+
+    /// <summary>Whether the record's owner refused because its address is recycling, on the read or on the write.</summary>
+    private static bool IsRecyclingRecord(this Exception fault) =>
+        fault is AddressRecyclingException
+            or StaticRepoImporter.UpsertRefusedException { Reason: NodeUpsertRejectionReason.AddressRecycling };
 
     /// <summary>The waits between attempts at a record that cannot be read or written.</summary>
     private static readonly ImmutableArray<TimeSpan> Waits = [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3)];
