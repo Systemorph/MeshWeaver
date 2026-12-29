@@ -36,6 +36,8 @@ public sealed record StaticRepoImportResult(string Partition, string Fingerprint
     /// The <see cref="Outcome"/> of an import that yielded because the record of what each replica
     /// declares could not be read or written while other replicas were running: importing without an
     /// order is what makes two replicas prune each other's nodes (MeshWeaver#10332).
+    /// Not a verdict: a roll can recycle the record's owner, for example. So the owner of the source
+    /// asks again on a bounded backoff, without waiting for the cluster's next membership change.
     /// </summary>
     public const string OrderUnknownOutcome = "DeclarationOrderUnknown";
 
@@ -4587,7 +4589,7 @@ public static class StaticRepoImporter
     /// </summary>
     /// <param name="message">The refusal message, unchanged from before.</param>
     /// <param name="reason">The owner's structured rejection reason.</param>
-    private sealed class UpsertRefusedException(string message, NodeUpsertRejectionReason reason)
+    internal sealed class UpsertRefusedException(string message, NodeUpsertRejectionReason reason)
         : InvalidOperationException(message)
     {
         /// <summary>Why the owner refused.</summary>
