@@ -32,7 +32,9 @@ as a tracked activity, so you see **progress** and can **cancel** it.
 
 Everything is configured in the Space's **Settings → GitHub Sync** tab. Your GitHub
 connection is **personal**: you authorize once with your own GitHub account, every
-commit and pull request is authored as you, and your token never leaves your account.
+commit is authored as you, and your token never leaves your account. A pull request opened
+from the tab carries the name of the platform's GitHub App where that App is installed on the
+repository's account ([§5](#who-a-pull-request-is-opened-as)).
 
 For the underlying, fingerprint-gated *import-source* model (platform content synced
 from a repo at a release tag), see [DataSyncSetup.md](/Doc/Architecture/DataSyncSetup).
@@ -665,6 +667,25 @@ This is a four-step flow, all in the **Pull request** section:
    node and a PR is opened on GitHub head → base. Only the **immutable handle** — the PR
    **number** and **URL** — is written back onto the node (that's how the Space later asks
    GitHub about this PR), and a clickable **link** (`#N ↗`) appears.
+
+#### Who a pull request is opened as
+
+**Submit** opens the pull request under the deployment's GitHub App (`GitHub:App`) when the App's
+own installation is on the account that owns the repository. The person who proposes the change
+needs no GitHub account; the draft node in the Space keeps who wrote it and changed it last. The
+same identity answers **Check status on GitHub**.
+
+| Case | Identity |
+|---|---|
+| The App's own installation is on the repository's account | the App, also for a person who is connected |
+| The repository belongs to another account, or no deployment App is configured | the person's connected credential |
+| GitHub refuses the App for this repository, because the installation leaves it out or lacks the permission (logged as a warning) | the person's connected credential |
+| None of these is available | refused: *Connect your GitHub account first* |
+
+The App's token is minted for that one repository and for pull requests only. The instance's own App
+(`InstanceGitHubApp`) never opens one: it is read-only. **Merging and
+commenting are not covered**: they always need the person's own credential, because they are that
+person's decision. Pinned by `PullRequestUnderAppTest`.
 
 ### Pull request status is read live — never replicated
 
