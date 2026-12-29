@@ -1042,7 +1042,7 @@ at Information, so whether a pass ran, what it removed and whether it refused we
 
 | collector | runs | outcome line |
 |---|---|---|
-| prebuilt-bundle retention | at boot and every `Interval` (daily), per replica | `PrebuiltBundleRetention: pass outcome — REPORT ONLY / COLLECTED / ABORTED / INTERRUPTED / FAULTED …` |
+| prebuilt-bundle retention | at boot and every `Interval` (daily), per replica | `PrebuiltBundleRetention: pass outcome — REPORT ONLY / COLLECTED / ABORTED / INTERRUPTED / FAULTED …`; `PrebuiltBundleRetention: pass STOPPED — …` when its lease ended the pass |
 | assembly-cache retention | once per pod start | `AssemblyCacheRetention: pass outcome — REPORT ONLY / COLLECTED / ABORTED / INTERRUPTED / FAULTED …` |
 | modules GC | once per pod start | `Modules GC: pass outcome — COLLECTED / FAILED CLOSED / SKIPPED / INTERRUPTED / FAULTED …` |
 
