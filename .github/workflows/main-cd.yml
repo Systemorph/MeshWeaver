@@ -1344,8 +1344,8 @@ jobs:
           if rows=$(cat "${RUNNER_TEMP:-/tmp}/tester-tags.json"); then
             row=$(printf '%s' "$rows" | jq -c --arg label "$LABEL" '[.[] | select(.tags != null) | select(.tags | index($label))] | .[0] // empty')
           else
-            echo "reason=ACR manifest metadata for mw-plugin-test could not be read" >> "$GITHUB_OUTPUT"
-            echo "::warning::satellite-compat baseline NOT established: ACR manifest metadata for mw-plugin-test could not be read — every compat leg will refuse to judge this run"
+            echo "reason=the tag listing of mw-plugin-test that the relevance step writes could not be read" >> "$GITHUB_OUTPUT"
+            echo "::warning::satellite-compat baseline NOT established: the tag listing of mw-plugin-test that the relevance step writes could not be read (that step's log says why) — every compat leg will refuse to judge this run"
             exit 0
           fi
           if [ -z "$row" ]; then
