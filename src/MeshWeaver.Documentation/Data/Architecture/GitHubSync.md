@@ -672,7 +672,7 @@ This is a four-step flow, all in the **Pull request** section:
 
 **Submit** opens the pull request under the deployment's GitHub App (`GitHub:App`) when the App's
 own installation is on the account that owns the repository. The person who proposes the change
-needs no GitHub account, and the submit activity in the Space records who pressed the button. The
+needs no GitHub account; the draft node in the Space keeps who wrote it and changed it last. The
 same identity answers **Check status on GitHub**.
 
 | Case | Identity |
