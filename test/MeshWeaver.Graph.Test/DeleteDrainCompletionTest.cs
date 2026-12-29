@@ -97,6 +97,12 @@ internal sealed class LatentDeleteStorageAdapter(InMemoryStorageAdapter inner) :
     /// </summary>
     public bool HangInsideLane { get; set; }
 
+    /// <summary>
+    /// When set, every write under <see cref="LatencyRoot"/> is admitted through THIS pool before it reaches the
+    /// store - a write that waits its turn in the backend's write lane (#10447).
+    /// </summary>
+    public IIoPool? WriteLane { get; set; }
+
     private long _laneAsked;
 
     private long _laneAdmittedAt;
@@ -278,7 +284,9 @@ internal sealed class LatentDeleteStorageAdapter(InMemoryStorageAdapter inner) :
 
     /// <inheritdoc />
     public IObservable<MeshNode?> Write(MeshNode node, JsonSerializerOptions options)
-        => inner.Write(node, options);
+        => WriteLane is { } lane && UnderLatencyRoot(node.Path)
+            ? lane.InvokeObservable(ct => inner.Write(node, options))
+            : inner.Write(node, options);
 
     /// <inheritdoc />
     public IObservable<bool?> WriteIfVersion(
