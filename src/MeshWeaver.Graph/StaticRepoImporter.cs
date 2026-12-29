@@ -1480,7 +1480,7 @@ public static class StaticRepoImporter
                     // No attempt runs on the skip path (nothing is imported), so there is no activity to
                     // log to — passing the LOCK's path here would resurrect the very "write progress into
                     // the durable marker" shape #919 removed, on a node that may itself be the faulted one.
-                    return EnsureRoot(hub, source, root, activityPath: null, logger, refreshExisting: false)
+                    return EnsureRoot(hub, source, root, activityPath: null, logger, policy: null, refreshExisting: false)
                         .SelectMany(_ => governance.Length == 0
                             ? Observable.Return(0)
                             : governance
@@ -1825,9 +1825,9 @@ public static class StaticRepoImporter
             // 🚨 #6628 — EnsureRoot's answer is KEPT: the root is in the manifest like every other
             // source node, and the manifest may claim its token only when this write was acknowledged
             // (a claimed root is left untouched, and an "already exists" applied nothing).
-            .SelectMany(_ => EnsureRoot(hub, source, root, activityPath, logger))
-            .SelectMany(rootWrites => existingSubtrees.Take(1)
-                .Select(listed => (listed.Items, listed.Gap, RootWritten: rootWrites > 0)))
+            .SelectMany(_ => EnsureRoot(hub, source, root, activityPath, logger, policy))
+            .SelectMany(rootOutcome => existingSubtrees.Take(1)
+                .Select(listed => (listed.Items, listed.Gap, Root: rootOutcome)))
             .Take(1)
             // Authoritatively read each partition ROOT's claim (GetMeshNodeStream, NOT the lagged query
             // snapshot above): a just-set "sync: none" (ExcludeThisAndChildren) must be honoured even
@@ -1854,7 +1854,7 @@ public static class StaticRepoImporter
                     // partition now that updates recompile what they change).
                     ReadNodeManifest(hub, source.Partition),
                     (claimedRoots, previousContent, nodeManifest) =>
-                        (existingItems: rooted.Items, listGap: rooted.Gap, rootWritten: rooted.RootWritten,
+                        (existingItems: rooted.Items, listGap: rooted.Gap, root: rooted.Root,
                             claimedRoots, previousContent, nodeManifest)))
             .SelectMany(snapshot =>
             {
@@ -2240,10 +2240,7 @@ public static class StaticRepoImporter
                                 // below and NodeTypeCompilationActivity.AppendLogs.
                                 settled.Add(new ImportItem(
                                     Preserved: 1,
-                                    Log: new LogMessage(
-                                        $"↩ Kept local change to {path} (newer on the server — commit to sync it back).",
-                                        Microsoft.Extensions.Logging.LogLevel.Information)
-                                        .WithKey("activity.import.keptLocalChange", ("path", path))));
+                                    Log: KeptLocalChangeLine(path)));
                                 continue;
                             }
 
@@ -2657,7 +2654,7 @@ public static class StaticRepoImporter
                         // full run used to claim every source path that did not FAIL, including the
                         // ones it preserved, skipped as claimed, or never wrote at all, and the next
                         // pass then skipped them for good.
-                        var landed = snapshot.rootWritten && !string.IsNullOrEmpty(root.Path)
+                        var landed = snapshot.root == RootOutcome.Written && !string.IsNullOrEmpty(root.Path)
                             ? count.Written.Add(root.Path)
                             : count.Written;
                         // Persist the per-node manifest LAST (after upserts + prune) so the NEXT import's
@@ -2710,7 +2707,8 @@ public static class StaticRepoImporter
                             // retirement). All three leave the mesh ahead of the repo, and a run that
                             // leaves the mesh ahead is not Converged — the marker must not licence the
                             // next trigger to skip the instance question the hold depends on.
-                            var preserved = count.Preserved + keptFromPrune.Length + heldTypes.Count;
+                            var preserved = count.Preserved + keptFromPrune.Length + heldTypes.Count
+                                + (snapshot.root == RootOutcome.Kept ? 1 : 0);
                             var preservedNote = preserved > 0 ? $", kept {preserved} local change(s)" : "";
                             // The claimed-skip count is stated whenever it is non-zero — "nothing seeded"
                             // must be greppable rather than silent, whatever the terminal status.
@@ -2967,11 +2965,12 @@ public static class StaticRepoImporter
     /// unchanged-fingerprint boot skip path) an existing root is left entirely untouched — the
     /// fingerprint covers the root, so a matching fingerprint means its content is current and the
     /// refresh write (which activates the root hub and can queue 30s behind a boot storm) is pure
-    /// waste; only an ABSENT root is then (re)created.
+    /// waste; only an ABSENT root is then (re)created. A root <paramref name="policy"/> preserves
+    /// stays as it is.
     /// </summary>
-    private static IObservable<int> EnsureRoot(
+    private static IObservable<RootOutcome> EnsureRoot(
         IMessageHub hub, IStaticRepoSource source, MeshNode root,
-        string? activityPath, ILogger? logger, bool refreshExisting = true)
+        string? activityPath, ILogger? logger, ImportConflictPolicy? policy, bool refreshExisting = true)
     {
         var meshService = hub.ServiceProvider.GetRequiredService<IMeshService>();
         // 🚨 Honour an admin's "stop sync" claim on the partition ROOT. If the EXISTING root carries a
@@ -2994,10 +2993,10 @@ public static class StaticRepoImporter
                         [EnsuringRootLine(source.Partition)], logger!);
                     // Absent → create through the canonical verb — creating a Space triggers eager
                     // schema provisioning + the partition-definition/routing prime + the admin grant.
-                    return Upsert(hub, Materialize(root));
+                    return Upsert(hub, Materialize(root)).Select(WrittenIfAcknowledged);
                 }
                 if (!refreshExisting)
-                    return Observable.Return(0); // present + skip path: verified, nothing to write.
+                    return Observable.Return(RootOutcome.Untouched); // present + skip path: verified, nothing to write.
                 // EXISTING root: check the claim AUTHORITATIVELY (GetMeshNodeStream), never only the
                 // query snapshot — a JUST-SET "sync: none" lags the eventually-consistent query (the
                 // same race ReadClaimedRoots guards; here the stakes are higher because the upsert
@@ -3019,16 +3018,53 @@ public static class StaticRepoImporter
                             logger?.LogDebug(
                                 "[StaticRepoImport] {Partition}: root claimed (SyncBehavior={Behavior}) — leaving untouched.",
                                 source.Partition, current.SyncBehavior);
-                            return Observable.Return(0);
+                            return Observable.Return(RootOutcome.Untouched);
+                        }
+                        // The root follows the rule of every other node (#10438): what a person changed
+                        // here since the last sync stays, in a two-way sync, until it is committed
+                        // back. Counting it as kept holds the sync horizon; without that the next
+                        // import would no longer see the edit as newer and would overwrite it.
+                        if (policy?.PreservesServerCopyOf(current) == true)
+                        {
+                            logger?.LogInformation(
+                                "[StaticRepoImport] {Partition}: two-way — preserving server-newer root (not overwritten).",
+                                source.Partition);
+                            NodeTypeCompilationActivity.AppendLogs(hub, activityPath,
+                                [KeptLocalChangeLine(source.Partition)], logger!);
+                            return Observable.Return(RootOutcome.Kept);
                         }
                         NodeTypeCompilationActivity.AppendLogs(hub, activityPath,
                             [EnsuringRootLine(source.Partition)], logger!);
                         // Existing (Include) root → overwrite to refresh the welcome, preserving
                         // owner identity. Same canonical path as every other node.
-                        return Upsert(hub, Materialize(root));
+                        return Upsert(hub, Materialize(root)).Select(WrittenIfAcknowledged);
                     });
             });
+
+        // An "already exists" answer satisfies presence and wrote nothing (#6628).
+        static RootOutcome WrittenIfAcknowledged(int writes) =>
+            writes > 0 ? RootOutcome.Written : RootOutcome.Untouched;
     }
+
+    /// <summary>What <see cref="EnsureRoot"/> did with the partition root.</summary>
+    private enum RootOutcome
+    {
+        /// <summary>Nothing was written: it is claimed, only its presence was asked for, or the write
+        /// was answered "already exists".</summary>
+        Untouched,
+
+        /// <summary>The owner acknowledged the write.</summary>
+        Written,
+
+        /// <summary>A two-way sync kept what a person changed here since the last sync.</summary>
+        Kept,
+    }
+
+    /// <summary>The activity line for a node whose server copy a two-way import kept.</summary>
+    private static LogMessage KeptLocalChangeLine(string path) => new LogMessage(
+        $"↩ Kept local change to {path} (newer on the server — commit to sync it back).",
+        Microsoft.Extensions.Logging.LogLevel.Information)
+        .WithKey("activity.import.keptLocalChange", ("path", path));
 
     /// <summary>
     /// Syncs the source's content-collection imports (<see cref="IStaticRepoSource.EnumerateContentImports"/>)
