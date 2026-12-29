@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Reactive.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using MeshWeaver.Data;
 using MeshWeaver.Fixture;
 using MeshWeaver.Hosting.Monolith.TestBase;
@@ -33,37 +35,39 @@ public class AnImportKeepsAnEditOnTheSpaceRootTest(ITestOutputHelper output) : M
     [Fact(Timeout = 240000)]
     public async Task TwoWay_APersonsEditOnTheRoot_IsKept_AndSaid()
     {
+        var ct = TestContext.Current.CancellationToken;
         var source = new FakeRepoSource("Rk" + Guid.NewGuid().ToString("N")[..8]) { Text = "repo-v1" };
-        await Import(source, OneWay);
+        await Import(source, OneWay, ct);
         var lastSync = DateTimeOffset.UtcNow;
-        await EditRoot(source.Partition, "edited-by-a-person");
+        await EditRoot(source.Partition, "edited-by-a-person", ct);
 
         source.Text = "repo-v2";
-        var result = await Import(source, TwoWaySince(lastSync));
+        var result = await Import(source, TwoWaySince(lastSync), ct);
 
-        (await RootDescription(source.Partition)).Should().Be("edited-by-a-person");
+        (await RootDescription(source.Partition, ct)).Should().Be("edited-by-a-person");
         result.Preserved.Should().Be(1, "a kept edit holds the sync horizon, or the next import overwrites it");
         result.WrittenPaths.Should().NotContain(source.Partition);
-        (await KeptNotes(source.Partition)).Should().Equal(source.Partition);
+        (await KeptNotes(source.Partition, ct)).Should().Equal(source.Partition);
 
         // The same horizon again: still kept, not claimed as already written.
         source.Text = "repo-v3";
-        await Import(source, TwoWaySince(lastSync));
-        (await RootDescription(source.Partition)).Should().Be("edited-by-a-person");
+        await Import(source, TwoWaySince(lastSync), ct);
+        (await RootDescription(source.Partition, ct)).Should().Be("edited-by-a-person");
     }
 
     /// <summary>One-way: the repository's text wins, as before.</summary>
     [Fact(Timeout = 240000)]
     public async Task OneWay_TheRepositoryWins()
     {
+        var ct = TestContext.Current.CancellationToken;
         var source = new FakeRepoSource("Ro" + Guid.NewGuid().ToString("N")[..8]) { Text = "repo-v1" };
-        await Import(source, OneWay);
-        await EditRoot(source.Partition, "edited-by-a-person");
+        await Import(source, OneWay, ct);
+        await EditRoot(source.Partition, "edited-by-a-person", ct);
 
         source.Text = "repo-v2";
-        var result = await Import(source, OneWay);
+        var result = await Import(source, OneWay, ct);
 
-        (await RootDescription(source.Partition)).Should().Be("repo-v2");
+        (await RootDescription(source.Partition, ct)).Should().Be("repo-v2");
         result.Preserved.Should().Be(0);
     }
 
@@ -72,49 +76,50 @@ public class AnImportKeepsAnEditOnTheSpaceRootTest(ITestOutputHelper output) : M
     [Fact(Timeout = 240000)]
     public async Task TwoWay_CreatesTheRoot_UpdatesAnUntouchedOne_AndForceDiscardsAnEdit()
     {
+        var ct = TestContext.Current.CancellationToken;
         var beforeAll = DateTimeOffset.UtcNow.AddMinutes(-1);
         var source = new FakeRepoSource("Ru" + Guid.NewGuid().ToString("N")[..8]) { Text = "repo-v1" };
-        await Import(source, TwoWaySince(beforeAll));
-        (await RootDescription(source.Partition)).Should().Be("repo-v1");
+        await Import(source, TwoWaySince(beforeAll), ct);
+        (await RootDescription(source.Partition, ct)).Should().Be("repo-v1");
 
         // The import's own write is newer than the horizon, but it is nobody's edit.
         source.Text = "repo-v2";
-        (await Import(source, TwoWaySince(beforeAll))).Preserved.Should().Be(0);
-        (await RootDescription(source.Partition)).Should().Be("repo-v2");
+        (await Import(source, TwoWaySince(beforeAll), ct)).Preserved.Should().Be(0);
+        (await RootDescription(source.Partition, ct)).Should().Be("repo-v2");
 
-        await EditRoot(source.Partition, "edited-by-a-person");
+        await EditRoot(source.Partition, "edited-by-a-person", ct);
         source.Text = "repo-v3";
-        await Import(source, TwoWaySince(beforeAll) with { Force = true });
-        (await RootDescription(source.Partition)).Should().Be("repo-v3");
+        await Import(source, TwoWaySince(beforeAll) with { Force = true }, ct);
+        (await RootDescription(source.Partition, ct)).Should().Be("repo-v3");
     }
 
-    private async Task<StaticRepoImportResult> Import(FakeRepoSource source, ImportConflictPolicy policy)
+    private async Task<StaticRepoImportResult> Import(FakeRepoSource source, ImportConflictPolicy policy, CancellationToken ct)
     {
         var result = await StaticRepoImporter.ImportSource(Mesh, source, policy: policy)
-            .FirstAsync().Timeout(120.Seconds()).Await(TestContext.Current.CancellationToken);
+            .FirstAsync().Timeout(120.Seconds()).Await(ct);
         Output.WriteLine($"{source.Text}: outcome={result.Outcome} preserved={result.Preserved} written=[{string.Join(", ", result.WrittenPaths)}]");
         result.Outcome.Should().Be("Imported");
         return result;
     }
 
-    private async Task EditRoot(string partition, string description)
+    private async Task EditRoot(string partition, string description, CancellationToken ct)
     {
         var access = Mesh.ServiceProvider.GetRequiredService<AccessService>();
         IObservable<MeshNode> edit;
         using (access.SwitchAccessContext(new AccessContext { ObjectId = "alice", Name = "Alice", Email = "alice@acme.com" }))
             edit = Mesh.GetWorkspace().GetMeshNodeStream(partition)
                 .Update(node => node with { Description = description });
-        await edit.FirstAsync().Timeout(60.Seconds()).Await(TestContext.Current.CancellationToken);
+        await edit.FirstAsync().Timeout(60.Seconds()).Await(ct);
     }
 
-    private async Task<string?> RootDescription(string partition) =>
+    private async Task<string?> RootDescription(string partition, CancellationToken ct) =>
         (await Mesh.GetWorkspace().GetMeshNodeStream(partition)
             .Where(n => n is not null)
-            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken))
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct))
         .Description;
 
     /// <summary>The paths the partition's import logs name as kept local changes.</summary>
-    private async Task<ImmutableList<string>> KeptNotes(string partition)
+    private async Task<ImmutableList<string>> KeptNotes(string partition, CancellationToken ct)
     {
         var meshService = Mesh.ServiceProvider.GetRequiredService<IMeshService>();
         return await Observable.Interval(200.Milliseconds()).StartWith(0L)
@@ -128,7 +133,7 @@ public class AnImportKeepsAnEditOnTheSpaceRootTest(ITestOutputHelper output) : M
                 .Select(m => m.MessageArgs?["path"]?.ToString() ?? "")
                 .ToImmutableList())
             .Where(paths => paths.Count > 0)
-            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
     }
 
     private sealed class FakeRepoSource(string partition) : IStaticRepoSource
