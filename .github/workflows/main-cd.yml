@@ -3594,7 +3594,7 @@ jobs:
           parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$CORE_SHA" --jq '.parents[0].sha')
           [[ "$parent" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot read the first parent of $CORE_SHA ('$parent')"; exit 1; }
           base="$parent"; kind=unresolved; why=""
-          if az acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
+          if az acr repository show-tags -n meshweaver --repository memex-portal-ai --detail \
                -o json --only-show-errors > "$RUNNER_TEMP/portal-manifests.json" \
              && armed=$(python3 .github/scripts/arm-promoted-set.py armed-base --major "$MAJOR" --manifests "$RUNNER_TEMP/portal-manifests.json"); then
             a_short=$(printf '%s' "$armed" | jq -r '.armed_short'); a_version=$(printf '%s' "$armed" | jq -r '.armed_version')
@@ -3767,11 +3767,14 @@ jobs:
       # The CURSOR (the newest version tag) and whether that set's arming COMPLETED: the marker
       # `arm-complete-<version>` is written by notify-platform-update only after the release event
       # was delivered. An incomplete newest set is resumed below when nothing newer is green.
+      # 🚨 EVERY TAG, NEVER THE NEWEST N (MeshWeaver#10419). The lines share this repository: a quiet
+      # line's armed set falls behind any window once another line has published enough, and it then
+      # reads as "this major was never armed". The same holds for every reader of the armed set.
       - name: The newest ARMED set, and whether its arming completed
         id: armed
         run: |
           set -euo pipefail
-          az acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
+          az acr repository show-tags -n meshweaver --repository memex-portal-ai --detail \
             -o json --only-show-errors > "$RUNNER_TEMP/portal-manifests.json"
           [ -n "$MAJOR" ] && [ -n "$DELIVERY_LINE" ] || { echo "::error::gate produced no line/major — refusing to read a cursor across lines"; exit 1; }
           python3 .github/scripts/arm-promoted-set.py armed-state --major "$MAJOR" --manifests "$RUNNER_TEMP/portal-manifests.json"
@@ -3954,8 +3957,10 @@ jobs:
             || { echo "::error::V_PORTAL '$V_PORTAL' carries no run ordinal — refusing to move the line pointers on no evidence"; exit 1; }
           # FAIL CLOSED: a failed listing, or one with no run ordinal at all (phase C has just written
           # $V_PORTAL, so even this run's own tag would be missing), is no evidence this set is newest.
-          portal_tags=$(az acr repository show-tags -n meshweaver --repository memex-portal-ai --orderby time_desc --top 200 -o tsv) \
+          portal_tags=$(az acr repository show-tags -n meshweaver --repository memex-portal-ai -o tsv) \
             || { echo "::error::could not list memex-portal-ai tags — refusing to move the line pointers on no evidence"; exit 1; }
+          # EVERY tag, never the newest N (#10419): re-arming a set whose tag exists does not make the
+          # tag newer, so behind a window even this run's own version is missing.
           # Within THIS LINE'S MAJOR only: the lines share one run counter, so another major's newer
           # set must never hold `<major>-latest` back (its pointers are its own — `4-latest`, not `3-latest`).
           case "${MAJOR:-}" in ''|*[!0-9]*) echo "::error::MAJOR '${MAJOR:-}' is not a platform major — refusing to compare sets across majors"; exit 1 ;; esac
@@ -4768,7 +4773,7 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$MAJOR" ] || { echo "::error::gate produced no platform major — refusing to compare across majors"; exit 1; }
-          az acr manifest list-metadata --registry meshweaver --name memex-portal-ai --top 300 --orderby time_desc \
+          az acr repository show-tags -n meshweaver --repository memex-portal-ai --detail \
             -o json --only-show-errors > "$RUNNER_TEMP/portal-manifests.json"
           st=$(python3 .github/scripts/arm-promoted-set.py armed-state --major "$MAJOR" --manifests "$RUNNER_TEMP/portal-manifests.json")
           newest=$(printf '%s' "$st" | jq -r '.version')
