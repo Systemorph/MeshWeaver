@@ -98,6 +98,37 @@ verification. Regression test: `AWriteAdmittedBeforeADeleteNeverRecreatesItTest`
 write at the store of record, starts the delete, releases the write only once the delete's scope is
 provably open, and asserts the delete waited and the store holds nothing afterwards).
 
+### A write that is only QUEUED does not fail the delete
+
+The stage used to give up after one budget (30 s) whatever the write was doing. A write that only
+waited its turn in a busy write lane then failed a delete that had nothing wrong with it (#10447). The
+bound now measures a write that does **not move**:
+
+| What the earlier write does | What the delete does |
+|---|---|
+| queued in a write lane that keeps serving others | waits on, and tells its caller at each sample |
+| queued in a lane that stands still | fails after one budget |
+| running on the store, or in no lane | fails after one budget |
+| several writes, one of them not moving | fails after one budget: every pending write has to move |
+
+- **It is read per write, never per lane.** The storage guard subscribes each admitted write under a
+  `StoreWritePlace`, and the `SerialWriteLane` it enters records there when it is queued, starts and
+  ends. An unrelated busy lane therefore buys a stuck write nothing.
+- **The patience ends by the clock.** Moving writes restart the bound for `SettleCreditBudgets` = 2
+  budgets of elapsed time, so the stage ends within three (90 s). That is inside the two minutes the
+  importers give a whole delete, a limit that progress reports do not extend.
+- **The caller is told.** Each sample that saw movement is a `RequestProgress`, which restarts the
+  caller's own request timeout: a person deleting in the interface keeps waiting instead of being told
+  that nobody answered.
+- **The failure names the state** of each write: `running in write lane …`, `queued in write lane …,
+  which is moving` / `which is stuck`, or `has not reached a write lane`.
+- **A stopping process ends the wait at once** (`ShuttingDown`), with nothing deleted.
+
+Writes that arrive after the scope opened are still refused by name, also during the longer wait. A
+store that writes through a plain pool instead of a lane keeps the one-budget behaviour, and so do
+`WithinSubtreeDeletion` (move, partition teardown) and the owner's seal check. Regression tests:
+`DeleteWaitsForAWriteQueuedInAMovingLaneTest`, `ADeleteWaitingForAWriteEndsWithTheProcessTest`.
+
 ### A write admitted at its owner's COMMIT is waited for too
 
 The guard registers a write only when the write reaches it, and a per-node hub reaches it late: a
