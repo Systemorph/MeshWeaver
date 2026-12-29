@@ -282,6 +282,9 @@ public static class PluginCatalogConfigurationExtensions
                     ReadPool = sp.GetService<Mesh.Threading.IoPoolRegistry>()
                         ?.Get(Mesh.Threading.IoPoolNames.FileSystem)
                         ?? Mesh.Threading.IoPool.Unbounded,
+                    // MeshWeaver.Plugins#7719: a poll that arrives right after a publish is answered
+                    // from the list before it, instead of waiting out a read of the whole share.
+                    ServesPreviousListWhileReading = true,
                 })
                 // 🚨 The registry's shelf, one per platform LINE (policy major-lines-run-separately,
                 // MeshWeaver.Plugins#5550): this process's own line is the landing service above, and

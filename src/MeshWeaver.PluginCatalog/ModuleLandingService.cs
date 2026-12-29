@@ -934,8 +934,9 @@ public sealed class ModuleLandingService : IDisposable
     /// <para><b>How it stays true.</b> The list changes only when a landing, shelving, uninstall
     /// or removal writes a record. A write THIS process makes invalidates the snapshot before it
     /// is announced, so the next served read derives afresh and the replica that took a publish
-    /// serves it immediately. A write made by ANOTHER replica on the shared volume is not
-    /// announced here; the snapshot absorbs it within <see cref="ServedActivationFreshness"/>:
+    /// serves it immediately, unless <see cref="ServesPreviousListWhileReading"/> is on, where that
+    /// replica answers the previous list until the read its write started is done. A write made by
+    /// ANOTHER replica on the shared volume is not announced here; the snapshot absorbs it within <see cref="ServedActivationFreshness"/>:
     /// the first read after that bound still answers from the snapshot (it is a poll surface —
     /// the consumer asks again) and starts ONE re-derivation that every concurrent reader shares.
     /// So the served list is at most one freshness bound plus one derivation behind the volume,
@@ -950,6 +951,50 @@ public sealed class ModuleLandingService : IDisposable
     /// <returns>The served list; emits once and completes. A failed derivation faults this read
     /// and is not cached — the next read derives again.</returns>
     public IObservable<ModuleActivationList> GetServedActivation() => Observable.Defer(() =>
+        ServesPreviousListWhileReading && Volatile.Read(ref servedActivation) is { } previous
+            && previous.Generation != Interlocked.Read(ref servedGeneration)
+            ? AnswerWithPrevious(previous)
+            : GetServedActivationAfterOwnWrites());
+
+    /// <summary>
+    /// Whether <see cref="GetServedActivation"/> goes on answering the list it knows while the record
+    /// is read again after a write of THIS process (MeshWeaver.Plugins#7719). Off by default: such a
+    /// read then waits for the new list. The registry turns it on, because there the wait is a
+    /// derivation over a network share, and a poll that waits it out past the answer deadline is
+    /// answered 503 for a list that was there all along.
+    ///
+    /// <para>The write itself starts the re-read, so the previous list is answered for as long as that
+    /// takes and never until somebody asks. Writes that arrive meanwhile share ONE further read. The
+    /// first read of a process has no previous list and waits as before.</para>
+    /// </summary>
+    public bool ServesPreviousListWhileReading { get; init; }
+
+    private IObservable<ModuleActivationList> AnswerWithPrevious(ServedActivation previous)
+    {
+        // Normally the write already started it; this one covers a re-read that failed.
+        ReadAgainBesideTheAnswer();
+        return Observable.Return(previous.List);
+    }
+
+    /// <summary>Starts a re-read unless one is running. A running one that turns out to be older than
+    /// the latest write starts the next one itself (<see cref="RefreshServedActivation"/>), so a wave of
+    /// writes costs one read at a time, never one per write.</summary>
+    private void ReadAgainBesideTheAnswer()
+    {
+        if (Volatile.Read(ref servedRefresh) is null)
+            RefreshServedActivation().Subscribe(
+                _ => { },
+                ex => logger?.LogWarning(ex,
+                    "Modules: re-reading the activation list after a local write failed. The registry "
+                    + "keeps serving the previous list and the next read tries again"));
+    }
+
+    /// <summary>
+    /// <see cref="GetServedActivation"/> for a reader that must see this process's own writes: it waits
+    /// for the re-read whatever <see cref="ServesPreviousListWhileReading"/> says. The compile half of
+    /// the dependency floor reads this one.
+    /// </summary>
+    internal IObservable<ModuleActivationList> GetServedActivationAfterOwnWrites() => Observable.Defer(() =>
     {
         var known = Volatile.Read(ref servedActivation);
         if (known is not null && known.Generation == Interlocked.Read(ref servedGeneration))
@@ -971,7 +1016,7 @@ public sealed class ModuleLandingService : IDisposable
 
     /// <summary>How long a served snapshot answers before the next read re-derives it — the bound
     /// on how late ANOTHER replica's landing reaches this replica's index (see
-    /// <see cref="GetServedActivation"/>). This process's own writes invalidate it at once.</summary>
+    /// <see cref="GetServedActivation"/>). This process's own writes start a re-read at once.</summary>
     public TimeSpan ServedActivationFreshness { get; init; } = TimeSpan.FromSeconds(30);
 
     /// <summary>The clock <see cref="ServedActivationFreshness"/> is measured on — a seam for
@@ -1045,7 +1090,15 @@ public sealed class ModuleLandingService : IDisposable
                 continue; // another reader installed one first — go round and share it
             // Service-owned: the outcome reaches every reader, and the slot is released, whether
             // or not any reader is still subscribed.
-            ReadPool.InvokeBlocking(ct => DeriveServedActivation(mine, ct)).Subscribe(mine.Result);
+            ReadPool.InvokeBlocking(ct => DeriveServedActivation(mine, ct))
+                .Do(_ =>
+                {
+                    // The slot is free by now, so a write that found it taken is seen here.
+                    if (ServesPreviousListWhileReading
+                        && mine.Generation != Interlocked.Read(ref servedGeneration))
+                        ReadAgainBesideTheAnswer();
+                })
+                .Subscribe(mine.Result);
             return mine.Result;
         }
     }
@@ -1063,9 +1116,20 @@ public sealed class ModuleLandingService : IDisposable
                 refresh.Generation);
             BeforeServedPublish?.Invoke(refresh.Generation);
             // Published only if no local write happened while it was being read: a list derived
-            // before a write must not become the answer after it.
-            if (Interlocked.Read(ref servedGeneration) == refresh.Generation)
-                Volatile.Write(ref servedActivation, served);
+            // before a write must not become the answer after it. A registry that answers the previous
+            // list anyway keeps the newest one it read, or a long wave of writes would freeze it on
+            // the list from before the wave.
+            while (true)
+            {
+                var known = Volatile.Read(ref servedActivation);
+                var current = Interlocked.Read(ref servedGeneration) == refresh.Generation;
+                var newerThanKnown = ServesPreviousListWhileReading
+                    && known is not null && refresh.Generation > known.Generation;
+                if (!current && !newerThanKnown)
+                    break;
+                if (ReferenceEquals(Interlocked.CompareExchange(ref servedActivation, served, known), known))
+                    break;
+            }
             return served;
         }
         finally
@@ -1079,7 +1143,13 @@ public sealed class ModuleLandingService : IDisposable
     /// <summary>This process wrote the record: the served snapshot is stale from now on. A
     /// derivation already in flight belongs to the previous generation, so the next served read
     /// starts one for this generation instead of sharing it.</summary>
-    private void MarkServedActivationStale() => Interlocked.Increment(ref servedGeneration);
+    private void MarkServedActivationStale()
+    {
+        Interlocked.Increment(ref servedGeneration);
+        // Nothing is read for a process that never served the list.
+        if (ServesPreviousListWhileReading && Volatile.Read(ref servedActivation) is not null)
+            ReadAgainBesideTheAnswer();
+    }
 
     // The image's own modules/ folder or app closure, never the landed tree.
     private static bool ShippedWithImage(string module) => File.Exists(MeshBuilder.ResolveModulePath(module + ".dll", null));
