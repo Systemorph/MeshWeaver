@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Reactive.Linq;
+using System.Text.Json;
 using MeshWeaver.Data;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Mesh;
@@ -135,6 +136,26 @@ public static class NodeTypeInstanceProbe
     public static string PendingRetirementOf(StrandedInstances held, string retiredBy, DateTimeOffset at)
         => $"Retired by {retiredBy} at {at:O}; held for {InstancesOf(held)}. "
            + "Retype or delete them and the next sync removes the type.";
+
+    /// <summary>
+    /// The paths among <paramref name="held"/> whose definition already carries the mark of an earlier
+    /// hold by the same source, whatever content that source had then. Pure.
+    /// </summary>
+    /// <param name="nodes">The nodes as they were read before this import stamps them.</param>
+    /// <param name="held">The NodeType paths this import holds.</param>
+    /// <param name="source">What <see cref="PendingRetirementOf"/> names first, without its content fingerprint.</param>
+    /// <param name="options">The options the definitions are read with.</param>
+    /// <param name="logger">Optional logger.</param>
+    internal static ImmutableList<string> AlreadyHeldBy(
+        IEnumerable<MeshNode> nodes, IReadOnlyCollection<string> held, string source,
+        JsonSerializerOptions options, ILogger? logger)
+        => held.Count == 0
+            ? []
+            : [.. nodes
+                .Where(n => held.Contains(n.Path)
+                            && n.ContentAs<NodeTypeDefinition>(options, logger)?.PendingRetirement is { } mark
+                            && mark.StartsWith($"Retired by {source} ", StringComparison.Ordinal))
+                .Select(n => n.Path)];
 
     /// <summary>
     /// "<c>N instance(s): a, b, … (+k more)</c>", or — for a probe that reached no verdict and was
