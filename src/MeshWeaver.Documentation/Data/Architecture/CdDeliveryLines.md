@@ -70,7 +70,7 @@ lines' trees diverge, that copy must never decide anything about another line's 
 | `control-promote` | `memex-control:<label>` |
 | `verify-images` | `check-image-set.sh --line-label <label> --moves-latest <bool>`. Both are required with `--pointers` |
 | the satellite-compat baseline | the set `mw-plugin-test:<label>` names |
-| `arm` | `arm-promoted-set.py select --branch <line> --major <major>` and `armed-state --major <major>`. Phase D's never-backwards check compares within the major, and `latest` moves only for the `movesLatest` line. The job's concurrency group is `main-cd-arm-<major>`, because the cursor it protects is per major |
+| `arm` | `arm-promoted-set.py select --branch <line> --major <major>` and `armed-state --major <major>`. Phase D's never-backwards check compares within the major, and `latest` moves only for the `movesLatest` line. The job's concurrency group is `main-cd-arm-<major>`, because the cursor it protects is per major. The cursor is read from EVERY tag of memex-portal-ai, never the newest N: the lines share that repository, and a quiet line's armed set falls behind any window once another line has published enough (#10419) |
 | the promotion record | carries `line`; its base is the newest armed set of the line's major |
 | `notify-platform-update` | the "still the newest armed set?" re-check reads within the major |
 | `delivery-verdict` | resolves the line's tip, and its hand-over dispatches `--ref <line>` |
