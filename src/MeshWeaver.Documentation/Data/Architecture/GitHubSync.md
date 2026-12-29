@@ -679,10 +679,11 @@ same identity answers **Check status on GitHub**.
 |---|---|
 | The App's own installation is on the repository's account | the App, also for a person who is connected |
 | The repository belongs to another account, or no deployment App is configured | the person's connected credential |
-| The App is configured but GitHub refuses it (logged as a warning) | the person's connected credential |
+| GitHub refuses the App for this repository, because the installation leaves it out or lacks the permission (logged as a warning) | the person's connected credential |
 | None of these is available | refused: *Connect your GitHub account first* |
 
-The instance's own App (`InstanceGitHubApp`) never opens one: it is read-only. **Merging and
+The App's token is minted for that one repository and for pull requests only. The instance's own App
+(`InstanceGitHubApp`) never opens one: it is read-only. **Merging and
 commenting are not covered**: they always need the person's own credential, because they are that
 person's decision. Pinned by `PullRequestUnderAppTest`.
 

@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Reactive.Linq;
 using MeshWeaver.Data;
 using MeshWeaver.Graph;
@@ -43,6 +44,10 @@ public sealed class PullRequestService
     private readonly GitHubSyncService sync;
     private readonly IPullRequestDraftService draftService;
     private readonly GitHubAppTokenService? appTokens;
+
+    /// <summary>What the App's token may do when it proposes a change: nothing but that.</summary>
+    private static readonly ImmutableDictionary<string, string> PullRequestScope =
+        ImmutableDictionary<string, string>.Empty.Add("pull_requests", "write").Add("contents", "read");
     private readonly ILogger? logger;
 
     /// <summary>Initializes a new instance of the <c>PullRequestService</c> class.</summary>
@@ -405,8 +410,10 @@ public sealed class PullRequestService
     /// <summary>
     /// The token of the DEPLOYMENT's GitHub App when its installation is on the account that owns
     /// <paramref name="repositoryUrl"/>; null when it is not, and the person's credential decides.
-    /// The instance's own App never counts: it is read-only. An App that is configured but cannot
-    /// mint is logged and answers null, so a person who is connected can still propose a change.
+    /// The instance's own App never counts: it is read-only. The token reaches this one repository
+    /// and its pull requests only, so GitHub refuses it here, and not at the opening, when the
+    /// installation leaves the repository out or lacks the permission. A refusal is logged and
+    /// answers null, so a person who is connected can still propose a change.
     /// </summary>
     private IObservable<string?> AppTokenFor(string repositoryUrl)
     {
@@ -420,7 +427,8 @@ public sealed class PullRequestService
                 : appTokens.GetInstallation(repository.Owner).Select(named => named.Id == own.Id))
             .SelectMany(isOnTheAccount =>
                 isOnTheAccount
-                    ? appTokens.GetInstallationToken().Select(token => (string?)token)
+                    ? appTokens.GetScopedInstallationToken(repository.Owner, [repository.Repo], PullRequestScope)
+                        .Select(token => (string?)token)
                     : Observable.Return<string?>(null))
             .Catch((GitHubAppTokenMintException ex) =>
             {
