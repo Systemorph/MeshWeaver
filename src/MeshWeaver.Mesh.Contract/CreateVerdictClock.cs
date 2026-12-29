@@ -14,6 +14,9 @@ namespace MeshWeaver.Mesh;
 /// test that passes only by waiting out a real-time window is a defect. A test registers a virtual
 /// scheduler here and advances it past the bound; the bound itself is never shortened.</para>
 ///
+/// <para>The bound on the same handler's read of the stored node (<c>MeshOperationOptions.NestedTimeout</c>)
+/// runs on this clock too, so one registration drives both.</para>
+///
 /// <para><b>Production default: the real clock.</b> Nothing registers this type in production, and
 /// an absent registration resolves to <see cref="DefaultScheduler.Instance"/> — the scheduler the
 /// <c>Timeout</c> used before the seam existed. Mesh-scoped by construction (a DI singleton of the
