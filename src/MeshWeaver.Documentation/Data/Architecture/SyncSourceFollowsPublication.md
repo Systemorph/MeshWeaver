@@ -54,8 +54,11 @@ repository R1 to the publication repository R2 only when **all four** of these h
 A package on `Notify` or pinned is not re-pointed. An administrator who chose not to update
 automatically is not moved behind their back.
 
-Three more cases are never re-pointed unattended:
+Four more cases are never re-pointed unattended:
 
+- A package installed from a repository this instance's configuration **still mounts** as a package
+  source. The registry lane ignores its candidate altogether
+  ([Plugin Update On Green Build](../PluginUpdateOnGreenBuild), #9447).
 - A **two-way** source (`twoWay: true`). It commits server-side edits back to its repository, and
   moving it would aim that write-back at the publication's repository.
 - A source whose url cannot be identified as `owner/repo`. Its log line says so instead of claiming

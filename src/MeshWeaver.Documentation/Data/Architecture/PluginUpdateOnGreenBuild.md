@@ -532,6 +532,15 @@ registry is `registry:<url>`.
   (`RegistryUpdateReconciler`), whose single configured registry is the consumer's trust root and
   stamps provenance itself. A package installed through a registry records `registry:<url>`, so a
   watcher on the same instance never adopts it for a repository.
+- **A mount the instance still declares wins over the registry (#9447).** An instance can mount a
+  repository as a package source (`pluginRepos`, rendered as `PluginCatalog:Sources`) and follow a
+  registry that lists the same package id. The registry lane ignores its candidate for a record whose
+  `Origin` is a repository the configuration still mounts. Before this, it applied the registry's build,
+  removed the nodes only the mounted repository ships, and recorded the registry as the origin, so the
+  mount could never update the package again. Removing the mount hands the package to the registry. A
+  package the registry took over earlier keeps `registry:<url>` until somebody installs it from the
+  mount once. This is the content lane only: a compiled module still comes from the registry, because a
+  mounted source repository serves no built module.
 
 ## 🚨 One policy PER PACKAGE — separate from the platform's image policy (2026-09-14)
 
