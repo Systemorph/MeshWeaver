@@ -77,7 +77,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     /// inherited by every hosted hub, so its lifetime is the mesh's, not this hub's: the captured
     /// instance is exactly the object a late <c>Hub.ServiceProvider.GetService&lt;AccessService&gt;()</c>
     /// would return — except that the late resolve THROWS once another thread has disposed this hub's
-    /// scope. The render error arm (<see cref="FailRendering(Exception, string?)"/>) runs off the hub
+    /// scope. The render error arm (<see cref="FailRendering(Exception, string?, bool)"/>) runs off the hub
     /// and localises its placeholder, so a resolve there raced the scope's disposal, lost, and threw
     /// out of an Rx error arm onto a pool thread: exit 134 in MeshWeaver.AI.Test (Plugins run
     /// 36267738287). The probe in front of it cannot close that window — it is a check-then-act on a
@@ -1220,7 +1220,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
 
     /// <summary>
     /// The visible control a faulted render surfaces (both the top-level Catch and the
-    /// nested-area <see cref="FailRendering(Exception, string?)"/> path). An access DENIAL
+    /// nested-area <see cref="FailRendering(Exception, string?, bool)"/> path). An access DENIAL
     /// renders the standard localized access-denied presentation — the same
     /// <c>error.accessDenied</c> copy the pages and layout areas use — instead of leaking
     /// the internal permission banner (issue #1182); every other fault keeps the generic
@@ -2309,7 +2309,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     /// <summary>
     /// Replaces the control at <paramref name="area"/> with the localized error frame for
     /// <paramref name="ex"/> and stops the progress spinner. The visible half of
-    /// <see cref="FailRendering(Exception, string?)"/> and of a faulted data feed; the caller has
+    /// <see cref="FailRendering(Exception, string?, bool)"/> and of a faulted data feed; the caller has
     /// already logged. Nothing to do on a dead scope (see <see cref="RenderRenderingError"/>).
     /// </summary>
     private void SurfaceRenderError(Exception ex, string? area, bool ownScopeDisposed, bool reopens = false)
