@@ -255,7 +255,8 @@ internal static class PackageUpdateReconciler
             return ClearHoldAtCandidate(binding, pass, hub, accessService, pkg, record, recordPath, logger)
                 .SelectMany(_ => !pkg.HashCoversDeclarations || DeclaresAsTheCandidate(record, pkg)
                     ? Observable.Return(Unit.Default)
-                    : HealDeclarations(hub, accessService, pkg, record, recordPath, logger));
+                    : HealDeclarations(hub, accessService, pkg, record, recordPath, logger))
+                .SelectMany(_ => RemoveLeftoverTypesOnce(hub, pkg, record, binding, logger));
 
         // 🚨 THE ORIGIN gate (MeshWeaver#6526), before anything is written or told: a candidate from
         // a repository the package was not installed from is not an update of THIS install. After
@@ -793,6 +794,37 @@ internal static class PackageUpdateReconciler
         passOrigin is null
         || (!string.IsNullOrEmpty(recordOrigin)
             && InstallOrigin.Decide(recordOrigin, passOrigin, null) == OriginVerdict.Bound);
+
+    /// <summary>
+    /// 🚨 An update also removes the types an EARLIER version left behind. A package that has no newer version
+    /// gets no update, so those types stayed, and every start on a new platform build reported them as types
+    /// without a bundle (MeshWeaver#10356). So the first pass of a process that finds the package at the
+    /// version its source serves asks the same question once.
+    ///
+    /// <para>Under the conditions of an unattended update: the package updates by itself, the source is the one
+    /// it was installed from, and the installer owns the partition's content. While a sync source writes there,
+    /// the install record does not say what belongs in it.</para>
+    /// </summary>
+    private static IObservable<Unit> RemoveLeftoverTypesOnce(
+        IMessageHub hub, PackageManifest pkg, PackageManifest record, InstallOriginBinding? binding, ILogger? logger)
+    {
+        if (record.EffectiveUpdatePolicy != PackageUpdatePolicy.Auto
+            || !SpeaksForTheRecord(record.Origin, binding?.Origin)
+            || hub.ServiceProvider.GetService<LeftoverTypeSearches>() is not { } searches
+            || searches.IsDone(pkg.Id, pkg.ModuleVersion))
+            return Observable.Return(Unit.Default);
+        return PartitionContentOwnership.Observe(hub, PackageInstaller.TargetPartitionOf(record.Id, record))
+            .SelectMany(ownership => ownership.InstallerOwnsTheContent
+                ? PackageInstaller.RemoveLeftoverTypes(hub, record, logger)
+                // A sync source is an answer, and an ownership nobody could read is not one.
+                : Observable.Return(ownership.Owner == PartitionContentOwner.SyncSource))
+            .Do(answered =>
+            {
+                if (answered)
+                    searches.Done(pkg.Id, pkg.ModuleVersion);
+            })
+            .Select(_ => Unit.Default);
+    }
 
     private static IObservable<Unit> ClearHoldAtCandidate(
         InstallOriginBinding? binding, string pass,
