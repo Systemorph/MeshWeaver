@@ -533,6 +533,15 @@ internal static class PackageUpdateReconciler
                     ? LeaveTheHold(hub, accessService, recordPath, pkg, record, logger)
                     : PackageDependencyFloorGate.RecordHold(hub, pkg, record, unmet, logger, pass));
 
+        // 🚨 MeshWeaver#10317 — a different content hash does not say which way it differs. A starting process
+        // installs the configured ref's tip, and moments later its build watcher replays the last RECORDED
+        // green build, an earlier commit: this lane then "updated" the package back to the release before,
+        // and the safety net re-reads that same build, so nothing here moved it forward until the next one.
+        IObservable<Unit> UnlessItGoesBack(Func<PackageManifest, IObservable<Unit>> proceed) =>
+            GoesBack(hub, record, pkg, pass)
+                ? SkipOlder(hub, accessService, recordPath, pkg, record, sourceRef, pass, logger)
+                : UnlessADependencyHolds(proceed);
+
         // The PACKAGE's own policy decides — never the platform's image policy (Admin/UpdatePolicy),
         // which governs the image roll alone since 2026-09-14.
         return policy switch
@@ -553,9 +562,11 @@ internal static class PackageUpdateReconciler
             PackageUpdatePolicy.Auto => PartitionContentOwnership
                 .Observe(hub, PackageInstaller.TargetPartitionOf(pkg.Id, pkg), pkg.Id, logger)
                 .SelectMany(ownership => ownership.InstallerOwnsTheContent
-                    ? UnlessADependencyHolds(current => Apply(
-                        hub, meshService, accessService, source, sourceRef, pkg, current,
-                        recordPath, provenance, delta, logger))
+                    ? UnlessItGoesBack(current => ApplyUnlessOvertaken(
+                        hub, accessService, sourceRef, pkg, recordPath, pass, logger,
+                        () => Apply(
+                            hub, meshService, accessService, source, sourceRef, pkg, current,
+                            recordPath, provenance, delta, logger)))
                     // 🚨 Sync-owned — but has the sync ALREADY landed this very content? Then there
                     // is nothing to write and no second writer: the record adopts the candidate and
                     // the module lane (RegistryUpdateReconciler.AdoptOne) lands its code in the same
@@ -587,7 +598,7 @@ internal static class PackageUpdateReconciler
                             ("name", name), ("changed", delta?.Changed), ("removed", delta?.Removed),
                             ("because", ownership.Because), ("provenance", provenance)),
                         logger)),
-            PackageUpdatePolicy.Notify => UnlessADependencyHolds(current => Notify(
+            PackageUpdatePolicy.Notify => UnlessItGoesBack(current => Notify(
                 hub, meshService, accessService, recordPath, pkg, current, UpdateAvailableKind,
                 LocalizableText.Keyed(
                     $"Update available: {name}",
@@ -688,6 +699,7 @@ internal static class PackageUpdateReconciler
             HeldUpdateDispatchedAt = null,
             HeldSince = null,
             HeldFrom = null,
+            OlderListingSkipped = null,
         };
 
     /// <summary>Whether <paramref name="record"/> already states the requirements the candidate at
@@ -927,6 +939,78 @@ internal static class PackageUpdateReconciler
     /// </summary>
     private static string BodyKey(string kind, (int Changed, int Removed)? delta)
         => $"notification.packageUpdate.{kind}.body{(delta is null ? "Content" : "Files")}";
+
+    /// <summary>
+    /// 🚨 Whether taking <paramref name="pkg"/> would step the install BACK to an older version — which no
+    /// unattended pass does (MeshWeaver#10317, the content half of the module lane's
+    /// <see cref="ModuleUpdateAction.SkipOlder"/>). It holds while the record was installed from a source this
+    /// installation still uses: the pass's own, or a repository it still watches. A record from a source that
+    /// is gone was moved by an operator, and what the new source lists is taken, older or not. Versions that
+    /// are equal or cannot be ordered decide nothing: the content hash does, as before.
+    /// </summary>
+    private static bool GoesBack(IMessageHub hub, PackageManifest record, PackageManifest pkg, string pass) =>
+        PackageHoldAuthority.StepsBack(record, pkg)
+        && (string.IsNullOrEmpty(record.Origin)
+            || string.Equals(record.Origin, pass, StringComparison.Ordinal)
+            || hub.ServiceProvider.GetService<PluginUpdateWatcher>()?.Watches(record.Origin) == true);
+
+    /// <summary>
+    /// Leaves the installed version alone and says why, ONCE per install, on the record
+    /// (<see cref="PackageManifest.OlderListingSkipped"/>): the safety net reads the same older build every
+    /// interval. Never faults.
+    /// </summary>
+    private static IObservable<Unit> SkipOlder(
+        IMessageHub hub, AccessService accessService, string recordPath, PackageManifest pkg, PackageManifest record,
+        string sourceRef, string pass, ILogger? logger)
+    {
+        bool ToSay(PackageManifest r) =>
+            r.OlderListingSkipped is null && PackageHoldAuthority.StepsBack(r, pkg);
+        if (!ToSay(record))
+        {
+            logger?.LogDebug("Package update: {Id} — {Skipped}", pkg.Id, record.OlderListingSkipped);
+            return Observable.Return(Unit.Default);
+        }
+        string Sentence(PackageManifest r) =>
+            $"skipped: {PackagePlatformFloorGate.RecordVersionOf(pkg)}, listed by {pass} at {sourceRef}, is older than the "
+            + $"installed {PackagePlatformFloorGate.RecordVersionOf(r)}; an unattended update never goes back "
+            + "(install it by hand to go back)";
+        logger?.LogWarning("Package update: {Id} — {Skipped}", pkg.Id, Sentence(record));
+        return accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
+                .Update<PackageManifest>(current => ToSay(current)
+                    ? current with { OlderListingSkipped = Sentence(current) }
+                    : current))
+            .Take(1)
+            .Select(_ => Unit.Default)
+            .DefaultIfEmpty(Unit.Default)
+            .Catch((Exception ex) =>
+            {
+                logger?.LogWarning(ex, "Package update: recording the skipped older listing on {Path} failed.", recordPath);
+                return Observable.Return(Unit.Default);
+            });
+    }
+
+    /// <summary>
+    /// Reads the record once more right before the install: the decision was taken on an earlier read, and the
+    /// boot install, a click or another process may have landed a newer version since. After this point the
+    /// installer owns the outcome — refusing its STAMP instead would leave older content under a record that
+    /// claims the newer version, which no later pass could see. A read that fails or finds no record decides
+    /// nothing (the installer refuses a re-stamp of a removed record itself).
+    /// </summary>
+    private static IObservable<Unit> ApplyUnlessOvertaken(
+        IMessageHub hub, AccessService accessService, string sourceRef, PackageManifest pkg, string recordPath,
+        string pass, ILogger? logger, Func<IObservable<Unit>> apply) =>
+        hub.ServiceProvider.GetRequiredService<IStorageAdapter>().Read(recordPath, hub.JsonSerializerOptions)
+            .Take(1)
+            .DefaultIfEmpty(null)
+            .Select(n => n?.ContentAs<PackageManifest>(hub.JsonSerializerOptions))
+            .Catch((Exception ex) =>
+            {
+                logger?.LogWarning(ex, "Package update: re-reading {Path} before the install failed.", recordPath);
+                return Observable.Return<PackageManifest?>(null);
+            })
+            .SelectMany(current => current is not null && GoesBack(hub, current, pkg, pass)
+                ? SkipOlder(hub, accessService, recordPath, pkg, current, sourceRef, pass, logger)
+                : apply());
 
     /// <summary>
     /// Unattended install of a changed module — reached only for a record that opted in.
