@@ -383,6 +383,7 @@ public sealed class SerialWriteLane : IDisposable
             if (pending.IsDelete)
                 Interlocked.Increment(ref _awaitingDelete);
             Interlocked.Increment(ref _awaitingBudget);
+            pending.Place?.AwaitSlot();
             pending.Await(() =>
             {
                 // Abandoned before a slot was granted: withdraw the budget wait (IoPool's acquisition
@@ -433,6 +434,7 @@ public sealed class SerialWriteLane : IDisposable
                     if (Volatile.Read(ref leafStarted) == 1 && !cancel.IsCancellationRequested
                         && Interlocked.Exchange(ref leafNoted, 1) == 0)
                         turn?.NoteLeafReturned();
+                    pending.Place?.Returned();
                     // Deliver the outcome to THIS write's caller (an abandoned one has no caller left),
                     // and end the turn only once the leaf has terminated.
                     if (!pending.IsAbandoned)
