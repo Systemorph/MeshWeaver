@@ -326,7 +326,11 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await Started(ct);
-        await Change(r => r with { UpdatePolicy = PackageUpdatePolicy.Notify, AutoUpdate = false }, ct);
+        // Stamped as an administrator's choice: PackageAutoUpdateMigration moves an unstamped one to Auto at boot.
+        await Change(r => r with
+        {
+            UpdatePolicy = PackageUpdatePolicy.Notify, AutoUpdate = false, UpdatePolicySetAt = DateTimeOffset.UtcNow,
+        }, ct);
 
         await GreenBuild("older", ct);
         await SafetyNet(ct);
