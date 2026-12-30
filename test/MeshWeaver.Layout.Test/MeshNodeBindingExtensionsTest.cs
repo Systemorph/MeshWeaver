@@ -1,3 +1,4 @@
+using System.Linq;
 using System;
 using System.Collections.Generic;
 using System.Reactive.Linq;
@@ -333,6 +334,52 @@ public class MeshNodeBindingExtensionsTest
         MeshNodeBindingExtensions.SetField(root, "Settings/CustomKey", JsonValue.Create(1), JsonNamingPolicy.CamelCase, rootType: null);
         root.ContainsKey("Settings").Should().BeTrue("no CLR type says this is a member — the key is kept as written");
         root["Settings"]!.AsObject().ContainsKey("CustomKey").Should().BeTrue();
+    }
+
+    /// <summary>Typed content with a map to a non-nullable number, keyed by an id that carries a slash.</summary>
+    public record WindowContent
+    {
+        /// <summary>A map whose values cannot be null.</summary>
+        public System.Collections.Immutable.ImmutableDictionary<string, int> Windows { get; init; } =
+            System.Collections.Immutable.ImmutableDictionary<string, int>.Empty;
+
+        /// <summary>A member that can be null.</summary>
+        public int? Rank { get; init; }
+    }
+
+    /// <summary>
+    /// A number field over one entry of a map: setting it writes the entry, clearing it removes the entry
+    /// and leaves its neighbours (MeshWeaver.Plugins#6818). A stored null cannot be read back into the
+    /// map, so clearing one entry failed the read of the WHOLE content.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ClearingANumberInAMap_RemovesTheEntry_AndTheContentStillReads(bool typeKnown)
+    {
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var root = JsonNode.Parse("{\"windows\":{\"z-ai/glm\":100,\"other\":5},\"rank\":3}")!.AsObject();
+        var type = typeKnown ? typeof(WindowContent) : null;
+
+        MeshNodeBindingExtensions.SetField(root, "windows/z-ai~1new", JsonValue.Create(7), options.PropertyNamingPolicy, type);
+        MeshNodeBindingExtensions.SetField(root, "windows/z-ai~1glm", null, options.PropertyNamingPolicy, type);
+        MeshNodeBindingExtensions.SetField(root, "rank", null, options.PropertyNamingPolicy, type);
+
+        var read = root.Deserialize<WindowContent>(options)!;
+        string.Join(";", read.Windows.OrderBy(w => w.Key, StringComparer.Ordinal).Select(w => $"{w.Key}={w.Value}"))
+            .Should().Be("other=5;z-ai/new=7");
+        read.Rank.Should().BeNull();
+    }
+
+    /// <summary>Clearing a text member stays a null under its key, typed or not — only entries that cannot be null go.</summary>
+    [Fact]
+    public void ClearingAText_KeepsItsKey()
+    {
+        var root = JsonNode.Parse("{\"displayLabel\":\"a\",\"defaultValues\":{\"k\":\"v\"}}")!.AsObject();
+        MeshNodeBindingExtensions.SetField(root, "displayLabel", null, JsonNamingPolicy.CamelCase, typeof(SettingsContent));
+        MeshNodeBindingExtensions.SetField(root, "defaultValues/k", null, JsonNamingPolicy.CamelCase, rootType: null);
+
+        root.ToJsonString().Should().Be("{\"displayLabel\":null,\"defaultValues\":{\"k\":null}}");
     }
 
     [Fact]
